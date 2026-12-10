@@ -862,13 +862,23 @@ mod tests {
         // DetachedHidden -> no-op
         assert!(dock.expand_from_strip_if_collapsed().unwrap().is_none());
 
-        // Attach BOSS -> enters DockedStrip by default
+        // First attach to BOSS -> enters DockedDrawer by default (with NOACTIVATE preserved)
         let snap = sample_boss_snapshot();
         {
             let mut g = dock.inner.lock().unwrap();
             let placement = g.sm.reconcile(Some(&snap));
+            assert_eq!(placement.mode, DockMode::DockedDrawer);
+            g.last_snapshot = Some(snap.clone());
+        }
+        assert_eq!(dock.current_mode(), DockMode::DockedDrawer);
+        // Already DockedDrawer -> no-op
+        assert!(dock.expand_from_strip_if_collapsed().unwrap().is_none());
+
+        // User collapses to DockedStrip
+        {
+            let mut g = dock.inner.lock().unwrap();
+            let (placement, _) = g.sm.collapse_to_strip(Some(&snap));
             assert_eq!(placement.mode, DockMode::DockedStrip);
-            g.last_snapshot = Some(snap);
         }
         assert_eq!(dock.current_mode(), DockMode::DockedStrip);
 

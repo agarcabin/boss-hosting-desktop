@@ -352,7 +352,7 @@ impl DockStateMachine {
         let target_mode = match self.mode {
             DockMode::DetachedHidden => self
                 .desired_attached_mode
-                .unwrap_or(DockMode::DockedStrip),
+                .unwrap_or(DockMode::DockedDrawer),
             other => other,
         };
 
@@ -376,8 +376,8 @@ impl DockStateMachine {
                 }
             },
             DockMode::DetachedHidden => {
-                self.mode = DockMode::DockedStrip;
-                compute_strip_placement(snapshot)
+                self.mode = DockMode::DockedDrawer;
+                compute_drawer_placement(snapshot)
             }
         }
     }
@@ -663,17 +663,25 @@ mod tests {
         assert_eq!(hidden.mode, DockMode::DetachedHidden);
         assert!(!hidden.visible);
 
-        // Login window appears -> DockedStrip
+        // Login window appears -> first attach defaults to DockedDrawer (360px logical)
         let login = make_boss(0x3b097e, Rect::new(965, 296, 1592, 1217), mon);
         let on_login = sm.reconcile(Some(&login));
-        assert_eq!(on_login.mode, DockMode::DockedStrip);
+        assert_eq!(on_login.mode, DockMode::DockedDrawer);
+        assert!(on_login.visible);
+        assert_eq!(on_login.sidebar_rect, Some(Rect::new(1592, 296, 2222, 1217)));
         assert_eq!(sm.last_boss_hwnd(), Some(0x3b097e));
 
-        // Login window hides, workbench window appears with a new HWND
+        // Login window hides, workbench window appears with a new HWND -> stays DockedDrawer
         let workbench = make_boss(0x3102a, Rect::new(100, 40, 2458, 1516), mon);
         let on_wb = sm.reconcile(Some(&workbench));
-        assert_eq!(on_wb.mode, DockMode::DockedStrip);
+        assert_eq!(on_wb.mode, DockMode::DockedDrawer);
         assert_eq!(sm.last_boss_hwnd(), Some(0x3102a));
+
+        // User collapses sidebar -> transitions to 10px DockedStrip
+        let (collapsed, restore) = sm.collapse_to_strip(Some(&workbench));
+        assert!(restore.is_none());
+        assert_eq!(collapsed.mode, DockMode::DockedStrip);
+        assert_eq!(sm.mode(), DockMode::DockedStrip);
 
         // Workbench minimized -> DetachedHidden
         let mut minimized = workbench.clone();
@@ -681,6 +689,10 @@ mod tests {
         let on_min = sm.reconcile(Some(&minimized));
         assert_eq!(on_min.mode, DockMode::DetachedHidden);
         assert!(!on_min.visible);
+
+        // Restoring workbench honors user's previous collapse preference (DockedStrip)
+        let on_restore = sm.reconcile(Some(&workbench));
+        assert_eq!(on_restore.mode, DockMode::DockedStrip);
     }
 
     #[test]

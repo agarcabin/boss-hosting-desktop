@@ -832,6 +832,97 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         self.assertIn(b"IHDR", png[:20])
         self.assertTrue(png.endswith(b"IEND\xaeB`\x82"))
 
+    def test_open_resume_overlay_targets_inner_clickable_body_and_never_clicks_card_greet_button(self):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        cand = _CandidateFixture(
+            "nested_card_cand",
+            ["电子测试 4年"],
+            "四年电子测试经验，熟练使用万用表与示波器执行检验标准。",
+        )
+        harness = _MockBossHarness([cand])
+
+        # Build realistic BOSS Electron card where outer shell is unresponsive ("点击祖先实体"),
+        # inner body Group ("点击") opens the overlay, and right action bar contains Button("打招呼").
+        def _on_body_open(_node):
+            harness.open_clicks += 1
+            harness.events_log.append("open_inner_body")
+            harness.active_candidate = cand
+            harness.active_overlay = harness._build_overlay(cand)
+
+        def _on_card_greet_must_not_run(_node):
+            raise AssertionError("card_greet_button_must_never_be_clicked_to_open_resume")
+
+        body_group = _ActionableNode(
+            be.CT_GROUP,
+            bounds={"x": 137, "y": 122, "width": 281, "height": 139},
+            legacy_action="点击",
+            on_action=_on_body_open,
+        )
+        body_group.raw_children = [
+            _ActionableNode(be.CT_IMAGE, legacy_action="点击祖先实体"),
+            _ActionableNode(be.CT_TEXT, name="电子测试 4年", legacy_action=""),
+        ]
+        card_greet_btn = _ActionableNode(
+            be.CT_BUTTON,
+            name="打招呼",
+            legacy_action="按",
+            on_action=_on_card_greet_must_not_run,
+        )
+        greet_wrapper = _ActionableNode(
+            be.CT_GROUP,
+            bounds={"x": 451, "y": 127, "width": 97, "height": 34},
+            legacy_action="点击",
+            on_action=_on_card_greet_must_not_run,
+        )
+        greet_wrapper.raw_children = [card_greet_btn]
+        action_bar = _ActionableNode(
+            be.CT_GROUP,
+            bounds={"x": 371, "y": 127, "width": 177, "height": 34},
+            legacy_action="点击祖先实体",
+            on_action=_on_card_greet_must_not_run,
+        )
+        action_bar.raw_children = [
+            _ActionableNode(be.CT_GROUP, bounds={"x": 371, "y": 132, "width": 24, "height": 23}, legacy_action="点击"),
+            greet_wrapper,
+        ]
+        outer_shell = _ActionableNode(
+            be.CT_GROUP,
+            bounds={"x": 110, "y": 102, "width": 466, "height": 181},
+            legacy_action="点击祖先实体",
+            on_action=None,  # Clicking outer shell does NOT open overlay!
+        )
+        outer_shell.raw_children = [body_group, action_bar]
+
+        harness._cards = [
+            be.RecommendCard(
+                row_index=0,
+                card_index=0,
+                element=outer_shell,
+                action_button=card_greet_btn,
+                action_name="打招呼",
+                greeted=False,
+                is_offscreen=False,
+                bounds={"x": 110, "y": 102, "width": 466, "height": 181},
+                texts=["电子测试 4年"],
+                scroll_item_supported=True,
+                open_target=None,  # Force runtime resolution via resolve_card_open_target
+            )
+        ]
+
+        loop = self._build_loop(profile, harness, target=5, dry_run=True)
+        summary = loop.run()
+
+        self.assertEqual(summary.electronic_opened, 1)
+        self.assertEqual(summary.dry_run_eligible, 1)
+        self.assertEqual(summary.review, 0)
+        self.assertEqual(outer_shell.action_count, 0)
+        self.assertEqual(body_group.action_count, 1)
+        self.assertEqual(card_greet_btn.action_count, 0)
+        self.assertEqual(greet_wrapper.action_count, 0)
+        self.assertEqual(action_bar.action_count, 0)
+        self.assertEqual(harness.greet_clicks, 0)
+        self.assertEqual(harness.close_clicks, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

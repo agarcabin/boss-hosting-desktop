@@ -747,6 +747,165 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertEqual(res_black["fallback_decision"], "review")
         self.assertIsNone(res_black["bgra"])
 
+    def test_resolve_card_open_target_selects_clickable_body_and_blocks_action_bar(self):
+        walker = _MockRawViewWalker()
+
+        # Mirror exact live BOSS Electron v1.7.5.1078 RawView card subtree:
+        # outer Group has "点击祖先实体" (unresponsive), child 0 Group has "点击" + avatar + texts,
+        # child 1 Group is the right action bar with small icon Groups + Button("打招呼").
+        avatar_group = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 143, "y": 122, "width": 51, "height": 51},
+            legacy_action="点击",
+            children=[_MockUiaNode(be.CT_IMAGE, bounds={"x": 143, "y": 122, "width": 51, "height": 51})],
+        )
+        body_group = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 137, "y": 122, "width": 281, "height": 139},
+            legacy_action="点击",
+            children=[
+                _MockUiaNode(be.CT_GROUP, legacy_action="点击祖先实体", children=[avatar_group]),
+                _MockUiaNode(be.CT_TEXT, name="测试候选人"),
+                _MockUiaNode(be.CT_TEXT, name="刚刚活跃"),
+                _MockUiaNode(be.CT_TEXT, name="5年经验"),
+            ],
+        )
+        greet_btn = _MockUiaNode(
+            be.CT_BUTTON,
+            name="打招呼",
+            bounds={"x": 451, "y": 127, "width": 97, "height": 34},
+            legacy_action="按",
+        )
+        greet_wrapper = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 451, "y": 127, "width": 97, "height": 34},
+            legacy_action="点击",
+            children=[greet_btn],
+        )
+        icon_btn_1 = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 371, "y": 132, "width": 24, "height": 23},
+            legacy_action="点击",
+        )
+        icon_btn_2 = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 411, "y": 132, "width": 24, "height": 23},
+            legacy_action="点击",
+        )
+        action_bar_group = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 371, "y": 127, "width": 177, "height": 34},
+            legacy_action="点击祖先实体",
+            children=[icon_btn_1, icon_btn_2, greet_wrapper],
+        )
+        card_shell = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 110, "y": 102, "width": 466, "height": 181},
+            legacy_action="点击祖先实体",
+            children=[body_group, action_bar_group],
+        )
+
+        # Offscreen card (0x0 bounds) with identical structure must also resolve to body_group
+        offscreen_body = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 0, "y": 0, "width": 0, "height": 0},
+            is_offscreen=True,
+            legacy_action="点击",
+            children=[_MockUiaNode(be.CT_IMAGE, is_offscreen=True), _MockUiaNode(be.CT_TEXT, name="离屏候选人")],
+        )
+        offscreen_greet = _MockUiaNode(be.CT_BUTTON, name="打招呼", legacy_action="按", is_offscreen=True)
+        offscreen_card = _MockUiaNode(
+            be.CT_GROUP,
+            is_offscreen=True,
+            legacy_action="点击祖先实体",
+            children=[
+                offscreen_body,
+                _MockUiaNode(be.CT_GROUP, legacy_action="点击祖先实体", children=[offscreen_greet]),
+            ],
+        )
+
+        # Deeper nested clickable candidate-name Hyperlink when direct body wrapper has "点击祖先实体"
+        name_link = _MockUiaNode(
+            be.CT_HYPERLINK,
+            name="嵌套候选人",
+            bounds={"x": 220, "y": 320, "width": 90, "height": 24},
+            legacy_action="点击",
+        )
+        nested_card = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 110, "y": 300, "width": 466, "height": 181},
+            legacy_action="点击祖先实体",
+            children=[
+                _MockUiaNode(
+                    be.CT_GROUP,
+                    legacy_action="点击祖先实体",
+                    children=[_MockUiaNode(be.CT_IMAGE), name_link],
+                ),
+                _MockUiaNode(
+                    be.CT_GROUP,
+                    legacy_action="点击祖先实体",
+                    children=[_MockUiaNode(be.CT_BUTTON, name="打招呼", legacy_action="按")],
+                ),
+            ],
+        )
+
+        recommend_doc = _MockUiaNode(
+            be.CT_DOCUMENT,
+            children=[
+                _MockUiaNode(
+                    be.CT_GROUP,
+                    automation_id="recommend-list",
+                    children=[
+                        _MockUiaNode(
+                            be.CT_LIST,
+                            children=[
+                                _MockUiaNode(be.CT_LIST_ITEM, children=[card_shell, offscreen_card]),
+                                _MockUiaNode(be.CT_LIST_ITEM, children=[nested_card]),
+                            ],
+                        )
+                    ],
+                )
+            ],
+        )
+
+        adapter = be.BossElectronAdapter(backend=_FakeBackend())
+        cards = adapter.extract_recommend_cards(recommend_doc, walker=walker)
+        self.assertEqual(len(cards), 3)
+
+        # Card 0: picks clickable body_group (card.0), NOT outer shell / action bar / greet button
+        self.assertIs(cards[0].open_target, body_group)
+        self.assertIs(adapter.resolve_card_open_target(cards[0], walker=walker), body_group)
+        self.assertIsNot(cards[0].open_target, card_shell)
+        self.assertIsNot(cards[0].open_target, action_bar_group)
+        self.assertIsNot(cards[0].open_target, greet_wrapper)
+        self.assertIsNot(cards[0].open_target, greet_btn)
+        self.assertIsNot(cards[0].open_target, icon_btn_1)
+        self.assertIsNot(cards[0].open_target, icon_btn_2)
+        self.assertTrue(cards[0].to_summary()["has_open_target"])
+
+        # Card 1 (offscreen): still resolves to offscreen_body
+        self.assertIs(cards[1].open_target, offscreen_body)
+
+        # Card 2 (nested): resolves to inner clickable name_link
+        self.assertIs(cards[2].open_target, name_link)
+
+        # Safety guard blocks clicking 打招呼 / 继续沟通 / action bar wrapper / 举报 / 不合适
+        for forbidden in (
+            greet_btn,
+            greet_wrapper,
+            action_bar_group,
+            _MockUiaNode(be.CT_BUTTON, name="继续沟通", legacy_action="按"),
+            _MockUiaNode(be.CT_GROUP, legacy_action="点击", children=[_MockUiaNode(be.CT_TEXT, name="举报")]),
+            _MockUiaNode(be.CT_GROUP, legacy_action="点击", children=[_MockUiaNode(be.CT_TEXT, name="不合适")]),
+        ):
+            with self.assertRaises(be.BossElectronError):
+                be.assert_safe_card_open_target(
+                    forbidden,
+                    card_root=card_shell,
+                    action_button=greet_btn,
+                    walker=walker,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

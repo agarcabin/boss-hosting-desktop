@@ -151,6 +151,9 @@ GREETING_BUTTON_NAMES: tuple[str, ...] = ("打招呼", "继续沟通", "继续�
 FORBIDDEN_DESTRUCTIVE_NAMES: frozenset[str] = frozenset(
     {"举报", "不合适", "删除", "拉黑", "屏蔽", "不感兴趣"}
 )
+CLICKABLE_CARD_OPEN_ACTIONS: frozenset[str] = frozenset(
+    {"点击", "click", "略过", "jump", "打开", "open"}
+)
 RESUME_DIALOG_AUTOMATION_ID_PREFIX = "boss-dynamic-dialog-"
 RESUME_CANVAS_AUTOMATION_ID = "resume"
 COWORKER_TAB_NAMES: tuple[str, ...] = (
@@ -264,6 +267,17 @@ ELECTRON_SELECTORS: dict[str, Any] = {
             "grid_columns_aware": True,
             "required_descendant_types": ["Image", "Button"],
             "required_button_names": list(GREETING_BUTTON_NAMES),
+            "class_names": [],
+        },
+        "card_open_target": {
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "control_types": ["Group", "Hyperlink", "Text"],
+            "requires_legacy_actions": sorted(CLICKABLE_CARD_OPEN_ACTIONS),
+            "requires_content_types": ["Image", "Text"],
+            "forbids_descendant_types": ["Button"],
+            "forbids_names": sorted(set(GREETING_BUTTON_NAMES) | set(FORBIDDEN_DESTRUCTIVE_NAMES)),
+            "patterns": ["LegacyIAccessiblePattern", "InvokePattern"],
             "class_names": [],
         },
         "card_has_viewed": {
@@ -547,6 +561,7 @@ class RecommendCard:
     bounds: dict[str, int]
     texts: list[str]
     scroll_item_supported: bool = False
+    open_target: Any = None
 
     def to_summary(self) -> dict[str, Any]:
         return {
@@ -558,6 +573,7 @@ class RecommendCard:
             "bounds": dict(self.bounds),
             "text_count": len(self.texts),
             "scroll_item_supported": self.scroll_item_supported,
+            "has_open_target": self.open_target is not None,
         }
 
 
@@ -769,6 +785,186 @@ def assert_safe_action_target(element: Any, *, walker: Any = None) -> None:
                 dname = _element_name(desc).strip()
                 if dname in FORBIDDEN_DESTRUCTIVE_NAMES:
                     raise BossElectronError(f"forbidden_destructive_control:{dname}")
+
+
+def assert_safe_card_open_target(
+    element: Any,
+    *,
+    card_root: Any = None,
+    action_button: Any = None,
+    walker: Any = None,
+    greeting_names: tuple[str, ...] = GREETING_BUTTON_NAMES,
+) -> None:
+    """Hard safety block ensuring card-open NEVER clicks greeting or destructive buttons."""
+    if not _is_live_element(element):
+        raise BossElectronError("card_open_target_none")
+    if action_button is not None and element is action_button:
+        raise BossElectronError("forbidden_card_open_target:action_button")
+
+    allowed_greeting = set(greeting_names)
+    ct = _element_control_type(element)
+    name = _element_name(element).strip()
+    if ct == CT_BUTTON:
+        raise BossElectronError(f"forbidden_card_open_target:button:{name or 'unnamed'}")
+    if name in allowed_greeting:
+        raise BossElectronError(f"forbidden_card_open_target:greeting:{name}")
+    assert_safe_action_target(element, walker=walker)
+
+    # Any inner child target (distinct from the outer card shell) must never wrap a Button
+    # or greeting/destructive control (blocks the right-side action bar and its wrapper Groups).
+    if card_root is None or element is not card_root:
+        try:
+            descendants = iter_raw_descendants(element, walker=walker, max_nodes=200)
+        except Exception:
+            descendants = []
+        for desc in descendants:
+            if action_button is not None and desc is action_button:
+                raise BossElectronError("forbidden_card_open_target:contains_action_button")
+            dct = _element_control_type(desc)
+            dname = _element_name(desc).strip()
+            if dct == CT_BUTTON:
+                raise BossElectronError(f"forbidden_card_open_target:contains_button:{dname or 'unnamed'}")
+            if dname in allowed_greeting:
+                raise BossElectronError(f"forbidden_card_open_target:contains_greeting:{dname}")
+            if dname in FORBIDDEN_DESTRUCTIVE_NAMES:
+                raise BossElectronError(f"forbidden_card_open_target:contains_destructive:{dname}")
+
+
+def resolve_card_open_target(
+    card_or_element: RecommendCard | Any,
+    *,
+    walker: Any = None,
+    greeting_names: tuple[str, ...] = GREETING_BUTTON_NAMES,
+) -> Any | None:
+    """Resolve the real clickable child node inside a recommend card to open its electronic resume.
+
+    Live BOSS Electron v1.7.5.1078 RawView card structure:
+    - Outer card ``Group`` (depth 0): ``LegacyDefaultAction == "点击祖先实体"`` (no direct click handler!)
+    - Direct child 0 ``Group`` (depth 1): ``LegacyDefaultAction == "点击"``, contains candidate avatar
+      ``Image`` + candidate ``Text`` nodes and ZERO ``Button`` descendants -> real click target!
+    - Direct child 1 ``Group`` (depth 1): right action bar containing small icon ``Group``s and
+      ``Button("打招呼"/"继续沟通")`` -> strictly forbidden!
+    """
+    if isinstance(card_or_element, RecommendCard):
+        card_root = card_or_element.element
+        action_button = card_or_element.action_button
+        preset_target = card_or_element.open_target
+        if _is_live_element(preset_target) and preset_target is not card_root:
+            try:
+                assert_safe_card_open_target(
+                    preset_target,
+                    card_root=card_root,
+                    action_button=action_button,
+                    walker=walker,
+                    greeting_names=greeting_names,
+                )
+                return preset_target
+            except BossElectronError:
+                pass
+    else:
+        card_root = card_or_element
+        action_button = None
+
+    if not _is_live_element(card_root):
+        return None
+
+    forbidden_names = set(greeting_names) | set(FORBIDDEN_DESTRUCTIVE_NAMES)
+
+    def _is_disallowed(node: Any, descendants: list[Any]) -> bool:
+        if action_button is not None and node is action_button:
+            return True
+        ct = _element_control_type(node)
+        name = _element_name(node).strip()
+        if ct == CT_BUTTON or name in forbidden_names:
+            return True
+        for desc in descendants:
+            if action_button is not None and desc is action_button:
+                return True
+            dct = _element_control_type(desc)
+            dname = _element_name(desc).strip()
+            if dct == CT_BUTTON or dname in forbidden_names:
+                return True
+        return False
+
+    def _content_stats(node: Any, descendants: list[Any]) -> tuple[bool, int, int]:
+        nct = _element_control_type(node)
+        nname = _element_name(node).strip()
+        has_img = (nct == CT_IMAGE) or any(_element_control_type(d) == CT_IMAGE for d in descendants)
+        text_cnt = (1 if (nct in (CT_TEXT, CT_HYPERLINK) and nname) else 0) + sum(
+            1 for d in descendants if _element_control_type(d) in (CT_TEXT, CT_HYPERLINK) and _element_name(d).strip()
+        )
+        b = _element_bounds(node)
+        area = max(0, b["width"]) * max(0, b["height"])
+        return has_img, text_cnt, area
+
+    def _is_direct_click(node: Any) -> bool:
+        action = _element_legacy_default_action(node).strip().lower()
+        return action in CLICKABLE_CARD_OPEN_ACTIONS
+
+    # Tier 1: direct child clickable candidate-body container (matches 15/15 live BOSS cards)
+    direct_children = iter_raw_children(card_root, walker)
+    safe_subtrees: list[Any] = []
+    tier1_scored: list[tuple[tuple[int, int, int, int], Any]] = []
+    for child in direct_children:
+        descs = iter_raw_descendants(child, walker=walker, max_nodes=200)
+        if _is_disallowed(child, descs):
+            continue
+        safe_subtrees.append(child)
+        ct = _element_control_type(child)
+        if ct not in (CT_GROUP, CT_HYPERLINK, CT_TEXT):
+            continue
+        has_img, text_cnt, area = _content_stats(child, descs)
+        if _is_direct_click(child) and (has_img or text_cnt > 0):
+            score = (
+                1 if (has_img and text_cnt > 0) else 0,
+                1 if has_img else 0,
+                text_cnt,
+                area,
+            )
+            tier1_scored.append((score, child))
+
+    if tier1_scored:
+        tier1_scored.sort(key=lambda item: item[0], reverse=True)
+        return tier1_scored[0][1]
+
+    # Tier 2: deeper clickable content child strictly inside safe non-action-bar subtrees
+    tier2_scored: list[tuple[tuple[int, int, int, int, int, int, int], Any]] = []
+    q: deque[tuple[Any, int]] = deque((node, 1) for node in safe_subtrees)
+    visited = 0
+    while q and visited < 200:
+        node, depth = q.popleft()
+        visited += 1
+        for child in iter_raw_children(node, walker):
+            descs = iter_raw_descendants(child, walker=walker, max_nodes=120)
+            if _is_disallowed(child, descs):
+                continue
+            q.append((child, depth + 1))
+            ct = _element_control_type(child)
+            if ct not in (CT_GROUP, CT_HYPERLINK, CT_TEXT):
+                continue
+            if not _is_direct_click(child):
+                continue
+            has_img, text_cnt, area = _content_stats(child, descs)
+            if has_img or text_cnt > 0:
+                score = (
+                    1 if (has_img and text_cnt > 0) else 0,
+                    1 if text_cnt > 0 else 0,
+                    1 if has_img else 0,
+                    1 if ct == CT_HYPERLINK else 0,
+                    text_cnt,
+                    area,
+                    -depth,
+                )
+                tier2_scored.append((score, child))
+
+    if tier2_scored:
+        tier2_scored.sort(key=lambda item: item[0], reverse=True)
+        return tier2_scored[0][1]
+
+    # Tier 3: flat mock / legacy card fallback where card_root itself is safe and non-Button
+    if _element_control_type(card_root) != CT_BUTTON and _element_name(card_root).strip() not in forbidden_names:
+        return card_root
+    return None
 
 
 def dispatch_uia3_action(element: Any) -> dict[str, Any]:
@@ -1338,6 +1534,11 @@ def extract_recommend_cards(
                     if txt:
                         texts.append(txt)
             if has_image and action_btn is not None:
+                open_target = resolve_card_open_target(
+                    group,
+                    walker=walker,
+                    greeting_names=greeting_names,
+                )
                 cards.append(
                     RecommendCard(
                         row_index=row_index,
@@ -1350,6 +1551,7 @@ def extract_recommend_cards(
                         bounds=_element_bounds(group),
                         texts=texts,
                         scroll_item_supported=_supports_scroll_item(group) or _supports_scroll_item(row),
+                        open_target=open_target,
                     )
                 )
         row_index += 1
@@ -1670,10 +1872,8 @@ class Win32BossBackend:
         user32.EnumWindows(cb, 0)
         return result
 
-    def list_render_child_hwnds(self, hwnd: int) -> list[int]:
-        if os.name != "nt":
-            return []
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
+    @staticmethod
+    def _enum_direct_render_children(user32: Any, hwnd: int) -> list[int]:
         cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
         handles: list[int] = []
 
@@ -1688,6 +1888,64 @@ class Win32BossBackend:
 
         cb = cb_type(_cb)
         user32.EnumChildWindows(int(hwnd), cb, 0)
+        return handles
+
+    def list_render_child_hwnds(self, hwnd: int) -> list[int]:
+        if os.name != "nt":
+            return []
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        handles = self._enum_direct_render_children(user32, int(hwnd))
+        if handles:
+            return handles
+
+        # When BOSS Electron is occluded in the background on Windows, Chromium reparents
+        # LegacyRenderWidgetHostHWND (Chrome_RenderWidgetHostHWND) under a hidden 0x0 same-PID
+        # Chrome_WidgetWin_0/1 parking window. Recover those render HWNDs read-only when visible.
+        if not bool(user32.IsWindowVisible(int(hwnd))):
+            return []
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+        target_pid = int(pid.value)
+        if not target_pid:
+            return []
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", wintypes.LONG),
+                ("top", wintypes.LONG),
+                ("right", wintypes.LONG),
+                ("bottom", wintypes.LONG),
+            ]
+
+        cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        parking_hwnds: list[int] = []
+
+        def _top_cb(top_hwnd: int, _lparam: int) -> bool:
+            if int(top_hwnd) == int(hwnd):
+                return True
+            top_pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(top_hwnd, ctypes.byref(top_pid))
+            if int(top_pid.value) != target_pid:
+                return True
+            if bool(user32.IsWindowVisible(top_hwnd)):
+                return True
+            cls_buf = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(top_hwnd, cls_buf, len(cls_buf))
+            if cls_buf.value not in ALLOWED_WINDOW_CLASSES:
+                return True
+            wr = RECT()
+            if not user32.GetWindowRect(top_hwnd, ctypes.byref(wr)):
+                return True
+            if (wr.right - wr.left) == 0 and (wr.bottom - wr.top) == 0:
+                parking_hwnds.append(int(top_hwnd))
+            return True
+
+        cb = cb_type(_top_cb)
+        user32.EnumWindows(cb, 0)
+        for p_hwnd in parking_hwnds:
+            for ch in self._enum_direct_render_children(user32, p_hwnd):
+                if ch not in handles:
+                    handles.append(ch)
         return handles
 
     def find_documents_for_hwnd(self, hwnd: int) -> list[DocumentInfo]:
@@ -2350,6 +2608,23 @@ class BossElectronAdapter:
     def dispatch_action(self, element: Any) -> dict[str, Any]:
         """Dispatch UIA3 action via LegacyIAccessiblePattern (10018) first -> InvokePattern (10000)."""
         return dispatch_uia3_action(element)
+
+    def resolve_card_open_target(
+        self,
+        card: RecommendCard | Any,
+        *,
+        walker: Any = None,
+    ) -> Any | None:
+        """Resolve the safe clickable child node inside a recommendation card to open electronic resume."""
+        sel = (getattr(self, "selectors", None) or ELECTRON_SELECTORS).get("controls", {}).get(
+            "recommendation_card", {}
+        )
+        names = tuple(sel.get("required_button_names") or GREETING_BUTTON_NAMES)
+        return resolve_card_open_target(
+            card,
+            walker=self._resolve_walker(walker),
+            greeting_names=names,
+        )
 
     def scroll_into_view(self, element: Any, *, fallback_scroller: Any = None) -> dict[str, Any]:
         """Scroll card/element into view via Gate 0.5 default ScrollItemPattern (10017)."""

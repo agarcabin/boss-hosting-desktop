@@ -97,8 +97,8 @@ class LoopConfig:
     dry_run: bool = False
     db_path: Path | None = None
     run_id: str | None = None
-    open_overlay_timeout_s: float = 4.0
-    close_overlay_timeout_s: float = 3.0
+    open_overlay_timeout_s: float = 6.0
+    close_overlay_timeout_s: float = 4.0
     receipt_timeout_s: float = 2.5
     poll_interval_s: float = 0.25
     focus_quiet_seconds: float = 3.0
@@ -809,14 +809,31 @@ class ElectronGreetingLoop:
     # ------------------------------------------------------------------ Overlay & Receipt Operations
 
     def _open_resume_overlay(self, card: be.RecommendCard) -> be.ResumeOverlay | None:
-        """Zero-focus click card container via LegacyIAccessible/Invoke and wait for resume overlay."""
+        """Zero-focus click card open-target via LegacyIAccessible/Invoke and wait for resume overlay."""
         self._pre_action_gate()
         if card.is_offscreen and card.scroll_item_supported:
             self.boss.scroll_into_view(card.element)
             self._sleep(min(0.15, self.config.poll_interval_s))
             self._pre_action_gate()
 
-        self.boss.dispatch_action(card.element)
+        resolver = getattr(self.boss, "resolve_card_open_target", None)
+        if callable(resolver):
+            open_target = resolver(card)
+        else:
+            open_target = be.resolve_card_open_target(card)
+        if open_target is None:
+            return None
+
+        # Hard safety guard: never click 打招呼 / 继续沟通 / 举报 / 不合适 when opening a card
+        walker_resolver = getattr(self.boss, "_resolve_walker", None)
+        walker = walker_resolver() if callable(walker_resolver) else None
+        be.assert_safe_card_open_target(
+            open_target,
+            card_root=card.element,
+            action_button=card.action_button,
+            walker=walker,
+        )
+        self.boss.dispatch_action(open_target)
         deadline = self._monotonic() + max(0.2, float(self.config.open_overlay_timeout_s))
         while True:
             self._pre_action_gate()

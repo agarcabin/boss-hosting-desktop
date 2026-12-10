@@ -44,7 +44,7 @@ const DEFAULT_BOSS_WINDOW: BossWindowEvent = {
   hwnd: 0,
   pid: 0,
   title: '',
-  mode: isTauriRuntime() ? 'docked_strip' : 'docked_drawer',
+  mode: 'docked_drawer',
   folded_inward: false,
   is_zoomed: false,
   is_foreground: false,
