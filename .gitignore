@@ -1,0 +1,22 @@
+﻿# Build & runtime artifacts
+node_modules/
+apps/desktop/dist/
+apps/desktop/src-tauri/target/
+dist/
+runtime/
+profiles/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Secrets, private data & local state (strictly excluded from public repo)
+**/cloud-client.json
+*.dpapi
+*.sqlite3*
+*.db
+*.xlsx
+*.png
+*.jpg
+.env
+.env.*
+.server/
