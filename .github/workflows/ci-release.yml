@@ -30,28 +30,24 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: engine/requirements.txt
 
-      - name: Run Python engine unit tests
+      - name: Run Python offline unit tests
         run: |
           if (Test-Path "engine/requirements.txt") {
             python -m pip install --upgrade pip
             python -m pip install -r engine/requirements.txt
-          }
-          if (Test-Path "engine") {
-            python -m unittest discover -s engine -p "test_*.py" -v
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Write-Host "engine/ directory not yet merged; skipping Python unit tests."
           }
+          $env:PYTHONPATH = "engine;."
+          python -m unittest discover -s tests -p "test_*.py" -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run privacy and zero-credential gate
         run: |
-          if (Test-Path "scripts/privacy_gate.py") {
-            python scripts/privacy_gate.py
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Write-Host "scripts/privacy_gate.py not yet merged; skipping privacy gate."
-          }
+          python scripts/privacy_gate.py --root .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Setup Node.js 24
         uses: actions/setup-node@v4
@@ -80,13 +76,16 @@ jobs:
         with:
           workspaces: 'apps/desktop/src-tauri -> target'
 
+      - name: Check Rust host targets
+        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets
+
       - name: Run Rust host unit tests
         run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 
   package-release:
     name: Build Windows NSIS & Portable Release
     needs: verify
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     permissions:
       contents: write
@@ -135,13 +134,20 @@ jobs:
 
           # Copy NSIS installer(s)
           $nsisDir = "apps/desktop/src-tauri/target/release/bundle/nsis"
-          Get-ChildItem -Path $nsisDir -Filter "*.exe" | ForEach-Object {
+          $nsisInstallers = Get-ChildItem -Path $nsisDir -Filter "*.exe" -ErrorAction Stop
+          if (-not $nsisInstallers) {
+            throw "Expected NSIS installer EXE in $nsisDir, found none."
+          }
+          $nsisInstallers | ForEach-Object {
             $dest = Join-Path $releaseOut "BossHostingDesktop-Setup-$version-x64.exe"
             Copy-Item $_.FullName -Destination $dest -Force
           }
 
           # Stage portable bundle (host EXE + engine source without caches)
           $hostExe = "apps/desktop/src-tauri/target/release/boss-hosting-desktop.exe"
+          if (-not (Test-Path $hostExe)) {
+            throw "Expected compiled Tauri host executable at $hostExe"
+          }
           Copy-Item $hostExe -Destination (Join-Path $portableStage "boss-hosting-desktop.exe") -Force
           if (Test-Path "engine") {
             Copy-Item "engine" -Destination (Join-Path $portableStage "engine") -Recurse -Force
@@ -149,7 +155,7 @@ jobs:
           }
 
           if (Test-Path "scripts/privacy_gate.py") {
-            python scripts/privacy_gate.py --root $portableStage
+            python scripts/privacy_gate.py --scan-all --root $portableStage
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 

@@ -79,6 +79,10 @@ _CONTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
+_RETINA_ASSET_SUFFIX_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)?x)\.(?:png|jpe?g|webp|gif|svg|ico|bmp|avif)$",
+    re.I,
+)
 _ALLOWED_EMAIL_DOMAINS = frozenset({
     "example.com",
     "example.org",
@@ -250,6 +254,8 @@ def scan_file(
         if not is_vendored:
             for m in _EMAIL_RE.finditer(line):
                 domain = m.group(1).lower()
+                if _RETINA_ASSET_SUFFIX_RE.match(domain):
+                    continue
                 if domain not in _ALLOWED_EMAIL_DOMAINS:
                     findings.append(Finding(rel_posix, "personal_email_pii", lineno, f"*@{domain}"))
 

@@ -83,6 +83,33 @@ class PrivacyGateTests(unittest.TestCase):
             report = privacy_gate.scan_repository(repo, tracked_only=False)
             self.assertTrue(report["ok"], report["findings"])
 
+    def test_allows_retina_image_scale_filenames_without_relaxing_emails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            (repo / "tauri.conf.json").write_text(
+                '{"icon": ["icons/32x32.png", "icons/128x128@2x.png", "icons/logo@3x.png", "icons/hero@1.5x.webp"]}\n',
+                encoding="utf-8",
+            )
+            clean_report = privacy_gate.scan_repository(repo, tracked_only=False)
+            self.assertTrue(clean_report["ok"], clean_report["findings"])
+
+            (repo / "real_email.txt").write_text(
+                "\n".join(
+                    [
+                        "contact = " + "alice" + "@2x.com",
+                        "hr = " + "recruiter" + "@company.cn",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            leak_report = privacy_gate.scan_repository(repo, tracked_only=False)
+            self.assertFalse(leak_report["ok"])
+            email_findings = [
+                f for f in leak_report["findings"] if f["rule"] == "personal_email_pii"
+            ]
+            self.assertEqual(len(email_findings), 2, leak_report["findings"])
+
     def test_engine_scripts_and_tests_have_zero_privacy_findings(self):
         for sub in ("engine", "scripts", "tests"):
             report = privacy_gate.scan_repository(ROOT / sub, tracked_only=False)
