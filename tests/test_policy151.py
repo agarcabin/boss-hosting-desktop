@@ -205,7 +205,7 @@ class Migration151Tests(unittest.TestCase):
             changes = [dict(path=str(job),before_sha256=hashlib.sha256(b'before').hexdigest(),data=b'after') for job in jobs]
             real_atomic = vault_crypto.atomic
             def fail_second(path,data):
-                if Path(path) == jobs[1] and data == b'after':raise OSError('simulated activation failure')
+                if Path(path).resolve() == jobs[1].resolve() and data == b'after':raise OSError('simulated activation failure')
                 return real_atomic(path,data)
             with patch('install_engine.atomic',side_effect=fail_second):
                 with self.assertRaisesRegex(OSError,'simulated'):
@@ -256,11 +256,11 @@ class Migration151Tests(unittest.TestCase):
             write_order = []
             import vault_crypto
             def record_write(path, data):
-                write_order.append(Path(path))
+                write_order.append(Path(path).resolve())
                 return vault_crypto.atomic(path, data)
             with patch.dict(os.environ, BOSS_DESKTOP_DIR=str(base/'desktop')),patch('install_engine.atomic',side_effect=record_write):
                 install_engine.restore(root,backup,record)
-            self.assertLess(write_order.index(job), write_order.index(root/'SKILL.md'))
+            self.assertLess(write_order.index(job.resolve()), write_order.index((root/'SKILL.md').resolve()))
             self.assertEqual(job.read_bytes(), b'before')
             self.assertEqual((root/'SKILL.md').read_bytes(), b'old-code')
 

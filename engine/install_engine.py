@@ -12,6 +12,7 @@ def filesystem_path(path):
     return value
 
 def target(root,name):
+    root=Path(root).resolve()
     path=PurePosixPath(name)
     if path.is_absolute() or '..' in path.parts or '\\' in name or ':' in name:raise ValueError('install_unsafe_path')
     dest=root/name
@@ -23,6 +24,7 @@ def target(root,name):
 
 def restore(root,backup,record):
     import hashlib
+    root=Path(root).resolve()
     # Keep the joint-recovery implementation installed until all external MDs
     # are restored. A crash must not downgrade the only code that knows them.
     for item in record.get('config_files', []):

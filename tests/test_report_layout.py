@@ -88,7 +88,7 @@ class ReportLayoutTests(unittest.TestCase):
         self.assertEqual(report_layout.move_assets(self.db,self.canonical.parent),[])
 
     def test_archive_path_uses_runtime_directory(self):
-        self.assertEqual(candidate_log.daily_dir(self.root,self.stamp),self.canonical.parent/'运行记录')
+        self.assertEqual(candidate_log.daily_dir(self.root,self.stamp).resolve(),(self.canonical.parent/'运行记录').resolve())
 
     def test_cleanup_rejects_paths_outside_day(self):
         with self.assertRaises(ValueError):report_layout.checked(self.root/'outside.data',self.canonical.parent)
