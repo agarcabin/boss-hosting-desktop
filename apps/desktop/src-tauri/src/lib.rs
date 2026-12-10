@@ -1,0 +1,269 @@
+pub mod dock_geometry;
+pub mod dock_manager;
+pub mod sidecar;
+pub mod single_instance;
+pub mod tray;
+pub mod updater;
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, State};
+
+use crate::dock_geometry::DockMode;
+use crate::dock_manager::{BossWindowEvent, DockManager};
+use crate::sidecar::SidecarManager;
+use crate::single_instance::{detect_legacy_conflicts, SingleInstanceGuard};
+use crate::updater::{verify_release_artifact, UpdateManifest};
+
+pub struct AppState {
+    pub dock: DockManager,
+    pub sidecar: SidecarManager,
+    pub legacy_conflicts: Mutex<Vec<String>>,
+    _single_instance: Mutex<Option<SingleInstanceGuard>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostInfo {
+    pub app_version: String,
+    pub sidecar_connected: bool,
+    pub legacy_conflicts: Vec<String>,
+    pub updater_pubkey_configured: bool,
+}
+
+#[tauri::command]
+async fn rpc_call(
+    state: State<'_, AppState>,
+    method: String,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    let sidecar = state.sidecar.clone();
+    let payload = params.unwrap_or_else(|| json!({}));
+    tauri::async_runtime::spawn_blocking(move || sidecar.call_rpc(&method, payload))
+        .await
+        .map_err(|e| format!("RPC worker join error: {e}"))?
+}
+
+#[tauri::command]
+fn set_dock_mode(state: State<'_, AppState>, mode: DockMode) -> Result<BossWindowEvent, String> {
+    state.dock.set_mode(mode)
+}
+
+#[tauri::command]
+fn set_input_focus_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
+    state.dock.set_input_focus_mode(enabled)
+}
+
+#[tauri::command]
+fn get_dock_status(state: State<'_, AppState>) -> Result<BossWindowEvent, String> {
+    Ok(state.dock.current_status())
+}
+
+#[tauri::command]
+fn wake_boss_client(state: State<'_, AppState>) -> Result<String, String> {
+    state.dock.wake_boss_client()
+}
+
+#[tauri::command]
+fn open_desktop_dir(subdir: Option<String>) -> Result<String, String> {
+    open_desktop_config_directory(subdir.as_deref())
+}
+
+#[tauri::command]
+fn check_legacy_conflicts(state: State<'_, AppState>) -> Vec<String> {
+    let conflicts = detect_legacy_conflicts();
+    if let Ok(mut slot) = state.legacy_conflicts.lock() {
+        *slot = conflicts.clone();
+    }
+    conflicts
+}
+
+#[tauri::command]
+fn get_host_info(app: AppHandle, state: State<'_, AppState>) -> HostInfo {
+    let conflicts = state
+        .legacy_conflicts
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let pubkey_configured = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|v| v.get("pubkey"))
+        .and_then(|v| v.as_str())
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+
+    HostInfo {
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        sidecar_connected: state.sidecar.is_connected(),
+        legacy_conflicts: conflicts,
+        updater_pubkey_configured: pubkey_configured,
+    }
+}
+
+#[tauri::command]
+fn verify_update_manifest(
+    pubkey_hex: String,
+    manifest: UpdateManifest,
+    payload_hex: String,
+) -> Result<bool, String> {
+    let bytes = hex::decode(payload_hex.trim())
+        .map_err(|e| format!("invalid artifact payload hex: {e}"))?;
+    verify_release_artifact(&pubkey_hex, &manifest, &bytes)
+        .map(|_| true)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn safe_exit(app: AppHandle) {
+    perform_safe_exit(&app);
+}
+
+/// Resolve and open `Desktop\自动招呼\<subdir>` in Windows Explorer.
+pub fn open_desktop_config_directory(subdir: Option<&str>) -> Result<String, String> {
+    let base = resolve_desktop_base_dir()
+        .ok_or_else(|| "无法定位桌面路径".to_string())?
+        .join("自动招呼");
+    let target = match subdir {
+        Some(sub) if !sub.trim().is_empty() => base.join(sub.trim()),
+        _ => base,
+    };
+
+    if !target.exists() {
+        let _ = std::fs::create_dir_all(&target);
+    }
+
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("打开目录失败：{e}"))?;
+    }
+
+    Ok(target.to_string_lossy().to_string())
+}
+
+fn resolve_desktop_base_dir() -> Option<PathBuf> {
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let p = PathBuf::from(profile).join("Desktop");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home).join("Desktop");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Gracefully stop the sidecar runner, restore any pinned BOSS window, and exit the host.
+pub fn perform_safe_exit<R: Runtime>(app: &AppHandle<R>) {
+    let state = app.state::<AppState>();
+    if state.sidecar.is_connected() {
+        let _ = state.sidecar.call_rpc("run.stop", json!({}));
+    }
+    state.dock.shutdown_and_restore();
+    state.sidecar.shutdown();
+    app.exit(0);
+}
+
+#[cfg(windows)]
+fn enable_per_monitor_dpi_v2() {
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_per_monitor_dpi_v2() {}
+
+pub fn run() {
+    enable_per_monitor_dpi_v2();
+
+    let single_guard = match SingleInstanceGuard::acquire() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            // Another Boss Hosting Desktop instance is already running.
+            return;
+        }
+        Err(_) => return,
+    };
+
+    let initial_conflicts = detect_legacy_conflicts();
+
+    let app_state = AppState {
+        dock: DockManager::new(),
+        sidecar: SidecarManager::new(),
+        legacy_conflicts: Mutex::new(initial_conflicts.clone()),
+        _single_instance: Mutex::new(Some(single_guard)),
+    };
+
+    let app = tauri::Builder::default()
+        .manage(app_state)
+        .invoke_handler(tauri::generate_handler![
+            rpc_call,
+            set_dock_mode,
+            set_input_focus_mode,
+            get_dock_status,
+            wake_boss_client,
+            open_desktop_dir,
+            check_legacy_conflicts,
+            get_host_info,
+            verify_update_manifest,
+            safe_exit,
+        ])
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            tray::setup_tray(&handle)?;
+
+            let state = app.state::<AppState>();
+
+            #[cfg(windows)]
+            if let Some(main_win) = app.get_webview_window("main") {
+                if let Ok(hwnd) = main_win.hwnd() {
+                    #[allow(clippy::unnecessary_cast)]
+                    let raw_hwnd = hwnd.0 as isize;
+                    state.dock.start(handle.clone(), raw_hwnd);
+                }
+            }
+
+            state.sidecar.start(handle.clone());
+
+            if !initial_conflicts.is_empty() {
+                let _ = handle.emit(
+                    "event.health_alert",
+                    json!({
+                        "level": "warning",
+                        "code": "legacy_instance_conflict",
+                        "message": format!(
+                            "检测到旧版托管进程互斥锁仍在运行（{}），请先关闭旧版工具以免并发操作同一 BOSS 窗口",
+                            initial_conflicts.join(", ")
+                        )
+                    }),
+                );
+            }
+
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Boss Hosting Desktop");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            let state = app_handle.state::<AppState>();
+            state.dock.shutdown_and_restore();
+            state.sidecar.shutdown();
+        }
+    });
+}

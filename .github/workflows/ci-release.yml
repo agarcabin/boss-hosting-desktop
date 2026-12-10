@@ -1,0 +1,179 @@
+name: Windows CI & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify Python, Privacy Gate, Web UI & Rust Host
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run Python engine unit tests
+        run: |
+          if (Test-Path "engine/requirements.txt") {
+            python -m pip install --upgrade pip
+            python -m pip install -r engine/requirements.txt
+          }
+          if (Test-Path "engine") {
+            python -m unittest discover -s engine -p "test_*.py" -v
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "engine/ directory not yet merged; skipping Python unit tests."
+          }
+
+      - name: Run privacy and zero-credential gate
+        run: |
+          if (Test-Path "scripts/privacy_gate.py") {
+            python scripts/privacy_gate.py
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "scripts/privacy_gate.py not yet merged; skipping privacy gate."
+          }
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Install desktop frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Typecheck desktop frontend
+        working-directory: apps/desktop
+        run: npm run typecheck
+
+      - name: Build desktop frontend
+        working-directory: apps/desktop
+        run: npm run build
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'apps/desktop/src-tauri -> target'
+
+      - name: Run Rust host unit tests
+        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+
+  package-release:
+    name: Build Windows NSIS & Portable Release
+    needs: verify
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: 'apps/desktop/src-tauri -> target'
+
+      - name: Install desktop frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Build Tauri 2 Windows NSIS installer
+        working-directory: apps/desktop
+        run: npx tauri build --bundles nsis
+
+      - name: Assemble portable ZIP and SHA-256 checksums
+        run: |
+          $pkg = Get-Content "apps/desktop/package.json" -Raw | ConvertFrom-Json
+          $version = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { $pkg.version }
+          $releaseOut = Join-Path $PWD "release-artifacts"
+          $portableStage = Join-Path $PWD "portable-stage"
+          New-Item -ItemType Directory -Force -Path $releaseOut, $portableStage | Out-Null
+
+          # Copy NSIS installer(s)
+          $nsisDir = "apps/desktop/src-tauri/target/release/bundle/nsis"
+          Get-ChildItem -Path $nsisDir -Filter "*.exe" | ForEach-Object {
+            $dest = Join-Path $releaseOut "BossHostingDesktop-Setup-$version-x64.exe"
+            Copy-Item $_.FullName -Destination $dest -Force
+          }
+
+          # Stage portable bundle (host EXE + engine source without caches)
+          $hostExe = "apps/desktop/src-tauri/target/release/boss-hosting-desktop.exe"
+          Copy-Item $hostExe -Destination (Join-Path $portableStage "boss-hosting-desktop.exe") -Force
+          if (Test-Path "engine") {
+            Copy-Item "engine" -Destination (Join-Path $portableStage "engine") -Recurse -Force
+            Get-ChildItem -Path (Join-Path $portableStage "engine") -Recurse -Include "__pycache__","*.pyc",".pytest_cache" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+          if (Test-Path "scripts/privacy_gate.py") {
+            python scripts/privacy_gate.py --root $portableStage
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $zipPath = Join-Path $releaseOut "BossHostingDesktop-$version-win64-portable.zip"
+          Compress-Archive -Path "$portableStage\*" -DestinationPath $zipPath -Force
+
+          # Generate .sha256 sidecar files for every artifact
+          Get-ChildItem -Path $releaseOut -File | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)" | Out-File -FilePath "$($_.FullName).sha256" -Encoding ascii -NoNewline
+          }
+
+          Get-ChildItem -Path $releaseOut -File | Format-Table Name, Length -AutoSize
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: boss-hosting-desktop-windows-x64
+          path: release-artifacts/*
+          retention-days: 30
+
+      - name: Publish GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-artifacts/*
+          generate_release_notes: true

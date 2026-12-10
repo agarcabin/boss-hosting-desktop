@@ -1,0 +1,3 @@
+# Allow Tauri app icon assets to be tracked despite root *.png ignore
+!*.png
+!*.ico

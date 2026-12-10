@@ -1,0 +1,826 @@
+//! Win32 companion docking manager: SetWinEventHook + 1Hz health patrol + Z-order sync.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Runtime};
+
+use crate::dock_geometry::{
+    BossWindowSnapshot, DockMode, DockPlacement, DockStateMachine, SavedBossRestore,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BossWindowEvent {
+    pub attached: bool,
+    pub hwnd: isize,
+    pub pid: u32,
+    pub title: String,
+    pub mode: DockMode,
+    pub folded_inward: bool,
+    pub is_zoomed: bool,
+    pub is_foreground: bool,
+    pub dpi_scale: f64,
+    pub boss_running: bool,
+    pub boss_visible: bool,
+    pub focus_input_mode: bool,
+}
+
+impl Default for BossWindowEvent {
+    fn default() -> Self {
+        Self {
+            attached: false,
+            hwnd: 0,
+            pid: 0,
+            title: String::new(),
+            mode: DockMode::DetachedHidden,
+            folded_inward: false,
+            is_zoomed: false,
+            is_foreground: false,
+            dpi_scale: 1.0,
+            boss_running: false,
+            boss_visible: false,
+            focus_input_mode: false,
+        }
+    }
+}
+
+struct DockInner {
+    sm: DockStateMachine,
+    sidebar_hwnd: isize,
+    last_snapshot: Option<BossWindowSnapshot>,
+    last_event: BossWindowEvent,
+    focus_input_mode: bool,
+    hook_thread_id: u32,
+}
+
+impl DockInner {
+    fn new() -> Self {
+        Self {
+            sm: DockStateMachine::new(),
+            sidebar_hwnd: 0,
+            last_snapshot: None,
+            last_event: BossWindowEvent::default(),
+            focus_input_mode: false,
+            hook_thread_id: 0,
+        }
+    }
+}
+
+pub struct DockManager {
+    inner: Arc<Mutex<DockInner>>,
+    running: Arc<AtomicBool>,
+}
+
+impl DockManager {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(DockInner::new())),
+            running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn current_mode(&self) -> DockMode {
+        self.inner
+            .lock()
+            .map(|g| g.sm.mode())
+            .unwrap_or(DockMode::DetachedHidden)
+    }
+
+    pub fn current_status(&self) -> BossWindowEvent {
+        self.inner
+            .lock()
+            .map(|g| g.last_event.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn start<R: Runtime>(&self, app: AppHandle<R>, sidebar_hwnd: isize) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.sidebar_hwnd = sidebar_hwnd;
+        }
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            win_imp::apply_sidebar_ex_style(sidebar_hwnd, false);
+            win_imp::spawn_hook_and_patrol(
+                app,
+                self.inner.clone(),
+                self.running.clone(),
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = app;
+        }
+    }
+
+    pub fn set_mode(&self, mode: DockMode) -> Result<BossWindowEvent, String> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| "dock manager lock poisoned".to_string())?;
+        let boss_snap = g.last_snapshot.clone();
+        let sidebar_hwnd = g.sidebar_hwnd;
+
+        let (placement, restore_opt) = match mode {
+            DockMode::DockedDrawer => g.sm.expand_drawer(boss_snap.as_ref()),
+            DockMode::DockedStrip => g.sm.collapse_to_strip(boss_snap.as_ref()),
+            DockMode::PinnedSplit => {
+                if let Some(ref boss) = boss_snap {
+                    (g.sm.pin(boss), None)
+                } else {
+                    (g.sm.reconcile(None), None)
+                }
+            }
+            DockMode::DetachedHidden => {
+                let restore = g.sm.unpin();
+                (
+                    DockPlacement {
+                        mode: DockMode::DetachedHidden,
+                        visible: false,
+                        sidebar_rect: None,
+                        boss_target_rect: None,
+                        folded_inward: false,
+                        should_restore_boss_before_move: false,
+                    },
+                    restore,
+                )
+            }
+        };
+
+        // Leaving drawer/pinned automatically restores NOACTIVATE focus safety.
+        if matches!(mode, DockMode::DockedStrip | DockMode::DetachedHidden) && g.focus_input_mode {
+            g.focus_input_mode = false;
+            #[cfg(windows)]
+            win_imp::apply_sidebar_ex_style(sidebar_hwnd, false);
+        }
+
+        #[cfg(windows)]
+        {
+            if let Some(restore) = restore_opt {
+                win_imp::restore_boss_window(restore);
+            }
+            win_imp::apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (sidebar_hwnd, restore_opt, placement);
+        }
+
+        g.last_event.mode = placement.mode;
+        g.last_event.folded_inward = placement.folded_inward;
+        g.last_event.focus_input_mode = g.focus_input_mode;
+        Ok(g.last_event.clone())
+    }
+
+    /// Toggle `WS_EX_NOACTIVATE` so normal clicks never steal BOSS focus, while active
+    /// `<input>` / `<textarea>` editing temporarily enables keyboard/IME focus.
+    pub fn set_input_focus_mode(&self, enabled: bool) -> Result<(), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| "dock manager lock poisoned".to_string())?;
+        g.focus_input_mode = enabled;
+        g.last_event.focus_input_mode = enabled;
+        let sidebar_hwnd = g.sidebar_hwnd;
+        #[cfg(windows)]
+        {
+            win_imp::apply_sidebar_ex_style(sidebar_hwnd, enabled);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = sidebar_hwnd;
+        }
+        Ok(())
+    }
+
+    /// Wake or launch the BOSS official desktop client using Electron single-instance protocol.
+    pub fn wake_boss_client(&self) -> Result<String, String> {
+        #[cfg(windows)]
+        {
+            win_imp::launch_boss_client()
+        }
+        #[cfg(not(windows))]
+        {
+            Err("wake_boss_client is only supported on Windows".to_string())
+        }
+    }
+
+    /// Restore any pinned BOSS window and stop WinEvent hook / patrol threads cleanly.
+    pub fn shutdown_and_restore(&self) {
+        self.running.store(false, Ordering::SeqCst);
+        let (restore, hook_tid): (Option<SavedBossRestore>, u32) = match self.inner.lock() {
+            Ok(mut g) => (g.sm.take_restore_on_exit(), g.hook_thread_id),
+            Err(_) => (None, 0),
+        };
+        #[cfg(windows)]
+        {
+            if let Some(r) = restore {
+                win_imp::restore_boss_window(r);
+            }
+            if hook_tid != 0 {
+                win_imp::stop_hook_loop(hook_tid);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (restore, hook_tid);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod win_imp {
+    use super::*;
+    use std::collections::HashMap;
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+    use std::sync::{mpsc, OnceLock};
+    use std::time::Duration;
+
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::{
+        CloseHandle, BOOL, HMODULE, HWND, LPARAM, MAX_PATH, RECT, TRUE, WPARAM,
+    };
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::System::Threading::{
+        GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, EnumWindows, GetClassNameW, GetForegroundWindow, GetMessageW,
+        GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+        IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostThreadMessageW, SetForegroundWindow,
+        SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CHILDID_SELF,
+        EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
+        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
+        GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, MSG, OBJID_WINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
+        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW,
+    };
+
+    use crate::dock_geometry::{
+        is_eligible_boss_window, MonitorWorkArea, Rect, SavedBossRestore,
+    };
+
+    static HOOK_SIGNAL_TX: OnceLock<Mutex<Option<mpsc::SyncSender<()>>>> = OnceLock::new();
+
+    unsafe extern "system" fn win_event_proc(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        hwnd: HWND,
+        id_object: i32,
+        id_child: i32,
+        _event_thread: u32,
+        _event_time: u32,
+    ) {
+        if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd.is_invalid() {
+            return;
+        }
+        if let Some(slot) = HOOK_SIGNAL_TX.get() {
+            if let Ok(guard) = slot.try_lock() {
+                if let Some(ref tx) = *guard {
+                    let _ = tx.try_send(());
+                }
+            }
+        }
+    }
+
+    pub fn spawn_hook_and_patrol<R: Runtime>(
+        app: AppHandle<R>,
+        inner: Arc<Mutex<DockInner>>,
+        running: Arc<AtomicBool>,
+    ) {
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let slot = HOOK_SIGNAL_TX.get_or_init(|| Mutex::new(None));
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some(tx);
+        }
+
+        // Thread 1: Win32 message pump hosting out-of-context SetWinEventHook subscriptions.
+        let inner_hook = inner.clone();
+        let running_hook = running.clone();
+        std::thread::Builder::new()
+            .name("boss-win-event-hook".to_string())
+            .spawn(move || unsafe {
+                let tid = GetCurrentThreadId();
+                if let Ok(mut g) = inner_hook.lock() {
+                    g.hook_thread_id = tid;
+                }
+
+                let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+                let hook_ranges = [
+                    (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                    (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+                    (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+                    (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
+                    (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
+                ];
+
+                let mut hooks: Vec<HWINEVENTHOOK> = Vec::with_capacity(hook_ranges.len());
+                for (min_ev, max_ev) in hook_ranges {
+                    let h = SetWinEventHook(
+                        min_ev,
+                        max_ev,
+                        HMODULE::default(),
+                        Some(win_event_proc),
+                        0,
+                        0,
+                        flags,
+                    );
+                    if !h.is_invalid() {
+                        hooks.push(h);
+                    }
+                }
+
+                let mut msg = MSG::default();
+                while running_hook.load(Ordering::SeqCst) {
+                    let ret = GetMessageW(&mut msg, HWND::default(), 0, 0);
+                    if ret.0 <= 0 {
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                for h in hooks {
+                    let _ = UnhookWinEvent(h);
+                }
+            })
+            .ok();
+
+        // Thread 2: Reconciler woken immediately by hook signals OR by 1Hz health patrol fallback.
+        std::thread::Builder::new()
+            .name("boss-dock-reconciler".to_string())
+            .spawn(move || {
+                while running.load(Ordering::SeqCst) {
+                    reconcile_once(&app, &inner);
+                    let _ = rx.recv_timeout(Duration::from_millis(1000));
+                    // Small coalescing pause on rapid move bursts.
+                    while rx.try_recv().is_ok() {}
+                }
+            })
+            .ok();
+    }
+
+    pub fn stop_hook_loop(thread_id: u32) {
+        unsafe {
+            let _ = PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    fn reconcile_once<R: Runtime>(app: &AppHandle<R>, inner: &Arc<Mutex<DockInner>>) {
+        let (boss_running, snapshot) = find_boss_main_window();
+
+        let (sidebar_hwnd, placement, event_to_emit) = {
+            let Ok(mut g) = inner.lock() else {
+                return;
+            };
+            let placement = g.sm.reconcile(snapshot.as_ref());
+            g.last_snapshot = snapshot.clone();
+
+            let next_event = if let Some(ref snap) = snapshot {
+                BossWindowEvent {
+                    attached: placement.visible,
+                    hwnd: snap.hwnd,
+                    pid: snap.pid,
+                    title: snap.title.clone(),
+                    mode: placement.mode,
+                    folded_inward: placement.folded_inward,
+                    is_zoomed: snap.is_zoomed,
+                    is_foreground: snap.is_foreground,
+                    dpi_scale: snap.monitor.scale_factor(),
+                    boss_running,
+                    boss_visible: snap.is_visible && !snap.is_iconic,
+                    focus_input_mode: g.focus_input_mode,
+                }
+            } else {
+                BossWindowEvent {
+                    attached: false,
+                    hwnd: 0,
+                    pid: 0,
+                    title: String::new(),
+                    mode: placement.mode,
+                    folded_inward: false,
+                    is_zoomed: false,
+                    is_foreground: false,
+                    dpi_scale: 1.0,
+                    boss_running,
+                    boss_visible: false,
+                    focus_input_mode: g.focus_input_mode,
+                }
+            };
+
+            let changed = serde_json::to_string(&g.last_event).ok()
+                != serde_json::to_string(&next_event).ok();
+            g.last_event = next_event.clone();
+            (g.sidebar_hwnd, placement, if changed { Some(next_event) } else { None })
+        };
+
+        apply_placement(sidebar_hwnd, snapshot.as_ref(), placement);
+
+        if let Some(ev) = event_to_emit {
+            let _ = app.emit("event.boss_window", &ev);
+        }
+    }
+
+    pub fn apply_sidebar_ex_style(sidebar_hwnd_raw: isize, allow_focus: bool) {
+        if sidebar_hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(sidebar_hwnd_raw as *mut c_void);
+        unsafe {
+            if !IsWindow(hwnd).as_bool() {
+                return;
+            }
+            let current = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let tool_flag = WS_EX_TOOLWINDOW.0 as i32;
+            let noact_flag = WS_EX_NOACTIVATE.0 as i32;
+            let updated = if allow_focus {
+                (current | tool_flag) & !noact_flag
+            } else {
+                current | tool_flag | noact_flag
+            };
+            if updated != current {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, updated);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
+            }
+            if allow_focus {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+
+    /// Position the sidebar and synchronize Z-order strictly relative to BOSS (never HWND_TOPMOST).
+    pub fn apply_placement(
+        sidebar_hwnd_raw: isize,
+        boss: Option<&BossWindowSnapshot>,
+        placement: DockPlacement,
+    ) {
+        if sidebar_hwnd_raw == 0 {
+            return;
+        }
+        let sidebar_hwnd = HWND(sidebar_hwnd_raw as *mut c_void);
+        unsafe {
+            if !IsWindow(sidebar_hwnd).as_bool() {
+                return;
+            }
+
+            if !placement.visible {
+                let _ = ShowWindow(sidebar_hwnd, SW_HIDE);
+                return;
+            }
+
+            let Some(boss_snap) = boss else {
+                let _ = ShowWindow(sidebar_hwnd, SW_HIDE);
+                return;
+            };
+            let boss_hwnd = HWND(boss_snap.hwnd as *mut c_void);
+            if !IsWindow(boss_hwnd).as_bool() {
+                let _ = ShowWindow(sidebar_hwnd, SW_HIDE);
+                return;
+            }
+
+            // If PinnedSplit requires resizing BOSS, restore maximized state first then position.
+            if let Some(boss_rect) = placement.boss_target_rect {
+                if placement.should_restore_boss_before_move {
+                    let _ = ShowWindow(boss_hwnd, SW_RESTORE);
+                }
+                if boss_snap.frame_rect != boss_rect {
+                    let _ = SetWindowPos(
+                        boss_hwnd,
+                        HWND::default(),
+                        boss_rect.left,
+                        boss_rect.top,
+                        boss_rect.width(),
+                        boss_rect.height(),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
+
+            if let Some(sb_rect) = placement.sidebar_rect {
+                // Keep sidebar immediately above BOSS in Z-order without ever using HWND_TOPMOST.
+                let prev_above_boss = GetWindow(boss_hwnd, GW_HWNDPREV).ok();
+                match prev_above_boss {
+                    Some(prev) if prev == sidebar_hwnd => {
+                        let _ = SetWindowPos(
+                            sidebar_hwnd,
+                            HWND::default(),
+                            sb_rect.left,
+                            sb_rect.top,
+                            sb_rect.width(),
+                            sb_rect.height(),
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
+                    Some(prev) if !prev.is_invalid() => {
+                        let _ = SetWindowPos(
+                            sidebar_hwnd,
+                            prev,
+                            sb_rect.left,
+                            sb_rect.top,
+                            sb_rect.width(),
+                            sb_rect.height(),
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
+                    _ => {
+                        let _ = SetWindowPos(
+                            sidebar_hwnd,
+                            HWND_TOP,
+                            sb_rect.left,
+                            sb_rect.top,
+                            sb_rect.width(),
+                            sb_rect.height(),
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn restore_boss_window(restore: SavedBossRestore) {
+        if restore.hwnd == 0 {
+            return;
+        }
+        let boss_hwnd = HWND(restore.hwnd as *mut c_void);
+        unsafe {
+            if !IsWindow(boss_hwnd).as_bool() {
+                return;
+            }
+            let r = restore.original_rect;
+            if r.is_valid() {
+                let _ = SetWindowPos(
+                    boss_hwnd,
+                    HWND::default(),
+                    r.left,
+                    r.top,
+                    r.width(),
+                    r.height(),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            if restore.was_zoomed {
+                let _ = ShowWindow(boss_hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+
+    struct EnumContext {
+        pid_cache: HashMap<u32, bool>,
+        boss_running: bool,
+        foreground_hwnd: HWND,
+        candidates: Vec<BossWindowSnapshot>,
+    }
+
+    fn is_boss_process(pid: u32, cache: &mut HashMap<u32, bool>) -> bool {
+        if let Some(&cached) = cache.get(&pid) {
+            return cached;
+        }
+        let matched = unsafe {
+            let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                cache.insert(pid, false);
+                return false;
+            };
+            let mut buf = vec![0u16; MAX_PATH as usize * 2];
+            let mut size = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                proc_handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut size,
+            )
+            .is_ok();
+            let _ = CloseHandle(proc_handle);
+            if !ok {
+                false
+            } else {
+                let path = String::from_utf16_lossy(&buf[..size as usize]);
+                let file_name = path
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                file_name == "boss-zhipin.exe"
+            }
+        };
+        cache.insert(pid, matched);
+        matched
+    }
+
+    fn read_window_frame_rect(hwnd: HWND) -> Option<Rect> {
+        unsafe {
+            let mut dwm_rect = RECT::default();
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut dwm_rect as *mut RECT as *mut c_void,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok()
+            {
+                let r = Rect::new(dwm_rect.left, dwm_rect.top, dwm_rect.right, dwm_rect.bottom);
+                if r.is_valid() {
+                    return Some(r);
+                }
+            }
+            let mut win_rect = RECT::default();
+            if GetWindowRect(hwnd, &mut win_rect).is_ok() {
+                let r = Rect::new(win_rect.left, win_rect.top, win_rect.right, win_rect.bottom);
+                if r.is_valid() {
+                    return Some(r);
+                }
+            }
+            None
+        }
+    }
+
+    fn read_monitor_work_area(hwnd: HWND) -> MonitorWorkArea {
+        unsafe {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let (work_rect, monitor_rect) = if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                (
+                    Rect::new(
+                        info.rcWork.left,
+                        info.rcWork.top,
+                        info.rcWork.right,
+                        info.rcWork.bottom,
+                    ),
+                    Rect::new(
+                        info.rcMonitor.left,
+                        info.rcMonitor.top,
+                        info.rcMonitor.right,
+                        info.rcMonitor.bottom,
+                    ),
+                )
+            } else {
+                (Rect::new(0, 0, 1920, 1040), Rect::new(0, 0, 1920, 1080))
+            };
+
+            let win_dpi = GetDpiForWindow(hwnd);
+            let (dpi_x, dpi_y) = if win_dpi >= 96 {
+                (win_dpi, win_dpi)
+            } else {
+                let mut dx = 96u32;
+                let mut dy = 96u32;
+                let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+                (dx.max(96), dy.max(96))
+            };
+
+            MonitorWorkArea {
+                work_rect,
+                monitor_rect,
+                dpi_x,
+                dpi_y,
+            }
+        }
+    }
+
+    unsafe extern "system" fn enum_boss_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut EnumContext);
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid as *mut u32));
+        if pid == 0 || !is_boss_process(pid, &mut ctx.pid_cache) {
+            return TRUE;
+        }
+        ctx.boss_running = true;
+
+        let visible = IsWindowVisible(hwnd).as_bool();
+        if !visible {
+            return TRUE;
+        }
+
+        let mut class_buf = [0u16; 128];
+        let class_len = GetClassNameW(hwnd, &mut class_buf);
+        let class_name = if class_len > 0 {
+            String::from_utf16_lossy(&class_buf[..class_len as usize])
+        } else {
+            String::new()
+        };
+
+        let Some(frame_rect) = read_window_frame_rect(hwnd) else {
+            return TRUE;
+        };
+        if !is_eligible_boss_window(&class_name, visible, frame_rect) {
+            return TRUE;
+        }
+
+        let mut title_buf = [0u16; 256];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if title_len > 0 {
+            String::from_utf16_lossy(&title_buf[..title_len as usize])
+        } else {
+            String::new()
+        };
+
+        let monitor = read_monitor_work_area(hwnd);
+        ctx.candidates.push(BossWindowSnapshot {
+            hwnd: hwnd.0 as isize,
+            pid,
+            class_name,
+            title,
+            frame_rect,
+            is_visible: visible,
+            is_iconic: IsIconic(hwnd).as_bool(),
+            is_zoomed: IsZoomed(hwnd).as_bool(),
+            is_foreground: ctx.foreground_hwnd == hwnd,
+            monitor,
+        });
+
+        TRUE
+    }
+
+    pub fn find_boss_main_window() -> (bool, Option<BossWindowSnapshot>) {
+        let mut ctx = EnumContext {
+            pid_cache: HashMap::new(),
+            boss_running: false,
+            foreground_hwnd: unsafe { GetForegroundWindow() },
+            candidates: Vec::new(),
+        };
+
+        unsafe {
+            let _ = EnumWindows(
+                Some(enum_boss_windows_proc),
+                LPARAM(&mut ctx as *mut EnumContext as isize),
+            );
+        }
+
+        // Prefer foreground visible window, otherwise largest eligible window (workbench over popup).
+        ctx.candidates.sort_by(|a, b| {
+            b.is_foreground
+                .cmp(&a.is_foreground)
+                .then_with(|| b.frame_rect.area().cmp(&a.frame_rect.area()))
+        });
+
+        (ctx.boss_running, ctx.candidates.into_iter().next())
+    }
+
+    pub fn launch_boss_client() -> Result<String, String> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(custom) = std::env::var("BOSS_ZHIPIN_EXE") {
+            if !custom.trim().is_empty() {
+                candidates.push(PathBuf::from(custom));
+            }
+        }
+        candidates.push(PathBuf::from(
+            r"C:\APP\BOSS直聘\boss-zhipin\boss-zhipin.exe",
+        ));
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(&local_app)
+                    .join("Programs")
+                    .join("boss-zhipin")
+                    .join("boss-zhipin.exe"),
+            );
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            candidates.push(
+                PathBuf::from(&pf)
+                    .join("BOSS直聘")
+                    .join("boss-zhipin")
+                    .join("boss-zhipin.exe"),
+            );
+        }
+        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+            candidates.push(
+                PathBuf::from(&pf86)
+                    .join("BOSS直聘")
+                    .join("boss-zhipin")
+                    .join("boss-zhipin.exe"),
+            );
+        }
+
+        for path in candidates {
+            if path.is_file() {
+                std::process::Command::new(&path)
+                    .spawn()
+                    .map_err(|e| format!("failed to launch {}: {e}", path.display()))?;
+                return Ok(path.to_string_lossy().to_string());
+            }
+        }
+
+        Err("未找到 BOSS 直聘官方客户端（boss-zhipin.exe），请先安装或手动启动一次".to_string())
+    }
+}
