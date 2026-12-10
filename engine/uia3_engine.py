@@ -64,8 +64,8 @@ SCROLL_LARGE_INCREMENT = 4
 
 MAX_NODES = 8000
 
-DOC_URL_RE = re.compile(r"^https://www\.zhipin\.com/web/(chat/recommend|frame/(recommend|c-resume)/)")
-RECOMMENDATION_URL_RE = re.compile(r"^https://www\.zhipin\.com/web/chat/recommend(?:[/?#]|$)")
+DOC_URL_RE = re.compile(r"^https://www\.zhipin\.com/web/((?:client|chat)/recommend|frame/(recommend|c-resume)/)")
+RECOMMENDATION_URL_RE = re.compile(r"^https://www\.zhipin\.com/web/(?:client|chat)/recommend(?:[/?#]|$)")
 ANY_BOSS_RE = re.compile(r"^https://www\.zhipin\.com(?:/|$)")
 RECOMMENDATION_END_LABELS = (
     "没有更多推荐牛人了", "没有更多候选人了", "没有更多牛人了",

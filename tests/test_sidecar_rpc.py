@@ -18,6 +18,7 @@ if str(ENGINE) not in sys.path:
     sys.path.insert(0, str(ENGINE))
 
 from adapters import boss_electron as be  # noqa: E402
+import anomaly_monitor as am  # noqa: E402
 import config_provider  # noqa: E402
 from hosting_sidecar import protocol  # noqa: E402
 from hosting_sidecar.server import SidecarServer  # noqa: E402
@@ -326,6 +327,121 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         res, _ = _rpc_call(cli_conn, "system.health", {}, req_id=2)
         self.assertTrue(res["result"]["ok"])
         cli_conn.close()
+        t.join(timeout=2)
+
+    def test_anomaly_freeze_recall_acknowledge_and_resume_gate_rpc(self):
+        snapshot_holder = {
+            "snapshot": am.BossSignalSnapshot(
+                boss_state="workbench_ready",
+                document_urls=["https://www.zhipin.com/web/client/recommend"],
+                webview_texts=["推荐牛人"],
+                boss_on_secondary_display=True,
+            )
+        }
+
+        class _ToggleCollector:
+            def collect(self, *, check_screenshot: bool = False, check_selectors: bool = False):
+                return snapshot_holder["snapshot"]
+
+        recalled_calls = []
+
+        def fake_recall():
+            recalled_calls.append(True)
+            snapshot_holder["snapshot"].boss_on_secondary_display = False
+            return {
+                "ok": True,
+                "recalled": True,
+                "was_on_secondary_display": True,
+                "moved_to_primary": True,
+                "display": "主屏",
+                "brought_to_foreground": True,
+            }
+
+        monitor = am.AnomalyMonitor(collector=_ToggleCollector())
+        server = SidecarServer(
+            bearer_token=self.token,
+            provider=self.provider,
+            boss_adapter=_StubBossAdapter(),
+            db_path=self.state / "ledger_anomaly.sqlite3",
+            reply_db_path=self.state / "reply_anomaly.sqlite3",
+            reply_prefs_root=self.root / "Desktop" / "自动招呼" / "04 回复配置",
+            boss_recaller=fake_recall,
+            anomaly_monitor=monitor,
+        )
+        srv_conn, cli = protocol.make_in_memory_pair()
+        t = threading.Thread(target=server.serve_connection, args=(srv_conn,), daemon=True)
+        t.start()
+        self.addCleanup(cli.close)
+
+        res, _ = _rpc_call(cli, "auth.hello", {"token": self.token}, req_id=1)
+        self.assertTrue(res["result"]["authenticated"])
+
+        res, _ = _rpc_call(cli, "jobs.list", {}, req_id=2)
+        job_id = res["result"]["jobs"][0]["project_id"]
+
+        res, _ = _rpc_call(cli, "run.start", {"job_id": job_id, "target": 10}, req_id=3)
+        run_id = res["result"]["run_id"]
+        self.assertEqual(res["result"]["state"], "running")
+        self.assertIsNone(res["result"]["active_alert"])
+
+        # Simulate human verification popping up while BOSS is on secondary display
+        snapshot_holder["snapshot"] = am.BossSignalSnapshot(
+            boss_state="workbench_ready",
+            popup_windows=[{"title": "安全验证", "is_visible": True, "texts": ["请拖动滑块完成人机验证"]}],
+            boss_on_secondary_display=True,
+        )
+        inspect_res = server.anomaly_monitor.inspect_once()
+        self.assertTrue(inspect_res.anomaly_detected)
+        self.assertTrue(inspect_res.frozen)
+
+        # run.status exposes paused + pause_reason + active_alert, and event.health_alert was pushed
+        res, ev = _rpc_call(cli, "run.status", {"run_id": run_id}, req_id=4)
+        self.assertEqual(res["result"]["state"], "paused")
+        self.assertEqual(res["result"]["pause_reason"], "human_verification_required")
+        self.assertEqual(res["result"]["active_alert"]["code"], "human_verification_required")
+        self.assertTrue(res["result"]["active_alert"]["boss_on_secondary_display"])
+        health_alerts = [e for e in ev if e.get("method") == "event.health_alert"]
+        self.assertEqual(len(health_alerts), 1)
+        self.assertEqual(health_alerts[0]["params"]["severity"], "critical")
+        self.assertTrue(health_alerts[0]["params"]["play_sound"])
+        self.assertTrue(health_alerts[0]["params"]["send_toast"])
+
+        # system.recall_boss recalls BOSS from secondary display to primary foreground
+        res, ev = _rpc_call(cli, "system.recall_boss", {}, req_id=5)
+        self.assertTrue(res["result"]["ok"])
+        self.assertTrue(res["result"]["was_on_secondary_display"])
+        self.assertEqual(res["result"]["display"], "主屏")
+        self.assertEqual(len(recalled_calls), 1)
+
+        # anomaly.acknowledge marks alert acknowledged without unpausing
+        res, _ = _rpc_call(cli, "anomaly.acknowledge", {"code": "human_verification_required"}, req_id=6)
+        self.assertTrue(res["result"]["acknowledged"])
+        self.assertFalse(res["result"]["active_alert"]["boss_on_secondary_display"])
+
+        # Blind run.resume while human verification is STILL on screen -> REJECTED + reminder alert!
+        res, ev = _rpc_call(cli, "run.resume", {"run_id": run_id}, req_id=7)
+        self.assertIn("error", res)
+        self.assertEqual(res["error"]["code"], protocol.ANOMALY_ACTIVE)
+        self.assertEqual(res["error"]["data"]["active_alert"]["code"], "human_verification_required")
+        reminders = [e for e in ev if e.get("method") == "event.health_alert"]
+        self.assertEqual(len(reminders), 1)
+        self.assertTrue(reminders[0]["params"]["reminder"])
+
+        # User finishes verification manually -> screen clears
+        snapshot_holder["snapshot"] = am.BossSignalSnapshot(
+            boss_state="workbench_ready",
+            document_urls=["https://www.zhipin.com/web/client/recommend"],
+            webview_texts=["推荐牛人", "打招呼"],
+            boss_on_secondary_display=False,
+        )
+
+        # run.resume now passes anomaly re-check gate, clears active_alert, and resumes run!
+        res, ev = _rpc_call(cli, "run.resume", {"run_id": run_id}, req_id=8)
+        self.assertEqual(res["result"]["state"], "running")
+        self.assertIsNone(res["result"]["active_alert"])
+        self.assertIsNone(res["result"]["pause_reason"])
+
+        cli.close()
         t.join(timeout=2)
 
 

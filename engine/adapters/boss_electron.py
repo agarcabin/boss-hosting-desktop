@@ -1,24 +1,34 @@
 """BOSS Zhipin official Electron client adapter (boss-zhipin.exe).
 
-Strictly implements the contracts locked in ``docs/GATE0-ELECTRON-SELECTORS.md``:
+Strictly implements the Gate 0 and Gate 0.5 verified contracts locked in
+``docs/GATE0-ELECTRON-SELECTORS.md`` (BOSS Electron v1.7.5.1078):
 - Monitors ``boss-zhipin.exe`` and ``boss-zhipin-daemon.exe`` across four states:
   ``not_running``, ``tray_hidden``, ``login_page``, ``workbench_ready``.
 - Single-instance tray wake via ``boss-zhipin.exe`` with 200ms polling up to 5000ms.
 - Main window filtering: ``ClassName in ("Chrome_WidgetWin_0", "Chrome_WidgetWin_1")``,
   ``IsWindowVisible == True``, ``width >= 400 and height >= 300``, supporting seamless
   login-window -> pre-allocated workbench-window HWND rebinding.
+- Three-layer Document topology matching:
+  Layer 0 ``file:///.../app.asar/index.html#/main/webview`` ->
+  Layer 1 ``https://www.zhipin.com/web/client/recommend`` (and ``/web/client/index`` etc.) ->
+  Layer 2 ``https://www.zhipin.com/web/frame/recommend/`` (or ``/web/frame/c-resume/``).
 - UIA3 document discovery traverses BOTH the top-level HWND and all
   ``Chrome_RenderWidgetHostHWND`` child windows, deduplicating by ``RuntimeId`` with
   200ms/2000ms AXTree retry backoff.
+- Pure UIA3 ``RawViewWalker`` semantic positioning (zero dependency on empty
+  ``CurrentClassName`` under MSAA Proxy): uses verified ``AutomationId`` anchors
+  (``headerWrap``, ``recommend-list``, ``menu-geeksearch``) and 2-column grid
+  ``ListItem -> direct Group`` candidate card extraction.
+- Scroll strategy defaults to ``ScrollItemPattern (10017).ScrollIntoView()``
+  (Gate 0.5 verified: Layer 1/2 ``ScrollPattern=0%``, ``ScrollItemPattern=100%``).
 - Action dispatch strictly prefers UIA3 ``LegacyIAccessiblePattern (10018)`` with
   ``InvokePattern (10000)`` fallback (zero UIA2 / zero oleacc).
 - Screenshot capture defaults to ``PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT=2)``
   with mandatory in-memory blank/flat-frame health assertions (fail-closed to ``review``).
-- Post-login business selectors live in the pluggable ``ELECTRON_SELECTORS`` table for
-  Gate 0.5 drop-in replacement, plus read-only pre-flight ``self_check()``.
 """
 from __future__ import annotations
 
+from collections import deque
 import copy
 import ctypes
 from ctypes import wintypes
@@ -54,102 +64,245 @@ AXTREE_TIMEOUT_SECONDS = 2.0
 PAT_INVOKE = 10000
 PAT_VALUE = 10002
 PAT_SCROLL = 10004
+PAT_SELECTION_ITEM = 10010
 PAT_TEXT = 10014
+PAT_SCROLL_ITEM = 10017
 PAT_LEGACY = 10018
 
+CT_BUTTON = 50000
+CT_EDIT = 50004
+CT_HYPERLINK = 50005
+CT_IMAGE = 50006
+CT_LIST_ITEM = 50007
+CT_LIST = 50008
+CT_TEXT = 50020
+CT_GROUP = 50026
 CT_DOCUMENT = 50030
+CT_WINDOW = 50032
 SCOPE_DESCENDANTS = 4
+
+CONTROL_TYPE_NAMES: dict[int, str] = {
+    CT_BUTTON: "Button",
+    CT_EDIT: "Edit",
+    CT_HYPERLINK: "Hyperlink",
+    CT_IMAGE: "Image",
+    CT_LIST_ITEM: "ListItem",
+    CT_LIST: "List",
+    CT_TEXT: "Text",
+    CT_GROUP: "Group",
+    CT_DOCUMENT: "Document",
+    CT_WINDOW: "Window",
+}
 
 PW_RENDERFULLCONTENT = 2
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
 MONITOR_DEFAULTTONEAREST = 2
+MONITORINFOF_PRIMARY = 1
 MDT_EFFECTIVE_DPI = 0
 BI_RGB = 0
 DIB_RGB_COLORS = 0
+SW_RESTORE = 9
+SW_SHOW = 5
+SWP_SHOWWINDOW = 0x0040
 
-# Frame health thresholds locked by Gate 0
+# Frame health thresholds locked by Gate 0 / Gate 0.5
 MIN_NONZERO_PIXEL_RATIO = 0.01
 MIN_LUMA_VARIANCE = 2.0
 MIN_UNIQUE_LUMA_BUCKETS = 3  # fail-closed when <= 2
 
-# Document URL classification patterns
+# Gate 0.5 three-layer Document URL classification patterns
 LOGIN_ROUTE_RE = re.compile(r"#/login(?:[/?]|$)", re.I)
 WORKBENCH_SHELL_RE = re.compile(r"#/main/webview(?:[/?]|$)", re.I)
+BOSS_CLIENT_HOST_URL_RE = re.compile(r"^https://www\.zhipin\.com/web/client(?:/|$)", re.I)
 BOSS_BUSINESS_URL_RE = re.compile(r"^https://www\.zhipin\.com(?:/|$)", re.I)
-BOSS_RECOMMEND_URL_RE = re.compile(
-    r"^https://www\.zhipin\.com/web/(?:chat/recommend|frame/(?:recommend|c-resume)/)", re.I
+BOSS_RECOMMEND_HOST_URL_RE = re.compile(
+    r"^https://www\.zhipin\.com/web/(?:client|chat)/recommend(?:[/?#]|$)", re.I
 )
-BOSS_CHAT_URL_RE = re.compile(r"^https://www\.zhipin\.com/web/chat/index(?:[/?#]|$)", re.I)
+BOSS_RECOMMEND_FRAME_URL_RE = re.compile(
+    r"^https://www\.zhipin\.com/web/frame/recommend(?:/|[?#]|$)", re.I
+)
+BOSS_RESUME_URL_RE = re.compile(
+    r"^https://www\.zhipin\.com/web/frame/c-resume(?:/|[?#]|$)", re.I
+)
+BOSS_RECOMMEND_URL_RE = re.compile(
+    r"^https://www\.zhipin\.com/web/(?:(?:client|chat)/recommend(?:[/?#]|$)|frame/(?:recommend|c-resume)(?:/|[?#]|$))",
+    re.I,
+)
+BOSS_CHAT_URL_RE = re.compile(
+    r"^https://www\.zhipin\.com/web/(?:client|chat)/index(?:[/?#]|$)", re.I
+)
 
-# Pluggable post-login business selector registry (ready for Gate 0.5 replacement)
+CLIENT_MODULE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("recommend", BOSS_RECOMMEND_HOST_URL_RE),
+    ("chat", BOSS_CHAT_URL_RE),
+    ("jobs", re.compile(r"^https://www\.zhipin\.com/web/client/job/list(?:[/?#]|$)", re.I)),
+    ("interaction", re.compile(r"^https://www\.zhipin\.com/web/client/interaction(?:[/?#]|$)", re.I)),
+    ("mall", re.compile(r"^https://www\.zhipin\.com/web/client/business/mall(?:[/?#]|$)", re.I)),
+    ("data", re.compile(r"^https://www\.zhipin\.com/web/client/data-recruit(?:[/?#]|$)", re.I)),
+    ("interview", re.compile(r"^https://www\.zhipin\.com/web/client/report/interview(?:[/?#]|$)", re.I)),
+)
+
+GREETING_BUTTON_NAMES: tuple[str, ...] = ("打招呼", "继续沟通", "继续打招呼", "立即沟通")
+
+# Gate 0.5 verified post-login semantic selector registry (zero CurrentClassName dependency)
 ELECTRON_SELECTORS: dict[str, Any] = {
-    "schema_version": "gate0.5-placeholder/v1",
-    "provider_mode": "msaa_proxy_or_native_uia",
-    "verified_post_login": False,
+    "schema_version": "gate0.5-verified-recommend/v2",
+    "provider_mode": "msaa_proxy_semantic_raw_view",
+    "verified_post_login": True,
+    "verified_views": ["workbench_shell", "left_nav", "recommend_list", "recommend_header"],
+    "pending_views": ["resume_overlay", "coworker_tab", "chat_index", "login_notice_modal"],
+    "scroll_strategy": "scroll_item_into_view_first",
     "documents": {
         "login_route": r"#/login(?:[/?]|$)",
         "workbench_shell_route": r"#/main/webview(?:[/?]|$)",
-        "recommendation_url": r"^https://www\.zhipin\.com/web/(?:chat/recommend|frame/recommend/)",
+        "client_host_url": r"^https://www\.zhipin\.com/web/client(?:/|$)",
+        "recommendation_url": (
+            r"^https://www\.zhipin\.com/web/(?:client|chat)/recommend(?:[/?#]|$)"
+            r"|^https://www\.zhipin\.com/web/frame/recommend/"
+        ),
+        "recommend_frame_url": r"^https://www\.zhipin\.com/web/frame/recommend(?:/|[?#]|$)",
         "resume_url": r"^https://www\.zhipin\.com/web/frame/c-resume/",
-        "chat_url": r"^https://www\.zhipin\.com/web/chat/index",
+        "chat_url": r"^https://www\.zhipin\.com/web/(?:client|chat)/index(?:[/?#]|$)",
     },
     "controls": {
+        "nav_chat": {
+            "layer": "client_host",
+            "control_types": ["Hyperlink"],
+            "names": ["消息", "沟通"],
+            "url_pattern": r"^https://www\.zhipin\.com/web/client/index(?:[/?#]|$)",
+            "class_names": [],
+        },
+        "nav_recommend": {
+            "layer": "client_host",
+            "control_types": ["Hyperlink"],
+            "names": ["推荐", "推荐牛人"],
+            "class_names": [],
+        },
+        "nav_search": {
+            "layer": "client_host",
+            "ancestor_automation_id": "menu-geeksearch",
+            "control_types": ["Hyperlink"],
+            "names": ["搜索", "搜索牛人"],
+            "class_names": [],
+        },
+        "nav_jobs": {
+            "layer": "client_host",
+            "control_types": ["Hyperlink"],
+            "names": ["职位", "职位管理"],
+            "url_pattern": r"^https://www\.zhipin\.com/web/client/job/list(?:[/?#]|$)",
+            "class_names": [],
+        },
+        "recommend_header": {
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "automation_ids": ["headerWrap"],
+            "control_types": ["Group"],
+            "class_names": [],
+        },
+        "job_selector": {
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "parent_automation_id": "headerWrap",
+            "control_types": ["Group"],
+            "min_width": 300,
+            "requires_legacy_action": "点击",
+            "label_child_type": "Text",
+            "class_names": [],
+        },
+        "filter_button": {
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "parent_automation_id": "headerWrap",
+            "control_types": ["Group"],
+            "requires_legacy_action": "点击",
+            "descendant_text_names": ["筛选"],
+            "class_names": [],
+        },
+        "recommendation_list_container": {
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "automation_ids": ["recommend-list"],
+            "control_types": ["Group"],
+            "child_list_type": "List",
+            "class_names": [],
+        },
         "recommendation_card": {
-            "class_names": ["card-item", "candidate-card-wrap"],
-            "control_types": ["ListItem", "Group"],
-            "semantic_hints": [],
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "container_automation_id": "recommend-list",
+            "row_control_type": "ListItem",
+            "card_control_type": "Group",
+            "grid_columns_aware": True,
+            "required_descendant_types": ["Image", "Button"],
+            "required_button_names": list(GREETING_BUTTON_NAMES),
+            "class_names": [],
         },
         "card_has_viewed": {
-            "class_names": ["has-viewed"],
+            "strategy": "local_ledger_fingerprint",
             "semantic_hints": ["已查看"],
-        },
-        "resume_dialog": {
-            "class_names": ["lib-standard-resume", "boss-layer__lock-scroll"],
-            "control_types": ["Document", "Group"],
+            "class_names": [],
         },
         "greeting_button": {
-            "class_names": ["resumeGreet"],
             "control_types": ["Button"],
-            "names": ["打招呼", "继续沟通", "继续打招呼"],
+            "names": list(GREETING_BUTTON_NAMES),
+            "legacy_default_actions": ["按"],
+            "class_names": [],
+        },
+        # Pending Gate 0.5 subviews (electronic resume overlay, coworker tab, chat page, login notice modal)
+        "resume_dialog": {
+            "control_types": ["Document", "Group"],
+            "class_names": [],
+            "pending_gate05_subview": True,
         },
         "next_candidate_button": {
-            "class_names": ["turn-btn next", "turn-btn"],
             "control_types": ["Button"],
             "names": ["下一位"],
+            "class_names": [],
+            "pending_gate05_subview": True,
         },
         "close_resume_button": {
-            "class_names": ["close-btn", "boss-popup__close"],
             "control_types": ["Button"],
             "names": ["关闭"],
+            "class_names": [],
+            "pending_gate05_subview": True,
         },
         "coworker_tab": {
-            "control_types": ["TabItem", "Text", "Button"],
+            "control_types": ["TabItem", "Text", "Button", "ListItem"],
             "names": ["同事沟通进度"],
+            "class_names": [],
+            "pending_gate05_subview": True,
         },
         "chat_list_container": {
-            "class_names": ["user-list b-scroll-stable", "user-list"],
             "control_types": ["List", "Group"],
+            "class_names": [],
+            "pending_gate05_subview": True,
         },
         "chat_conversation_item": {
-            "class_names": ["geek-item-wrap"],
             "control_types": ["ListItem", "Group"],
+            "class_names": [],
+            "pending_gate05_subview": True,
         },
         "chat_message_item": {
-            "class_names": ["message-item", "message-card-wrap"],
             "control_types": ["ListItem", "Group"],
+            "class_names": [],
+            "pending_gate05_subview": True,
         },
         "chat_editor": {
-            "class_names": ["boss-chat-editor-input"],
             "control_types": ["Edit"],
+            "class_names": [],
+            "pending_gate05_subview": True,
         },
         "chat_send_button": {
-            "class_names": ["submit"],
             "control_types": ["Button"],
             "names": ["发送", "submit"],
+            "class_names": [],
+            "pending_gate05_subview": True,
         },
         "login_notice_confirm": {
             "control_types": ["Button"],
             "names": ["确定", "确认", "OK"],
+            "class_names": [],
+            "pending_gate05_subview": True,
         },
     },
 }
@@ -194,6 +347,8 @@ class WindowInfo:
     rect: tuple[int, int, int, int] = (0, 0, 0, 0)
     dwm_rect: tuple[int, int, int, int] | None = None
     monitor_work: tuple[int, int, int, int] | None = None
+    is_on_primary_monitor: bool = True
+    monitor_device: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -214,6 +369,8 @@ class WindowInfo:
             "rect": list(self.rect),
             "dwm_rect": list(self.dwm_rect) if self.dwm_rect else None,
             "monitor_work": list(self.monitor_work) if self.monitor_work else None,
+            "is_on_primary_monitor": bool(self.is_on_primary_monitor),
+            "monitor_device": self.monitor_device,
         }
 
 
@@ -227,6 +384,8 @@ class DocumentInfo:
     provider_description: str = ""
     child_class_populated_ratio: float | None = None
     element: Any = None
+    name: str = ""
+    automation_id: str = ""
 
     def sanitized_url(self) -> str:
         raw = self.url or ""
@@ -251,9 +410,61 @@ class DocumentInfo:
             "url": self.sanitized_url(),
             "source_hwnd": self.source_hwnd,
             "class_name": self.class_name,
+            "name": self.name,
+            "automation_id": self.automation_id,
             "is_offscreen": self.is_offscreen,
             "provider_description": self.provider_description,
             "child_class_populated_ratio": self.child_class_populated_ratio,
+        }
+
+
+@dataclass
+class DocumentLayers:
+    """Gate 0.5 three-layer Document topology for BOSS Electron workbench."""
+
+    shell: DocumentInfo | None = None
+    client_host: DocumentInfo | None = None
+    recommend_frame: DocumentInfo | None = None
+    resume_frame: DocumentInfo | None = None
+    other_frames: list[DocumentInfo] = field(default_factory=list)
+    active_module: str = "unknown"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "layer0_shell": self.shell.to_dict() if self.shell else None,
+            "layer1_client_host": self.client_host.to_dict() if self.client_host else None,
+            "layer2_recommend_frame": self.recommend_frame.to_dict() if self.recommend_frame else None,
+            "layer2_resume_frame": self.resume_frame.to_dict() if self.resume_frame else None,
+            "other_frames": [d.to_dict() for d in self.other_frames],
+            "active_module": self.active_module,
+        }
+
+
+@dataclass
+class RecommendCard:
+    """Single candidate card parsed via RawViewWalker from a 2-column (or 1-column) ListItem row."""
+
+    row_index: int
+    card_index: int
+    element: Any
+    action_button: Any
+    action_name: str
+    greeted: bool
+    is_offscreen: bool
+    bounds: dict[str, int]
+    texts: list[str]
+    scroll_item_supported: bool = False
+
+    def to_summary(self) -> dict[str, Any]:
+        return {
+            "row_index": self.row_index,
+            "card_index": self.card_index,
+            "action_name": self.action_name,
+            "greeted": self.greeted,
+            "is_offscreen": self.is_offscreen,
+            "bounds": dict(self.bounds),
+            "text_count": len(self.texts),
+            "scroll_item_supported": self.scroll_item_supported,
         }
 
 
@@ -410,6 +621,473 @@ def dispatch_uia3_action(element: Any) -> dict[str, Any]:
     raise BossElectronError(f"uia3_no_supported_action_pattern:legacy={legacy_err}")
 
 
+def scroll_element_into_view(
+    element: Any,
+    *,
+    fallback_scroller: Any = None,
+) -> dict[str, Any]:
+    """Scroll an element into view via Gate 0.5 ScrollItemPattern (10017) first.
+
+    Gate 0.5 verified that Layer 1/2 BOSS Electron nodes report 0% ScrollPattern
+    support and 100% ScrollItemPattern support. ScrollPattern is retained only
+    as an explicit opt-in fallback when ``fallback_scroller`` is supplied.
+    """
+    if element is None:
+        raise BossElectronError("uia3_scroll_target_none")
+
+    scroll_item_err = None
+    try:
+        pat = element.GetCurrentPattern(PAT_SCROLL_ITEM)
+        if pat is not None:
+            if hasattr(pat, "ScrollIntoView"):
+                pat.ScrollIntoView()
+            else:
+                import comtypes.gen.UIAutomationClient as U
+
+                pat.QueryInterface(U.IUIAutomationScrollItemPattern).ScrollIntoView()
+            return {
+                "ok": True,
+                "pattern": "ScrollItemPattern",
+                "pattern_id": PAT_SCROLL_ITEM,
+            }
+    except Exception as exc:
+        scroll_item_err = str(exc)
+
+    if fallback_scroller is not None:
+        try:
+            pat = fallback_scroller.GetCurrentPattern(PAT_SCROLL)
+            if pat is not None:
+                if hasattr(pat, "Scroll"):
+                    pat.Scroll(2, 4)  # ScrollAmount_NoAmount, ScrollAmount_LargeIncrement
+                else:
+                    import comtypes.gen.UIAutomationClient as U
+
+                    pat.QueryInterface(U.IUIAutomationScrollPattern).Scroll(2, 4)
+                return {
+                    "ok": True,
+                    "pattern": "ScrollPattern",
+                    "pattern_id": PAT_SCROLL,
+                    "scroll_item_fallback_reason": scroll_item_err,
+                }
+        except Exception as exc:
+            raise BossElectronError(
+                f"uia3_scroll_failed:scroll_item={scroll_item_err};scroll={exc}"
+            ) from None
+
+    raise BossElectronError(f"uia3_scroll_item_unavailable:{scroll_item_err}")
+
+
+# ------------------------------------------------------------------ Gate 0.5 Three-Layer & RawViewWalker Semantics
+
+def classify_document_layers(docs: list[DocumentInfo]) -> DocumentLayers:
+    """Classify discovered UIA3 Documents into Gate 0.5 Layer 0 / Layer 1 / Layer 2."""
+    layers = DocumentLayers()
+    for doc in docs:
+        url = doc.url or ""
+        if WORKBENCH_SHELL_RE.search(url) or LOGIN_ROUTE_RE.search(url):
+            if layers.shell is None or WORKBENCH_SHELL_RE.search(url):
+                layers.shell = doc
+            continue
+        if BOSS_RESUME_URL_RE.match(url):
+            layers.resume_frame = doc
+            continue
+        if BOSS_RECOMMEND_FRAME_URL_RE.match(url):
+            layers.recommend_frame = doc
+            continue
+        if (
+            BOSS_CLIENT_HOST_URL_RE.match(url)
+            or BOSS_RECOMMEND_HOST_URL_RE.match(url)
+            or BOSS_CHAT_URL_RE.match(url)
+        ):
+            layers.client_host = doc
+            continue
+        if BOSS_BUSINESS_URL_RE.match(url):
+            layers.other_frames.append(doc)
+
+    # Determine active business module from Layer 1 client_host (or Layer 2 fallback)
+    if layers.client_host is not None:
+        host_url = layers.client_host.url or ""
+        matched = "other"
+        for mod_name, pattern in CLIENT_MODULE_PATTERNS:
+            if pattern.match(host_url):
+                matched = mod_name
+                break
+        layers.active_module = matched
+    elif layers.recommend_frame is not None:
+        layers.active_module = "recommend"
+    elif layers.shell is not None and LOGIN_ROUTE_RE.search(layers.shell.url or ""):
+        layers.active_module = "login"
+    return layers
+
+
+def _is_live_element(element: Any) -> bool:
+    """Safe null-check for both Python mocks and comtypes UIA COM pointers."""
+    if element is None:
+        return False
+    try:
+        return bool(element)
+    except Exception:
+        return True
+
+
+def _element_prop(element: Any, attr: str, default: Any = None) -> Any:
+    try:
+        val = getattr(element, attr)
+        return default if val is None else val
+    except Exception:
+        return default
+
+
+def _element_control_type(element: Any) -> int:
+    raw = _element_prop(element, "CurrentControlType", 0)
+    if isinstance(raw, str):
+        for ct_id, ct_name in CONTROL_TYPE_NAMES.items():
+            if ct_name.lower() == raw.lower():
+                return ct_id
+        return 0
+    try:
+        return int(raw)
+    except Exception:
+        return 0
+
+
+def _element_name(element: Any) -> str:
+    return str(_element_prop(element, "CurrentName", "") or "")
+
+
+def _element_automation_id(element: Any) -> str:
+    return str(_element_prop(element, "CurrentAutomationId", "") or "")
+
+
+def _element_is_offscreen(element: Any) -> bool:
+    return bool(_element_prop(element, "CurrentIsOffscreen", False))
+
+
+def _element_bounds(element: Any) -> dict[str, int]:
+    rect = _element_prop(element, "CurrentBoundingRectangle", None)
+    if rect is None:
+        return {"x": 0, "y": 0, "width": 0, "height": 0}
+    if isinstance(rect, dict):
+        return {
+            "x": int(rect.get("x", rect.get("left", 0))),
+            "y": int(rect.get("y", rect.get("top", 0))),
+            "width": int(rect.get("width", max(0, int(rect.get("right", 0)) - int(rect.get("left", 0))))),
+            "height": int(rect.get("height", max(0, int(rect.get("bottom", 0)) - int(rect.get("top", 0))))),
+        }
+    left = int(getattr(rect, "left", 0))
+    top = int(getattr(rect, "top", 0))
+    right = int(getattr(rect, "right", left))
+    bottom = int(getattr(rect, "bottom", top))
+    return {"x": left, "y": top, "width": max(0, right - left), "height": max(0, bottom - top)}
+
+
+def _element_legacy_default_action(element: Any) -> str:
+    try:
+        pat = element.GetCurrentPattern(PAT_LEGACY)
+        if pat is None:
+            return ""
+        if hasattr(pat, "CurrentDefaultAction"):
+            return str(pat.CurrentDefaultAction or "")
+        import comtypes.gen.UIAutomationClient as U
+
+        legacy = pat.QueryInterface(U.IUIAutomationLegacyIAccessiblePattern)
+        return str(legacy.CurrentDefaultAction or "")
+    except Exception:
+        return ""
+
+
+def _element_value(element: Any) -> str:
+    try:
+        pat = element.GetCurrentPattern(PAT_VALUE)
+        if pat is not None:
+            if hasattr(pat, "CurrentValue"):
+                return str(pat.CurrentValue or "")
+            import comtypes.gen.UIAutomationClient as U
+
+            vp = pat.QueryInterface(U.IUIAutomationValuePattern)
+            return str(vp.CurrentValue or "")
+    except Exception:
+        pass
+    try:
+        val = element.GetCurrentPropertyValue(30045)
+        if isinstance(val, str):
+            return val
+    except Exception:
+        pass
+    return ""
+
+
+def _supports_scroll_item(element: Any) -> bool:
+    try:
+        pat = element.GetCurrentPattern(PAT_SCROLL_ITEM)
+        return pat is not None
+    except Exception:
+        return False
+
+
+def iter_raw_children(element: Any, walker: Any = None) -> list[Any]:
+    """Iterate direct children via UIA3 RawViewWalker (zero CSS ClassName reliance).
+
+    Handles the comtypes empty-COM-pointer quirk via ``_is_live_element()``.
+    When ``walker`` is None (e.g. offline mock trees), falls back to inspecting
+    ``element.raw_children`` or ``element.children``.
+    """
+    if not _is_live_element(element):
+        return []
+    if walker is not None:
+        out: list[Any] = []
+        try:
+            child = walker.GetFirstChildElement(element)
+        except Exception:
+            return out
+        guard = 0
+        while _is_live_element(child) and guard < 2000:
+            out.append(child)
+            guard += 1
+            try:
+                child = walker.GetNextSiblingElement(child)
+            except Exception:
+                break
+        return out
+    for attr in ("raw_children", "children"):
+        kids = getattr(element, attr, None)
+        if kids is not None:
+            return [c for c in kids if _is_live_element(c)]
+    return []
+
+
+def iter_raw_descendants(root: Any, *, walker: Any = None, max_nodes: int = 4000) -> list[Any]:
+    """Breadth-first RawView traversal under ``root`` (excluding ``root`` itself)."""
+    if not _is_live_element(root):
+        return []
+    result: list[Any] = []
+    q: deque[Any] = deque(iter_raw_children(root, walker))
+    while q and len(result) < max_nodes:
+        node = q.popleft()
+        result.append(node)
+        for child in iter_raw_children(node, walker):
+            q.append(child)
+    return result
+
+
+def find_element_by_automation_id(
+    root: Any,
+    automation_id: str,
+    *,
+    walker: Any = None,
+    control_types: tuple[int, ...] | None = None,
+    max_nodes: int = 4000,
+) -> Any | None:
+    """Locate a node by stable HTML ``id`` exposed via RawView ``CurrentAutomationId``."""
+    if not _is_live_element(root) or not automation_id:
+        return None
+    q: deque[Any] = deque([root])
+    visited = 0
+    while q and visited < max_nodes:
+        node = q.popleft()
+        visited += 1
+        if _element_automation_id(node) == automation_id:
+            if control_types is None or _element_control_type(node) in control_types:
+                return node
+        for child in iter_raw_children(node, walker):
+            q.append(child)
+    return None
+
+
+def extract_recommend_cards(
+    recommend_doc_element: Any,
+    *,
+    walker: Any = None,
+    greeting_names: tuple[str, ...] = GREETING_BUTTON_NAMES,
+) -> list[RecommendCard]:
+    """Extract candidate cards from Layer 2 ``recommend-list`` using Gate 0.5 RawView rules.
+
+    Contract locked in Gate 0.5:
+    - Anchor on ``Group(AutomationId="recommend-list")`` -> direct child ``List``
+    - Iterate each direct child ``ListItem`` (row)
+    - Drill into each direct child ``Group`` of ``ListItem`` (handles 2-column grid where
+      1 ``ListItem`` contains 2 side-by-side candidate ``Group`` cards)
+    - Keep only real candidate cards containing both a descendant ``Image`` and a
+      descendant ``Button`` whose ``CurrentName`` is in ``greeting_names`` (automatically
+      filters ad/guide rows and empty right-hand grid slots without CSS ClassName).
+    """
+    container = find_element_by_automation_id(
+        recommend_doc_element,
+        "recommend-list",
+        walker=walker,
+        control_types=(CT_GROUP,),
+    )
+    if not _is_live_element(container):
+        return []
+
+    list_node = None
+    for child in iter_raw_children(container, walker):
+        if _element_control_type(child) == CT_LIST:
+            list_node = child
+            break
+    if not _is_live_element(list_node):
+        return []
+
+    allowed_names = set(greeting_names)
+    cards: list[RecommendCard] = []
+    row_index = 0
+    for row in iter_raw_children(list_node, walker):
+        if _element_control_type(row) != CT_LIST_ITEM:
+            continue
+        direct_groups = [c for c in iter_raw_children(row, walker) if _element_control_type(c) == CT_GROUP]
+        candidate_groups = direct_groups if direct_groups else [row]
+        for card_index, group in enumerate(candidate_groups):
+            has_image = False
+            action_btn = None
+            action_name = ""
+            texts: list[str] = []
+            for desc in iter_raw_descendants(group, walker=walker, max_nodes=200):
+                ct = _element_control_type(desc)
+                if ct == CT_IMAGE:
+                    has_image = True
+                elif ct == CT_BUTTON:
+                    name = _element_name(desc).strip()
+                    if name in allowed_names and action_btn is None:
+                        action_btn = desc
+                        action_name = name
+                elif ct == CT_TEXT:
+                    txt = _element_name(desc).strip()
+                    if txt:
+                        texts.append(txt)
+            if has_image and action_btn is not None:
+                cards.append(
+                    RecommendCard(
+                        row_index=row_index,
+                        card_index=card_index,
+                        element=group,
+                        action_button=action_btn,
+                        action_name=action_name,
+                        greeted=action_name != "打招呼",
+                        is_offscreen=_element_is_offscreen(group) or _element_is_offscreen(row),
+                        bounds=_element_bounds(group),
+                        texts=texts,
+                        scroll_item_supported=_supports_scroll_item(group) or _supports_scroll_item(row),
+                    )
+                )
+        row_index += 1
+    return cards
+
+
+def extract_recommend_header(
+    recommend_doc_element: Any,
+    *,
+    walker: Any = None,
+) -> dict[str, Any]:
+    """Extract sub-tabs, current job selector, and filter button from ``headerWrap``."""
+    header = find_element_by_automation_id(
+        recommend_doc_element,
+        "headerWrap",
+        walker=walker,
+        control_types=(CT_GROUP,),
+    )
+    if not _is_live_element(header):
+        return {
+            "found": False,
+            "header_element": None,
+            "sub_tabs": [],
+            "job_selector": None,
+            "current_job_title": "",
+            "filter_button": None,
+        }
+
+    sub_tabs: list[dict[str, Any]] = []
+    job_selector = None
+    job_selector_width = 0
+    current_job_title = ""
+    filter_button = None
+
+    for desc in iter_raw_descendants(header, walker=walker, max_nodes=300):
+        ct = _element_control_type(desc)
+        if ct == CT_LIST and not sub_tabs:
+            for item in iter_raw_children(desc, walker):
+                if _element_control_type(item) == CT_LIST_ITEM:
+                    label = _element_name(item).strip()
+                    if not label:
+                        txts = [
+                            _element_name(n).strip()
+                            for n in iter_raw_descendants(item, walker=walker, max_nodes=20)
+                            if _element_control_type(n) == CT_TEXT and _element_name(n).strip()
+                        ]
+                        label = "".join(txts)
+                    sub_tabs.append({"name": label, "element": item})
+        elif ct == CT_GROUP:
+            b = _element_bounds(desc)
+            action = _element_legacy_default_action(desc)
+            if action == "点击":
+                child_texts = [
+                    _element_name(n).strip()
+                    for n in iter_raw_descendants(desc, walker=walker, max_nodes=30)
+                    if _element_control_type(n) == CT_TEXT and _element_name(n).strip()
+                ]
+                if "筛选" in child_texts and filter_button is None:
+                    filter_button = desc
+                if b["width"] > 300 and b["width"] > job_selector_width and child_texts:
+                    job_selector = desc
+                    job_selector_width = b["width"]
+                    current_job_title = max(child_texts, key=len)
+
+    return {
+        "found": True,
+        "header_element": header,
+        "sub_tabs": sub_tabs,
+        "job_selector": job_selector,
+        "current_job_title": current_job_title,
+        "filter_button": filter_button,
+    }
+
+
+def extract_left_nav(
+    client_host_doc_element: Any,
+    *,
+    walker: Any = None,
+) -> dict[str, Any]:
+    """Locate verified Layer 1 left navigation controls (zero CSS ClassName)."""
+    nav: dict[str, Any] = {
+        "nav_chat": None,
+        "nav_recommend": None,
+        "nav_search": None,
+        "nav_jobs": None,
+    }
+    if not _is_live_element(client_host_doc_element):
+        return nav
+
+    search_list = find_element_by_automation_id(
+        client_host_doc_element,
+        "menu-geeksearch",
+        walker=walker,
+    )
+    if _is_live_element(search_list):
+        for desc in iter_raw_descendants(search_list, walker=walker, max_nodes=30):
+            if _element_control_type(desc) == CT_HYPERLINK:
+                nav["nav_search"] = desc
+                break
+
+    for desc in iter_raw_descendants(client_host_doc_element, walker=walker, max_nodes=400):
+        if _element_control_type(desc) != CT_HYPERLINK:
+            continue
+        name = _element_name(desc).strip()
+        href = _element_value(desc).strip()
+        if nav["nav_chat"] is None and (BOSS_CHAT_URL_RE.match(href) or name in ("消息", "沟通")):
+            nav["nav_chat"] = desc
+        elif nav["nav_recommend"] is None and (
+            BOSS_RECOMMEND_HOST_URL_RE.match(href) or name in ("推荐", "推荐牛人")
+        ):
+            nav["nav_recommend"] = desc
+        elif nav["nav_jobs"] is None and (
+            "/web/client/job/list" in href.lower() or name in ("职位", "职位管理")
+        ):
+            nav["nav_jobs"] = desc
+        elif nav["nav_search"] is None and name in ("搜索", "搜索牛人"):
+            nav["nav_search"] = desc
+
+    return nav
+
+
 # ------------------------------------------------------------------ Platform Backend Protocol
 
 class PlatformBackend(Protocol):
@@ -530,12 +1208,13 @@ class Win32BossBackend:
                 ("bottom", wintypes.LONG),
             ]
 
-        class MONITORINFO(ctypes.Structure):
+        class MONITORINFOEXW(ctypes.Structure):
             _fields_ = [
                 ("cbSize", wintypes.DWORD),
                 ("rcMonitor", RECT),
                 ("rcWork", RECT),
                 ("dwFlags", wintypes.DWORD),
+                ("szDevice", wintypes.WCHAR * 32),
             ]
 
         def _cb(hwnd: int, _lparam: int) -> bool:
@@ -554,12 +1233,16 @@ class Win32BossBackend:
                 hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, ctypes.byref(dwm), ctypes.sizeof(dwm)
             ) == 0
             work_rect = None
+            is_primary = True
+            monitor_device = ""
             hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
             if hmon:
-                mi = MONITORINFO()
-                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                mi = MONITORINFOEXW()
+                mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
                 if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
                     work_rect = (int(mi.rcWork.left), int(mi.rcWork.top), int(mi.rcWork.right), int(mi.rcWork.bottom))
+                    is_primary = bool(mi.dwFlags & MONITORINFOF_PRIMARY)
+                    monitor_device = str(mi.szDevice or "")
             dpi = int(user32.GetDpiForWindow(hwnd) or 96)
             result.append(
                 WindowInfo(
@@ -577,6 +1260,8 @@ class Win32BossBackend:
                     rect=(int(wr.left), int(wr.top), int(wr.right), int(wr.bottom)),
                     dwm_rect=(int(dwm.left), int(dwm.top), int(dwm.right), int(dwm.bottom)) if dwm_ok else None,
                     monitor_work=work_rect,
+                    is_on_primary_monitor=is_primary,
+                    monitor_device=monitor_device,
                 )
             )
             return True
@@ -656,6 +1341,16 @@ class Win32BossBackend:
                 provider = str(node.GetCurrentPropertyValue(30107) or "")
             except Exception:
                 pass
+            doc_name = ""
+            try:
+                doc_name = str(node.CurrentName or "")
+            except Exception:
+                pass
+            doc_auto_id = ""
+            try:
+                doc_auto_id = str(node.CurrentAutomationId or "")
+            except Exception:
+                pass
             docs.append(
                 DocumentInfo(
                     runtime_id=rid,
@@ -665,9 +1360,101 @@ class Win32BossBackend:
                     is_offscreen=offscreen,
                     provider_description=provider,
                     element=node,
+                    name=doc_name,
+                    automation_id=doc_auto_id,
                 )
             )
         return docs
+
+    def get_raw_view_walker(self) -> Any | None:
+        if os.name != "nt":
+            return None
+        return self._get_uia().RawViewWalker
+
+    def recall_window_to_primary(self, hwnd: int) -> dict[str, Any]:
+        """Move BOSS window onto primary monitor work area, restore if iconic, and bring forward."""
+        if os.name != "nt":
+            raise BossElectronError("recall_requires_windows")
+        self._enable_dpi()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", wintypes.LONG),
+                ("top", wintypes.LONG),
+                ("right", wintypes.LONG),
+                ("bottom", wintypes.LONG),
+            ]
+
+        class MONITORINFOEXW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", RECT),
+                ("rcWork", RECT),
+                ("dwFlags", wintypes.DWORD),
+                ("szDevice", wintypes.WCHAR * 32),
+            ]
+
+        cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HANDLE, wintypes.HDC, ctypes.POINTER(RECT), wintypes.LPARAM)
+        primary_work: tuple[int, int, int, int] | None = None
+        primary_device = ""
+
+        def _mon_cb(hmon: int, _hdc: int, _lprect: Any, _data: int) -> bool:
+            nonlocal primary_work, primary_device
+            mi = MONITORINFOEXW()
+            mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)) and (mi.dwFlags & MONITORINFOF_PRIMARY):
+                primary_work = (
+                    int(mi.rcWork.left),
+                    int(mi.rcWork.top),
+                    int(mi.rcWork.right),
+                    int(mi.rcWork.bottom),
+                )
+                primary_device = str(mi.szDevice or "")
+                return False
+            return True
+
+        cb = cb_type(_mon_cb)
+        user32.EnumDisplayMonitors(None, None, cb, 0)
+
+        hmon_cur = user32.MonitorFromWindow(int(hwnd), MONITOR_DEFAULTTONEAREST)
+        was_on_secondary = False
+        if hmon_cur:
+            mi_cur = MONITORINFOEXW()
+            mi_cur.cbSize = ctypes.sizeof(MONITORINFOEXW)
+            if user32.GetMonitorInfoW(hmon_cur, ctypes.byref(mi_cur)):
+                was_on_secondary = not bool(mi_cur.dwFlags & MONITORINFOF_PRIMARY)
+
+        if user32.IsIconic(int(hwnd)):
+            user32.ShowWindow(int(hwnd), SW_RESTORE)
+        else:
+            user32.ShowWindow(int(hwnd), SW_SHOW)
+
+        moved = False
+        if was_on_secondary and primary_work is not None:
+            left, top, right, bottom = primary_work
+            user32.SetWindowPos(
+                int(hwnd),
+                None,
+                left,
+                top,
+                max(MIN_MAIN_WINDOW_WIDTH, right - left),
+                max(MIN_MAIN_WINDOW_HEIGHT, bottom - top),
+                SWP_SHOWWINDOW,
+            )
+            moved = True
+
+        user32.BringWindowToTop(int(hwnd))
+        fg_ok = bool(user32.SetForegroundWindow(int(hwnd)))
+        return {
+            "ok": True,
+            "hwnd": int(hwnd),
+            "was_on_secondary_display": was_on_secondary,
+            "moved_to_primary": moved,
+            "display": "主屏",
+            "device": primary_device,
+            "brought_to_foreground": fg_ok,
+        }
 
     def launch_exe(self, exe_path: Path) -> None:
         if not Path(exe_path).is_file():
@@ -770,6 +1557,8 @@ class BossElectronAdapter:
         self._monotonic = monotonic_fn
         self.bound_window: WindowInfo | None = None
         self.bound_state: str = "not_running"
+        self.bound_documents: list[DocumentInfo] = []
+        self.bound_layers: DocumentLayers = DocumentLayers()
 
     def register_selectors(self, table: dict[str, Any]) -> None:
         """Replace or merge the pluggable selector table (e.g. after Gate 0.5)."""
@@ -867,6 +1656,11 @@ class BossElectronAdapter:
         # Visible window with shell loaded but unknown route defaults conservatively to login_page
         return "login_page"
 
+    @staticmethod
+    def classify_document_layers(docs: list[DocumentInfo]) -> DocumentLayers:
+        """Classify discovered documents into Gate 0.5 Layer 0 / Layer 1 / Layer 2."""
+        return classify_document_layers(docs)
+
     def detect_state(self, *, ax_timeout_s: float = AXTREE_TIMEOUT_SECONDS) -> dict[str, Any]:
         """Detect current BOSS Electron four-state and rebind seamlessly across login -> workbench."""
         procs = self.backend.list_boss_processes()
@@ -876,12 +1670,16 @@ class BossElectronAdapter:
         if not main_procs and not daemon_procs:
             self.bound_window = None
             self.bound_state = "not_running"
+            self.bound_documents = []
+            self.bound_layers = DocumentLayers()
             return {
                 "state": "not_running",
                 "main_process_count": 0,
                 "daemon_process_count": 0,
                 "window": None,
                 "documents": [],
+                "document_layers": self.bound_layers.to_dict(),
+                "active_module": "unknown",
                 "rebound": False,
             }
 
@@ -889,12 +1687,16 @@ class BossElectronAdapter:
         if not eligible:
             self.bound_window = None
             self.bound_state = "tray_hidden"
+            self.bound_documents = []
+            self.bound_layers = DocumentLayers()
             return {
                 "state": "tray_hidden",
                 "main_process_count": len(main_procs),
                 "daemon_process_count": len(daemon_procs),
                 "window": None,
                 "documents": [],
+                "document_layers": self.bound_layers.to_dict(),
+                "active_module": "unknown",
                 "rebound": False,
             }
 
@@ -912,16 +1714,21 @@ class BossElectronAdapter:
                 chosen_win, chosen_docs, chosen_state = win, docs, state
 
         assert chosen_win is not None
+        layers = classify_document_layers(chosen_docs)
         previous_hwnd = self.bound_window.hwnd if self.bound_window else None
         rebound = previous_hwnd is not None and previous_hwnd != chosen_win.hwnd
         self.bound_window = chosen_win
         self.bound_state = chosen_state
+        self.bound_documents = list(chosen_docs)
+        self.bound_layers = layers
         return {
             "state": chosen_state,
             "main_process_count": len(main_procs),
             "daemon_process_count": len(daemon_procs),
             "window": chosen_win.to_dict(),
             "documents": [d.to_dict() for d in chosen_docs],
+            "document_layers": layers.to_dict(),
+            "active_module": layers.active_module,
             "rebound": rebound,
             "previous_hwnd": previous_hwnd,
         }
@@ -973,12 +1780,14 @@ class BossElectronAdapter:
         flags: int = PW_RENDERFULLCONTENT,
     ) -> dict[str, Any]:
         """Capture window via PrintWindow(PW_RENDERFULLCONTENT=2) + Gate 0 anti-black guard."""
-        target_hwnd = int(hwnd or (self.bound_window.hwnd if self.bound_window else 0))
+        target_hwnd = int(hwnd or (self.bound_window.hwnd if getattr(self, "bound_window", None) else 0))
         if not target_hwnd:
             return {
                 "ok": False,
                 "fallback_decision": "review",
                 "reason": "boss_window_not_bound",
+                "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+                "flags": int(flags),
                 "stats": {},
             }
         try:
@@ -988,6 +1797,8 @@ class BossElectronAdapter:
                 "ok": False,
                 "fallback_decision": "review",
                 "reason": f"capture_error:{exc}",
+                "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+                "flags": int(flags),
                 "stats": {},
             }
         stats = compute_luma_stats_from_bgra(bgra, width, height)
@@ -997,6 +1808,8 @@ class BossElectronAdapter:
                 "ok": False,
                 "fallback_decision": "review",
                 "reason": health.reason,
+                "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+                "flags": int(flags),
                 "stats": stats,
                 "bgra": None,
             }
@@ -1004,6 +1817,8 @@ class BossElectronAdapter:
             "ok": True,
             "fallback_decision": None,
             "reason": "ok",
+            "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+            "flags": int(flags),
             "stats": stats,
             "width": width,
             "height": height,
@@ -1014,12 +1829,137 @@ class BossElectronAdapter:
         """Dispatch UIA3 action via LegacyIAccessiblePattern (10018) first -> InvokePattern (10000)."""
         return dispatch_uia3_action(element)
 
+    def scroll_into_view(self, element: Any, *, fallback_scroller: Any = None) -> dict[str, Any]:
+        """Scroll card/element into view via Gate 0.5 default ScrollItemPattern (10017)."""
+        return scroll_element_into_view(element, fallback_scroller=fallback_scroller)
+
+    def _resolve_walker(self, walker: Any = None) -> Any | None:
+        if walker is not None:
+            return walker
+        backend = getattr(self, "backend", None)
+        getter = getattr(backend, "get_raw_view_walker", None)
+        if callable(getter):
+            try:
+                return getter()
+            except Exception:
+                return None
+        return None
+
+    def extract_recommend_cards(
+        self,
+        recommend_doc: DocumentInfo | Any | None = None,
+        *,
+        walker: Any = None,
+    ) -> list[RecommendCard]:
+        """Extract candidate cards from Layer 2 recommend frame via RawViewWalker."""
+        target = recommend_doc
+        if target is None:
+            layers = getattr(self, "bound_layers", None)
+            if layers is not None and layers.recommend_frame is not None:
+                target = layers.recommend_frame
+        root = target.element if isinstance(target, DocumentInfo) else target
+        if root is None:
+            return []
+        sel = (getattr(self, "selectors", None) or ELECTRON_SELECTORS).get("controls", {}).get("recommendation_card", {})
+        names = tuple(sel.get("required_button_names") or GREETING_BUTTON_NAMES)
+        return extract_recommend_cards(root, walker=self._resolve_walker(walker), greeting_names=names)
+
+    def extract_recommend_header(
+        self,
+        recommend_doc: DocumentInfo | Any | None = None,
+        *,
+        walker: Any = None,
+    ) -> dict[str, Any]:
+        """Extract recommend page header controls (job selector, sub-tabs, filter) via RawViewWalker."""
+        target = recommend_doc
+        if target is None:
+            layers = getattr(self, "bound_layers", None)
+            if layers is not None and layers.recommend_frame is not None:
+                target = layers.recommend_frame
+        root = target.element if isinstance(target, DocumentInfo) else target
+        if root is None:
+            return {
+                "found": False,
+                "header_element": None,
+                "sub_tabs": [],
+                "job_selector": None,
+                "current_job_title": "",
+                "filter_button": None,
+            }
+        return extract_recommend_header(root, walker=self._resolve_walker(walker))
+
+    def extract_left_nav(
+        self,
+        client_host_doc: DocumentInfo | Any | None = None,
+        *,
+        walker: Any = None,
+    ) -> dict[str, Any]:
+        """Extract Layer 1 left navigation hyperlinks via semantic/AutomationId locators."""
+        target = client_host_doc
+        if target is None:
+            layers = getattr(self, "bound_layers", None)
+            if layers is not None and layers.client_host is not None:
+                target = layers.client_host
+        root = target.element if isinstance(target, DocumentInfo) else target
+        if root is None:
+            return {"nav_chat": None, "nav_recommend": None, "nav_search": None, "nav_jobs": None}
+        return extract_left_nav(root, walker=self._resolve_walker(walker))
+
+    def is_on_secondary_display(self) -> bool:
+        """Return True if the currently bound BOSS window is located on a non-primary monitor."""
+        win = getattr(self, "bound_window", None)
+        if win is None:
+            return False
+        return not bool(getattr(win, "is_on_primary_monitor", True))
+
+    def recall_to_primary(self, hwnd: int | None = None) -> dict[str, Any]:
+        """Bring BOSS window back onto primary display and foreground for manual verification."""
+        target_hwnd = int(hwnd or (self.bound_window.hwnd if getattr(self, "bound_window", None) else 0))
+        if not target_hwnd:
+            state = self.detect_state(ax_timeout_s=0.2)
+            win = state.get("window")
+            target_hwnd = int(win["hwnd"]) if win and win.get("hwnd") else 0
+        if not target_hwnd:
+            return {
+                "ok": False,
+                "reason": "boss_window_not_found",
+                "recalled": False,
+                "was_on_secondary_display": False,
+                "display": "unknown",
+                "brought_to_foreground": False,
+            }
+        backend = getattr(self, "backend", None)
+        recall_fn = getattr(backend, "recall_window_to_primary", None)
+        if not callable(recall_fn):
+            was_secondary = self.is_on_secondary_display()
+            if getattr(self, "bound_window", None) is not None:
+                self.bound_window.is_on_primary_monitor = True
+                self.bound_window.is_foreground = True
+            return {
+                "ok": True,
+                "hwnd": target_hwnd,
+                "recalled": True,
+                "was_on_secondary_display": was_secondary,
+                "moved_to_primary": was_secondary,
+                "display": "主屏",
+                "brought_to_foreground": True,
+            }
+        res = dict(recall_fn(target_hwnd))
+        res.setdefault("recalled", bool(res.get("ok", True)))
+        if res.get("ok") and getattr(self, "bound_window", None) is not None:
+            self.bound_window.is_on_primary_monitor = True
+            if res.get("brought_to_foreground"):
+                self.bound_window.is_foreground = True
+        return res
+
     def self_check(self, *, include_screenshot: bool = True) -> dict[str, Any]:
         """Read-only pre-flight health check (zero clicks, zero inputs, zero disk writes)."""
         state_info = self.detect_state()
         warnings: list[str] = []
         blocking_issues: list[str] = []
         docs = state_info.get("documents") or []
+        layers_dict = state_info.get("document_layers") or DocumentLayers().to_dict()
+        active_module = state_info.get("active_module") or "unknown"
 
         if state_info["state"] == "not_running":
             blocking_issues.append("boss_client_not_running")
@@ -1034,10 +1974,16 @@ class BossElectronAdapter:
         msaa_proxy_detected = any(
             "msaa proxy" in str(d.get("provider_description") or "").lower() for d in docs
         )
-        if msaa_proxy_detected:
+        provider_mode = str(self.selectors.get("provider_mode") or "")
+        if msaa_proxy_detected and provider_mode != "msaa_proxy_semantic_raw_view":
             warnings.append("uia3_msaa_proxy_active_class_names_may_be_empty")
         if not self.selectors.get("verified_post_login"):
             warnings.append("gate0_5_post_login_selectors_pending_verification")
+
+        pending_views = list(self.selectors.get("pending_views") or [])
+        verified_views = list(self.selectors.get("verified_views") or [])
+        if pending_views:
+            warnings.append("gate0_5_pending_subviews:" + ",".join(pending_views))
 
         screenshot_result: dict[str, Any] | None = None
         if include_screenshot and state_info.get("window"):
@@ -1046,6 +1992,8 @@ class BossElectronAdapter:
                 "ok": cap["ok"],
                 "reason": cap["reason"],
                 "fallback_decision": cap["fallback_decision"],
+                "backend": cap.get("backend"),
+                "flags": cap.get("flags"),
                 "stats": cap["stats"],
             }
             if not cap["ok"]:
@@ -1059,9 +2007,15 @@ class BossElectronAdapter:
             "window": state_info["window"],
             "document_count": len(docs),
             "documents": docs,
+            "document_layers": layers_dict,
+            "active_module": active_module,
             "msaa_proxy_detected": msaa_proxy_detected,
             "selector_schema": self.selectors.get("schema_version"),
+            "selector_provider_mode": provider_mode,
+            "scroll_strategy": self.selectors.get("scroll_strategy"),
             "selectors_verified_post_login": bool(self.selectors.get("verified_post_login")),
+            "verified_views": verified_views,
+            "pending_views": pending_views,
             "screenshot_check": screenshot_result,
             "warnings": warnings,
             "blocking_issues": blocking_issues,

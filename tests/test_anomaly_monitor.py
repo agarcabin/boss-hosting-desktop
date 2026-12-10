@@ -1,0 +1,417 @@
+"""Offline unit tests for engine/anomaly_monitor.py (zero real BOSS UIA actions)."""
+from __future__ import annotations
+
+import argparse
+import contextlib
+from datetime import datetime, timedelta, timezone
+import io
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+ENGINE = ROOT / "engine"
+if str(ENGINE) not in sys.path:
+    sys.path.insert(0, str(ENGINE))
+
+from adapters import boss_electron as be  # noqa: E402
+import anomaly_monitor as am  # noqa: E402
+import ledger  # noqa: E402
+import workflow_runner  # noqa: E402
+
+TEMPLATE = (ENGINE / "templates" / "HR-JOB-TEMPLATE.md").read_text(encoding="utf-8")
+
+
+class _StubCollector:
+    def __init__(self, snapshot: am.BossSignalSnapshot | None = None) -> None:
+        self.snapshot = snapshot or am.BossSignalSnapshot()
+        self.calls = 0
+
+    def collect(self, *, check_screenshot: bool = False, check_selectors: bool = False) -> am.BossSignalSnapshot:
+        self.calls += 1
+        return self.snapshot
+
+
+class _NoActionElement:
+    """Mock UIA node that fails the test immediately if any click/invoke action is attempted."""
+
+    def __init__(self, *, control_type: int, name: str = "", children: list["_NoActionElement"] | None = None):
+        self.CurrentControlType = control_type
+        self.CurrentName = name
+        self.CurrentClassName = ""
+        self.CurrentAutomationId = ""
+        self.CurrentIsOffscreen = False
+        self.raw_children = list(children or [])
+
+    def GetCurrentPattern(self, pattern_id: int):
+        class _ForbiddenPattern:
+            def DoDefaultAction(self):
+                raise AssertionError("IRON RULE VIOLATION: DoDefaultAction must never be called on anomaly!")
+
+            def Invoke(self):
+                raise AssertionError("IRON RULE VIOLATION: Invoke must never be called on anomaly!")
+
+        if pattern_id in (be.PAT_LEGACY, be.PAT_INVOKE):
+            return _ForbiddenPattern()
+        return None
+
+
+class _FakeBossBackendForMonitor:
+    def __init__(self) -> None:
+        self.processes = [be.ProcessInfo(pid=900, exe="boss-zhipin.exe")]
+        self.windows = [
+            be.WindowInfo(
+                hwnd=0x3102A,
+                pid=900,
+                class_name="Chrome_WidgetWin_0",
+                title="BOSS直聘",
+                is_visible=True,
+                width=2358,
+                height=1491,
+                is_on_primary_monitor=False,
+                monitor_device=r"\\.\DISPLAY2",
+            )
+        ]
+        self.docs_by_hwnd: dict[int, list[be.DocumentInfo]] = {}
+
+    def list_boss_processes(self):
+        return list(self.processes)
+
+    def list_top_windows(self, pids):
+        return [w for w in self.windows if w.pid in pids]
+
+    def list_render_child_hwnds(self, hwnd):
+        return []
+
+    def find_documents_for_hwnd(self, hwnd):
+        return list(self.docs_by_hwnd.get(hwnd, []))
+
+    def launch_exe(self, exe_path):
+        raise AssertionError("monitor must not launch exe")
+
+    def capture_print_window_bgra(self, hwnd, flags=be.PW_RENDERFULLCONTENT):
+        return b"", 0, 0
+
+
+class AnomalyMonitorTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.db_path = self.root / "ledger.sqlite3"
+        self.profile = self.root / "仓管.md"
+        self.profile.write_text(
+            TEMPLATE.replace("{{岗位名称}}", "仓管").replace("### 1. 初筛词库\n", "### 1. 初筛词库\n\n仓管\n", 1),
+            encoding="utf-8",
+        )
+
+    def _create_running_run(self) -> str:
+        with contextlib.closing(ledger.connect(self.db_path)) as db:
+            out = io.StringIO()
+            prev = ledger.PROFILE_ROOT
+            ledger.PROFILE_ROOT = self.root
+            try:
+                with contextlib.redirect_stdout(out):
+                    ledger.start(
+                        db,
+                        argparse.Namespace(
+                            profile=self.profile,
+                            target=20,
+                            max_views=50,
+                            short_view_wait=True,
+                            min_score=70,
+                        ),
+                    )
+            finally:
+                ledger.PROFILE_ROOT = prev
+        return ledger.json.loads(out.getvalue())["run_id"]
+
+    def test_detects_all_six_anomaly_codes_and_avoids_login_sms_false_positive(self):
+        # 1. Human verification via webview text keywords
+        for keyword in ("请完成人机验证", "向右拖动滑块完成拼图", "安全验证", "图形验证", "行为验证"):
+            snap = am.BossSignalSnapshot(
+                boss_state="workbench_ready",
+                webview_texts=["推荐牛人", keyword],
+                boss_on_secondary_display=True,
+            )
+            alert = am.detect_anomaly_from_snapshot(snap)
+            self.assertIsNotNone(alert, keyword)
+            self.assertEqual(alert.code, am.AnomalyCode.HUMAN_VERIFICATION_REQUIRED)
+            self.assertEqual(alert.severity, "critical")
+            self.assertTrue(alert.requires_manual_resume)
+            self.assertTrue(alert.play_sound)
+            self.assertTrue(alert.send_toast)
+            self.assertTrue(alert.boss_on_secondary_display)
+
+        # 1b. Human verification via same-PID popup window
+        popup_snap = am.BossSignalSnapshot(
+            boss_state="workbench_ready",
+            popup_windows=[{"title": "安全验证", "is_visible": True, "texts": ["请拖动滑块验证"]}],
+        )
+        popup_alert = am.detect_anomaly_from_snapshot(popup_snap)
+        self.assertEqual(popup_alert.code, am.AnomalyCode.HUMAN_VERIFICATION_REQUIRED)
+        self.assertEqual(popup_alert.source, "popup_window")
+
+        # 2. Login expired (#/login with normal SMS "发送验证码" must NOT false-positive as CAPTCHA)
+        login_snap = am.BossSignalSnapshot(
+            boss_state="login_page",
+            document_urls=["file:///<path>/app.asar/index.html#/login"],
+            webview_texts=["登录/注册", "发送验证码", "扫码登录"],
+        )
+        login_alert = am.detect_anomaly_from_snapshot(login_snap)
+        self.assertEqual(login_alert.code, am.AnomalyCode.LOGIN_EXPIRED)
+
+        # 3. Rate limited
+        rate_snap = am.BossSignalSnapshot(
+            boss_state="workbench_ready",
+            webview_texts=["提示", "今日打招呼上限已满，操作频繁请明日再试"],
+        )
+        rate_alert = am.detect_anomaly_from_snapshot(rate_snap)
+        self.assertEqual(rate_alert.code, am.AnomalyCode.RATE_LIMITED)
+
+        # 4. Window lost
+        lost_snap = am.BossSignalSnapshot(boss_state="not_running")
+        lost_alert = am.detect_anomaly_from_snapshot(lost_snap)
+        self.assertEqual(lost_alert.code, am.AnomalyCode.WINDOW_LOST)
+
+        # 5. Capture black frame
+        black_snap = am.BossSignalSnapshot(
+            boss_state="workbench_ready",
+            screenshot_result={"ok": False, "reason": "blank_or_flat_frame:nonzero_pixel_ratio=0.000000<0.01"},
+        )
+        black_alert = am.detect_anomaly_from_snapshot(black_snap)
+        self.assertEqual(black_alert.code, am.AnomalyCode.CAPTURE_BLACK_FRAME)
+
+        # 6. Selector mismatch
+        mismatch_snap = am.BossSignalSnapshot(
+            boss_state="workbench_ready",
+            selector_check_ok=False,
+            selector_mismatch_detail="recommend-list missing after BOSS update",
+        )
+        mismatch_alert = am.detect_anomaly_from_snapshot(mismatch_snap)
+        self.assertEqual(mismatch_alert.code, am.AnomalyCode.SELECTOR_MISMATCH)
+
+    def test_human_verification_freezes_ledger_zero_uia_actions_and_deduplicates(self):
+        run_id = self._create_running_run()
+        backend = _FakeBossBackendForMonitor()
+        # Add a same-PID verification popup and webview containing forbidden-action elements
+        captcha_node = _NoActionElement(
+            control_type=be.CT_GROUP,
+            children=[
+                _NoActionElement(control_type=be.CT_TEXT, name="请完成安全验证，向右滑动完成拼图"),
+                _NoActionElement(control_type=be.CT_BUTTON, name="滑块验证"),
+            ],
+        )
+        backend.docs_by_hwnd[0x3102A] = [
+            be.DocumentInfo(
+                runtime_id=(1, 1),
+                url="file:///C:/APP/BOSS/resources/app.asar/index.html#/main/webview",
+                source_hwnd=0x3102A,
+            ),
+            be.DocumentInfo(
+                runtime_id=(1, 2),
+                url="https://www.zhipin.com/web/client/recommend",
+                source_hwnd=0x3102A,
+                element=captcha_node,
+            ),
+        ]
+        adapter = be.BossElectronAdapter(backend=backend)
+        alerts_received: list[dict] = []
+        freezes_received: list[tuple[dict, str | None]] = []
+
+        base_time = datetime(2026, 12, 10, 9, 45, 0, tzinfo=timezone.utc)
+        tick = [0]
+
+        def fake_clock():
+            tick[0] += 1
+            return base_time + timedelta(seconds=tick[0])
+
+        monitor = am.AnomalyMonitor(
+            boss_adapter=adapter,
+            db_path=self.db_path,
+            get_active_run_id=lambda: run_id,
+            on_alert=alerts_received.append,
+            on_freeze=lambda alert, rid: freezes_received.append((alert, rid)),
+            clock_fn=fake_clock,
+        )
+
+        # First detection: freezes ledger immediately, emits structured alert once, zero UIA clicks
+        r1 = monitor.inspect_once()
+        self.assertTrue(r1.anomaly_detected)
+        self.assertTrue(r1.emitted)
+        self.assertFalse(r1.deduplicated)
+        self.assertTrue(r1.frozen)
+        self.assertEqual(len(alerts_received), 1)
+        self.assertEqual(len(freezes_received), 1)
+
+        # Verify exact event.health_alert schema
+        payload = alerts_received[0]
+        for key in (
+            "severity",
+            "code",
+            "title",
+            "detail",
+            "requires_manual_resume",
+            "play_sound",
+            "send_toast",
+            "boss_on_secondary_display",
+            "detected_at",
+        ):
+            self.assertIn(key, payload)
+        self.assertEqual(payload["severity"], "critical")
+        self.assertEqual(payload["code"], "human_verification_required")
+        self.assertEqual(payload["title"], "检测到人机验证，已自动暂停托管")
+        self.assertTrue(payload["requires_manual_resume"])
+        self.assertTrue(payload["play_sound"])
+        self.assertTrue(payload["send_toast"])
+        self.assertTrue(payload["boss_on_secondary_display"])
+
+        # Verify ledger was atomically frozen with pause_reason and generation bump
+        with contextlib.closing(ledger.connect(self.db_path)) as db:
+            self.assertEqual(ledger.control_state(db, run_id), "paused")
+            self.assertEqual(ledger.pause_reason(db, run_id), "human_verification_required")
+            self.assertGreaterEqual(ledger.run_row(db, run_id)["generation"], 1)
+            audit_rows = db.execute(
+                "SELECT event, detail FROM run_audit WHERE run_id=? AND event='anomaly_freeze'",
+                (run_id,),
+            ).fetchall()
+            self.assertEqual(len(audit_rows), 1)
+            self.assertEqual(audit_rows[0]["detail"], "human_verification_required")
+
+        # Repeated polls while unresolved: deduplicated, NO alert spam!
+        for _ in range(5):
+            rn = monitor.inspect_once()
+            self.assertTrue(rn.anomaly_detected)
+            self.assertFalse(rn.emitted)
+            self.assertTrue(rn.deduplicated)
+        self.assertEqual(len(alerts_received), 1)
+
+    def test_runner_checkpoint_blocks_all_uia_actions_on_human_verification(self):
+        run_id = self._create_running_run()
+        collector = _StubCollector(
+            am.BossSignalSnapshot(
+                boss_state="workbench_ready",
+                webview_texts=["请完成人机验证"],
+            )
+        )
+        monitor = am.AnomalyMonitor(
+            collector=collector,
+            db_path=self.db_path,
+            get_active_run_id=lambda: run_id,
+        )
+
+        class _ForbiddenWorkflowAdapter:
+            def select(self, *args, **kwargs):
+                raise AssertionError("Runner must NOT call select() when human verification is active!")
+
+            def close(self):
+                raise AssertionError("Runner must NOT call close() when human verification is active!")
+
+        with contextlib.closing(ledger.connect(self.db_path)) as db:
+            runner = workflow_runner.Runner(
+                db,
+                run_id,
+                _ForbiddenWorkflowAdapter(),
+                self.root,
+                anomaly_monitor=monitor,
+            )
+            status = runner.step()
+            self.assertEqual(status["state"], "paused")
+            self.assertEqual(status["health_alert"]["code"], "human_verification_required")
+            self.assertEqual(ledger.control_state(db, run_id), "paused")
+            self.assertEqual(ledger.pause_reason(db, run_id), "human_verification_required")
+
+    def test_resume_gate_rejects_while_captcha_present_and_allows_after_clear(self):
+        run_id = self._create_running_run()
+        collector = _StubCollector(
+            am.BossSignalSnapshot(
+                boss_state="workbench_ready",
+                webview_texts=["滑块验证：请向右拖动滑块"],
+                boss_on_secondary_display=True,
+            )
+        )
+        emitted: list[dict] = []
+        monitor = am.AnomalyMonitor(
+            collector=collector,
+            db_path=self.db_path,
+            get_active_run_id=lambda: run_id,
+            on_alert=emitted.append,
+        )
+
+        # Trigger initial freeze + alert
+        monitor.inspect_once()
+        self.assertEqual(len(emitted), 1)
+
+        # Acknowledge stops urgent nag but does NOT clear active_alert
+        ack = monitor.acknowledge()
+        self.assertTrue(ack["acknowledged"])
+        self.assertTrue(monitor.active_alert_dict()["acknowledged"])
+
+        # Blind resume attempt while CAPTCHA is still on screen -> REJECTED + reminder pushed
+        gate_blocked = monitor.check_before_resume(run_id=run_id)
+        self.assertFalse(gate_blocked["can_resume"])
+        self.assertEqual(gate_blocked["reason"], "anomaly_still_active")
+        self.assertEqual(gate_blocked["alert"]["code"], "human_verification_required")
+        self.assertTrue(gate_blocked["alert"]["reminder"])
+        self.assertEqual(len(emitted), 2)
+
+        # User completes verification manually -> screen clears
+        collector.snapshot = am.BossSignalSnapshot(
+            boss_state="workbench_ready",
+            document_urls=["https://www.zhipin.com/web/client/recommend"],
+            webview_texts=["推荐牛人", "打招呼"],
+            boss_on_secondary_display=False,
+        )
+
+        # Passive poll sees screen clear, but active_alert stays latched until explicit resume/self_check
+        passive = monitor.inspect_once()
+        self.assertFalse(passive.anomaly_detected)
+        self.assertTrue(passive.screen_clear)
+        self.assertIsNotNone(monitor.active_alert)
+
+        # Resume gate confirms verification is gone -> clears alert and allows resume
+        gate_ok = monitor.check_before_resume(run_id=run_id)
+        self.assertTrue(gate_ok["can_resume"])
+        self.assertTrue(gate_ok["cleared"])
+        self.assertEqual(gate_ok["cleared_code"], "human_verification_required")
+        self.assertIsNone(monitor.active_alert)
+
+    def test_background_monitor_thread_detects_and_stops_cleanly(self):
+        run_id = self._create_running_run()
+        event = threading.Event()
+        emitted: list[dict] = []
+
+        def on_alert(alert: dict):
+            emitted.append(alert)
+            event.set()
+
+        collector = _StubCollector(
+            am.BossSignalSnapshot(
+                boss_state="workbench_ready",
+                popup_windows=[{"title": "行为验证", "is_visible": True, "texts": ["请完成拼图验证"]}],
+            )
+        )
+        monitor = am.AnomalyMonitor(
+            collector=collector,
+            interval_seconds=0.05,
+            db_path=self.db_path,
+            get_active_run_id=lambda: run_id,
+            on_alert=on_alert,
+        )
+        monitor.start()
+        try:
+            self.assertTrue(event.wait(timeout=2.0), "background monitor did not detect anomaly in time")
+            time.sleep(0.15)  # allow multiple poll intervals to verify deduplication
+            self.assertEqual(len(emitted), 1)
+            self.assertEqual(emitted[0]["code"], "human_verification_required")
+            self.assertGreaterEqual(collector.calls, 2)
+        finally:
+            monitor.stop()
+        self.assertFalse(monitor.status()["running"])
+
+
+if __name__ == "__main__":
+    unittest.main()

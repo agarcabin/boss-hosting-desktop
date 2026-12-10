@@ -2,7 +2,9 @@
 
 Provides the complete RPC surface agreed with the Tauri 2 Rust/React host:
 - Auth: ``auth.hello`` (mandatory first frame, Bearer token via stdin, disconnect on failure)
-- System: ``system.health``, ``system.wake_boss``, ``system.self_check``
+- System: ``system.health``, ``system.wake_boss``, ``system.self_check``,
+  ``system.recall_boss``
+- Anomaly: ``anomaly.status``, ``anomaly.acknowledge``
 - Config: ``config.get``, ``config.save``, ``config.import_rag_file``,
   ``config.test_llm``, ``config.test_rag``
 - Jobs: ``jobs.list``, ``jobs.get``, ``jobs.update_switches``
@@ -37,6 +39,7 @@ if _REPLY_BACKEND not in sys.path:
     sys.path.insert(0, _REPLY_BACKEND)
 
 from adapters.boss_electron import BossElectronAdapter  # noqa: E402
+import anomaly_monitor as anomaly_mod  # noqa: E402
 import config_provider  # noqa: E402
 from hosting_sidecar import protocol  # noqa: E402
 import ledger  # noqa: E402
@@ -82,6 +85,10 @@ class SidecarServer:
         llm_factory: Callable[[config_provider.ConfigProvider], llm_client.LLMClient] | None = None,
         rag_tester: Callable[[dict[str, str]], dict[str, Any]] | None = None,
         display_switcher: Callable[[Any, str], dict[str, Any]] | None = None,
+        boss_recaller: Callable[[], dict[str, Any]] | None = None,
+        anomaly_monitor: anomaly_mod.AnomalyMonitor | None = None,
+        monitor_interval_seconds: float = anomaly_mod.DEFAULT_POLL_INTERVAL_SECONDS,
+        auto_start_monitor: bool = False,
         max_log_entries: int = 500,
     ) -> None:
         if not protocol.is_valid_bearer_token(bearer_token):
@@ -95,6 +102,7 @@ class SidecarServer:
         self._llm_factory = llm_factory
         self._rag_tester = rag_tester
         self._display_switcher = display_switcher
+        self._boss_recaller = boss_recaller
 
         self._lock = threading.RLock()
         self._logs: deque[dict[str, Any]] = deque(maxlen=max(50, int(max_log_entries)))
@@ -104,10 +112,33 @@ class SidecarServer:
         self._health_alerts: list[dict[str, Any]] = []
         self._display_side = "primary"
 
+        if anomaly_monitor is not None:
+            self.anomaly_monitor = anomaly_monitor
+            if self.anomaly_monitor._on_alert is None:
+                self.anomaly_monitor._on_alert = self.emit_health_alert
+            if self.anomaly_monitor._on_freeze is None:
+                self.anomaly_monitor._on_freeze = self._on_anomaly_freeze
+            if self.anomaly_monitor._get_active_run_id is None:
+                self.anomaly_monitor._get_active_run_id = lambda: self._active_run_id
+            if self.anomaly_monitor.db_path is None:
+                self.anomaly_monitor.db_path = self.db_path
+        else:
+            self.anomaly_monitor = anomaly_mod.AnomalyMonitor(
+                boss_adapter=self.boss,
+                interval_seconds=monitor_interval_seconds,
+                db_path=self.db_path,
+                get_active_run_id=lambda: self._active_run_id,
+                on_alert=self.emit_health_alert,
+                on_freeze=self._on_anomaly_freeze,
+            )
+
         self._methods: dict[str, Callable[[dict[str, Any]], Any]] = {
             "system.health": self._rpc_system_health,
             "system.wake_boss": self._rpc_system_wake_boss,
             "system.self_check": self._rpc_system_self_check,
+            "system.recall_boss": self._rpc_system_recall_boss,
+            "anomaly.status": self._rpc_anomaly_status,
+            "anomaly.acknowledge": self._rpc_anomaly_acknowledge,
             "config.get": self._rpc_config_get,
             "config.save": self._rpc_config_save,
             "config.import_rag_file": self._rpc_config_import_rag_file,
@@ -128,6 +159,25 @@ class SidecarServer:
             "logs.recent": self._rpc_logs_recent,
             "diagnostics.export": self._rpc_diagnostics_export,
         }
+        if auto_start_monitor:
+            self.start_anomaly_monitor()
+
+    def start_anomaly_monitor(self) -> None:
+        self.anomaly_monitor.start()
+
+    def stop_anomaly_monitor(self) -> None:
+        self.anomaly_monitor.stop()
+
+    def _on_anomaly_freeze(self, alert: dict[str, Any], run_id: str | None) -> None:
+        if not run_id:
+            return
+        try:
+            with contextlib.closing(self._open_ledger()) as db:
+                summary = self._run_summary(db, str(run_id))
+            self.emit_event("event.run_state", summary)
+        except Exception:
+            pass
+        self.log("warning", "anomaly_monitor", f"run_frozen code={alert.get('code')} run_id={run_id}")
 
     # ------------------------------------------------------------------ Logging & Push Events
 
@@ -290,6 +340,7 @@ class SidecarServer:
             "boss_state": boss_state["state"],
             "boss_window": boss_state.get("window"),
             "active_run_id": self._active_run_id,
+            "active_alert": self.anomaly_monitor.active_alert_dict(),
             "recent_alerts": list(self._health_alerts[-5:]),
         }
 
@@ -300,11 +351,36 @@ class SidecarServer:
         self.log("info", "boss_electron", f"wake_boss state={result['state']}")
         return result
 
+    def _rpc_system_recall_boss(self, _params: dict[str, Any]) -> dict[str, Any]:
+        """Recall BOSS window from secondary/virtual display back to primary display and bring forward."""
+        if self._boss_recaller is not None:
+            result = dict(self._boss_recaller())
+        else:
+            result = self.boss.recall_to_primary()
+        if result.get("ok"):
+            self._display_side = "primary"
+            self.anomaly_monitor.update_boss_display_side(False)
+        self.emit_event("event.boss_window", {"recall": result, "display": self._display_side})
+        self.log("info", "boss_electron", f"recall_boss ok={result.get('ok')} display={result.get('display')}")
+        return result
+
     def _rpc_system_self_check(self, params: dict[str, Any]) -> dict[str, Any]:
         include_screenshot = bool(params.get("include_screenshot", True))
         report = self.boss.self_check(include_screenshot=include_screenshot)
+        anomaly_check = self.anomaly_monitor.clear_if_resolved(
+            run_id=self._active_run_id,
+            check_screenshot=False,
+        )
+        active_alert = anomaly_check.get("active_alert")
+        if active_alert is not None:
+            report["blocking_issues"] = list(report.get("blocking_issues") or [])
+            code_tag = f"anomaly_active:{active_alert['code']}"
+            if code_tag not in report["blocking_issues"]:
+                report["blocking_issues"].append(code_tag)
+            report["healthy"] = False
+        report["active_alert"] = active_alert
         self.emit_event("event.boss_window", {"state": report["state"], "window": report.get("window")})
-        if report["blocking_issues"]:
+        if report["blocking_issues"] and active_alert is None:
             self.emit_health_alert(
                 {
                     "code": "boss_self_check_blocked",
@@ -314,6 +390,21 @@ class SidecarServer:
                 }
             )
         return report
+
+    def _rpc_anomaly_status(self, params: dict[str, Any]) -> dict[str, Any]:
+        if bool(params.get("inspect", False)):
+            self.anomaly_monitor.inspect_once(
+                check_screenshot=bool(params.get("check_screenshot", False)),
+                check_selectors=bool(params.get("check_selectors", False)),
+                run_id=self._active_run_id,
+            )
+        return self.anomaly_monitor.status()
+
+    def _rpc_anomaly_acknowledge(self, params: dict[str, Any]) -> dict[str, Any]:
+        code = params.get("code")
+        res = self.anomaly_monitor.acknowledge(code=str(code) if code else None)
+        self.log("info", "anomaly_monitor", f"anomaly_acknowledged ok={res.get('acknowledged')}")
+        return res
 
     # ------------------------------------------------------------------ RPC: config.*
 
@@ -440,6 +531,8 @@ class SidecarServer:
         return {
             "run_id": run_id,
             "state": control,
+            "pause_reason": ledger.pause_reason(db, run_id),
+            "active_alert": self.anomaly_monitor.active_alert_dict(),
             "target": int(row["target"]),
             "max_views": int(row["max_views"]) if "max_views" in row.keys() and row["max_views"] is not None else 300,
             "min_score": int(row["min_score"]),
@@ -461,6 +554,8 @@ class SidecarServer:
             return {
                 "run_id": None,
                 "state": "idle",
+                "pause_reason": None,
+                "active_alert": self.anomaly_monitor.active_alert_dict(),
                 "stats": {"viewed": 0, "sent": 0, "skipped": 0, "review": 0},
                 "display": self._display_side,
             }
@@ -529,6 +624,22 @@ class SidecarServer:
         return self._control_run(params, "pause")
 
     def _rpc_run_resume(self, params: dict[str, Any]) -> dict[str, Any]:
+        run_id = params.get("run_id") or self._active_run_id
+        if not run_id:
+            raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "no_active_run")
+        gate = self.anomaly_monitor.check_before_resume(
+            run_id=str(run_id),
+            check_screenshot=bool(params.get("check_screenshot", False)),
+            check_selectors=bool(params.get("check_selectors", False)),
+        )
+        if not gate["can_resume"]:
+            alert = gate["alert"]
+            self.log("warning", "anomaly_monitor", f"resume_rejected code={alert['code']} run_id={run_id}")
+            raise protocol.ProtocolError(
+                protocol.ANOMALY_ACTIVE,
+                f"anomaly_still_active:{alert['code']}",
+                {"active_alert": alert, "reason": "anomaly_still_active"},
+            )
         return self._control_run(params, "resume")
 
     def _rpc_run_stop(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -702,8 +813,11 @@ def main() -> None:
     parser.add_argument("--pipe", required=True, help=r"Named pipe path (\\.\pipe\BossHostingDesktop_<pid>_<nonce>)")
     args = parser.parse_args()
     token = protocol.read_bearer_token_from_stdin()
-    server = SidecarServer(bearer_token=token)
-    serve_named_pipe(args.pipe, server)
+    server = SidecarServer(bearer_token=token, auto_start_monitor=True)
+    try:
+        serve_named_pipe(args.pipe, server)
+    finally:
+        server.stop_anomaly_monitor()
 
 
 if __name__ == "__main__":

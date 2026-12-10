@@ -80,6 +80,85 @@ def _make_solid_bgra(value: int, width: int = 80, height: int = 60) -> bytes:
     return bytes([value, value, value, 255] * (width * height))
 
 
+class _MockUiaNode:
+    """Offline mock UIA3 node with empty CurrentClassName (Gate 0.5 MSAA Proxy behavior)."""
+
+    def __init__(
+        self,
+        control_type: int,
+        *,
+        name: str = "",
+        automation_id: str = "",
+        bounds: dict[str, int] | None = None,
+        is_offscreen: bool = False,
+        legacy_action: str = "",
+        value: str = "",
+        scroll_item: bool = True,
+        children: list["_MockUiaNode"] | None = None,
+    ) -> None:
+        self.CurrentControlType = control_type
+        self.CurrentName = name
+        self.CurrentClassName = ""  # Gate 0.5: 100% empty under MSAA Proxy!
+        self.CurrentAutomationId = automation_id
+        self.CurrentBoundingRectangle = bounds or {"x": 0, "y": 0, "width": 0, "height": 0}
+        self.CurrentIsOffscreen = is_offscreen
+        self._legacy_action = legacy_action
+        self._value = value
+        self._scroll_item = scroll_item
+        self.scrolled_into_view = 0
+        self.raw_children = list(children or [])
+
+    def GetCurrentPattern(self, pattern_id: int):
+        node = self
+        if pattern_id == be.PAT_LEGACY:
+            class _Legacy:
+                CurrentDefaultAction = node._legacy_action
+
+                def DoDefaultAction(self):
+                    return None
+
+            return _Legacy()
+        if pattern_id == be.PAT_VALUE and self._value:
+            class _Val:
+                CurrentValue = node._value
+
+            return _Val()
+        if pattern_id == be.PAT_SCROLL_ITEM and self._scroll_item:
+            class _ScrollItem:
+                def ScrollIntoView(self):
+                    node.scrolled_into_view += 1
+
+            return _ScrollItem()
+        return None
+
+
+class _MockRawViewWalker:
+    """Offline mock IUIAutomationTreeWalker mirroring RawViewWalker sibling iteration."""
+
+    def __init__(self) -> None:
+        self._parent_map: dict[int, tuple[list[_MockUiaNode], int]] = {}
+
+    def _register(self, children: list[_MockUiaNode]) -> None:
+        for idx, child in enumerate(children):
+            self._parent_map[id(child)] = (children, idx)
+
+    def GetFirstChildElement(self, element: _MockUiaNode):
+        kids = element.raw_children
+        if not kids:
+            return None
+        self._register(kids)
+        return kids[0]
+
+    def GetNextSiblingElement(self, element: _MockUiaNode):
+        entry = self._parent_map.get(id(element))
+        if not entry:
+            return None
+        siblings, idx = entry
+        if idx + 1 >= len(siblings):
+            return None
+        return siblings[idx + 1]
+
+
 class BossElectronAdapterTests(unittest.TestCase):
     def test_four_states_and_seamless_login_to_workbench_rebind(self):
         clock = _FakeClock()
@@ -273,6 +352,241 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertEqual(adapter.get_selector("greeting_button")["names"], ["打招呼"])
         report2 = adapter.self_check(include_screenshot=False)
         self.assertTrue(report2["selectors_verified_post_login"])
+
+    def test_gate05_three_layer_document_routing_and_chat_module(self):
+        backend = _FakeBackend()
+        backend.processes = [be.ProcessInfo(pid=400, exe="boss-zhipin.exe")]
+        backend.windows = [
+            be.WindowInfo(
+                hwnd=0x3102A,
+                pid=400,
+                class_name="Chrome_WidgetWin_0",
+                title="BOSS直聘",
+                is_visible=True,
+                width=2358,
+                height=1491,
+                dpi=168,
+                is_on_primary_monitor=False,
+                monitor_device=r"\\.\DISPLAY2",
+            )
+        ]
+        backend.render_children[0x3102A] = [0x290F1C]
+        backend.docs_by_hwnd[0x290F1C] = [
+            be.DocumentInfo(
+                runtime_id=(42, 1),
+                url="file:///C:/APP/BOSS/resources/app.asar/index.html#/main/webview",
+                source_hwnd=0x290F1C,
+                provider_description="Microsoft: MSAA Proxy (IAccessible2)",
+            ),
+            be.DocumentInfo(
+                runtime_id=(42, 2),
+                url="https://www.zhipin.com/web/client/recommend",
+                source_hwnd=0x290F1C,
+                provider_description="Microsoft: MSAA Proxy (IAccessible2)",
+            ),
+            be.DocumentInfo(
+                runtime_id=(42, 3),
+                url="https://www.zhipin.com/web/frame/recommend/?jobId=demo",
+                source_hwnd=0x290F1C,
+                provider_description="Microsoft: MSAA Proxy (IAccessible2)",
+            ),
+        ]
+        backend.capture_result = (_make_rich_bgra(), 80, 60)
+        adapter = be.BossElectronAdapter(backend=backend)
+        state = adapter.detect_state()
+        self.assertEqual(state["state"], "workbench_ready")
+        self.assertEqual(state["active_module"], "recommend")
+        layers = state["document_layers"]
+        self.assertIn("#/main/webview", layers["layer0_shell"]["url"])
+        self.assertEqual(layers["layer1_client_host"]["url"], "https://www.zhipin.com/web/client/recommend")
+        self.assertEqual(layers["layer2_recommend_frame"]["url"], "https://www.zhipin.com/web/frame/recommend/")
+        self.assertTrue(adapter.is_on_secondary_display())
+
+        # Switch Layer 1 to /web/client/index (chat page)
+        backend.docs_by_hwnd[0x290F1C] = [
+            be.DocumentInfo(
+                runtime_id=(42, 1),
+                url="file:///C:/APP/BOSS/resources/app.asar/index.html#/main/webview",
+                source_hwnd=0x290F1C,
+            ),
+            be.DocumentInfo(
+                runtime_id=(42, 4),
+                url="https://www.zhipin.com/web/client/index",
+                source_hwnd=0x290F1C,
+            ),
+        ]
+        chat_state = adapter.detect_state()
+        self.assertEqual(chat_state["state"], "workbench_ready")
+        self.assertEqual(chat_state["active_module"], "chat")
+
+        # Verify self_check Gate 0.5 diagnostics & pending subviews
+        report = adapter.self_check(include_screenshot=True)
+        self.assertTrue(report["healthy"])
+        self.assertTrue(report["selectors_verified_post_login"])
+        self.assertEqual(report["selector_schema"], "gate0.5-verified-recommend/v2")
+        self.assertEqual(report["scroll_strategy"], "scroll_item_into_view_first")
+        self.assertIn("resume_overlay", report["pending_views"])
+        self.assertIn("chat_index", report["pending_views"])
+        self.assertEqual(report["screenshot_check"]["flags"], be.PW_RENDERFULLCONTENT)
+
+    def test_gate05_raw_view_walker_two_column_cards_header_nav_and_scroll_item(self):
+        walker = _MockRawViewWalker()
+
+        # Build Layer 2 recommend frame with empty CurrentClassName everywhere
+        left_card = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 394, "y": 190, "width": 976, "height": 260},
+            children=[
+                _MockUiaNode(be.CT_IMAGE, name="avatar"),
+                _MockUiaNode(be.CT_TEXT, name="候选人甲"),
+                _MockUiaNode(be.CT_TEXT, name="5年经验"),
+                _MockUiaNode(be.CT_BUTTON, name="打招呼", legacy_action="按"),
+            ],
+        )
+        right_card = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 1398, "y": 190, "width": 975, "height": 260},
+            children=[
+                _MockUiaNode(be.CT_IMAGE, name="avatar"),
+                _MockUiaNode(be.CT_TEXT, name="候选人乙"),
+                _MockUiaNode(be.CT_BUTTON, name="继续沟通", legacy_action="按"),
+            ],
+        )
+        ad_row_group = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 394, "y": 470, "width": 1979, "height": 201},
+            children=[
+                _MockUiaNode(be.CT_TEXT, name="热搜牛人推荐"),
+                _MockUiaNode(be.CT_LIST),
+            ],
+        )
+        offscreen_card = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 394, "y": 1600, "width": 976, "height": 260},
+            is_offscreen=True,
+            children=[
+                _MockUiaNode(be.CT_IMAGE),
+                _MockUiaNode(be.CT_TEXT, name="候选人丙"),
+                _MockUiaNode(be.CT_BUTTON, name="打招呼", legacy_action="按"),
+            ],
+        )
+        empty_slot = _MockUiaNode(be.CT_GROUP, children=[_MockUiaNode(be.CT_TEXT, name="占位")])
+
+        header_wrap = _MockUiaNode(
+            be.CT_GROUP,
+            automation_id="headerWrap",
+            children=[
+                _MockUiaNode(
+                    be.CT_LIST,
+                    children=[
+                        _MockUiaNode(be.CT_LIST_ITEM, name="推荐", legacy_action="点击"),
+                        _MockUiaNode(be.CT_LIST_ITEM, children=[_MockUiaNode(be.CT_TEXT, name="精选")]),
+                        _MockUiaNode(be.CT_LIST_ITEM, children=[_MockUiaNode(be.CT_TEXT, name="最新")]),
+                    ],
+                ),
+                _MockUiaNode(
+                    be.CT_GROUP,
+                    bounds={"x": 1266, "y": 91, "width": 819, "height": 64},
+                    legacy_action="点击",
+                    children=[_MockUiaNode(be.CT_TEXT, name="仓管_示例城市 6-8K")],
+                ),
+                _MockUiaNode(
+                    be.CT_GROUP,
+                    bounds={"x": 2244, "y": 91, "width": 129, "height": 64},
+                    legacy_action="点击",
+                    children=[_MockUiaNode(be.CT_TEXT, name="筛选")],
+                ),
+            ],
+        )
+        recommend_list = _MockUiaNode(
+            be.CT_GROUP,
+            automation_id="recommend-list",
+            children=[
+                _MockUiaNode(
+                    be.CT_LIST,
+                    children=[
+                        _MockUiaNode(be.CT_LIST_ITEM, children=[left_card, right_card]),
+                        _MockUiaNode(be.CT_LIST_ITEM, children=[ad_row_group]),
+                        _MockUiaNode(be.CT_LIST_ITEM, is_offscreen=True, children=[offscreen_card, empty_slot]),
+                    ],
+                )
+            ],
+        )
+        recommend_doc = _MockUiaNode(
+            be.CT_DOCUMENT,
+            children=[_MockUiaNode(be.CT_GROUP, automation_id="container", children=[header_wrap, recommend_list])],
+        )
+
+        # Extract 2-column grid cards via RawViewWalker (ad row and empty right slot filtered out!)
+        adapter = be.BossElectronAdapter(backend=_FakeBackend())
+        cards = adapter.extract_recommend_cards(recommend_doc, walker=walker)
+        self.assertEqual(len(cards), 3)
+        self.assertEqual((cards[0].row_index, cards[0].card_index, cards[0].greeted), (0, 0, False))
+        self.assertEqual((cards[1].row_index, cards[1].card_index, cards[1].greeted), (0, 1, True))
+        self.assertEqual((cards[2].row_index, cards[2].card_index, cards[2].is_offscreen), (2, 0, True))
+        self.assertTrue(cards[2].scroll_item_supported)
+
+        # Scroll offscreen card via Gate 0.5 default ScrollItemPattern (without ScrollPattern)
+        scroll_res = adapter.scroll_into_view(cards[2].element)
+        self.assertTrue(scroll_res["ok"])
+        self.assertEqual(scroll_res["pattern_id"], be.PAT_SCROLL_ITEM)
+        self.assertEqual(offscreen_card.scrolled_into_view, 1)
+
+        # Header controls via headerWrap AutomationId
+        header = adapter.extract_recommend_header(recommend_doc, walker=walker)
+        self.assertTrue(header["found"])
+        self.assertEqual(header["current_job_title"], "仓管_示例城市 6-8K")
+        self.assertIsNotNone(header["job_selector"])
+        self.assertIsNotNone(header["filter_button"])
+        self.assertEqual([t["name"] for t in header["sub_tabs"]], ["推荐", "精选", "最新"])
+
+        # Layer 1 left nav via menu-geeksearch + Hyperlink ValuePattern
+        client_host_doc = _MockUiaNode(
+            be.CT_DOCUMENT,
+            children=[
+                _MockUiaNode(be.CT_HYPERLINK, name="消息", value="https://www.zhipin.com/web/client/index"),
+                _MockUiaNode(be.CT_HYPERLINK, name="推荐", value="https://www.zhipin.com/web/client/recommend"),
+                _MockUiaNode(
+                    be.CT_LIST,
+                    automation_id="menu-geeksearch",
+                    children=[_MockUiaNode(be.CT_LIST_ITEM, children=[_MockUiaNode(be.CT_HYPERLINK, name="搜索")])],
+                ),
+                _MockUiaNode(be.CT_HYPERLINK, name="职位", value="https://www.zhipin.com/web/client/job/list"),
+            ],
+        )
+        nav = adapter.extract_left_nav(client_host_doc, walker=walker)
+        self.assertIsNotNone(nav["nav_chat"])
+        self.assertIsNotNone(nav["nav_recommend"])
+        self.assertIsNotNone(nav["nav_search"])
+        self.assertIsNotNone(nav["nav_jobs"])
+
+    def test_recall_to_primary_clears_secondary_display_flag(self):
+        backend = _FakeBackend()
+        backend.processes = [be.ProcessInfo(pid=500, exe="boss-zhipin.exe")]
+        backend.windows = [
+            be.WindowInfo(
+                hwnd=0x3102A,
+                pid=500,
+                class_name="Chrome_WidgetWin_0",
+                title="BOSS直聘",
+                is_visible=True,
+                width=2358,
+                height=1491,
+                is_on_primary_monitor=False,
+                monitor_device=r"\\.\DISPLAY2",
+            )
+        ]
+        backend.docs_by_hwnd[0x3102A] = [
+            be.DocumentInfo(runtime_id=(9, 1), url="https://www.zhipin.com/web/client/recommend", source_hwnd=0x3102A)
+        ]
+        adapter = be.BossElectronAdapter(backend=backend)
+        adapter.detect_state()
+        self.assertTrue(adapter.is_on_secondary_display())
+        recalled = adapter.recall_to_primary()
+        self.assertTrue(recalled["ok"])
+        self.assertTrue(recalled["was_on_secondary_display"])
+        self.assertEqual(recalled["display"], "主屏")
+        self.assertFalse(adapter.is_on_secondary_display())
 
 
 if __name__ == "__main__":

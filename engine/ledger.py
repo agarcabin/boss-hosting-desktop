@@ -222,6 +222,14 @@ def control_state(db: sqlite3.Connection, run_id: str) -> str:
     return "login_required" if row["state"] == "paused" and row["pause_reason"] in ("session_expired", "risk_logout") else row["state"]
 
 
+def pause_reason(db: sqlite3.Connection, run_id: str) -> str | None:
+    run_row(db, run_id)
+    row = db.execute("SELECT state,pause_reason FROM run_control WHERE run_id=?", (run_id,)).fetchone()
+    if not row or row["state"] != "paused":
+        return None
+    return row["pause_reason"]
+
+
 def active_elapsed_seconds(db: sqlite3.Connection, run_id: str, at: datetime | None = None) -> int:
     current = at or now()
     run = run_row(db, run_id)
@@ -283,7 +291,12 @@ def control(db: sqlite3.Connection, args: argparse.Namespace, *, emit=True) -> d
                 paused_seconds += max(0, int((at - pause_start).total_seconds()))
                 paused_at = None
             stored_state = "paused" if after == "login_required" else after
-            pause_reason = getattr(args, "reason", "session_expired") if after == "login_required" else None
+            if after == "login_required":
+                pause_reason_val = getattr(args, "reason", None) or "session_expired"
+            elif after == "paused":
+                pause_reason_val = getattr(args, "reason", None)
+            else:
+                pause_reason_val = None
             db.execute("""INSERT INTO run_control
                 (run_id,state,updated_at,pause_reason,paused_at,paused_seconds) VALUES (?,?,?,?,?,?)
                 ON CONFLICT(run_id) DO UPDATE SET
@@ -292,7 +305,7 @@ def control(db: sqlite3.Connection, args: argparse.Namespace, *, emit=True) -> d
                     pause_reason=excluded.pause_reason,
                     paused_at=excluded.paused_at,
                     paused_seconds=excluded.paused_seconds""",
-                       (args.run, stored_state, iso(at), pause_reason, paused_at, paused_seconds))
+                       (args.run, stored_state, iso(at), pause_reason_val, paused_at, paused_seconds))
         db.commit()
     except Exception:
         db.rollback()

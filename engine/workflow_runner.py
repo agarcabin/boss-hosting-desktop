@@ -54,9 +54,10 @@ def finalize_combined_stop(db,run_id,output_root,worker_closed):
 
 
 class Runner:
-    def __init__(self,db,run_id,adapter,root,llm_client=None):
+    def __init__(self,db,run_id,adapter,root,llm_client=None,anomaly_monitor=None):
         self.db,self.run,self.adapter,self.root=db,run_id,adapter,Path(root)
         self.llm_client=llm_client
+        self.anomaly_monitor=anomaly_monitor
         self.combined=None
         candidate_log.table(db)
         db.execute('''CREATE TABLE IF NOT EXISTS workflow_state(run_id TEXT PRIMARY KEY,
@@ -285,6 +286,15 @@ class Runner:
 
     def step(self):
         state=ledger.control_state(self.db,self.run)
+        if state=='running' and getattr(self,'anomaly_monitor',None) is not None:
+            inspection=self.anomaly_monitor.inspect_once(run_id=self.run)
+            if inspection.anomaly_detected and inspection.alert is not None:
+                alert_dict=inspection.alert.to_dict()
+                self.data['health_alert']=alert_dict
+                self.data['error']=alert_dict.get('code')
+                if ledger.control_state(self.db,self.run)=='running':
+                    call(ledger.control,self.db,run=self.run,action='pause',reason=alert_dict.get('code'))
+                return self.status(ledger.control_state(self.db,self.run))
         combined=getattr(self,'combined',None)
         if combined and self.phase in ('select','complete'):
             blocked=self.combined_boundary(state)
