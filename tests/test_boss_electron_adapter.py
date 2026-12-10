@@ -419,13 +419,14 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertEqual(chat_state["state"], "workbench_ready")
         self.assertEqual(chat_state["active_module"], "chat")
 
-        # Verify self_check Gate 0.5 diagnostics & pending subviews
+        # Verify self_check Gate 0.6 diagnostics & verified/pending subviews
         report = adapter.self_check(include_screenshot=True)
         self.assertTrue(report["healthy"])
         self.assertTrue(report["selectors_verified_post_login"])
-        self.assertEqual(report["selector_schema"], "gate0.5-verified-recommend/v2")
+        self.assertEqual(report["selector_schema"], "gate0.6-verified-resume/v3")
         self.assertEqual(report["scroll_strategy"], "scroll_item_into_view_first")
-        self.assertIn("resume_overlay", report["pending_views"])
+        self.assertIn("resume_overlay", report["verified_views"])
+        self.assertNotIn("resume_overlay", report["pending_views"])
         self.assertIn("chat_index", report["pending_views"])
         self.assertEqual(report["screenshot_check"]["flags"], be.PW_RENDERFULLCONTENT)
 
@@ -587,6 +588,164 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertTrue(recalled["was_on_secondary_display"])
         self.assertEqual(recalled["display"], "主屏")
         self.assertFalse(adapter.is_on_secondary_display())
+
+    def test_gate06_resume_overlay_selectors_relative_controls_and_destructive_guard(self):
+        walker = _MockRawViewWalker()
+        greet_btn = _MockUiaNode(
+            be.CT_BUTTON,
+            name="打招呼",
+            bounds={"x": 1711, "y": 303, "width": 525, "height": 75},
+            legacy_action="按",
+        )
+        report_group = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 1973, "y": 179, "width": 132, "height": 103},
+            legacy_action="点击",
+            children=[_MockUiaNode(be.CT_TEXT, name="举报")],
+        )
+        unsuitable_group = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 2104, "y": 179, "width": 132, "height": 103},
+            legacy_action="点击",
+            children=[_MockUiaNode(be.CT_TEXT, name="不合适")],
+        )
+        coworker_tab = _MockUiaNode(
+            be.CT_TEXT,
+            name="同事沟通进度",
+            bounds={"x": 1711, "y": 420, "width": 140, "height": 32},
+        )
+        coworker_line = _MockUiaNode(
+            be.CT_TEXT,
+            name="2026-12-09 10:30 同事向Ta发起沟通",
+            bounds={"x": 1711, "y": 460, "width": 320, "height": 28},
+        )
+        prev_group = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 530, "y": 813, "width": 56, "height": 56},
+            legacy_action="点击",
+        )
+        next_group = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 2220, "y": 813, "width": 57, "height": 56},
+            legacy_action="点击",
+        )
+        close_group = _MockUiaNode(
+            be.CT_GROUP,
+            bounds={"x": 2242, "y": 134, "width": 46, "height": 46},
+            legacy_action="点击",
+            children=[_MockUiaNode(be.CT_IMAGE, is_offscreen=True)],
+        )
+        resume_img = _MockUiaNode(
+            be.CT_IMAGE,
+            automation_id="resume",
+            bounds={"x": 508, "y": 123, "width": 1147, "height": 981},
+            legacy_action="点击",
+        )
+        resume_doc_node = _MockUiaNode(
+            be.CT_DOCUMENT,
+            name="BOSS直聘",
+            value="https://www.zhipin.com/web/frame/c-resume/?id=demo",
+            bounds={"x": 508, "y": 123, "width": 1148, "height": 980},
+            children=[
+                _MockUiaNode(
+                    be.CT_GROUP,
+                    automation_id="resume",
+                    bounds={"x": 508, "y": 123, "width": 1148, "height": 981},
+                    children=[resume_img],
+                )
+            ],
+        )
+        dialog_node = _MockUiaNode(
+            be.CT_GROUP,
+            automation_id="boss-dynamic-dialog-1k9fskt91",
+            bounds={"x": 508, "y": 123, "width": 1791, "height": 1435},
+            children=[
+                _MockUiaNode(
+                    be.CT_GROUP,
+                    bounds={"x": 508, "y": 123, "width": 1791, "height": 1435},
+                    children=[
+                        _MockUiaNode(be.CT_PANE, children=[resume_doc_node]),
+                        _MockUiaNode(
+                            be.CT_GROUP,
+                            bounds={"x": 1654, "y": 123, "width": 645, "height": 1435},
+                            children=[report_group, unsuitable_group, greet_btn, coworker_tab, coworker_line],
+                        ),
+                    ],
+                ),
+                prev_group,
+                next_group,
+                close_group,
+            ],
+        )
+        recommend_doc = _MockUiaNode(be.CT_DOCUMENT, children=[dialog_node])
+
+        adapter = be.BossElectronAdapter(backend=_FakeBackend())
+        overlay = adapter.extract_resume_overlay(recommend_doc, walker=walker)
+        self.assertIsNotNone(overlay)
+        assert overlay is not None
+        self.assertEqual(overlay.dialog_automation_id, "boss-dynamic-dialog-1k9fskt91")
+        self.assertIs(overlay.resume_canvas_element, resume_img)
+        self.assertEqual(overlay.capture_bounds(), {"x": 508, "y": 123, "width": 1147, "height": 981})
+        self.assertIs(overlay.greeting_button, greet_btn)
+        self.assertEqual(overlay.greeting_button_name, "打招呼")
+        self.assertFalse(overlay.greeted)
+        self.assertIs(overlay.close_button, close_group)
+        self.assertIs(overlay.next_button, next_group)
+        self.assertIs(overlay.prev_button, prev_group)
+        self.assertIs(overlay.coworker_tab, coworker_tab)
+        self.assertEqual(overlay.coworker_tab_name, "同事沟通进度")
+        self.assertIn("2026-12-09 10:30 同事向Ta发起沟通", overlay.coworker_texts)
+
+        # Verify selector registry carries Gate 0.6 metadata
+        sel_dialog = adapter.get_selector("resume_dialog")
+        self.assertEqual(sel_dialog["automation_id_prefix"], "boss-dynamic-dialog-")
+        self.assertEqual(sel_dialog["resume_canvas_automation_id"], "resume")
+        self.assertIn("举报", adapter.get_selector("forbidden_destructive_controls")["names"])
+
+        # Hard destructive-control block prevents clicking 举报 or 不合适
+        with self.assertRaises(be.BossElectronError):
+            adapter.dispatch_action(report_group)
+        with self.assertRaises(be.BossElectronError):
+            adapter.dispatch_action(unsuitable_group)
+        with self.assertRaises(be.BossElectronError):
+            adapter.dispatch_action(_MockUiaNode(be.CT_BUTTON, name="删除"))
+
+    def test_gate06_capture_region_frame_crop_and_black_screen_guard(self):
+        backend = _FakeBackend()
+        backend.processes = [be.ProcessInfo(pid=600, exe="boss-zhipin.exe")]
+        backend.windows = [
+            be.WindowInfo(
+                hwnd=0x3102A,
+                pid=600,
+                class_name="Chrome_WidgetWin_0",
+                title="BOSS直聘",
+                is_visible=True,
+                width=500,
+                height=400,
+                rect=(100, 50, 600, 450),
+            )
+        ]
+        backend.docs_by_hwnd[0x3102A] = [
+            be.DocumentInfo(runtime_id=(1, 1), url="https://www.zhipin.com/web/client/recommend", source_hwnd=0x3102A)
+        ]
+        adapter = be.BossElectronAdapter(backend=backend)
+        adapter.detect_state()
+
+        # Rich window -> cropped AutomationId="resume" region passes health check
+        backend.capture_result = (_make_rich_bgra(500, 400), 500, 400)
+        res_ok = adapter.capture_region_frame({"x": 120, "y": 70, "width": 120, "height": 100})
+        self.assertTrue(res_ok["ok"])
+        self.assertEqual(res_ok["width"], 120)
+        self.assertEqual(res_ok["height"], 100)
+        self.assertEqual(res_ok["relative_crop"], {"x": 20, "y": 20, "width": 120, "height": 100})
+        self.assertEqual(backend.capture_flags_seen[-1], be.PW_RENDERFULLCONTENT)
+
+        # Black window -> cropped region fails closed to review
+        backend.capture_result = (_make_solid_bgra(0, 500, 400), 500, 400)
+        res_black = adapter.capture_region_frame({"x": 120, "y": 70, "width": 120, "height": 100})
+        self.assertFalse(res_black["ok"])
+        self.assertEqual(res_black["fallback_decision"], "review")
+        self.assertIsNone(res_black["bgra"])
 
 
 if __name__ == "__main__":
