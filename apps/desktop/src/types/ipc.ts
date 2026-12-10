@@ -4,7 +4,18 @@ export type DockMode =
   | 'docked_drawer'
   | 'pinned_split';
 
-export type HealthLevel = 'ok' | 'warning' | 'error';
+export type HealthLevel = 'ok' | 'warning' | 'error' | 'critical';
+
+export type AlertSeverity = 'info' | 'warning' | 'error' | 'critical';
+
+export type AnomalyCode =
+  | 'human_verification_required'
+  | 'login_expired'
+  | 'rate_limited'
+  | 'window_lost'
+  | 'capture_black_frame'
+  | 'selector_mismatch'
+  | (string & {});
 
 export type RunPhase = 'idle' | 'running' | 'paused' | 'stopping' | 'error';
 
@@ -39,6 +50,7 @@ export interface SystemHealthResult {
   uia_ready: boolean;
   dpapi_ready: boolean;
   summary: string;
+  active_alert?: ActiveAlert | null;
 }
 
 export interface SelfCheckItem {
@@ -133,12 +145,17 @@ export interface TodayStats {
 
 export interface RunStatusResult {
   phase: RunPhase;
+  state?: RunPhase;
+  run_id?: string | null;
   active_job_id: string | null;
   active_job_title: string | null;
   target_count: number;
   completed_count: number;
   current_step: string;
   on_secondary_display: boolean;
+  display?: 'primary' | 'secondary';
+  pause_reason?: string | null;
+  active_alert?: ActiveAlert | null;
   stats: TodayStats;
 }
 
@@ -172,10 +189,70 @@ export interface LogEntry {
   message: string;
 }
 
+export interface ActiveAlert {
+  severity: AlertSeverity;
+  code: AnomalyCode;
+  title: string;
+  detail: string;
+  requires_manual_resume: boolean;
+  play_sound: boolean;
+  send_toast: boolean;
+  boss_on_secondary_display: boolean;
+  detected_at: string;
+  source?: string;
+  matched_signal?: string;
+  run_id?: string | null;
+  acknowledged?: boolean;
+  acknowledged_at?: string | null;
+  reminder?: boolean;
+}
+
 export interface HealthAlertEvent {
-  level: 'info' | 'warning' | 'error';
-  code: string;
-  message: string;
+  severity?: AlertSeverity;
+  level?: AlertSeverity;
+  code: AnomalyCode;
+  title?: string;
+  detail?: string;
+  message?: string;
+  issues?: string[];
+  requires_manual_resume?: boolean;
+  play_sound?: boolean;
+  send_toast?: boolean;
+  boss_on_secondary_display?: boolean;
+  detected_at?: string;
+  at?: number;
+  source?: string;
+  matched_signal?: string;
+  run_id?: string | null;
+  acknowledged?: boolean;
+  acknowledged_at?: string | null;
+  reminder?: boolean;
+}
+
+export interface RecallBossResult {
+  ok: boolean;
+  hwnd?: number;
+  recalled: boolean;
+  was_on_secondary_display?: boolean;
+  moved_to_primary?: boolean;
+  display: string;
+  brought_to_foreground?: boolean;
+  reason?: string;
+}
+
+export interface AnomalyStatusResult {
+  running: boolean;
+  interval_seconds: number;
+  last_checked_at: string | null;
+  active_alert: ActiveAlert | null;
+  history_count: number;
+}
+
+export interface AnomalyAcknowledgeResult {
+  ok: boolean;
+  acknowledged: boolean;
+  reason?: string;
+  active_alert: ActiveAlert | null;
 }
 
 export interface DiagnosticsExportResult {

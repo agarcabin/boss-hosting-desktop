@@ -1,3 +1,4 @@
+pub mod alerts;
 pub mod dock_geometry;
 pub mod dock_manager;
 pub mod sidecar;
@@ -33,17 +34,66 @@ pub struct HostInfo {
     pub updater_pubkey_configured: bool,
 }
 
+async fn invoke_sidecar_rpc(
+    sidecar: SidecarManager,
+    method: String,
+    payload: Value,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || sidecar.call_rpc(&method, payload))
+        .await
+        .map_err(|e| format!("RPC worker join error: {e}"))?
+}
+
 #[tauri::command]
 async fn rpc_call(
     state: State<'_, AppState>,
     method: String,
     params: Option<Value>,
 ) -> Result<Value, String> {
-    let sidecar = state.sidecar.clone();
     let payload = params.unwrap_or_else(|| json!({}));
-    tauri::async_runtime::spawn_blocking(move || sidecar.call_rpc(&method, payload))
-        .await
-        .map_err(|e| format!("RPC worker join error: {e}"))?
+    invoke_sidecar_rpc(state.sidecar.clone(), method, payload).await
+}
+
+#[tauri::command]
+async fn recall_boss(state: State<'_, AppState>) -> Result<Value, String> {
+    invoke_sidecar_rpc(
+        state.sidecar.clone(),
+        "system.recall_boss".to_string(),
+        json!({}),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn acknowledge_anomaly(
+    state: State<'_, AppState>,
+    code: Option<String>,
+) -> Result<Value, String> {
+    let payload = match code {
+        Some(c) if !c.trim().is_empty() => json!({ "code": c.trim() }),
+        _ => json!({}),
+    };
+    invoke_sidecar_rpc(
+        state.sidecar.clone(),
+        "anomaly.acknowledge".to_string(),
+        payload,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn get_anomaly_status(
+    state: State<'_, AppState>,
+    inspect: Option<bool>,
+    check_screenshot: Option<bool>,
+    check_selectors: Option<bool>,
+) -> Result<Value, String> {
+    let payload = json!({
+        "inspect": inspect.unwrap_or(false),
+        "check_screenshot": check_screenshot.unwrap_or(false),
+        "check_selectors": check_selectors.unwrap_or(false),
+    });
+    invoke_sidecar_rpc(state.sidecar.clone(), "anomaly.status".to_string(), payload).await
 }
 
 #[tauri::command]
@@ -213,6 +263,9 @@ pub fn run() {
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             rpc_call,
+            recall_boss,
+            acknowledge_anomaly,
+            get_anomaly_status,
             set_dock_mode,
             set_input_focus_mode,
             get_dock_status,

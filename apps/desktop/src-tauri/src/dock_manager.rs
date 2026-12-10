@@ -175,6 +175,17 @@ impl DockManager {
         Ok(g.last_event.clone())
     }
 
+    /// Auto-expand from collapsed `DockedStrip` to `DockedDrawer` on critical alerts,
+    /// keeping `WS_EX_NOACTIVATE` active so the user's current foreground work is not stolen.
+    /// Returns `Ok(None)` when already expanded (`DockedDrawer`/`PinnedSplit`) or hidden.
+    pub fn expand_from_strip_if_collapsed(&self) -> Result<Option<BossWindowEvent>, String> {
+        if self.current_mode() != DockMode::DockedStrip {
+            return Ok(None);
+        }
+        let ev = self.set_mode(DockMode::DockedDrawer)?;
+        Ok(Some(ev))
+    }
+
     /// Toggle `WS_EX_NOACTIVATE` so normal clicks never steal BOSS focus, while active
     /// `<input>` / `<textarea>` editing temporarily enables keyboard/IME focus.
     pub fn set_input_focus_mode(&self, enabled: bool) -> Result<(), String> {
@@ -822,5 +833,55 @@ mod win_imp {
         }
 
         Err("未找到 BOSS 直聘官方客户端（boss-zhipin.exe），请先安装或手动启动一次".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dock_geometry::{MonitorWorkArea, Rect};
+
+    fn sample_boss_snapshot() -> BossWindowSnapshot {
+        BossWindowSnapshot {
+            hwnd: 0x3102a,
+            pid: 4242,
+            class_name: "Chrome_WidgetWin_0".to_string(),
+            title: "BOSS直聘".to_string(),
+            frame_rect: Rect::new(100, 80, 1300, 920),
+            is_visible: true,
+            is_iconic: false,
+            is_zoomed: false,
+            is_foreground: true,
+            monitor: MonitorWorkArea::default(),
+        }
+    }
+
+    #[test]
+    fn test_expand_from_strip_if_collapsed_transitions_only_from_strip() {
+        let dock = DockManager::new();
+        // DetachedHidden -> no-op
+        assert!(dock.expand_from_strip_if_collapsed().unwrap().is_none());
+
+        // Attach BOSS -> enters DockedStrip by default
+        let snap = sample_boss_snapshot();
+        {
+            let mut g = dock.inner.lock().unwrap();
+            let placement = g.sm.reconcile(Some(&snap));
+            assert_eq!(placement.mode, DockMode::DockedStrip);
+            g.last_snapshot = Some(snap);
+        }
+        assert_eq!(dock.current_mode(), DockMode::DockedStrip);
+
+        // Critical alert auto-expand: DockedStrip -> DockedDrawer with NOACTIVATE preserved
+        let expanded = dock
+            .expand_from_strip_if_collapsed()
+            .unwrap()
+            .expect("should auto-expand from DockedStrip");
+        assert_eq!(expanded.mode, DockMode::DockedDrawer);
+        assert!(!expanded.focus_input_mode);
+        assert_eq!(dock.current_mode(), DockMode::DockedDrawer);
+
+        // Already DockedDrawer -> no-op
+        assert!(dock.expand_from_strip_if_collapsed().unwrap().is_none());
     }
 }

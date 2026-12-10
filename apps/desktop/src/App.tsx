@@ -1,20 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
-  AlertTriangle,
   Briefcase,
   ChevronRight,
   MessageSquareText,
   Pin,
   PinOff,
   Settings,
-  X,
 } from 'lucide-react';
 import type {
+  ActiveAlert,
   AppConfigResult,
   BossWindowEvent,
   DockMode,
-  HealthAlertEvent,
   HealthLevel,
   HostInfo,
   JobSummary,
@@ -24,8 +22,9 @@ import type {
   RunStatusResult,
   TakeoverItem,
 } from './types/ipc';
-import { ipc, isTauriRuntime } from './lib/ipc';
+import { ipc, isTauriRuntime, normalizeHealthAlert, normalizeRunStatus } from './lib/ipc';
 import { EdgeStrip } from './components/EdgeStrip';
+import { AnomalyAlertBanner, type AlertBusyAction } from './components/AnomalyAlertBanner';
 import { OnboardingBanner } from './components/OnboardingBanner';
 import { HostingTab } from './components/HostingTab';
 import { ReplyTab } from './components/ReplyTab';
@@ -107,7 +106,9 @@ export function App(): React.JSX.Element {
   const [replyQueue, setReplyQueue] = useState<ReplyQueueEvent>(DEFAULT_REPLY_QUEUE);
   const [takeovers, setTakeovers] = useState<TakeoverItem[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [alertBanner, setAlertBanner] = useState<HealthAlertEvent | null>(null);
+  const [activeAlert, setActiveAlert] = useState<ActiveAlert | null>(null);
+  const [alertBusyAction, setAlertBusyAction] = useState<AlertBusyAction>(null);
+  const [resumeRejectedMessage, setResumeRejectedMessage] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
   const notify = useCallback((text: string, level: 'info' | 'warn' | 'error' = 'info') => {
@@ -133,22 +134,30 @@ export function App(): React.JSX.Element {
       if (infoRes.status === 'fulfilled') {
         setHostInfo(infoRes.value);
         if (infoRes.value.legacy_conflicts.length > 0) {
-          setAlertBanner({
-            level: 'warning',
-            code: 'legacy_conflict',
-            message: `检测到旧版托管进程（${infoRes.value.legacy_conflicts.join(', ')}），请先退出旧版后再托管`,
-          });
+          setActiveAlert((prev) =>
+            prev && (prev.severity === 'critical' || prev.requires_manual_resume)
+              ? prev
+              : normalizeHealthAlert({
+                  level: 'warning',
+                  code: 'legacy_instance_conflict',
+                  title: '检测到旧版托管进程冲突',
+                  message: `检测到旧版托管进程（${infoRes.value.legacy_conflicts.join(', ')}），请先退出旧版后再托管`,
+                  requires_manual_resume: false,
+                }),
+          );
         }
       }
 
-      const [cfgRes, jobsRes, statusRes, mapRes, takeRes, logRes] = await Promise.allSettled([
-        ipc.configGet(),
-        ipc.jobsList(),
-        ipc.runStatus(),
-        ipc.replyMappingsGet(),
-        ipc.replyTakeoversList(),
-        ipc.logsRecent(60),
-      ]);
+      const [cfgRes, jobsRes, statusRes, anomalyRes, mapRes, takeRes, logRes] =
+        await Promise.allSettled([
+          ipc.configGet(),
+          ipc.jobsList(),
+          ipc.runStatus(),
+          ipc.getAnomalyStatus(),
+          ipc.replyMappingsGet(),
+          ipc.replyTakeoversList(),
+          ipc.logsRecent(60),
+        ]);
       if (!active) return;
       if (cfgRes.status === 'fulfilled') setConfig(cfgRes.value);
       if (jobsRes.status === 'fulfilled') {
@@ -157,7 +166,23 @@ export function App(): React.JSX.Element {
           setSelectedJobId((prev) => prev || jobsRes.value[0].id);
         }
       }
-      if (statusRes.status === 'fulfilled') setRunStatus(statusRes.value);
+      let hydratedAlert: ActiveAlert | null = null;
+      if (statusRes.status === 'fulfilled') {
+        const normalized = normalizeRunStatus(
+          statusRes.value as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+          DEFAULT_RUN_STATUS,
+        );
+        setRunStatus(normalized);
+        if (normalized.active_alert) {
+          hydratedAlert = normalized.active_alert;
+        }
+      }
+      if (anomalyRes.status === 'fulfilled' && anomalyRes.value.active_alert) {
+        hydratedAlert = normalizeHealthAlert(anomalyRes.value.active_alert);
+      }
+      if (hydratedAlert && (!hydratedAlert.acknowledged || hydratedAlert.requires_manual_resume)) {
+        setActiveAlert(hydratedAlert);
+      }
       if (mapRes.status === 'fulfilled') setMappings(mapRes.value);
       if (takeRes.status === 'fulfilled') setTakeovers(takeRes.value);
       if (logRes.status === 'fulfilled') setLogs(logRes.value);
@@ -172,7 +197,20 @@ export function App(): React.JSX.Element {
           if (active) setBossWindow(ev);
         },
         onRunState: (st) => {
-          if (active) setRunStatus(st);
+          if (!active) return;
+          setRunStatus((prev) => {
+            const normalized = normalizeRunStatus(
+              st as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+              prev,
+            );
+            if (normalized.active_alert) {
+              setActiveAlert(normalized.active_alert);
+            } else if (normalized.active_alert === null && normalized.phase === 'running') {
+              setActiveAlert(null);
+              setResumeRejectedMessage(null);
+            }
+            return normalized;
+          });
         },
         onReplyQueue: (q) => {
           if (active) setReplyQueue(q);
@@ -182,8 +220,19 @@ export function App(): React.JSX.Element {
             setLogs((prev) => [...prev.slice(-119), entry]);
           }
         },
-        onHealthAlert: (alert) => {
-          if (active) setAlertBanner(alert);
+        onHealthAlert: (rawAlert) => {
+          if (!active) return;
+          const normalized = normalizeHealthAlert(rawAlert);
+          setActiveAlert(normalized);
+          if (normalized.reminder) {
+            setResumeRejectedMessage(
+              normalized.code === 'human_verification_required'
+                ? '页面仍存在人机验证，请完成验证后再试'
+                : '页面异常仍未解除，请人工处理后再试',
+            );
+          } else {
+            setResumeRejectedMessage(null);
+          }
         },
       })
       .then((fn) => {
@@ -208,10 +257,111 @@ export function App(): React.JSX.Element {
     [notify],
   );
 
+  const handleRecallBoss = useCallback(async () => {
+    setAlertBusyAction('recall');
+    try {
+      const res = await ipc.recallBoss();
+      if (res.ok) {
+        setRunStatus((prev) => ({
+          ...prev,
+          on_secondary_display: false,
+          display: 'primary',
+        }));
+        setActiveAlert((prev) =>
+          prev ? { ...prev, boss_on_secondary_display: false } : prev,
+        );
+        notify('已将 BOSS 窗口召回至主屏前台，请人工完成验证后再恢复', 'info');
+      } else {
+        notify(`召回 BOSS 失败（${res.reason ?? '未找到窗口'}）`, 'error');
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setAlertBusyAction(null);
+    }
+  }, [notify]);
+
+  const handleResumeHosting = useCallback(async () => {
+    setAlertBusyAction('resume');
+    setResumeRejectedMessage(null);
+    try {
+      const nextRaw = await ipc.runResume();
+      setRunStatus((prev) =>
+        normalizeRunStatus(
+          nextRaw as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+          prev,
+        ),
+      );
+      setActiveAlert(null);
+      setResumeRejectedMessage(null);
+      notify('页面复查通过，已恢复托管运行', 'info');
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      if (
+        rawMsg.includes('anomaly_still_active') ||
+        rawMsg.includes('-32021') ||
+        rawMsg.includes('human_verification_required')
+      ) {
+        const isCaptcha =
+          rawMsg.includes('human_verification_required') ||
+          activeAlert?.code === 'human_verification_required';
+        setResumeRejectedMessage(
+          isCaptcha
+            ? '页面仍存在人机验证，请完成验证后再试'
+            : '页面异常仍未解除，请先处理 BOSS 客户端后再试',
+        );
+      } else if (rawMsg.includes('no_active_run')) {
+        try {
+          const check = await ipc.getAnomalyStatus({ inspect: true });
+          if (check.active_alert) {
+            setActiveAlert(normalizeHealthAlert(check.active_alert));
+            setResumeRejectedMessage(
+              check.active_alert.code === 'human_verification_required'
+                ? '页面仍存在人机验证，请完成验证后再试'
+                : '页面异常仍未解除，请先处理 BOSS 客户端后再试',
+            );
+          } else {
+            setActiveAlert(null);
+            setResumeRejectedMessage(null);
+            notify('页面异常已解除，当前无运行中的托管任务，可重新启动托管', 'info');
+          }
+        } catch (inspectErr) {
+          setResumeRejectedMessage(
+            inspectErr instanceof Error ? inspectErr.message : String(inspectErr),
+          );
+        }
+      } else {
+        setResumeRejectedMessage(rawMsg);
+      }
+    } finally {
+      setAlertBusyAction(null);
+    }
+  }, [activeAlert, notify]);
+
+  const handleAcknowledgeAlert = useCallback(async () => {
+    const code = activeAlert?.code;
+    setAlertBusyAction('ack');
+    try {
+      await ipc.acknowledgeAnomaly(code);
+    } catch {
+      // Allow dismissing client-side host warnings even if sidecar is not connected.
+    } finally {
+      setActiveAlert(null);
+      setResumeRejectedMessage(null);
+      setAlertBusyAction(null);
+    }
+  }, [activeAlert]);
+
   const healthLevel: HealthLevel = useMemo(() => {
-    if (alertBanner?.level === 'error' || runStatus.phase === 'error') return 'error';
     if (
-      alertBanner?.level === 'warning' ||
+      activeAlert?.severity === 'critical' ||
+      activeAlert?.code === 'human_verification_required'
+    ) {
+      return 'critical';
+    }
+    if (activeAlert?.severity === 'error' || runStatus.phase === 'error') return 'error';
+    if (
+      activeAlert?.severity === 'warning' ||
       !config.configured ||
       runStatus.phase === 'paused' ||
       !bossWindow.attached
@@ -219,7 +369,7 @@ export function App(): React.JSX.Element {
       return 'warning';
     }
     return 'ok';
-  }, [alertBanner, config.configured, runStatus.phase, bossWindow.attached]);
+  }, [activeAlert, config.configured, runStatus.phase, bossWindow.attached]);
 
   const isStrip = bossWindow.mode === 'docked_strip';
   const isPinned = bossWindow.mode === 'pinned_split';
@@ -229,6 +379,7 @@ export function App(): React.JSX.Element {
       <div className="shell-root shell-root--strip">
         <EdgeStrip
           health={healthLevel}
+          activeAlert={activeAlert}
           replyQueue={replyQueue}
           onExpand={() => void switchDockMode('docked_drawer')}
         />
@@ -276,20 +427,16 @@ export function App(): React.JSX.Element {
         </div>
       </header>
 
-      {/* Global Health Alert Banner */}
-      {alertBanner && (
-        <div className={`alert-banner alert-banner--${alertBanner.level}`}>
-          <AlertTriangle size={14} className="alert-icon" />
-          <span className="alert-text">{alertBanner.message}</span>
-          <button
-            type="button"
-            className="alert-close"
-            aria-label="关闭提示"
-            onClick={() => setAlertBanner(null)}
-          >
-            <X size={13} />
-          </button>
-        </div>
+      {/* Global Anomaly / Human-Verification Alert Banner (pinned across all 4 tabs) */}
+      {activeAlert && (
+        <AnomalyAlertBanner
+          alert={activeAlert}
+          busyAction={alertBusyAction}
+          resumeRejectedMessage={resumeRejectedMessage}
+          onRecallBoss={() => void handleRecallBoss()}
+          onResumeHosting={() => void handleResumeHosting()}
+          onAcknowledge={() => void handleAcknowledgeAlert()}
+        />
       )}
 
       {/* 4 Primary Navigation Tabs */}
@@ -385,6 +532,34 @@ export function App(): React.JSX.Element {
           />
         )}
       </main>
+
+      {/* Pure-browser preview alert trigger bar (hidden in Tauri production runtime) */}
+      {!isTauriRuntime() && (
+        <footer className="preview-mock-bar" aria-label="纯浏览器 Mock 告警演示">
+          <span className="preview-mock-label">预览演示</span>
+          <button
+            type="button"
+            className="btn btn-danger btn-xs"
+            onClick={() => ipc.triggerPreviewHealthAlert('human_verification_required')}
+          >
+            模拟人机验证
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            onClick={() => ipc.triggerPreviewHealthAlert('warning')}
+          >
+            模拟一般告警
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            onClick={() => void switchDockMode('docked_strip')}
+          >
+            10px 条
+          </button>
+        </footer>
+      )}
 
       {/* Toast Notification */}
       {toast && (

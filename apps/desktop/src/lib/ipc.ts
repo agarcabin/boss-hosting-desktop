@@ -1,6 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import type {
+  ActiveAlert,
+  AlertSeverity,
+  AnomalyAcknowledgeResult,
+  AnomalyStatusResult,
   AppConfigResult,
   AppConfigSavePayload,
   BossWindowEvent,
@@ -13,8 +17,10 @@ import type {
   JobSummary,
   JobSwitches,
   LogEntry,
+  RecallBossResult,
   ReplyMappingRow,
   ReplyQueueEvent,
+  RunPhase,
   RunStatusResult,
   SelfCheckResult,
   SystemHealthResult,
@@ -23,6 +29,155 @@ import type {
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+const DEFAULT_ALERT_TITLES: Record<string, string> = {
+  human_verification_required: '检测到人机验证，已自动暂停托管',
+  login_expired: 'BOSS 登录态已失效，已自动暂停托管',
+  rate_limited: '触发 BOSS 频控或上限限制，已自动暂停托管',
+  window_lost: 'BOSS 客户端窗口已关闭或失联，已自动暂停托管',
+  capture_black_frame: '检测到 BOSS 截图异常，已自动暂停托管',
+  selector_mismatch: 'BOSS 页面核心控件失配，已自动暂停托管',
+  boss_self_check_blocked: 'BOSS 环境自检发现待处理项',
+  legacy_instance_conflict: '检测到旧版托管进程冲突',
+};
+
+function coerceSeverity(raw?: string): AlertSeverity {
+  const s = (raw ?? '').trim().toLowerCase();
+  if (s === 'critical' || s === 'error' || s === 'warning' || s === 'info') {
+    return s;
+  }
+  return 'warning';
+}
+
+/**
+ * Normalize either a structured Python `AnomalyAlert` or a legacy host `event.health_alert`
+ * into a uniform `ActiveAlert` consumed by the React alert banner and 10px edge strip.
+ */
+export function normalizeHealthAlert(raw: HealthAlertEvent): ActiveAlert {
+  const code = String(raw.code || 'unknown_alert');
+  const severity = coerceSeverity(raw.severity ?? raw.level);
+  const title =
+    (raw.title && raw.title.trim()) ||
+    DEFAULT_ALERT_TITLES[code] ||
+    (severity === 'critical' ? '检测到严重异常，已自动暂停托管' : '系统健康提醒');
+  const detail =
+    (raw.detail && raw.detail.trim()) ||
+    (raw.message && raw.message.trim()) ||
+    (Array.isArray(raw.issues) && raw.issues.length > 0 ? raw.issues.join('；') : '');
+  const detectedAt =
+    raw.detected_at ||
+    (typeof raw.at === 'number' && Number.isFinite(raw.at)
+      ? new Date(raw.at * 1000).toISOString()
+      : new Date().toISOString());
+
+  const requiresManualResume =
+    typeof raw.requires_manual_resume === 'boolean'
+      ? raw.requires_manual_resume
+      : severity === 'critical' || code === 'human_verification_required';
+
+  return {
+    severity,
+    code,
+    title,
+    detail,
+    requires_manual_resume: requiresManualResume,
+    play_sound: Boolean(raw.play_sound),
+    send_toast: Boolean(raw.send_toast),
+    boss_on_secondary_display: Boolean(raw.boss_on_secondary_display),
+    detected_at: detectedAt,
+    source: raw.source,
+    matched_signal: raw.matched_signal,
+    run_id: raw.run_id ?? null,
+    acknowledged: Boolean(raw.acknowledged),
+    acknowledged_at: raw.acknowledged_at ?? null,
+    reminder: Boolean(raw.reminder),
+  };
+}
+
+/**
+ * Normalize a `run.status` or `event.run_state` payload across Python sidecar and preview shapes.
+ */
+export function normalizeRunStatus(
+  raw: Partial<RunStatusResult> & Record<string, unknown>,
+  fallback: RunStatusResult,
+): RunStatusResult {
+  const rawPhase = (raw.phase ?? raw.state ?? fallback.phase) as RunPhase;
+  const displayStr = typeof raw.display === 'string' ? raw.display : undefined;
+  const onSecondary =
+    typeof raw.on_secondary_display === 'boolean'
+      ? raw.on_secondary_display
+      : displayStr !== undefined
+        ? displayStr === 'secondary'
+        : fallback.on_secondary_display;
+
+  const rawStats = (raw.stats ?? {}) as Partial<RunStatusResult['stats']> & {
+    sent?: number;
+    skipped?: number;
+    review?: number;
+  };
+  const stats = {
+    judged:
+      typeof rawStats.judged === 'number'
+        ? rawStats.judged
+        : typeof rawStats.viewed === 'number'
+          ? rawStats.viewed
+          : fallback.stats.judged,
+    viewed: typeof rawStats.viewed === 'number' ? rawStats.viewed : fallback.stats.viewed,
+    greeted:
+      typeof rawStats.greeted === 'number'
+        ? rawStats.greeted
+        : typeof rawStats.sent === 'number'
+          ? rawStats.sent
+          : fallback.stats.greeted,
+    replied: typeof rawStats.replied === 'number' ? rawStats.replied : fallback.stats.replied,
+    takeover:
+      typeof rawStats.takeover === 'number'
+        ? rawStats.takeover
+        : typeof rawStats.review === 'number'
+          ? rawStats.review
+          : fallback.stats.takeover,
+  };
+
+  const activeAlertRaw = raw.active_alert as HealthAlertEvent | null | undefined;
+  const activeAlert =
+    activeAlertRaw === null
+      ? null
+      : activeAlertRaw !== undefined
+        ? normalizeHealthAlert(activeAlertRaw)
+        : fallback.active_alert ?? null;
+
+  return {
+    ...fallback,
+    ...raw,
+    phase: rawPhase,
+    state: rawPhase,
+    on_secondary_display: onSecondary,
+    pause_reason:
+      raw.pause_reason !== undefined ? (raw.pause_reason as string | null) : fallback.pause_reason ?? null,
+    active_alert: activeAlert,
+    stats,
+  };
+}
+
+interface PreviewEventHandlers {
+  onRunState?: (payload: RunStatusResult) => void;
+  onReplyQueue?: (payload: ReplyQueueEvent) => void;
+  onBossWindow?: (payload: BossWindowEvent) => void;
+  onLog?: (payload: LogEntry) => void;
+  onHealthAlert?: (payload: HealthAlertEvent) => void;
+}
+
+const previewSubscribers = new Set<PreviewEventHandlers>();
+
+function emitPreviewEvent<K extends keyof PreviewEventHandlers>(
+  key: K,
+  payload: Parameters<NonNullable<PreviewEventHandlers[K]>>[0],
+): void {
+  for (const sub of previewSubscribers) {
+    const fn = sub[key] as ((arg: typeof payload) => void) | undefined;
+    fn?.(payload);
+  }
 }
 
 /**
@@ -34,6 +189,8 @@ const previewState: {
   configured: boolean;
   config: AppConfigResult;
   runStatus: RunStatusResult;
+  activeAlert: ActiveAlert | null;
+  previewResumeRejectOnce: boolean;
   jobs: JobSummary[];
   mappings: ReplyMappingRow[];
   takeovers: TakeoverItem[];
@@ -41,6 +198,8 @@ const previewState: {
 } = {
   dockMode: 'docked_drawer',
   configured: false,
+  activeAlert: null,
+  previewResumeRejectOnce: false,
   config: {
     configured: false,
     llm: {
@@ -155,6 +314,74 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
 
     case 'system.wake_boss':
       return { ok: true, message: '预览模式：已模拟发送 BOSS 唤起信号' } as T;
+
+    case 'system.recall_boss': {
+      const wasSecondary =
+        previewState.runStatus.on_secondary_display ||
+        Boolean(previewState.activeAlert?.boss_on_secondary_display);
+      previewState.runStatus.on_secondary_display = false;
+      previewState.runStatus.display = 'primary';
+      if (previewState.activeAlert) {
+        previewState.activeAlert = {
+          ...previewState.activeAlert,
+          boss_on_secondary_display: false,
+        };
+        previewState.runStatus.active_alert = structuredClone(previewState.activeAlert);
+        emitPreviewEvent('onHealthAlert', structuredClone(previewState.activeAlert));
+      }
+      emitPreviewEvent('onRunState', structuredClone(previewState.runStatus));
+      return {
+        ok: true,
+        hwnd: 0x3102a,
+        recalled: true,
+        was_on_secondary_display: wasSecondary,
+        moved_to_primary: wasSecondary,
+        display: '主屏',
+        brought_to_foreground: true,
+      } satisfies RecallBossResult as T;
+    }
+
+    case 'anomaly.status':
+      return {
+        running: true,
+        interval_seconds: 1.5,
+        last_checked_at: new Date().toISOString(),
+        active_alert: previewState.activeAlert ? structuredClone(previewState.activeAlert) : null,
+        history_count: previewState.activeAlert ? 1 : 0,
+      } satisfies AnomalyStatusResult as T;
+
+    case 'anomaly.acknowledge': {
+      if (!previewState.activeAlert) {
+        return {
+          ok: true,
+          acknowledged: false,
+          active_alert: null,
+        } satisfies AnomalyAcknowledgeResult as T;
+      }
+      const reqCode = typeof params.code === 'string' ? params.code.trim() : '';
+      if (reqCode && reqCode !== previewState.activeAlert.code) {
+        return {
+          ok: false,
+          acknowledged: false,
+          reason: 'alert_code_mismatch',
+          active_alert: structuredClone(previewState.activeAlert),
+        } satisfies AnomalyAcknowledgeResult as T;
+      }
+      const acked: ActiveAlert = {
+        ...previewState.activeAlert,
+        acknowledged: true,
+        acknowledged_at: new Date().toISOString(),
+      };
+      previewState.activeAlert = acked.requires_manual_resume ? acked : null;
+      previewState.runStatus.active_alert = previewState.activeAlert
+        ? structuredClone(previewState.activeAlert)
+        : null;
+      return {
+        ok: true,
+        acknowledged: true,
+        active_alert: acked,
+      } satisfies AnomalyAcknowledgeResult as T;
+    }
 
     case 'system.self_check':
       return {
@@ -283,10 +510,33 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       previewState.runStatus.current_step = '已暂停';
       return structuredClone(previewState.runStatus) as T;
 
-    case 'run.resume':
+    case 'run.resume': {
+      if (
+        previewState.activeAlert &&
+        previewState.activeAlert.requires_manual_resume &&
+        previewState.previewResumeRejectOnce
+      ) {
+        previewState.previewResumeRejectOnce = false;
+        const reminder: ActiveAlert = {
+          ...previewState.activeAlert,
+          reminder: true,
+          detected_at: new Date().toISOString(),
+        };
+        previewState.activeAlert = reminder;
+        previewState.runStatus.active_alert = structuredClone(reminder);
+        emitPreviewEvent('onHealthAlert', structuredClone(reminder));
+        throw new Error(`anomaly_still_active:${reminder.code}`);
+      }
+      previewState.activeAlert = null;
+      previewState.previewResumeRejectOnce = false;
       previewState.runStatus.phase = 'running';
+      previewState.runStatus.state = 'running';
+      previewState.runStatus.pause_reason = null;
+      previewState.runStatus.active_alert = null;
       previewState.runStatus.current_step = '继续托管中';
+      emitPreviewEvent('onRunState', structuredClone(previewState.runStatus));
       return structuredClone(previewState.runStatus) as T;
+    }
 
     case 'run.stop':
       previewState.runStatus.phase = 'idle';
@@ -327,10 +577,40 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
 }
 
 export const ipc = {
-  // --- System ---
+  // --- System & Anomaly ---
   systemHealth: () => rpcCall<SystemHealthResult>('system.health'),
   systemWakeBoss: () => rpcCall<{ ok: boolean; message?: string }>('system.wake_boss'),
   systemSelfCheck: () => rpcCall<SelfCheckResult>('system.self_check'),
+  recallBoss: async (): Promise<RecallBossResult> => {
+    if (isTauriRuntime()) {
+      return invoke<RecallBossResult>('recall_boss');
+    }
+    return previewRpc<RecallBossResult>('system.recall_boss', {});
+  },
+  acknowledgeAnomaly: async (code?: string): Promise<AnomalyAcknowledgeResult> => {
+    if (isTauriRuntime()) {
+      return invoke<AnomalyAcknowledgeResult>('acknowledge_anomaly', { code: code ?? null });
+    }
+    return previewRpc<AnomalyAcknowledgeResult>('anomaly.acknowledge', code ? { code } : {});
+  },
+  getAnomalyStatus: async (options?: {
+    inspect?: boolean;
+    check_screenshot?: boolean;
+    check_selectors?: boolean;
+  }): Promise<AnomalyStatusResult> => {
+    if (isTauriRuntime()) {
+      return invoke<AnomalyStatusResult>('get_anomaly_status', {
+        inspect: options?.inspect ?? false,
+        checkScreenshot: options?.check_screenshot ?? false,
+        checkSelectors: options?.check_selectors ?? false,
+      });
+    }
+    return previewRpc<AnomalyStatusResult>('anomaly.status', {
+      inspect: options?.inspect ?? false,
+      check_screenshot: options?.check_screenshot ?? false,
+      check_selectors: options?.check_selectors ?? false,
+    });
+  },
 
   // --- Config ---
   configGet: () => rpcCall<AppConfigResult>('config.get'),
@@ -456,6 +736,76 @@ export const ipc = {
     }
   },
 
+  // --- Pure-browser preview helper (no-op in Tauri production runtime) ---
+  triggerPreviewHealthAlert: (
+    preset: 'human_verification_required' | 'warning' | 'clear',
+    options?: { rejectFirstResume?: boolean; onSecondaryDisplay?: boolean },
+  ): void => {
+    if (isTauriRuntime()) {
+      return;
+    }
+    if (preset === 'clear') {
+      previewState.activeAlert = null;
+      previewState.previewResumeRejectOnce = false;
+      previewState.runStatus.active_alert = null;
+      previewState.runStatus.pause_reason = null;
+      emitPreviewEvent('onRunState', structuredClone(previewState.runStatus));
+      return;
+    }
+
+    if (preset === 'human_verification_required') {
+      const onSecondary = options?.onSecondaryDisplay ?? true;
+      const alert: ActiveAlert = {
+        severity: 'critical',
+        code: 'human_verification_required',
+        title: '检测到人机验证，已自动暂停托管',
+        detail: '在 BOSS 客户端检测到安全/人机验证提示，已冻结所有操作等待人工处理。',
+        requires_manual_resume: true,
+        play_sound: true,
+        send_toast: true,
+        boss_on_secondary_display: onSecondary,
+        detected_at: new Date().toISOString(),
+        source: 'preview_mock',
+        matched_signal: '安全验证',
+        run_id: 'preview-run-01',
+        acknowledged: false,
+        acknowledged_at: null,
+        reminder: false,
+      };
+      previewState.activeAlert = alert;
+      previewState.previewResumeRejectOnce = options?.rejectFirstResume ?? true;
+      previewState.runStatus.phase = 'paused';
+      previewState.runStatus.state = 'paused';
+      previewState.runStatus.pause_reason = 'human_verification_required';
+      previewState.runStatus.on_secondary_display = onSecondary;
+      previewState.runStatus.display = onSecondary ? 'secondary' : 'primary';
+      previewState.runStatus.current_step = '人机验证暂停（等待人工完成）';
+      previewState.runStatus.active_alert = structuredClone(alert);
+      emitPreviewEvent('onRunState', structuredClone(previewState.runStatus));
+      emitPreviewEvent('onHealthAlert', structuredClone(alert));
+      return;
+    }
+
+    const warningAlert: ActiveAlert = {
+      severity: 'warning',
+      code: 'boss_self_check_blocked',
+      title: 'BOSS 环境自检发现一般告警',
+      detail: '预览模式：检测到轻微页面加载延迟，不影响人工查看，确认后可点击「知道了」关闭。',
+      requires_manual_resume: false,
+      play_sound: false,
+      send_toast: false,
+      boss_on_secondary_display: false,
+      detected_at: new Date().toISOString(),
+      source: 'preview_mock',
+      acknowledged: false,
+      acknowledged_at: null,
+      reminder: false,
+    };
+    previewState.activeAlert = warningAlert;
+    previewState.previewResumeRejectOnce = false;
+    emitPreviewEvent('onHealthAlert', structuredClone(warningAlert));
+  },
+
   // --- Event subscriptions ---
   subscribeEvents: async (handlers: {
     onRunState?: (payload: RunStatusResult) => void;
@@ -465,7 +815,10 @@ export const ipc = {
     onHealthAlert?: (payload: HealthAlertEvent) => void;
   }): Promise<() => void> => {
     if (!isTauriRuntime()) {
-      return () => {};
+      previewSubscribers.add(handlers);
+      return () => {
+        previewSubscribers.delete(handlers);
+      };
     }
     const unlisteners: UnlistenFn[] = [];
     if (handlers.onRunState) {
