@@ -15,7 +15,7 @@ _Locked via Act 1 grill — by 招聘小管家 + Ivan (2026-12-10)_
 | 2 | **目标宿主边界** | 单一宿主：仅支持 BOSS 官方 Electron 客户端（`boss-zhipin.exe`） | 不维护浏览器备选适配器，架构最精简；把 **Gate 0 实机只读 UIA3 探针** 设为开工前硬门禁，若探针发现硬阻断则先停下升级决策。 |
 | 3 | **技术栈选型** | Tauri 2（Rust + WebView2 + React/TypeScript）+ 复用 Python 托管内核 Sidecar | 零重写继承 287 项单测打磨好的排班/UIA3/账本/OCR/回复引擎；Rust `windows-rs` 做 Win32 磁吸/托盘/Job Object 轻稳且抗杀软误报；1–2 周可出可用 MVP。 |
 | 4 | **侧边栏「嫁接」形态** | Win32 外部伴生双态磁吸：默认极细贴边状态条 + 悬停/点击滑出 360px 抽屉 + 一键固定并排（Pin） | **严禁**修改 `app.asar`/DLL 注入（防触发 `bzlmanifest` 校验与自动更新覆盖）、**严禁**跨进程 `SetParent`（防消息队列互锁死）；控制按钮默认 `NOACTIVATE`，仅输入框编辑态临时激活。 |
-| 5 | **AI 与配置体系** | MVP 纯本机配置：直连 OpenAI 兼容复盘 API（默认适配 DeepSeek）+ 云端 RAG 地址/Key（统一 Windows DPAPI 加密），岗位直读桌面 `自动招呼/02 招呼配置` | 零服务端改造成本，尽快上线；通过抽象 `ConfigProvider` 接口为 Phase 3 对接「招呼配置中心（`new.jiebo.vip/console`）」留好扩展位。 |
+| 5 | **AI 与配置体系** | MVP 纯本机配置：直连 OpenAI 兼容复盘 API（默认适配 DeepSeek）+ 云端 RAG 地址/Key（统一 Windows DPAPI 加密），岗位直读桌面 `自动招呼/02 招呼配置` | 零服务端改造成本，尽快上线；通过抽象 `ConfigProvider` 接口为 Phase 3 对接「招呼配置中心服务端」留好扩展位。 |
 | 6 | **仓库与凭据口径** | 新建公开仓库 `agarcabin/boss-hosting-desktop`，公开源码与安装包 **彻底零明文凭据** | 摆脱 `-skill` 历史命名；彻底取消公开包内打包明文 `cloud-client.json`，首次启动在侧边栏引导粘贴或导入本地配置文件并写入 DPAPI。 |
 
 ---
@@ -158,7 +158,7 @@ flowchart TB
 
 #### [NEW] `engine/secrets_dpapi.py` & `engine/config_provider.py`
 - 所有敏感配置（LLM API Key、RAG API Key、RAG URL、用户名）统一通过 Windows DPAPI（`CryptProtectData` / `CRYPTPROTECT_UI_FORBIDDEN`）加密存储于 `%LOCALAPPDATA%\BossHostingDesktop\secrets.dpapi`，权限收紧至当前用户。
-- `ConfigProvider` 抽象：MVP 实现 `LocalDesktopConfigProvider`（直读 `Desktop\自动招呼\02 招呼配置` 及本机 DPAPI 设置，兼容 Windows 重定向桌面路径）；预留异步同步接口与版本校验钩子，Phase 3 可无缝接入 `JieboConsoleConfigProvider`（对接 `new.jiebo.vip/console`）。
+- `ConfigProvider` 抽象：MVP 实现 `LocalDesktopConfigProvider`（直读 `Desktop\自动招呼\02 招呼配置` 及本机 DPAPI 设置，兼容 Windows 重定向桌面路径）；预留异步同步接口与版本校验钩子，Phase 3 可无缝接入 `JieboConsoleConfigProvider`（对接招呼配置中心服务端）。
 
 #### [NEW] `engine/hosting_sidecar/server.py`
 - 封装 `combined_run.py`、`workflow_runner.py`、`ledger.py` 与 `reply.py` 的控制接口为 Named Pipe JSON-RPC 服务，把原先写文件轮询的 `combined.json` / `commands/` 升级为结构化命令调用 + 实时事件流推送给 Tauri 侧边栏，同时保留 SQLite WAL 持久化以确保异常重启可精确断点续跑。
@@ -172,7 +172,7 @@ flowchart TB
 - **打包与自更新**：
   - 安装形态：Tauri NSIS 安装包（`BossHostingDesktop-Setup-<ver>.exe`）+ 便携绿色 ZIP（含 Rust EXE + 固定 SHA-256 的便携 Python 运行时 + `engine/`），避免 PyInstaller 单文件自解压触发杀软高误报；
   - 更新校验：沿用独立 Ed25519 发布签名 + `.sha256` 校验，支持 GitHub Release 直连与可配置镜像兜底，且更新前检查运行器处于空闲/已停止状态。
-- **公开仓库零凭据硬门禁**：CI 与本地发布脚本强制执行防泄密扫描——Git 仓库与所有 Release 产物 **0 命中** `cloud-client.json`、`rag_*`、`sk-*`、`new.jiebo.vip`、真实客户企业名、候选人 PII、服务器 IP、私钥与 `.dpapi`/`.sqlite3`。
+- **公开仓库零凭据硬门禁**：CI 与本地发布脚本强制执行防泄密扫描——Git 仓库与所有 Release 产物 **0 命中** `cloud-client.json`、`rag_*`、`sk-*`、内部域名、真实客户企业名、候选人 PII、服务器 IP、私钥与 `.dpapi`/`.sqlite3`。
 
 ---
 
@@ -214,5 +214,5 @@ flowchart TB
 - 不修改 `boss-zhipin.exe` 或 `app.asar`，不注入 DLL/JS，不启用 CDP / DOM 抓取。
 - 不兼容或继续维护 Codex Skill / MCP 入口。
 - 不做 Edge/Chrome 浏览器备选宿主适配器。
-- MVP 阶段不改造「招呼配置中心（`new.jiebo.vip/console`）」服务端，仅在桌面端预留 `ConfigProvider` 扩展口。
+- MVP 阶段不改造「招呼配置中心服务端」，仅在桌面端预留 `ConfigProvider` 扩展口。
 - 不支持 macOS / Linux（仅 Windows 10/11 x64）。
