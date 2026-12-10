@@ -209,7 +209,7 @@ class LocalStartupTests(unittest.TestCase):
         self.assertFalse(legacy.exists())
         target = workspace_paths.metadata_path(path)
         self.assertTrue(target.is_file())
-        self.assertTrue(target.is_relative_to(Path(os.environ['BOSS_PROJECT_METADATA_DIR']).resolve()))
+        self.assertTrue(target.resolve().is_relative_to(Path(os.environ['BOSS_PROJECT_METADATA_DIR']).resolve()))
         self.assertEqual(list(self.configs.rglob('*.json')), [])
 
     def test_first_layout_contains_records_configs_and_template(self):
