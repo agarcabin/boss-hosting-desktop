@@ -76,10 +76,12 @@ CT_HYPERLINK = 50005
 CT_IMAGE = 50006
 CT_LIST_ITEM = 50007
 CT_LIST = 50008
+CT_TAB_ITEM = 50019
 CT_TEXT = 50020
 CT_GROUP = 50026
 CT_DOCUMENT = 50030
 CT_WINDOW = 50032
+CT_PANE = 50033
 SCOPE_DESCENDANTS = 4
 
 CONTROL_TYPE_NAMES: dict[int, str] = {
@@ -89,10 +91,12 @@ CONTROL_TYPE_NAMES: dict[int, str] = {
     CT_IMAGE: "Image",
     CT_LIST_ITEM: "ListItem",
     CT_LIST: "List",
+    CT_TAB_ITEM: "TabItem",
     CT_TEXT: "Text",
     CT_GROUP: "Group",
     CT_DOCUMENT: "Document",
     CT_WINDOW: "Window",
+    CT_PANE: "Pane",
 }
 
 PW_RENDERFULLCONTENT = 2
@@ -144,14 +148,38 @@ CLIENT_MODULE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 GREETING_BUTTON_NAMES: tuple[str, ...] = ("打招呼", "继续沟通", "继续打招呼", "立即沟通")
+FORBIDDEN_DESTRUCTIVE_NAMES: frozenset[str] = frozenset(
+    {"举报", "不合适", "删除", "拉黑", "屏蔽", "不感兴趣"}
+)
+RESUME_DIALOG_AUTOMATION_ID_PREFIX = "boss-dynamic-dialog-"
+RESUME_CANVAS_AUTOMATION_ID = "resume"
+COWORKER_TAB_NAMES: tuple[str, ...] = (
+    "同事沟通进度",
+    "同事沟通记录",
+    "沟通记录",
+    "同事沟通",
+    "同事联系记录",
+)
+COWORKER_EMPTY_HINTS: tuple[str, ...] = (
+    "暂无同事沟通记录",
+    "暂无沟通记录",
+    "暂无记录",
+    "还没有同事",
+)
 
-# Gate 0.5 verified post-login semantic selector registry (zero CurrentClassName dependency)
+# Gate 0.5 + Gate 0.6 verified post-login semantic selector registry (zero CurrentClassName dependency)
 ELECTRON_SELECTORS: dict[str, Any] = {
-    "schema_version": "gate0.5-verified-recommend/v2",
+    "schema_version": "gate0.6-verified-resume/v3",
     "provider_mode": "msaa_proxy_semantic_raw_view",
     "verified_post_login": True,
-    "verified_views": ["workbench_shell", "left_nav", "recommend_list", "recommend_header"],
-    "pending_views": ["resume_overlay", "coworker_tab", "chat_index", "login_notice_modal"],
+    "verified_views": [
+        "workbench_shell",
+        "left_nav",
+        "recommend_list",
+        "recommend_header",
+        "resume_overlay",
+    ],
+    "pending_views": ["chat_index", "login_notice_modal"],
     "scroll_strategy": "scroll_item_into_view_first",
     "documents": {
         "login_route": r"#/login(?:[/?]|$)",
@@ -249,30 +277,94 @@ ELECTRON_SELECTORS: dict[str, Any] = {
             "legacy_default_actions": ["按"],
             "class_names": [],
         },
-        # Pending Gate 0.5 subviews (electronic resume overlay, coworker tab, chat page, login notice modal)
+        # Gate 0.6 verified electronic resume overlay selectors (boss-zhipin.exe v1.7.5.1078)
         "resume_dialog": {
-            "control_types": ["Document", "Group"],
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "automation_id_prefix": RESUME_DIALOG_AUTOMATION_ID_PREFIX,
+            "control_types": ["Group"],
+            "resume_frame_url": r"^https://www\.zhipin\.com/web/frame/c-resume(?:/|[?#]|$)",
+            "resume_canvas_automation_id": RESUME_CANVAS_AUTOMATION_ID,
+            "resume_canvas_control_types": ["Image", "Group"],
             "class_names": [],
-            "pending_gate05_subview": True,
+        },
+        "resume_greeting_button": {
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "ancestor_automation_id_prefix": RESUME_DIALOG_AUTOMATION_ID_PREFIX,
+            "control_types": ["Button"],
+            "names": list(GREETING_BUTTON_NAMES),
+            "legacy_default_actions": ["按"],
+            "patterns": ["LegacyIAccessiblePattern", "InvokePattern", "ScrollItemPattern"],
+            "class_names": [],
         },
         "next_candidate_button": {
-            "control_types": ["Button"],
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "ancestor_automation_id_prefix": RESUME_DIALOG_AUTOMATION_ID_PREFIX,
+            "control_types": ["Group", "Button"],
             "names": ["下一位"],
+            "relative_geometry": {
+                "min_rel_x": 0.90,
+                "min_rel_y": 0.35,
+                "max_rel_y": 0.65,
+                "min_size": 24,
+                "max_size": 96,
+            },
+            "requires_legacy_action": "点击",
+            "patterns": ["LegacyIAccessiblePattern", "InvokePattern", "ScrollItemPattern"],
             "class_names": [],
-            "pending_gate05_subview": True,
+        },
+        "prev_candidate_button": {
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "ancestor_automation_id_prefix": RESUME_DIALOG_AUTOMATION_ID_PREFIX,
+            "control_types": ["Group", "Button"],
+            "names": ["上一位"],
+            "relative_geometry": {
+                "max_rel_x": 0.08,
+                "min_rel_y": 0.35,
+                "max_rel_y": 0.65,
+                "min_size": 24,
+                "max_size": 96,
+            },
+            "requires_legacy_action": "点击",
+            "patterns": ["LegacyIAccessiblePattern", "InvokePattern", "ScrollItemPattern"],
+            "class_names": [],
         },
         "close_resume_button": {
-            "control_types": ["Button"],
-            "names": ["关闭"],
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "ancestor_automation_id_prefix": RESUME_DIALOG_AUTOMATION_ID_PREFIX,
+            "control_types": ["Group", "Button"],
+            "names": ["关闭", "×"],
+            "relative_geometry": {
+                "min_rel_x": 0.90,
+                "max_rel_y": 0.12,
+                "min_size": 20,
+                "max_size": 80,
+            },
+            "requires_legacy_action": "点击",
+            "patterns": ["LegacyIAccessiblePattern", "InvokePattern", "ScrollItemPattern"],
             "class_names": [],
-            "pending_gate05_subview": True,
         },
         "coworker_tab": {
-            "control_types": ["TabItem", "Text", "Button", "ListItem"],
-            "names": ["同事沟通进度"],
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "ancestor_automation_id_prefix": RESUME_DIALOG_AUTOMATION_ID_PREFIX,
+            "control_types": ["TabItem", "Text", "Button", "ListItem", "Group"],
+            "names": list(COWORKER_TAB_NAMES),
+            "empty_hints": list(COWORKER_EMPTY_HINTS),
+            "sidebar_min_rel_x": 0.60,
             "class_names": [],
-            "pending_gate05_subview": True,
         },
+        "forbidden_destructive_controls": {
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "names": sorted(FORBIDDEN_DESTRUCTIVE_NAMES),
+            "class_names": [],
+        },
+        # Pending subviews (chat page, login notice modal)
         "chat_list_container": {
             "control_types": ["List", "Group"],
             "class_names": [],
@@ -470,6 +562,55 @@ class RecommendCard:
 
 
 @dataclass
+class ResumeOverlay:
+    """Gate 0.6 electronic resume overlay parsed via RawViewWalker from ``boss-dynamic-dialog-*``."""
+
+    dialog_element: Any
+    dialog_automation_id: str
+    dialog_bounds: dict[str, int]
+    resume_doc_element: Any = None
+    resume_doc_url: str = ""
+    resume_doc_bounds: dict[str, int] = field(default_factory=dict)
+    resume_canvas_element: Any = None
+    resume_canvas_bounds: dict[str, int] = field(default_factory=dict)
+    greeting_button: Any = None
+    greeting_button_name: str = ""
+    greeted: bool = False
+    close_button: Any = None
+    next_button: Any = None
+    prev_button: Any = None
+    coworker_tab: Any = None
+    coworker_tab_name: str = ""
+    coworker_texts: list[str] = field(default_factory=list)
+    sidebar_texts: list[str] = field(default_factory=list)
+
+    def capture_bounds(self) -> dict[str, int]:
+        """Return preferred screen bounds for PrintWindow cropping (AutomationId='resume' first)."""
+        for candidate in (self.resume_canvas_bounds, self.resume_doc_bounds):
+            if candidate and int(candidate.get("width", 0)) > 0 and int(candidate.get("height", 0)) > 0:
+                return dict(candidate)
+        return {}
+
+    def to_summary(self) -> dict[str, Any]:
+        return {
+            "dialog_automation_id": self.dialog_automation_id,
+            "dialog_bounds": dict(self.dialog_bounds),
+            "resume_doc_url": self.resume_doc_url,
+            "resume_doc_bounds": dict(self.resume_doc_bounds),
+            "has_resume_canvas": self.resume_canvas_element is not None,
+            "resume_canvas_bounds": dict(self.resume_canvas_bounds),
+            "greeting_button_name": self.greeting_button_name,
+            "greeted": self.greeted,
+            "has_close_button": self.close_button is not None,
+            "has_next_button": self.next_button is not None,
+            "has_prev_button": self.prev_button is not None,
+            "has_coworker_tab": self.coworker_tab is not None,
+            "coworker_tab_name": self.coworker_tab_name,
+            "coworker_text_count": len(self.coworker_texts),
+        }
+
+
+@dataclass
 class FrameHealthResult:
     ok: bool
     fallback_decision: str | None
@@ -577,12 +718,64 @@ def assess_frame_health(stats: dict[str, Any]) -> FrameHealthResult:
     return FrameHealthResult(ok=True, fallback_decision=None, reason="ok", stats=stats)
 
 
+def crop_bgra(
+    bgra: bytes,
+    width: int,
+    height: int,
+    *,
+    x: int,
+    y: int,
+    crop_width: int,
+    crop_height: int,
+) -> tuple[bytes, int, int]:
+    """Slice a sub-rectangle from top-down 32-bit BGRA pixels purely in memory."""
+    if width <= 0 or height <= 0 or len(bgra) < width * height * 4:
+        return b"", 0, 0
+    x0 = max(0, min(width, int(x)))
+    y0 = max(0, min(height, int(y)))
+    x1 = max(x0, min(width, x0 + max(0, int(crop_width))))
+    y1 = max(y0, min(height, y0 + max(0, int(crop_height))))
+    cw = x1 - x0
+    ch = y1 - y0
+    if cw <= 0 or ch <= 0:
+        return b"", 0, 0
+    stride = width * 4
+    row_bytes = cw * 4
+    out = bytearray(cw * ch * 4)
+    for row in range(ch):
+        src_off = (y0 + row) * stride + x0 * 4
+        dst_off = row * row_bytes
+        out[dst_off : dst_off + row_bytes] = bgra[src_off : src_off + row_bytes]
+    return bytes(out), cw, ch
+
+
 # ------------------------------------------------------------------ UIA3 Action Dispatch
+
+def assert_safe_action_target(element: Any, *, walker: Any = None) -> None:
+    """Hard safety block preventing accidental clicks on destructive BOSS controls."""
+    if element is None:
+        return
+    name = _element_name(element).strip()
+    if name in FORBIDDEN_DESTRUCTIVE_NAMES:
+        raise BossElectronError(f"forbidden_destructive_control:{name}")
+    # Also inspect small direct/descendant text labels inside wrapper Groups (e.g. 举报/不合适 icon Groups)
+    if _element_control_type(element) == CT_GROUP:
+        try:
+            descendants = iter_raw_descendants(element, walker=walker, max_nodes=12)
+        except Exception:
+            descendants = []
+        if len(descendants) <= 8:
+            for desc in descendants:
+                dname = _element_name(desc).strip()
+                if dname in FORBIDDEN_DESTRUCTIVE_NAMES:
+                    raise BossElectronError(f"forbidden_destructive_control:{dname}")
+
 
 def dispatch_uia3_action(element: Any) -> dict[str, Any]:
     """Dispatch UIA3 action with LegacyIAccessiblePattern (10018) first -> InvokePattern (10000)."""
     if element is None:
         raise BossElectronError("uia3_target_element_none")
+    assert_safe_action_target(element)
 
     legacy_err = None
     try:
@@ -893,6 +1086,195 @@ def find_element_by_automation_id(
         for child in iter_raw_children(node, walker):
             q.append(child)
     return None
+
+
+def find_element_by_automation_id_prefix(
+    root: Any,
+    prefix: str,
+    *,
+    walker: Any = None,
+    control_types: tuple[int, ...] | None = None,
+    max_nodes: int = 4000,
+) -> Any | None:
+    """Locate a node whose RawView ``CurrentAutomationId`` starts with ``prefix``."""
+    if not _is_live_element(root) or not prefix:
+        return None
+    q: deque[Any] = deque([root])
+    visited = 0
+    while q and visited < max_nodes:
+        node = q.popleft()
+        visited += 1
+        if _element_automation_id(node).startswith(prefix):
+            if control_types is None or _element_control_type(node) in control_types:
+                return node
+        for child in iter_raw_children(node, walker):
+            q.append(child)
+    return None
+
+
+def extract_resume_overlay(
+    recommend_doc_element: Any,
+    resume_doc_element: Any = None,
+    *,
+    walker: Any = None,
+    resume_doc_url: str = "",
+    greeting_names: tuple[str, ...] = GREETING_BUTTON_NAMES,
+) -> ResumeOverlay | None:
+    """Extract Gate 0.6 electronic resume overlay controls via RawViewWalker.
+
+    Handles both:
+    - ``Group(AutomationId="boss-dynamic-dialog-*")`` inside Layer 2 ``recommend_frame``
+    - Embedded ``Document`` (``/web/frame/c-resume/``) and ``Image/Group(AutomationId="resume")``
+    - Right sidebar CTA ``Button("打招呼" / "继续沟通" / ...)``
+    - Unnamed ``RawView`` ``Group`` controls for ``关闭`` (top-right), ``下一位`` (mid-right),
+      and ``上一位`` (mid-left), plus named ``Button`` fallback
+    - Optional coworker progress/record tab & text nodes in the right sidebar
+    """
+    dialog = find_element_by_automation_id_prefix(
+        recommend_doc_element,
+        RESUME_DIALOG_AUTOMATION_ID_PREFIX,
+        walker=walker,
+        control_types=(CT_GROUP,),
+    )
+    if not _is_live_element(dialog):
+        return None
+
+    dialog_aid = _element_automation_id(dialog)
+    dialog_bounds = _element_bounds(dialog)
+    dx = dialog_bounds["x"]
+    dy = dialog_bounds["y"]
+    dw = max(1, dialog_bounds["width"])
+    dh = max(1, dialog_bounds["height"])
+
+    allowed_greeting = set(greeting_names)
+    coworker_tab_set = set(COWORKER_TAB_NAMES)
+
+    found_resume_doc = resume_doc_element if _is_live_element(resume_doc_element) else None
+    found_resume_url = resume_doc_url
+    resume_canvas = None
+    resume_canvas_group = None
+    greeting_btn = None
+    greeting_name = ""
+    close_btn = None
+    next_btn = None
+    prev_btn = None
+    close_geom_candidate = None
+    next_geom_candidate = None
+    prev_geom_candidate = None
+    coworker_tab = None
+    coworker_tab_name = ""
+    coworker_texts: list[str] = []
+    sidebar_texts: list[str] = []
+
+    def _is_within_dialog(b: dict[str, int]) -> bool:
+        return b["width"] > 0 and b["height"] > 0
+
+    for desc in iter_raw_descendants(dialog, walker=walker, max_nodes=600):
+        ct = _element_control_type(desc)
+        aid = _element_automation_id(desc)
+        name = _element_name(desc).strip()
+        b = _element_bounds(desc)
+        off = _element_is_offscreen(desc)
+
+        if ct == CT_DOCUMENT and found_resume_doc is None:
+            val = _element_value(desc)
+            if not val or BOSS_RESUME_URL_RE.match(val):
+                found_resume_doc = desc
+                if val and not found_resume_url:
+                    found_resume_url = val
+
+        if aid == RESUME_CANVAS_AUTOMATION_ID:
+            if ct == CT_IMAGE and resume_canvas is None:
+                resume_canvas = desc
+            elif ct == CT_GROUP and resume_canvas_group is None:
+                resume_canvas_group = desc
+
+        if ct == CT_BUTTON:
+            if name in allowed_greeting and greeting_btn is None:
+                greeting_btn = desc
+                greeting_name = name
+            elif name in ("关闭", "×") and close_btn is None:
+                close_btn = desc
+            elif name == "下一位" and next_btn is None:
+                next_btn = desc
+            elif name == "上一位" and prev_btn is None:
+                prev_btn = desc
+
+        # Coworker tab / sidebar texts (strictly excluding destructive button labels)
+        if name and ct in (CT_TAB_ITEM, CT_TEXT, CT_BUTTON, CT_LIST_ITEM, CT_GROUP):
+            if name in coworker_tab_set and coworker_tab is None:
+                coworker_tab = desc
+                coworker_tab_name = name
+            rel_x = (b["x"] - dx) / dw if _is_within_dialog(b) else 0.0
+            if rel_x >= 0.58 and not off and ct == CT_TEXT and name not in FORBIDDEN_DESTRUCTIVE_NAMES:
+                sidebar_texts.append(name)
+                if any(
+                    k in name
+                    for k in ("同事", "沟通", "向Ta发起沟通", "向 Ta 发起沟通", "暂无", "天前", "小时前", "昨天", "今天")
+                ):
+                    coworker_texts.append(name)
+
+        # Gate 0.6 unnamed RawView Group relative-geometry detection for close / next / prev
+        if ct == CT_GROUP and not off and not name and _is_within_dialog(b):
+            action = _element_legacy_default_action(desc)
+            if action == "点击":
+                rel_x = (b["x"] - dx) / dw
+                rel_y = (b["y"] - dy) / dh
+                bw, bh = b["width"], b["height"]
+                if 20 <= bw <= 80 and 20 <= bh <= 80 and rel_x >= 0.90 and rel_y <= 0.12:
+                    if close_geom_candidate is None:
+                        close_geom_candidate = desc
+                elif 24 <= bw <= 96 and 24 <= bh <= 96 and rel_x >= 0.90 and 0.35 <= rel_y <= 0.65:
+                    if next_geom_candidate is None:
+                        next_geom_candidate = desc
+                elif 24 <= bw <= 96 and 24 <= bh <= 96 and rel_x <= 0.08 and 0.35 <= rel_y <= 0.65:
+                    if prev_geom_candidate is None:
+                        prev_geom_candidate = desc
+
+    # If resume_doc_element was passed separately and canvas wasn't inside dialog walk, search it directly
+    if resume_canvas is None and _is_live_element(found_resume_doc):
+        canvas_img = find_element_by_automation_id(
+            found_resume_doc,
+            RESUME_CANVAS_AUTOMATION_ID,
+            walker=walker,
+            control_types=(CT_IMAGE,),
+            max_nodes=200,
+        )
+        if _is_live_element(canvas_img):
+            resume_canvas = canvas_img
+        elif resume_canvas_group is None:
+            resume_canvas_group = find_element_by_automation_id(
+                found_resume_doc,
+                RESUME_CANVAS_AUTOMATION_ID,
+                walker=walker,
+                control_types=(CT_GROUP,),
+                max_nodes=200,
+            )
+
+    chosen_canvas = resume_canvas if _is_live_element(resume_canvas) else resume_canvas_group
+    doc_bounds = _element_bounds(found_resume_doc) if _is_live_element(found_resume_doc) else {}
+    canvas_bounds = _element_bounds(chosen_canvas) if _is_live_element(chosen_canvas) else {}
+
+    return ResumeOverlay(
+        dialog_element=dialog,
+        dialog_automation_id=dialog_aid,
+        dialog_bounds=dialog_bounds,
+        resume_doc_element=found_resume_doc,
+        resume_doc_url=found_resume_url,
+        resume_doc_bounds=doc_bounds,
+        resume_canvas_element=chosen_canvas,
+        resume_canvas_bounds=canvas_bounds,
+        greeting_button=greeting_btn,
+        greeting_button_name=greeting_name,
+        greeted=bool(greeting_name and greeting_name != "打招呼"),
+        close_button=close_btn if close_btn is not None else close_geom_candidate,
+        next_button=next_btn if next_btn is not None else next_geom_candidate,
+        prev_button=prev_btn if prev_btn is not None else prev_geom_candidate,
+        coworker_tab=coworker_tab,
+        coworker_tab_name=coworker_tab_name,
+        coworker_texts=coworker_texts,
+        sidebar_texts=sidebar_texts,
+    )
 
 
 def extract_recommend_cards(
@@ -1842,6 +2224,128 @@ class BossElectronAdapter:
             "height": height,
             "bgra": bgra,
         }
+
+    def capture_region_frame(
+        self,
+        bounds: dict[str, int],
+        hwnd: int | None = None,
+        *,
+        flags: int = PW_RENDERFULLCONTENT,
+        center_roi_fraction: float = 0.8,
+    ) -> dict[str, Any]:
+        """Capture window via PrintWindow(PW_RENDERFULLCONTENT=2), crop to screen ``bounds`` in memory, and verify frame health."""
+        target_hwnd = int(hwnd or (self.bound_window.hwnd if getattr(self, "bound_window", None) else 0))
+        if not target_hwnd:
+            return {
+                "ok": False,
+                "fallback_decision": "review",
+                "reason": "boss_window_not_bound",
+                "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+                "flags": int(flags),
+                "stats": {},
+                "bgra": None,
+            }
+        if not bounds or int(bounds.get("width", 0)) <= 0 or int(bounds.get("height", 0)) <= 0:
+            return {
+                "ok": False,
+                "fallback_decision": "review",
+                "reason": "invalid_crop_bounds",
+                "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+                "flags": int(flags),
+                "stats": {},
+                "bgra": None,
+            }
+        try:
+            bgra, width, height = self.backend.capture_print_window_bgra(target_hwnd, flags=flags)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "fallback_decision": "review",
+                "reason": f"capture_error:{exc}",
+                "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+                "flags": int(flags),
+                "stats": {},
+                "bgra": None,
+            }
+
+        win_rect = self.bound_window.rect if getattr(self, "bound_window", None) else (0, 0, width, height)
+        wx, wy = int(win_rect[0]), int(win_rect[1])
+        rel_x = int(bounds.get("x", bounds.get("left", 0))) - wx
+        rel_y = int(bounds.get("y", bounds.get("top", 0))) - wy
+        req_w = int(bounds.get("width", 0))
+        req_h = int(bounds.get("height", 0))
+        cropped, cw, ch = crop_bgra(bgra, width, height, x=rel_x, y=rel_y, crop_width=req_w, crop_height=req_h)
+        if cw <= 0 or ch <= 0 or not cropped:
+            return {
+                "ok": False,
+                "fallback_decision": "review",
+                "reason": "crop_outside_window_bounds",
+                "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+                "flags": int(flags),
+                "relative_crop": {"x": rel_x, "y": rel_y, "width": cw, "height": ch},
+                "stats": {},
+                "bgra": None,
+            }
+
+        stats = compute_luma_stats_from_bgra(
+            cropped, cw, ch, center_roi_fraction=center_roi_fraction
+        )
+        health = assess_frame_health(stats)
+        if not health.ok:
+            return {
+                "ok": False,
+                "fallback_decision": "review",
+                "reason": health.reason,
+                "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+                "flags": int(flags),
+                "relative_crop": {"x": max(0, rel_x), "y": max(0, rel_y), "width": cw, "height": ch},
+                "stats": stats,
+                "bgra": None,
+            }
+        return {
+            "ok": True,
+            "fallback_decision": None,
+            "reason": "ok",
+            "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+            "flags": int(flags),
+            "relative_crop": {"x": max(0, rel_x), "y": max(0, rel_y), "width": cw, "height": ch},
+            "stats": stats,
+            "width": cw,
+            "height": ch,
+            "bgra": cropped,
+        }
+
+    def extract_resume_overlay(
+        self,
+        recommend_doc: DocumentInfo | Any | None = None,
+        resume_doc: DocumentInfo | Any | None = None,
+        *,
+        walker: Any = None,
+    ) -> ResumeOverlay | None:
+        """Extract Gate 0.6 electronic resume overlay controls via RawViewWalker."""
+        rec_target = recommend_doc
+        res_target = resume_doc
+        layers = getattr(self, "bound_layers", None)
+        if rec_target is None and layers is not None and layers.recommend_frame is not None:
+            rec_target = layers.recommend_frame
+        if res_target is None and layers is not None and layers.resume_frame is not None:
+            res_target = layers.resume_frame
+        rec_root = rec_target.element if isinstance(rec_target, DocumentInfo) else rec_target
+        res_root = res_target.element if isinstance(res_target, DocumentInfo) else res_target
+        res_url = res_target.sanitized_url() if isinstance(res_target, DocumentInfo) else ""
+        if rec_root is None:
+            return None
+        sel = (getattr(self, "selectors", None) or ELECTRON_SELECTORS).get("controls", {}).get(
+            "resume_greeting_button", {}
+        )
+        names = tuple(sel.get("names") or GREETING_BUTTON_NAMES)
+        return extract_resume_overlay(
+            rec_root,
+            res_root,
+            walker=self._resolve_walker(walker),
+            resume_doc_url=res_url,
+            greeting_names=names,
+        )
 
     def dispatch_action(self, element: Any) -> dict[str, Any]:
         """Dispatch UIA3 action via LegacyIAccessiblePattern (10018) first -> InvokePattern (10000)."""

@@ -1,0 +1,837 @@
+"""Comprehensive offline unit tests for engine/electron_greeting_loop.py.
+
+Covers (100% mocked, zero real BOSS clicks, zero network calls, zero PII):
+1. List prefilter pass / miss / veto skip + already greeted (继续沟通) skip.
+2. Open electronic resume + PrintWindow(PW_RENDERFULLCONTENT=2) black/flat frame interception.
+3. OCR + job rule scoring (pass directly & fail skip).
+4. Negative-deduction triggers DeepSeek LLMClient.from_config_provider overall review
+   (suitable=True -> greet, suitable=False -> skip, malformed JSON / timeout -> fail-closed review,
+   HTTP 401/402/403 circuit breaker -> fail-closed review + freeze + alert).
+5. overall_review_on_pass=True triggers DeepSeek review even on passing scores.
+6. Coworker communication days check (within threshold skip, unreadable fail-closed review,
+   0 days disabled).
+7. Real-time AnomalyMonitor human-verification detection -> immediate freeze, ledger pause_reason,
+   event.health_alert callback, ZERO subsequent UI actions.
+8. focus_guard polite yield while IME composition window is visible.
+9. Greeting platform receipt verification (button flips to 继续沟通 -> sent; stays 打招呼 -> unknown).
+10. Minimum view wait + rest after 5 consecutive greetings + reaching target=10 auto-stops cleanly.
+11. Hard destructive-control block & dry-run mode safety.
+"""
+from __future__ import annotations
+
+import contextlib
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[1]
+ENGINE = ROOT / "engine"
+if str(ENGINE) not in sys.path:
+    sys.path.insert(0, str(ENGINE))
+
+from adapters import boss_electron as be  # noqa: E402
+import anomaly_monitor as anomaly_mod  # noqa: E402
+import electron_greeting_loop as egl  # noqa: E402
+import ledger  # noqa: E402
+import llm_client  # noqa: E402
+
+
+def _make_rich_bgra(width: int = 120, height: int = 90) -> bytes:
+    buf = bytearray(width * height * 4)
+    for y in range(height):
+        for x in range(width):
+            off = (y * width + x) * 4
+            buf[off] = (x * 7 + y * 3) % 256
+            buf[off + 1] = (x * 5 + y * 11) % 256
+            buf[off + 2] = (x * 13 + y * 2) % 256
+            buf[off + 3] = 255
+    return bytes(buf)
+
+
+def _make_solid_bgra(value: int, width: int = 120, height: int = 90) -> bytes:
+    return bytes([value, value, value, 255] * (width * height))
+
+
+def _write_job_md(
+    directory: Path,
+    *,
+    position: str = "测试工",
+    list_pos: str = "测试、质检、电子、检验",
+    list_veto: str = "实习、兼职、销售",
+    resume_pos: str = "A：测试、质检、检验、电子\nB：万用表、示波器、产线、检验标准",
+    resume_neg: str = "保安、厨师、纯文职",
+    min_view_s: int = 10,
+    rest_s: int = 20,
+    coworker_days: int = 7,
+    overall_review: str = "开",
+    overall_review_on_pass: str = "关",
+    location_filter: str = "关",
+) -> Path:
+    md = f"""# {position}
+
+## 一、列表卡片
+
+### 1. 初筛词库
+{list_pos}
+
+### 2. 否决词库
+{list_veto}
+
+## 二、电子简历
+
+### 1. 初筛词库
+{resume_pos}
+
+### 2. 减分词库
+{resume_neg}
+
+### 3. 误判复诊
+关
+
+## 三、其他配置
+- 单简历查看时间不低于：{min_view_s} 秒
+- 连续招呼五次后额外休息：{rest_s} 秒
+- 同事几天以上可打招呼（填 0 为不判断同事）：{coworker_days} 天
+- 三句招呼（关闭为单句）：关
+- AI优缺点判断：关
+- 减分至合格线后AI整体复盘：{overall_review}
+- 过及格线就进行AI整体复盘：{overall_review_on_pass}
+- 偏好地点筛选：{location_filter}
+"""
+    path = directory / f"{position}.md"
+    path.write_text(md, encoding="utf-8")
+    return path
+
+
+class _FakeClock:
+    def __init__(self, start_dt: datetime | None = None) -> None:
+        self.mono = 0.0
+        self.sleeps: list[float] = []
+        self.dt = start_dt or datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+
+    def monotonic(self) -> float:
+        return self.mono
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.mono += seconds
+        self.dt += timedelta(seconds=seconds)
+
+    def now(self) -> datetime:
+        return self.dt
+
+
+class _ActionableNode:
+    def __init__(
+        self,
+        control_type: int,
+        *,
+        name: str = "",
+        automation_id: str = "",
+        bounds: dict[str, int] | None = None,
+        legacy_action: str = "点击",
+        on_action: Any = None,
+        scroll_item: bool = True,
+    ) -> None:
+        self.CurrentControlType = control_type
+        self.CurrentName = name
+        self.CurrentClassName = ""
+        self.CurrentAutomationId = automation_id
+        self.CurrentBoundingRectangle = bounds or {"x": 0, "y": 0, "width": 100, "height": 50}
+        self.CurrentIsOffscreen = False
+        self._legacy_action = legacy_action
+        self._on_action = on_action
+        self._scroll_item = scroll_item
+        self.action_count = 0
+        self.scroll_count = 0
+        self.raw_children: list[Any] = []
+
+    def GetCurrentPattern(self, pattern_id: int):
+        node = self
+        if pattern_id == be.PAT_LEGACY:
+            class _Legacy:
+                CurrentDefaultAction = node._legacy_action
+
+                def DoDefaultAction(self):
+                    node.action_count += 1
+                    if callable(node._on_action):
+                        node._on_action(node)
+
+            return _Legacy()
+        if pattern_id == be.PAT_SCROLL_ITEM and self._scroll_item:
+            class _ScrollItem:
+                def ScrollIntoView(self):
+                    node.scroll_count += 1
+
+            return _ScrollItem()
+        return None
+
+
+@dataclass
+class _CandidateFixture:
+    label: str
+    card_texts: list[str]
+    ocr_text: str
+    card_greeted: bool = False
+    flip_receipt_on_greet: bool = True
+    coworker_tab: bool = False
+    coworker_texts: list[str] = None  # type: ignore[assignment]
+    frame_bgra: bytes | None = None
+
+    def __post_init__(self) -> None:
+        if self.coworker_texts is None:
+            self.coworker_texts = []
+
+
+class _MockBossHarness:
+    """In-memory mock of BossElectronAdapter + AnomalyMonitor SignalCollector."""
+
+    def __init__(self, candidates: list[_CandidateFixture]) -> None:
+        self.candidates = list(candidates)
+        self.bound_window = be.WindowInfo(
+            hwnd=0x3102A,
+            pid=113264,
+            class_name="Chrome_WidgetWin_0",
+            title="BOSS直聘",
+            is_visible=True,
+            width=120,
+            height=90,
+            rect=(0, 0, 120, 90),
+            is_on_primary_monitor=True,
+        )
+        self.active_overlay: be.ResumeOverlay | None = None
+        self.active_candidate: _CandidateFixture | None = None
+        self.events_log: list[str] = []
+        self.anomaly_snapshot = anomaly_mod.BossSignalSnapshot(
+            boss_state="workbench_ready",
+            main_window=self.bound_window.to_dict(),
+            document_urls=["https://www.zhipin.com/web/client/recommend"],
+        )
+        self.on_inspect_hook: Any = None
+        self.inspect_calls = 0
+        self.greet_clicks = 0
+        self.open_clicks = 0
+        self.close_clicks = 0
+        self.default_rich_bgra = _make_rich_bgra(120, 90)
+        self._cards = self._build_cards()
+
+    def _build_cards(self) -> list[be.RecommendCard]:
+        cards: list[be.RecommendCard] = []
+        for idx, cand in enumerate(self.candidates):
+            def _make_open(c: _CandidateFixture):
+                def _open(_node):
+                    self.open_clicks += 1
+                    self.events_log.append(f"open:{c.label}")
+                    self.active_candidate = c
+                    self.active_overlay = self._build_overlay(c)
+                return _open
+
+            card_el = _ActionableNode(
+                be.CT_GROUP,
+                bounds={"x": 10, "y": 10 + idx * 60, "width": 100, "height": 50},
+                on_action=_make_open(cand),
+            )
+            btn_name = "继续沟通" if cand.card_greeted else "打招呼"
+            btn_el = _ActionableNode(be.CT_BUTTON, name=btn_name, legacy_action="按")
+            cards.append(
+                be.RecommendCard(
+                    row_index=idx // 2,
+                    card_index=idx % 2,
+                    element=card_el,
+                    action_button=btn_el,
+                    action_name=btn_name,
+                    greeted=cand.card_greeted,
+                    is_offscreen=False,
+                    bounds={"x": 10, "y": 10 + idx * 60, "width": 100, "height": 50},
+                    texts=list(cand.card_texts),
+                    scroll_item_supported=True,
+                )
+            )
+        return cards
+
+    def _build_overlay(self, cand: _CandidateFixture) -> be.ResumeOverlay:
+        def _on_greet(btn_node):
+            self.greet_clicks += 1
+            self.events_log.append(f"greet:{cand.label}")
+            if cand.flip_receipt_on_greet:
+                btn_node.CurrentName = "继续沟通"
+                if self.active_overlay is not None:
+                    self.active_overlay.greeting_button_name = "继续沟通"
+                    self.active_overlay.greeted = True
+
+        def _on_close(_node):
+            self.close_clicks += 1
+            self.events_log.append(f"close:{cand.label}")
+            self.active_overlay = None
+            self.active_candidate = None
+
+        greet_btn = _ActionableNode(
+            be.CT_BUTTON,
+            name="继续沟通" if cand.card_greeted else "打招呼",
+            legacy_action="按",
+            on_action=_on_greet,
+        )
+        close_btn = _ActionableNode(
+            be.CT_GROUP,
+            bounds={"x": 110, "y": 5, "width": 10, "height": 10},
+            legacy_action="点击",
+            on_action=_on_close,
+        )
+        canvas = _ActionableNode(
+            be.CT_IMAGE,
+            automation_id="resume",
+            bounds={"x": 10, "y": 10, "width": 80, "height": 70},
+        )
+        coworker_tab = _ActionableNode(be.CT_TEXT, name="同事沟通进度") if cand.coworker_tab else None
+        return be.ResumeOverlay(
+            dialog_element=_ActionableNode(be.CT_GROUP, automation_id="boss-dynamic-dialog-mock"),
+            dialog_automation_id="boss-dynamic-dialog-mock",
+            dialog_bounds={"x": 0, "y": 0, "width": 120, "height": 90},
+            resume_doc_element=_ActionableNode(be.CT_DOCUMENT),
+            resume_doc_url="https://www.zhipin.com/web/frame/c-resume/",
+            resume_doc_bounds={"x": 10, "y": 10, "width": 80, "height": 70},
+            resume_canvas_element=canvas,
+            resume_canvas_bounds={"x": 10, "y": 10, "width": 80, "height": 70},
+            greeting_button=greet_btn,
+            greeting_button_name=greet_btn.CurrentName,
+            greeted=cand.card_greeted,
+            close_button=close_btn,
+            coworker_tab=coworker_tab,
+            coworker_tab_name="同事沟通进度" if coworker_tab else "",
+            coworker_texts=list(cand.coworker_texts),
+            sidebar_texts=list(cand.coworker_texts),
+        )
+
+    # BossElectronAdapter compatible interface
+    def detect_state(self, *, ax_timeout_s: float = 0.2) -> dict[str, Any]:
+        return {
+            "state": self.anomaly_snapshot.boss_state,
+            "window": self.bound_window.to_dict(),
+            "documents": [],
+            "active_module": "recommend",
+        }
+
+    def extract_recommend_cards(self) -> list[be.RecommendCard]:
+        return list(self._cards)
+
+    def extract_resume_overlay(self) -> be.ResumeOverlay | None:
+        return self.active_overlay
+
+    def dispatch_action(self, element: Any) -> dict[str, Any]:
+        return be.dispatch_uia3_action(element)
+
+    def scroll_into_view(self, element: Any) -> dict[str, Any]:
+        self.events_log.append("scroll")
+        return be.scroll_element_into_view(element)
+
+    def is_on_secondary_display(self) -> bool:
+        return False
+
+    def capture_region_frame(
+        self,
+        bounds: dict[str, int],
+        hwnd: int | None = None,
+        *,
+        flags: int = be.PW_RENDERFULLCONTENT,
+        center_roi_fraction: float = 0.8,
+    ) -> dict[str, Any]:
+        assert flags == be.PW_RENDERFULLCONTENT
+        bgra = (
+            self.active_candidate.frame_bgra
+            if self.active_candidate is not None and self.active_candidate.frame_bgra is not None
+            else self.default_rich_bgra
+        )
+        w, h = 120, 90
+        cropped, cw, ch = be.crop_bgra(
+            bgra, w, h, x=bounds["x"], y=bounds["y"], crop_width=bounds["width"], crop_height=bounds["height"]
+        )
+        stats = be.compute_luma_stats_from_bgra(cropped, cw, ch, center_roi_fraction=center_roi_fraction)
+        health = be.assess_frame_health(stats)
+        if not health.ok:
+            return {
+                "ok": False,
+                "fallback_decision": "review",
+                "reason": health.reason,
+                "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+                "flags": int(flags),
+                "stats": stats,
+                "bgra": None,
+            }
+        return {
+            "ok": True,
+            "fallback_decision": None,
+            "reason": "ok",
+            "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+            "flags": int(flags),
+            "stats": stats,
+            "width": cw,
+            "height": ch,
+            "bgra": cropped,
+        }
+
+    # SignalCollector compatible interface
+    def collect(self, *, check_screenshot: bool = False, check_selectors: bool = False) -> anomaly_mod.BossSignalSnapshot:
+        self.inspect_calls += 1
+        if callable(self.on_inspect_hook):
+            self.on_inspect_hook(self.inspect_calls, self)
+        return self.anomaly_snapshot
+
+    def ocr_fn(self, _bgra: bytes, _w: int, _h: int) -> dict[str, Any]:
+        assert self.active_candidate is not None
+        return {"ok": True, "text": self.active_candidate.ocr_text}
+
+
+class _FakeConfigProvider:
+    def __init__(self, api_key: str = "test-placeholder-key") -> None:
+        self.api_key = api_key
+
+    def get_settings(self) -> dict[str, Any]:
+        return {
+            "settings": {
+                "llm_base_url": "https://api.deepseek.com/v1",
+                "llm_model": "deepseek-chat",
+                "llm_timeout_seconds": 10.0,
+                "llm_confidence_threshold": 0.65,
+            }
+        }
+
+    def get_runtime_secrets(self) -> dict[str, str]:
+        return {"llm_api_key": self.api_key}
+
+
+class ElectronGreetingLoopTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_dir = Path(self._tmp.name)
+        self.db_path = self.tmp_dir / "ledger.sqlite3"
+        self.clock = _FakeClock()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _build_loop(
+        self,
+        profile_path: Path,
+        harness: _MockBossHarness,
+        *,
+        target: int = 10,
+        dry_run: bool = False,
+        llm: llm_client.LLMClient | None = None,
+        provider: Any = None,
+        alerts_out: list[dict[str, Any]] | None = None,
+        progress_out: list[dict[str, Any]] | None = None,
+        composition_visible_fn: Any = None,
+        strict_coworker_require_tab: bool = False,
+    ) -> egl.ElectronGreetingLoop:
+        alerts = alerts_out if alerts_out is not None else []
+        progress = progress_out if progress_out is not None else []
+        loop_ref: dict[str, egl.ElectronGreetingLoop] = {}
+        monitor = anomaly_mod.AnomalyMonitor(
+            collector=harness,
+            db_path=self.db_path,
+            get_active_run_id=lambda: loop_ref["loop"].run_id if "loop" in loop_ref else None,
+            on_alert=alerts.append,
+            clock_fn=self.clock.now,
+        )
+        cfg = egl.LoopConfig(
+            profile_path=profile_path,
+            target=target,
+            dry_run=dry_run,
+            db_path=self.db_path,
+            strict_coworker_require_tab=strict_coworker_require_tab,
+        )
+        loop = egl.ElectronGreetingLoop(
+            cfg,
+            boss_adapter=harness,  # type: ignore[arg-type]
+            anomaly_monitor=monitor,
+            config_provider=provider or _FakeConfigProvider(),  # type: ignore[arg-type]
+            llm=llm,
+            ocr_fn=harness.ocr_fn,
+            on_progress=progress.append,
+            on_health_alert=alerts.append,
+            composition_visible_fn=composition_visible_fn or (lambda: False),
+            foreground_window_fn=lambda: 0x3102A,
+            sleep_fn=self.clock.sleep,
+            monotonic_fn=self.clock.monotonic,
+            clock_fn=self.clock.now,
+        )
+        loop_ref["loop"] = loop
+        return loop
+
+    def test_list_prefilter_veto_and_already_greeted_skips_without_opening_resume(self):
+        profile = _write_job_md(self.tmp_dir)
+        harness = _MockBossHarness(
+            [
+                _CandidateFixture("already", ["测试工程师 3年"], "", card_greeted=True),
+                _CandidateFixture("miss", ["厨师 5年 餐饮"], ""),
+                _CandidateFixture("veto", ["测试 实习生 1年"], ""),
+                _CandidateFixture(
+                    "good",
+                    ["电子测试 3年"],
+                    "三年电子测试和产线检验经验，熟练使用万用表与示波器执行检验标准。",
+                ),
+            ]
+        )
+        loop = self._build_loop(profile, harness, target=5)
+        summary = loop.run()
+
+        self.assertEqual(summary.sent, 1)
+        self.assertEqual(summary.electronic_opened, 1)
+        self.assertEqual(summary.already_greeted_skipped, 1)
+        self.assertEqual(summary.list_skipped, 2)
+        self.assertEqual(harness.open_clicks, 1)
+        self.assertEqual(harness.greet_clicks, 1)
+        self.assertEqual(harness.close_clicks, 1)
+
+    def test_black_frame_capture_intercepts_fail_closed_and_freezes_ledger(self):
+        profile = _write_job_md(self.tmp_dir)
+        harness = _MockBossHarness(
+            [
+                _CandidateFixture(
+                    "black_cand",
+                    ["电子测试 4年"],
+                    "应当永远不会被OCR读取",
+                    frame_bgra=_make_solid_bgra(0, 120, 90),
+                ),
+                _CandidateFixture(
+                    "second_cand",
+                    ["电子测试 5年"],
+                    "三年电子测试，熟练使用万用表。",
+                ),
+            ]
+        )
+        alerts: list[dict[str, Any]] = []
+        loop = self._build_loop(profile, harness, target=5, alerts_out=alerts)
+        summary = loop.run()
+
+        self.assertEqual(summary.state, "paused")
+        self.assertEqual(summary.stop_reason, "anomaly:capture_black_frame")
+        self.assertEqual(summary.review, 1)
+        self.assertEqual(summary.sent, 0)
+        self.assertEqual(harness.open_clicks, 1)  # Never proceeded to second candidate
+        self.assertEqual(harness.greet_clicks, 0)
+        self.assertTrue(any(a.get("code") == "capture_black_frame" for a in alerts))
+        with contextlib.closing(ledger.connect(self.db_path)) as db:
+            self.assertEqual(ledger.control_state(db, summary.run_id), "paused")
+            self.assertEqual(ledger.pause_reason(db, summary.run_id), "capture_black_frame")
+
+    def test_negative_deduction_triggers_deepseek_overall_review_pass_reject_and_fail_closed(self):
+        profile = _write_job_md(self.tmp_dir, overall_review="开", overall_review_on_pass="关")
+        # Positive A+B hits (70分) minus 1 negative hit ("保安", -10分) => 60分 < 70分 => triggers AI overall_review!
+        resume_pass = "五年电子测试经验，熟练使用万用表与示波器。曾兼任过厂区保安巡查协助。"
+        resume_reject = "一年电子测试经验，用过万用表。近三年全职从事保安工作。"
+        resume_bad_json = "四年电子测试经验，熟悉万用表和产线检验。曾短暂协助保安门禁。"
+
+        responses: list[Any] = [
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "suitable": True,
+                                    "reason": "主业为电子测试且熟练万用表",
+                                    "pros": "5年电子测试经验",
+                                    "cons": "有短暂协助记录",
+                                    "quotes": ["五年电子测试经验，熟练使用万用表与示波器。"],
+                                    "confidence": 0.91,
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            },
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "suitable": False,
+                                    "reason": "近三年主业已脱离测试岗位",
+                                    "pros": "了解万用表",
+                                    "cons": "近三年从事保安",
+                                    "quotes": ["近三年全职从事保安工作。"],
+                                    "confidence": 0.88,
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            },
+            # Two malformed outputs for candidate 3 (initial + 1 format retry) -> fail-closed review
+            {"choices": [{"message": {"content": "NOT_JSON_AT_ALL"}}]},
+            {"choices": [{"message": {"content": "{broken"}}]},
+        ]
+        call_idx = {"i": 0}
+
+        def _fake_transport(_url, _headers, _body, _timeout):
+            idx = call_idx["i"]
+            call_idx["i"] += 1
+            return responses[idx]
+
+        provider = _FakeConfigProvider(api_key="test-deepseek-key")
+        client = llm_client.LLMClient.from_config_provider(provider, http_transport=_fake_transport)
+        harness = _MockBossHarness(
+            [
+                _CandidateFixture("c_pass", ["电子测试 5年"], resume_pass),
+                _CandidateFixture("c_reject", ["电子测试 1年"], resume_reject),
+                _CandidateFixture("c_failclosed", ["电子测试 4年"], resume_bad_json),
+            ]
+        )
+        loop = self._build_loop(profile, harness, target=5, llm=client, provider=provider)
+        summary = loop.run()
+
+        self.assertEqual(summary.ai_reviews_run, 3)
+        self.assertEqual(summary.sent, 1)
+        self.assertEqual(summary.skipped, 1)
+        self.assertEqual(summary.review, 1)
+        self.assertEqual(harness.greet_clicks, 1)
+        statuses = [item["status"] for item in summary.candidate_outcomes]
+        self.assertEqual(statuses, ["sent", "skipped", "review"])
+
+    def test_llm_auth_circuit_breaker_halts_and_records_review(self):
+        profile = _write_job_md(self.tmp_dir, overall_review="开", overall_review_on_pass="关")
+        resume_deduct = "五年电子测试经验，熟练使用万用表与示波器。曾协助保安值班。"
+
+        def _auth_fail_transport(_url, _headers, _body, _timeout):
+            raise llm_client.LLMHttpError(401, "invalid api key")
+
+        alerts: list[dict[str, Any]] = []
+        provider = _FakeConfigProvider(api_key="bad-key-placeholder")
+        client = llm_client.LLMClient.from_config_provider(
+            provider,
+            http_transport=_auth_fail_transport,
+            on_health_alert=alerts.append,
+        )
+        client.config.circuit_breaker_threshold = 1
+        harness = _MockBossHarness(
+            [
+                _CandidateFixture("c1", ["电子测试 5年"], resume_deduct),
+                _CandidateFixture("c2", ["电子测试 6年"], resume_deduct),
+            ]
+        )
+        loop = self._build_loop(profile, harness, target=5, llm=client, provider=provider, alerts_out=alerts)
+        summary = loop.run()
+
+        self.assertEqual(summary.state, "paused")
+        self.assertEqual(summary.stop_reason, "anomaly:llm_auth_circuit_open")
+        self.assertEqual(summary.review, 1)
+        self.assertEqual(summary.sent, 0)
+        self.assertEqual(harness.open_clicks, 1)
+        self.assertTrue(any(a.get("code") == "llm_auth_circuit_open" for a in alerts))
+
+    def test_overall_review_on_pass_triggers_llm_even_above_threshold(self):
+        profile = _write_job_md(self.tmp_dir, overall_review="关", overall_review_on_pass="开")
+        resume_clean = "六年电子测试经验，熟悉产线检验标准，精通万用表和示波器测试。"
+
+        def _transport(_url, _headers, _body, _timeout):
+            return {
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "suitable": True,
+                                    "reason": "高度匹配岗位要求",
+                                    "pros": "6年电子测试",
+                                    "cons": "无明显短板",
+                                    "quotes": ["六年电子测试经验，熟悉产线检验标准，精通万用表和示波器测试。"],
+                                    "confidence": 0.95,
+                                },
+                                ensure_ascii=False,
+                            )
+                        }
+                    }
+                ]
+            }
+
+        client = llm_client.LLMClient.from_config_provider(_FakeConfigProvider(), http_transport=_transport)
+        harness = _MockBossHarness([_CandidateFixture("c_clean", ["电子测试 6年"], resume_clean)])
+        loop = self._build_loop(profile, harness, target=5, llm=client)
+        summary = loop.run()
+
+        self.assertEqual(summary.ai_reviews_run, 1)
+        self.assertEqual(summary.sent, 1)
+
+    def test_human_verification_anomaly_freezes_immediately_with_zero_subsequent_actions(self):
+        profile = _write_job_md(self.tmp_dir)
+        harness = _MockBossHarness(
+            [
+                _CandidateFixture(
+                    "c1",
+                    ["电子测试 4年"],
+                    "四年电子测试经验，熟练使用万用表与示波器。",
+                ),
+                _CandidateFixture(
+                    "c2",
+                    ["电子测试 5年"],
+                    "五年电子测试经验，熟练使用万用表与示波器。",
+                ),
+            ]
+        )
+        # Inject human verification captcha signal on the very first inspection!
+        harness.anomaly_snapshot = anomaly_mod.BossSignalSnapshot(
+            boss_state="workbench_ready",
+            main_window=harness.bound_window.to_dict(),
+            webview_texts=["安全验证", "请向右滑动完成拼图验证"],
+        )
+        alerts: list[dict[str, Any]] = []
+        loop = self._build_loop(profile, harness, target=10, alerts_out=alerts)
+        summary = loop.run()
+
+        self.assertEqual(summary.state, "paused")
+        self.assertEqual(summary.stop_reason, "anomaly:human_verification_required")
+        self.assertEqual(summary.pause_reason, "human_verification_required")
+        self.assertEqual(harness.open_clicks, 0)
+        self.assertEqual(harness.greet_clicks, 0)
+        self.assertEqual(harness.close_clicks, 0)
+        self.assertEqual(harness.events_log, [])
+        self.assertTrue(any(a.get("code") == "human_verification_required" for a in alerts))
+        with contextlib.closing(ledger.connect(self.db_path)) as db:
+            self.assertEqual(ledger.control_state(db, summary.run_id), "paused")
+            self.assertEqual(ledger.pause_reason(db, summary.run_id), "human_verification_required")
+
+    def test_coworker_within_threshold_skips_and_unreadable_fails_closed_review(self):
+        profile = _write_job_md(self.tmp_dir, coworker_days=7)
+        # Clock is 2026-12-10 12:00 UTC -> 2026-12-08 is 2 days ago (<= 7 days -> skip)
+        harness = _MockBossHarness(
+            [
+                _CandidateFixture(
+                    "recent_coworker",
+                    ["电子测试 4年"],
+                    "四年电子测试经验，熟练使用万用表与示波器。",
+                    coworker_tab=True,
+                    coworker_texts=["2026-12-08 10:00 同事向Ta发起沟通"],
+                ),
+                _CandidateFixture(
+                    "unreadable_coworker",
+                    ["电子测试 5年"],
+                    "五年电子测试经验，熟练使用万用表与示波器。",
+                    coworker_tab=True,
+                    coworker_texts=[],  # Tab present but unreadable -> NEVER fabricate empty -> review!
+                ),
+                _CandidateFixture(
+                    "old_coworker",
+                    ["电子测试 6年"],
+                    "六年电子测试经验，熟练使用万用表与示波器。",
+                    coworker_tab=True,
+                    coworker_texts=["2026-11-01 09:00 同事向Ta发起沟通"],
+                ),
+            ]
+        )
+        loop = self._build_loop(profile, harness, target=5)
+        summary = loop.run()
+
+        self.assertEqual(summary.coworker_skipped, 1)
+        self.assertEqual(summary.review, 1)
+        self.assertEqual(summary.sent, 1)
+        self.assertEqual(
+            [o["status"] for o in summary.candidate_outcomes],
+            ["skipped", "review", "sent"],
+        )
+
+    def test_greeting_receipt_verification_and_focus_guard_yield(self):
+        profile = _write_job_md(self.tmp_dir)
+        harness = _MockBossHarness(
+            [
+                _CandidateFixture(
+                    "unconfirmed",
+                    ["电子测试 3年"],
+                    "三年电子测试经验，熟悉万用表和示波器。",
+                    flip_receipt_on_greet=False,  # Button never flips to 继续沟通 -> unknown!
+                ),
+                _CandidateFixture(
+                    "confirmed",
+                    ["电子测试 4年"],
+                    "四年电子测试经验，熟悉万用表和示波器。",
+                    flip_receipt_on_greet=True,  # Flips to 继续沟通 -> sent!
+                ),
+            ]
+        )
+        # Simulate Chinese IME composition visible for first 2 checks, then clears
+        ime_polls = {"n": 0}
+
+        def _ime_visible() -> bool:
+            ime_polls["n"] += 1
+            return ime_polls["n"] <= 2
+
+        loop = self._build_loop(profile, harness, target=5, composition_visible_fn=_ime_visible)
+        summary = loop.run()
+
+        self.assertEqual(summary.unknown, 1)
+        self.assertEqual(summary.sent, 1)
+        self.assertGreaterEqual(ime_polls["n"], 3)
+        self.assertTrue(any(abs(s - 0.1) < 1e-6 for s in self.clock.sleeps))
+
+    def test_target_10_auto_stops_with_min_view_wait_and_rest_after_5_greetings(self):
+        profile = _write_job_md(self.tmp_dir, min_view_s=10, rest_s=25)
+        # 12 eligible candidates, target=10 -> must stop strictly after 10 sent,
+        # taking 1 rest of 25s after the 5th greeting (and NOT resting after the 10th since target reached!)
+        candidates = [
+            _CandidateFixture(
+                f"cand_{i}",
+                [f"电子测试工程师 第{i}号 5年经验"],
+                f"候选人{i}号拥有五年电子测试与产线检验经验，熟练操作万用表、示波器执行检验标准。",
+            )
+            for i in range(1, 13)
+        ]
+        harness = _MockBossHarness(candidates)
+        progress_events: list[dict[str, Any]] = []
+        loop = self._build_loop(profile, harness, target=10, progress_out=progress_events)
+        summary = loop.run()
+
+        self.assertEqual(summary.state, "completed")
+        self.assertEqual(summary.stop_reason, "target_reached")
+        self.assertEqual(summary.sent, 10)
+        self.assertEqual(summary.viewed, 10)
+        self.assertEqual(harness.greet_clicks, 10)
+        self.assertEqual(harness.open_clicks, 10)
+        self.assertEqual(harness.close_clicks, 10)
+        # Verify minimum view waits (10 * 10s = 100s) + 1 rest after 5th greeting (25s) >= 125s
+        self.assertGreaterEqual(self.clock.mono, 125.0)
+        rest_stages = [e for e in progress_events if e.get("stage") == "resting"]
+        self.assertEqual(len(rest_stages), 1)
+        with contextlib.closing(ledger.connect(self.db_path)) as db:
+            sent_rows = db.execute(
+                "SELECT COUNT(*) FROM candidates WHERE run_id=? AND status='sent'",
+                (summary.run_id,),
+            ).fetchone()[0]
+            self.assertEqual(sent_rows, 10)
+
+    def test_dry_run_mode_never_clicks_greet_and_png_encoder_valid(self):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        harness = _MockBossHarness(
+            [
+                _CandidateFixture(
+                    "dry1",
+                    ["电子测试 4年"],
+                    "四年电子测试经验，熟练使用万用表与示波器。",
+                )
+            ]
+        )
+        loop = self._build_loop(profile, harness, target=5, dry_run=True)
+        summary = loop.run()
+
+        self.assertEqual(summary.sent, 0)
+        self.assertEqual(summary.dry_run_eligible, 1)
+        self.assertEqual(harness.greet_clicks, 0)
+        self.assertEqual(harness.open_clicks, 1)
+        self.assertEqual(harness.close_clicks, 1)
+
+        # Verify pure-Python PNG encoder produces valid PNG signature & IHDR
+        png = egl.encode_bgra_to_png(_make_rich_bgra(16, 12), 16, 12)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertIn(b"IHDR", png[:20])
+        self.assertTrue(png.endswith(b"IEND\xaeB`\x82"))
+
+
+if __name__ == "__main__":
+    unittest.main()

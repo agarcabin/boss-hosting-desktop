@@ -1,11 +1,12 @@
 # Gate 0 / Gate 0.5 实机探针报告：BOSS 官方 Electron 客户端（v1.7.5.1078）
 
-**`GATE0_STATUS: PARTIAL`（Gate 0.5 登录态主工作台 & 推荐牛人页 `PASS`；仅剩电子简历浮层/聊天页等未切页子视图待顺手补扫）**
+**`GATE0_STATUS: PARTIAL`（Gate 0.5 推荐牛人工作台 + Gate 0.6 电子简历浮层 `PASS`；仅剩消息/沟通页与多端登录弹窗待顺手补扫）**
 
 > **结论摘要**：
 > - **Gate 0（未登录态）**：托盘单实例唤起（`2335.2 ms`）、Win32/DWM/DPI 几何读取、UIA3 COM 无障碍树激活（`80.06 ms`，0 次懒加载重试）、`LegacyIAccessiblePattern (10018)` / `InvokePattern (10000)` / `TextPattern (10014)` 暴露及 `PrintWindow(PW_RENDERFULLCONTENT=2)` 非黑屏截图均**实测通过**。
 > - **Gate 0.5（已登录主工作台实测，2026-12-10T09:31–09:37Z）**：已完成登录后主窗口切换（`0x3b097e` → `0x3102a`）、3 层嵌套 `Document` 路由（`#/main/webview` → `/web/client/recommend` → `/web/frame/recommend/`）、`RawViewWalker` 稳定 `AutomationId`（`headerWrap`、`recommend-list`、`menu-geeksearch` 等）与双列候选人卡片结构、无 CSS `ClassName` 语义定位验证，以及 `2358×1491` 高分大窗 `PrintWindow(PW_RENDERFULLCONTENT=2)` 非黑屏复测——**核心技术阻断全部解除，已锁定“方案 B（纯 UIA3 `RawViewWalker` + `AutomationId` + 语义选择器，零命令行注入、零 `oleacc/IA2`）”可直接进入 Phase 1 适配落地**。
-> - **保留 `PARTIAL` 的原因（非阻断，仅子视图待主人切页补扫）**：本次严格执行 0 点击只读探测，未主动点击打开**电子简历浮层（含同事沟通进度 Tab）**、未切至**消息/沟通页（`/web/client/index`）**、未触发**多端登录提示弹窗**，且采样时 BOSS 保持在前台（`is_foreground=true`）；待主人手动切过上述视图运行同一只读探针后即可升级为全视图 `PASS`。
+> - **Gate 0.6（已登录电子简历浮层实测，2026-12-10T11:51Z）**：已在主人点开的真实电子简历浮层上完成 0 点击只读 `RawViewWalker` 采样与 `AutomationId="resume"` 局部裁剪 `PrintWindow(PW_RENDERFULLCONTENT=2)` 非黑屏验证：锁定 `Group(AutomationId="boss-dynamic-dialog-*")` 动态浮层容器、内嵌 `https://www.zhipin.com/web/frame/c-resume/` `Document` 与画布 `Image(AutomationId="resume")`、右侧主 CTA `Button("打招呼")`（`Legacy(10018)+Invoke(10000)` 100% 支持）、无名 `RawView` `Group` 边缘导航/关闭按钮（`上一位`/`下一位`/`关闭`）相对布局、绝对禁区控件（`举报`/`不合适`），以及 `1148×981` 裁剪区 `mean_luma=245.281 / var_luma=1045.459 / nonzero=1.000000 / 54 buckets` 清晰非黑屏——**推荐牛人→开简历→OCR→复盘→打招呼全链路选择器已完全打通**。
+> - **保留 `PARTIAL` 的原因（非阻断，仅其余子视图待顺手补扫）**：未主动切至**消息/沟通页（`/web/client/index`）**、未触发**多端登录提示弹窗**；不影响主招呼循环落地。
 
 ---
 
@@ -162,13 +163,13 @@
 4. **UIA3 文档发现**：必须同时对主 `HWND` 与其所有 `Chrome_RenderWidgetHostHWND` 子窗口执行 `ElementFromHandle` + `Document` 枚举并按 `RuntimeId` 去重，保留 200ms 步进、最长 2000ms 的 AXTree 重试退避。
 5. **无焦点动作与截图**：动作继续走 `LegacyIAccessiblePattern (10018)` 优先 + `InvokePattern (10000)` 兜底（兼容中文 `CurrentDefaultAction`）；截图默认走 `PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT=2)` + 内存非黑/非纯色断言。
 
-### 5.2 未采样页面与 Gate 0.5 补采进度
+### 5.2 未采样页面与 Gate 0.5 / Gate 0.6 补采进度
 - [x] **登录态推荐牛人主工作台只读补采**（已完成，详见下方 **第 6 节「Gate 0.5 登录态工作台实测结果」**）：已锁定 3 层 `Document` 路由、左侧导航、岗位下拉与筛选区、`recommend-list` 双列卡片容器、`ScrollItemPattern` 滚动机制与大窗 `PrintWindow(PW_RENDERFULLCONTENT=2)` 非黑屏统计。
+- [x] **电子简历浮层只读补采**（已完成，详见下方 **第 7 节「Gate 0.6 电子简历浮层实测结果」**）：已锁定 `boss-dynamic-dialog-*` 浮层、`frame/c-resume/` `Document`、`AutomationId="resume"` 画布、右侧 `Button("打招呼")`、无名 `RawView` `Group` `关闭`/`上一位`/`下一位` 相对几何、绝对禁区控件（`举报`/`不合适`）及 `AutomationId="resume"` 局部裁剪 `PrintWindow(PW_RENDERFULLCONTENT=2)` 非黑屏统计。
 - [ ] **剩余子视图按需补扫**（主人切至对应视图后运行 `python tools/gate0_probe_boss_electron.py --no-wake --skip-toolchain` 即可，0 点击只读）：
-  1. **电子简历浮层 & 同事沟通进度页**（核验是否仍为独立 `frame/c-resume/` `Document`、`RawView` 下是否有 `AutomationId`、打招呼/关闭/下一位按钮结构，并顺手在 BOSS **非前台/被遮挡**状态下复测 `PrintWindow(PW_RENDERFULLCONTENT=2)`）；
-  2. **沟通消息列表与聊天编辑区（`/web/client/index`）**（核验左侧会话列表 `AutomationId`/结构、右侧消息气泡归属判定、输入框 `Edit` 与发送按钮）；
-  3. **多端登录提示弹窗**（确认在 Electron 内是同进程独立 `Chrome_WidgetWin_0` 还是页面内浮层）；
-  4. **单卡「已查看」增量对比**（点击任意一张候选人卡片关闭后，复扫确认是否出现 `已查看` 文本节点或 `LegacyState` 变化；目前推荐直接用本机账本去重，不强依赖 DOM 状态）。
+  1. **沟通消息列表与聊天编辑区（`/web/client/index`）**（核验左侧会话列表 `AutomationId`/结构、右侧消息气泡归属判定、输入框 `Edit` 与发送按钮）；
+  2. **多端登录提示弹窗**（确认在 Electron 内是同进程独立 `Chrome_WidgetWin_0` 还是页面内浮层）；
+  3. **有同事沟通记录候选人的右侧同事区增量复核**（当前已兼容 `同事沟通进度`/`同事沟通记录`/`沟通记录` 标签与安全 fail-closed 策略）。
 - [ ] *可选保留实验*：`--enable-features=UiaProvider` 重启实验（已降级为非必需，因 Gate 0.5 已证实方案 B 纯 UIA3 `RawViewWalker` + `AutomationId` 语义选择器在默认零参数 `boss-zhipin.exe` 上即可稳定工作）。
 
 ---
@@ -424,6 +425,59 @@ ELECTRON_SELECTORS_GATE05_RECOMMENDED = {
      - 列表滚动改用 `ScrollItemPattern (10017).ScrollIntoView()` 为主（因 Layer 1/2 `ScrollPattern` 支持率为 `0%`）。
   3. 已登录 `2358×1491` 工作台 `PrintWindow(PW_RENDERFULLCONTENT=2)` 100% 非黑屏、非白屏，OCR 截图链路正式锁定。
 - **剩余需主人手动切页顺手补扫的子视图（非架构阻断）**：
-  1. **电子简历浮层**（含「同事沟通进度」Tab、上一位/下一位/关闭/打招呼按钮结构，以及 BOSS 置于后台/遮挡态时的 `PrintWindow(PW_RENDERFULLCONTENT=2)` 复测）；
-  2. **消息/沟通页（`/web/client/index`）**（会话列表、消息气泡方向判定、编辑区 `Edit` 与发送按钮）；
-  3. **多端登录提示弹窗**（若偶发出现时顺手采样）。
+  1. **消息/沟通页（`/web/client/index`）**（会话列表、消息气泡方向判定、编辑区 `Edit` 与发送按钮）；
+  2. **多端登录提示弹窗**（若偶发出现时顺手采样）。
+
+---
+
+## 7. Gate 0.6 电子简历浮层实测结果（零点击只读采样）
+
+> **探测时间（UTC）**：`2026-12-10T11:51:04Z`（基线快照） + `2026-12-10T11:53Z`（专项 `RawViewWalker` 浮层解剖与裁剪帧复核）
+> **目标窗口**：`boss-zhipin.exe` v1.7.5.1078，主工作台窗口 `HWND=200746 (0x3102a)`，窗口几何 `(387, 68, 2249, 1559)`（`1862 × 1491`，`DPI=168 / 175.0%`）
+> **合规断言**：**0 点击 / 0 输入 / 0 焦点抢占 / 0 候选人 PII 落盘 / 0 截图图片落盘**。
+
+### 7.1 电子简历浮层容器与 4-Document 拓扑
+
+点开任意推荐卡片后，BOSS Electron 不会弹出新的顶层窗口，而是在 Layer 2 推荐页 `Document`（`https://www.zhipin.com/web/frame/recommend/`）内挂载全覆盖式动态浮层，并嵌套第 4 个 `Document`（电子简历画布 `iframe`）：
+
+| 层级 / 节点 | `ControlType` | `AutomationId` | `is_control` | 脱敏 URL / 名称 | 实测边界 `(x, y, w×h)` | 实测支持 Pattern |
+| :--- | :--- | :--- | :---: | :--- | :--- | :--- |
+| 浮层根容器（位于 Layer 2 `recommend` 内） | `Group` | **`boss-dynamic-dialog-*`**（实测 `boss-dynamic-dialog-1k9fskt91`） | `False`（**仅 `RawView` 可见**） | `""` | `(508, 123, 1791×1435)` | `Legacy(10018)`, `Invoke(10000)`, `ScrollItem(10017)` |
+| 左侧简历宿主窗格 | `Pane` (`50033`) | `""` | `True` | `""` | `(508, 123, 1147×981)` | `Legacy`, `Invoke`, `ScrollItem` |
+| **内嵌电子简历 `Document`（doc 3）** | **`Document`** | `""` | `True` | **`https://www.zhipin.com/web/frame/c-resume/`**（`Name="BOSS直聘"`） | `(508, 123, 1148×980)` | `Legacy`, `ScrollItem`, `Value(10002)`, `Text(10014)` |
+| 电子简历容器 | `Group` | **`resume`** | `False` | `""` | `(508, 123, 1148×981)` | `Legacy`, `Invoke`, `ScrollItem` |
+| **电子简历画布本体** | **`Image`** | **`resume`** | `True` | `""` | **`(508, 123, 1147×981)`** | `Legacy(act="点击")`, `Invoke`, `ScrollItem` |
+
+> **关键架构确认**：`https://www.zhipin.com/web/frame/c-resume/` `Document` 内仅有 1 个 `Group(AutomationId="resume")` → 1 个 `Image(AutomationId="resume")`，**无任何 DOM 文本节点**（BOSS 反爬策略将电子简历渲染为整张图像/画布）。因此电子简历正文提取**必须**走 `PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT=2)` 局部裁剪 `AutomationId="resume"` 区域 + 本机 Windows OCR 管道。
+
+### 7.2 浮层内交互按钮、相对布局与 Pattern 支持率
+
+在 `boss-dynamic-dialog-*` 子树（`RawViewWalker` 实测 33 个节点，`CurrentClassName` 100% 为空 `""`）中，各功能控件的结构、相对坐标与 Pattern 支持情况如下：
+
+| 业务控件 | `ControlType` | `Name` | `AutomationId` | `is_control` | 实测坐标 `(x, y, w×h)` | 相对浮层位置（`rel_x`, `rel_y`） | `Legacy (10018)` / `DefaultAction` | `Invoke (10000)` | 安全策略 |
+| :--- | :--- | :--- | :--- | :---: | :--- | :--- | :---: | :---: | :--- |
+| **主操作：`打招呼` / `继续沟通`** | **`Button`** | `"打招呼"`（已招呼后为 `"继续沟通"`/`"继续打招呼"`/`"立即沟通"`） | `""` | `True` | `(1711, 303, 525×75)` | 右侧操作栏上部（`rel_x=0.672, rel_y=0.125`） | ✅ `"按"` | ✅ | **允许（需回执核验）** |
+| **浮层关闭（`×`）** | **`Group`**（无名 `RawView` 节点，含 1 个离屏 `Image`） | `""`（兼容命名回退 `"关闭"`/`"×"`） | `""` | `False` | `(2242, 134, 46×46)` | **右上角**（`rel_x=0.968`, `rel_y=0.008`, `46×46`） | ✅ `"点击"` | ✅ | **允许（首选关闭入口）** |
+| **下一位（右箭头）** | **`Group`**（无名 `RawView` 节点） | `""`（兼容命名回退 `"下一位"`） | `""` | `False` | `(2220, 813, 57×56)` | **右边缘垂直居中**（`rel_x=0.956`, `rel_y=0.481`, `57×56`） | ✅ `"点击"` | ✅ | 允许 |
+| **上一位（左箭头）** | **`Group`**（无名 `RawView` 节点） | `""`（兼容命名回退 `"上一位"`） | `""` | `False` | `(530, 813, 56×56)` | **左边缘垂直居中**（`rel_x=0.012`, `rel_y=0.481`, `56×56`） | ✅ `"点击"` | ✅ | 允许 |
+| 右侧图标：收藏 / 转发 | `Group` → `Text` | `"收藏"` / `"转发"` | `""` | `False`/`True` | `(1711, 179, 132×103)` / `(1842, 179, 132×103)` | 右侧栏顶部第 1、2 格 | ✅ `"点击"` | ✅ | 非招呼主流程 |
+| **右侧图标：`举报` / `不合适`** | `Group` → `Text` | **`"举报"` / `"不合适"`** | `""` | `False`/`True` | `(1973, 179, 132×103)` / `(2104, 179, 132×103)` | 右侧栏顶部第 3、4 格 | ✅ `"点击"` | ✅ | **⛔ 绝对禁区（代码层硬阻断）** |
+| **同事 / 沟通记录标签区** | `TabItem` / `Text` / `ListItem` / `Group` | `"同事沟通进度"` / `"同事沟通记录"` / `"沟通记录"` 等 | `""` | `True`/`False` | 右侧栏主 CTA 下方（`x >= 1654, y > 378`） | `rel_x >= 0.60, rel_y >= 0.25` | 视记录渲染 | 视记录渲染 | **无记录候选人不渲染该区；读不到/异常按安全策略 fail-closed，绝不伪造无记录** |
+
+> **关键发现（无名关闭/翻页控件）**：BOSS Electron 1.7.5.1078 的电子简历浮层中，`关闭`、`上一位`、`下一位` 均不是具名 `Button`，而是挂载在 `boss-dynamic-dialog-*` `depth=3` 下的无名 `RawView` `Group`（`is_control=False`），三者均 100% 支持 `LegacyIAccessiblePattern (10018, DefaultAction="点击")` 与 `InvokePattern (10000)`，可通过**浮层内相对几何包围盒 + `DefaultAction=="点击"`**稳定无歧义区分（并保留具名 `Button` 优先兼容）。
+
+### 7.3 `AutomationId="resume"` 区域 `PrintWindow(PW_RENDERFULLCONTENT=2)` 局部裁剪非黑屏复核（纯内存，0 落盘）
+
+在主窗口 `0x3102a`（`window_rect=[387, 68, 2249, 1559]`，`1862×1491`）上执行 `PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT=2)` 并在内存中按 `AutomationId="resume"` 屏幕边界 `(508, 123, 1148×981)` 换算相对窗口裁剪框 `(121, 55, 1148×981)` 统计亮度分布（**0 图片落盘**）：
+
+| 区域 | 尺寸 | 耗时 | `mean_luma` | `var_luma` | `nonzero_pixel_ratio` | `unique_luma_buckets`（/64） | 帧健康断言 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| 整窗基线 | `1862 × 1491` | `29.6 ms` | `250.517` | `440.899` | **`1.000000`** | `54 / 64` | **PASS** |
+| **`AutomationId="resume"` 局部裁剪区** | **`1148 × 981`** | —（同帧内存切片） | **`245.281`** | **`1045.459`** | **`1.000000`** | **`54 / 64`** | **PASS（清晰非黑屏非白屏，可直接送入 Windows OCR）** |
+
+### 7.4 Gate 0.6 结论与代码落地
+
+- `engine/adapters/boss_electron.py` 已升级 `ELECTRON_SELECTORS` 至 **`gate0.6-verified-resume/v3`**（`resume_overlay` 移入 `verified_views`），并新增：
+  1. `extract_resume_overlay()` / `BossElectronAdapter.extract_resume_overlay()`（`RawViewWalker` 定位 `boss-dynamic-dialog-*`、`AutomationId="resume"`、右侧 `打招呼`/`继续沟通`、相对几何 `关闭`/`下一位`/`上一位` 与同事沟通区）；
+  2. `capture_region_frame()`（`PrintWindow(PW_RENDERFULLCONTENT=2)` + 相对窗口坐标内存裁剪 + 防黑屏/防白屏断言）；
+  3. `assert_safe_action_target()`（在 `dispatch_uia3_action()` 内硬阻断 `举报`/`不合适`/`删除`/`拉黑`/`屏蔽` 等破坏性控件）。
