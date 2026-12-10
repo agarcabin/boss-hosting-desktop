@@ -79,13 +79,19 @@ SCOPE_CHILDREN = 2
 SCOPE_DESCENDANTS = 4
 
 P_CONTROL_TYPE = 30003
+P_LOCALIZED_CONTROL_TYPE = 30004
 P_NAME = 30005
 P_AUTOMATION_ID = 30011
 P_CLASS_NAME = 30012
+P_HELP_TEXT = 30013
+P_IS_CONTROL = 30016
+P_IS_CONTENT = 30017
+P_ITEM_TYPE = 30021
 P_IS_OFFSCREEN = 30022
+P_ITEM_STATUS = 30026
 P_VALUE_PROP = 30045
 P_ARIA_ROLE = 30101
-P_LOCALIZED_CONTROL_TYPE = 30004
+P_ARIA_PROPERTIES = 30102
 
 CT_BUTTON = 50000
 CT_COMBOBOX = 50003
@@ -168,13 +174,14 @@ DIB_RGB_COLORS = 0
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 TH32CS_SNAPPROCESS = 0x00000002
 
-# Web contract regexes from existing uia3_engine.py
+# Web contract regexes from existing uia3_engine.py + Electron client routes
 WEB_DOC_URL_RE = re.compile(
-    r"^https://www\.zhipin\.com/web/(chat/recommend|frame/(recommend|c-resume)/)"
+    r"^https://www\.zhipin\.com/web/(chat/recommend|client/recommend|frame/(recommend|c-resume)/)"
 )
 WEB_RECOMMENDATION_URL_RE = re.compile(
-    r"^https://www\.zhipin\.com/web/chat/recommend(?:[/?#]|$)"
+    r"^https://www\.zhipin\.com/web/(?:chat|client)/recommend(?:[/?#]|$)"
 )
+WEB_CLIENT_ROUTE_RE = re.compile(r"^https://www\.zhipin\.com/web/client(?:/|$)")
 WEB_ANY_BOSS_RE = re.compile(r"^https://www\.zhipin\.com(?:/|$)")
 
 # Web contract selectors from uia3_engine.py & combined_reply/session.py
@@ -215,21 +222,39 @@ WEB_CONTRACT_CLASSES = (
 
 # Strict allowlist of generic BOSS UI / navigation / login strings (zero PII)
 SAFE_UI_LABELS = frozenset({
-    # App & top navigation
+    # App & top/left navigation
     "BOSS直聘",
+    "首页",
     "工作台",
+    "职位",
     "职位管理",
+    "推荐",
     "推荐牛人",
+    "搜索",
     "搜索牛人",
     "沟通",
     "消息",
+    "牛人",
     "牛人管理",
     "面试",
+    "面试日程",
+    "道具",
+    "商城",
     "道具商城",
+    "数据",
     "数据分析",
+    "团队",
+    "公司",
+    "我的",
     "个人中心",
     "设置",
     "帮助",
+    "客服",
+    "通知",
+    "公告",
+    "权益",
+    "直豆",
+    "下载",
     "刷新",
     "返回",
     "前进",
@@ -238,22 +263,57 @@ SAFE_UI_LABELS = frozenset({
     "还原",
     "关闭",
     "关闭窗口",
-    # Recommendation & resume actions
+    "账号",
+    "安全中心",
+    "意见反馈",
+    "快捷键",
+    "退出登录",
+    # Recommendation & resume actions / filters / platform status badges
     "打招呼",
     "继续沟通",
     "继续打招呼",
     "立即沟通",
     "收藏",
+    "取消收藏",
     "不合适",
     "举报",
     "筛选",
+    "更多筛选",
     "筛选条件",
+    "清空",
+    "重置",
     "全部职位",
+    "在招职位",
     "全部",
+    "最新",
+    "活跃",
     "新牛人",
     "精选",
+    "学历",
+    "经验",
+    "院校",
+    "薪资",
+    "年龄",
+    "性别",
+    "活跃度",
+    "求职意向",
+    "牛人关键词",
+    "在线",
     "刚刚活跃",
     "今日活跃",
+    "3日内活跃",
+    "本周活跃",
+    "本月活跃",
+    "近半年活跃",
+    "已查看",
+    "未查看",
+    "已沟通",
+    "已沟通过",
+    "已招呼",
+    "已收藏",
+    "查看简历",
+    "展开",
+    "收起",
     "同事沟通进度",
     "经历概览",
     "牛人简历",
@@ -261,6 +321,9 @@ SAFE_UI_LABELS = frozenset({
     "附件简历",
     "上一位",
     "下一位",
+    "加载中",
+    "点击加载更多",
+    "没有更多了",
     "没有更多推荐牛人了",
     "没有更多候选人了",
     "没有更多牛人了",
@@ -1408,7 +1471,7 @@ def probe_uia3(
         "/login" in u or "/user/" in u or "qrcode" in u.lower() for u in found_urls
     )
     has_workbench_hint = bool(found_labels & WORKBENCH_HINT_LABELS) or any(
-        "/web/chat/" in u or "/web/frame/" in u for u in found_urls
+        "/web/chat/" in u or "/web/client/" in u or "/web/frame/" in u for u in found_urls
     )
 
     if has_workbench_hint and not has_login_hint:
@@ -1459,6 +1522,9 @@ def probe_uia3(
     }
     contract_missing = [k for k, v in contract_hits.items() if v["total"] == 0]
 
+    # Gate 0.5 read-only semantic structure & per-document-layer analysis (zero PII)
+    workbench_structure = probe_workbench_structure(uia, probe_targets, doc_reports)
+
     return {
         "root_element": root_info,
         "child_windows": children,
@@ -1495,6 +1561,618 @@ def probe_uia3(
         "class_name_nonempty_nodes": class_name_nonempty_count,
         "aria_role_counts": dict(aria_role_freq.most_common(20)),
         "top_class_tokens": dict(class_token_freq.most_common(40)),
+        "workbench_structure": workbench_structure,
+    }
+
+
+def _sanitize_aria_properties(raw: str) -> str:
+    """Keep only safe ASCII ARIA state/role properties; redact any free-text values."""
+    if not raw:
+        return ""
+    parts_out: list[str] = []
+    for pair in raw.split(";"):
+        pair = pair.strip()
+        if not pair or "=" not in pair:
+            continue
+        k, v = pair.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", k):
+            continue
+        if re.fullmatch(r"[A-Za-z0-9_.-]{1,24}", v) and k.lower() not in ("label", "valuetext", "description"):
+            parts_out.append(f"{k}={v}")
+        else:
+            parts_out.append(f"{k}=<redacted len={len(v)}>")
+    return ";".join(parts_out)
+
+
+def _sanitize_text_slot(raw: str) -> str:
+    """Return exact allowlisted UI label, empty string, or length-only redacted placeholder."""
+    cleaned = re.sub(r"\s+", " ", (raw or "").strip())
+    if not cleaned:
+        return ""
+    allowed = sanitize_label(cleaned)
+    if allowed is not None:
+        return allowed
+    return f"<redacted len={len(cleaned)}>"
+
+
+def _sanitize_url_if_url(raw: str) -> str:
+    cleaned = (raw or "").strip()
+    if cleaned.startswith(("http://", "https://", "file://", "about:")):
+        return sanitize_url(cleaned)["pattern"]
+    return ""
+
+
+def _inspect_node_semantic(el: Any, depth: int = 0) -> dict[str, Any]:
+    """Read-only, zero-PII semantic snapshot of a single UIA3 element."""
+    ct_id = int(_prop(el, "CurrentControlType", 0) or 0)
+    ct_name = CONTROL_TYPE_NAMES.get(ct_id, f"CT_{ct_id}")
+    raw_name = _prop(el, "CurrentName", "") or ""
+    raw_cls = _prop(el, "CurrentClassName", "") or ""
+    raw_aid = _prop(el, "CurrentAutomationId", "") or ""
+    offscreen = bool(_prop(el, "CurrentIsOffscreen", False))
+    bounds = _bounds(el)
+
+    loc_ct = ""
+    aria_role = ""
+    aria_props = ""
+    item_status = ""
+    is_control = None
+    is_content = None
+    try:
+        v = el.GetCurrentPropertyValue(P_LOCALIZED_CONTROL_TYPE)
+        if isinstance(v, str):
+            loc_ct = v.strip()[:32]
+    except Exception:
+        pass
+    try:
+        v = el.GetCurrentPropertyValue(P_ARIA_ROLE)
+        if isinstance(v, str):
+            aria_role = v.strip()[:32]
+    except Exception:
+        pass
+    try:
+        v = el.GetCurrentPropertyValue(P_ARIA_PROPERTIES)
+        if isinstance(v, str):
+            aria_props = _sanitize_aria_properties(v)
+    except Exception:
+        pass
+    try:
+        v = el.GetCurrentPropertyValue(P_ITEM_STATUS)
+        if isinstance(v, str) and v.strip():
+            item_status = _sanitize_text_slot(v)
+    except Exception:
+        pass
+    try:
+        is_control = bool(el.GetCurrentPropertyValue(P_IS_CONTROL))
+    except Exception:
+        pass
+    try:
+        is_content = bool(el.GetCurrentPropertyValue(P_IS_CONTENT))
+    except Exception:
+        pass
+
+    patterns: list[str] = []
+    legacy_role: int | None = None
+    legacy_state_hex: str | None = None
+    legacy_action = ""
+    url_pattern = ""
+    scroll_info: dict[str, Any] | None = None
+    is_selected: bool | None = None
+    expand_state: int | None = None
+    toggle_state: int | None = None
+
+    lp = _pattern(el, PAT_LEGACY, U.IUIAutomationLegacyIAccessiblePattern)
+    if lp is not None:
+        patterns.append("Legacy")
+        try:
+            legacy_role = int(lp.CurrentRole)
+        except Exception:
+            pass
+        try:
+            legacy_state_hex = hex(int(lp.CurrentState))
+        except Exception:
+            pass
+        try:
+            legacy_action = (lp.CurrentDefaultAction or "").strip()[:24]
+        except Exception:
+            pass
+        try:
+            lval = lp.CurrentValue or ""
+            if isinstance(lval, str):
+                url_pattern = _sanitize_url_if_url(lval)
+        except Exception:
+            pass
+
+    if _pattern(el, PAT_INVOKE, U.IUIAutomationInvokePattern) is not None:
+        patterns.append("Invoke")
+
+    vp = _pattern(el, PAT_VALUE, U.IUIAutomationValuePattern)
+    if vp is not None:
+        patterns.append("Value")
+        if not url_pattern:
+            try:
+                vval = vp.CurrentValue or ""
+                if isinstance(vval, str):
+                    url_pattern = _sanitize_url_if_url(vval)
+            except Exception:
+                pass
+
+    sp = _pattern(el, PAT_SCROLL, U.IUIAutomationScrollPattern)
+    if sp is not None:
+        patterns.append("Scroll")
+        try:
+            scroll_info = {
+                "vertically_scrollable": bool(sp.CurrentVerticallyScrollable),
+                "horizontally_scrollable": bool(sp.CurrentHorizontallyScrollable),
+                "vertical_percent": round(float(sp.CurrentVerticalScrollPercent), 2),
+                "vertical_view_size": round(float(sp.CurrentVerticalViewSize), 2),
+                "horizontal_percent": round(float(sp.CurrentHorizontalScrollPercent), 2),
+                "horizontal_view_size": round(float(sp.CurrentHorizontalViewSize), 2),
+            }
+        except Exception:
+            scroll_info = {"supported": True}
+
+    if _pattern(el, PAT_TEXT, U.IUIAutomationTextPattern) is not None:
+        patterns.append("Text")
+
+    sel = _pattern(el, PAT_SELECTION_ITEM, U.IUIAutomationSelectionItemPattern)
+    if sel is not None:
+        patterns.append("SelectionItem")
+        try:
+            is_selected = bool(sel.CurrentIsSelected)
+        except Exception:
+            pass
+
+    ec = _pattern(el, PAT_EXPAND_COLLAPSE, U.IUIAutomationExpandCollapsePattern)
+    if ec is not None:
+        patterns.append("ExpandCollapse")
+        try:
+            expand_state = int(ec.CurrentExpandCollapseState)
+        except Exception:
+            pass
+
+    tg = _pattern(el, PAT_TOGGLE, U.IUIAutomationTogglePattern)
+    if tg is not None:
+        patterns.append("Toggle")
+        try:
+            toggle_state = int(tg.CurrentToggleState)
+        except Exception:
+            pass
+
+    if _pattern(el, PAT_SCROLL_ITEM, U.IUIAutomationScrollItemPattern) is not None:
+        patterns.append("ScrollItem")
+
+    info: dict[str, Any] = {
+        "depth": depth,
+        "control_type": ct_name,
+        "localized_control_type": loc_ct,
+        "label": _sanitize_text_slot(raw_name),
+        "is_offscreen": offscreen,
+        "bounds": {k: int(round(v)) for k, v in bounds.items()},
+        "patterns": patterns,
+    }
+    if raw_cls.strip():
+        info["class_name"] = sanitize_class_name(raw_cls)
+    if raw_aid.strip():
+        info["automation_id"] = sanitize_automation_id(raw_aid)
+    if aria_role:
+        info["aria_role"] = aria_role
+    if aria_props:
+        info["aria_properties"] = aria_props
+    if item_status:
+        info["item_status"] = item_status
+    if is_control is not None and not is_control:
+        info["is_control"] = False
+    if is_content is not None and not is_content:
+        info["is_content"] = False
+    if url_pattern:
+        info["url_pattern"] = url_pattern
+    if legacy_role is not None:
+        info["legacy_role"] = legacy_role
+    if legacy_state_hex is not None:
+        info["legacy_state_hex"] = legacy_state_hex
+    if legacy_action:
+        info["legacy_default_action"] = legacy_action
+    if is_selected is not None:
+        info["is_selected"] = is_selected
+    if expand_state is not None:
+        info["expand_collapse_state"] = expand_state
+    if toggle_state is not None:
+        info["toggle_state"] = toggle_state
+    if scroll_info is not None:
+        info["scroll_info"] = scroll_info
+    return info
+
+
+def _com_valid(el: Any) -> bool:
+    """In comtypes, a NULL COM pointer is not Python None, so bool(el) must be checked."""
+    try:
+        return bool(el)
+    except Exception:
+        return False
+
+
+def _walk_layer_with_walker(
+    walker: Any,
+    root_doc: Any,
+    *,
+    max_nodes: int = 1600,
+    max_depth: int = 24,
+) -> list[tuple[int, Any]]:
+    """DFS walk inside one Document layer, stopping at nested Document boundaries."""
+    visited: list[tuple[int, Any]] = []
+    stack: list[tuple[int, Any]] = []
+
+    try:
+        first = walker.GetFirstChildElement(root_doc)
+    except Exception:
+        first = None
+
+    def _push_siblings(start_el: Any, depth: int) -> None:
+        sibs: list[Any] = []
+        cur = start_el
+        guard = 0
+        while _com_valid(cur) and guard < 400:
+            sibs.append(cur)
+            guard += 1
+            try:
+                cur = walker.GetNextSiblingElement(cur)
+            except Exception:
+                break
+        for el in reversed(sibs):
+            stack.append((depth, el))
+
+    if _com_valid(first):
+        _push_siblings(first, 1)
+
+    while stack and len(visited) < max_nodes:
+        depth, el = stack.pop()
+        visited.append((depth, el))
+        ct_id = int(_prop(el, "CurrentControlType", 0) or 0)
+        # Stop descending into nested Document nodes so layers stay strictly isolated
+        if ct_id == CT_DOCUMENT or depth >= max_depth:
+            continue
+        try:
+            child = walker.GetFirstChildElement(el)
+        except Exception:
+            child = None
+        if _com_valid(child):
+            _push_siblings(child, depth + 1)
+
+    return visited
+
+
+def probe_workbench_structure(
+    uia: Any,
+    probe_targets: list[dict[str, Any]],
+    doc_reports: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Gate 0.5 strictly read-only, zero-PII per-layer semantic tree & card analysis."""
+    ctrl_walker = uia.ControlViewWalker
+    raw_walker = uia.RawViewWalker
+
+    layer_summaries: list[dict[str, Any]] = []
+    shell_and_nav_layers: list[dict[str, Any]] = []
+    business_top_controls: list[dict[str, Any]] = []
+    business_header_raw_tree: list[dict[str, Any]] = []
+    business_lists_and_cards: list[dict[str, Any]] = []
+    business_candidate_cards_raw: list[dict[str, Any]] = []
+    greet_button_ancestor_chains: list[dict[str, Any]] = []
+
+    for idx, doc_item in enumerate(probe_targets):
+        doc_el = doc_item["element"]
+        doc_meta = doc_reports[idx] if idx < len(doc_reports) else {}
+        doc_url = (doc_meta.get("url") or {}).get("pattern", "")
+        doc_bounds = doc_meta.get("bounds") or _bounds(doc_el)
+
+        ctrl_nodes = _walk_layer_with_walker(ctrl_walker, doc_el, max_nodes=1600, max_depth=24)
+        raw_nodes = _walk_layer_with_walker(raw_walker, doc_el, max_nodes=2400, max_depth=24)
+
+        ctrl_ct = collections.Counter()
+        raw_ct = collections.Counter()
+        loc_ct_freq = collections.Counter()
+        aria_role_freq = collections.Counter()
+        item_status_freq = collections.Counter()
+        aid_samples: list[str] = []
+        raw_nonempty_class = 0
+        scrollable_nodes: list[dict[str, Any]] = []
+
+        # Check ScrollPattern on the Document root itself first
+        doc_self_info = _inspect_node_semantic(doc_el, depth=0)
+        if "Scroll" in doc_self_info.get("patterns", []):
+            scrollable_nodes.append({
+                "where": "document_root",
+                "control_type": doc_self_info["control_type"],
+                "bounds": doc_self_info["bounds"],
+                "scroll_info": doc_self_info.get("scroll_info"),
+            })
+
+        for _d, el in ctrl_nodes:
+            ct_id = int(_prop(el, "CurrentControlType", 0) or 0)
+            ctrl_ct[CONTROL_TYPE_NAMES.get(ct_id, f"CT_{ct_id}")] += 1
+
+        # Scan all RawView nodes in this layer for properties + ScrollPattern
+        for d, el in raw_nodes:
+            ct_id = int(_prop(el, "CurrentControlType", 0) or 0)
+            ct_name = CONTROL_TYPE_NAMES.get(ct_id, f"CT_{ct_id}")
+            raw_ct[ct_name] += 1
+
+            raw_cls = (_prop(el, "CurrentClassName", "") or "").strip()
+            if raw_cls:
+                raw_nonempty_class += 1
+            raw_aid = (_prop(el, "CurrentAutomationId", "") or "").strip()
+            if raw_aid and len(aid_samples) < 12:
+                san_aid = sanitize_automation_id(raw_aid)
+                if san_aid not in aid_samples:
+                    aid_samples.append(san_aid)
+            try:
+                lct = el.GetCurrentPropertyValue(P_LOCALIZED_CONTROL_TYPE)
+                if isinstance(lct, str) and lct.strip():
+                    loc_ct_freq[lct.strip()[:32]] += 1
+            except Exception:
+                pass
+            try:
+                ar = el.GetCurrentPropertyValue(P_ARIA_ROLE)
+                if isinstance(ar, str) and ar.strip():
+                    aria_role_freq[ar.strip()[:32]] += 1
+            except Exception:
+                pass
+            try:
+                ist = el.GetCurrentPropertyValue(P_ITEM_STATUS)
+                if isinstance(ist, str) and ist.strip():
+                    item_status_freq[_sanitize_text_slot(ist)] += 1
+            except Exception:
+                pass
+
+            sp = _pattern(el, PAT_SCROLL, U.IUIAutomationScrollPattern)
+            if sp is not None and len(scrollable_nodes) < 25:
+                try:
+                    s_info = {
+                        "vertically_scrollable": bool(sp.CurrentVerticallyScrollable),
+                        "horizontally_scrollable": bool(sp.CurrentHorizontallyScrollable),
+                        "vertical_percent": round(float(sp.CurrentVerticalScrollPercent), 2),
+                        "vertical_view_size": round(float(sp.CurrentVerticalViewSize), 2),
+                        "horizontal_percent": round(float(sp.CurrentHorizontalScrollPercent), 2),
+                        "horizontal_view_size": round(float(sp.CurrentHorizontalViewSize), 2),
+                    }
+                except Exception:
+                    s_info = {"supported": True}
+                scrollable_nodes.append({
+                    "where": "raw_descendant",
+                    "depth": d,
+                    "control_type": ct_name,
+                    "is_offscreen": bool(_prop(el, "CurrentIsOffscreen", False)),
+                    "bounds": {k: int(round(v)) for k, v in _bounds(el).items()},
+                    "scroll_info": s_info,
+                })
+
+        layer_summaries.append({
+            "doc_index": idx,
+            "url_pattern": doc_url,
+            "doc_bounds": {k: int(round(v)) for k, v in doc_bounds.items()},
+            "doc_root_patterns": doc_self_info.get("patterns", []),
+            "doc_root_scroll_info": doc_self_info.get("scroll_info"),
+            "control_view_own_nodes": len(ctrl_nodes),
+            "raw_view_own_nodes": len(raw_nodes),
+            "control_view_types": dict(ctrl_ct.most_common(20)),
+            "raw_view_types": dict(raw_ct.most_common(20)),
+            "localized_control_types": dict(loc_ct_freq.most_common(20)),
+            "aria_roles": dict(aria_role_freq.most_common(20)),
+            "item_statuses": dict(item_status_freq.most_common(10)),
+            "automation_id_samples": aid_samples,
+            "raw_view_nonempty_class_nodes": raw_nonempty_class,
+            "scrollable_nodes": scrollable_nodes,
+        })
+
+        # For shell & workbench host layers (small trees), emit full sanitized ControlView tree
+        is_business_frame = ("/web/frame/" in doc_url) or ("/web/chat/" in doc_url)
+        if not is_business_frame and len(ctrl_nodes) <= 120:
+            shell_and_nav_layers.append({
+                "doc_index": idx,
+                "url_pattern": doc_url,
+                "nodes": [_inspect_node_semantic(el, depth=d) for d, el in ctrl_nodes],
+            })
+
+        # For business iframe layer, analyze top filter/job bar, List/ListItem cards, and Greet button ancestors
+        if is_business_frame:
+            doc_top = float(doc_bounds.get("top", 0.0))
+            for d, el in ctrl_nodes:
+                b = _bounds(el)
+                offscreen = bool(_prop(el, "CurrentIsOffscreen", False))
+                if (not offscreen) and b["height"] > 0 and b["top"] < doc_top + 220:
+                    if len(business_top_controls) < 80:
+                        business_top_controls.append({
+                            "doc_index": idx,
+                            **_inspect_node_semantic(el, depth=d),
+                        })
+
+            # Inspect RawView subtree of headerWrap (job selector + filter bar) & recommend-list cards
+            for d, el in raw_nodes:
+                raw_aid = (_prop(el, "CurrentAutomationId", "") or "").strip()
+                if raw_aid == "headerWrap" and not business_header_raw_tree:
+                    hdr_nodes = _walk_layer_with_walker(raw_walker, el, max_nodes=120, max_depth=12)
+                    business_header_raw_tree.append(_inspect_node_semantic(el, depth=0))
+                    for hd, hel in hdr_nodes:
+                        business_header_raw_tree.append(_inspect_node_semantic(hel, depth=hd))
+                elif raw_aid == "recommend-list" and not business_candidate_cards_raw:
+                    # Walk recommend-list -> List -> ListItem rows -> direct Group cards
+                    try:
+                        list_el = raw_walker.GetFirstChildElement(el)
+                    except Exception:
+                        list_el = None
+                    while _com_valid(list_el):
+                        if int(_prop(list_el, "CurrentControlType", 0) or 0) == CT_LIST:
+                            try:
+                                row_el = raw_walker.GetFirstChildElement(list_el)
+                            except Exception:
+                                row_el = None
+                            row_idx = 0
+                            while _com_valid(row_el) and row_idx < 30:
+                                row_snap = _inspect_node_semantic(row_el, depth=1)
+                                row_cards: list[dict[str, Any]] = []
+                                try:
+                                    card_el = raw_walker.GetFirstChildElement(row_el)
+                                except Exception:
+                                    card_el = None
+                                card_idx = 0
+                                while _com_valid(card_el) and card_idx < 6:
+                                    card_snap = _inspect_node_semantic(card_el, depth=2)
+                                    sub_raw = _walk_layer_with_walker(raw_walker, card_el, max_nodes=120, max_depth=10)
+                                    sub_types = collections.Counter()
+                                    sub_states = collections.Counter()
+                                    safe_lbls: list[str] = []
+                                    btn_lbls: list[str] = []
+                                    for _sd, sel_el in sub_raw:
+                                        sct = CONTROL_TYPE_NAMES.get(
+                                            int(_prop(sel_el, "CurrentControlType", 0) or 0), "Unknown"
+                                        )
+                                        sub_types[sct] += 1
+                                        slp = _pattern(sel_el, PAT_LEGACY, U.IUIAutomationLegacyIAccessiblePattern)
+                                        if slp is not None:
+                                            try:
+                                                sub_states[hex(int(slp.CurrentState))] += 1
+                                            except Exception:
+                                                pass
+                                        sl = sanitize_label(_prop(sel_el, "CurrentName", "") or "")
+                                        if sl:
+                                            if sl not in safe_lbls and len(safe_lbls) < 12:
+                                                safe_lbls.append(sl)
+                                            if sct == "Button" and sl not in btn_lbls:
+                                                btn_lbls.append(sl)
+                                    card_snap["card_index_in_row"] = card_idx
+                                    card_snap["descendant_raw_types"] = dict(sub_types)
+                                    card_snap["descendant_legacy_states"] = dict(sub_states)
+                                    card_snap["safe_labels_inside"] = safe_lbls
+                                    card_snap["button_labels_inside"] = btn_lbls
+                                    row_cards.append(card_snap)
+                                    card_idx += 1
+                                    try:
+                                        card_el = raw_walker.GetNextSiblingElement(card_el)
+                                    except Exception:
+                                        break
+                                business_candidate_cards_raw.append({
+                                    "row_index": row_idx,
+                                    "row_is_offscreen": row_snap["is_offscreen"],
+                                    "row_bounds": row_snap["bounds"],
+                                    "row_legacy_state_hex": row_snap.get("legacy_state_hex"),
+                                    "cards_in_row": len(row_cards),
+                                    "cards": row_cards,
+                                })
+                                row_idx += 1
+                                try:
+                                    row_el = raw_walker.GetNextSiblingElement(row_el)
+                                except Exception:
+                                    break
+                        try:
+                            list_el = raw_walker.GetNextSiblingElement(list_el)
+                        except Exception:
+                            break
+
+            # Inspect every List and its direct/descendant ListItems
+            for d, el in ctrl_nodes:
+                ct_id = int(_prop(el, "CurrentControlType", 0) or 0)
+                if ct_id == CT_LIST:
+                    list_snap = _inspect_node_semantic(el, depth=d)
+                    items_summary: list[dict[str, Any]] = []
+                    try:
+                        child = ctrl_walker.GetFirstChildElement(el)
+                    except Exception:
+                        child = None
+                    item_guard = 0
+                    while _com_valid(child) and item_guard < 30:
+                        item_guard += 1
+                        item_snap = _inspect_node_semantic(child, depth=d + 1)
+                        # Summarize child types & allowlisted labels inside each ListItem (zero PII)
+                        sub_nodes = _walk_layer_with_walker(ctrl_walker, child, max_nodes=80, max_depth=6)
+                        sub_types = collections.Counter()
+                        safe_lbls: list[str] = []
+                        btn_lbls: list[str] = []
+                        for _sd, sel_el in sub_nodes:
+                            sct = CONTROL_TYPE_NAMES.get(
+                                int(_prop(sel_el, "CurrentControlType", 0) or 0), "Unknown"
+                            )
+                            sub_types[sct] += 1
+                            sl = sanitize_label(_prop(sel_el, "CurrentName", "") or "")
+                            if sl:
+                                if sl not in safe_lbls and len(safe_lbls) < 12:
+                                    safe_lbls.append(sl)
+                                if sct == "Button" and sl not in btn_lbls:
+                                    btn_lbls.append(sl)
+                        item_snap["descendant_types"] = dict(sub_types)
+                        item_snap["safe_labels_inside"] = safe_lbls
+                        item_snap["button_labels_inside"] = btn_lbls
+                        items_summary.append(item_snap)
+                        try:
+                            child = ctrl_walker.GetNextSiblingElement(child)
+                        except Exception:
+                            break
+                    list_snap["doc_index"] = idx
+                    list_snap["direct_children_count"] = len(items_summary)
+                    list_snap["items"] = items_summary
+                    business_lists_and_cards.append(list_snap)
+
+            # Trace RawView ancestor chain for first 4 greeting buttons to locate exact card wrappers
+            greet_seen = 0
+            for d, el in ctrl_nodes:
+                if greet_seen >= 4:
+                    break
+                ct_id = int(_prop(el, "CurrentControlType", 0) or 0)
+                if ct_id != CT_BUTTON:
+                    continue
+                lbl = sanitize_label(_prop(el, "CurrentName", "") or "")
+                if lbl not in ("打招呼", "继续沟通", "继续打招呼", "立即沟通"):
+                    continue
+                greet_seen += 1
+                chain: list[dict[str, Any]] = []
+                cur = el
+                for level in range(12):
+                    if not _com_valid(cur):
+                        break
+                    snap = _inspect_node_semantic(cur, depth=level)
+                    # Count immediate RawView children of each ancestor to recognize card vs list container
+                    raw_child_types = collections.Counter()
+                    safe_desc_labels: list[str] = []
+                    try:
+                        rc = raw_walker.GetFirstChildElement(cur)
+                        cg = 0
+                        while _com_valid(rc) and cg < 40:
+                            cg += 1
+                            rct = CONTROL_TYPE_NAMES.get(
+                                int(_prop(rc, "CurrentControlType", 0) or 0), "Unknown"
+                            )
+                            raw_child_types[rct] += 1
+                            rsl = sanitize_label(_prop(rc, "CurrentName", "") or "")
+                            if rsl and rsl not in safe_desc_labels:
+                                safe_desc_labels.append(rsl)
+                            rc = raw_walker.GetNextSiblingElement(rc)
+                    except Exception:
+                        pass
+                    snap["raw_direct_children_types"] = dict(raw_child_types)
+                    if safe_desc_labels:
+                        snap["raw_direct_child_safe_labels"] = safe_desc_labels
+                    chain.append(snap)
+                    if int(_prop(cur, "CurrentControlType", 0) or 0) == CT_DOCUMENT:
+                        break
+                    try:
+                        cur = raw_walker.GetParentElement(cur)
+                    except Exception:
+                        break
+                greet_button_ancestor_chains.append({
+                    "doc_index": idx,
+                    "button_index": greet_seen,
+                    "raw_ancestor_chain": chain,
+                })
+
+    return {
+        "layer_summaries": layer_summaries,
+        "shell_and_nav_layers": shell_and_nav_layers,
+        "business_top_controls": business_top_controls,
+        "business_header_raw_tree": business_header_raw_tree,
+        "business_lists_and_cards": business_lists_and_cards,
+        "business_candidate_cards_raw": business_candidate_cards_raw,
+        "greet_button_ancestor_chains": greet_button_ancestor_chains,
     }
 
 
@@ -1901,6 +2579,30 @@ def evaluate_gate0(
 
     page_state = uia_res.get("inferred_page_state", "unknown_or_empty")
     matched_classes = set((uia_res.get("web_contract_matched_classes") or {}).keys())
+    wb = uia_res.get("workbench_structure") or {}
+    layers = wb.get("layer_summaries") or []
+    all_aids = {
+        aid for layer in layers for aid in (layer.get("automation_id_samples") or [])
+    }
+    raw_card_rows = wb.get("business_candidate_cards_raw") or []
+    candidate_cards_found = sum(
+        1
+        for row in raw_card_rows
+        for card in (row.get("cards") or [])
+        if card.get("button_labels_inside")
+    )
+    has_semantic_recommend = (
+        ("recommend-list" in all_aids)
+        and ("headerWrap" in all_aids)
+        and (candidate_cards_found > 0)
+    )
+    has_resume_view = ("lib-standard-resume" in matched_classes) or any(
+        "c-resume" in d["url"]["pattern"] for d in docs
+    )
+    has_chat_view = ("boss-chat-editor-input" in matched_classes) or any(
+        "/web/client/index" in d["url"]["pattern"] or "/web/chat/index" in d["url"]["pattern"]
+        for d in docs
+    )
 
     if not pw2_ok:
         reasons.append("printwindow_pw2_black_or_blank_fallback_needed")
@@ -1911,17 +2613,27 @@ def evaluate_gate0(
     if page_state != "logged_in_workbench":
         reasons.append(f"client_not_on_logged_in_workbench:{page_state}")
     else:
-        if "card-item" not in matched_classes:
+        if "card-item" not in matched_classes and not has_semantic_recommend:
             reasons.append("recommend_card_item_not_sampled_on_current_tab")
-        if "lib-standard-resume" not in matched_classes and not any(
-            "c-resume" in d["url"]["pattern"] for d in docs
-        ):
+        if not has_resume_view:
             reasons.append("resume_overlay_not_sampled_on_current_view")
-        if "boss-chat-editor-input" not in matched_classes:
+        if not has_chat_view:
             reasons.append("chat_editor_not_sampled_on_current_tab")
 
     status = "PASS" if not reasons else "PARTIAL"
-    return {"status": status, "reasons": reasons}
+    return {
+        "status": status,
+        "reasons": reasons,
+        "gate05_semantic_summary": {
+            "logged_in_workbench": page_state == "logged_in_workbench",
+            "recommend_semantic_verified": has_semantic_recommend,
+            "candidate_cards_detected_raw_view": candidate_cards_found,
+            "automation_ids_found": sorted(all_aids),
+            "resume_overlay_sampled": has_resume_view,
+            "chat_view_sampled": has_chat_view,
+            "printwindow_pw2_verified": pw2_ok,
+        },
+    }
 
 
 def main() -> int:
@@ -1997,7 +2709,7 @@ def main() -> int:
     gate0 = evaluate_gate0(wake_res, uia_res, shot_res)
 
     report = {
-        "probe_version": "1.0.0",
+        "probe_version": "1.1.0",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "python_version": sys.version.split()[0],
         "comtypes_source": redact_user_path(VENDOR_SOURCE),

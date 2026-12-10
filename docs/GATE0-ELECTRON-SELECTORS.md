@@ -1,11 +1,11 @@
-# Gate 0 实机探针报告：BOSS 官方 Electron 客户端（v1.7.5.1078）
+# Gate 0 / Gate 0.5 实机探针报告：BOSS 官方 Electron 客户端（v1.7.5.1078）
 
-**`GATE0_STATUS: PARTIAL`**
+**`GATE0_STATUS: PARTIAL`（Gate 0.5 登录态主工作台 & 推荐牛人页 `PASS`；仅剩电子简历浮层/聊天页等未切页子视图待顺手补扫）**
 
-> **结论摘要**：托盘单实例唤起（`2335.2 ms`）、Win32/DWM/DPI 几何读取、UIA3 COM 无障碍树激活（`80.06 ms`，0 次懒加载重试）、`LegacyIAccessiblePattern (10018)` / `InvokePattern (10000)` / `TextPattern (10014)` 暴露及 `PrintWindow(PW_RENDERFULLCONTENT=2)` 非黑屏截图均**实测通过**。
-> 判定为 **`PARTIAL`** 的两项硬原因：
-> 1. **客户端当前处于未登录态（`#/login`）**：隐藏的主工作台窗口（`#/main/webview`）内嵌 `<webview>` 尚为 `about:blank`，因此推荐牛人页、电子简历浮层、同事记录页、消息列表与聊天编辑区尚未采样；
-> 2. **关键架构发现（`MSAA Proxy` 无 CSS `ClassName`）**：BOSS 官方客户端 v1.7.5.1078 基于 **`Electron 22.3.24` / `Chromium 108.0.5359.215`**，默认通过 Windows `Microsoft: MSAA Proxy (IAccessible2)` 桥接 UIA3，导致 **100% DOM 子节点的 `CurrentClassName` 为空字符串 `""`**——现有网页版依赖 `by_class("card-item")` / `boss-chat-editor-input` 等 CSS 类名的选择器契约**无法直接照搬**，必须在登录后执行 Gate 0.5 补采并确认适配策略（测试 `--enable-features=UiaProvider` 或改写为无 `ClassName` 语义选择器）。
+> **结论摘要**：
+> - **Gate 0（未登录态）**：托盘单实例唤起（`2335.2 ms`）、Win32/DWM/DPI 几何读取、UIA3 COM 无障碍树激活（`80.06 ms`，0 次懒加载重试）、`LegacyIAccessiblePattern (10018)` / `InvokePattern (10000)` / `TextPattern (10014)` 暴露及 `PrintWindow(PW_RENDERFULLCONTENT=2)` 非黑屏截图均**实测通过**。
+> - **Gate 0.5（已登录主工作台实测，2026-12-10T09:31–09:37Z）**：已完成登录后主窗口切换（`0x3b097e` → `0x3102a`）、3 层嵌套 `Document` 路由（`#/main/webview` → `/web/client/recommend` → `/web/frame/recommend/`）、`RawViewWalker` 稳定 `AutomationId`（`headerWrap`、`recommend-list`、`menu-geeksearch` 等）与双列候选人卡片结构、无 CSS `ClassName` 语义定位验证，以及 `2358×1491` 高分大窗 `PrintWindow(PW_RENDERFULLCONTENT=2)` 非黑屏复测——**核心技术阻断全部解除，已锁定“方案 B（纯 UIA3 `RawViewWalker` + `AutomationId` + 语义选择器，零命令行注入、零 `oleacc/IA2`）”可直接进入 Phase 1 适配落地**。
+> - **保留 `PARTIAL` 的原因（非阻断，仅子视图待主人切页补扫）**：本次严格执行 0 点击只读探测，未主动点击打开**电子简历浮层（含同事沟通进度 Tab）**、未切至**消息/沟通页（`/web/client/index`）**、未触发**多端登录提示弹窗**，且采样时 BOSS 保持在前台（`is_foreground=true`）；待主人手动切过上述视图运行同一只读探针后即可升级为全视图 `PASS`。
 
 ---
 
@@ -162,12 +162,268 @@
 4. **UIA3 文档发现**：必须同时对主 `HWND` 与其所有 `Chrome_RenderWidgetHostHWND` 子窗口执行 `ElementFromHandle` + `Document` 枚举并按 `RuntimeId` 去重，保留 200ms 步进、最长 2000ms 的 AXTree 重试退避。
 5. **无焦点动作与截图**：动作继续走 `LegacyIAccessiblePattern (10018)` 优先 + `InvokePattern (10000)` 兜底（兼容中文 `CurrentDefaultAction`）；截图默认走 `PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT=2)` + 内存非黑/非纯色断言。
 
-### 5.2 未采样页面与 Gate 0.5 补采清单（需用户登录 BOSS 后执行）
-由于本次探测时客户端停留在 `#/login`，以下页面尚未采样，**进入 Phase 1 业务选择器适配前必须先完成**：
-- [ ] **登录态全量补采**：用户登录 BOSS 客户端后，依次停留在以下视图运行 `python tools/gate0_probe_boss_electron.py --no-wake`：
-  1. **推荐牛人页**（记录实际 `<webview>` URL、卡片结构、筛选栏、岗位下拉、滚动容器 `ScrollPattern` 及「已查看」标识）；
-  2. **电子简历浮层**（记录是否仍为独立 `frame/c-resume/` `Document`、打招呼/关闭/下一位按钮结构，并复测非前台遮挡态 `PrintWindow(PW_RENDERFULLCONTENT=2)`）；
-  3. **同事沟通进度页**（记录 Tab 与记录列表结构）；
-  4. **沟通消息列表与聊天编辑区**（记录会话项、消息气泡归属判定特征、输入框与发送按钮）；
-  5. **多端登录提示弹窗**（确认在 Electron 内是同进程独立 `Chrome_WidgetWin_0` 还是页面内浮层）。
-- [ ] **`CurrentClassName` 恢复实验**：单独验证退出托盘后以 `boss-zhipin.exe --enable-features=UiaProvider` 启动是否可切换出 Native UIA Provider 并暴露 CSS `CurrentClassName`；根据实测结果正式锁定方案 A 或方案 B。
+### 5.2 未采样页面与 Gate 0.5 补采进度
+- [x] **登录态推荐牛人主工作台只读补采**（已完成，详见下方 **第 6 节「Gate 0.5 登录态工作台实测结果」**）：已锁定 3 层 `Document` 路由、左侧导航、岗位下拉与筛选区、`recommend-list` 双列卡片容器、`ScrollItemPattern` 滚动机制与大窗 `PrintWindow(PW_RENDERFULLCONTENT=2)` 非黑屏统计。
+- [ ] **剩余子视图按需补扫**（主人切至对应视图后运行 `python tools/gate0_probe_boss_electron.py --no-wake --skip-toolchain` 即可，0 点击只读）：
+  1. **电子简历浮层 & 同事沟通进度页**（核验是否仍为独立 `frame/c-resume/` `Document`、`RawView` 下是否有 `AutomationId`、打招呼/关闭/下一位按钮结构，并顺手在 BOSS **非前台/被遮挡**状态下复测 `PrintWindow(PW_RENDERFULLCONTENT=2)`）；
+  2. **沟通消息列表与聊天编辑区（`/web/client/index`）**（核验左侧会话列表 `AutomationId`/结构、右侧消息气泡归属判定、输入框 `Edit` 与发送按钮）；
+  3. **多端登录提示弹窗**（确认在 Electron 内是同进程独立 `Chrome_WidgetWin_0` 还是页面内浮层）；
+  4. **单卡「已查看」增量对比**（点击任意一张候选人卡片关闭后，复扫确认是否出现 `已查看` 文本节点或 `LegacyState` 变化；目前推荐直接用本机账本去重，不强依赖 DOM 状态）。
+- [ ] *可选保留实验*：`--enable-features=UiaProvider` 重启实验（已降级为非必需，因 Gate 0.5 已证实方案 B 纯 UIA3 `RawViewWalker` + `AutomationId` 语义选择器在默认零参数 `boss-zhipin.exe` 上即可稳定工作）。
+
+---
+
+## 6. Gate 0.5 登录态工作台实测结果（推荐牛人页，纯只读）
+
+> **探测时间（UTC）**：`2026-12-10T09:31:44Z` – `2026-12-10T09:37:36Z` | **探针版本**：`tools/gate0_probe_boss_electron.py` `v1.1.0`（`--no-wake --skip-toolchain`）
+> **合规断言**：`read_only_asserted=true`、`pii_redacted=true`、`screenshots_saved_to_disk=false`；未关闭/重启 `boss-zhipin.exe`，0 点击、0 输入、0 候选人/公司 PII 输出。
+
+### 6.1 登录后主窗口切换与几何/DPI 实测
+
+与 Gate 0 预判完全一致：登录成功后，原登录窗 `0x3b097e`（`#/login`）销毁，预分配的主工作台窗口 **`0x3102a`** 切换为唯一可见顶层主窗（同主进程 `PID=113264`，共 8 个 `boss-zhipin.exe` + 1 个 `boss-zhipin-daemon.exe`，18 个顶层窗中可见数 = 1）。
+
+| 字段 | 实测值 |
+| :--- | :--- |
+| `HWND` | **`200746`（`0x3102a`）**（与 Gate 0 隐藏预分配工作台窗一致） |
+| `PID` / `TID` | `113264` / `114376` |
+| `ClassName` / `WindowText` | `Chrome_WidgetWin_0` / `BOSS直聘` |
+| 窗口状态 | `is_visible=true`, `is_iconic=false`, `is_zoomed=false`, `is_foreground=true` |
+| `GetWindowRect` | `left=101, top=12, right=2459, bottom=1503`（`2358 × 1491`） |
+| `GetClientRect` | `left=0, top=0, right=2358, bottom=1491`（`2358 × 1491`） |
+| `DWMWA_EXTENDED_FRAME_BOUNDS` | `left=101, top=12, right=2459, bottom=1503`（`2358 × 1491`） |
+| **DWM 阴影边差值** | **`left=0, top=0, right=0, bottom=0`**（Electron 无边框自绘） |
+| 所属显示器与 DPI | `\\.\DISPLAY1`（`2560×1600`，`rcWork=2560×1516`），`GetDpiForWindow = 168`，**`175.0%`** |
+| 子窗口（`EnumChildWindows`） | `Chrome_RenderWidgetHostHWND`（`0x290f1c`, visible, `2360×1493`）、`Intermediate D3D Window`（`0x1c09ce`, visible, `2358×1491`）、`OimeTsfNotifyWindow`（`0x360b12`, hidden, `0×0`） |
+| AXTree 激活延迟 | `ElementFromHandle = 16.47 ms`；首次枚举 3 个 `Document` 总耗时 **`204.81 ms`**（`FindAll = 187.05 ms`，**0 次懒加载重试**） |
+
+### 6.2 三层嵌套 `Document` 架构与真实业务 `<webview>` / `<iframe>` URL 模式
+
+主工作台在 UIA3 中呈现清晰的**三层嵌套 `Document` 架构**，且**`ValuePattern` 与 `Property 30045` 返回值 100% 一致**：
+
+| 层级 | 角色 | 脱敏 URL 模式 | `CurrentName` | 边界 `(x, y, w×h)` | `FrameworkId` / UIA Provider | `CurrentClassName` 非空数 | `RawView` 稳定 `AutomationId` | 独立节点数（ControlView / RawView） |
+| :--- | :--- | :--- | :--- | :--- | :--- | :---: | :--- | :---: |
+| **Layer 0** | Electron 壳层 | `file:///<path>/resources/app.asar/index.html#/main/webview` | `BOSS直聘` | `(101, 12, 2360×1493)` | `Chrome` / `Microsoft: MSAA Proxy (IAccessible2)` | `0 / 15` | `app` | `5` / `15` |
+| **Layer 1** | `<webview>` 业务宿主 | **`https://www.zhipin.com/web/client/recommend`** | `BOSS直聘` | `(100, 67, 2357×1435)` | `Chrome` / `Microsoft: MSAA Proxy (IAccessible2)` | `0 / 59` | `wrap`, `menu-geeksearch`, `container`, `recommendContent`, `__svg__icons__dom__` | `32` / `59` |
+| **Layer 2** | 推荐牛人内嵌 `<iframe>` | **`https://www.zhipin.com/web/frame/recommend/`**（含 query，已剔除） | `推荐牛人` | `(321, 67, 2137×1435)` | `Chrome` / `Microsoft: MSAA Proxy (IAccessible2)` | `0 / 531` | **`container`**, **`headerWrap`**, **`recommend-list`**, `__svg__icons__dom__` | `239` / `531` |
+
+> **关键路由修正**：
+> - 与网页版（`/web/chat/recommend`、`/web/chat/index`）不同，BOSS Electron `<webview>` 外层业务宿主统一使用 **`/web/client/...`** 路径前缀！
+> - 通过只读采集 Layer 1 左侧导航栏 8 个 `Hyperlink` 的 `ValuePattern`，一次获知了官方客户端全部业务路由（0 点击）：
+>   - 消息/沟通：`https://www.zhipin.com/web/client/index`（`Hyperlink("消息")`）
+>   - 推荐牛人：`https://www.zhipin.com/web/client/recommend`（当前活动页，`Hyperlink("推荐")`）
+>   - 搜索牛人：`List(AutomationId="menu-geeksearch")` → `Hyperlink("搜索")`（前端路由，无 `href`）
+>   - 职位管理：`https://www.zhipin.com/web/client/job/list`（`Hyperlink("职位")`）
+>   - 互动：`https://www.zhipin.com/web/client/interaction`
+>   - 道具商城：`https://www.zhipin.com/web/client/business/mall`（`Hyperlink("道具")`）
+>   - 数据分析：`https://www.zhipin.com/web/client/data-recruit`（`Hyperlink("数据")`）
+>   - 面试：`https://www.zhipin.com/web/client/report/interview`（`Hyperlink("面试")`）
+> - 内嵌推荐页 `<iframe>` 继续复用网页版路径前缀 **`https://www.zhipin.com/web/frame/recommend/`**。
+
+### 6.3 UIA3 属性暴露特征与 Pattern 支持率（核心架构结论）
+
+1. **属性暴露核验（跨全部 3 层共 605 个 RawView 节点）**：
+   - **`CurrentClassName`**：**`0 / 605`（100% 为空字符串 `""`）**，最终确认在默认 `Microsoft: MSAA Proxy (IAccessible2)` 下，无论外壳还是业务 `<webview>`/`<iframe>` 均**不暴露任何 CSS 类名**。
+   - **`AriaRole` & `ItemStatus`**：**`0 / 605`（全为空）**，不可用于定位。
+   - **`LocalizedControlType`**：**100% 稳定非空**（`"组"`、`"文本"`、`"按钮"`、`"列表"`、`"列表项目"`、`"链接"`、`"图像"`、`"未加标签的图片"`、`"窗格"`、`"文档"`）。
+   - **`AutomationId`（重大正面突破）**：
+     - `FindAll(SCOPE_DESCENDANTS)` 默认仅遍历 `ControlView`（过滤掉 `IsControlElement=False` 的 HTML `<div>` → `Group` 节点），因此会遗漏绝大多数带 HTML `id` 的业务容器。
+     - 使用 **`uia.RawViewWalker`** 后，所有带 `id` 的业务容器 `Group` 均稳定暴露 `CurrentAutomationId`（`app`、`wrap`、`menu-geeksearch`、`container`、`recommendContent`、`headerWrap`、`recommend-list`），可直接作为无 `ClassName` 定位的**一级硬锚点**！
+     - **实现提示（`comtypes` 坑点）**：`RawViewWalker`/`ControlViewWalker` 的 `GetFirstChildElement` / `GetNextSiblingElement` 返回空 COM 指针时，Python 中 `el is not None` 仍为 `True`，必须用 `bool(el)` 判空。
+
+2. **Pattern 支持率实测（登录态工作台全量控件）**：
+
+| ControlType | 独立采样数（Layer 0+1+2） | `LegacyIAccessible (10018)` | `Legacy CurrentDefaultAction` 非空率（实测值） | `Invoke (10000)` | `Scroll (10004)` | `Text (10014)` | `Value (10002)` | `SelectionItem (10010)` | `ScrollItem (10017)` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Document` | 3 | **100%** | 0% | 0% | 33%（仅 Layer 0 且 `vertically_scrollable=false`；**Layer 1/2 为 0%**） | **100%** | **100%** | 0% | **100%** |
+| `Button` | 16（含 15 个 `打招呼`） | **100%** | **100%**（`"按"`） | **100%** | 0% | 0% | 0% | 0% | **100%** |
+| `Hyperlink` | 8（左侧导航） | **100%** | **100%**（`"略过"`） | **100%** | 0% | 0% | **75%**（6/8 带 `/web/client/*` URL） | 0% | **100%** |
+| `ListItem` | 22（导航 9 + Tab 3 + 列表行 9 + 内嵌 1） | **100%** | **100%**（`"点击"` / `"点击祖先实体"`） | **100%** | 0% | 0% | 0% | **100%**（注：`CurrentIsSelected` 全为 `false`） | **100%** |
+| `Group`（`RawView` 交互容器） | 290（Layer 2） | **100%** | 可点击容器为 `"点击"`，外层容器为 `"点击祖先实体"` | **100%** | **0%** | 0% | 0% | 0% | **100%** |
+| `Text` | 188（Layer 2） | **100%** | 0% | 0% | 0% | 0% | 0% | 0% | **100%** |
+
+> **滚动机制关键实测发现**：在 Layer 1（`<webview>`）和 Layer 2（`/web/frame/recommend/`）共 590 个 RawView 节点（含 `Document` 根本身）中，**`ScrollPattern (10004)` 支持数为 0**；但 **100% 节点（含已滚出视口、`is_offscreen=true`、`bounds=(0,0,0,0)` 的第 6~9 行候选人 `ListItem` 及内层卡片 `Group`/`Button`）均支持 `ScrollItemPattern (10017)`**！因此 Phase 1 滚屏契约必须以 **`ScrollItemPattern.ScrollIntoView()` 为第一优先级**（无焦点滚入视口并触发懒加载），不再依赖 `ScrollPattern.Scroll()`。
+
+### 6.4 无 CSS `ClassName` 三大核心定位能力核验
+
+1. **顶部/左侧导航入口（✅ 100% 稳定可区分）**：
+   - **顶部标题栏（Layer 0, `y=12..67`, 高 55px）**：右侧 3 个 `30×31` `Image` 节点（`x=2235, 2318, 2401`，均支持 `Legacy+Invoke`），对应最小化/最大化/关闭。
+   - **左侧主导航栏（Layer 1, `x=100..322`, 宽 222px）**：位于 Layer 2 `Document`（`left=321`）左侧，上方为头像 `Image`（`82×82`）+ 账号文案，下方纵向排列 9 个 `List`（每项 `222×78`）→ `ListItem` → `Hyperlink`（前 8 项）/ `Text`（第 9 项）。
+   - **稳定定位策略**：优先用 `Hyperlink` 的 `ValuePattern` URL（如 `/web/client/index` = 消息、`/web/client/job/list` = 职位）与 `AutomationId="menu-geeksearch"`（搜索），次选 `ControlType=Hyperlink` + `Name in ("消息", "推荐", "搜索", "职位", "道具", "数据", "面试")`；**当前所处模块**以 Layer 1 `Document` 的 URL 路由判定（比 `SelectionItem.IsSelected` 100% 可靠）。
+
+2. **当前目标岗位名称与筛选区（✅ 100% 稳定可区分）**：
+   - 全部收敛在 Layer 2 的 **`RawView` `Group(AutomationId="headerWrap")`**（`bounds=(394, 89, 1979×68)`）内，从左到右 5 段结构清晰稳定：
+     1. **子 Tab 列表**（`List`, `left=394, w=281`）：3 个 `ListItem`（`LegacyDefaultAction="点击"`）—— `推荐`、`精选`（内含 `Text("精选")` + 角标）、`新牛人`（内含 `Text("最新")`）。
+     2. **布局切换图标组**（`Group`, `left=1113, w=134`）：2 个 `67×68` 可点击子 `Group`。
+     3. **当前目标岗位下拉器**（`Group`, `left=1264, w=823`，内层可点击 `Group(left=1266, w=819, h=64, LegacyDefaultAction="点击")`）：直接包含 1 个长 `Text`（`w=746`，即**当前选中目标岗位完整标题**）+ 1 个窄下拉图标 `Group`（`26×26`）。通过 `headerWrap` 内“宽度最宽（`w > 300`）且可点击的 `Group`”即可 100% 稳定提取当前岗位名称与展开岗位下拉。
+     4. **快捷筛选项**（`Group`, `left=2100, w=130, LegacyDefaultAction="点击"`）。
+     5. **筛选弹窗入口**（`Group`, `left=2244, w=129`，内含 `Group(LegacyDefaultAction="点击")` + `Text("筛选")`）。
+
+3. **候选人卡片容器、双列网格边界、状态标记与滚动（✅ 主链路稳定；⚠️ 2 项架构要点）**：
+   - **容器路径**：Layer 2 `RawView` 下 `Group(AutomationId="container")` → `Group(AutomationId="recommend-list")`（`bounds=(394, 189, 1979×2615)`）→ 唯一直接子 `List` → 9 个 `ListItem` 行。
+   - **⚠️ 重大布局发现（双列网格：1 个 `ListItem` = 1 行 2 张卡片）**：
+     - 宽屏（`2358×1491` @ 175%）下，每个候选人 `ListItem`（`width=1979`）在 `RawView` 下的**直接子节点是 2 个并排 `Group`**（左卡 `left=394, w=976`；右卡 `left=1398, w=975`），**每个直接子 `Group` 才是一张独立候选人卡片**（含 1~2 个 `Image` + 7~15 个 `Text` + 1 个 `Button("打招呼")`）。
+     - 若仅在 `ControlView` 下按 `ListItem` 切分，会把同一行左右两位候选人的文本与按钮混在一起！必须用 `RawViewWalker` 下钻至 `ListItem` 的直接子 `Group`。
+   - **广告/引导行自动过滤**：实测第 3 行（`row_index=2`, `1979×201`）仅含 1 个全宽 `Group`（无 `Image`、无 `打招呼`/`继续沟通` 按钮，内嵌 1 个 `List`），第 8 行右卡（`row_index=7, card_index=1`）无动作按钮；以**“卡片 `Group` 内存在 `Image` 且存在 `Button(Name in ('打招呼', '继续沟通', '继续打招呼', '立即沟通'))`”**即可 100% 精准识别真实候选人卡片（本页精确命中 **15 / 15** 张候选人卡片），完全替代网页版 `anonymous-geek-guide-card` CSS 过滤。
+   - **已招呼 vs 未招呼**：由卡片内唯一动作 `Button.CurrentName` 稳定判定（`"打招呼"` = 未招呼；`"继续沟通"` / `"继续打招呼"` = 已招呼），`LegacyIAccessible ("按")` 与 `InvokePattern` 100% 可用。
+   - **⚠️ 已查看（原 `has-viewed` CSS 类）替代策略**：默认 `MSAA Proxy` 下无 CSS 类、无 `ItemStatus`、无 `AriaProperties`，且卡片 `LegacyState` 仅区分在屏（`0x0`）与离屏（`0x10000`）。**Phase 1 应直接以本机持久化候选人去重账本（候选人特征指纹）判定“已查看/已处理”**，避免依赖易失的网页样式；后续可在点击单卡后补核 DOM 是否新增 `"已查看"` 文本节点。
+
+### 6.5 已登录主工作台 `PrintWindow(PW_RENDERFULLCONTENT=2)` 非黑屏复测（纯内存，0 落盘）
+
+在已登录主工作台窗口 `0x3102a`（`2358 × 1491`，`window_is_foreground=true`，`window_is_iconic=false`，含 `Intermediate D3D Window`）上连续 3 轮内存采样（`sample_step=4`）：
+
+| 采集方式 | API 返回 | 耗时 | 整窗 `mean_luma` / `var_luma` / `nonzero` | 中心 60% ROI `mean_luma` / `var_luma` / `nonzero` / `nonwhite` | 亮度桶（整窗 / 中心 60%） | 结论 |
+| :--- | :---: | :---: | :--- | :--- | :---: | :--- |
+| **`PrintWindow(hwnd, dc, PW_RENDERFULLCONTENT=2)`** | `True` | `133.2–238.4 ms` | `223.782–223.783` / `4834.679–4834.763` / **`0.999977`** | **`245.193–245.201`** / **`1174.017–1174.996`** / **`1.000000`** / `0.2621` | `64/64` / **`54/64`** | **PASS（高分工作台 100% 清晰非黑屏，通过全部帧健康断言）** |
+| `PrintWindow(hwnd, dc, 0)` | `True` | `117.3–219.8 ms` | `0.000` / `0.000` / **`0.000000`** | `0.000` / `0.000` / **`0.000000`** / `1.0000` | `1/64` / `1/64` | **FAIL（100% 静默黑屏，严禁使用）** |
+| `BitBlt`（屏幕 DC） | `True` | `134.1–238.9 ms` | `223.436–223.441` / `4899.355–4900.491` / **`0.999977`** | **`245.194–245.203`** / **`1173.844–1174.766`** / **`1.000000`** / `0.2621` | `64/64` / **`54/64`** | **PASS（与 `PW_RENDERFULLCONTENT=2` 中心区亮度差 `< 0.002`）** |
+
+> **说明**：本次严格不抢焦、不移动用户窗口，采样时 BOSS 处于前台（`window_is_foreground=true`）；建议在电子简历浮层补扫时让 BOSS 处于非前台/部分遮挡态再记录一次 `PW_RENDERFULLCONTENT=2` 统计以补齐后台遮挡实证。
+
+### 6.6 登录态无 `ClassName` 选择器映射表 & `ELECTRON_SELECTORS` Phase 1 更新建议
+
+#### A. 登录态无 `ClassName` 选择器映射表（方案 B：纯 UIA3 `RawViewWalker` + `AutomationId` + 语义）
+
+| 业务控件 | 所在 Document 层 | UIA3 遍历视图 | 实测定位锚点（0 CSS `ClassName`） | 交互/读取 Pattern | 实测状态 |
+| :--- | :--- | :---: | :--- | :--- | :---: |
+| 主工作台外壳 | Layer 0 (`#/main/webview`) | ControlView | `Document` + `ValuePattern` 匹配 `#/main/webview` | `ValuePattern` / `Prop 30045` | ✅ 已实测 |
+| 业务宿主 `<webview>` | Layer 1 (`/web/client/*`) | ControlView | `Document` + `ValuePattern` 匹配 `^https://www\.zhipin\.com/web/client/` | `ValuePattern` / `Prop 30045` | ✅ 已实测 |
+| 推荐牛人业务页 | Layer 2 (`/web/frame/recommend/`) | ControlView | `Document` + `ValuePattern` 匹配 `^https://www\.zhipin\.com/web/frame/recommend/` | `ValuePattern` / `Prop 30045` | ✅ 已实测 |
+| 左侧导航：消息/沟通 | Layer 1 | ControlView | `Hyperlink` + (`ValuePattern` 含 `/web/client/index` 或 `Name == "消息"`) | `Legacy ("略过")` / `Invoke` | ✅ 已实测 |
+| 左侧导航：推荐牛人 | Layer 1 | ControlView | `Hyperlink` + `Name == "推荐"`（位于左侧 `x < doc2.left`） | `Legacy ("略过")` / `Invoke` | ✅ 已实测 |
+| 左侧导航：搜索牛人 | Layer 1 | RawView / ControlView | `List(AutomationId="menu-geeksearch")` → `Hyperlink("搜索")` | `Legacy ("略过")` / `Invoke` | ✅ 已实测 |
+| 左侧导航：职位管理 | Layer 1 | ControlView | `Hyperlink` + (`ValuePattern` 含 `/web/client/job/list` 或 `Name == "职位"`) | `Legacy ("略过")` / `Invoke` | ✅ 已实测 |
+| 顶部导航与筛选容器 | Layer 2 | **RawView** | `Group(AutomationId="headerWrap")` | — | ✅ 已实测 |
+| 推荐子 Tab（推荐/精选/新牛人） | Layer 2 (`headerWrap`) | ControlView | `headerWrap` 内首个 `List` 的 `ListItem`（`Name` 或子 `Text` 匹配 `推荐`/`精选`/`新牛人`/`最新`） | `Legacy ("点击")` / `Invoke` | ✅ 已实测 |
+| 当前目标岗位下拉与名称 | Layer 2 (`headerWrap`) | **RawView** | `headerWrap` 内最宽可点击 `Group`（`width > 300`, `LegacyDefaultAction="点击"`）→ 首个长 `Text` 为岗位名 | 读 `Text.CurrentName`；点击 `Group` 走 `Legacy`/`Invoke` | ✅ 已实测 |
+| 筛选栏入口 | Layer 2 (`headerWrap`) | **RawView** | `headerWrap` 内包含 `Text("筛选")` 的可点击祖先 `Group(LegacyDefaultAction="点击")` | `Legacy ("点击")` / `Invoke` | ✅ 已实测 |
+| 候选人列表容器 | Layer 2 | **RawView** | `Group(AutomationId="recommend-list")` → 唯一子 `List` | — | ✅ 已实测 |
+| 单张候选人卡片 | Layer 2 (`recommend-list`) | **RawView** | `recommend-list` → `List` → `ListItem`（行）→ **直接子 `Group`**（过滤条件：含 `Image` 且含 `Button(Name in ("打招呼","继续沟通","继续打招呼","立即沟通"))`） | 点开简历：`Group` `Legacy`/`Invoke`；滚动：`ScrollItem.ScrollIntoView()` | ✅ 已实测 |
+| 卡片打招呼 / 已招呼按钮 | Layer 2（单张卡片内） | ControlView / RawView | 卡片 `Group` 内 `Button` + `Name in ("打招呼", "继续沟通", "继续打招呼", "立即沟通")` | `Legacy ("按")` / `Invoke` | ✅ 已实测 |
+| 列表滚动与加载更多 | Layer 2（离屏 `ListItem`/卡片） | RawView / ControlView | 对 `is_offscreen=true` 的尾部 `ListItem` 或卡片 `Group` 调用 `ScrollItemPattern.ScrollIntoView()`（禁止依赖 `ScrollPattern`） | **`ScrollItem (10017)`** | ✅ 已实测 |
+| 电子简历浮层 / 同事记录 / 聊天页 | 待切页补扫 | RawView + ControlView | 沿用现有占位并在补扫后补齐 `AutomationId` 与 `RawView` 路径 | `Legacy` / `Invoke` / `Text` / `Value` | ⏳ 待补扫 |
+
+#### B. `engine/adapters/boss_electron.py` `ELECTRON_SELECTORS` 直接可落地更新建议
+
+> 以下配置严格对齐 `engine/adapters/boss_electron.py` 现有 `ELECTRON_SELECTORS` Schema（仅作文档交付建议，本次 Gate 0.5 严格未修改 `engine/` 代码，Phase 1 适配时直接合入）：
+
+```python
+ELECTRON_SELECTORS_GATE05_RECOMMENDED = {
+    "schema_version": "gate0.5-verified-recommend/v2",
+    "provider_mode": "msaa_proxy_semantic_raw_view",  # CurrentClassName == "" (0/605)
+    "verified_post_login": True,
+    "verified_views": ["workbench_shell", "left_nav", "recommend_list", "recommend_header"],
+    "pending_views": ["resume_overlay", "coworker_tab", "chat_index", "login_notice_modal"],
+    "scroll_strategy": "scroll_item_into_view_first",  # ScrollPattern=0 in Layer1/2; ScrollItem=100%
+    "documents": {
+        "login_route": r"#/login(?:[/?]|$)",
+        "workbench_shell_route": r"#/main/webview(?:[/?]|$)",
+        "client_host_url": r"^https://www\.zhipin\.com/web/client(?:/|$)",
+        "recommendation_url": r"^https://www\.zhipin\.com/web/(?:client|chat)/recommend(?:[/?#]|$)|^https://www\.zhipin\.com/web/frame/recommend/",
+        "resume_url": r"^https://www\.zhipin\.com/web/frame/c-resume/",
+        "chat_url": r"^https://www\.zhipin\.com/web/(?:client|chat)/index(?:[/?#]|$)",
+    },
+    "controls": {
+        "nav_chat": {
+            "layer": "client_host",
+            "control_types": ["Hyperlink"],
+            "names": ["消息", "沟通"],
+            "url_pattern": r"^https://www\.zhipin\.com/web/client/index(?:[/?#]|$)",
+        },
+        "nav_recommend": {
+            "layer": "client_host",
+            "control_types": ["Hyperlink"],
+            "names": ["推荐", "推荐牛人"],
+        },
+        "nav_search": {
+            "layer": "client_host",
+            "ancestor_automation_id": "menu-geeksearch",
+            "control_types": ["Hyperlink"],
+            "names": ["搜索", "搜索牛人"],
+        },
+        "nav_jobs": {
+            "layer": "client_host",
+            "control_types": ["Hyperlink"],
+            "names": ["职位", "职位管理"],
+            "url_pattern": r"^https://www\.zhipin\.com/web/client/job/list(?:[/?#]|$)",
+        },
+        "recommend_header": {
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "automation_ids": ["headerWrap"],
+            "control_types": ["Group"],
+        },
+        "job_selector": {
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "parent_automation_id": "headerWrap",
+            "control_types": ["Group"],
+            "min_width": 300,
+            "requires_legacy_action": "点击",
+            "label_child_type": "Text",
+        },
+        "filter_button": {
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "parent_automation_id": "headerWrap",
+            "control_types": ["Group"],
+            "requires_legacy_action": "点击",
+            "descendant_text_names": ["筛选"],
+        },
+        "recommendation_list_container": {
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "automation_ids": ["recommend-list"],
+            "control_types": ["Group"],
+            "child_list_type": "List",
+        },
+        "recommendation_card": {
+            "layer": "recommend_frame",
+            "tree_view": "raw",
+            "container_automation_id": "recommend-list",
+            "row_control_type": "ListItem",
+            "card_control_type": "Group",  # 宽屏双列：每行 ListItem 含 2 个直接子 Group
+            "grid_columns_aware": True,
+            "required_descendant_types": ["Image", "Button"],
+            "required_button_names": ["打招呼", "继续沟通", "继续打招呼", "立即沟通"],
+            "class_names": [],  # MSAA Proxy 下为空，保留空列表以禁用 CSS 强依赖
+        },
+        "card_has_viewed": {
+            "strategy": "local_ledger_fingerprint",  # MSAA Proxy 无 has-viewed CSS 类
+            "semantic_hints": ["已查看"],
+            "class_names": [],
+        },
+        "greeting_button": {
+            "control_types": ["Button"],
+            "names": ["打招呼", "继续沟通", "继续打招呼", "立即沟通"],
+            "legacy_default_actions": ["按"],
+            "class_names": [],
+        },
+        # 以下 4 组待主人切至电子简历浮层 & 消息页后补扫实测 AutomationId/RawView 路径
+        "resume_dialog": {"control_types": ["Document", "Group"], "pending_gate05_subview": True},
+        "next_candidate_button": {"control_types": ["Button"], "names": ["下一位"], "pending_gate05_subview": True},
+        "close_resume_button": {"control_types": ["Button"], "names": ["关闭"], "pending_gate05_subview": True},
+        "coworker_tab": {"control_types": ["TabItem", "Text", "Button", "ListItem"], "names": ["同事沟通进度"], "pending_gate05_subview": True},
+        "chat_list_container": {"control_types": ["List", "Group"], "pending_gate05_subview": True},
+        "chat_conversation_item": {"control_types": ["ListItem", "Group"], "pending_gate05_subview": True},
+        "chat_message_item": {"control_types": ["ListItem", "Group"], "pending_gate05_subview": True},
+        "chat_editor": {"control_types": ["Edit"], "pending_gate05_subview": True},
+        "chat_send_button": {"control_types": ["Button"], "names": ["发送", "submit"], "pending_gate05_subview": True},
+        "login_notice_confirm": {"control_types": ["Button"], "names": ["确定", "确认", "OK"], "pending_gate05_subview": True},
+    },
+}
+```
+
+### 6.7 Gate 0.5 最终判定结论
+
+- **当前总判定**：**`GATE0_STATUS: PARTIAL`（推荐牛人主工作台 & 核心架构契约 `PASS`）**
+- **已解锁事项（可直接推进 Phase 1 适配）**：
+  1. 无需重启/加参数、无需 `oleacc/IA2`，默认启动的 `boss-zhipin.exe`（v1.7.5.1078）通过 **`RawViewWalker` + 稳定 `AutomationId` + `ControlType` + `Name` + `ValuePattern` + `ScrollItemPattern`** 即可完整定位左侧导航、当前岗位、筛选入口与全部双列候选人卡片。
+  2. `BossElectronAdapter` 必须同步修正 3 处关键实测差异：
+     - `<webview>` URL 路由正则增加 `/web/client/`（`recommend` 与 `index`）；
+     - 推荐卡片采集必须使用 `RawViewWalker` 下钻至 `recommend-list -> List -> ListItem -> 直接子 Group`（适配宽屏双列网格，避免把左右两位候选人合并）；
+     - 列表滚动改用 `ScrollItemPattern (10017).ScrollIntoView()` 为主（因 Layer 1/2 `ScrollPattern` 支持率为 `0%`）。
+  3. 已登录 `2358×1491` 工作台 `PrintWindow(PW_RENDERFULLCONTENT=2)` 100% 非黑屏、非白屏，OCR 截图链路正式锁定。
+- **剩余需主人手动切页顺手补扫的子视图（非架构阻断）**：
+  1. **电子简历浮层**（含「同事沟通进度」Tab、上一位/下一位/关闭/打招呼按钮结构，以及 BOSS 置于后台/遮挡态时的 `PrintWindow(PW_RENDERFULLCONTENT=2)` 复测）；
+  2. **消息/沟通页（`/web/client/index`）**（会话列表、消息气泡方向判定、编辑区 `Edit` 与发送按钮）；
+  3. **多端登录提示弹窗**（若偶发出现时顺手采样）。
