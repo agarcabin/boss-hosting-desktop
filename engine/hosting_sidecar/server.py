@@ -41,6 +41,7 @@ if _REPLY_BACKEND not in sys.path:
 from adapters.boss_electron import BossElectronAdapter  # noqa: E402
 import anomaly_monitor as anomaly_mod  # noqa: E402
 import config_provider  # noqa: E402
+import electron_greeting_loop  # noqa: E402
 from hosting_sidecar import protocol  # noqa: E402
 import ledger  # noqa: E402
 import llm_client  # noqa: E402
@@ -90,6 +91,9 @@ class SidecarServer:
         anomaly_monitor: anomaly_mod.AnomalyMonitor | None = None,
         monitor_interval_seconds: float = anomaly_mod.DEFAULT_POLL_INTERVAL_SECONDS,
         auto_start_monitor: bool = False,
+        loop_factory: Callable[..., Any] | None = None,
+        auto_run_loop: bool = False,
+        loop_stop_timeout_seconds: float = 5.0,
         max_log_entries: int = 500,
     ) -> None:
         if not protocol.is_valid_bearer_token(bearer_token):
@@ -104,6 +108,9 @@ class SidecarServer:
         self._rag_tester = rag_tester
         self._display_switcher = display_switcher
         self._boss_recaller = boss_recaller
+        self._loop_factory = loop_factory
+        self._auto_run_loop = bool(auto_run_loop)
+        self._loop_stop_timeout_seconds = max(0.2, float(loop_stop_timeout_seconds))
 
         self._lock = threading.RLock()
         self._logs: deque[dict[str, Any]] = deque(maxlen=max(50, int(max_log_entries)))
@@ -113,6 +120,14 @@ class SidecarServer:
         self._active_run_id: str | None = None
         self._active_job_id: str | None = None
         self._active_job_title: str | None = None
+        self._active_loop: Any | None = None
+        self._loop_thread: threading.Thread | None = None
+        self._loop_run_id: str | None = None
+        self._loop_starting = False
+        self._stopping_run_ids: set[str] = set()
+        self._active_step: str | None = None
+        self._active_loop_stats: dict[str, int] | None = None
+        self._active_loop_config: electron_greeting_loop.LoopConfig | None = None
         self._started_at = time.time()
         self._health_alerts: list[dict[str, Any]] = []
         self._display_side = "primary"
@@ -173,9 +188,50 @@ class SidecarServer:
     def stop_anomaly_monitor(self) -> None:
         self.anomaly_monitor.stop()
 
+    @property
+    def _should_run_loop(self) -> bool:
+        return self._auto_run_loop or (self._loop_factory is not None)
+
+    def has_active_loop(self) -> bool:
+        with self._lock:
+            return bool(self._loop_starting or (self._loop_thread is not None and self._loop_thread.is_alive()))
+
+    def shutdown(self, *, timeout_seconds: float | None = None) -> None:
+        """Stop any running greeting loop cleanly and halt the background anomaly monitor."""
+        with self._lock:
+            run_id = self._loop_run_id or self._active_run_id
+            loop = self._active_loop
+            thread = self._loop_thread
+        if run_id and (loop is not None or (thread is not None and thread.is_alive())):
+            try:
+                self._stop_active_loop(
+                    str(run_id),
+                    reason="sidecar_shutdown",
+                    timeout_seconds=timeout_seconds,
+                )
+            except Exception:
+                if loop is not None and hasattr(loop, "request_stop"):
+                    try:
+                        loop.request_stop()
+                    except Exception:
+                        pass
+                if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+                    thread.join(timeout=timeout_seconds or self._loop_stop_timeout_seconds)
+        self.stop_anomaly_monitor()
+
     def _on_anomaly_freeze(self, alert: dict[str, Any], run_id: str | None) -> None:
         if not run_id:
             return
+        with self._lock:
+            loop = self._active_loop if self._loop_run_id == str(run_id) else None
+            code_str = str(alert.get("code") or "")
+            if code_str:
+                self._active_step = self._phase_label("paused", code_str)
+        if loop is not None and hasattr(loop, "request_pause"):
+            try:
+                loop.request_pause()
+            except Exception:
+                pass
         try:
             with contextlib.closing(self._open_ledger()) as db:
                 summary = self._run_summary(db, str(run_id))
@@ -947,39 +1003,105 @@ class SidecarServer:
             return "运行异常"
         return "待机中"
 
-    def _run_summary(self, db: Any, run_id: str) -> dict[str, Any]:
+    def _format_loop_step(
+        self,
+        stage: str,
+        detail: str,
+        control: str,
+        pause_reason: str | None,
+        *,
+        sent: int,
+        target: int,
+    ) -> str:
+        if stage == "started":
+            return "托管运行中（正在扫描推荐牛人）"
+        if stage == "candidate_processed":
+            if detail == "sent":
+                return f"已成功打招呼（{sent}/{target}）"
+            if detail == "skipped":
+                return f"已跳过不匹配候选人（已打招呼 {sent}/{target}）"
+            if detail == "review":
+                return f"已标记待人工复核（已打招呼 {sent}/{target}）"
+            if detail == "unknown":
+                return f"打招呼回执待确认（已打招呼 {sent}/{target}）"
+            if detail == "dry_run_eligible":
+                return f"演练命中合适候选人（已打招呼 {sent}/{target}）"
+            return f"托管运行中（已打招呼 {sent}/{target}）"
+        if stage == "resting":
+            return f"防频控休息中（{detail}）" if detail else "防频控休息中"
+        if stage == "paused":
+            return self._phase_label("paused", pause_reason or (detail or None))
+        if stage == "resumed":
+            return "已恢复托管运行"
+        if stage == "finished":
+            if detail == "target_reached":
+                return f"已完成打招呼目标（{sent}/{target}）"
+            if control == "paused":
+                return self._phase_label("paused", pause_reason)
+            return "已安全终止"
+        return self._phase_label(control, pause_reason)
+
+    def _run_summary(
+        self,
+        db: Any,
+        run_id: str,
+        *,
+        step_override: str | None = None,
+        stats_override: dict[str, Any] | None = None,
+        state_override: str | None = None,
+        pause_reason_override: str | None = None,
+        active_alert_override: dict[str, Any] | None = None,
+        stage: str | None = None,
+        detail: str | None = None,
+    ) -> dict[str, Any]:
         row = ledger.run_row(db, run_id)
-        control = ledger.control_state(db, run_id)
-        pause_reason = ledger.pause_reason(db, run_id)
-        sent = db.execute(
-            "SELECT count(*) FROM candidates WHERE run_id=? AND status='sent'", (run_id,)
-        ).fetchone()[0]
-        viewed = db.execute(
-            "SELECT count(*) FROM candidate_progress WHERE run_id=?", (run_id,)
-        ).fetchone()[0]
-        skipped = db.execute(
-            "SELECT count(*) FROM candidates WHERE run_id=? AND status='skipped'", (run_id,)
-        ).fetchone()[0]
-        review = db.execute(
-            "SELECT count(*) FROM candidates WHERE run_id=? AND status='review'", (run_id,)
-        ).fetchone()[0]
-        ui_phase = "idle" if control == "stopped" else (control if control in ("idle", "running", "paused", "stopping", "error") else "idle")
+        control = state_override or ledger.control_state(db, run_id)
+        pause_reason = pause_reason_override if pause_reason_override is not None else ledger.pause_reason(db, run_id)
+        sent = int(
+            db.execute("SELECT count(*) FROM candidates WHERE run_id=? AND status='sent'", (run_id,)).fetchone()[0]
+        )
+        viewed = int(
+            db.execute("SELECT count(*) FROM candidate_progress WHERE run_id=?", (run_id,)).fetchone()[0]
+        )
+        skipped = int(
+            db.execute("SELECT count(*) FROM candidates WHERE run_id=? AND status='skipped'", (run_id,)).fetchone()[0]
+        )
+        review = int(
+            db.execute("SELECT count(*) FROM candidates WHERE run_id=? AND status='review'", (run_id,)).fetchone()[0]
+        )
+        with self._lock:
+            cached_stats = dict(self._active_loop_stats) if (self._active_run_id == run_id and self._active_loop_stats) else None
+            cached_step = self._active_step if self._active_run_id == run_id else None
+        effective_override = stats_override or cached_stats
+        if isinstance(effective_override, dict):
+            sent = max(sent, int(effective_override.get("sent") or effective_override.get("greeted") or 0))
+            viewed = max(viewed, int(effective_override.get("viewed") or effective_override.get("judged") or 0))
+            skipped = max(skipped, int(effective_override.get("skipped") or 0))
+            review = max(review, int(effective_override.get("review") or effective_override.get("takeover") or 0))
+
+        ui_phase = (
+            "idle"
+            if control == "stopped"
+            else (control if control in ("idle", "running", "paused", "stopping", "error") else "idle")
+        )
         target_val = int(row["target"])
         profile_path = row["profile_path"]
         active_job_id = self._active_job_id or (str(profile_path) if profile_path else None)
         active_job_title = self._active_job_title or (Path(str(profile_path)).stem if profile_path else None)
-        return {
+        active_alert = active_alert_override if active_alert_override is not None else self.anomaly_monitor.active_alert_dict()
+        current_step = step_override or (cached_step if control in ("running", "paused") else None) or self._phase_label(control, pause_reason)
+        payload: dict[str, Any] = {
             "run_id": run_id,
             "state": control,
             "phase": ui_phase,
             "active_job_id": active_job_id,
             "active_job_title": active_job_title,
             "pause_reason": pause_reason,
-            "active_alert": self.anomaly_monitor.active_alert_dict(),
+            "active_alert": active_alert,
             "target": target_val,
             "target_count": target_val,
-            "completed_count": int(sent),
-            "current_step": self._phase_label(control, pause_reason),
+            "completed_count": sent,
+            "current_step": current_step,
             "on_secondary_display": self._display_side == "secondary",
             "max_views": int(row["max_views"]) if "max_views" in row.keys() and row["max_views"] is not None else 300,
             "min_score": int(row["min_score"]),
@@ -987,17 +1109,353 @@ class SidecarServer:
             "started_at": row["started_at"],
             "stop_reason": row["stop_reason"] if "stop_reason" in row.keys() else None,
             "stats": {
-                "judged": int(viewed),
-                "viewed": int(viewed),
-                "greeted": int(sent),
+                "judged": viewed,
+                "viewed": viewed,
+                "greeted": sent,
                 "replied": 0,
-                "takeover": int(review),
-                "sent": int(sent),
-                "skipped": int(skipped),
-                "review": int(review),
+                "takeover": review,
+                "sent": sent,
+                "skipped": skipped,
+                "review": review,
             },
             "display": self._display_side,
         }
+        if stage:
+            payload["stage"] = stage
+        if detail:
+            payload["detail"] = detail
+        return payload
+
+    def _on_loop_log(self, run_id: str, entry: dict[str, Any]) -> None:
+        level = str(entry.get("level") or "info")
+        component = str(entry.get("component") or "electron_greeting_loop")
+        message = str(entry.get("message") or "")
+        meta = dict(entry.get("meta") or {})
+        meta.setdefault("run_id", run_id)
+        self.log(level, component, message, **meta)
+
+    def _on_loop_health_alert(self, run_id: str, alert: dict[str, Any]) -> None:
+        payload = dict(alert or {})
+        payload.setdefault("run_id", run_id)
+        code = str(payload.get("code") or "")
+        if code == anomaly_mod.AnomalyCode.HUMAN_VERIFICATION_REQUIRED.value:
+            # Hard safety invariant: human verification MUST be critical with sound + toast + freeze.
+            payload["severity"] = "critical"
+            payload["play_sound"] = True
+            payload["send_toast"] = True
+            payload["requires_manual_resume"] = True
+            try:
+                with contextlib.closing(self._open_ledger()) as db:
+                    if ledger.control_state(db, run_id) == "running":
+                        ledger.control(
+                            db,
+                            argparse.Namespace(run=run_id, action="pause", reason=code),
+                            emit=False,
+                        )
+            except Exception:
+                pass
+            with self._lock:
+                if self._active_run_id == run_id:
+                    self._active_step = self._phase_label("paused", code)
+        self.emit_health_alert(payload)
+
+    def _on_loop_progress(self, run_id: str, payload: dict[str, Any]) -> None:
+        stage = str(payload.get("stage") or "")
+        detail = str(payload.get("detail") or "")
+        raw_stats = payload.get("stats") if isinstance(payload.get("stats"), dict) else None
+        loop_state = str(payload.get("state") or "")
+        pause_reason = payload.get("pause_reason")
+        active_alert = payload.get("active_alert") if isinstance(payload.get("active_alert"), dict) else None
+
+        if raw_stats is not None:
+            normalized_stats = {
+                "viewed": int(raw_stats.get("viewed") or raw_stats.get("judged") or 0),
+                "sent": int(raw_stats.get("sent") or raw_stats.get("greeted") or 0),
+                "skipped": int(raw_stats.get("skipped") or 0),
+                "review": int(raw_stats.get("review") or raw_stats.get("takeover") or 0),
+            }
+            with self._lock:
+                if self._active_run_id == run_id:
+                    self._active_loop_stats = normalized_stats
+        else:
+            normalized_stats = None
+
+        # Let _run_loop_worker / _rpc_run_stop emit the authoritative final event after ledger finalization.
+        if stage == "finished":
+            return
+
+        try:
+            with contextlib.closing(self._open_ledger()) as db:
+                row = ledger.run_row(db, run_id)
+                control = ledger.control_state(db, run_id)
+                effective_control = "paused" if stage == "paused" else (control if control != "stopped" else loop_state or control)
+                effective_pause = (
+                    str(pause_reason)
+                    if pause_reason
+                    else (ledger.pause_reason(db, run_id) if effective_control == "paused" else None)
+                )
+                target_val = int(row["target"])
+                sent_val = int(normalized_stats["sent"]) if normalized_stats else 0
+                step = self._format_loop_step(
+                    stage,
+                    detail,
+                    effective_control,
+                    effective_pause,
+                    sent=sent_val,
+                    target=target_val,
+                )
+                with self._lock:
+                    if self._active_run_id == run_id:
+                        self._active_step = step
+                summary = self._run_summary(
+                    db,
+                    run_id,
+                    step_override=step,
+                    stats_override=normalized_stats,
+                    state_override=effective_control if effective_control in ("running", "paused", "stopped", "error") else None,
+                    pause_reason_override=effective_pause,
+                    active_alert_override=active_alert,
+                    stage=stage or None,
+                    detail=detail or None,
+                )
+            self.emit_event("event.run_state", summary)
+        except Exception as exc:
+            self.log("warning", "run", f"progress_emit_failed run_id={run_id} error={type(exc).__name__}")
+
+    def _build_greeting_loop(
+        self,
+        loop_config: electron_greeting_loop.LoopConfig,
+        *,
+        run_id: str,
+    ) -> Any:
+        llm = self._build_llm_client()
+        factory = self._loop_factory or electron_greeting_loop.ElectronGreetingLoop
+        return factory(
+            config=loop_config,
+            boss_adapter=self.boss,
+            anomaly_monitor=self.anomaly_monitor,
+            config_provider=self.provider,
+            llm=llm,
+            on_progress=lambda payload: self._on_loop_progress(run_id, payload),
+            on_health_alert=lambda alert: self._on_loop_health_alert(run_id, alert),
+            on_log=lambda entry: self._on_loop_log(run_id, entry),
+        )
+
+    def _start_loop_thread(
+        self,
+        run_id: str,
+        loop_config: electron_greeting_loop.LoopConfig,
+    ) -> threading.Thread:
+        loop = self._build_greeting_loop(loop_config, run_id=run_id)
+        thread = threading.Thread(
+            target=self._run_loop_worker,
+            args=(run_id, loop),
+            name=f"greeting-loop-{run_id[:8]}",
+            daemon=True,
+        )
+        with self._lock:
+            self._active_loop = loop
+            self._loop_thread = thread
+            self._loop_run_id = run_id
+            self._active_loop_config = loop_config
+        thread.start()
+        return thread
+
+    def _run_loop_worker(self, run_id: str, loop: Any) -> None:
+        current = threading.current_thread()
+        try:
+            result = loop.run()
+            if isinstance(result, electron_greeting_loop.LoopSummary):
+                res_dict = result.to_dict()
+            elif isinstance(result, dict):
+                res_dict = dict(result)
+            else:
+                res_dict = {}
+
+            with self._lock:
+                stopping_externally = run_id in self._stopping_run_ids
+
+            loop_state = str(res_dict.get("state") or ("stopped" if stopping_externally else "completed"))
+            stop_reason = str(res_dict.get("stop_reason") or ("manual_stop" if stopping_externally else loop_state))
+            pause_reason = res_dict.get("pause_reason")
+            active_alert = res_dict.get("active_alert") if isinstance(res_dict.get("active_alert"), dict) else None
+            stats_dict = res_dict.get("stats") if isinstance(res_dict.get("stats"), dict) else None
+
+            if stats_dict is not None:
+                with self._lock:
+                    if self._active_run_id == run_id:
+                        self._active_loop_stats = {
+                            "viewed": int(stats_dict.get("viewed") or stats_dict.get("judged") or 0),
+                            "sent": int(stats_dict.get("sent") or stats_dict.get("greeted") or 0),
+                            "skipped": int(stats_dict.get("skipped") or 0),
+                            "review": int(stats_dict.get("review") or stats_dict.get("takeover") or 0),
+                        }
+
+            if stopping_externally:
+                return
+
+            if loop_state == "paused":
+                with contextlib.closing(self._open_ledger()) as db:
+                    if ledger.control_state(db, run_id) == "running":
+                        ledger.control(
+                            db,
+                            argparse.Namespace(run=run_id, action="pause", reason=str(pause_reason or stop_reason or "paused")),
+                            emit=False,
+                        )
+                    step = self._phase_label("paused", str(pause_reason or "") or None)
+                    with self._lock:
+                        if self._active_run_id == run_id:
+                            self._active_step = step
+                    summary = self._run_summary(
+                        db,
+                        run_id,
+                        step_override=step,
+                        stats_override=stats_dict,
+                        state_override="paused",
+                        pause_reason_override=str(pause_reason) if pause_reason else None,
+                        active_alert_override=active_alert,
+                        stage="paused",
+                        detail=str(pause_reason or stop_reason),
+                    )
+                self.emit_event("event.run_state", summary)
+                self.log("info", "run", f"run_paused_by_loop run_id={run_id} reason={pause_reason or stop_reason}")
+                return
+
+            # Completed or stopped autonomously: finalize ledger and broadcast final summary.
+            import run_safety
+
+            with contextlib.closing(self._open_ledger()) as db:
+                run_safety.request_stop(db, run_id, stop_reason or "completed")
+                row = ledger.run_row(db, run_id)
+                sent_val = int(
+                    (stats_dict.get("sent") if stats_dict else None)
+                    or db.execute("SELECT count(*) FROM candidates WHERE run_id=? AND status='sent'", (run_id,)).fetchone()[0]
+                )
+                step = self._format_loop_step(
+                    "finished",
+                    stop_reason,
+                    "stopped",
+                    None,
+                    sent=sent_val,
+                    target=int(row["target"]),
+                )
+                summary = self._run_summary(
+                    db,
+                    run_id,
+                    step_override=step,
+                    stats_override=stats_dict,
+                    state_override="stopped",
+                    stage="finished",
+                    detail=stop_reason,
+                )
+            with self._lock:
+                if self._active_run_id == run_id:
+                    self._active_run_id = None
+                    self._active_step = None
+                    self._active_loop_stats = None
+                    self._active_loop_config = None
+            self.emit_event("event.run_state", summary)
+            self.log("info", "run", f"run_finished run_id={run_id} state={loop_state} reason={stop_reason}")
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            self.log("error", "electron_greeting_loop", f"loop_crashed run_id={run_id} error={err_msg}")
+            alert_payload = {
+                "severity": "error",
+                "code": "loop_runtime_error",
+                "title": "自动招呼线程异常退出",
+                "detail": llm_client.redact_pii(err_msg),
+                "requires_manual_resume": True,
+                "play_sound": False,
+                "send_toast": True,
+                "run_id": run_id,
+                "detected_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            self.emit_health_alert(alert_payload)
+            try:
+                import run_safety
+
+                with contextlib.closing(self._open_ledger()) as db:
+                    run_safety.request_stop(db, run_id, f"loop_error:{type(exc).__name__}")
+                    summary = self._run_summary(
+                        db,
+                        run_id,
+                        step_override="运行异常（已自动保护终止）",
+                        state_override="error",
+                        active_alert_override=alert_payload,
+                        stage="error",
+                        detail=type(exc).__name__,
+                    )
+                with self._lock:
+                    if self._active_run_id == run_id:
+                        self._active_run_id = None
+                        self._active_step = None
+                        self._active_loop_stats = None
+                        self._active_loop_config = None
+                self.emit_event("event.run_state", summary)
+            except Exception:
+                pass
+        finally:
+            with self._lock:
+                if self._loop_thread is current:
+                    self._loop_thread = None
+                    self._active_loop = None
+                    self._loop_run_id = None
+
+    def _stop_active_loop(
+        self,
+        run_id: str,
+        *,
+        reason: str = "manual_stop",
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        import run_safety
+
+        with self._lock:
+            self._stopping_run_ids.add(run_id)
+            loop = self._active_loop if self._loop_run_id == run_id else None
+            thread = self._loop_thread if self._loop_run_id == run_id else None
+
+        try:
+            with contextlib.closing(self._open_ledger()) as db:
+                ledger.control(db, argparse.Namespace(run=run_id, action="stop"), emit=False)
+                run_safety.request_stop(db, run_id, reason)
+
+            if loop is not None and hasattr(loop, "request_stop"):
+                try:
+                    loop.request_stop()
+                except Exception:
+                    pass
+
+            join_timeout = self._loop_stop_timeout_seconds if timeout_seconds is None else max(0.1, float(timeout_seconds))
+            if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=join_timeout)
+                if thread.is_alive():
+                    self.log(
+                        "warning",
+                        "run",
+                        f"loop_stop_timeout run_id={run_id} timeout_s={join_timeout}",
+                    )
+
+            with contextlib.closing(self._open_ledger()) as db:
+                summary = self._run_summary(
+                    db,
+                    run_id,
+                    step_override="已安全终止",
+                    stage="finished",
+                    detail=reason,
+                )
+        finally:
+            with self._lock:
+                self._stopping_run_ids.discard(run_id)
+                if self._active_run_id == run_id:
+                    self._active_run_id = None
+                    self._active_step = None
+                    self._active_loop_stats = None
+                    self._active_loop_config = None
+
+        self.emit_event("event.run_state", summary)
+        self.log("info", "run", f"run_stop run_id={run_id}")
+        return summary
 
     def _idle_run_status(self) -> dict[str, Any]:
         return {
@@ -1036,60 +1494,153 @@ class SidecarServer:
         ref = params.get("job_id") or params.get("profile")
         if not ref:
             raise ValueError("job_id_or_profile_required")
-        job = self.provider.get_job(str(ref))
-        target = int(params.get("target") or params.get("target_count") or 150)
-        max_views = int(params.get("max_views") or max(300, target))
-        min_score = int(params.get("min_score") or 70)
-        with contextlib.closing(self._open_ledger()) as db:
-            out = io.StringIO()
-            prev_root = ledger.PROFILE_ROOT
-            if hasattr(self.provider, "configs_root"):
-                ledger.PROFILE_ROOT = self.provider.configs_root
-            try:
-                with contextlib.redirect_stdout(out):
-                    ledger.start(
-                        db,
-                        argparse.Namespace(
-                            profile=Path(job["profile"]),
-                            target=target,
-                            max_views=max_views,
-                            short_view_wait=bool(params.get("short_view_wait", True)),
-                            min_score=min_score,
-                        ),
-                    )
-            finally:
-                ledger.PROFILE_ROOT = prev_root
-            created = json.loads(out.getvalue())
-            if created.get("state") != "started":
+
+        with self._lock:
+            if self._loop_starting or (self._loop_thread is not None and self._loop_thread.is_alive()):
                 raise protocol.ProtocolError(
                     protocol.CONFLICT,
-                    str(created.get("reason") or created.get("state") or "run_start_blocked"),
-                    created,
+                    "run_already_active",
+                    {"active_run_id": self._active_run_id},
                 )
-            run_id = created["run_id"]
-            self._active_run_id = run_id
-            self._active_job_id = str(job.get("project_id") or ref)
-            self._active_job_title = str(job.get("position") or job.get("display_name") or ref)
-            summary = self._run_summary(db, run_id)
-        self.emit_event("event.run_state", summary)
-        self.log("info", "run", f"run_started run_id={run_id}")
-        return summary
+            existing_run_id = self._active_run_id
+            if existing_run_id and self._should_run_loop:
+                try:
+                    with contextlib.closing(self._open_ledger()) as db:
+                        if ledger.control_state(db, existing_run_id) in ("running", "paused", "login_required"):
+                            raise protocol.ProtocolError(
+                                protocol.CONFLICT,
+                                "run_already_active",
+                                {"active_run_id": existing_run_id},
+                            )
+                except protocol.ProtocolError:
+                    raise
+                except Exception:
+                    pass
+            self._loop_starting = True
+
+        try:
+            job = self.provider.get_job(str(ref))
+            target = int(params.get("target") or params.get("target_count") or 150)
+            max_views = int(params.get("max_views") or max(300, target))
+            min_score = int(params.get("min_score") or 70)
+            dry_run = bool(params.get("dry_run", False))
+            with contextlib.closing(self._open_ledger()) as db:
+                out = io.StringIO()
+                prev_root = ledger.PROFILE_ROOT
+                if hasattr(self.provider, "configs_root"):
+                    ledger.PROFILE_ROOT = self.provider.configs_root
+                try:
+                    with contextlib.redirect_stdout(out):
+                        ledger.start(
+                            db,
+                            argparse.Namespace(
+                                profile=Path(job["profile"]),
+                                target=target,
+                                max_views=max_views,
+                                short_view_wait=bool(params.get("short_view_wait", True)),
+                                min_score=min_score,
+                            ),
+                        )
+                finally:
+                    ledger.PROFILE_ROOT = prev_root
+                created = json.loads(out.getvalue())
+                if created.get("state") != "started":
+                    raise protocol.ProtocolError(
+                        protocol.CONFLICT,
+                        str(created.get("reason") or created.get("state") or "run_start_blocked"),
+                        created,
+                    )
+                run_id = created["run_id"]
+                with self._lock:
+                    self._active_run_id = run_id
+                    self._active_job_id = str(job.get("project_id") or ref)
+                    self._active_job_title = str(job.get("position") or job.get("display_name") or ref)
+                    self._active_step = "托管运行中"
+                    self._active_loop_stats = {"viewed": 0, "sent": 0, "skipped": 0, "review": 0}
+                summary = self._run_summary(db, run_id)
+
+            self.emit_event("event.run_state", summary)
+            self.log("info", "run", f"run_started run_id={run_id}")
+
+            if self._should_run_loop:
+                loop_config = electron_greeting_loop.LoopConfig(
+                    profile_path=Path(job["profile"]),
+                    target=target,
+                    max_views=max_views,
+                    min_score=min_score,
+                    dry_run=dry_run,
+                    db_path=self.db_path,
+                    run_id=run_id,
+                    wait_on_pause=True,
+                )
+                try:
+                    self._start_loop_thread(run_id, loop_config)
+                except Exception:
+                    import run_safety
+
+                    try:
+                        with contextlib.closing(self._open_ledger()) as db:
+                            run_safety.request_stop(db, run_id, "loop_start_failed")
+                    except Exception:
+                        pass
+                    with self._lock:
+                        if self._active_run_id == run_id:
+                            self._active_run_id = None
+                            self._active_step = None
+                            self._active_loop_stats = None
+                            self._active_loop_config = None
+                    raise
+
+            return summary
+        finally:
+            with self._lock:
+                self._loop_starting = False
 
     def _control_run(self, params: dict[str, Any], action: str) -> dict[str, Any]:
         run_id = params.get("run_id") or self._active_run_id
         if not run_id:
             raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "no_active_run")
-        with contextlib.closing(self._open_ledger()) as db:
-            ledger.control(db, argparse.Namespace(run=str(run_id), action=action), emit=False)
-            if action == "stop":
-                import run_safety
+        run_id_str = str(run_id)
+        if action == "stop":
+            return self._stop_active_loop(
+                run_id_str,
+                reason=str(params.get("reason") or "manual_stop"),
+            )
 
-                run_safety.request_stop(db, str(run_id), str(params.get("reason") or "manual_stop"))
-            summary = self._run_summary(db, str(run_id))
-        if action == "stop" and self._active_run_id == str(run_id):
-            self._active_run_id = None
+        with contextlib.closing(self._open_ledger()) as db:
+            ledger.control(db, argparse.Namespace(run=run_id_str, action=action), emit=False)
+            summary = self._run_summary(db, run_id_str)
+
+        with self._lock:
+            loop = self._active_loop if self._loop_run_id == run_id_str else None
+            thread = self._loop_thread if self._loop_run_id == run_id_str else None
+            saved_cfg = self._active_loop_config if (self._active_loop_config and self._active_loop_config.run_id == run_id_str) else None
+
+        if action == "pause":
+            with self._lock:
+                if self._active_run_id == run_id_str:
+                    self._active_step = self._phase_label("paused", summary.get("pause_reason"))
+            if loop is not None and hasattr(loop, "request_pause"):
+                try:
+                    loop.request_pause()
+                except Exception:
+                    pass
+        elif action == "resume":
+            with self._lock:
+                if self._active_run_id == run_id_str:
+                    self._active_step = "已恢复托管运行"
+            if loop is not None and thread is not None and thread.is_alive():
+                if hasattr(loop, "request_resume"):
+                    try:
+                        loop.request_resume()
+                    except Exception:
+                        pass
+            elif self._should_run_loop and saved_cfg is not None:
+                # Loop thread had previously exited in paused state; re-spawn it cleanly.
+                self._start_loop_thread(run_id_str, saved_cfg)
+
         self.emit_event("event.run_state", summary)
-        self.log("info", "run", f"run_{action} run_id={run_id}")
+        self.log("info", "run", f"run_{action} run_id={run_id_str}")
         return summary
 
     def _rpc_run_pause(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1436,7 +1987,7 @@ def main() -> None:
     )
     args = parser.parse_args()
     token = protocol.read_bearer_token_from_stdin()
-    server = SidecarServer(bearer_token=token, auto_start_monitor=False)
+    server = SidecarServer(bearer_token=token, auto_start_monitor=False, auto_run_loop=True)
     try:
         if args.mode == "server":
             server.start_anomaly_monitor()
@@ -1446,7 +1997,7 @@ def main() -> None:
             server.start_anomaly_monitor()
             server.serve_connection(conn)
     finally:
-        server.stop_anomaly_monitor()
+        server.shutdown()
 
 
 if __name__ == "__main__":

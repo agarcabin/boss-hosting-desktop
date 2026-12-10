@@ -1,6 +1,7 @@
 """Offline unit tests for engine/hosting_sidecar/protocol.py and server.py."""
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from zipfile import ZipFile
 
@@ -21,8 +23,10 @@ if str(ENGINE) not in sys.path:
 from adapters import boss_electron as be  # noqa: E402
 import anomaly_monitor as am  # noqa: E402
 import config_provider  # noqa: E402
+import electron_greeting_loop as egl  # noqa: E402
 from hosting_sidecar import protocol  # noqa: E402
 from hosting_sidecar.server import SidecarServer  # noqa: E402
+import ledger  # noqa: E402
 import llm_client  # noqa: E402
 import secrets_dpapi  # noqa: E402
 
@@ -804,6 +808,418 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
             if proc.stderr is not None:
                 proc.stderr.close()
         self.assertEqual(rc, 0, f"sidecar exited with {rc}, stderr={stderr_out}")
+
+    def test_run_start_background_loop_progress_pause_resume_stop_and_conflict(self):
+        """Full Sidecar <-> background loop lifecycle with mock loop_factory (zero real clicks)."""
+        captured_kwargs: dict[str, object] = {}
+        loop_started = threading.Event()
+        step1_done = threading.Event()
+        paused_seen = threading.Event()
+        resumed_seen = threading.Event()
+        step3_done = threading.Event()
+        loop_exited = threading.Event()
+        pause_calls = []
+        resume_calls = []
+        stop_calls = []
+
+        class _ControlledMockLoop:
+            def __init__(self, **kwargs):
+                captured_kwargs.update(kwargs)
+                self.cfg = kwargs["config"]
+                self.on_progress = kwargs["on_progress"]
+                self.on_health_alert = kwargs["on_health_alert"]
+                self.on_log = kwargs["on_log"]
+                self._pause = threading.Event()
+                self._stop = threading.Event()
+                self._wake = threading.Event()
+
+            def request_pause(self):
+                pause_calls.append(True)
+                self._pause.set()
+                self._wake.set()
+
+            def request_resume(self):
+                resume_calls.append(True)
+                self._pause.clear()
+                self._wake.set()
+
+            def request_stop(self):
+                stop_calls.append(True)
+                self._stop.set()
+                self._wake.set()
+
+            def run(self):
+                loop_started.set()
+                summary = egl.LoopSummary(
+                    run_id=str(self.cfg.run_id or ""),
+                    position="仓管",
+                    state="running",
+                    stop_reason="",
+                    target=int(self.cfg.target),
+                    dry_run=bool(self.cfg.dry_run),
+                )
+                self.on_log({"level": "info", "component": "electron_greeting_loop", "message": "mock_loop_started"})
+                self.on_progress(dict(summary.to_dict(), stage="started", detail=""))
+
+                # Candidate 1 sent, Candidate 2 skipped
+                summary.viewed = 2
+                summary.sent = 1
+                summary.skipped = 1
+                self.on_progress(dict(summary.to_dict(), stage="candidate_processed", detail="sent"))
+                step1_done.set()
+
+                # Wait until paused or stopped
+                while not self._stop.is_set() and not self._pause.is_set():
+                    self._wake.wait(timeout=0.05)
+                    self._wake.clear()
+
+                if self._pause.is_set() and not self._stop.is_set():
+                    summary.state = "paused"
+                    summary.pause_reason = "manual_pause"
+                    self.on_progress(dict(summary.to_dict(), stage="paused", detail="manual_pause"))
+                    paused_seen.set()
+                    while self._pause.is_set() and not self._stop.is_set():
+                        self._wake.wait(timeout=0.05)
+                        self._wake.clear()
+
+                if not self._stop.is_set():
+                    summary.state = "running"
+                    summary.pause_reason = None
+                    self.on_progress(dict(summary.to_dict(), stage="resumed", detail="resumed"))
+                    resumed_seen.set()
+
+                    # Candidate 3 sent after resume
+                    summary.viewed = 3
+                    summary.sent = 2
+                    self.on_progress(dict(summary.to_dict(), stage="candidate_processed", detail="sent"))
+                    step3_done.set()
+
+                # Hold until stop requested
+                while not self._stop.is_set():
+                    self._wake.wait(timeout=0.05)
+                    self._wake.clear()
+
+                summary.state = "stopped"
+                summary.stop_reason = "manual_stop"
+                self.on_progress(dict(summary.to_dict(), stage="finished", detail="manual_stop"))
+                loop_exited.set()
+                return summary
+
+        server = SidecarServer(
+            bearer_token=self.token,
+            provider=self.provider,
+            boss_adapter=_StubBossAdapter(),
+            db_path=self.state / "ledger_loop_lifecycle.sqlite3",
+            reply_db_path=self.state / "reply_loop_lifecycle.sqlite3",
+            reply_prefs_root=self.root / "Desktop" / "自动招呼" / "04 回复配置",
+            llm_factory=lambda prov: llm_client.LLMClient(
+                llm_client.LLMConfig(api_key=""),
+                http_transport=lambda u, h, b, t: {"choices": [{"message": {"content": '{"ok": true}'}}]},
+            ),
+            loop_factory=lambda **kw: _ControlledMockLoop(**kw),
+            loop_stop_timeout_seconds=3.0,
+        )
+        srv_conn, cli = protocol.make_in_memory_pair()
+        t = threading.Thread(target=server.serve_connection, args=(srv_conn,), daemon=True)
+        t.start()
+        self.addCleanup(cli.close)
+        self.addCleanup(server.shutdown)
+
+        all_events: list[dict] = []
+        res, _ = _rpc_call(
+            cli,
+            "auth.hello",
+            {"token": self.token, "client": "boss-hosting-desktop", "protocol": "2.0"},
+            req_id=1,
+        )
+        self.assertTrue(res["result"]["authenticated"])
+
+        res, _ = _rpc_call(cli, "jobs.list", {}, req_id=2)
+        job_id = res["result"][0]["id"]
+
+        res, ev = _rpc_call(cli, "run.start", {"job_id": job_id, "target": 10}, req_id=3)
+        all_events.extend(ev)
+        self.assertEqual(res["result"]["state"], "running")
+        self.assertEqual(res["result"]["target"], 10)
+        run_id = res["result"]["run_id"]
+
+        self.assertTrue(loop_started.wait(timeout=3.0), "background loop did not start")
+        self.assertTrue(step1_done.wait(timeout=3.0), "background loop did not emit candidate 1 progress")
+
+        # Verify all expected bindings passed to loop_factory
+        cfg = captured_kwargs["config"]
+        assert isinstance(cfg, egl.LoopConfig)
+        self.assertEqual(cfg.run_id, run_id)
+        self.assertEqual(cfg.target, 10)
+        self.assertEqual(cfg.db_path, server.db_path)
+        self.assertTrue(cfg.wait_on_pause)
+        self.assertIs(captured_kwargs["boss_adapter"], server.boss)
+        self.assertIs(captured_kwargs["anomaly_monitor"], server.anomaly_monitor)
+        self.assertIs(captured_kwargs["config_provider"], server.provider)
+        self.assertIsInstance(captured_kwargs["llm"], llm_client.LLMClient)
+
+        # Single active run guard: duplicate run.start must be rejected with CONFLICT
+        dup_res, ev = _rpc_call(cli, "run.start", {"job_id": job_id, "target": 10}, req_id=4)
+        all_events.extend(ev)
+        self.assertIn("error", dup_res)
+        self.assertEqual(dup_res["error"]["code"], protocol.CONFLICT)
+
+        # Pause -> loop suspends
+        res, ev = _rpc_call(cli, "run.pause", {"run_id": run_id}, req_id=5)
+        all_events.extend(ev)
+        self.assertEqual(res["result"]["state"], "paused")
+        self.assertTrue(paused_seen.wait(timeout=3.0), "loop did not suspend on run.pause")
+        self.assertGreaterEqual(len(pause_calls), 1)
+
+        # Resume -> loop wakes up and processes candidate 3
+        res, ev = _rpc_call(cli, "run.resume", {"run_id": run_id}, req_id=6)
+        all_events.extend(ev)
+        self.assertEqual(res["result"]["state"], "running")
+        self.assertTrue(resumed_seen.wait(timeout=3.0), "loop did not wake on run.resume")
+        self.assertTrue(step3_done.wait(timeout=3.0), "loop did not advance after resume")
+        self.assertGreaterEqual(len(resume_calls), 1)
+
+        # Stop -> signals stop, joins cleanly, returns stopped summary
+        res, ev = _rpc_call(cli, "run.stop", {"run_id": run_id}, req_id=7)
+        all_events.extend(ev)
+        self.assertEqual(res["result"]["state"], "stopped")
+        self.assertEqual(res["result"]["phase"], "idle")
+        self.assertTrue(loop_exited.is_set(), "run.stop returned before loop exited")
+        self.assertFalse(server.has_active_loop())
+        self.assertGreaterEqual(len(stop_calls), 1)
+
+        # Drain any remaining queued notifications via one final run.status call
+        res, ev = _rpc_call(cli, "run.status", {}, req_id=8)
+        all_events.extend(ev)
+        self.assertEqual(res["result"]["phase"], "idle")
+
+        run_state_events = [e["params"] for e in all_events if e.get("method") == "event.run_state"]
+        log_events = [e["params"] for e in all_events if e.get("method") == "event.log"]
+        self.assertTrue(any(p.get("completed_count", 0) >= 2 for p in run_state_events), run_state_events)
+        self.assertTrue(any(p.get("stage") == "paused" for p in run_state_events), run_state_events)
+        self.assertTrue(any(p.get("stage") == "resumed" for p in run_state_events), run_state_events)
+        self.assertTrue(any("mock_loop_started" in str(p.get("message", "")) for p in log_events), log_events)
+
+        cli.close()
+        t.join(timeout=2)
+
+    def test_run_background_loop_human_verification_freezes_and_blocks_resume_until_cleared(self):
+        """Real ElectronGreetingLoop + AnomalyMonitor inside Sidecar: CAPTCHA freezes immediately with zero clicks."""
+        snapshot_holder = {
+            "snapshot": am.BossSignalSnapshot(
+                boss_state="workbench_ready",
+                popup_windows=[{"title": "安全验证", "is_visible": True, "texts": ["请完成滑动拼图验证"]}],
+                boss_on_secondary_display=False,
+            )
+        }
+
+        class _ToggleCollector:
+            def collect(self, *, check_screenshot: bool = False, check_selectors: bool = False):
+                return snapshot_holder["snapshot"]
+
+        dispatched_clicks: list[object] = []
+        extract_calls = threading.Event()
+
+        class _SafeMockBoss(_StubBossAdapter):
+            def extract_recommend_cards(self):
+                extract_calls.set()
+                return []
+
+            def dispatch_action(self, element):
+                dispatched_clicks.append(element)
+                return {"ok": True}
+
+        monitor = am.AnomalyMonitor(collector=_ToggleCollector())
+        loop_paused = threading.Event()
+
+        def _real_loop_factory(**kwargs):
+            cfg = kwargs["config"]
+            cfg.pause_poll_interval_s = 0.02
+            cfg.min_view_seconds_override = 0.0
+            orig_on_progress = kwargs["on_progress"]
+
+            def _wrapped_progress(payload):
+                if payload.get("stage") == "paused":
+                    loop_paused.set()
+                orig_on_progress(payload)
+
+            kwargs["on_progress"] = _wrapped_progress
+            return egl.ElectronGreetingLoop(
+                **kwargs,
+                composition_visible_fn=lambda: False,
+                foreground_window_fn=lambda: 0,
+                ocr_fn=lambda b, w, h: {"ok": True, "text": ""},
+            )
+
+        server = SidecarServer(
+            bearer_token=self.token,
+            provider=self.provider,
+            boss_adapter=_SafeMockBoss(),
+            db_path=self.state / "ledger_loop_captcha.sqlite3",
+            reply_db_path=self.state / "reply_loop_captcha.sqlite3",
+            reply_prefs_root=self.root / "Desktop" / "自动招呼" / "04 回复配置",
+            anomaly_monitor=monitor,
+            loop_factory=_real_loop_factory,
+            loop_stop_timeout_seconds=3.0,
+        )
+        srv_conn, cli = protocol.make_in_memory_pair()
+        t = threading.Thread(target=server.serve_connection, args=(srv_conn,), daemon=True)
+        t.start()
+        self.addCleanup(cli.close)
+        self.addCleanup(server.shutdown)
+
+        all_events: list[dict] = []
+        res, _ = _rpc_call(cli, "auth.hello", {"token": self.token}, req_id=1)
+        self.assertTrue(res["result"]["authenticated"])
+
+        res, _ = _rpc_call(cli, "jobs.list", {}, req_id=2)
+        job_id = res["result"]["jobs"][0]["project_id"]
+
+        res, ev = _rpc_call(cli, "run.start", {"job_id": job_id, "target": 10}, req_id=3)
+        all_events.extend(ev)
+        run_id = res["result"]["run_id"]
+
+        # Real ElectronGreetingLoop hits _pre_action_gate -> human verification -> freezes & suspends
+        self.assertTrue(loop_paused.wait(timeout=4.0), "ElectronGreetingLoop did not freeze on human verification")
+        self.assertEqual(dispatched_clicks, [], "MUST perform zero clicks when human verification is active")
+        self.assertFalse(extract_calls.is_set(), "MUST NOT scan cards while human verification is active")
+
+        # Verify event.health_alert with critical + play_sound + send_toast and paused ledger state
+        res, ev = _rpc_call(cli, "run.status", {"run_id": run_id}, req_id=4)
+        all_events.extend(ev)
+        self.assertEqual(res["result"]["state"], "paused")
+        self.assertEqual(res["result"]["pause_reason"], "human_verification_required")
+        self.assertEqual(res["result"]["active_alert"]["code"], "human_verification_required")
+
+        hv_alerts = [
+            e["params"]
+            for e in all_events
+            if e.get("method") == "event.health_alert"
+            and e["params"].get("code") == "human_verification_required"
+        ]
+        self.assertEqual(len(hv_alerts), 1, f"expected exactly 1 deduped human_verification alert, got {hv_alerts}")
+        self.assertEqual(hv_alerts[0]["severity"], "critical")
+        self.assertTrue(hv_alerts[0]["play_sound"])
+        self.assertTrue(hv_alerts[0]["send_toast"])
+
+        # Attempting run.resume while CAPTCHA is still present MUST be rejected
+        res, ev = _rpc_call(cli, "run.resume", {"run_id": run_id}, req_id=5)
+        all_events.extend(ev)
+        self.assertIn("error", res)
+        self.assertEqual(res["error"]["code"], protocol.ANOMALY_ACTIVE)
+        self.assertEqual(dispatched_clicks, [])
+
+        # Human clears verification manually -> run.resume passes gate & loop completes cleanly (no cards)
+        snapshot_holder["snapshot"] = am.BossSignalSnapshot(
+            boss_state="workbench_ready",
+            document_urls=["https://www.zhipin.com/web/client/recommend"],
+            webview_texts=["推荐牛人"],
+            boss_on_secondary_display=False,
+        )
+        res, ev = _rpc_call(cli, "run.resume", {"run_id": run_id}, req_id=6)
+        all_events.extend(ev)
+        self.assertEqual(res["result"]["state"], "running")
+        self.assertIsNone(res["result"]["active_alert"])
+
+        self.assertTrue(extract_calls.wait(timeout=3.0), "resumed loop did not resume scanning cards")
+        # Wait briefly for loop to finish naturally on empty cards
+        deadline = time.monotonic() + 3.0
+        while server.has_active_loop() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(server.has_active_loop())
+
+        with contextlib.closing(ledger.connect(server.db_path)) as db:
+            self.assertEqual(ledger.control_state(db, run_id), "stopped")
+            self.assertEqual(ledger.run_row(db, run_id)["stop_reason"], "no_recommend_cards")
+
+        cli.close()
+        t.join(timeout=2)
+
+    def test_run_background_loop_natural_target_completion_clears_active_run(self):
+        """When loop reaches target naturally, ledger finalizes, event.run_state fires, and next run can start."""
+        done_ev = threading.Event()
+
+        class _FastCompleteLoop:
+            def __init__(self, **kwargs):
+                self.cfg = kwargs["config"]
+                self.on_progress = kwargs["on_progress"]
+
+            def request_pause(self):
+                pass
+
+            def request_resume(self):
+                pass
+
+            def request_stop(self):
+                pass
+
+            def run(self):
+                summary = egl.LoopSummary(
+                    run_id=str(self.cfg.run_id or ""),
+                    position="仓管",
+                    state="completed",
+                    stop_reason="target_reached",
+                    target=int(self.cfg.target),
+                    dry_run=False,
+                    viewed=2,
+                    sent=2,
+                )
+                self.on_progress(dict(summary.to_dict(), stage="candidate_processed", detail="sent"))
+                done_ev.set()
+                return summary
+
+        server = SidecarServer(
+            bearer_token=self.token,
+            provider=self.provider,
+            boss_adapter=_StubBossAdapter(),
+            db_path=self.state / "ledger_loop_complete.sqlite3",
+            reply_db_path=self.state / "reply_loop_complete.sqlite3",
+            reply_prefs_root=self.root / "Desktop" / "自动招呼" / "04 回复配置",
+            loop_factory=lambda **kw: _FastCompleteLoop(**kw),
+        )
+        srv_conn, cli = protocol.make_in_memory_pair()
+        t = threading.Thread(target=server.serve_connection, args=(srv_conn,), daemon=True)
+        t.start()
+        self.addCleanup(cli.close)
+        self.addCleanup(server.shutdown)
+
+        all_events: list[dict] = []
+        res, _ = _rpc_call(cli, "auth.hello", {"token": self.token}, req_id=1)
+        self.assertTrue(res["result"]["authenticated"])
+        res, _ = _rpc_call(cli, "jobs.list", {}, req_id=2)
+        job_id = res["result"]["jobs"][0]["project_id"]
+
+        res, ev = _rpc_call(cli, "run.start", {"job_id": job_id, "target": 2}, req_id=3)
+        all_events.extend(ev)
+        run_id = res["result"]["run_id"]
+        self.assertTrue(done_ev.wait(timeout=3.0))
+
+        deadline = time.monotonic() + 3.0
+        while server.has_active_loop() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        # Wait briefly for worker finalization after loop.run() returned
+        while server._active_run_id is not None and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+        res, ev = _rpc_call(cli, "run.status", {}, req_id=4)
+        all_events.extend(ev)
+        self.assertEqual(res["result"]["state"], "idle")
+
+        with contextlib.closing(ledger.connect(server.db_path)) as db:
+            self.assertEqual(ledger.control_state(db, run_id), "stopped")
+            self.assertEqual(ledger.run_row(db, run_id)["stop_reason"], "target_reached")
+
+        finished_events = [
+            e["params"]
+            for e in all_events
+            if e.get("method") == "event.run_state" and e["params"].get("stage") == "finished"
+        ]
+        self.assertGreaterEqual(len(finished_events), 1)
+        self.assertEqual(finished_events[-1]["completed_count"], 2)
+        self.assertEqual(finished_events[-1]["stop_reason"], "target_reached")
+
+        cli.close()
+        t.join(timeout=2)
 
 
 if __name__ == "__main__":

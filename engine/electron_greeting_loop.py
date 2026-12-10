@@ -108,6 +108,8 @@ class LoopConfig:
     rest_after_greetings_override: int | None = None
     min_view_seconds_override: float | None = None
     rest_seconds_override: float | None = None
+    wait_on_pause: bool = False
+    pause_poll_interval_s: float = 0.2
 
 
 @dataclass
@@ -417,6 +419,7 @@ class ElectronGreetingLoop:
 
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
+        self._wake_event = threading.Event()
         self._run_id: str = str(config.run_id or "")
         self._emitted_alert_codes: set[str] = set()
 
@@ -452,12 +455,16 @@ class ElectronGreetingLoop:
 
     def request_pause(self) -> None:
         self._pause_event.set()
+        self._wake_event.set()
 
     def request_resume(self) -> None:
         self._pause_event.clear()
+        self._emitted_alert_codes.clear()
+        self._wake_event.set()
 
     def request_stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
 
     # ------------------------------------------------------------------ Events & Logging
 
@@ -710,7 +717,8 @@ class ElectronGreetingLoop:
             alert_dict = inspection.alert.to_dict()
             if not inspection.frozen:
                 self._freeze_run_with_reason(inspection.alert.code.value, alert_dict)
-            self._ensure_alert_pushed(alert_dict)
+            if not (self.anomaly_monitor._on_alert is not None and (inspection.emitted or inspection.deduplicated)):
+                self._ensure_alert_pushed(alert_dict)
             self._emit_log("warning", f"anomaly_halt code={inspection.alert.code.value}")
             raise _LoopHalt(
                 f"anomaly:{inspection.alert.code.value}",
@@ -722,7 +730,8 @@ class ElectronGreetingLoop:
         latched = self.anomaly_monitor.active_alert_dict()
         if latched is not None and latched.get("requires_manual_resume"):
             self._freeze_run_with_reason(str(latched.get("code") or "anomaly_active"), latched)
-            self._ensure_alert_pushed(latched)
+            if self.anomaly_monitor._on_alert is None:
+                self._ensure_alert_pushed(latched)
             raise _LoopHalt(
                 f"anomaly:{latched.get('code')}",
                 state="paused",
@@ -731,6 +740,34 @@ class ElectronGreetingLoop:
 
         # Polite focus_guard yield (never steal focus)
         self._wait_focus_guard()
+
+    def _wait_while_paused(self, summary: LoopSummary) -> bool:
+        """Suspend with zero UI actions until resumed (True) or stopped (False)."""
+        poll = max(0.02, float(self.config.pause_poll_interval_s))
+        while True:
+            if self._stop_event.is_set():
+                summary.state = "stopped"
+                summary.stop_reason = "manual_stop"
+                summary.pause_reason = None
+                return False
+            db_state = self._ledger_control_state()
+            if db_state == "stopped":
+                summary.state = "stopped"
+                summary.stop_reason = "ledger_stopped"
+                summary.pause_reason = None
+                return False
+            if not self._pause_event.is_set() and db_state == "running":
+                latched = self.anomaly_monitor.active_alert_dict()
+                if latched is None or not latched.get("requires_manual_resume"):
+                    return True
+            self._wake_event.clear()
+            if self._stop_event.is_set():
+                continue
+            if not self._pause_event.is_set() and self._ledger_control_state() == "running":
+                latched = self.anomaly_monitor.active_alert_dict()
+                if latched is None or not latched.get("requires_manual_resume"):
+                    return True
+            self._wake_event.wait(timeout=poll)
 
     def _interruptible_sleep(self, seconds: float) -> None:
         """Sleep for ``seconds`` in small slices while polling stop/pause/anomaly gates."""
@@ -746,7 +783,16 @@ class ElectronGreetingLoop:
             remaining = deadline - self._monotonic()
             if remaining <= 0:
                 return
-            self._sleep(min(0.5, remaining))
+            step = min(0.5, remaining)
+            if self._sleep is time.sleep:
+                self._wake_event.clear()
+                if self._stop_event.is_set():
+                    raise _LoopHalt("manual_stop", state="stopped")
+                if self._pause_event.is_set():
+                    raise _LoopHalt("manual_pause", state="paused")
+                self._wake_event.wait(timeout=step)
+            else:
+                self._sleep(step)
             # Periodic anomaly check during long waits (e.g. rest after 5 greetings)
             self._pre_action_gate(check_screenshot=False)
 
@@ -884,7 +930,8 @@ class ElectronGreetingLoop:
             alert_dict = insp.alert.to_dict() if insp.alert is not None else None
             if alert_dict and not insp.frozen:
                 self._freeze_run_with_reason(anomaly_mod.AnomalyCode.CAPTURE_BLACK_FRAME.value, alert_dict)
-            self._ensure_alert_pushed(alert_dict)
+            if not (self.anomaly_monitor._on_alert is not None and (insp.emitted or insp.deduplicated)):
+                self._ensure_alert_pushed(alert_dict)
             raise _LoopHalt(
                 f"anomaly:{anomaly_mod.AnomalyCode.CAPTURE_BLACK_FRAME.value}",
                 state="paused",
@@ -947,7 +994,8 @@ class ElectronGreetingLoop:
             except llm_client.LLMCircuitOpenError as exc:
                 alert_dict = dict(exc.alert)
                 self._freeze_run_with_reason("llm_auth_circuit_open", alert_dict)
-                self._ensure_alert_pushed(alert_dict)
+                if getattr(client, "_on_health_alert", None) is None:
+                    self._ensure_alert_pushed(alert_dict)
                 raise _LoopHalt("anomaly:llm_auth_circuit_open", state="paused", alert=alert_dict) from None
             except Exception as exc:
                 return "review", f"ai_overall_review_exception:{type(exc).__name__}", result
@@ -1222,8 +1270,8 @@ class ElectronGreetingLoop:
         self._emit_log("info", f"loop_started target={self.config.target} dry_run={self.config.dry_run}")
         self._emit_progress(summary, stage="started")
 
-        try:
-            while True:
+        while True:
+            try:
                 if summary.sent >= self.config.target:
                     summary.state = "completed"
                     summary.stop_reason = "target_reached"
@@ -1238,7 +1286,9 @@ class ElectronGreetingLoop:
 
                 state_info = self.boss.detect_state(ax_timeout_s=0.3)
                 if state_info.get("state") != "workbench_ready":
-                    raise _LoopHalt(f"boss_not_ready:{state_info.get('state')}", state="paused")
+                    reason = f"boss_not_ready:{state_info.get('state')}"
+                    self._freeze_run_with_reason(reason)
+                    raise _LoopHalt(reason, state="paused")
 
                 cards = self.boss.extract_recommend_cards()
                 unseen: list[tuple[be.RecommendCard, str]] = []
@@ -1266,7 +1316,7 @@ class ElectronGreetingLoop:
                         summary.state = "completed"
                         summary.stop_reason = "scroll_unavailable"
                         break
-                    self._sleep(min(0.4, self.config.poll_interval_s * 2))
+                    self._interruptible_sleep(min(0.4, self.config.poll_interval_s * 2))
                     continue
 
                 empty_scroll_rounds = 0
@@ -1303,15 +1353,32 @@ class ElectronGreetingLoop:
                 if summary.state == "completed":
                     break
 
-        except _LoopHalt as halt:
-            summary.state = halt.state
-            summary.stop_reason = halt.reason
-            summary.active_alert = halt.alert or self.anomaly_monitor.active_alert_dict()
-            if halt.state == "paused":
-                if halt.reason.startswith("anomaly:"):
-                    summary.pause_reason = halt.reason.split(":", 1)[1]
-                else:
-                    summary.pause_reason = halt.reason
+            except _LoopHalt as halt:
+                summary.state = halt.state
+                summary.stop_reason = halt.reason
+                summary.active_alert = halt.alert or self.anomaly_monitor.active_alert_dict()
+                if halt.state == "paused":
+                    if halt.reason.startswith("anomaly:"):
+                        summary.pause_reason = halt.reason.split(":", 1)[1]
+                    else:
+                        summary.pause_reason = halt.reason
+                    if self.config.wait_on_pause:
+                        self._pause_event.set()
+                        self._emit_progress(
+                            summary,
+                            stage="paused",
+                            detail=summary.pause_reason or halt.reason,
+                        )
+                        self._emit_log("info", f"loop_paused reason={summary.pause_reason or halt.reason}")
+                        if self._wait_while_paused(summary):
+                            summary.state = "running"
+                            summary.stop_reason = ""
+                            summary.pause_reason = None
+                            summary.active_alert = None
+                            self._emit_log("info", "loop_resumed")
+                            self._emit_progress(summary, stage="resumed", detail="resumed")
+                            continue
+                break
 
         self._emit_progress(summary, stage="finished", detail=summary.stop_reason)
         self._emit_log(
