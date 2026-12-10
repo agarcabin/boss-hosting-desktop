@@ -679,7 +679,7 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         diag_zip = self.root / "desktop_diag.zip"
         res, _ = _rpc_call(cli, "diagnostics.export", {"output_path": str(diag_zip)}, req_id=21)
         self.assertTrue(res["result"]["ok"])
-        self.assertEqual(res["result"]["output_path"], str(diag_zip))
+        self.assertEqual(Path(res["result"]["output_path"]).resolve(), diag_zip.resolve())
         self.assertGreaterEqual(res["result"]["redacted_items"], 1)
 
         # Partial event.boss_window must NOT be forwarded to desktop wire (would clobber Rust dock state)
