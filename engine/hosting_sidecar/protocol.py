@@ -21,6 +21,7 @@ import secrets
 import socket
 import sys
 import threading
+import time
 from typing import Any, BinaryIO, Protocol
 
 JSONRPC_VERSION = "2.0"
@@ -74,15 +75,33 @@ def verify_bearer_token(expected: str, provided: Any) -> bool:
 
 
 def read_bearer_token_from_stdin(stream: Any = None) -> str:
-    """Read a single-line 32-byte hex Bearer token from stdin (never CLI arguments)."""
+    """Read a single-line 32-byte hex Bearer token from stdin (never CLI arguments).
+
+    Accepts both formats:
+    1. Rust host JSON bootstrap line: ``{"token": "<64-hex>", "pipe": "..."}``
+    2. Plain 64-char hex token line (legacy & unit-test compatible)
+    """
     src = stream if stream is not None else sys.stdin
     line = src.readline()
     if isinstance(line, bytes):
         line = line.decode("utf-8", errors="replace")
-    token = str(line or "").strip()
+    raw = str(line or "").strip()
+    if not raw:
+        raise ValueError("invalid_or_missing_stdin_bearer_token")
+
+    token: Any = raw
+    if raw.startswith("{"):
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            raise ValueError("invalid_or_missing_stdin_bearer_token") from None
+        if not isinstance(payload, dict):
+            raise ValueError("invalid_or_missing_stdin_bearer_token")
+        token = payload.get("token") or payload.get("bearer_token")
+
     if not is_valid_bearer_token(token):
         raise ValueError("invalid_or_missing_stdin_bearer_token")
-    return token.lower()
+    return str(token).strip().lower()
 
 
 def build_pipe_name(pid: int | None = None, nonce: str | None = None) -> str:
@@ -315,14 +334,34 @@ class _SECURITY_ATTRIBUTES(ctypes.Structure):
     ]
 
 
-class WindowsNamedPipeConnection:
-    """NDJSON reader/writer wrapping a connected Windows Named Pipe handle."""
+class _OVERLAPPED(ctypes.Structure):
+    _fields_ = [
+        ("Internal", ctypes.c_size_t),
+        ("InternalHigh", ctypes.c_size_t),
+        ("Offset", wintypes.DWORD),
+        ("OffsetHigh", wintypes.DWORD),
+        ("hEvent", wintypes.HANDLE),
+    ]
 
-    def __init__(self, handle: int) -> None:
+
+class WindowsNamedPipeConnection:
+    """NDJSON reader/writer wrapping a connected Windows Named Pipe handle.
+
+    Supports both server handles (``is_server=True``) and client handles opened via
+    ``CreateFileW`` (``is_server=False``), as well as overlapped I/O so concurrent
+    background push events (``write_line``) never deadlock a blocked ``read_line``.
+    """
+
+    def __init__(self, handle: int, *, is_server: bool = True, overlapped: bool = False) -> None:
         self._handle = handle
+        self._is_server = bool(is_server)
+        self._overlapped = bool(overlapped)
         self._buf = bytearray()
         self._lock = threading.Lock()
+        self._read_lock = threading.Lock()
         self._closed = False
+        self._read_ev: int = 0
+        self._write_ev: int = 0
         self._kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._kernel32.ReadFile.argtypes = [
             wintypes.HANDLE,
@@ -341,54 +380,182 @@ class WindowsNamedPipeConnection:
         ]
         self._kernel32.WriteFile.restype = wintypes.BOOL
         self._kernel32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
+        self._kernel32.FlushFileBuffers.restype = wintypes.BOOL
         self._kernel32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
+        self._kernel32.DisconnectNamedPipe.restype = wintypes.BOOL
         self._kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        self._kernel32.CloseHandle.restype = wintypes.BOOL
+        self._kernel32.CreateEventW.argtypes = [
+            ctypes.c_void_p,
+            wintypes.BOOL,
+            wintypes.BOOL,
+            wintypes.LPCWSTR,
+        ]
+        self._kernel32.CreateEventW.restype = wintypes.HANDLE
+        self._kernel32.ResetEvent.argtypes = [wintypes.HANDLE]
+        self._kernel32.ResetEvent.restype = wintypes.BOOL
+        self._kernel32.GetOverlappedResult.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_OVERLAPPED),
+            ctypes.POINTER(wintypes.DWORD),
+            wintypes.BOOL,
+        ]
+        self._kernel32.GetOverlappedResult.restype = wintypes.BOOL
+        self._kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        self._kernel32.CancelIoEx.restype = wintypes.BOOL
+
+        if self._overlapped:
+            r_ev = self._kernel32.CreateEventW(None, True, False, None)
+            w_ev = self._kernel32.CreateEventW(None, True, False, None)
+            if not r_ev or not w_ev:
+                err = ctypes.get_last_error()
+                if r_ev:
+                    self._kernel32.CloseHandle(r_ev)
+                if w_ev:
+                    self._kernel32.CloseHandle(w_ev)
+                self._kernel32.CloseHandle(self._handle)
+                raise OSError(err, "CreateEventW failed for overlapped named pipe")
+            self._read_ev = int(r_ev)
+            self._write_ev = int(w_ev)
+
+    def _read_chunk(self) -> bytes:
+        ERROR_IO_PENDING = 997
+        chunk = ctypes.create_string_buffer(4096)
+        read_count = wintypes.DWORD(0)
+        if self._overlapped:
+            self._kernel32.ResetEvent(self._read_ev)
+            ov = _OVERLAPPED(hEvent=self._read_ev)
+            ok = self._kernel32.ReadFile(
+                self._handle,
+                chunk,
+                4096,
+                ctypes.byref(read_count),
+                ctypes.byref(ov),
+            )
+            if not ok:
+                err = ctypes.get_last_error()
+                if err == ERROR_IO_PENDING:
+                    if not self._kernel32.GetOverlappedResult(
+                        self._handle,
+                        ctypes.byref(ov),
+                        ctypes.byref(read_count),
+                        True,
+                    ):
+                        return b""
+                else:
+                    return b""
+        else:
+            ok = self._kernel32.ReadFile(self._handle, chunk, 4096, ctypes.byref(read_count), None)
+            if not ok:
+                return b""
+        if read_count.value == 0:
+            return b""
+        return chunk.raw[: read_count.value]
 
     def read_line(self) -> bytes | None:
-        while not self._closed:
-            nl = self._buf.find(b"\n")
-            if nl != -1:
-                line = bytes(self._buf[: nl + 1])
-                del self._buf[: nl + 1]
-                return line
-            if len(self._buf) > MAX_FRAME_BYTES:
-                return bytes(self._buf)
-            chunk = ctypes.create_string_buffer(4096)
-            read_count = wintypes.DWORD(0)
-            ok = self._kernel32.ReadFile(self._handle, chunk, 4096, ctypes.byref(read_count), None)
-            if not ok or read_count.value == 0:
-                if self._buf:
-                    rem = bytes(self._buf)
-                    self._buf.clear()
-                    return rem
-                return None
-            self._buf.extend(chunk.raw[: read_count.value])
-        return None
+        with self._read_lock:
+            while not self._closed:
+                nl = self._buf.find(b"\n")
+                if nl != -1:
+                    line = bytes(self._buf[: nl + 1])
+                    del self._buf[: nl + 1]
+                    return line
+                if len(self._buf) > MAX_FRAME_BYTES:
+                    return bytes(self._buf)
+                data = self._read_chunk()
+                if not data:
+                    if self._buf:
+                        rem = bytes(self._buf)
+                        self._buf.clear()
+                        return rem
+                    return None
+                self._buf.extend(data)
+            return None
 
     def write_line(self, data: bytes) -> None:
+        ERROR_IO_PENDING = 997
+        payload = bytes(data)
         with self._lock:
             if self._closed:
                 raise BrokenPipeError("named_pipe_closed")
-            written = wintypes.DWORD(0)
-            ok = self._kernel32.WriteFile(self._handle, data, len(data), ctypes.byref(written), None)
-            if not ok:
-                raise OSError(ctypes.get_last_error(), "WriteFile on named pipe failed")
-            self._kernel32.FlushFileBuffers(self._handle)
+            view = memoryview(payload)
+            offset = 0
+            total = len(payload)
+            while offset < total:
+                chunk = bytes(view[offset:])
+                written = wintypes.DWORD(0)
+                if self._overlapped:
+                    self._kernel32.ResetEvent(self._write_ev)
+                    ov = _OVERLAPPED(hEvent=self._write_ev)
+                    ok = self._kernel32.WriteFile(
+                        self._handle,
+                        chunk,
+                        len(chunk),
+                        ctypes.byref(written),
+                        ctypes.byref(ov),
+                    )
+                    if not ok:
+                        err = ctypes.get_last_error()
+                        if err == ERROR_IO_PENDING:
+                            if not self._kernel32.GetOverlappedResult(
+                                self._handle,
+                                ctypes.byref(ov),
+                                ctypes.byref(written),
+                                True,
+                            ):
+                                raise OSError(ctypes.get_last_error(), "WriteFile overlapped on named pipe failed")
+                        else:
+                            raise OSError(err, "WriteFile on named pipe failed")
+                else:
+                    ok = self._kernel32.WriteFile(
+                        self._handle,
+                        chunk,
+                        len(chunk),
+                        ctypes.byref(written),
+                        None,
+                    )
+                    if not ok:
+                        raise OSError(ctypes.get_last_error(), "WriteFile on named pipe failed")
+                if written.value == 0:
+                    raise BrokenPipeError("named_pipe_wrote_zero_bytes")
+                offset += int(written.value)
+            if not self._overlapped:
+                self._kernel32.FlushFileBuffers(self._handle)
 
     def close(self) -> None:
         with self._lock:
             if self._closed:
                 return
             self._closed = True
-            try:
-                self._kernel32.FlushFileBuffers(self._handle)
-                self._kernel32.DisconnectNamedPipe(self._handle)
-            except Exception:
-                pass
+            if self._overlapped:
+                try:
+                    self._kernel32.CancelIoEx(self._handle, None)
+                except Exception:
+                    pass
+        with self._read_lock:
+            if self._is_server:
+                try:
+                    if not self._overlapped:
+                        self._kernel32.FlushFileBuffers(self._handle)
+                    self._kernel32.DisconnectNamedPipe(self._handle)
+                except Exception:
+                    pass
             try:
                 self._kernel32.CloseHandle(self._handle)
             except Exception:
                 pass
+            if self._read_ev:
+                try:
+                    self._kernel32.CloseHandle(self._read_ev)
+                except Exception:
+                    pass
+                self._read_ev = 0
+            if self._write_ev:
+                try:
+                    self._kernel32.CloseHandle(self._write_ev)
+                except Exception:
+                    pass
+                self._write_ev = 0
 
 
 def create_secured_named_pipe(pipe_name: str) -> int:
@@ -462,4 +629,75 @@ def accept_named_pipe(handle: int) -> WindowsNamedPipeConnection:
     ok = kernel32.ConnectNamedPipe(handle, None)
     if not ok and ctypes.get_last_error() != ERROR_PIPE_CONNECTED:
         raise OSError(ctypes.get_last_error(), "ConnectNamedPipe failed")
-    return WindowsNamedPipeConnection(handle)
+    return WindowsNamedPipeConnection(handle, is_server=True, overlapped=False)
+
+
+def connect_named_pipe_client(pipe_name: str, timeout_sec: float = 10.0) -> WindowsNamedPipeConnection:
+    """Connect as a Win32 Named Pipe client to an existing host-created pipe.
+
+    Handles transient ``ERROR_PIPE_BUSY`` via ``WaitNamedPipeW`` and ``ERROR_FILE_NOT_FOUND``
+    via bounded backoff until ``timeout_sec`` elapses. Uses ``FILE_FLAG_OVERLAPPED`` so
+    background event pushes can write concurrently while the RPC loop waits in ``ReadFile``.
+    """
+    if os.name != "nt":
+        raise OSError("named_pipe_requires_windows")
+    validated = validate_pipe_name(pipe_name)
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    kernel32.WaitNamedPipeW.restype = wintypes.BOOL
+
+    GENERIC_READ = 0x80000000
+    GENERIC_WRITE = 0x40000000
+    OPEN_EXISTING = 3
+    FILE_FLAG_OVERLAPPED = 0x40000000
+    ERROR_FILE_NOT_FOUND = 2
+    ERROR_PIPE_BUSY = 231
+    INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+
+    deadline = time.monotonic() + max(0.1, float(timeout_sec))
+    backoff = 0.02
+    last_error = 0
+
+    while True:
+        handle = kernel32.CreateFileW(
+            validated,
+            GENERIC_READ | GENERIC_WRITE,
+            0,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            None,
+        )
+        if handle != INVALID_HANDLE_VALUE and handle:
+            return WindowsNamedPipeConnection(int(handle), is_server=False, overlapped=True)
+
+        err = ctypes.get_last_error()
+        last_error = err
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+
+        if err == ERROR_PIPE_BUSY:
+            wait_ms = max(1, min(int(remaining * 1000), 500))
+            kernel32.WaitNamedPipeW(validated, wait_ms)
+            continue
+
+        if err == ERROR_FILE_NOT_FOUND:
+            time.sleep(min(backoff, remaining))
+            backoff = min(backoff * 1.5, 0.1)
+            continue
+
+        raise OSError(err, f"CreateFileW failed for named pipe {validated}")
+
+    raise TimeoutError(f"timed_out_connecting_named_pipe:{validated}:last_error={last_error}")

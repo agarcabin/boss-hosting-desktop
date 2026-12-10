@@ -44,6 +44,7 @@ import config_provider  # noqa: E402
 from hosting_sidecar import protocol  # noqa: E402
 import ledger  # noqa: E402
 import llm_client  # noqa: E402
+import secrets_dpapi  # noqa: E402
 import state_paths  # noqa: E402
 
 PUSH_EVENT_METHODS = frozenset({
@@ -106,8 +107,12 @@ class SidecarServer:
 
         self._lock = threading.RLock()
         self._logs: deque[dict[str, Any]] = deque(maxlen=max(50, int(max_log_entries)))
+        self._log_seq = 0
         self._connections: set[protocol.RpcConnection] = set()
+        self._desktop_connections: set[protocol.RpcConnection] = set()
         self._active_run_id: str | None = None
+        self._active_job_id: str | None = None
+        self._active_job_title: str | None = None
         self._started_at = time.time()
         self._health_alerts: list[dict[str, Any]] = []
         self._display_side = "primary"
@@ -181,15 +186,42 @@ class SidecarServer:
 
     # ------------------------------------------------------------------ Logging & Push Events
 
-    def log(self, level: str, component: str, message: str, **meta: Any) -> dict[str, Any]:
-        entry = {
-            "at": time.time(),
-            "level": str(level).lower(),
-            "component": str(component),
-            "message": llm_client.redact_pii(str(message)),
-            "meta": llm_client.redact_payload(meta) if meta else {},
+    @staticmethod
+    def _ui_log_level(level: str) -> str:
+        norm = str(level or "info").strip().lower()
+        if norm in ("warn", "warning"):
+            return "warn"
+        if norm in ("error", "critical", "fatal"):
+            return "error"
+        return "info"
+
+    def _to_desktop_log_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": str(entry.get("id") or ""),
+            "timestamp": str(entry.get("timestamp") or ""),
+            "level": self._ui_log_level(str(entry.get("level") or "info")),
+            "stage": str(entry.get("stage") or entry.get("component") or "sidecar"),
+            "message": str(entry.get("message") or ""),
         }
+
+    def log(self, level: str, component: str, message: str, **meta: Any) -> dict[str, Any]:
+        now = time.time()
+        lvl = str(level).lower()
+        comp = str(component)
+        redacted_msg = llm_client.redact_pii(str(message))
         with self._lock:
+            self._log_seq += 1
+            entry_id = f"log-{self._log_seq}"
+            entry = {
+                "id": entry_id,
+                "at": now,
+                "timestamp": time.strftime("%H:%M:%S", time.localtime(now)),
+                "level": lvl,
+                "component": comp,
+                "stage": comp,
+                "message": redacted_msg,
+                "meta": llm_client.redact_payload(meta) if meta else {},
+            }
             self._logs.append(entry)
         self.emit_event("event.log", entry)
         return entry
@@ -198,12 +230,26 @@ class SidecarServer:
         """Broadcast an asynchronous JSON-RPC 2.0 notification to authenticated clients."""
         if method not in PUSH_EVENT_METHODS:
             raise ValueError(f"unknown_push_event:{method}")
-        frame = protocol.encode_message(protocol.make_notification(method, params))
-        delivered = 0
-        dead: list[protocol.RpcConnection] = []
         with self._lock:
             targets = list(self._connections)
+            desktop_conns = set(self._desktop_connections)
+        if not targets:
+            return 0
+        default_frame = protocol.encode_message(protocol.make_notification(method, params))
+        desktop_frame: bytes | None = default_frame
+        if method == "event.boss_window" and ("mode" not in params or "attached" not in params):
+            # Rust dock_manager owns BossWindowEvent; partial sidecar payloads would clobber dock state.
+            desktop_frame = None
+        elif method == "event.log":
+            desktop_frame = protocol.encode_message(
+                protocol.make_notification(method, self._to_desktop_log_entry(params))
+            )
+        delivered = 0
+        dead: list[protocol.RpcConnection] = []
         for conn in targets:
+            frame = desktop_frame if conn in desktop_conns else default_frame
+            if frame is None:
+                continue
             try:
                 conn.write_line(frame)
                 delivered += 1
@@ -213,6 +259,7 @@ class SidecarServer:
             with self._lock:
                 for conn in dead:
                     self._connections.discard(conn)
+                    self._desktop_connections.discard(conn)
         return delivered
 
     def emit_health_alert(self, alert: dict[str, Any]) -> None:
@@ -227,6 +274,7 @@ class SidecarServer:
     def serve_connection(self, conn: protocol.RpcConnection) -> None:
         """Serve one NDJSON JSON-RPC 2.0 connection with strict first-frame auth.hello."""
         authenticated = False
+        desktop_wire = False
         try:
             while True:
                 raw = conn.read_line()
@@ -270,15 +318,20 @@ class SidecarServer:
                             )
                             break
                         authenticated = True
+                        client_name = str(params.get("client") or "").strip().lower()
+                        requested_proto = str(params.get("protocol") or "").strip()
+                        desktop_wire = client_name == "boss-hosting-desktop"
                         with self._lock:
                             self._connections.add(conn)
+                            if desktop_wire:
+                                self._desktop_connections.add(conn)
                         conn.write_line(
                             protocol.encode_message(
                                 protocol.make_response(
                                     req_id,
                                     {
                                         "authenticated": True,
-                                        "protocol_version": "1.0",
+                                        "protocol_version": "2.0" if requested_proto == "2.0" else "1.0",
                                         "engine": _load_version(),
                                         "pid": os.getpid(),
                                     },
@@ -295,7 +348,7 @@ class SidecarServer:
                         )
                         continue
 
-                    result = self.dispatch(method, params)
+                    result = self._dispatch_for_client(method, params, desktop_wire=desktop_wire)
                     if req_id is not None:
                         conn.write_line(protocol.encode_message(protocol.make_response(req_id, result)))
                 except protocol.ProtocolError as exc:
@@ -319,26 +372,78 @@ class SidecarServer:
         finally:
             with self._lock:
                 self._connections.discard(conn)
+                self._desktop_connections.discard(conn)
             conn.close()
 
     def dispatch(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        return self._dispatch_for_client(method, params, desktop_wire=False)
+
+    def _dispatch_for_client(
+        self,
+        method: str,
+        params: dict[str, Any] | None = None,
+        *,
+        desktop_wire: bool = False,
+    ) -> Any:
         handler = self._methods.get(method)
         if handler is None:
             raise protocol.ProtocolError(protocol.METHOD_NOT_FOUND, f"method_not_found:{method}")
-        return handler(params or {})
+        raw = handler(params or {})
+        if not desktop_wire:
+            return raw
+        return self._adapt_result_for_desktop(method, raw)
+
+    def _adapt_result_for_desktop(self, method: str, result: Any) -> Any:
+        """Shape RPC payloads to match compiled React `apps/desktop/src/types/ipc.ts` contracts."""
+        if method == "jobs.list" and isinstance(result, dict):
+            return [self._to_desktop_job_summary(j) for j in (result.get("jobs") or [])]
+        if method in ("jobs.get", "jobs.update_switches") and isinstance(result, dict):
+            adapted = dict(result)
+            adapted["switches"] = self._extract_ui_switches(result.get("switches") or {})
+            return adapted
+        if method in ("reply.mappings.get", "reply.mappings.save") and isinstance(result, dict):
+            return self._flatten_reply_mappings(result)
+        if method == "reply.takeovers.list" and isinstance(result, dict):
+            return self._flatten_takeovers(result)
+        if method == "logs.recent" and isinstance(result, dict):
+            return [self._to_desktop_log_entry(e) for e in (result.get("items") or [])]
+        return result
 
     # ------------------------------------------------------------------ RPC: system.*
 
+    @staticmethod
+    def _boss_state_summary(state: str) -> str:
+        mapping = {
+            "workbench_ready": "BOSS 客户端已就绪（工作台已登录）",
+            "login_page": "BOSS 客户端处于登录页，请扫码登录",
+            "tray_hidden": "BOSS 客户端隐藏在系统托盘中",
+            "not_running": "未检测到运行中的 BOSS 官方客户端",
+        }
+        return mapping.get(state, f"BOSS 客户端状态：{state}")
+
     def _rpc_system_health(self, _params: dict[str, Any]) -> dict[str, Any]:
         boss_state = self.boss.detect_state(ax_timeout_s=0.1)
+        state_name = str(boss_state.get("state") or "not_running")
+        engine_info = _load_version()
+        main_procs = int(boss_state.get("main_process_count") or 0)
+        boss_running = main_procs > 0 or state_name != "not_running"
+        boss_visible = bool(boss_state.get("window")) and state_name in ("workbench_ready", "login_page")
+        boss_logged_in = state_name == "workbench_ready"
         return {
             "ok": True,
             "pid": os.getpid(),
             "uptime_seconds": round(time.time() - self._started_at, 2),
-            "engine": _load_version(),
+            "engine": engine_info,
+            "sidecar_version": engine_info["version"],
             "state_dir": str(state_paths.state_dir()),
-            "boss_state": boss_state["state"],
+            "boss_state": state_name,
             "boss_window": boss_state.get("window"),
+            "boss_running": boss_running,
+            "boss_visible": boss_visible,
+            "boss_logged_in": boss_logged_in,
+            "uia_ready": os.name == "nt",
+            "dpapi_ready": os.name == "nt",
+            "summary": self._boss_state_summary(state_name),
             "active_run_id": self._active_run_id,
             "active_alert": self.anomaly_monitor.active_alert_dict(),
             "recent_alerts": list(self._health_alerts[-5:]),
@@ -346,9 +451,12 @@ class SidecarServer:
 
     def _rpc_system_wake_boss(self, params: dict[str, Any]) -> dict[str, Any]:
         timeout_s = float(params.get("timeout_seconds", 5.0))
-        result = self.boss.wake_from_tray(timeout_s=timeout_s)
-        self.emit_event("event.boss_window", {"state": result["state"], "window": result.get("window")})
-        self.log("info", "boss_electron", f"wake_boss state={result['state']}")
+        result = dict(self.boss.wake_from_tray(timeout_s=timeout_s))
+        state_name = str(result.get("state") or "not_running")
+        result.setdefault("ok", bool(result.get("woke") or state_name in ("workbench_ready", "login_page")))
+        result.setdefault("message", self._boss_state_summary(state_name))
+        self.emit_event("event.boss_window", {"state": state_name, "window": result.get("window")})
+        self.log("info", "boss_electron", f"wake_boss state={state_name}")
         return result
 
     def _rpc_system_recall_boss(self, _params: dict[str, Any]) -> dict[str, Any]:
@@ -364,9 +472,76 @@ class SidecarServer:
         self.log("info", "boss_electron", f"recall_boss ok={result.get('ok')} display={result.get('display')}")
         return result
 
+    def _build_self_check_items(self, report: dict[str, Any]) -> list[dict[str, str]]:
+        state_name = str(report.get("state") or "not_running")
+        main_procs = int(report.get("main_process_count") or 0)
+        doc_count = int(report.get("document_count") or 0)
+        items: list[dict[str, str]] = [
+            {
+                "key": "boss_proc",
+                "label": "BOSS 官方客户端进程",
+                "status": "pass" if state_name != "not_running" else "fail",
+                "detail": (
+                    f"检测到 {main_procs} 个主进程（{self._boss_state_summary(state_name)}）"
+                    if state_name != "not_running"
+                    else "未运行，请点击「唤起 BOSS」"
+                ),
+            },
+            {
+                "key": "boss_login",
+                "label": "BOSS 工作台登录状态",
+                "status": "pass" if state_name == "workbench_ready" else ("warn" if state_name in ("login_page", "tray_hidden") else "fail"),
+                "detail": self._boss_state_summary(state_name),
+            },
+            {
+                "key": "uia3",
+                "label": "Win32 UIA3 文档读取",
+                "status": "pass" if (doc_count > 0 and not report.get("msaa_proxy_detected")) else "warn",
+                "detail": (
+                    f"已挂载 {doc_count} 个网页文档节点"
+                    if doc_count > 0
+                    else "暂未读取到工作台文档（进入推荐/消息页后自动就绪）"
+                ),
+            },
+        ]
+        shot = report.get("screenshot_check")
+        if isinstance(shot, dict):
+            items.append(
+                {
+                    "key": "screenshot",
+                    "label": "PrintWindow 画面捕获",
+                    "status": "pass" if shot.get("ok") else "warn",
+                    "detail": "窗口渲染帧正常" if shot.get("ok") else f"捕获异常：{shot.get('reason', 'unknown')}",
+                }
+            )
+        cfg_view = self._format_config_response(self.provider.get_settings())
+        items.append(
+            {
+                "key": "config",
+                "label": "AI 复盘与云端 RAG 凭据",
+                "status": "pass" if cfg_view["configured"] else "warn",
+                "detail": (
+                    f"已通过 DPAPI 加密配置（模型 {cfg_view['llm']['model'] or '未命名'}）"
+                    if cfg_view["configured"]
+                    else "尚未配置 API Key，请前往「设置」页填写"
+                ),
+            }
+        )
+        active_alert = report.get("active_alert")
+        if isinstance(active_alert, dict):
+            items.append(
+                {
+                    "key": "anomaly",
+                    "label": "页面异常 / 人机验证",
+                    "status": "fail",
+                    "detail": str(active_alert.get("title") or active_alert.get("code") or "存在未解除异常"),
+                }
+            )
+        return items
+
     def _rpc_system_self_check(self, params: dict[str, Any]) -> dict[str, Any]:
         include_screenshot = bool(params.get("include_screenshot", True))
-        report = self.boss.self_check(include_screenshot=include_screenshot)
+        report = dict(self.boss.self_check(include_screenshot=include_screenshot))
         anomaly_check = self.anomaly_monitor.clear_if_resolved(
             run_id=self._active_run_id,
             check_screenshot=False,
@@ -379,6 +554,9 @@ class SidecarServer:
                 report["blocking_issues"].append(code_tag)
             report["healthy"] = False
         report["active_alert"] = active_alert
+        report["ok"] = bool(report.get("healthy"))
+        report["checked_at"] = time.strftime("%H:%M:%S")
+        report["items"] = self._build_self_check_items(report)
         self.emit_event("event.boss_window", {"state": report["state"], "window": report.get("window")})
         if report["blocking_issues"] and active_alert is None:
             self.emit_health_alert(
@@ -408,25 +586,151 @@ class SidecarServer:
 
     # ------------------------------------------------------------------ RPC: config.*
 
+    @staticmethod
+    def _format_config_response(raw: dict[str, Any]) -> dict[str, Any]:
+        """Return unified config payload containing both legacy fields and React `AppConfigResult`."""
+        st = dict(raw.get("settings") or {})
+        sec = dict(raw.get("secrets") or {})
+        preset = str(st.get("llm_preset") or "deepseek").strip().lower()
+        if preset not in ("deepseek", "openai", "custom"):
+            preset = "custom"
+        llm_set = bool(sec.get("llm_api_key_configured"))
+        rag_set = bool(sec.get("rag_api_key_configured"))
+        result = dict(raw)
+        result["configured"] = bool(llm_set or rag_set)
+        result["llm"] = {
+            "provider_preset": preset,
+            "base_url": str(st.get("llm_base_url") or ""),
+            "model": str(st.get("llm_model") or ""),
+            "api_key_masked": str(sec.get("llm_api_key_masked") or ""),
+            "api_key_set": llm_set,
+        }
+        result["rag"] = {
+            "base_url": str(sec.get("rag_base_url_masked") or ""),
+            "username": str(sec.get("rag_username_masked") or ""),
+            "api_key_masked": str(sec.get("rag_api_key_masked") or ""),
+            "api_key_set": rag_set,
+        }
+        result["behavior"] = {
+            "human_mouse_trajectory": bool(st.get("mouse_trajectory_enabled", False)),
+            "user_input_avoidance": bool(st.get("input_avoidance_enabled", True)),
+            "auto_start_tray": bool(st.get("auto_start_tray", False)),
+        }
+        return result
+
     def _rpc_config_get(self, _params: dict[str, Any]) -> dict[str, Any]:
-        return self.provider.get_settings()
+        return self._format_config_response(self.provider.get_settings())
 
     def _rpc_config_save(self, params: dict[str, Any]) -> dict[str, Any]:
-        settings_patch = params.get("settings")
-        secrets_patch = params.get("secrets")
-        if settings_patch is None and secrets_patch is None:
-            # Allow flat payload convenience
-            settings_patch = params
+        has_nested_ui = any(k in params for k in ("llm", "rag", "behavior"))
+        if has_nested_ui:
+            current_masked = (self.provider.get_settings().get("secrets") or {})
+            settings_patch: dict[str, Any] = dict(params.get("settings") or {})
+            secrets_patch: dict[str, Any] = dict(params.get("secrets") or {})
+
+            llm_obj = params.get("llm")
+            if isinstance(llm_obj, dict):
+                if "provider_preset" in llm_obj and llm_obj["provider_preset"] is not None:
+                    settings_patch["llm_preset"] = str(llm_obj["provider_preset"]).strip()
+                if "base_url" in llm_obj and llm_obj["base_url"] is not None:
+                    settings_patch["llm_base_url"] = str(llm_obj["base_url"]).strip()
+                if "model" in llm_obj and llm_obj["model"] is not None:
+                    settings_patch["llm_model"] = str(llm_obj["model"]).strip()
+                raw_llm_key = str(llm_obj.get("api_key") or "").strip()
+                if raw_llm_key and "****" not in raw_llm_key:
+                    secrets_patch["llm_api_key"] = raw_llm_key
+
+            rag_obj = params.get("rag")
+            if isinstance(rag_obj, dict):
+                raw_rag_url = str(rag_obj.get("base_url") or "").strip()
+                if (
+                    raw_rag_url
+                    and "***" not in raw_rag_url
+                    and raw_rag_url != str(current_masked.get("rag_base_url_masked") or "")
+                ):
+                    secrets_patch["rag_base_url"] = raw_rag_url
+                raw_rag_user = str(rag_obj.get("username") or "").strip()
+                if (
+                    raw_rag_user
+                    and "****" not in raw_rag_user
+                    and raw_rag_user != str(current_masked.get("rag_username_masked") or "")
+                ):
+                    secrets_patch["rag_username"] = raw_rag_user
+                raw_rag_key = str(rag_obj.get("api_key") or "").strip()
+                if raw_rag_key and "****" not in raw_rag_key:
+                    secrets_patch["rag_api_key"] = raw_rag_key
+
+            behavior_obj = params.get("behavior")
+            if isinstance(behavior_obj, dict):
+                if "human_mouse_trajectory" in behavior_obj:
+                    settings_patch["mouse_trajectory_enabled"] = bool(behavior_obj["human_mouse_trajectory"])
+                if "user_input_avoidance" in behavior_obj:
+                    settings_patch["input_avoidance_enabled"] = bool(behavior_obj["user_input_avoidance"])
+                if "auto_start_tray" in behavior_obj:
+                    settings_patch["auto_start_tray"] = bool(behavior_obj["auto_start_tray"])
+        else:
+            settings_patch = params.get("settings")
+            secrets_patch = params.get("secrets")
+            if settings_patch is None and secrets_patch is None:
+                # Allow flat payload convenience
+                settings_patch = params
         updated = self.provider.save_settings(settings_patch=settings_patch, secrets_patch=secrets_patch)
         self.log("info", "config", "settings_saved")
-        return updated
+        return self._format_config_response(updated)
+
+    def _import_rag_json_content(self, json_content: str) -> dict[str, Any]:
+        record = json.loads(json_content)
+        if not isinstance(record, dict):
+            raise ValueError("rag_config_invalid_json_object")
+        token = str(
+            record.get("rag_api_key") or record.get("token") or record.get("api_key") or ""
+        ).strip()
+        base_url = str(
+            record.get("rag_base_url") or record.get("cloud_url") or record.get("base_url") or ""
+        ).strip()
+        username = str(
+            record.get("rag_username") or record.get("cloud_username") or record.get("username") or ""
+        ).strip()
+        console_url = str(
+            record.get("rag_console_url") or record.get("cloud_console_url") or record.get("console_url") or ""
+        ).strip()
+        patch: dict[str, str] = {}
+        if token:
+            if not token.startswith("rag_") or len(token) < 16:
+                raise ValueError("invalid_rag_api_key")
+            patch["rag_api_key"] = token
+        if base_url:
+            patch["rag_base_url"] = secrets_dpapi.validate_https_url(base_url)
+        if username:
+            patch["rag_username"] = username
+        if console_url:
+            patch["rag_console_url"] = secrets_dpapi.validate_https_url(console_url)
+        if not patch:
+            raise ValueError("rag_config_contains_no_supported_fields")
+        updated = self.provider.save_settings(secrets_patch=patch)
+        return {
+            "imported_fields": sorted(patch.keys()),
+            "source_deleted": False,
+            "plaintext_copied": False,
+            "secrets": updated.get("secrets") or {},
+        }
 
     def _rpc_config_import_rag_file(self, params: dict[str, Any]) -> dict[str, Any]:
-        path = params.get("path")
-        if not path:
-            raise ValueError("path_required")
+        path = params.get("path") or params.get("file_path")
+        json_content = params.get("json_content")
         delete_source = bool(params.get("delete_source", False))
-        result = self.provider.import_rag_file(path, delete_source=delete_source)
+        if path and Path(str(path)).expanduser().is_file():
+            result = dict(self.provider.import_rag_file(path, delete_source=delete_source))
+        elif isinstance(json_content, str) and json_content.strip():
+            result = self._import_rag_json_content(json_content)
+        elif path:
+            result = dict(self.provider.import_rag_file(path, delete_source=delete_source))
+        else:
+            raise ValueError("path_required")
+        cfg = self._format_config_response(self.provider.get_settings())
+        result["ok"] = True
+        result["message"] = f"已导入 {len(result['imported_fields'])} 项云端 RAG 凭据并经 DPAPI 加密保存"
+        result["config"] = cfg
         self.log("info", "config", "rag_file_imported", fields=result["imported_fields"])
         return result
 
@@ -440,14 +744,31 @@ class SidecarServer:
 
     def _rpc_config_test_llm(self, _params: dict[str, Any]) -> dict[str, Any]:
         client = self._build_llm_client()
-        result = client.test_connection()
+        result = dict(client.test_connection())
+        result.setdefault("latency_ms", 0.0)
+        if not result.get("message"):
+            if result.get("ok"):
+                result["message"] = f"复盘模型连通正常（{result.get('model') or 'LLM'}）"
+            else:
+                err = str(result.get("error") or "unknown_error")
+                result["message"] = (
+                    "请先填写并保存复盘模型 API Key"
+                    if err == "llm_api_key_missing"
+                    else f"复盘模型连通失败：{err}"
+                )
         self.log("info" if result.get("ok") else "warning", "llm", f"test_llm ok={result.get('ok')}")
         return result
 
     def _rpc_config_test_rag(self, _params: dict[str, Any]) -> dict[str, Any]:
         secrets_map = self.provider.get_runtime_secrets()
         if self._rag_tester is not None:
-            return self._rag_tester(secrets_map)
+            result = dict(self._rag_tester(secrets_map))
+            result.setdefault("latency_ms", 0.0)
+            result.setdefault(
+                "message",
+                "云端 RAG 知识库连通正常" if result.get("ok") else f"云端 RAG 连通失败：{result.get('error', '未配置')}",
+            )
+            return result
         base_url = secrets_map.get("rag_base_url", "")
         api_key = secrets_map.get("rag_api_key", "")
         username = secrets_map.get("rag_username", "")
@@ -455,6 +776,8 @@ class SidecarServer:
             return {
                 "ok": False,
                 "error": "rag_credentials_incomplete",
+                "latency_ms": 0.0,
+                "message": "请先完整配置云端 RAG 服务地址、账号标识与访问密钥",
                 "configured": {
                     "rag_base_url": bool(base_url),
                     "rag_api_key": bool(api_key),
@@ -479,6 +802,7 @@ class SidecarServer:
             return {
                 "ok": True,
                 "latency_ms": round((time.perf_counter() - started) * 1000, 1),
+                "message": "云端 RAG 知识库连通正常",
                 "health": health,
             }
         except Exception as exc:
@@ -486,25 +810,121 @@ class SidecarServer:
                 "ok": False,
                 "error": str(exc),
                 "latency_ms": round((time.perf_counter() - started) * 1000, 1),
+                "message": f"云端 RAG 连通失败：{exc}",
             }
 
     # ------------------------------------------------------------------ RPC: jobs.*
 
+    @staticmethod
+    def _file_updated_at(profile_path: str) -> str:
+        try:
+            mtime = Path(profile_path).stat().st_mtime
+            return time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime))
+        except OSError:
+            return ""
+
+    @staticmethod
+    def _extract_ui_switches(sw: dict[str, Any]) -> dict[str, Any]:
+        mode = "triple" if sw.get("greeting_mode") == "triple" or sw.get("triple_greeting") else "single"
+        ai_enabled = (
+            bool(sw["ai_review_enabled"])
+            if "ai_review_enabled" in sw
+            else bool(sw.get("overall_review", True) or sw.get("ai_total_review", False))
+        )
+        colleague_days = int(sw.get("colleague_days", sw.get("coworker_days", 7)) or 0)
+        if "rest_interval_minutes" in sw:
+            rest_minutes = max(1, int(sw["rest_interval_minutes"] or 1))
+        else:
+            rest_sec = float(sw.get("rest_seconds", 30) or 30)
+            rest_minutes = max(1, int(round(rest_sec / 60.0)))
+        return {
+            "greeting_mode": mode,
+            "ai_review_enabled": ai_enabled,
+            "colleague_days": colleague_days,
+            "rest_interval_minutes": rest_minutes,
+        }
+
+    def _enrich_job_entry(self, item: dict[str, Any], switches: dict[str, Any] | None = None) -> dict[str, Any]:
+        entry = dict(item)
+        raw_sw = dict(switches if switches is not None else (entry.get("switches") or {}))
+        ui_sw = self._extract_ui_switches(raw_sw)
+        merged_sw = {**raw_sw, **ui_sw}
+        profile_str = str(entry.get("profile") or entry.get("file_path") or "")
+        entry["id"] = str(entry.get("project_id") or entry.get("id") or profile_str)
+        entry["title"] = str(entry.get("position") or entry.get("title") or entry.get("display_name") or entry["id"])
+        entry["company"] = str(entry.get("company") or "")
+        entry["file_path"] = profile_str
+        entry["updated_at"] = str(entry.get("updated_at") or self._file_updated_at(profile_str))
+        entry["switches"] = merged_sw
+        if "markdown" in entry and "markdown_preview" not in entry:
+            entry["markdown_preview"] = str(entry["markdown"])
+        return entry
+
+    def _to_desktop_job_summary(self, item: dict[str, Any]) -> dict[str, Any]:
+        enriched = self._enrich_job_entry(item)
+        return {
+            "id": enriched["id"],
+            "company": enriched["company"],
+            "title": enriched["title"],
+            "file_path": enriched["file_path"],
+            "updated_at": enriched["updated_at"],
+            "switches": self._extract_ui_switches(enriched["switches"]),
+        }
+
+    @staticmethod
+    def _normalize_switches_patch(switches: dict[str, Any]) -> dict[str, Any]:
+        normalized: dict[str, Any] = {}
+        for key, value in switches.items():
+            if key == "ai_review_enabled":
+                if "overall_review" not in switches:
+                    normalized["overall_review"] = bool(value)
+            elif key == "colleague_days":
+                if "coworker_days" not in switches:
+                    normalized["coworker_days"] = int(value)
+            elif key == "rest_interval_minutes":
+                if "rest_seconds" not in switches:
+                    normalized["rest_seconds"] = max(1, int(round(float(value) * 60)))
+            else:
+                normalized[key] = value
+        return normalized
+
     def _rpc_jobs_list(self, _params: dict[str, Any]) -> dict[str, Any]:
-        return self.provider.list_jobs()
+        listing = dict(self.provider.list_jobs())
+        switches_by_key: dict[str, dict[str, Any]] = {}
+        enriched_companies: list[dict[str, Any]] = []
+        for comp in (listing.get("companies") or []):
+            positions = []
+            for pos in (comp.get("positions") or []):
+                enriched = self._enrich_job_entry(pos)
+                positions.append(enriched)
+                if enriched.get("project_id"):
+                    switches_by_key[str(enriched["project_id"])] = enriched["switches"]
+                if enriched.get("profile"):
+                    switches_by_key[str(enriched["profile"])] = enriched["switches"]
+            enriched_companies.append(dict(comp, positions=positions))
+
+        enriched_jobs = []
+        for job in (listing.get("jobs") or []):
+            sw = switches_by_key.get(str(job.get("project_id") or "")) or switches_by_key.get(str(job.get("profile") or ""))
+            enriched_jobs.append(self._enrich_job_entry(job, switches=sw))
+
+        listing["companies"] = enriched_companies
+        listing["jobs"] = enriched_jobs
+        return listing
 
     def _rpc_jobs_get(self, params: dict[str, Any]) -> dict[str, Any]:
-        ref = params.get("job_id") or params.get("profile") or params.get("ref")
+        ref = params.get("job_id") or params.get("id") or params.get("profile") or params.get("ref")
         if not ref:
             raise ValueError("job_id_or_profile_required")
-        return self.provider.get_job(str(ref))
+        return self._enrich_job_entry(self.provider.get_job(str(ref)))
 
     def _rpc_jobs_update_switches(self, params: dict[str, Any]) -> dict[str, Any]:
-        ref = params.get("job_id") or params.get("profile") or params.get("ref")
+        ref = params.get("job_id") or params.get("id") or params.get("profile") or params.get("ref")
         switches = params.get("switches")
         if not ref or not isinstance(switches, dict):
             raise ValueError("job_ref_and_switches_required")
-        updated = self.provider.update_job_switches(str(ref), switches)
+        normalized = self._normalize_switches_patch(switches)
+        updated = self._enrich_job_entry(self.provider.update_job_switches(str(ref), normalized))
         self.log("info", "jobs", f"updated_switches job={updated['project_id']}")
         return updated
 
@@ -513,9 +933,24 @@ class SidecarServer:
     def _open_ledger(self):
         return ledger.connect(self.db_path)
 
+    @staticmethod
+    def _phase_label(control: str, pause_reason: str | None) -> str:
+        if control == "running":
+            return "托管运行中"
+        if control == "paused":
+            if pause_reason == "human_verification_required":
+                return "人机验证暂停（等待人工完成）"
+            return f"已暂停（{pause_reason}）" if pause_reason else "已暂停"
+        if control == "stopped":
+            return "已安全终止"
+        if control == "error":
+            return "运行异常"
+        return "待机中"
+
     def _run_summary(self, db: Any, run_id: str) -> dict[str, Any]:
         row = ledger.run_row(db, run_id)
         control = ledger.control_state(db, run_id)
+        pause_reason = ledger.pause_reason(db, run_id)
         sent = db.execute(
             "SELECT count(*) FROM candidates WHERE run_id=? AND status='sent'", (run_id,)
         ).fetchone()[0]
@@ -528,19 +963,35 @@ class SidecarServer:
         review = db.execute(
             "SELECT count(*) FROM candidates WHERE run_id=? AND status='review'", (run_id,)
         ).fetchone()[0]
+        ui_phase = "idle" if control == "stopped" else (control if control in ("idle", "running", "paused", "stopping", "error") else "idle")
+        target_val = int(row["target"])
+        profile_path = row["profile_path"]
+        active_job_id = self._active_job_id or (str(profile_path) if profile_path else None)
+        active_job_title = self._active_job_title or (Path(str(profile_path)).stem if profile_path else None)
         return {
             "run_id": run_id,
             "state": control,
-            "pause_reason": ledger.pause_reason(db, run_id),
+            "phase": ui_phase,
+            "active_job_id": active_job_id,
+            "active_job_title": active_job_title,
+            "pause_reason": pause_reason,
             "active_alert": self.anomaly_monitor.active_alert_dict(),
-            "target": int(row["target"]),
+            "target": target_val,
+            "target_count": target_val,
+            "completed_count": int(sent),
+            "current_step": self._phase_label(control, pause_reason),
+            "on_secondary_display": self._display_side == "secondary",
             "max_views": int(row["max_views"]) if "max_views" in row.keys() and row["max_views"] is not None else 300,
             "min_score": int(row["min_score"]),
-            "profile_path": row["profile_path"],
+            "profile_path": profile_path,
             "started_at": row["started_at"],
             "stop_reason": row["stop_reason"] if "stop_reason" in row.keys() else None,
             "stats": {
+                "judged": int(viewed),
                 "viewed": int(viewed),
+                "greeted": int(sent),
+                "replied": 0,
+                "takeover": int(review),
                 "sent": int(sent),
                 "skipped": int(skipped),
                 "review": int(review),
@@ -548,17 +999,36 @@ class SidecarServer:
             "display": self._display_side,
         }
 
+    def _idle_run_status(self) -> dict[str, Any]:
+        return {
+            "run_id": None,
+            "state": "idle",
+            "phase": "idle",
+            "active_job_id": self._active_job_id,
+            "active_job_title": self._active_job_title,
+            "target_count": 25,
+            "completed_count": 0,
+            "current_step": "待机中",
+            "on_secondary_display": self._display_side == "secondary",
+            "pause_reason": None,
+            "active_alert": self.anomaly_monitor.active_alert_dict(),
+            "stats": {
+                "judged": 0,
+                "viewed": 0,
+                "greeted": 0,
+                "replied": 0,
+                "takeover": 0,
+                "sent": 0,
+                "skipped": 0,
+                "review": 0,
+            },
+            "display": self._display_side,
+        }
+
     def _rpc_run_status(self, params: dict[str, Any]) -> dict[str, Any]:
         run_id = params.get("run_id") or self._active_run_id
         if not run_id:
-            return {
-                "run_id": None,
-                "state": "idle",
-                "pause_reason": None,
-                "active_alert": self.anomaly_monitor.active_alert_dict(),
-                "stats": {"viewed": 0, "sent": 0, "skipped": 0, "review": 0},
-                "display": self._display_side,
-            }
+            return self._idle_run_status()
         with contextlib.closing(self._open_ledger()) as db:
             return self._run_summary(db, str(run_id))
 
@@ -567,7 +1037,7 @@ class SidecarServer:
         if not ref:
             raise ValueError("job_id_or_profile_required")
         job = self.provider.get_job(str(ref))
-        target = int(params.get("target") or 150)
+        target = int(params.get("target") or params.get("target_count") or 150)
         max_views = int(params.get("max_views") or max(300, target))
         min_score = int(params.get("min_score") or 70)
         with contextlib.closing(self._open_ledger()) as db:
@@ -598,6 +1068,8 @@ class SidecarServer:
                 )
             run_id = created["run_id"]
             self._active_run_id = run_id
+            self._active_job_id = str(job.get("project_id") or ref)
+            self._active_job_title = str(job.get("position") or job.get("display_name") or ref)
             summary = self._run_summary(db, run_id)
         self.emit_event("event.run_state", summary)
         self.log("info", "run", f"run_started run_id={run_id}")
@@ -649,19 +1121,23 @@ class SidecarServer:
         run_id = params.get("run_id") or self._active_run_id
         if self._display_switcher is not None:
             with contextlib.closing(self._open_ledger()) as db:
-                result = self._display_switcher(db, str(run_id or ""))
-            self._display_side = "secondary" if result.get("display") == "副屏" else "primary"
+                result = dict(self._display_switcher(db, str(run_id or "")))
+                self._display_side = "secondary" if result.get("display") == "副屏" else "primary"
+                status_snapshot = self._run_summary(db, str(run_id)) if run_id else self._idle_run_status()
+            merged = {**status_snapshot, **result, "on_secondary_display": self._display_side == "secondary"}
             self.emit_event("event.boss_window", {"display_switch": result})
-            return result
+            return merged
         if not run_id:
             raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "no_active_run")
         import display_switch
 
         with contextlib.closing(self._open_ledger()) as db:
-            result = display_switch.toggle(db, str(run_id))
-        self._display_side = "secondary" if result.get("display") == "副屏" else "primary"
+            result = dict(display_switch.toggle(db, str(run_id)))
+            self._display_side = "secondary" if result.get("display") == "副屏" else "primary"
+            status_snapshot = self._run_summary(db, str(run_id))
+        merged = {**status_snapshot, **result, "on_secondary_display": self._display_side == "secondary"}
         self.emit_event("event.boss_window", {"display_switch": result})
-        return result
+        return merged
 
     # ------------------------------------------------------------------ RPC: reply.*
 
@@ -669,6 +1145,70 @@ class SidecarServer:
         import preferences
 
         return preferences.Preferences(root=self.reply_prefs_root)
+
+    @staticmethod
+    def _flatten_reply_mappings(raw: dict[str, Any]) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        if isinstance(raw.get("records"), list):
+            account_name = str(raw.get("account") or "default")
+            records_iter = [(account_name, raw["records"])]
+        else:
+            accounts = raw.get("accounts") or {}
+            records_iter = [
+                (str(acc), list((entry or {}).get("records") or []))
+                for acc, entry in accounts.items()
+                if isinstance(entry, dict)
+            ]
+        for acc, rec_list in records_iter:
+            for rec in rec_list:
+                if not isinstance(rec, dict):
+                    continue
+                rows.append(
+                    {
+                        "boss_job_name": str(rec.get("boss_title") or rec.get("boss_key") or ""),
+                        "config_job_id": str(rec.get("greeting_position") or ""),
+                        "reply_enabled": bool(rec.get("enabled", False)),
+                        "pending_count": int(rec.get("pending_count", 0) or 0),
+                        "account": acc,
+                        "boss_key": str(rec.get("boss_key") or ""),
+                    }
+                )
+        return rows
+
+    @staticmethod
+    def _flatten_takeovers(raw: dict[str, Any]) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        seen_conv: set[str] = set()
+        for idx, row in enumerate(raw.get("handoffs") or []):
+            if not isinstance(row, dict):
+                continue
+            conv = str(row.get("conversation") or "")
+            seen_conv.add(conv)
+            items.append(
+                {
+                    "id": f"handoff-{idx}-{conv or idx}",
+                    "candidate_alias": llm_client.redact_pii(conv or "候选人"),
+                    "job_title": str(row.get("source") or "待确认岗位"),
+                    "reason": llm_client.redact_pii(str(row.get("reason") or row.get("question") or "需人工介入")),
+                    "created_at": str(row.get("updated") or row.get("created") or ""),
+                }
+            )
+        for idx, row in enumerate(raw.get("manual_conversations") or []):
+            if not isinstance(row, dict):
+                continue
+            cid = str(row.get("id") or "")
+            if cid and cid in seen_conv:
+                continue
+            items.append(
+                {
+                    "id": f"manual-{cid or idx}",
+                    "candidate_alias": llm_client.redact_pii(cid or "候选人"),
+                    "job_title": str(row.get("job") or "未知岗位"),
+                    "reason": llm_client.redact_pii(str(row.get("reason") or "已转人工接管")),
+                    "created_at": "",
+                }
+            )
+        return items
 
     def _rpc_reply_mappings_get(self, params: dict[str, Any]) -> dict[str, Any]:
         prefs = self._open_reply_preferences()
@@ -688,11 +1228,53 @@ class SidecarServer:
         }
 
     def _rpc_reply_mappings_save(self, params: dict[str, Any]) -> dict[str, Any]:
+        prefs = self._open_reply_preferences()
+        mappings = params.get("mappings")
+        if isinstance(mappings, list) and "records" not in params:
+            accounts = prefs.data.get("accounts") or {}
+            default_account = str(params.get("account") or next(iter(accounts.keys()), "default")).strip() or "default"
+            saved_count = 0
+            for row in mappings:
+                if not isinstance(row, dict):
+                    continue
+                boss_title = str(row.get("boss_job_name") or "").strip()
+                if not boss_title:
+                    continue
+                acc = str(row.get("account") or default_account).strip() or default_account
+                boss_key = str(row.get("boss_key") or f"title:{boss_title}").strip()
+                existing = prefs.get(acc, {"key": boss_key, "title": boss_title})
+                prefs.update(
+                    acc,
+                    {"key": boss_key, "title": boss_title},
+                    cloud_company=str(existing.get("cloud_company") or ""),
+                    cloud_position=str(existing.get("cloud_position") or ""),
+                    enabled=bool(row.get("reply_enabled", False)),
+                    confirmed=True,
+                    boss_company=str(existing.get("boss_company") or ""),
+                    auto_filled=bool(existing.get("auto_filled", False)),
+                    greeting_position=str(row.get("config_job_id") or ""),
+                )
+                saved_count += 1
+            result = self._rpc_reply_mappings_get({})
+            result["saved_count"] = saved_count
+            self.emit_event(
+                "event.reply_queue",
+                {
+                    "event": "mappings_updated",
+                    "account": default_account,
+                    "count": saved_count,
+                    "pending_count": 0,
+                    "silence_remaining_sec": 0,
+                    "silence_total_sec": 30,
+                    "active_candidate_label": None,
+                },
+            )
+            return result
+
         account = str(params.get("account") or "").strip()
         records = params.get("records")
         if not account or not isinstance(records, list):
             raise ValueError("account_and_records_required")
-        prefs = self._open_reply_preferences()
         saved_count = 0
         for rec in records:
             if not isinstance(rec, dict) or not rec.get("boss_key") or not rec.get("boss_title"):
@@ -715,7 +1297,18 @@ class SidecarServer:
                 prefs.set_company_alias(account, boss_comp, cloud_comp)
         result = self._rpc_reply_mappings_get({"account": account})
         result["saved_count"] = saved_count
-        self.emit_event("event.reply_queue", {"event": "mappings_updated", "account": account, "count": saved_count})
+        self.emit_event(
+            "event.reply_queue",
+            {
+                "event": "mappings_updated",
+                "account": account,
+                "count": saved_count,
+                "pending_count": 0,
+                "silence_remaining_sec": 0,
+                "silence_total_sec": 30,
+                "active_candidate_label": None,
+            },
+        )
         return result
 
     def _rpc_reply_takeovers_list(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -769,6 +1362,12 @@ class SidecarServer:
         self_check = self.boss.self_check(include_screenshot=False)
         logs = self._rpc_logs_recent({"limit": 200})["items"]
         run_status = self._rpc_run_status({})
+        secrets_summary = settings_sanitized.get("secrets") or {}
+        redacted_items = sum(
+            1
+            for k, v in secrets_summary.items()
+            if k.endswith("_configured") and bool(v)
+        )
         manifest = {
             "exported_at": time.time(),
             "engine": _load_version(),
@@ -785,7 +1384,13 @@ class SidecarServer:
             zf.writestr("health_alerts.json", json.dumps(self._health_alerts, ensure_ascii=False, indent=2))
 
         self.log("info", "diagnostics", f"exported path={dest.name}")
-        return {"ok": True, "path": str(dest), "sanitized": True}
+        return {
+            "ok": True,
+            "path": str(dest),
+            "output_path": str(dest),
+            "sanitized": True,
+            "redacted_items": redacted_items,
+        }
 
 
 def serve_named_pipe(pipe_name: str, server: SidecarServer, *, stop_event: threading.Event | None = None) -> None:
@@ -808,14 +1413,38 @@ def serve_named_pipe(pipe_name: str, server: SidecarServer, *, stop_event: threa
         t.start()
 
 
+def run_named_pipe_client(pipe_name: str, server: SidecarServer, *, timeout_sec: float = 10.0) -> None:
+    """Connect as a Windows Named Pipe client to the Rust host pipe and serve until EOF."""
+    conn = protocol.connect_named_pipe_client(pipe_name, timeout_sec=timeout_sec)
+    server.serve_connection(conn)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Boss Hosting Desktop Python Sidecar Server")
     parser.add_argument("--pipe", required=True, help=r"Named pipe path (\\.\pipe\BossHostingDesktop_<pid>_<nonce>)")
+    parser.add_argument(
+        "--mode",
+        choices=("client", "server"),
+        default="client",
+        help="Named pipe transport role: 'client' (default, connects to Rust host) or 'server' (legacy listener)",
+    )
+    parser.add_argument(
+        "--connect-timeout",
+        type=float,
+        default=10.0,
+        help="Seconds to wait when connecting to the host Named Pipe in client mode",
+    )
     args = parser.parse_args()
     token = protocol.read_bearer_token_from_stdin()
-    server = SidecarServer(bearer_token=token, auto_start_monitor=True)
+    server = SidecarServer(bearer_token=token, auto_start_monitor=False)
     try:
-        serve_named_pipe(args.pipe, server)
+        if args.mode == "server":
+            server.start_anomaly_monitor()
+            serve_named_pipe(args.pipe, server)
+        else:
+            conn = protocol.connect_named_pipe_client(args.pipe, timeout_sec=args.connect_timeout)
+            server.start_anomaly_monitor()
+            server.serve_connection(conn)
     finally:
         server.stop_anomaly_monitor()
 

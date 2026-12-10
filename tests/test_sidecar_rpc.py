@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -140,8 +141,14 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
 
         tok = protocol.generate_bearer_token()
         self.assertEqual(protocol.read_bearer_token_from_stdin(io.StringIO(tok + "\n")), tok)
+        rust_bootstrap = json.dumps({"token": tok, "pipe": pipe}) + "\n"
+        self.assertEqual(protocol.read_bearer_token_from_stdin(io.StringIO(rust_bootstrap)), tok)
         with self.assertRaises(ValueError):
             protocol.read_bearer_token_from_stdin(io.StringIO("too-short\n"))
+        with self.assertRaises(ValueError):
+            protocol.read_bearer_token_from_stdin(io.StringIO('{"token": "bad"}\n'))
+        with self.assertRaises(ValueError):
+            protocol.read_bearer_token_from_stdin(io.StringIO("{not-json\n"))
 
         if os.name == "nt":
             sddl = protocol.build_current_user_sddl()
@@ -443,6 +450,360 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
 
         cli.close()
         t.join(timeout=2)
+
+    def test_desktop_wire_ipc_contract_alignment(self):
+        """Verify all React `apps/desktop/src/types/ipc.ts` contracts when client='boss-hosting-desktop'."""
+        cli, t = self._connect_pair()
+        all_events: list[dict] = []
+
+        # Rust sidecar.rs exact auth.hello frame
+        res, _ = _rpc_call(
+            cli,
+            "auth.hello",
+            {"token": self.token, "client": "boss-hosting-desktop", "protocol": "2.0"},
+            req_id=1,
+        )
+        self.assertTrue(res["result"]["authenticated"])
+        self.assertEqual(res["result"]["protocol_version"], "2.0")
+
+        # system.health
+        res, _ = _rpc_call(cli, "system.health", {}, req_id=2)
+        h = res["result"]
+        self.assertTrue(h["ok"])
+        self.assertIn("sidecar_version", h)
+        self.assertTrue(h["boss_running"])
+        self.assertTrue(h["boss_visible"])
+        self.assertTrue(h["boss_logged_in"])
+        self.assertIsInstance(h["summary"], str)
+
+        # system.self_check
+        res, ev = _rpc_call(cli, "system.self_check", {}, req_id=3)
+        all_events.extend(ev)
+        sc = res["result"]
+        self.assertTrue(sc["ok"])
+        self.assertIsInstance(sc["checked_at"], str)
+        self.assertIsInstance(sc["items"], list)
+        self.assertGreaterEqual(len(sc["items"]), 3)
+        for item in sc["items"]:
+            self.assertIn(item["status"], ("pass", "warn", "fail"))
+            self.assertIn("key", item)
+            self.assertIn("label", item)
+            self.assertIn("detail", item)
+
+        # config.get initial -> configured=False with nested llm/rag/behavior
+        res, _ = _rpc_call(cli, "config.get", {}, req_id=4)
+        cfg0 = res["result"]
+        self.assertFalse(cfg0["configured"])
+        self.assertEqual(cfg0["llm"]["provider_preset"], "deepseek")
+        self.assertFalse(cfg0["llm"]["api_key_set"])
+        self.assertFalse(cfg0["rag"]["api_key_set"])
+        self.assertIn("human_mouse_trajectory", cfg0["behavior"])
+
+        # config.save with nested React AppConfigSavePayload -> routes secrets to DPAPI only
+        fake_sk = "sk" + "-desktop-ui-test-9876543210abcd"
+        fake_rag = "rag" + "_desktop_ui_test_9876543210efgh"
+        res, ev = _rpc_call(
+            cli,
+            "config.save",
+            {
+                "llm": {
+                    "provider_preset": "deepseek",
+                    "base_url": "https://api.deepseek.com/v1",
+                    "model": "deepseek-chat",
+                    "api_key": fake_sk,
+                },
+                "rag": {
+                    "base_url": "https://kb.example.test/rag",
+                    "username": "hr_demo",
+                    "api_key": fake_rag,
+                },
+                "behavior": {
+                    "human_mouse_trajectory": True,
+                    "user_input_avoidance": True,
+                    "auto_start_tray": True,
+                },
+            },
+            req_id=5,
+        )
+        all_events.extend(ev)
+        cfg1 = res["result"]
+        self.assertTrue(cfg1["configured"])
+        self.assertTrue(cfg1["llm"]["api_key_set"])
+        self.assertEqual(cfg1["llm"]["api_key_masked"], "sk-****abcd")
+        self.assertTrue(cfg1["rag"]["api_key_set"])
+        self.assertTrue(cfg1["behavior"]["human_mouse_trajectory"])
+        self.assertTrue(cfg1["behavior"]["auto_start_tray"])
+        self.assertNotIn(fake_sk, json.dumps(cfg1))
+        self.assertNotIn(fake_rag, json.dumps(cfg1))
+        raw_settings = (self.state / "settings.json").read_text(encoding="utf-8")
+        self.assertNotIn(fake_sk, raw_settings)
+        self.assertNotIn(fake_rag, raw_settings)
+
+        # Saving again with masked RAG url/username echoed back from SettingsTab must not fail or overwrite
+        res, _ = _rpc_call(
+            cli,
+            "config.save",
+            {
+                "llm": {"provider_preset": "deepseek", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat"},
+                "rag": {"base_url": cfg1["rag"]["base_url"], "username": cfg1["rag"]["username"]},
+                "behavior": {"human_mouse_trajectory": False, "user_input_avoidance": True, "auto_start_tray": False},
+            },
+            req_id=6,
+        )
+        self.assertTrue(res["result"]["rag"]["api_key_set"])
+        self.assertEqual(self.provider.get_runtime_secrets()["rag_base_url"], "https://kb.example.test/rag/")
+        self.assertEqual(self.provider.get_runtime_secrets()["rag_username"], "hr_demo")
+
+        # config.import_rag_file with browser file_path + json_content
+        res, _ = _rpc_call(
+            cli,
+            "config.import_rag_file",
+            {
+                "file_path": "rag-config.json",
+                "json_content": json.dumps({"token": fake_rag, "base_url": "https://kb.example.test/v2", "username": "hr2"}),
+            },
+            req_id=7,
+        )
+        self.assertTrue(res["result"]["ok"])
+        self.assertIn("message", res["result"])
+        self.assertTrue(res["result"]["config"]["rag"]["api_key_set"])
+
+        # config.test_llm & config.test_rag include message & latency_ms
+        res, _ = _rpc_call(cli, "config.test_llm", {}, req_id=8)
+        self.assertTrue(res["result"]["ok"])
+        self.assertIn("message", res["result"])
+        self.assertIn("latency_ms", res["result"])
+
+        res, _ = _rpc_call(cli, "config.test_rag", {}, req_id=9)
+        self.assertTrue(res["result"]["ok"])
+        self.assertIn("message", res["result"])
+        self.assertIn("latency_ms", res["result"])
+
+        # jobs.list returns JobSummary[] array directly
+        res, _ = _rpc_call(cli, "jobs.list", {}, req_id=10)
+        jobs_list = res["result"]
+        self.assertIsInstance(jobs_list, list)
+        self.assertEqual(len(jobs_list), 1)
+        job0 = jobs_list[0]
+        self.assertEqual(job0["title"], "仓管")
+        self.assertEqual(set(job0["switches"].keys()), {"greeting_mode", "ai_review_enabled", "colleague_days", "rest_interval_minutes"})
+
+        # jobs.get accepts {id} and returns JobDetail with markdown_preview
+        res, _ = _rpc_call(cli, "jobs.get", {"id": job0["id"]}, req_id=11)
+        self.assertEqual(res["result"]["id"], job0["id"])
+        self.assertIn("markdown_preview", res["result"])
+        self.assertIn("仓管", res["result"]["markdown_preview"])
+
+        # jobs.update_switches accepts {id, switches} with frontend keys
+        res, _ = _rpc_call(
+            cli,
+            "jobs.update_switches",
+            {
+                "id": job0["id"],
+                "switches": {
+                    "greeting_mode": "triple",
+                    "ai_review_enabled": False,
+                    "colleague_days": 12,
+                    "rest_interval_minutes": 2,
+                },
+            },
+            req_id=12,
+        )
+        self.assertEqual(res["result"]["switches"]["greeting_mode"], "triple")
+        self.assertFalse(res["result"]["switches"]["ai_review_enabled"])
+        self.assertEqual(res["result"]["switches"]["colleague_days"], 12)
+        self.assertEqual(res["result"]["switches"]["rest_interval_minutes"], 2)
+
+        # run.* contracts
+        res, _ = _rpc_call(cli, "run.status", {}, req_id=13)
+        self.assertEqual(res["result"]["phase"], "idle")
+        self.assertIn("greeted", res["result"]["stats"])
+
+        res, _ = _rpc_call(cli, "run.start", {"job_id": job0["id"], "target_count": 15}, req_id=14)
+        self.assertEqual(res["result"]["phase"], "running")
+        self.assertEqual(res["result"]["target_count"], 15)
+        self.assertEqual(res["result"]["active_job_title"], "仓管")
+
+        res, _ = _rpc_call(cli, "run.switch_display", {}, req_id=15)
+        self.assertTrue(res["result"]["on_secondary_display"])
+        self.assertIn("stats", res["result"])
+        self.assertIn("greeted", res["result"]["stats"])
+
+        res, _ = _rpc_call(cli, "run.stop", {}, req_id=16)
+        self.assertEqual(res["result"]["phase"], "idle")
+
+        # reply.mappings.save & reply.mappings.get return ReplyMappingRow[] array
+        res, _ = _rpc_call(
+            cli,
+            "reply.mappings.save",
+            {
+                "mappings": [
+                    {
+                        "boss_job_name": "仓管",
+                        "config_job_id": job0["id"],
+                        "reply_enabled": True,
+                        "pending_count": 0,
+                    }
+                ]
+            },
+            req_id=17,
+        )
+        self.assertIsInstance(res["result"], list)
+        self.assertEqual(len(res["result"]), 1)
+        self.assertEqual(res["result"][0]["boss_job_name"], "仓管")
+        self.assertTrue(res["result"][0]["reply_enabled"])
+
+        res, _ = _rpc_call(cli, "reply.mappings.get", {}, req_id=18)
+        self.assertIsInstance(res["result"], list)
+        self.assertEqual(len(res["result"]), 1)
+
+        # reply.takeovers.list returns TakeoverItem[] array
+        res, _ = _rpc_call(cli, "reply.takeovers.list", {}, req_id=19)
+        self.assertIsInstance(res["result"], list)
+
+        # logs.recent returns LogEntry[] array
+        res, _ = _rpc_call(cli, "logs.recent", {"limit": 30}, req_id=20)
+        self.assertIsInstance(res["result"], list)
+        self.assertGreaterEqual(len(res["result"]), 1)
+        for entry in res["result"]:
+            self.assertIn("id", entry)
+            self.assertIn("timestamp", entry)
+            self.assertIn(entry["level"], ("info", "warn", "error"))
+            self.assertIn("stage", entry)
+
+        # diagnostics.export returns output_path and redacted_items
+        diag_zip = self.root / "desktop_diag.zip"
+        res, _ = _rpc_call(cli, "diagnostics.export", {"output_path": str(diag_zip)}, req_id=21)
+        self.assertTrue(res["result"]["ok"])
+        self.assertEqual(res["result"]["output_path"], str(diag_zip))
+        self.assertGreaterEqual(res["result"]["redacted_items"], 1)
+
+        # Partial event.boss_window must NOT be forwarded to desktop wire (would clobber Rust dock state)
+        boss_window_events = [e for e in all_events if e.get("method") == "event.boss_window"]
+        self.assertEqual(boss_window_events, [])
+
+        cli.close()
+        t.join(timeout=2)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Named Pipe end-to-end handshake test requires Windows")
+    def test_windows_real_named_pipe_rust_host_handshake_subprocess(self):
+        """Real Windows Named Pipe integration test simulating Rust `sidecar.rs` host <-> Python subprocess."""
+        token = protocol.generate_bearer_token()
+        pipe_name = protocol.build_pipe_name(pid=os.getpid())
+        server_handle = protocol.create_secured_named_pipe(pipe_name)
+
+        accepted: dict[str, object] = {}
+
+        def _accept_worker():
+            try:
+                accepted["conn"] = protocol.accept_named_pipe(server_handle)
+            except Exception as exc:  # pragma: no cover
+                accepted["error"] = exc
+
+        accept_thread = threading.Thread(target=_accept_worker, daemon=True)
+        accept_thread.start()
+
+        env = dict(os.environ)
+        env["BOSS_HOSTING_DESKTOP_STATE_DIR"] = str(self.state)
+        env["BOSS_DESKTOP_DIR"] = str(self.root / "Desktop")
+        env["PYTHONUTF8"] = "1"
+
+        proc = subprocess.Popen(
+            [sys.executable, str(ENGINE / "hosting_sidecar" / "server.py"), "--pipe", pipe_name],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+        self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+
+        # Exact Rust sidecar.rs stdin bootstrap JSON payload followed by EOF
+        assert proc.stdin is not None
+        bootstrap_line = (json.dumps({"token": token, "pipe": pipe_name}) + "\n").encode("utf-8")
+        proc.stdin.write(bootstrap_line)
+        proc.stdin.flush()
+        proc.stdin.close()
+
+        accept_thread.join(timeout=10.0)
+        self.assertFalse(accept_thread.is_alive(), "sidecar did not connect to host Named Pipe within 10s")
+        self.assertNotIn("error", accepted, f"accept_named_pipe failed: {accepted.get('error')}")
+        server_conn = accepted["conn"]
+        assert isinstance(server_conn, protocol.WindowsNamedPipeConnection)
+
+        try:
+            # 1. Rust exact auth.hello
+            res, _ = _rpc_call(
+                server_conn,
+                "auth.hello",
+                {"token": token, "client": "boss-hosting-desktop", "protocol": "2.0"},
+                req_id=1,
+            )
+            self.assertNotIn("error", res)
+            self.assertTrue(res["result"]["authenticated"])
+
+            # 2. system.health
+            res, _ = _rpc_call(server_conn, "system.health", {}, req_id=2)
+            self.assertNotIn("error", res)
+            self.assertTrue(res["result"]["ok"])
+            self.assertIn("sidecar_version", res["result"])
+            self.assertIn("boss_state", res["result"])
+
+            # 3. config.get & config.save (real Windows DPAPI inside subprocess)
+            res, _ = _rpc_call(server_conn, "config.get", {}, req_id=3)
+            self.assertNotIn("error", res)
+            self.assertIn("configured", res["result"])
+            self.assertIn("llm", res["result"])
+            self.assertIn("rag", res["result"])
+            self.assertIn("behavior", res["result"])
+
+            fake_dpapi_sk = "sk" + "-win-pipe-dpapi-test-1234567890efab"
+            res, _ = _rpc_call(
+                server_conn,
+                "config.save",
+                {
+                    "llm": {
+                        "provider_preset": "deepseek",
+                        "base_url": "https://api.deepseek.com/v1",
+                        "model": "deepseek-chat",
+                        "api_key": fake_dpapi_sk,
+                    }
+                },
+                req_id=4,
+            )
+            self.assertNotIn("error", res)
+            self.assertTrue(res["result"]["configured"])
+            self.assertTrue(res["result"]["llm"]["api_key_set"])
+            self.assertEqual(res["result"]["llm"]["api_key_masked"], "sk-****efab")
+            self.assertNotIn(fake_dpapi_sk, json.dumps(res))
+
+            # 4. jobs.list (reads our isolated Desktop/自动招呼/02 招呼配置/01 示例企业/仓管.md)
+            res, _ = _rpc_call(server_conn, "jobs.list", {}, req_id=5)
+            self.assertNotIn("error", res)
+            self.assertIsInstance(res["result"], list)
+            self.assertEqual(len(res["result"]), 1)
+            self.assertEqual(res["result"][0]["title"], "仓管")
+
+            # 5. run.status
+            res, _ = _rpc_call(server_conn, "run.status", {}, req_id=6)
+            self.assertNotIn("error", res)
+            self.assertEqual(res["result"]["phase"], "idle")
+            self.assertEqual(res["result"]["state"], "idle")
+            self.assertIn("greeted", res["result"]["stats"])
+        finally:
+            server_conn.close()
+
+        # Closing host pipe must cause Python sidecar subprocess to exit cleanly with code 0
+        rc = proc.wait(timeout=8.0)
+        stderr_out = ""
+        try:
+            if proc.stderr is not None:
+                stderr_out = proc.stderr.read().decode("utf-8", errors="replace")
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+        self.assertEqual(rc, 0, f"sidecar exited with {rc}, stderr={stderr_out}")
 
 
 if __name__ == "__main__":

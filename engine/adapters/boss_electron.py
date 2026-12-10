@@ -37,6 +37,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import threading
 import time
 from typing import Any, Callable, Protocol
 from urllib.parse import urlsplit
@@ -1103,7 +1104,7 @@ class Win32BossBackend:
     """Real read-only Win32 + UIA3 COM backend implementing Gate 0 contracts."""
 
     def __init__(self) -> None:
-        self._uia = None
+        self._tls = threading.local()
 
     def _enable_dpi(self) -> None:
         if os.name != "nt":
@@ -1120,9 +1121,25 @@ class Win32BossBackend:
         except Exception:
             pass
 
+    @staticmethod
+    def _ensure_com_initialized() -> None:
+        if os.name != "nt":
+            return
+        try:
+            ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+            ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+            ole32.CoInitializeEx.restype = ctypes.c_long
+            # COINIT_APARTMENTTHREADED (0x2) matches comtypes' default STA model;
+            # S_FALSE (1) or RPC_E_CHANGED_MODE (0x80010106) means COM is already initialized on this thread.
+            ole32.CoInitializeEx(None, 0x2)
+        except Exception:
+            pass
+
     def _get_uia(self) -> Any:
-        if self._uia is not None:
-            return self._uia
+        uia = getattr(self._tls, "uia", None)
+        if uia is not None:
+            return uia
+        self._ensure_com_initialized()
         import sys
         import state_paths
 
@@ -1136,8 +1153,9 @@ class Win32BossBackend:
             comtypes.client.GetModule("UIAutomationCore.dll")
             import comtypes.gen.UIAutomationClient as U
 
-        self._uia = comtypes.client.CreateObject(U.CUIAutomation, interface=U.IUIAutomation)
-        return self._uia
+        uia = comtypes.client.CreateObject(U.CUIAutomation, interface=U.IUIAutomation)
+        self._tls.uia = uia
+        return uia
 
     def list_boss_processes(self) -> list[ProcessInfo]:
         if os.name != "nt":
