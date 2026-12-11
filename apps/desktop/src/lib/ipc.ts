@@ -9,6 +9,8 @@ import type {
   AppConfigSavePayload,
   BossWindowEvent,
   ConnectivityTestResult,
+  DailyMappingPayload,
+  DailyMappingResult,
   DiagnosticsExportResult,
   DockMode,
   HealthAlertEvent,
@@ -17,14 +19,20 @@ import type {
   JobSummary,
   JobSwitches,
   LogEntry,
+  PlatformLoginPayload,
+  PlatformRegisterPayload,
+  PlatformRuntimeAiResult,
+  PlatformStatusResult,
   RecallBossResult,
   ReplyMappingRow,
   ReplyQueueEvent,
   RunPhase,
   RunStatusResult,
+  SelectorCatalogResult,
   SelfCheckResult,
   SystemHealthResult,
   TakeoverItem,
+  WordbooksSyncResult,
 } from '../types/ipc';
 
 export function isTauriRuntime(): boolean {
@@ -195,6 +203,9 @@ const previewState: {
   mappings: ReplyMappingRow[];
   takeovers: TakeoverItem[];
   logs: LogEntry[];
+  platformStatus: PlatformStatusResult;
+  selectorCatalog: SelectorCatalogResult;
+  syncedWordbooks: WordbooksSyncResult;
 } = {
   dockMode: 'docked_drawer',
   configured: false,
@@ -289,6 +300,108 @@ const previewState: {
       message: '当前为纯浏览器只读预览模式；请在 Windows 桌面端中连接 BOSS 客户端与本地内核。',
     },
   ],
+  platformStatus: {
+    authenticated: false,
+    offline_mode: false,
+    base_url: 'http://127.0.0.1:8095',
+    base_url_masked: 'http://12***0.1',
+    token_masked: '',
+    user: null,
+    ai_profile: null,
+    cloud_ai_ready: false,
+    active_mapping: null,
+    pending_queue_size: 0,
+  },
+  selectorCatalog: {
+    company_count: 1,
+    job_count: 2,
+    items: [
+      {
+        company_id: 101,
+        company_code: 'COMP-DEMO01',
+        company_name: '示例智造科技有限公司',
+        city: '苏州',
+        status: 'active',
+        jobs: [
+          {
+            job_id: 201,
+            job_code: 'JOB-DEMO01',
+            title: '数控车床操作工（示例）',
+            salary_structure: '综合 7500-9500 元/月，包吃住',
+            work_location: '示例园区东区',
+            status: 'active',
+            content_sha256: 'demo_sha_201',
+            wordbook: {
+              id: 301,
+              code: 'WB-DEMO01',
+              title: '数控车床筛选词库',
+              version: 3,
+            },
+            rag_sync: {
+              active_slices: 5,
+              last_synced_at: '2026-12-11T08:00:00Z',
+              rag_ready: true,
+            },
+          },
+          {
+            job_id: 202,
+            job_code: 'JOB-DEMO02',
+            title: 'SMT 质检员（示例）',
+            salary_structure: '综合 6500-8000 元/月，两班倒',
+            work_location: '示例园区南区',
+            status: 'active',
+            content_sha256: 'demo_sha_202',
+            wordbook: {
+              id: 302,
+              code: 'WB-DEMO02',
+              title: 'SMT 质检筛选词库',
+              version: 2,
+            },
+            rag_sync: {
+              active_slices: 0,
+              last_synced_at: null,
+              rag_ready: false,
+            },
+          },
+        ],
+      },
+    ],
+  },
+  syncedWordbooks: {
+    ok: true,
+    source: 'effective',
+    count: 2,
+    synced_at: '2026-12-11T08:00:00Z',
+    items: [
+      {
+        wordbook_id: 301,
+        code: 'WB-DEMO01',
+        title: '数控车床筛选词库',
+        company_id: 101,
+        job_id: 201,
+        company_name: '示例智造科技有限公司',
+        job_title: '数控车床操作工（示例）',
+        effective_source: 'team_published',
+        published_version: 3,
+        override_base_version: null,
+        has_newer_team_version: false,
+      },
+      {
+        wordbook_id: 302,
+        code: 'WB-DEMO02',
+        title: 'SMT 质检筛选词库',
+        company_id: 101,
+        job_id: 202,
+        company_name: '示例智造科技有限公司',
+        job_title: 'SMT 质检员（示例）',
+        effective_source: 'local_override',
+        published_version: 2,
+        override_base_version: 1,
+        has_newer_team_version: true,
+        override_note: '预览模式个人调优词库',
+      },
+    ],
+  },
 };
 
 async function rpcCall<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
@@ -571,6 +684,152 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         redacted_items: 12,
       } satisfies DiagnosticsExportResult as T;
 
+    case 'platform.status': {
+      if (typeof params.set_offline_mode === 'boolean') {
+        previewState.platformStatus.offline_mode = params.set_offline_mode;
+      }
+      if (typeof params.base_url === 'string' && params.base_url.trim()) {
+        previewState.platformStatus.base_url = params.base_url.trim();
+      }
+      return structuredClone(previewState.platformStatus) as T;
+    }
+
+    case 'platform.login': {
+      const username = String(params.username ?? '').trim() || 'demo_recruiter';
+      const baseUrl = String(params.base_url ?? previewState.platformStatus.base_url).trim() || 'http://127.0.0.1:8095';
+      const aiProfile = {
+        configured: true,
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+        base_url: 'https://api.deepseek.com/v1',
+        key_masked: 'ds****mock',
+        masked_key: 'ds****mock',
+        source: 'vault',
+      };
+      previewState.platformStatus = {
+        ...previewState.platformStatus,
+        ok: true,
+        authenticated: true,
+        offline_mode: false,
+        base_url: baseUrl,
+        base_url_masked: baseUrl,
+        token_masked: 'tok****mock',
+        user: {
+          id: 7,
+          username,
+          display_name: username === 'demo_recruiter' ? '演示招聘专员' : username,
+          role: 'recruiter',
+          team_id: '一组',
+          team_name: '一组',
+          is_active: true,
+        },
+        ai_profile: aiProfile,
+        cloud_ai_ready: true,
+        message: '登录成功，已自动匹配云端 DeepSeek 引擎（ds****mock）',
+      };
+      return structuredClone(previewState.platformStatus) as T;
+    }
+
+    case 'platform.register': {
+      const employeeName = String(params.employee_name ?? params.display_name ?? '').trim();
+      const username = String(params.username ?? '').trim();
+      const baseUrl = String(params.base_url ?? previewState.platformStatus.base_url).trim() || 'http://127.0.0.1:8095';
+      if (!employeeName) {
+        throw new Error('请填写花名册白名单姓名');
+      }
+      if (employeeName.includes('拒绝') || employeeName.includes('非白名单')) {
+        throw new Error('该姓名不在启用中的花名册白名单中，禁止注册');
+      }
+      const aiProfile = {
+        configured: true,
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+        base_url: 'https://api.deepseek.com/v1',
+        key_masked: 'ds****mock',
+        masked_key: 'ds****mock',
+        source: 'whitelist',
+      };
+      previewState.platformStatus = {
+        ...previewState.platformStatus,
+        ok: true,
+        authenticated: true,
+        offline_mode: false,
+        base_url: baseUrl,
+        base_url_masked: baseUrl,
+        token_masked: 'tok****mock',
+        user: {
+          id: 8,
+          username: username || 'new_recruiter',
+          display_name: employeeName,
+          role: 'recruiter',
+          team_id: '一组',
+          team_name: '一组',
+          is_active: true,
+        },
+        ai_profile: aiProfile,
+        matched_ai_engine: aiProfile,
+        cloud_ai_ready: true,
+        message: '注册成功，已自动匹配专属 DeepSeek AI 凭据（ds****mock）',
+      };
+      return structuredClone(previewState.platformStatus) as T;
+    }
+
+    case 'platform.logout': {
+      previewState.platformStatus = {
+        ...previewState.platformStatus,
+        ok: true,
+        authenticated: false,
+        token_masked: '',
+        user: null,
+        ai_profile: null,
+        cloud_ai_ready: false,
+        active_mapping: null,
+      };
+      return structuredClone(previewState.platformStatus) as T;
+    }
+
+    case 'platform.runtime_ai': {
+      const profile = previewState.platformStatus.ai_profile ?? {
+        configured: false,
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+        base_url: '',
+        key_masked: '',
+        masked_key: '',
+        source: 'none',
+      };
+      return {
+        ok: true,
+        cloud_ai_ready: previewState.platformStatus.cloud_ai_ready,
+        ai_profile: structuredClone(profile),
+        ...structuredClone(profile),
+      } satisfies PlatformRuntimeAiResult as T;
+    }
+
+    case 'platform.selector_catalog':
+      return structuredClone(previewState.selectorCatalog) as T;
+
+    case 'platform.confirm_mapping': {
+      const today = new Date().toISOString().slice(0, 10);
+      const mapping: DailyMappingResult = {
+        id: 1,
+        mapping_date: String(params.mapping_date ?? today),
+        recruiter_id: previewState.platformStatus.user?.id ?? 7,
+        boss_account_label: String(params.boss_account_label ?? '当前BOSS账号'),
+        boss_published_title: String(params.boss_published_title ?? ''),
+        company_id: Number(params.company_id ?? 101),
+        job_id: Number(params.job_id ?? 201),
+        wordbook_id: params.wordbook_id != null ? Number(params.wordbook_id) : 301,
+        reply_enabled: params.reply_enabled !== false,
+        updated_at: new Date().toISOString(),
+      };
+      previewState.platformStatus.active_mapping = mapping;
+      return structuredClone(mapping) as T;
+    }
+
+    case 'platform.sync_wordbooks':
+      return structuredClone(previewState.syncedWordbooks) as T;
+
     default:
       throw new Error(`Unsupported preview RPC method: ${method}`);
   }
@@ -648,6 +907,48 @@ export const ipc = {
   // --- Logs & diagnostics ---
   logsRecent: (limit = 80) => rpcCall<LogEntry[]>('logs.recent', { limit }),
   diagnosticsExport: () => rpcCall<DiagnosticsExportResult>('diagnostics.export'),
+
+  // --- Unified Recruiting Platform Sync ---
+  platformStatus: (options?: { refresh?: boolean; set_offline_mode?: boolean; base_url?: string }) =>
+    rpcCall<PlatformStatusResult>('platform.status', {
+      ...(options?.refresh !== undefined ? { refresh: options.refresh } : {}),
+      ...(options?.set_offline_mode !== undefined
+        ? { set_offline_mode: options.set_offline_mode }
+        : {}),
+      ...(options?.base_url ? { base_url: options.base_url } : {}),
+    }),
+  platformLogin: (payload: PlatformLoginPayload) =>
+    rpcCall<PlatformStatusResult>(
+      'platform.login',
+      payload as unknown as Record<string, unknown>,
+    ),
+  platformRegister: (payload: PlatformRegisterPayload) =>
+    rpcCall<PlatformStatusResult>(
+      'platform.register',
+      payload as unknown as Record<string, unknown>,
+    ),
+  platformLogout: (options?: { revoke_remote?: boolean }) =>
+    rpcCall<PlatformStatusResult>('platform.logout', {
+      revoke_remote: options?.revoke_remote ?? true,
+    }),
+  platformRuntimeAi: (options?: { refresh?: boolean }) =>
+    rpcCall<PlatformRuntimeAiResult>('platform.runtime_ai', {
+      refresh: options?.refresh ?? true,
+    }),
+  platformSelectorCatalog: (options?: { active_only?: boolean }) =>
+    rpcCall<SelectorCatalogResult>('platform.selector_catalog', {
+      active_only: options?.active_only ?? true,
+    }),
+  platformConfirmMapping: (payload: DailyMappingPayload) =>
+    rpcCall<DailyMappingResult>(
+      'platform.confirm_mapping',
+      payload as unknown as Record<string, unknown>,
+    ),
+  platformSyncWordbooks: (options?: { company_id?: number; job_id?: number }) =>
+    rpcCall<WordbooksSyncResult>('platform.sync_wordbooks', {
+      ...(options?.company_id !== undefined ? { company_id: options.company_id } : {}),
+      ...(options?.job_id !== undefined ? { job_id: options.job_id } : {}),
+    }),
 
   // --- Native Tauri Rust Host commands ---
   setDockMode: async (mode: DockMode): Promise<BossWindowEvent> => {

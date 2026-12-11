@@ -199,6 +199,43 @@ def encode_bgra_to_png(bgra: bytes, width: int, height: int) -> bytes:
     )
 
 
+def build_highlighted_bgra_png(
+    bgra: bytes,
+    width: int,
+    height: int,
+    score_detail: dict[str, Any] | None = None,
+) -> bytes:
+    """Create an in-memory highlighted resume PNG (zero disk writes, stdlib only)."""
+    if width <= 0 or height <= 0 or len(bgra) < width * height * 4:
+        raise ValueError("invalid_bgra_buffer")
+    buf = bytearray(bgra[: width * height * 4])
+    hits = (score_detail or {}).get("hits") or []
+    neg_hits = (score_detail or {}).get("negative_hits") or []
+    bar_h = min(height, max(2, height // 12))
+    stride = width * 4
+    mid_x = width // 2 if (hits and neg_hits) else (width if hits else 0)
+    for y in range(bar_h):
+        row_off = y * stride
+        for x in range(width):
+            off = row_off + x * 4
+            if hits and (not neg_hits or x < mid_x):
+                # Translucent fluorescent green (#39FF14 -> B=20, G=255, R=57)
+                buf[off] = (buf[off] * 3 + 20) // 4
+                buf[off + 1] = (buf[off + 1] * 3 + 255) // 4
+                buf[off + 2] = (buf[off + 2] * 3 + 57) // 4
+            elif neg_hits:
+                # Translucent fluorescent red (#FF3131 -> B=49, G=49, R=255)
+                buf[off] = (buf[off] * 3 + 49) // 4
+                buf[off + 1] = (buf[off + 1] * 3 + 49) // 4
+                buf[off + 2] = (buf[off + 2] * 3 + 255) // 4
+            else:
+                # Subtle teal accent bar for scored review frame
+                buf[off] = (buf[off] * 3 + 136) // 4
+                buf[off + 1] = (buf[off + 1] * 3 + 148) // 4
+                buf[off + 2] = (buf[off + 2] * 3 + 13) // 4
+    return encode_bgra_to_png(bytes(buf), width, height)
+
+
 def run_windows_ocr_on_bgra(
     bgra: bytes,
     width: int,
@@ -393,6 +430,8 @@ class ElectronGreetingLoop:
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         on_health_alert: Callable[[dict[str, Any]], None] | None = None,
         on_log: Callable[[dict[str, Any]], None] | None = None,
+        platform_reporter: Any | None = None,
+        platform_client: Any | None = None,
         composition_visible_fn: Callable[[], bool] | None = None,
         foreground_window_fn: Callable[[], int] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -411,6 +450,13 @@ class ElectronGreetingLoop:
         self._on_progress = on_progress
         self._on_health_alert = on_health_alert
         self._on_log = on_log
+        self._platform_reporter = platform_reporter
+        self._platform_client = (
+            platform_client
+            if platform_client is not None
+            else getattr(platform_reporter, "client", None)
+        )
+        self._last_capture_frame: tuple[bytes, int, int] | None = None
         self._composition_visible = composition_visible_fn or focus_guard.composition_visible
         self._foreground_window = foreground_window_fn or focus_guard.foreground_window
         self._sleep = sleep_fn
@@ -803,8 +849,107 @@ class ElectronGreetingLoop:
             self._llm_instance = llm_client.LLMClient.from_config_provider(
                 self.provider,
                 on_health_alert=self._handle_alert_callback,
+                platform_client=self._platform_client,
             )
         return self._llm_instance
+
+    # ------------------------------------------------------------------ Platform Telemetry Helpers
+
+    @staticmethod
+    def _extract_candidate_name(card: be.RecommendCard, fallback: str) -> str:
+        for text in card.texts or []:
+            cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+            if cleaned:
+                return cleaned[:64]
+        return fallback[:64]
+
+    @staticmethod
+    def _extract_keyword_names(entries: Any) -> list[str]:
+        if not isinstance(entries, list):
+            return []
+        names: list[str] = []
+        for item in entries:
+            if isinstance(item, str) and item.strip():
+                names.append(item.strip())
+            elif isinstance(item, dict):
+                w = str(item.get("word") or item.get("company") or item.get("keyword") or "").strip()
+                if w:
+                    names.append(w)
+        return list(dict.fromkeys(names))
+
+    def _make_stage_timing(
+        self,
+        candidate_id: str,
+        stage_name: str,
+        started_mono: float,
+        started_at: datetime,
+    ) -> dict[str, Any]:
+        ended_at = self._clock()
+        duration_ms = max(0, int(round((self._monotonic() - started_mono) * 1000.0)))
+        return {
+            "candidate_uid": candidate_id,
+            "stage_name": stage_name,
+            "started_at": started_at.isoformat(),
+            "ended_at": ended_at.isoformat(),
+            "duration_ms": duration_ms,
+        }
+
+    def _report_candidate_to_platform(
+        self,
+        *,
+        card: be.RecommendCard,
+        candidate_id: str,
+        card_decision: str,
+        final_status: str,
+        resume_view_seconds: float,
+        score_detail: dict[str, Any] | None,
+        coworker_checked: bool,
+        ai_decision: str,
+        ai_reason: str,
+        stage_timings: list[dict[str, Any]],
+        ocr_text: str = "",
+        capture_frame: tuple[bytes, int, int] | None = None,
+    ) -> None:
+        if self._platform_reporter is None:
+            return
+        greet_status = final_status if final_status in ("sent", "skipped", "review", "unknown") else "skipped"
+        detail = score_detail or {}
+        record = {
+            "candidate_uid": candidate_id,
+            "candidate_hash": candidate_id,
+            "candidate_name": self._extract_candidate_name(card, candidate_id),
+            "card_decision": card_decision,
+            "resume_view_seconds": round(max(0.0, float(resume_view_seconds)), 2),
+            "hit_keywords": self._extract_keyword_names(detail.get("hits")),
+            "deduct_keywords": self._extract_keyword_names(detail.get("negative_hits")),
+            "rule_score": float(detail.get("score") or 0.0),
+            "ai_review_decision": ai_decision,
+            "ai_review_reason": llm_client.redact_pii(ai_reason)[:1000],
+            "coworker_checked": bool(coworker_checked),
+            "greet_status": greet_status,
+            "greeted_at": self._clock().isoformat(),
+            "client_record_id": f"{self._run_id}:{candidate_id}",
+            "stage_timings": list(stage_timings),
+        }
+        orig_png: bytes | None = None
+        marked_png: bytes | None = None
+        if capture_frame is not None:
+            try:
+                bgra, w, h = capture_frame
+                orig_png = encode_bgra_to_png(bgra, w, h)
+                marked_png = build_highlighted_bgra_png(bgra, w, h, detail)
+            except Exception:
+                orig_png = None
+                marked_png = None
+        try:
+            self._platform_reporter.report_candidate(
+                record,
+                original_image_bytes=orig_png,
+                highlighted_image_bytes=marked_png,
+                ocr_text=ocr_text,
+            )
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ Overlay & Receipt Operations
 
@@ -958,6 +1103,8 @@ class ElectronGreetingLoop:
         bgra = cap["bgra"]
         width = int(cap["width"])
         height = int(cap["height"])
+        if self._platform_reporter is not None:
+            self._last_capture_frame = (bgra, width, height)
         try:
             ocr_raw = self._ocr_fn(bgra, width, height)
             if isinstance(ocr_raw, str):
@@ -981,6 +1128,8 @@ class ElectronGreetingLoop:
         card_text: str,
         ocr_text: str,
         summary: LoopSummary,
+        candidate_id: str = "",
+        stage_timings: list[dict[str, Any]] | None = None,
     ) -> tuple[str, str, dict[str, Any]]:
         """Run job rule scoring + conditional DeepSeek overall review (fail-closed to ``review``)."""
         payload: dict[str, Any] = {
@@ -988,7 +1137,13 @@ class ElectronGreetingLoop:
             "read_complete": True,
             "card": {"readable_text": card_text},
         }
+        rule_started_mono = self._monotonic()
+        rule_started_dt = self._clock()
         result = hr_job.assessment(self.rules, payload)
+        if stage_timings is not None:
+            stage_timings.append(
+                self._make_stage_timing(candidate_id, "rule_score", rule_started_mono, rule_started_dt)
+            )
 
         # Hard non-keyword filters (location / intent / communication_boss / analyzer_absent) reject immediately
         if result.get("trigger") in (
@@ -1005,17 +1160,31 @@ class ElectronGreetingLoop:
         req = overall_review.request(self.rules, payload)
         if req is not None:
             summary.ai_reviews_run += 1
+            ai_started_mono = self._monotonic()
+            ai_started_dt = self._clock()
             try:
                 client = self._get_llm_client()
                 outcome = client.resolve_handoff("overall_review", req)
             except llm_client.LLMCircuitOpenError as exc:
+                if stage_timings is not None:
+                    stage_timings.append(
+                        self._make_stage_timing(candidate_id, "ai_review", ai_started_mono, ai_started_dt)
+                    )
                 alert_dict = dict(exc.alert)
                 self._freeze_run_with_reason("llm_auth_circuit_open", alert_dict)
                 if getattr(client, "_on_health_alert", None) is None:
                     self._ensure_alert_pushed(alert_dict)
                 raise _LoopHalt("anomaly:llm_auth_circuit_open", state="paused", alert=alert_dict) from None
             except Exception as exc:
+                if stage_timings is not None:
+                    stage_timings.append(
+                        self._make_stage_timing(candidate_id, "ai_review", ai_started_mono, ai_started_dt)
+                    )
                 return "review", f"ai_overall_review_exception:{type(exc).__name__}", result
+            if stage_timings is not None:
+                stage_timings.append(
+                    self._make_stage_timing(candidate_id, "ai_review", ai_started_mono, ai_started_dt)
+                )
 
             if outcome.degraded or not outcome.ok:
                 return "review", f"ai_overall_review_fail_closed:{outcome.reason}", result
@@ -1045,20 +1214,49 @@ class ElectronGreetingLoop:
     ) -> str:
         """Process one candidate card end-to-end and return final status."""
         summary.viewed += 1
+        stage_timings: list[dict[str, Any]] = []
+        self._last_capture_frame = None
+        ocr_text = ""
+        score_detail: dict[str, Any] | None = None
+        coworker_checked = False
+        card_decision = "eligible"
+        ai_decision = ""
+        ai_reason = ""
+        opened_at: float | None = None
 
         # 1. Skip already greeted cards immediately (zero clicks)
+        list_started_mono = self._monotonic()
+        list_started_dt = self._clock()
         if card.greeted:
+            stage_timings.append(
+                self._make_stage_timing(candidate_id, "list_screen", list_started_mono, list_started_dt)
+            )
             summary.skipped += 1
             summary.already_greeted_skipped += 1
             self._ledger_record_candidate(candidate_id, status="skipped", reason="already_greeted")
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "skipped", "reason": "already_greeted"}
             )
+            self._report_candidate_to_platform(
+                card=card,
+                candidate_id=candidate_id,
+                card_decision="already_greeted",
+                final_status="skipped",
+                resume_view_seconds=0.0,
+                score_detail=None,
+                coworker_checked=False,
+                ai_decision="",
+                ai_reason="already_greeted",
+                stage_timings=stage_timings,
+            )
             return "skipped"
 
         # 2. List prefilter & veto check (zero clicks if rejected)
         card_text = "\n".join(card.texts)
         list_res = hr_job.list_assessment(self.rules, {"raw_text": card_text})
+        stage_timings.append(
+            self._make_stage_timing(candidate_id, "list_screen", list_started_mono, list_started_dt)
+        )
         if not list_res.get("eligible"):
             reason = "list_veto" if list_res.get("vetoed") else "list_prefilter_miss"
             summary.skipped += 1
@@ -1067,16 +1265,44 @@ class ElectronGreetingLoop:
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "skipped", "reason": reason}
             )
+            self._report_candidate_to_platform(
+                card=card,
+                candidate_id=candidate_id,
+                card_decision=reason,
+                final_status="skipped",
+                resume_view_seconds=0.0,
+                score_detail=None,
+                coworker_checked=False,
+                ai_decision="",
+                ai_reason=reason,
+                stage_timings=stage_timings,
+            )
             return "skipped"
 
         # 3. Open electronic resume overlay (zero-focus LegacyIAccessible/Invoke)
         opened_at = self._monotonic()
+        open_started_dt = self._clock()
         overlay = self._open_resume_overlay(card)
+        stage_timings.append(
+            self._make_stage_timing(candidate_id, "open_resume", opened_at, open_started_dt)
+        )
         if overlay is None or not overlay.capture_bounds():
             summary.review += 1
             self._ledger_record_candidate(candidate_id, status="review", reason="resume_overlay_not_opened")
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": "resume_overlay_not_opened"}
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="review",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=None,
+                coworker_checked=False,
+                ai_decision="",
+                ai_reason="resume_overlay_not_opened",
+                stage_timings=stage_timings,
             )
             return "review"
 
@@ -1092,10 +1318,23 @@ class ElectronGreetingLoop:
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "skipped", "reason": "overlay_already_greeted"}
             )
+            self._report_candidate_to_platform(
+                card=card,
+                candidate_id=candidate_id,
+                card_decision="overlay_already_greeted",
+                final_status="skipped",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=None,
+                coworker_checked=False,
+                ai_decision="",
+                ai_reason="overlay_already_greeted",
+                stage_timings=stage_timings,
+            )
             self._close_resume_overlay(overlay)
             return "skipped"
 
         # 4. Coworker communication check
+        coworker_checked = True
         coworker_res = self._evaluate_coworker(overlay)
         if coworker_res.get("skip"):
             reason = str(coworker_res.get("reason") or "coworker_within_threshold")
@@ -1106,6 +1345,18 @@ class ElectronGreetingLoop:
             )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "skipped", "reason": reason}
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="skipped",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=None,
+                coworker_checked=True,
+                ai_decision="",
+                ai_reason=reason,
+                stage_timings=stage_timings,
             )
             self._close_resume_overlay(overlay)
             return "skipped"
@@ -1118,13 +1369,30 @@ class ElectronGreetingLoop:
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": reason}
             )
+            self._report_candidate_to_platform(
+                card=card,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="review",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=None,
+                coworker_checked=True,
+                ai_decision="",
+                ai_reason=reason,
+                stage_timings=stage_timings,
+            )
             self._close_resume_overlay(overlay)
             return "review"
 
         # 5. Cropped PrintWindow(PW_RENDERFULLCONTENT=2) + anti-black/white assertion + Windows OCR
+        ocr_started_mono = self._monotonic()
+        ocr_started_dt = self._clock()
         try:
             ocr_ok, ocr_text, ocr_reason = self._capture_and_ocr_resume(overlay)
         except _LoopHalt:
+            stage_timings.append(
+                self._make_stage_timing(candidate_id, "capture_ocr", ocr_started_mono, ocr_started_dt)
+            )
             summary.review += 1
             self._ledger_record_candidate(
                 candidate_id, status="review", electronic_opened=True, reason="capture_black_frame"
@@ -1132,7 +1400,25 @@ class ElectronGreetingLoop:
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": "capture_black_frame"}
             )
+            self._report_candidate_to_platform(
+                card=card,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="review",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=None,
+                coworker_checked=coworker_checked,
+                ai_decision="",
+                ai_reason="capture_black_frame",
+                stage_timings=stage_timings,
+            )
+            self._last_capture_frame = None
             raise
+        stage_timings.append(
+            self._make_stage_timing(candidate_id, "capture_ocr", ocr_started_mono, ocr_started_dt)
+        )
+        capture_frame = self._last_capture_frame
+        self._last_capture_frame = None
 
         if not ocr_ok:
             summary.review += 1
@@ -1141,6 +1427,19 @@ class ElectronGreetingLoop:
             )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": ocr_reason}
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="review",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=None,
+                coworker_checked=coworker_checked,
+                ai_decision="",
+                ai_reason=ocr_reason,
+                stage_timings=stage_timings,
+                capture_frame=capture_frame,
             )
             self._close_resume_overlay(overlay)
             return "review"
@@ -1151,6 +1450,8 @@ class ElectronGreetingLoop:
                 card_text=card_text,
                 ocr_text=ocr_text,
                 summary=summary,
+                candidate_id=candidate_id,
+                stage_timings=stage_timings,
             )
         except _LoopHalt:
             summary.review += 1
@@ -1160,7 +1461,27 @@ class ElectronGreetingLoop:
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": "llm_auth_circuit_open"}
             )
+            self._report_candidate_to_platform(
+                card=card,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="review",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=score_detail,
+                coworker_checked=coworker_checked,
+                ai_decision="circuit_open",
+                ai_reason="llm_auth_circuit_open",
+                stage_timings=stage_timings,
+                ocr_text=ocr_text,
+                capture_frame=capture_frame,
+            )
             raise
+
+        if reason.startswith("ai_overall_review"):
+            ai_decision = decision
+            ai_reason = reason
+        else:
+            ai_reason = reason
 
         # 7. Satisfy minimum view duration before acting/closing
         min_view_s = (
@@ -1185,6 +1506,20 @@ class ElectronGreetingLoop:
                     "score": score_detail.get("score"),
                 }
             )
+            self._report_candidate_to_platform(
+                card=card,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="review",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=score_detail,
+                coworker_checked=coworker_checked,
+                ai_decision=ai_decision,
+                ai_reason=ai_reason,
+                stage_timings=stage_timings,
+                ocr_text=ocr_text,
+                capture_frame=capture_frame,
+            )
             self._close_resume_overlay(overlay)
             return "review"
 
@@ -1200,6 +1535,20 @@ class ElectronGreetingLoop:
                     "reason": reason,
                     "score": score_detail.get("score"),
                 }
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="skipped",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=score_detail,
+                coworker_checked=coworker_checked,
+                ai_decision=ai_decision,
+                ai_reason=ai_reason,
+                stage_timings=stage_timings,
+                ocr_text=ocr_text,
+                capture_frame=capture_frame,
             )
             self._close_resume_overlay(overlay)
             return "skipped"
@@ -1218,6 +1567,20 @@ class ElectronGreetingLoop:
                     "score": score_detail.get("score"),
                 }
             )
+            self._report_candidate_to_platform(
+                card=card,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="skipped",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=score_detail,
+                coworker_checked=coworker_checked,
+                ai_decision=ai_decision,
+                ai_reason=f"dry_run_eligible:{ai_reason}",
+                stage_timings=stage_timings,
+                ocr_text=ocr_text,
+                capture_frame=capture_frame,
+            )
             self._close_resume_overlay(overlay)
             return "dry_run_eligible"
 
@@ -1229,12 +1592,31 @@ class ElectronGreetingLoop:
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": "greeting_button_unavailable"}
             )
+            self._report_candidate_to_platform(
+                card=card,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="review",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=score_detail,
+                coworker_checked=coworker_checked,
+                ai_decision=ai_decision,
+                ai_reason="greeting_button_unavailable",
+                stage_timings=stage_timings,
+                ocr_text=ocr_text,
+                capture_frame=capture_frame,
+            )
             self._close_resume_overlay(overlay)
             return "review"
 
         self._pre_action_gate()
+        greet_started_mono = self._monotonic()
+        greet_started_dt = self._clock()
         self.boss.dispatch_action(overlay.greeting_button)
         final_status, receipt_reason = self._verify_greeting_receipt(overlay)
+        stage_timings.append(
+            self._make_stage_timing(candidate_id, "greet_click_verify", greet_started_mono, greet_started_dt)
+        )
         if final_status == "sent":
             summary.sent += 1
         else:
@@ -1253,6 +1635,20 @@ class ElectronGreetingLoop:
                 "reason": receipt_reason,
                 "score": score_detail.get("score"),
             }
+        )
+        self._report_candidate_to_platform(
+            card=card,
+            candidate_id=candidate_id,
+            card_decision=card_decision,
+            final_status=final_status,
+            resume_view_seconds=self._monotonic() - opened_at,
+            score_detail=score_detail,
+            coworker_checked=coworker_checked,
+            ai_decision=ai_decision,
+            ai_reason=f"{ai_reason}|{receipt_reason}" if ai_reason else receipt_reason,
+            stage_timings=stage_timings,
+            ocr_text=ocr_text,
+            capture_frame=capture_frame,
         )
         self._close_resume_overlay(overlay)
         return final_status
@@ -1286,6 +1682,11 @@ class ElectronGreetingLoop:
 
         self._emit_log("info", f"loop_started target={self.config.target} dry_run={self.config.dry_run}")
         self._emit_progress(summary, stage="started")
+        if self._platform_reporter is not None:
+            try:
+                self._platform_reporter.start_session(run_id=run_id, position=self.position)
+            except Exception:
+                pass
 
         while True:
             try:
@@ -1379,6 +1780,19 @@ class ElectronGreetingLoop:
                         summary.pause_reason = halt.reason.split(":", 1)[1]
                     else:
                         summary.pause_reason = halt.reason
+                    if self._platform_reporter is not None:
+                        try:
+                            ev_type = (
+                                "captcha_alert"
+                                if summary.pause_reason == anomaly_mod.AnomalyCode.HUMAN_VERIFICATION_REQUIRED.value
+                                else "pause"
+                            )
+                            self._platform_reporter.report_event(
+                                ev_type,
+                                payload={"pause_reason": summary.pause_reason or halt.reason},
+                            )
+                        except Exception:
+                            pass
                     if self.config.wait_on_pause:
                         self._pause_event.set()
                         self._emit_progress(
@@ -1397,6 +1811,11 @@ class ElectronGreetingLoop:
                             continue
                 break
 
+        if self._platform_reporter is not None:
+            try:
+                self._platform_reporter.finish_session(summary.to_dict())
+            except Exception:
+                pass
         self._emit_progress(summary, stage="finished", detail=summary.stop_reason)
         self._emit_log(
             "info",

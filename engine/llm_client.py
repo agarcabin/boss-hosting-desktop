@@ -34,6 +34,14 @@ AI_HANDOFF_KINDS = frozenset({
     "followups",
 })
 
+HANDOFF_TO_PLATFORM_SCENE: dict[str, str] = {
+    "assessment": "resume_score",
+    "overall_review": "greet_review",
+    "misjudgment_review": "greet_review",
+    "summary": "greet_review",
+    "followups": "auto_reply",
+}
+
 # PII redaction patterns (preserve city/district, work history, skills, education)
 _MOBILE_RE = re.compile(r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d[-\s]?\d{4}[-\s]?\d{4}(?!\d)")
 _LANDLINE_RE = re.compile(r"(?<!\d)0\d{2,3}[-\s]\d{7,8}(?!\d)")
@@ -350,13 +358,16 @@ class LLMClient:
         *,
         http_transport: Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]] | None = None,
         on_health_alert: Callable[[dict[str, Any]], None] | None = None,
+        platform_client: Any | None = None,
     ):
         self.config = config
         self._http_transport = http_transport or self._default_http_post
         self._on_health_alert = on_health_alert
+        self._platform_client = platform_client
         self.auth_failure_streak = 0
         self.circuit_open = False
         self.last_alert: dict[str, Any] | None = None
+        self.last_engine_source: str = "none"
 
     @classmethod
     def from_config_provider(
@@ -365,6 +376,7 @@ class LLMClient:
         *,
         http_transport: Callable[[str, dict[str, str], dict[str, Any], float], dict[str, Any]] | None = None,
         on_health_alert: Callable[[dict[str, Any]], None] | None = None,
+        platform_client: Any | None = None,
     ) -> "LLMClient":
         bundle = provider.get_settings()
         settings = bundle.get("settings") or {}
@@ -380,7 +392,23 @@ class LLMClient:
                 else DEFAULT_CONFIDENCE_THRESHOLD
             ),
         )
-        return cls(cfg, http_transport=http_transport, on_health_alert=on_health_alert)
+        return cls(
+            cfg,
+            http_transport=http_transport,
+            on_health_alert=on_health_alert,
+            platform_client=platform_client,
+        )
+
+    def _can_use_platform_ai(self) -> bool:
+        if self._platform_client is None:
+            return False
+        checker = getattr(self._platform_client, "can_use_cloud_ai", None)
+        if callable(checker):
+            try:
+                return bool(checker())
+            except Exception:
+                return False
+        return False
 
     def reset_circuit_breaker(self) -> None:
         self.auth_failure_streak = 0
@@ -447,7 +475,12 @@ class LLMClient:
                     pass
             raise LLMCircuitOpenError(alert)
 
-    def chat_completion(self, messages: list[dict[str, str]]) -> str:
+    def chat_completion(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        scene: str = "greet_review",
+    ) -> str:
         if self.circuit_open:
             raise LLMCircuitOpenError(
                 self.last_alert
@@ -457,6 +490,33 @@ class LLMClient:
                     "message": "AI 复盘熔断保护已开启，请检查 API Key 后恢复",
                 }
             )
+
+        # Prefer cloud platform AI gateway when logged in with auto-matched DeepSeek key.
+        if self._can_use_platform_ai():
+            try:
+                cloud_resp = self._platform_client.ai_think(
+                    scene=scene,
+                    messages=messages,
+                    model=self.config.model or None,
+                    temperature=self.config.temperature,
+                    max_tokens=self.config.max_tokens,
+                    timeout_seconds=self.config.timeout_seconds,
+                )
+                content = str(cloud_resp.get("content") or "").strip() if isinstance(cloud_resp, dict) else ""
+                if not content:
+                    raise LLMError("platform_ai_empty_content")
+                self.auth_failure_streak = 0
+                self.last_engine_source = "cloud_platform"
+                return content
+            except Exception as cloud_exc:
+                # Gracefully fall back to local DPAPI key when available; otherwise fail-closed.
+                if not self.config.api_key:
+                    status_code = getattr(cloud_exc, "status_code", None)
+                    if status_code in AUTH_CIRCUIT_STATUS_CODES:
+                        self._record_auth_failure(int(status_code), str(cloud_exc))
+                        raise LLMHttpError(int(status_code), str(cloud_exc)) from None
+                    raise LLMError(f"platform_ai_error:{cloud_exc}") from None
+
         if not self.config.api_key:
             self._record_auth_failure(401, "missing_llm_api_key")
             raise LLMHttpError(401, "missing_llm_api_key")
@@ -481,6 +541,7 @@ class LLMClient:
             raise
 
         self.auth_failure_streak = 0
+        self.last_engine_source = "local_dpapi"
         choices = response.get("choices")
         if not isinstance(choices, list) or not choices:
             raise LLMError("llm_response_missing_choices")
@@ -507,11 +568,12 @@ class LLMClient:
                 ),
             },
         ]
+        scene = HANDOFF_TO_PLATFORM_SCENE.get(kind, "greet_review")
 
         last_error = ""
         for attempt in range(1, 3):  # Initial attempt + at most 1 format-correction retry
             try:
-                raw_content = self.chat_completion(messages)
+                raw_content = self.chat_completion(messages, scene=scene)
             except LLMCircuitOpenError:
                 raise
             except LLMHttpError as exc:
@@ -559,7 +621,7 @@ class LLMClient:
     def test_connection(self) -> dict[str, Any]:
         """Verify LLM endpoint + API key reachability without leaking secrets."""
         started = time.perf_counter()
-        if not self.config.api_key:
+        if not self.config.api_key and not self._can_use_platform_ai():
             return {
                 "ok": False,
                 "error": "llm_api_key_missing",
@@ -572,13 +634,15 @@ class LLMClient:
                 [
                     {"role": "system", "content": 'Return JSON only: {"ok": true}'},
                     {"role": "user", "content": "ping"},
-                ]
+                ],
+                scene="greet_review",
             )
             parsed = extract_json_object(content)
             return {
                 "ok": True,
                 "base_url": self.config.base_url,
                 "model": self.config.model,
+                "engine_source": self.last_engine_source,
                 "latency_ms": round((time.perf_counter() - started) * 1000, 1),
                 "reply_ok": bool(parsed.get("ok", True)),
             }

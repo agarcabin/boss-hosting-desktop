@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import contextlib
+import inspect
 import io
 import json
 import os
@@ -45,6 +46,7 @@ import electron_greeting_loop  # noqa: E402
 from hosting_sidecar import protocol  # noqa: E402
 import ledger  # noqa: E402
 import llm_client  # noqa: E402
+import platform_client as platform_mod  # noqa: E402
 import secrets_dpapi  # noqa: E402
 import state_paths  # noqa: E402
 
@@ -95,12 +97,14 @@ class SidecarServer:
         auto_run_loop: bool = False,
         loop_stop_timeout_seconds: float = 5.0,
         max_log_entries: int = 500,
+        platform_client: platform_mod.PlatformClient | None = None,
     ) -> None:
         if not protocol.is_valid_bearer_token(bearer_token):
             raise ValueError("bearer_token_must_be_64_hex_chars")
         self._bearer_token = bearer_token.lower()
         self.provider = provider or config_provider.LocalDesktopConfigProvider()
         self.boss = boss_adapter or BossElectronAdapter()
+        self.platform_client = platform_client or platform_mod.PlatformClient()
         self.db_path = Path(db_path) if db_path is not None else state_paths.ledger_db_path()
         self.reply_db_path = Path(reply_db_path) if reply_db_path is not None else state_paths.reply_db_path()
         self.reply_prefs_root = Path(reply_prefs_root) if reply_prefs_root is not None else None
@@ -178,6 +182,14 @@ class SidecarServer:
             "reply.takeovers.list": self._rpc_reply_takeovers_list,
             "logs.recent": self._rpc_logs_recent,
             "diagnostics.export": self._rpc_diagnostics_export,
+            "platform.status": self._rpc_platform_status,
+            "platform.login": self._rpc_platform_login,
+            "platform.register": self._rpc_platform_register,
+            "platform.logout": self._rpc_platform_logout,
+            "platform.runtime_ai": self._rpc_platform_runtime_ai,
+            "platform.selector_catalog": self._rpc_platform_selector_catalog,
+            "platform.confirm_mapping": self._rpc_platform_confirm_mapping,
+            "platform.sync_wordbooks": self._rpc_platform_sync_wordbooks,
         }
         if auto_start_monitor:
             self.start_anomaly_monitor()
@@ -417,6 +429,13 @@ class SidecarServer:
                     conn.write_line(
                         protocol.encode_message(protocol.make_error(req_id, protocol.NOT_FOUND, str(exc)))
                     )
+                except platform_mod.PlatformClientError as exc:
+                    err_code = protocol.AUTH_REQUIRED if exc.status_code == 401 else protocol.INTERNAL_ERROR
+                    conn.write_line(
+                        protocol.encode_message(
+                            protocol.make_error(req_id, err_code, str(exc), exc.to_dict())
+                        )
+                    )
                 except ValueError as exc:
                     conn.write_line(
                         protocol.encode_message(protocol.make_error(req_id, protocol.INVALID_PARAMS, str(exc)))
@@ -571,15 +590,21 @@ class SidecarServer:
                 }
             )
         cfg_view = self._format_config_response(self.provider.get_settings())
+        cloud_ai_ready = self.platform_client.can_use_cloud_ai()
+        ai_ok = bool(cfg_view["configured"] or cloud_ai_ready)
         items.append(
             {
                 "key": "config",
                 "label": "AI 复盘与云端 RAG 凭据",
-                "status": "pass" if cfg_view["configured"] else "warn",
+                "status": "pass" if ai_ok else "warn",
                 "detail": (
-                    f"已通过 DPAPI 加密配置（模型 {cfg_view['llm']['model'] or '未命名'}）"
-                    if cfg_view["configured"]
-                    else "尚未配置 API Key，请前往「设置」页填写"
+                    "已登录云端平台，自动匹配 DeepSeek AI 引擎"
+                    if cloud_ai_ready
+                    else (
+                        f"已通过 DPAPI 加密配置（模型 {cfg_view['llm']['model'] or '未命名'}）"
+                        if cfg_view["configured"]
+                        else "尚未配置 API Key，请登录云端平台或前往「设置」页填写"
+                    )
                 ),
             }
         )
@@ -796,6 +821,7 @@ class SidecarServer:
         return llm_client.LLMClient.from_config_provider(
             self.provider,
             on_health_alert=self.emit_health_alert,
+            platform_client=self.platform_client,
         )
 
     def _rpc_config_test_llm(self, _params: dict[str, Any]) -> dict[str, Any]:
@@ -1230,16 +1256,31 @@ class SidecarServer:
     ) -> Any:
         llm = self._build_llm_client()
         factory = self._loop_factory or electron_greeting_loop.ElectronGreetingLoop
-        return factory(
-            config=loop_config,
-            boss_adapter=self.boss,
-            anomaly_monitor=self.anomaly_monitor,
-            config_provider=self.provider,
-            llm=llm,
-            on_progress=lambda payload: self._on_loop_progress(run_id, payload),
-            on_health_alert=lambda alert: self._on_loop_health_alert(run_id, alert),
-            on_log=lambda entry: self._on_loop_log(run_id, entry),
-        )
+        kwargs: dict[str, Any] = {
+            "config": loop_config,
+            "boss_adapter": self.boss,
+            "anomaly_monitor": self.anomaly_monitor,
+            "config_provider": self.provider,
+            "llm": llm,
+            "on_progress": lambda payload: self._on_loop_progress(run_id, payload),
+            "on_health_alert": lambda alert: self._on_loop_health_alert(run_id, alert),
+            "on_log": lambda entry: self._on_loop_log(run_id, entry),
+        }
+        if self.platform_client.is_authenticated and not self.platform_client.offline_mode:
+            reporter = platform_mod.PlatformTelemetryReporter(
+                self.platform_client,
+                on_error=lambda err: self.log("warning", "platform", f"telemetry_upload_failed error={err}"),
+            )
+            try:
+                sig = inspect.signature(factory)
+                accepts_reporter = "platform_reporter" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_reporter = factory is electron_greeting_loop.ElectronGreetingLoop
+            if accepts_reporter:
+                kwargs["platform_reporter"] = reporter
+        return factory(**kwargs)
 
     def _start_loop_thread(
         self,
@@ -1942,6 +1983,131 @@ class SidecarServer:
             "sanitized": True,
             "redacted_items": redacted_items,
         }
+
+    # ------------------------------------------------------------------ RPC: platform.*
+
+    def _rpc_platform_status(self, params: dict[str, Any]) -> dict[str, Any]:
+        if "set_offline_mode" in params:
+            self.platform_client.set_offline_mode(bool(params["set_offline_mode"]))
+        raw_base = str(params.get("base_url") or "").strip()
+        if raw_base and not self.platform_client.is_authenticated:
+            self.platform_client.set_base_url(raw_base)
+        refresh_error = ""
+        if bool(params.get("refresh", False)) and self.platform_client.is_authenticated and not self.platform_client.offline_mode:
+            try:
+                status = self.platform_client.me()
+                status["refreshed"] = True
+                return status
+            except platform_mod.PlatformClientError as exc:
+                refresh_error = str(exc)
+        status = self.platform_client.status()
+        if refresh_error:
+            status["refresh_error"] = refresh_error
+        return status
+
+    def _rpc_platform_login(self, params: dict[str, Any]) -> dict[str, Any]:
+        username = str(params.get("username") or "").strip()
+        password = str(params.get("password") or "")
+        base_url = str(params.get("base_url") or "").strip() or None
+        result = self.platform_client.login(username, password, base_url=base_url)
+        user_info = result.get("user") or {}
+        self.log(
+            "info",
+            "platform",
+            f"platform_login username={user_info.get('username', '')} role={user_info.get('role', '')} cloud_ai={result.get('cloud_ai_ready')}",
+        )
+        return result
+
+    def _rpc_platform_register(self, params: dict[str, Any]) -> dict[str, Any]:
+        username = str(params.get("username") or "").strip()
+        password = str(params.get("password") or "")
+        display_name = str(params.get("display_name") or "").strip()
+        employee_name = str(params.get("employee_name") or "").strip()
+        full_name = str(params.get("full_name") or "").strip()
+        base_url = str(params.get("base_url") or "").strip() or None
+        reserved = {"username", "password", "display_name", "employee_name", "full_name", "base_url", "client_type"}
+        extra = {k: v for k, v in params.items() if k not in reserved and v is not None}
+        result = self.platform_client.register(
+            username,
+            password,
+            display_name,
+            employee_name=employee_name,
+            full_name=full_name,
+            base_url=base_url,
+            **extra,
+        )
+        user_info = result.get("user") or {}
+        self.log(
+            "info",
+            "platform",
+            f"platform_register username={user_info.get('username', '')} role={user_info.get('role', '')} cloud_ai={result.get('cloud_ai_ready')}",
+        )
+        return result
+
+    def _rpc_platform_logout(self, params: dict[str, Any]) -> dict[str, Any]:
+        revoke_remote = bool(params.get("revoke_remote", True))
+        result = self.platform_client.logout(revoke_remote=revoke_remote)
+        self.log("info", "platform", "platform_logout completed")
+        return result
+
+    def _rpc_platform_runtime_ai(self, params: dict[str, Any]) -> dict[str, Any]:
+        refresh = bool(params.get("refresh", True))
+        if refresh and self.platform_client.is_authenticated and not self.platform_client.offline_mode:
+            ai_profile = self.platform_client.get_runtime_ai_config()
+        else:
+            ai_profile = self.platform_client.ai_profile or {
+                "configured": False,
+                "provider": "deepseek",
+                "model": "deepseek-chat",
+                "base_url": "",
+                "key_masked": "",
+                "masked_key": "",
+                "source": "none",
+            }
+        return {
+            "ok": True,
+            "cloud_ai_ready": self.platform_client.can_use_cloud_ai(),
+            "ai_profile": ai_profile,
+            **ai_profile,
+        }
+
+    def _rpc_platform_selector_catalog(self, params: dict[str, Any]) -> dict[str, Any]:
+        active_only = bool(params.get("active_only", True))
+        return self.platform_client.get_selector_catalog(active_only=active_only)
+
+    def _rpc_platform_confirm_mapping(self, params: dict[str, Any]) -> dict[str, Any]:
+        boss_account_label = str(params.get("boss_account_label") or "").strip()
+        boss_published_title = str(params.get("boss_published_title") or "").strip()
+        raw_company_id = params.get("company_id")
+        raw_job_id = params.get("job_id")
+        raw_wordbook_id = params.get("wordbook_id")
+        if raw_job_id is None:
+            raise ValueError("job_id_required")
+        result = self.platform_client.confirm_daily_mapping(
+            boss_account_label=boss_account_label,
+            boss_published_title=boss_published_title,
+            company_id=int(raw_company_id) if raw_company_id is not None else None,
+            job_id=int(raw_job_id),
+            wordbook_id=int(raw_wordbook_id) if raw_wordbook_id is not None else None,
+            reply_enabled=bool(params.get("reply_enabled", True)),
+            mapping_date=str(params.get("mapping_date") or "").strip() or None,
+        )
+        self.log(
+            "info",
+            "platform",
+            f"confirm_daily_mapping job_id={result.get('job_id')} company_id={result.get('company_id')}",
+        )
+        return result
+
+    def _rpc_platform_sync_wordbooks(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_company_id = params.get("company_id")
+        raw_job_id = params.get("job_id")
+        result = self.platform_client.sync_wordbooks(
+            company_id=int(raw_company_id) if raw_company_id is not None else None,
+            job_id=int(raw_job_id) if raw_job_id is not None else None,
+        )
+        self.log("info", "platform", f"sync_wordbooks count={result.get('count', 0)}")
+        return result
 
 
 def serve_named_pipe(pipe_name: str, server: SidecarServer, *, stop_event: threading.Event | None = None) -> None:

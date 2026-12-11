@@ -1,22 +1,38 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Building2, FileText, FolderOpen, Save } from 'lucide-react';
-import type { JobDetail, JobSummary, JobSwitches } from '../types/ipc';
+import type {
+  DailyMappingResult,
+  JobDetail,
+  JobSummary,
+  JobSwitches,
+  PlatformStatusResult,
+  SelectorCatalogResult,
+} from '../types/ipc';
 import { ipc } from '../lib/ipc';
 import { FocusSafeInput } from './FocusSafeField';
+import { CloudJobSelectorCard } from './CloudJobSelectorCard';
 
 interface JobsTabProps {
   jobs: JobSummary[];
   selectedJobId: string;
+  platformStatus: PlatformStatusResult;
+  selectorCatalog: SelectorCatalogResult | null;
   onSelectJobId: (id: string) => void;
   onJobUpdated: (updated: JobSummary) => void;
+  onRefreshSelectorCatalog: () => Promise<void>;
+  onMappingConfirmed: (mapping: DailyMappingResult) => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
 export function JobsTab({
   jobs,
   selectedJobId,
+  platformStatus,
+  selectorCatalog,
   onSelectJobId,
   onJobUpdated,
+  onRefreshSelectorCatalog,
+  onMappingConfirmed,
   onNotify,
 }: JobsTabProps): React.JSX.Element {
   const activeId = selectedJobId || jobs[0]?.id || '';
@@ -89,6 +105,17 @@ export function JobsTab({
 
   return (
     <div className="tab-stack">
+      {/* Unified Cloud Selector & Wordbook Sync */}
+      <CloudJobSelectorCard
+        platformStatus={platformStatus}
+        catalog={selectorCatalog}
+        activeMapping={platformStatus.active_mapping}
+        showWordbookSync
+        onRefreshCatalog={onRefreshSelectorCatalog}
+        onMappingConfirmed={onMappingConfirmed}
+        onNotify={onNotify}
+      />
+
       {/* Company -> Job Tree */}
       <section className="card">
         <div className="card-row">

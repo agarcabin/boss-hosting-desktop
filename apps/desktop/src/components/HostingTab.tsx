@@ -13,13 +13,17 @@ import {
 } from 'lucide-react';
 import type {
   BossWindowEvent,
+  DailyMappingResult,
   JobSummary,
   LogEntry,
+  PlatformStatusResult,
   RunStatusResult,
+  SelectorCatalogResult,
   SelfCheckResult,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
 import { FocusSafeInput } from './FocusSafeField';
+import { CloudJobSelectorCard } from './CloudJobSelectorCard';
 
 interface HostingTabProps {
   bossWindow: BossWindowEvent;
@@ -27,8 +31,12 @@ interface HostingTabProps {
   jobs: JobSummary[];
   logs: LogEntry[];
   selectedJobId: string;
+  platformStatus: PlatformStatusResult;
+  selectorCatalog: SelectorCatalogResult | null;
   onSelectJobId: (id: string) => void;
   onRunStatusChange: (next: RunStatusResult) => void;
+  onRefreshSelectorCatalog: () => Promise<void>;
+  onMappingConfirmed: (mapping: DailyMappingResult) => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
@@ -38,8 +46,12 @@ export function HostingTab({
   jobs,
   logs,
   selectedJobId,
+  platformStatus,
+  selectorCatalog,
   onSelectJobId,
   onRunStatusChange,
+  onRefreshSelectorCatalog,
+  onMappingConfirmed,
   onNotify,
 }: HostingTabProps): React.JSX.Element {
   const [targetCount, setTargetCount] = useState<number>(runStatus.target_count || 25);
@@ -202,6 +214,17 @@ export function HostingTab({
           </div>
         )}
       </section>
+
+      {/* Unified Cloud Selector & Daily Mapping (shown when logged into platform) */}
+      <CloudJobSelectorCard
+        platformStatus={platformStatus}
+        catalog={selectorCatalog}
+        activeMapping={platformStatus.active_mapping}
+        disabled={isRunning}
+        onRefreshCatalog={onRefreshSelectorCatalog}
+        onMappingConfirmed={onMappingConfirmed}
+        onNotify={onNotify}
+      />
 
       {/* Job & Target Controls */}
       <section className="card">

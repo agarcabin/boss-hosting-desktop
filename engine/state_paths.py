@@ -63,6 +63,10 @@ def secrets_path() -> Path:
     return state_dir() / "secrets.dpapi"
 
 
+def platform_session_path() -> Path:
+    return state_dir() / "platform_session.dpapi"
+
+
 def settings_path() -> Path:
     return state_dir() / "settings.json"
 

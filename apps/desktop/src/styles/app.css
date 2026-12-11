@@ -1324,3 +1324,289 @@ pre,
     transform: rotate(360deg);
   }
 }
+
+/* --- Unified Recruiting Platform Auth Gate & Status Strip --- */
+.platform-gate {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 13px;
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.platform-gate__hero {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+
+.platform-gate__icon {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: linear-gradient(135deg, #0d9488 0%, #0f766e 100%);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.platform-gate__title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin-bottom: 2px;
+}
+
+.platform-gate__sub {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
+.platform-ai-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--brand-soft);
+  border: 1px solid #99f6e4;
+  color: #115e59;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.platform-gate__tabs {
+  display: flex;
+}
+
+.platform-gate__form {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.platform-gate__error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--err-soft);
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.platform-gate__divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.platform-gate__divider::before,
+.platform-gate__divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.platform-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.platform-strip--online {
+  border-color: #99f6e4;
+  background: linear-gradient(135deg, #f0fdfa 0%, #ffffff 100%);
+}
+
+.platform-strip--offline {
+  background: var(--bg-subtle);
+}
+
+.platform-strip__left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+}
+
+.platform-strip__info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.platform-strip__row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.platform-strip__name {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.platform-role-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.platform-ai-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 99px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 265px;
+}
+
+.platform-ai-pill--ready {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.platform-ai-pill--fallback {
+  background: var(--warn-soft);
+  color: #92400e;
+}
+
+/* --- Unified Cloud Selector Card --- */
+.cloud-selector-card {
+  border-color: #bae6fd;
+  background: linear-gradient(180deg, #f8fafc 0%, #ffffff 32%);
+}
+
+.cloud-selector__head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.text-brand {
+  color: var(--brand);
+}
+
+.cloud-job-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.cloud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 99px;
+  white-space: nowrap;
+}
+
+.cloud-pill--brand {
+  background: var(--brand-soft);
+  color: var(--brand-hover);
+}
+
+.cloud-pill--ok {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.cloud-pill--warn {
+  background: var(--warn-soft);
+  color: #92400e;
+}
+
+.cloud-pill--muted {
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.cloud-account-field {
+  width: 112px;
+  flex-shrink: 0;
+}
+
+.cloud-toggle-text {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  margin-left: 5px;
+}
+
+.cloud-sync-ok {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background: #dcfce7;
+  color: #166534;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.cloud-wordbooks-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+
+.cloud-wb-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+}
+
+.cloud-wb-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.cloud-wb-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}

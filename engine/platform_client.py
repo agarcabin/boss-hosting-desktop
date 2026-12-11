@@ -1,0 +1,1499 @@
+"""Stdlib-only Unified Recruiting Platform client with Windows DPAPI session storage.
+
+Connects Boss Hosting Desktop to the Unified Recruiting Platform backend without adding
+any third-party runtime dependencies so portable Python builds work out of the box:
+
+- Auth & Whitelist: ``POST /api/v1/auth/login``, ``POST /api/v1/auth/register``,
+  ``POST /api/v1/auth/logout``, ``GET /api/v1/auth/me``,
+  ``GET /api/v1/auth/runtime-ai-config``.
+- Unified AI Thinking Gateway: ``POST /api/v1/ai/think``.
+- Selector & Daily Mappings: ``GET /api/v1/selector/catalog``,
+  ``POST /api/v1/mappings/daily``, ``GET /api/v1/wordbooks/effective`` (with
+  fallback to ``GET /api/v1/wordbooks``).
+- Telemetry, Candidate Registry, In-Memory Assets, Chats & Unanswered Questions:
+  ``POST /api/v1/telemetry/sessions``, ``POST /api/v1/telemetry/events/batch``,
+  ``POST /api/v1/candidates/batch``, ``POST /api/v1/candidates/{uid}/assets``,
+  ``POST /api/v1/chats/ingest``, ``POST /api/v1/unanswered-questions``.
+
+All session tokens and platform metadata are encrypted at rest via Windows DPAPI
+(``engine/secrets_dpapi.py``) and never written in plaintext.
+"""
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import queue
+import secrets
+import socket
+import ssl
+import threading
+import time
+from typing import Any, Callable
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+import secrets_dpapi
+import state_paths
+
+PLATFORM_ROLES = frozenset({
+    "super_admin",
+    "admin",
+    "recruiting_lead",
+    "recruiter",
+    "sales_bd",
+})
+
+VALID_ASSET_KINDS = frozenset({
+    "original_image",
+    "highlighted_image",
+    "ocr_text",
+    "exchanged_file",
+})
+
+VALID_STAGE_NAMES = frozenset({
+    "list_screen",
+    "open_resume",
+    "capture_ocr",
+    "rule_score",
+    "ai_review",
+    "greet_click_verify",
+})
+
+DEFAULT_TIMEOUT_SECONDS = 15.0
+DEFAULT_AI_TIMEOUT_SECONDS = 30.0
+DEFAULT_MAX_RETRY_QUEUE = 200
+
+_SCENE_TO_TASK_TYPE: dict[str, str] = {
+    "greet_review": "greet_review",
+    "overall_review": "greet_review",
+    "misjudgment_review": "greet_review",
+    "summary": "greet_review",
+    "resume_score": "resume_score",
+    "assessment": "resume_score",
+    "auto_reply": "auto_reply",
+    "reply": "auto_reply",
+    "followups": "auto_reply",
+    "wordbook_expand": "wordbook_expand",
+    "wordbook": "wordbook_expand",
+}
+
+_SESSION_DPAPI_FIELDS = (
+    "platform_base_url",
+    "platform_access_token",
+    "platform_user_json",
+    "platform_ai_profile_json",
+    "platform_offline_mode",
+)
+
+
+class PlatformClientError(RuntimeError):
+    """Structured error raised on platform HTTP or network failures."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        code: str = "platform_error",
+        detail: Any = None,
+        retryable: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.code = code
+        self.detail = detail
+        self.retryable = retryable
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "status_code": self.status_code,
+            "message": str(self),
+            "retryable": self.retryable,
+        }
+
+
+def normalize_base_url(raw_url: str) -> str:
+    """Validate and normalize a platform base URL (supports subpaths like ``/platform``)."""
+    text = str(raw_url or "").strip()
+    if not text:
+        raise ValueError("platform_base_url_required")
+    parsed = urllib.parse.urlparse(text)
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("invalid_platform_base_url")
+    clean_path = (parsed.path or "").rstrip("/")
+    if clean_path.lower().endswith("/api/v1"):
+        clean_path = clean_path[:-7].rstrip("/")
+    netloc = parsed.hostname
+    if ":" in netloc and not netloc.startswith("["):
+        netloc = f"[{netloc}]"
+    if parsed.port is not None:
+        netloc = f"{netloc}:{parsed.port}"
+    return f"{parsed.scheme}://{netloc}{clean_path}"
+
+
+def map_scene_to_task_type(scene: str) -> str:
+    norm = str(scene or "greet_review").strip().lower()
+    return _SCENE_TO_TASK_TYPE.get(norm, "greet_review")
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _safe_json_loads(raw: str, default: Any = None) -> Any:
+    text = str(raw or "").strip()
+    if not text:
+        return default
+    try:
+        return json.loads(text)
+    except ValueError:
+        return default
+
+
+def _normalize_ai_profile(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    key_masked = str(raw.get("key_masked") or raw.get("masked_key") or "").strip()
+    return {
+        "configured": bool(raw.get("configured", False)),
+        "provider": str(raw.get("provider") or "deepseek"),
+        "model": str(raw.get("model") or "deepseek-chat"),
+        "base_url": str(raw.get("base_url") or ""),
+        "key_masked": key_masked,
+        "masked_key": key_masked,
+        "source": str(raw.get("source") or "none"),
+    }
+
+
+def _normalize_user(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    role = str(raw.get("role") or "recruiter").strip()
+    if role not in PLATFORM_ROLES:
+        role = "recruiter"
+    return {
+        "id": raw.get("id"),
+        "username": str(raw.get("username") or "").strip(),
+        "display_name": str(raw.get("display_name") or raw.get("username") or "").strip(),
+        "role": role,
+        "team_id": raw.get("team_id"),
+        "team_name": str(raw.get("team_name") or raw.get("team_id") or "未分组"),
+        "is_active": bool(raw.get("is_active", True)),
+    }
+
+
+def _encode_multipart(
+    fields: dict[str, str],
+    file_field: str,
+    filename: str,
+    content_type: str,
+    file_bytes: bytes,
+) -> tuple[bytes, str]:
+    boundary = f"----BossHostingPlatformBoundary{secrets.token_hex(12)}"
+    crlf = b"\r\n"
+    parts: list[bytes] = []
+    for key, val in fields.items():
+        if val is None:
+            continue
+        safe_key = str(key).replace('"', "_")
+        parts.append(f"--{boundary}".encode("ascii"))
+        parts.append(f'Content-Disposition: form-data; name="{safe_key}"'.encode("utf-8"))
+        parts.append(b"")
+        parts.append(str(val).encode("utf-8"))
+
+    safe_filename = str(filename or "asset.bin").replace('"', "_").replace("\r", "").replace("\n", "")
+    safe_mime = str(content_type or "application/octet-stream").replace("\r", "").replace("\n", "")
+    parts.append(f"--{boundary}".encode("ascii"))
+    parts.append(
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{safe_filename}"'.encode("utf-8")
+    )
+    parts.append(f"Content-Type: {safe_mime}".encode("utf-8"))
+    parts.append(b"")
+    parts.append(bytes(file_bytes))
+    parts.append(f"--{boundary}--".encode("ascii"))
+    parts.append(b"")
+    return crlf.join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+@dataclass
+class _RetryTask:
+    kind: str
+    payload: dict[str, Any]
+    attempts: int = 0
+    created_at: float = field(default_factory=time.time)
+    last_error: str = ""
+
+
+class PlatformClient:
+    """Thread-safe stdlib HTTP client for the Unified Recruiting Platform."""
+
+    def __init__(
+        self,
+        base_url: str = "",
+        *,
+        session_path: Path | str | None = None,
+        secrets_store: secrets_dpapi.SecretsStore | None = None,
+        cipher: secrets_dpapi.SecretCipher | None = None,
+        in_memory: bool = False,
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        ai_timeout_seconds: float = DEFAULT_AI_TIMEOUT_SECONDS,
+        ssl_context: ssl.SSLContext | None = None,
+        max_retry_queue: int = DEFAULT_MAX_RETRY_QUEUE,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self.timeout_seconds = max(1.0, float(timeout_seconds))
+        self.ai_timeout_seconds = max(3.0, float(ai_timeout_seconds))
+        self._ssl_context = ssl_context
+        self._on_event = on_event
+
+        if secrets_store is not None:
+            self._store = secrets_store
+        else:
+            target_path = Path(session_path) if session_path is not None else state_paths.platform_session_path()
+            self._store = secrets_dpapi.SecretsStore(
+                target_path,
+                cipher=cipher,
+                in_memory=in_memory,
+            )
+
+        self._base_url: str = ""
+        self._access_token: str = ""
+        self._user: dict[str, Any] | None = None
+        self._ai_profile: dict[str, Any] | None = None
+        self._offline_mode: bool = False
+        self._active_mapping: dict[str, Any] | None = None
+        self._retry_queue: deque[_RetryTask] = deque(maxlen=max(10, int(max_retry_queue)))
+
+        self._load_persisted_session()
+        if base_url and str(base_url).strip():
+            self._base_url = normalize_base_url(base_url)
+
+    # ------------------------------------------------------------------ Session DPAPI Persistence
+
+    def _load_persisted_session(self) -> None:
+        try:
+            data = self._store.load()
+        except Exception:
+            data = {}
+        raw_url = str(data.get("platform_base_url") or "").strip()
+        if raw_url:
+            try:
+                self._base_url = normalize_base_url(raw_url)
+            except ValueError:
+                self._base_url = ""
+        self._access_token = str(data.get("platform_access_token") or "").strip()
+        self._user = _normalize_user(_safe_json_loads(data.get("platform_user_json", "")))
+        self._ai_profile = _normalize_ai_profile(_safe_json_loads(data.get("platform_ai_profile_json", "")))
+        self._offline_mode = str(data.get("platform_offline_mode") or "").strip() == "1"
+
+    def _persist_session(self) -> None:
+        patch = {
+            "platform_base_url": self._base_url,
+            "platform_access_token": self._access_token,
+            "platform_user_json": json.dumps(self._user, ensure_ascii=False) if self._user else "",
+            "platform_ai_profile_json": json.dumps(self._ai_profile, ensure_ascii=False) if self._ai_profile else "",
+            "platform_offline_mode": "1" if self._offline_mode else "",
+        }
+        self._store.update(patch)
+
+    # ------------------------------------------------------------------ Properties & Status
+
+    @property
+    def base_url(self) -> str:
+        with self._lock:
+            return self._base_url
+
+    @property
+    def is_authenticated(self) -> bool:
+        with self._lock:
+            return bool(self._base_url and self._access_token and self._user)
+
+    @property
+    def offline_mode(self) -> bool:
+        with self._lock:
+            return self._offline_mode
+
+    @property
+    def user(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._user) if self._user else None
+
+    @property
+    def ai_profile(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._ai_profile) if self._ai_profile else None
+
+    @property
+    def active_mapping(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._active_mapping) if self._active_mapping else None
+
+    @property
+    def pending_queue_size(self) -> int:
+        with self._lock:
+            return len(self._retry_queue)
+
+    def can_use_cloud_ai(self) -> bool:
+        """Return True iff logged into platform, not in offline mode, and DeepSeek key is matched."""
+        with self._lock:
+            return bool(
+                self._base_url
+                and self._access_token
+                and not self._offline_mode
+                and isinstance(self._ai_profile, dict)
+                and self._ai_profile.get("configured")
+            )
+
+    def set_offline_mode(self, enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            self._offline_mode = bool(enabled)
+            self._persist_session()
+            return self.status()
+
+    def set_base_url(self, base_url: str) -> str:
+        normalized = normalize_base_url(base_url)
+        with self._lock:
+            self._base_url = normalized
+            self._persist_session()
+            return normalized
+
+    def status(self) -> dict[str, Any]:
+        """Return strictly sanitized platform status (never exposes plaintext access token)."""
+        with self._lock:
+            return {
+                "authenticated": bool(self._base_url and self._access_token and self._user),
+                "offline_mode": self._offline_mode,
+                "base_url": self._base_url,
+                "base_url_masked": secrets_dpapi.mask_url(self._base_url) if self._base_url else "",
+                "token_masked": secrets_dpapi.mask_secret(self._access_token) if self._access_token else "",
+                "user": dict(self._user) if self._user else None,
+                "ai_profile": dict(self._ai_profile) if self._ai_profile else None,
+                "cloud_ai_ready": self.can_use_cloud_ai(),
+                "active_mapping": dict(self._active_mapping) if self._active_mapping else None,
+                "pending_queue_size": len(self._retry_queue),
+            }
+
+    # ------------------------------------------------------------------ URL & Low-Level HTTP
+
+    def _build_url(self, api_path: str, *, base_url_override: str | None = None, query: dict[str, Any] | None = None) -> str:
+        with self._lock:
+            root = normalize_base_url(base_url_override) if base_url_override else self._base_url
+        if not root:
+            raise PlatformClientError("请先配置招聘一体化平台服务器地址", code="platform_base_url_missing")
+        clean = str(api_path or "").strip()
+        if not clean.startswith("/"):
+            clean = "/" + clean
+        if not clean.startswith("/api/v1/") and clean != "/api/v1":
+            clean = "/api/v1" + clean
+        url = root.rstrip("/") + clean
+        if query:
+            pairs = [(k, str(v)) for k, v in query.items() if v is not None and str(v) != ""]
+            if pairs:
+                url = url + "?" + urllib.parse.urlencode(pairs)
+        return url
+
+    def _parse_http_error(self, exc: urllib.error.HTTPError) -> PlatformClientError:
+        status = int(exc.code)
+        raw_body = ""
+        try:
+            raw_body = exc.read(4096).decode("utf-8", errors="replace").strip()
+        except Exception:
+            raw_body = ""
+        parsed = _safe_json_loads(raw_body)
+        code = f"http_{status}"
+        message = f"平台请求失败（HTTP {status}）"
+        detail: Any = raw_body[:300]
+        if isinstance(parsed, dict):
+            detail = parsed.get("detail", parsed)
+            if isinstance(detail, dict):
+                code = str(detail.get("code") or parsed.get("code") or code)
+                message = str(detail.get("message") or parsed.get("message") or message)
+            else:
+                code = str(parsed.get("code") or (detail if isinstance(detail, str) and detail else code))
+                if parsed.get("message"):
+                    message = str(parsed["message"])
+                elif isinstance(detail, str) and detail:
+                    message = self._friendly_error_message(detail, status)
+        retryable = status in (408, 429, 500, 502, 503, 504)
+        return PlatformClientError(
+            message,
+            status_code=status,
+            code=code,
+            detail=detail,
+            retryable=retryable,
+        )
+
+    @staticmethod
+    def _friendly_error_message(code: str, status: int) -> str:
+        mapping = {
+            "invalid_credentials": "用户名或密码错误，请重新输入",
+            "not_in_whitelist": "该姓名不在启用中的花名册白名单中，禁止注册",
+            "already_registered": "该白名单人员已完成注册，请直接登录",
+            "username_taken": "用户名已被占用，请更换用户名",
+            "authentication_required": "云端登录态已失效，请重新登录",
+            "invalid_session": "云端会话无效或已退出，请重新登录",
+            "session_expired": "云端会话已过期，请重新登录",
+            "deepseek_key_not_configured": "当前账号尚未在云端匹配 DeepSeek API Key",
+            "forbidden_role": "当前账号角色无权执行该操作",
+            "job_not_found": "未找到对应的云端统一岗位",
+            "company_job_mismatch": "所选企业与岗位不匹配",
+            "wordbook_not_found": "未找到对应的云端词库",
+        }
+        return mapping.get(code, f"平台返回错误（{code} / HTTP {status}）")
+
+    def _request_json(
+        self,
+        method: str,
+        api_path: str,
+        *,
+        body: dict[str, Any] | None = None,
+        query: dict[str, Any] | None = None,
+        auth_required: bool = True,
+        base_url_override: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        url = self._build_url(api_path, base_url_override=base_url_override, query=query)
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if auth_required:
+            with self._lock:
+                token = self._access_token
+            if not token:
+                raise PlatformClientError(
+                    "尚未登录招聘一体化平台",
+                    status_code=401,
+                    code="authentication_required",
+                    retryable=False,
+                )
+            headers["Authorization"] = f"Bearer {token}"
+
+        data_bytes: bytes | None = None
+        if body is not None:
+            data_bytes = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+
+        req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
+        timeout = float(timeout_seconds or self.timeout_seconds)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context) as resp:
+                raw = resp.read(5_000_001)
+                if len(raw) > 5_000_000:
+                    raise PlatformClientError("平台响应体积超限", code="response_too_large")
+                if not raw:
+                    return {}
+                parsed = json.loads(raw.decode("utf-8"))
+                return parsed if isinstance(parsed, dict) else {"data": parsed}
+        except urllib.error.HTTPError as exc:
+            raise self._parse_http_error(exc) from None
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+            raise PlatformClientError(
+                f"无法连接云端平台：{type(exc).__name__}",
+                code="network_error",
+                detail=str(exc),
+                retryable=True,
+            ) from None
+        except ValueError as exc:
+            raise PlatformClientError(
+                f"平台返回了无法解析的 JSON：{exc}",
+                code="invalid_json",
+                retryable=False,
+            ) from None
+
+    def _request_multipart(
+        self,
+        api_path: str,
+        *,
+        fields: dict[str, str],
+        file_field: str,
+        filename: str,
+        content_type: str,
+        file_bytes: bytes,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        url = self._build_url(api_path)
+        with self._lock:
+            token = self._access_token
+        if not token:
+            raise PlatformClientError(
+                "尚未登录招聘一体化平台",
+                status_code=401,
+                code="authentication_required",
+                retryable=False,
+            )
+        payload_bytes, multipart_ct = _encode_multipart(
+            fields,
+            file_field=file_field,
+            filename=filename,
+            content_type=content_type,
+            file_bytes=file_bytes,
+        )
+        headers = {
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+            "Content-Type": multipart_ct,
+        }
+        req = urllib.request.Request(url, data=payload_bytes, headers=headers, method="POST")
+        timeout = float(timeout_seconds or self.timeout_seconds)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context) as resp:
+                raw = resp.read(2_000_001)
+                if not raw:
+                    return {}
+                parsed = json.loads(raw.decode("utf-8"))
+                return parsed if isinstance(parsed, dict) else {"data": parsed}
+        except urllib.error.HTTPError as exc:
+            raise self._parse_http_error(exc) from None
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
+            raise PlatformClientError(
+                f"资产上传网络异常：{type(exc).__name__}",
+                code="network_error",
+                detail=str(exc),
+                retryable=True,
+            ) from None
+
+    # ------------------------------------------------------------------ Auth & Runtime AI
+
+    def health(self, *, base_url: str | None = None) -> dict[str, Any]:
+        started = time.perf_counter()
+        data = self._request_json(
+            "GET",
+            "/health",
+            auth_required=False,
+            base_url_override=base_url,
+            timeout_seconds=min(8.0, self.timeout_seconds),
+        )
+        return {
+            "ok": str(data.get("status") or "").lower() == "ok",
+            "latency_ms": round((time.perf_counter() - started) * 1000, 1),
+            **data,
+        }
+
+    def login(
+        self,
+        username: str,
+        password: str,
+        *,
+        base_url: str | None = None,
+        client_type: str = "desktop",
+    ) -> dict[str, Any]:
+        uname = str(username or "").strip()
+        pwd = str(password or "")
+        if not uname or not pwd:
+            raise ValueError("username_and_password_required")
+
+        target_base = normalize_base_url(base_url) if base_url else self.base_url
+        if not target_base:
+            raise ValueError("platform_base_url_required")
+
+        resp = self._request_json(
+            "POST",
+            "/auth/login",
+            body={
+                "username": uname,
+                "password": pwd,
+                "client_type": client_type,
+            },
+            auth_required=False,
+            base_url_override=target_base,
+        )
+        token = str(resp.get("access_token") or resp.get("token") or "").strip()
+        if not token:
+            raise PlatformClientError("平台登录响应缺少访问令牌", code="missing_access_token")
+        user_obj = _normalize_user(resp.get("user"))
+        ai_obj = _normalize_ai_profile(
+            resp.get("ai_profile")
+            or resp.get("matched_ai_engine")
+            or (resp.get("user") or {}).get("ai_engine")
+        )
+        with self._lock:
+            self._base_url = target_base
+            self._access_token = token
+            self._user = user_obj
+            self._ai_profile = ai_obj
+            self._offline_mode = False
+            self._persist_session()
+            out = self.status()
+        out["ok"] = True
+        out["message"] = (
+            f"登录成功，已自动匹配云端 DeepSeek 引擎（{ai_obj['key_masked']}）"
+            if (ai_obj and ai_obj.get("configured") and ai_obj.get("key_masked"))
+            else ("登录成功，已自动匹配云端 DeepSeek 引擎" if (ai_obj and ai_obj.get("configured")) else "登录成功")
+        )
+        return out
+
+    def register(
+        self,
+        username: str,
+        password: str,
+        display_name: str = "",
+        *,
+        employee_name: str = "",
+        full_name: str = "",
+        base_url: str | None = None,
+        client_type: str = "desktop",
+        **extra_fields: Any,
+    ) -> dict[str, Any]:
+        uname = str(username or "").strip()
+        pwd = str(password or "")
+        resolved_employee = str(employee_name or full_name or display_name or "").strip()
+        if not resolved_employee:
+            raise ValueError("employee_name_required")
+        if len(uname) < 2:
+            raise ValueError("username_too_short")
+        if len(pwd) < 6:
+            raise ValueError("password_too_short")
+
+        target_base = normalize_base_url(base_url) if base_url else self.base_url
+        if not target_base:
+            raise ValueError("platform_base_url_required")
+
+        payload: dict[str, Any] = {
+            "employee_name": resolved_employee,
+            "full_name": str(full_name or resolved_employee).strip(),
+            "username": uname,
+            "password": pwd,
+            "client_type": client_type,
+        }
+        for k, v in extra_fields.items():
+            if v is not None and k not in payload:
+                payload[k] = v
+
+        resp = self._request_json(
+            "POST",
+            "/auth/register",
+            body=payload,
+            auth_required=False,
+            base_url_override=target_base,
+        )
+        token = str(resp.get("access_token") or resp.get("token") or "").strip()
+        if not token:
+            raise PlatformClientError("平台注册响应缺少访问令牌", code="missing_access_token")
+        user_obj = _normalize_user(resp.get("user"))
+        ai_obj = _normalize_ai_profile(
+            resp.get("matched_ai_engine")
+            or resp.get("ai_profile")
+            or (resp.get("user") or {}).get("ai_engine")
+        )
+        with self._lock:
+            self._base_url = target_base
+            self._access_token = token
+            self._user = user_obj
+            self._ai_profile = ai_obj
+            self._offline_mode = False
+            self._persist_session()
+            out = self.status()
+        out["ok"] = True
+        out["matched_ai_engine"] = ai_obj
+        out["message"] = str(resp.get("message") or "白名单注册成功并已自动登录")
+        return out
+
+    def me(self) -> dict[str, Any]:
+        resp = self._request_json("GET", "/auth/me", auth_required=True)
+        user_obj = _normalize_user(resp.get("user"))
+        ai_obj = _normalize_ai_profile(
+            resp.get("ai_profile") or (resp.get("user") or {}).get("ai_engine")
+        )
+        with self._lock:
+            if user_obj is not None:
+                self._user = user_obj
+            if ai_obj is not None:
+                self._ai_profile = ai_obj
+            self._persist_session()
+            return self.status()
+
+    def logout(self, *, revoke_remote: bool = True) -> dict[str, Any]:
+        if revoke_remote and self.is_authenticated:
+            try:
+                self._request_json("POST", "/auth/logout", body={}, auth_required=True, timeout_seconds=5.0)
+            except PlatformClientError:
+                pass
+        with self._lock:
+            self._access_token = ""
+            self._user = None
+            self._ai_profile = None
+            self._active_mapping = None
+            self._persist_session()
+            out = self.status()
+        out["ok"] = True
+        return out
+
+    def get_runtime_ai_config(self) -> dict[str, Any]:
+        resp = self._request_json("GET", "/auth/runtime-ai-config", auth_required=True)
+        ai_obj = _normalize_ai_profile(resp)
+        if ai_obj is None:
+            ai_obj = {
+                "configured": False,
+                "provider": "deepseek",
+                "model": "deepseek-chat",
+                "base_url": "",
+                "key_masked": "",
+                "masked_key": "",
+                "source": "none",
+            }
+        with self._lock:
+            self._ai_profile = ai_obj
+            self._persist_session()
+        return ai_obj
+
+    # ------------------------------------------------------------------ Unified AI Think Gateway
+
+    def ai_think(
+        self,
+        scene: str,
+        messages: list[dict[str, str]] | None = None,
+        *,
+        prompt: str = "",
+        system_prompt: str | None = None,
+        context: dict[str, Any] | None = None,
+        model: str | None = None,
+        temperature: float = 0.2,
+        max_tokens: int = 1200,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        task_type = map_scene_to_task_type(scene)
+        outbound_messages: list[dict[str, str]] | None = None
+        if messages:
+            outbound_messages = []
+            has_system = any(str(m.get("role") or "") == "system" for m in messages if isinstance(m, dict))
+            if system_prompt and not has_system:
+                outbound_messages.append({"role": "system", "content": str(system_prompt)})
+            for m in messages:
+                if not isinstance(m, dict):
+                    continue
+                role = str(m.get("role") or "user").strip()
+                content = str(m.get("content") or "")
+                if role in ("system", "user", "assistant") and content:
+                    outbound_messages.append({"role": role, "content": content})
+
+        body: dict[str, Any] = {
+            "task_type": task_type,
+            "prompt": str(prompt or ""),
+            "system_prompt": system_prompt,
+            "messages": outbound_messages,
+            "context": dict(context or {}),
+            "model": model,
+            "temperature": float(temperature),
+            "max_tokens": max(16, min(int(max_tokens), 8192)),
+        }
+        resp = self._request_json(
+            "POST",
+            "/ai/think",
+            body=body,
+            auth_required=True,
+            timeout_seconds=float(timeout_seconds or self.ai_timeout_seconds),
+        )
+        content = str(resp.get("content") or "")
+        return {
+            "ok": True,
+            "task_type": str(resp.get("task_type") or task_type),
+            "provider": str(resp.get("provider") or "deepseek"),
+            "model": str(resp.get("model") or model or "deepseek-chat"),
+            "content": content,
+            "usage": resp.get("usage") if isinstance(resp.get("usage"), dict) else {},
+            "latency_ms": int(resp.get("latency_ms") or 0),
+            "log_id": resp.get("log_id"),
+            "key_masked": str(resp.get("key_masked") or ""),
+            "choices": [{"message": {"role": "assistant", "content": content}}],
+        }
+
+    # ------------------------------------------------------------------ Unified Selector, Mappings & Wordbooks
+
+    def get_selector_catalog(self, *, active_only: bool = True) -> dict[str, Any]:
+        resp = self._request_json(
+            "GET",
+            "/selector/catalog",
+            query={"active_only": "true" if active_only else "false"},
+            auth_required=True,
+        )
+        items = resp.get("items") if isinstance(resp.get("items"), list) else []
+        job_count = sum(len(comp.get("jobs") or []) for comp in items if isinstance(comp, dict))
+        return {
+            "items": items,
+            "company_count": len(items),
+            "job_count": job_count,
+        }
+
+    def confirm_daily_mapping(
+        self,
+        boss_account_label: str,
+        boss_published_title: str,
+        company_id: int | None,
+        job_id: int,
+        wordbook_id: int | None = None,
+        reply_enabled: bool = True,
+        *,
+        mapping_date: str | None = None,
+    ) -> dict[str, Any]:
+        label = str(boss_account_label or "").strip()
+        title = str(boss_published_title or "").strip()
+        if not label or not title:
+            raise ValueError("boss_account_label_and_title_required")
+        payload: dict[str, Any] = {
+            "boss_account_label": label,
+            "boss_published_title": title,
+            "job_id": int(job_id),
+            "reply_enabled": bool(reply_enabled),
+        }
+        if company_id is not None:
+            payload["company_id"] = int(company_id)
+        if wordbook_id is not None:
+            payload["wordbook_id"] = int(wordbook_id)
+        if mapping_date:
+            payload["mapping_date"] = str(mapping_date).strip()
+
+        resp = self._request_json("POST", "/mappings/daily", body=payload, auth_required=True)
+        with self._lock:
+            self._active_mapping = dict(resp)
+        return resp
+
+    def sync_wordbooks(
+        self,
+        *,
+        company_id: int | None = None,
+        job_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Pull effective cloud wordbooks (team published + current recruiter local overrides)."""
+        try:
+            resp = self._request_json("GET", "/wordbooks/effective", auth_required=True)
+            items = resp.get("items") if isinstance(resp.get("items"), list) else []
+            source = "effective"
+        except PlatformClientError as exc:
+            if exc.status_code not in (403, 404):
+                raise
+            query: dict[str, Any] = {}
+            if company_id is not None:
+                query["company_id"] = int(company_id)
+            if job_id is not None:
+                query["job_id"] = int(job_id)
+            resp = self._request_json("GET", "/wordbooks", query=query, auth_required=True)
+            raw_items = resp.get("items") if isinstance(resp.get("items"), list) else []
+            items = [
+                {
+                    "wordbook_id": w.get("id"),
+                    "code": w.get("code", ""),
+                    "title": w.get("title", ""),
+                    "company_id": w.get("company_id"),
+                    "job_id": w.get("job_id"),
+                    "company_name": w.get("company_name", ""),
+                    "job_title": w.get("job_title", ""),
+                    "effective_source": "local_override" if w.get("has_my_override") else "team_published",
+                    "published_version": w.get("version", 1),
+                    "override_base_version": None,
+                    "has_newer_team_version": False,
+                    "effective_config_json": w.get("config_json") or {},
+                    "effective_markdown": w.get("rendered_markdown") or "",
+                    "published_config_json": w.get("config_json") or {},
+                    "published_markdown": w.get("rendered_markdown") or "",
+                    "override_note": "",
+                }
+                for w in raw_items
+                if isinstance(w, dict)
+            ]
+            source = "wordbooks"
+
+        if company_id is not None:
+            items = [i for i in items if i.get("company_id") in (None, int(company_id))]
+        if job_id is not None:
+            items = [i for i in items if i.get("job_id") in (None, int(job_id))]
+        return {
+            "ok": True,
+            "source": source,
+            "count": len(items),
+            "items": items,
+            "synced_at": _utc_now_iso(),
+        }
+
+    # ------------------------------------------------------------------ Telemetry, Candidates, Assets, Chats, Unanswered
+
+    def start_telemetry_session(
+        self,
+        *,
+        session_uid: str | None = None,
+        device_id: str = "",
+        started_at: str | None = None,
+        status: str = "running",
+    ) -> dict[str, Any]:
+        uid = str(session_uid or f"desktop-{uuid.uuid4().hex[:16]}").strip()
+        body: dict[str, Any] = {
+            "session_uid": uid,
+            "device_id": str(device_id or socket.gethostname() or "desktop").strip()[:128],
+            "status": status if status in ("running", "paused", "stopped") else "running",
+        }
+        if started_at:
+            body["started_at"] = started_at
+        return self._request_json("POST", "/telemetry/sessions", body=body, auth_required=True)
+
+    def upload_telemetry_events(
+        self,
+        events: list[dict[str, Any]],
+        *,
+        enqueue_on_failure: bool = True,
+    ) -> dict[str, Any]:
+        if not events:
+            return {"ok": True, "inserted": 0, "duplicated": 0, "queued": False}
+        normalized: list[dict[str, Any]] = []
+        for ev in events:
+            item = dict(ev)
+            item.setdefault("client_event_id", f"ev-{uuid.uuid4().hex[:20]}")
+            item.setdefault("event_time", _utc_now_iso())
+            normalized.append(item)
+        body = {"events": normalized}
+        try:
+            resp = self._request_json("POST", "/telemetry/events/batch", body=body, auth_required=True)
+            return {"ok": True, "queued": False, **resp}
+        except PlatformClientError as exc:
+            if enqueue_on_failure and exc.retryable:
+                self._enqueue_retry("telemetry_events", body, str(exc))
+                return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
+            raise
+
+    def upload_candidates_batch(
+        self,
+        records: list[dict[str, Any]],
+        *,
+        enqueue_on_failure: bool = True,
+    ) -> dict[str, Any]:
+        if not records:
+            return {"ok": True, "inserted": 0, "duplicated": 0, "record_ids": [], "queued": False}
+        normalized_records: list[dict[str, Any]] = []
+        for raw in records:
+            rec = dict(raw)
+            if not rec.get("candidate_name"):
+                rec["candidate_name"] = str(rec.get("candidate_uid") or "候选人")[:128]
+            if not rec.get("client_record_id"):
+                seed = f"{rec.get('session_id')}:{rec.get('candidate_uid')}:{rec.get('greet_status')}:{rec.get('greeted_at')}"
+                rec["client_record_id"] = "rec-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+            timings = rec.get("stage_timings")
+            if isinstance(timings, list):
+                clean_timings = []
+                for t in timings:
+                    if not isinstance(t, dict):
+                        continue
+                    sname = str(t.get("stage_name") or "").strip()
+                    if sname not in VALID_STAGE_NAMES:
+                        continue
+                    clean_timings.append(
+                        {
+                            "session_id": t.get("session_id") or rec.get("session_id"),
+                            "candidate_uid": str(t.get("candidate_uid") or rec.get("candidate_uid") or ""),
+                            "stage_name": sname,
+                            "started_at": t.get("started_at"),
+                            "ended_at": t.get("ended_at"),
+                            "duration_ms": max(0, int(t.get("duration_ms") or 0)),
+                        }
+                    )
+                rec["stage_timings"] = clean_timings
+            normalized_records.append(rec)
+
+        body = {"records": normalized_records}
+        try:
+            resp = self._request_json("POST", "/candidates/batch", body=body, auth_required=True)
+            return {"ok": True, "queued": False, **resp}
+        except PlatformClientError as exc:
+            if enqueue_on_failure and exc.retryable:
+                self._enqueue_retry("candidates_batch", body, str(exc))
+                return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
+            raise
+
+    def upload_candidate_asset(
+        self,
+        candidate_uid: str,
+        asset_kind: str,
+        image_bytes: bytes,
+        *,
+        filename: str | None = None,
+        mime_type: str = "image/png",
+        candidate_record_id: int | None = None,
+        candidate_name: str = "",
+        enqueue_on_failure: bool = True,
+    ) -> dict[str, Any]:
+        uid = str(candidate_uid or "").strip()
+        if not uid:
+            raise ValueError("candidate_uid_required")
+        if asset_kind not in VALID_ASSET_KINDS:
+            raise ValueError(f"invalid_asset_kind:{asset_kind}")
+        raw = bytes(image_bytes or b"")
+        if not raw:
+            raise ValueError("empty_asset_bytes")
+
+        resolved_filename = filename or (f"{asset_kind}.png" if mime_type == "image/png" else f"{asset_kind}.bin")
+        fields: dict[str, str] = {
+            "asset_kind": asset_kind,
+            "candidate_name": str(candidate_name or ""),
+        }
+        if candidate_record_id is not None:
+            fields["candidate_record_id"] = str(int(candidate_record_id))
+
+        quoted_uid = urllib.parse.quote(uid, safe="")
+        try:
+            resp = self._request_multipart(
+                f"/candidates/{quoted_uid}/assets",
+                fields=fields,
+                file_field="file",
+                filename=resolved_filename,
+                content_type=mime_type,
+                file_bytes=raw,
+            )
+            return {"ok": True, "queued": False, **resp}
+        except PlatformClientError as exc:
+            if enqueue_on_failure and exc.retryable:
+                self._enqueue_retry(
+                    "candidate_asset",
+                    {
+                        "candidate_uid": uid,
+                        "asset_kind": asset_kind,
+                        "image_bytes": raw,
+                        "filename": resolved_filename,
+                        "mime_type": mime_type,
+                        "candidate_record_id": candidate_record_id,
+                        "candidate_name": candidate_name,
+                    },
+                    str(exc),
+                )
+                return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
+            raise
+
+    def ingest_chat(
+        self,
+        candidate_name: str,
+        messages: list[dict[str, Any]],
+        *,
+        candidate_uid: str | None = None,
+        candidate_hash: str | None = None,
+        company_id: int | None = None,
+        job_id: int | None = None,
+        job_title: str = "",
+        enqueue_on_failure: bool = True,
+    ) -> dict[str, Any]:
+        cname = str(candidate_name or "").strip()
+        if not cname or not messages:
+            raise ValueError("candidate_name_and_messages_required")
+        normalized_msgs: list[dict[str, Any]] = []
+        for idx, m in enumerate(messages):
+            if not isinstance(m, dict) or not str(m.get("content") or "").strip():
+                continue
+            item = dict(m)
+            item.setdefault("direction", "candidate")
+            item.setdefault("source", "manual")
+            item.setdefault("sent_status", "sent")
+            item.setdefault("message_time", _utc_now_iso())
+            if not item.get("client_message_id"):
+                seed = f"{candidate_uid or cname}:{idx}:{item['direction']}:{item['content']}:{item['message_time']}"
+                item["client_message_id"] = "msg-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+            normalized_msgs.append(item)
+        if not normalized_msgs:
+            raise ValueError("messages_required")
+
+        body: dict[str, Any] = {
+            "candidate_uid": candidate_uid,
+            "candidate_name": cname,
+            "candidate_hash": candidate_hash,
+            "company_id": company_id,
+            "job_id": job_id,
+            "job_title": str(job_title or ""),
+            "messages": normalized_msgs,
+        }
+        try:
+            resp = self._request_json("POST", "/chats/ingest", body=body, auth_required=True)
+            return {"ok": True, "queued": False, **resp}
+        except PlatformClientError as exc:
+            if enqueue_on_failure and exc.retryable:
+                self._enqueue_retry("chat_ingest", body, str(exc))
+                return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
+            raise
+
+    def report_unanswered_question(
+        self,
+        question_text: str,
+        *,
+        company_id: int | None = None,
+        job_id: int | None = None,
+        conversation_id: int | None = None,
+        candidate_uid: str = "",
+        assigned_sales_bd_id: int | None = None,
+        topic_category: str = "general",
+        context_messages: list[dict[str, Any]] | None = None,
+        enqueue_on_failure: bool = True,
+    ) -> dict[str, Any]:
+        qtext = str(question_text or "").strip()
+        if not qtext:
+            raise ValueError("question_text_required")
+        body: dict[str, Any] = {
+            "company_id": company_id,
+            "job_id": job_id,
+            "conversation_id": conversation_id,
+            "candidate_uid": str(candidate_uid or "").strip(),
+            "assigned_sales_bd_id": assigned_sales_bd_id,
+            "question_text": qtext,
+            "topic_category": str(topic_category or "general").strip(),
+            "context_messages": list(context_messages or []),
+        }
+        try:
+            resp = self._request_json("POST", "/unanswered-questions", body=body, auth_required=True)
+            return {"ok": True, "queued": False, **resp}
+        except PlatformClientError as exc:
+            if enqueue_on_failure and exc.retryable:
+                self._enqueue_retry("unanswered_question", body, str(exc))
+                return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
+            raise
+
+    # ------------------------------------------------------------------ Local Retry Queue (Idempotent)
+
+    def _enqueue_retry(self, kind: str, payload: dict[str, Any], error: str) -> None:
+        with self._lock:
+            self._retry_queue.append(_RetryTask(kind=kind, payload=payload, attempts=1, last_error=error))
+
+    def flush_retry_queue(self, *, max_items: int | None = None) -> dict[str, Any]:
+        """Replay queued telemetry/candidate/asset/chat/unanswered items idempotently."""
+        succeeded = 0
+        requeued = 0
+        dropped = 0
+        limit = max_items if max_items is not None else len(self._retry_queue)
+        processed = 0
+
+        while processed < limit:
+            with self._lock:
+                if not self._retry_queue:
+                    break
+                task = self._retry_queue.popleft()
+            processed += 1
+            try:
+                if task.kind == "telemetry_events":
+                    self._request_json("POST", "/telemetry/events/batch", body=task.payload, auth_required=True)
+                elif task.kind == "candidates_batch":
+                    self._request_json("POST", "/candidates/batch", body=task.payload, auth_required=True)
+                elif task.kind == "candidate_asset":
+                    p = task.payload
+                    self.upload_candidate_asset(
+                        p["candidate_uid"],
+                        p["asset_kind"],
+                        p["image_bytes"],
+                        filename=p.get("filename"),
+                        mime_type=p.get("mime_type", "image/png"),
+                        candidate_record_id=p.get("candidate_record_id"),
+                        candidate_name=p.get("candidate_name", ""),
+                        enqueue_on_failure=False,
+                    )
+                elif task.kind == "chat_ingest":
+                    self._request_json("POST", "/chats/ingest", body=task.payload, auth_required=True)
+                elif task.kind == "unanswered_question":
+                    self._request_json("POST", "/unanswered-questions", body=task.payload, auth_required=True)
+                else:
+                    dropped += 1
+                    continue
+                succeeded += 1
+            except PlatformClientError as exc:
+                if exc.retryable or exc.status_code == 401:
+                    task.attempts += 1
+                    task.last_error = str(exc)
+                    with self._lock:
+                        self._retry_queue.append(task)
+                    requeued += 1
+                    # Stop early on network outage so we don't spin through every queued item
+                    if exc.code == "network_error":
+                        break
+                else:
+                    dropped += 1
+            except Exception:
+                dropped += 1
+
+        return {
+            "succeeded": succeeded,
+            "requeued": requeued,
+            "dropped": dropped,
+            "remaining": self.pending_queue_size,
+        }
+
+
+class PlatformTelemetryReporter:
+    """Non-blocking background telemetry/candidate/asset reporter hook for ElectronGreetingLoop.
+
+    All report methods enqueue work onto a bounded daemon worker queue and return immediately
+    so network latency or cloud outages NEVER block greeting or reply automation.
+    """
+
+    def __init__(
+        self,
+        client: PlatformClient,
+        *,
+        company_id: int | None = None,
+        job_id: int | None = None,
+        device_id: str = "",
+        max_pending: int = 256,
+        on_error: Callable[[str], None] | None = None,
+    ) -> None:
+        self.client = client
+        mapping = client.active_mapping or {}
+        self.company_id = company_id if company_id is not None else mapping.get("company_id")
+        self.job_id = job_id if job_id is not None else mapping.get("job_id")
+        self.device_id = str(device_id or socket.gethostname() or "desktop")[:128]
+        self._on_error = on_error
+        self._session_id: int | None = None
+        self._session_uid: str | None = None
+        self._queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=max(16, int(max_pending)))
+        self._closed = threading.Event()
+        self._worker = threading.Thread(
+            target=self._run_worker,
+            name="platform-telemetry-reporter",
+            daemon=True,
+        )
+        self._worker.start()
+
+    def _enqueue(self, action: str, payload: dict[str, Any]) -> bool:
+        if self._closed.is_set() or not self.client.is_authenticated or self.client.offline_mode:
+            return False
+        try:
+            self._queue.put_nowait((action, payload))
+            return True
+        except queue.Full:
+            return False
+
+    def start_session(self, *, run_id: str, position: str = "") -> bool:
+        self._session_uid = f"run-{run_id[:24]}"
+        return self._enqueue(
+            "start_session",
+            {
+                "session_uid": self._session_uid,
+                "device_id": self.device_id,
+                "position": position,
+                "started_at": _utc_now_iso(),
+            },
+        )
+
+    def report_candidate(
+        self,
+        record: dict[str, Any],
+        *,
+        original_image_bytes: bytes | None = None,
+        highlighted_image_bytes: bytes | None = None,
+        ocr_text: str = "",
+    ) -> bool:
+        return self._enqueue(
+            "candidate",
+            {
+                "record": dict(record),
+                "original_image_bytes": original_image_bytes,
+                "highlighted_image_bytes": highlighted_image_bytes,
+                "ocr_text": ocr_text,
+            },
+        )
+
+    def report_event(
+        self,
+        event_type: str,
+        *,
+        duration_delta_seconds: int = 0,
+        payload: dict[str, Any] | None = None,
+    ) -> bool:
+        return self._enqueue(
+            "event",
+            {
+                "event_type": event_type,
+                "event_time": _utc_now_iso(),
+                "duration_delta_seconds": max(0, int(duration_delta_seconds)),
+                "payload": dict(payload or {}),
+            },
+        )
+
+    def report_unanswered_question(
+        self,
+        question_text: str,
+        *,
+        candidate_uid: str = "",
+        topic_category: str = "general",
+        context_messages: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        return self._enqueue(
+            "unanswered_question",
+            {
+                "question_text": question_text,
+                "candidate_uid": candidate_uid,
+                "topic_category": topic_category,
+                "context_messages": list(context_messages or []),
+            },
+        )
+
+    def finish_session(self, summary: dict[str, Any] | None = None, *, flush_timeout_s: float = 3.0) -> None:
+        self.report_event("stop", payload={"summary": summary or {}})
+        self.close(timeout_s=flush_timeout_s)
+
+    def close(self, *, timeout_s: float = 3.0) -> None:
+        if not self._closed.is_set():
+            self._closed.set()
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                pass
+        if self._worker.is_alive() and self._worker is not threading.current_thread():
+            self._worker.join(timeout=max(0.1, float(timeout_s)))
+
+    def _run_worker(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                self._queue.task_done()
+                break
+            action, payload = item
+            try:
+                self._handle_task(action, payload)
+            except Exception as exc:
+                if self._on_error is not None:
+                    try:
+                        self._on_error(f"{action}:{exc}")
+                    except Exception:
+                        pass
+            finally:
+                self._queue.task_done()
+
+    def _handle_task(self, action: str, payload: dict[str, Any]) -> None:
+        if not self.client.is_authenticated or self.client.offline_mode:
+            return
+        if action == "start_session":
+            try:
+                res = self.client.start_telemetry_session(
+                    session_uid=payload.get("session_uid"),
+                    device_id=payload.get("device_id", self.device_id),
+                    started_at=payload.get("started_at"),
+                    status="running",
+                )
+                if isinstance(res.get("id"), int):
+                    self._session_id = res["id"]
+                self.client.upload_telemetry_events(
+                    [
+                        {
+                            "session_id": self._session_id,
+                            "session_uid": self._session_uid,
+                            "event_type": "start",
+                            "event_time": payload.get("started_at"),
+                            "payload": {"position": payload.get("position", "")},
+                        }
+                    ],
+                    enqueue_on_failure=True,
+                )
+            except PlatformClientError:
+                pass
+            return
+
+        if action == "event":
+            try:
+                self.client.upload_telemetry_events(
+                    [
+                        {
+                            "session_id": self._session_id,
+                            "session_uid": self._session_uid,
+                            "event_type": payload["event_type"],
+                            "event_time": payload.get("event_time"),
+                            "duration_delta_seconds": payload.get("duration_delta_seconds", 0),
+                            "payload": payload.get("payload") or {},
+                        }
+                    ],
+                    enqueue_on_failure=True,
+                )
+            except PlatformClientError:
+                pass
+            return
+
+        if action == "candidate":
+            rec = dict(payload["record"])
+            rec.setdefault("session_id", self._session_id)
+            if rec.get("company_id") is None and self.company_id is not None:
+                rec["company_id"] = self.company_id
+            if rec.get("job_id") is None and self.job_id is not None:
+                rec["job_id"] = self.job_id
+            for timing in rec.get("stage_timings") or []:
+                if isinstance(timing, dict) and timing.get("session_id") is None:
+                    timing["session_id"] = self._session_id
+
+            record_id: int | None = None
+            try:
+                res = self.client.upload_candidates_batch([rec], enqueue_on_failure=True)
+                ids = res.get("record_ids") if isinstance(res, dict) else None
+                if isinstance(ids, list) and ids:
+                    record_id = int(ids[0])
+            except PlatformClientError:
+                pass
+
+            uid = str(rec.get("candidate_uid") or rec.get("candidate_hash") or "").strip()
+            cname = str(rec.get("candidate_name") or "").strip()
+            if uid:
+                orig_bytes = payload.get("original_image_bytes")
+                if isinstance(orig_bytes, (bytes, bytearray)) and orig_bytes:
+                    try:
+                        self.client.upload_candidate_asset(
+                            uid,
+                            "original_image",
+                            bytes(orig_bytes),
+                            filename=f"{uid}_original.png",
+                            mime_type="image/png",
+                            candidate_record_id=record_id,
+                            candidate_name=cname,
+                            enqueue_on_failure=True,
+                        )
+                    except PlatformClientError:
+                        pass
+
+                marked_bytes = payload.get("highlighted_image_bytes")
+                if isinstance(marked_bytes, (bytes, bytearray)) and marked_bytes:
+                    try:
+                        self.client.upload_candidate_asset(
+                            uid,
+                            "highlighted_image",
+                            bytes(marked_bytes),
+                            filename=f"{uid}_highlighted.png",
+                            mime_type="image/png",
+                            candidate_record_id=record_id,
+                            candidate_name=cname,
+                            enqueue_on_failure=True,
+                        )
+                    except PlatformClientError:
+                        pass
+
+                ocr_text = str(payload.get("ocr_text") or "").strip()
+                if ocr_text:
+                    try:
+                        self.client.upload_candidate_asset(
+                            uid,
+                            "ocr_text",
+                            ocr_text.encode("utf-8"),
+                            filename=f"{uid}_ocr.txt",
+                            mime_type="text/plain; charset=utf-8",
+                            candidate_record_id=record_id,
+                            candidate_name=cname,
+                            enqueue_on_failure=True,
+                        )
+                    except PlatformClientError:
+                        pass
+
+            # Opportunistically drain any previously queued retry items
+            if self.client.pending_queue_size > 0:
+                self.client.flush_retry_queue(max_items=5)
+            return
+
+        if action == "unanswered_question":
+            try:
+                self.client.report_unanswered_question(
+                    payload["question_text"],
+                    company_id=self.company_id,
+                    job_id=self.job_id,
+                    candidate_uid=payload.get("candidate_uid", ""),
+                    topic_category=payload.get("topic_category", "general"),
+                    context_messages=payload.get("context_messages") or [],
+                    enqueue_on_failure=True,
+                )
+            except PlatformClientError:
+                pass

@@ -260,3 +260,154 @@ export interface DiagnosticsExportResult {
   output_path: string;
   redacted_items: number;
 }
+
+export type PlatformRole =
+  | 'super_admin'
+  | 'admin'
+  | 'recruiting_lead'
+  | 'recruiter'
+  | 'sales_bd';
+
+export interface PlatformUser {
+  id: number | null;
+  username: string;
+  display_name: string;
+  role: PlatformRole;
+  team_id: string | null;
+  team_name: string;
+  is_active: boolean;
+}
+
+export interface PlatformAiProfile {
+  configured: boolean;
+  provider: string;
+  model: string;
+  base_url: string;
+  key_masked: string;
+  masked_key?: string;
+  source: string;
+}
+
+export interface DailyMappingResult {
+  id: number;
+  mapping_date: string;
+  recruiter_id?: number;
+  boss_account_label: string;
+  boss_published_title: string;
+  company_id: number;
+  job_id: number;
+  wordbook_id: number | null;
+  reply_enabled: boolean;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface PlatformStatusResult {
+  ok?: boolean;
+  authenticated: boolean;
+  offline_mode: boolean;
+  base_url: string;
+  base_url_masked: string;
+  token_masked: string;
+  user: PlatformUser | null;
+  ai_profile: PlatformAiProfile | null;
+  cloud_ai_ready: boolean;
+  active_mapping: DailyMappingResult | null;
+  pending_queue_size: number;
+  message?: string;
+  matched_ai_engine?: PlatformAiProfile | null;
+  refresh_error?: string;
+}
+
+export interface PlatformLoginPayload {
+  base_url?: string;
+  username: string;
+  password: string;
+}
+
+export interface PlatformRegisterPayload {
+  base_url?: string;
+  employee_name: string;
+  display_name?: string;
+  username: string;
+  password: string;
+}
+
+export interface PlatformRuntimeAiResult extends PlatformAiProfile {
+  ok: boolean;
+  cloud_ai_ready: boolean;
+  ai_profile: PlatformAiProfile;
+}
+
+export interface SelectorWordbookInfo {
+  id: number;
+  code: string;
+  title: string;
+  version: number;
+}
+
+export interface SelectorRagSyncInfo {
+  active_slices: number;
+  last_synced_at: string | null;
+  rag_ready: boolean;
+}
+
+export interface SelectorJobItem {
+  job_id: number;
+  job_code: string;
+  title: string;
+  salary_structure: string;
+  work_location: string;
+  status: string;
+  content_sha256: string;
+  wordbook: SelectorWordbookInfo | null;
+  rag_sync: SelectorRagSyncInfo;
+}
+
+export interface SelectorCompanyGroup {
+  company_id: number;
+  company_code: string;
+  company_name: string;
+  city: string;
+  status: string;
+  jobs: SelectorJobItem[];
+}
+
+export interface SelectorCatalogResult {
+  items: SelectorCompanyGroup[];
+  company_count: number;
+  job_count: number;
+}
+
+export interface DailyMappingPayload {
+  boss_account_label: string;
+  boss_published_title: string;
+  company_id?: number | null;
+  job_id: number;
+  wordbook_id?: number | null;
+  reply_enabled?: boolean;
+  mapping_date?: string;
+}
+
+export interface SyncedWordbookItem {
+  wordbook_id: number;
+  code: string;
+  title: string;
+  company_id?: number | null;
+  job_id?: number | null;
+  company_name: string;
+  job_title: string;
+  effective_source: 'local_override' | 'team_published';
+  published_version: number;
+  override_base_version: number | null;
+  has_newer_team_version: boolean;
+  override_note?: string;
+}
+
+export interface WordbooksSyncResult {
+  ok: boolean;
+  source: string;
+  count: number;
+  items: SyncedWordbookItem[];
+  synced_at: string;
+}

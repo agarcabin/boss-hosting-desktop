@@ -12,20 +12,24 @@ import type {
   ActiveAlert,
   AppConfigResult,
   BossWindowEvent,
+  DailyMappingResult,
   DockMode,
   HealthLevel,
   HostInfo,
   JobSummary,
   LogEntry,
+  PlatformStatusResult,
   ReplyMappingRow,
   ReplyQueueEvent,
   RunStatusResult,
+  SelectorCatalogResult,
   TakeoverItem,
 } from './types/ipc';
 import { ipc, isTauriRuntime, normalizeHealthAlert, normalizeRunStatus } from './lib/ipc';
 import { EdgeStrip } from './components/EdgeStrip';
 import { AnomalyAlertBanner, type AlertBusyAction } from './components/AnomalyAlertBanner';
 import { OnboardingBanner } from './components/OnboardingBanner';
+import { PlatformAuthGate, PlatformStatusBar } from './components/PlatformAuthGate';
 import { HostingTab } from './components/HostingTab';
 import { ReplyTab } from './components/ReplyTab';
 import { JobsTab } from './components/JobsTab';
@@ -94,11 +98,30 @@ const DEFAULT_REPLY_QUEUE: ReplyQueueEvent = {
   active_candidate_label: null,
 };
 
+const DEFAULT_PLATFORM_STATUS: PlatformStatusResult = {
+  authenticated: false,
+  offline_mode: false,
+  base_url: '',
+  base_url_masked: '',
+  token_masked: '',
+  user: null,
+  ai_profile: null,
+  cloud_ai_ready: false,
+  active_mapping: null,
+  pending_queue_size: 0,
+};
+
 export function App(): React.JSX.Element {
   const [activeTab, setActiveTab] = useState<TabKey>('hosting');
   const [bossWindow, setBossWindow] = useState<BossWindowEvent>(DEFAULT_BOSS_WINDOW);
   const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
   const [config, setConfig] = useState<AppConfigResult>(DEFAULT_CONFIG);
+  const [platformStatus, setPlatformStatus] = useState<PlatformStatusResult>(
+    DEFAULT_PLATFORM_STATUS,
+  );
+  const [platformHydrated, setPlatformHydrated] = useState<boolean>(false);
+  const [showAuthGateOverride, setShowAuthGateOverride] = useState<boolean>(false);
+  const [selectorCatalog, setSelectorCatalog] = useState<SelectorCatalogResult | null>(null);
   const [runStatus, setRunStatus] = useState<RunStatusResult>(DEFAULT_RUN_STATUS);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string>('');
@@ -148,7 +171,7 @@ export function App(): React.JSX.Element {
         }
       }
 
-      const [cfgRes, jobsRes, statusRes, anomalyRes, mapRes, takeRes, logRes] =
+      const [cfgRes, jobsRes, statusRes, anomalyRes, mapRes, takeRes, logRes, platRes] =
         await Promise.allSettled([
           ipc.configGet(),
           ipc.jobsList(),
@@ -157,9 +180,24 @@ export function App(): React.JSX.Element {
           ipc.replyMappingsGet(),
           ipc.replyTakeoversList(),
           ipc.logsRecent(60),
+          ipc.platformStatus(),
         ]);
       if (!active) return;
       if (cfgRes.status === 'fulfilled') setConfig(cfgRes.value);
+      if (platRes.status === 'fulfilled') {
+        setPlatformStatus(platRes.value);
+        if (platRes.value.authenticated) {
+          void ipc
+            .platformSelectorCatalog()
+            .then((cat) => {
+              if (active) setSelectorCatalog(cat);
+            })
+            .catch(() => {
+              // Keep UI responsive even if catalog fetch fails transiently.
+            });
+        }
+      }
+      setPlatformHydrated(true);
       if (jobsRes.status === 'fulfilled') {
         setJobs(jobsRes.value);
         if (jobsRes.value.length > 0) {
@@ -352,6 +390,54 @@ export function App(): React.JSX.Element {
     }
   }, [activeAlert]);
 
+  const refreshSelectorCatalog = useCallback(async () => {
+    const cat = await ipc.platformSelectorCatalog();
+    setSelectorCatalog(cat);
+  }, []);
+
+  const handlePlatformAuthenticated = useCallback(
+    (next: PlatformStatusResult) => {
+      setPlatformStatus(next);
+      setShowAuthGateOverride(false);
+      void ipc
+        .platformSelectorCatalog()
+        .then((cat) => setSelectorCatalog(cat))
+        .catch(() => {
+          // User can retry from selector card.
+        });
+    },
+    [],
+  );
+
+  const handlePlatformOffline = useCallback((next: PlatformStatusResult) => {
+    setPlatformStatus(next);
+    setShowAuthGateOverride(false);
+  }, []);
+
+  const handlePlatformLogout = useCallback(async () => {
+    try {
+      const next = await ipc.platformLogout();
+      setPlatformStatus(next);
+      setSelectorCatalog(null);
+      setShowAuthGateOverride(false);
+      notify('已退出云端平台登录', 'info');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }, [notify]);
+
+  const handleMappingConfirmed = useCallback((mapping: DailyMappingResult) => {
+    setPlatformStatus((prev) => ({
+      ...prev,
+      active_mapping: mapping,
+    }));
+  }, []);
+
+  const effectiveConfigured = config.configured || platformStatus.cloud_ai_ready;
+  const shouldShowAuthGate =
+    platformHydrated &&
+    ((!platformStatus.authenticated && !platformStatus.offline_mode) || showAuthGateOverride);
+
   const healthLevel: HealthLevel = useMemo(() => {
     if (
       activeAlert?.severity === 'critical' ||
@@ -362,14 +448,14 @@ export function App(): React.JSX.Element {
     if (activeAlert?.severity === 'error' || runStatus.phase === 'error') return 'error';
     if (
       activeAlert?.severity === 'warning' ||
-      !config.configured ||
+      !effectiveConfigured ||
       runStatus.phase === 'paused' ||
       !bossWindow.attached
     ) {
       return 'warning';
     }
     return 'ok';
-  }, [activeAlert, config.configured, runStatus.phase, bossWindow.attached]);
+  }, [activeAlert, effectiveConfigured, runStatus.phase, bossWindow.attached]);
 
   const isStrip = bossWindow.mode === 'docked_strip';
   const isPinned = bossWindow.mode === 'pinned_split';
@@ -477,59 +563,84 @@ export function App(): React.JSX.Element {
         >
           <Settings size={13} />
           <span>设置</span>
-          {!config.configured && <span className="tab-dot" />}
+          {!effectiveConfigured && <span className="tab-dot" />}
         </button>
       </nav>
 
       {/* Main Scrollable Content */}
       <main className="drawer-body">
-        {!config.configured && activeTab !== 'settings' && (
-          <OnboardingBanner onGoToSettings={() => setActiveTab('settings')} />
-        )}
-
-        {activeTab === 'hosting' && (
-          <HostingTab
-            bossWindow={bossWindow}
-            runStatus={runStatus}
-            jobs={jobs}
-            logs={logs}
-            selectedJobId={selectedJobId}
-            onSelectJobId={setSelectedJobId}
-            onRunStatusChange={setRunStatus}
+        {shouldShowAuthGate ? (
+          <PlatformAuthGate
+            status={platformStatus}
+            onAuthenticated={handlePlatformAuthenticated}
+            onEnterOffline={handlePlatformOffline}
             onNotify={notify}
           />
-        )}
+        ) : (
+          <>
+            <PlatformStatusBar
+              status={platformStatus}
+              onOpenAuthGate={() => setShowAuthGateOverride(true)}
+              onLogout={() => void handlePlatformLogout()}
+            />
 
-        {activeTab === 'reply' && (
-          <ReplyTab
-            mappings={mappings}
-            jobs={jobs}
-            replyQueue={replyQueue}
-            takeovers={takeovers}
-            onMappingsChange={setMappings}
-            onNotify={notify}
-          />
-        )}
+            {!effectiveConfigured && activeTab !== 'settings' && (
+              <OnboardingBanner onGoToSettings={() => setActiveTab('settings')} />
+            )}
 
-        {activeTab === 'jobs' && (
-          <JobsTab
-            jobs={jobs}
-            selectedJobId={selectedJobId}
-            onSelectJobId={setSelectedJobId}
-            onJobUpdated={(updated) =>
-              setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)))
-            }
-            onNotify={notify}
-          />
-        )}
+            {activeTab === 'hosting' && (
+              <HostingTab
+                bossWindow={bossWindow}
+                runStatus={runStatus}
+                jobs={jobs}
+                logs={logs}
+                selectedJobId={selectedJobId}
+                platformStatus={platformStatus}
+                selectorCatalog={selectorCatalog}
+                onSelectJobId={setSelectedJobId}
+                onRunStatusChange={setRunStatus}
+                onRefreshSelectorCatalog={refreshSelectorCatalog}
+                onMappingConfirmed={handleMappingConfirmed}
+                onNotify={notify}
+              />
+            )}
 
-        {activeTab === 'settings' && (
-          <SettingsTab
-            config={config}
-            hostInfo={hostInfo}
-            onConfigUpdated={setConfig}
-            onNotify={notify}
-          />
+            {activeTab === 'reply' && (
+              <ReplyTab
+                mappings={mappings}
+                jobs={jobs}
+                replyQueue={replyQueue}
+                takeovers={takeovers}
+                onMappingsChange={setMappings}
+                onNotify={notify}
+              />
+            )}
+
+            {activeTab === 'jobs' && (
+              <JobsTab
+                jobs={jobs}
+                selectedJobId={selectedJobId}
+                platformStatus={platformStatus}
+                selectorCatalog={selectorCatalog}
+                onSelectJobId={setSelectedJobId}
+                onJobUpdated={(updated) =>
+                  setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)))
+                }
+                onRefreshSelectorCatalog={refreshSelectorCatalog}
+                onMappingConfirmed={handleMappingConfirmed}
+                onNotify={notify}
+              />
+            )}
+
+            {activeTab === 'settings' && (
+              <SettingsTab
+                config={config}
+                hostInfo={hostInfo}
+                onConfigUpdated={setConfig}
+                onNotify={notify}
+              />
+            )}
+          </>
         )}
       </main>
 

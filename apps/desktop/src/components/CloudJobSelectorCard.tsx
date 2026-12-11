@@ -1,0 +1,370 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  BookOpen,
+  CheckCircle2,
+  Cloud,
+  Layers,
+  RefreshCw,
+  Send,
+} from 'lucide-react';
+import type {
+  DailyMappingResult,
+  PlatformStatusResult,
+  SelectorCatalogResult,
+  SyncedWordbookItem,
+} from '../types/ipc';
+import { ipc } from '../lib/ipc';
+import { FocusSafeInput } from './FocusSafeField';
+
+interface CloudJobSelectorCardProps {
+  platformStatus: PlatformStatusResult;
+  catalog: SelectorCatalogResult | null;
+  activeMapping: DailyMappingResult | null;
+  disabled?: boolean;
+  showWordbookSync?: boolean;
+  onRefreshCatalog: () => Promise<void>;
+  onMappingConfirmed: (mapping: DailyMappingResult) => void;
+  onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
+}
+
+/**
+ * Unified cloud selector (Company -> Unified Job with wordbook version & RAG readiness)
+ * + daily_job_mappings confirmation card shared by HostingTab and JobsTab.
+ */
+export function CloudJobSelectorCard({
+  platformStatus,
+  catalog,
+  activeMapping,
+  disabled = false,
+  showWordbookSync = false,
+  onRefreshCatalog,
+  onMappingConfirmed,
+  onNotify,
+}: CloudJobSelectorCardProps): React.JSX.Element | null {
+  const companies = catalog?.items ?? [];
+  const [companyId, setCompanyId] = useState<number | ''>('');
+  const [jobId, setJobId] = useState<number | ''>('');
+  const [bossPublishedTitle, setBossPublishedTitle] = useState<string>('');
+  const [bossAccountLabel, setBossAccountLabel] = useState<string>('当前BOSS账号');
+  const [replyEnabled, setReplyEnabled] = useState<boolean>(true);
+  const [busy, setBusy] = useState<'refresh' | 'confirm' | 'wordbooks' | null>(null);
+  const [syncedWordbooks, setSyncedWordbooks] = useState<SyncedWordbookItem[] | null>(null);
+
+  // Sync default selection whenever catalog or activeMapping updates
+  useEffect(() => {
+    if (companies.length === 0) return;
+    const matchedComp =
+      companies.find((c) => c.company_id === (activeMapping?.company_id ?? companyId)) ??
+      companies[0];
+    if (matchedComp && matchedComp.company_id !== companyId) {
+      setCompanyId(matchedComp.company_id);
+    }
+    const compJobs = matchedComp?.jobs ?? [];
+    const matchedJob =
+      compJobs.find((j) => j.job_id === (activeMapping?.job_id ?? jobId)) ?? compJobs[0];
+    if (matchedJob && matchedJob.job_id !== jobId) {
+      setJobId(matchedJob.job_id);
+      setBossPublishedTitle((prev) => prev || activeMapping?.boss_published_title || matchedJob.title);
+    }
+  }, [companies, activeMapping, companyId, jobId]);
+
+  const selectedCompany = useMemo(
+    () => companies.find((c) => c.company_id === companyId) ?? companies[0] ?? null,
+    [companies, companyId],
+  );
+  const companyJobs = selectedCompany?.jobs ?? [];
+  const selectedJob = useMemo(
+    () => companyJobs.find((j) => j.job_id === jobId) ?? companyJobs[0] ?? null,
+    [companyJobs, jobId],
+  );
+
+  if (!platformStatus.authenticated) {
+    return null;
+  }
+
+  const handleCompanyChange = (nextCompanyId: number) => {
+    setCompanyId(nextCompanyId);
+    const comp = companies.find((c) => c.company_id === nextCompanyId);
+    const firstJob = comp?.jobs[0] ?? null;
+    setJobId(firstJob ? firstJob.job_id : '');
+    if (firstJob) {
+      setBossPublishedTitle(firstJob.title);
+    }
+  };
+
+  const handleJobChange = (nextJobId: number) => {
+    setJobId(nextJobId);
+    const job = companyJobs.find((j) => j.job_id === nextJobId);
+    if (job) {
+      setBossPublishedTitle(job.title);
+    }
+  };
+
+  const handleRefresh = async () => {
+    setBusy('refresh');
+    try {
+      await onRefreshCatalog();
+      onNotify('已刷新云端企业与统一岗位目录', 'info');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleConfirm = async () => {
+    if (!selectedCompany || !selectedJob) {
+      onNotify('请先选择云端企业与统一岗位', 'warn');
+      return;
+    }
+    const pubTitle = bossPublishedTitle.trim() || selectedJob.title;
+    const accLabel = bossAccountLabel.trim() || '当前BOSS账号';
+    setBusy('confirm');
+    try {
+      const mapping = await ipc.platformConfirmMapping({
+        boss_account_label: accLabel,
+        boss_published_title: pubTitle,
+        company_id: selectedCompany.company_id,
+        job_id: selectedJob.job_id,
+        wordbook_id: selectedJob.wordbook?.id ?? null,
+        reply_enabled: replyEnabled,
+      });
+      onMappingConfirmed(mapping);
+      onNotify(
+        `已上报今日映射：${selectedCompany.company_name} · ${selectedJob.title}`,
+        'info',
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSyncWordbooks = async () => {
+    setBusy('wordbooks');
+    try {
+      const res = await ipc.platformSyncWordbooks();
+      setSyncedWordbooks(res.items);
+      onNotify(`已同步 ${res.count} 份云端词库（含个人覆写状态）`, 'info');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const isCurrentSynced =
+    activeMapping != null &&
+    selectedJob != null &&
+    activeMapping.job_id === selectedJob.job_id;
+
+  return (
+    <section className="card cloud-selector-card" aria-label="云端融合岗位选择器">
+      <div className="card-row">
+        <div className="cloud-selector__head">
+          <Cloud size={13} className="text-brand" />
+          <span className="card-header-mini">云端融合岗位选择器</span>
+        </div>
+        <div className="btn-inline">
+          {showWordbookSync && (
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              disabled={busy !== null}
+              onClick={() => void handleSyncWordbooks()}
+            >
+              <BookOpen size={11} />
+              同步词库
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            disabled={busy !== null}
+            onClick={() => void handleRefresh()}
+          >
+            <RefreshCw size={11} className={busy === 'refresh' ? 'spin' : ''} />
+            刷新目录
+          </button>
+        </div>
+      </div>
+
+      {companies.length === 0 ? (
+        <div className="empty-hint">
+          云端暂无启用中的企业/岗位，请点击「刷新目录」或在 Web 管理台导入。
+        </div>
+      ) : (
+        <>
+          <div className="field-group">
+            <label className="field-label" htmlFor="cloud-company-select">
+              云端统一企业
+            </label>
+            <select
+              id="cloud-company-select"
+              className="select-input"
+              value={selectedCompany?.company_id ?? ''}
+              disabled={disabled || busy !== null}
+              onChange={(e) => handleCompanyChange(Number(e.target.value))}
+            >
+              {companies.map((comp) => (
+                <option key={comp.company_id} value={comp.company_id}>
+                  {comp.company_name}
+                  {comp.city ? `（${comp.city}）` : ''} · {comp.jobs.length}岗
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="field-group">
+            <label className="field-label" htmlFor="cloud-job-select">
+              云端统一岗位
+            </label>
+            <select
+              id="cloud-job-select"
+              className="select-input"
+              value={selectedJob?.job_id ?? ''}
+              disabled={disabled || busy !== null || companyJobs.length === 0}
+              onChange={(e) => handleJobChange(Number(e.target.value))}
+            >
+              {companyJobs.length === 0 ? (
+                <option value="">该企业下暂无启用岗位</option>
+              ) : (
+                companyJobs.map((job) => (
+                  <option key={job.job_id} value={job.job_id}>
+                    {job.title}
+                    {job.wordbook ? ` [词库 v${job.wordbook.version}]` : ''}
+                    {job.rag_sync.rag_ready ? ' [RAG就绪]' : ''}
+                  </option>
+                ))
+              )}
+            </select>
+          </div>
+
+          {selectedJob && (
+            <div className="cloud-job-badges">
+              <span
+                className={`cloud-pill ${
+                  selectedJob.wordbook ? 'cloud-pill--brand' : 'cloud-pill--muted'
+                }`}
+              >
+                <BookOpen size={10} />
+                {selectedJob.wordbook
+                  ? `词库 v${selectedJob.wordbook.version}`
+                  : '暂未绑定词库'}
+              </span>
+              <span
+                className={`cloud-pill ${
+                  selectedJob.rag_sync.rag_ready ? 'cloud-pill--ok' : 'cloud-pill--warn'
+                }`}
+              >
+                <Layers size={10} />
+                {selectedJob.rag_sync.rag_ready
+                  ? `RAG 就绪 (${selectedJob.rag_sync.active_slices}切片)`
+                  : 'RAG 待切片'}
+              </span>
+              {selectedJob.salary_structure && (
+                <span className="cloud-pill cloud-pill--muted" title={selectedJob.salary_structure}>
+                  {selectedJob.salary_structure.slice(0, 18)}
+                  {selectedJob.salary_structure.length > 18 ? '…' : ''}
+                </span>
+              )}
+            </div>
+          )}
+
+          <div className="field-row">
+            <div className="field-group flex-1">
+              <label className="field-label" htmlFor="cloud-boss-title">
+                BOSS 发布岗位名称
+              </label>
+              <FocusSafeInput
+                id="cloud-boss-title"
+                type="text"
+                className="text-input"
+                placeholder="输入当前 BOSS 在招岗位名"
+                value={bossPublishedTitle}
+                disabled={disabled || busy !== null}
+                onChange={(e) => setBossPublishedTitle(e.target.value)}
+              />
+            </div>
+            <div className="field-group cloud-account-field">
+              <label className="field-label" htmlFor="cloud-boss-account">
+                BOSS 账号标识
+              </label>
+              <FocusSafeInput
+                id="cloud-boss-account"
+                type="text"
+                className="text-input"
+                placeholder="如 专员A"
+                value={bossAccountLabel}
+                disabled={disabled || busy !== null}
+                onChange={(e) => setBossAccountLabel(e.target.value)}
+              />
+            </div>
+          </div>
+
+          <div className="card-row">
+            <label className="switch-row switch-row--toggle">
+              <input
+                type="checkbox"
+                checked={replyEnabled}
+                disabled={disabled || busy !== null}
+                onChange={(e) => setReplyEnabled(e.target.checked)}
+              />
+              <span className="cloud-toggle-text">同步启用自动回复</span>
+            </label>
+            <button
+              type="button"
+              className="btn btn-primary btn-xs"
+              disabled={disabled || busy !== null || !selectedJob}
+              onClick={() => void handleConfirm()}
+            >
+              <Send size={11} />
+              {busy === 'confirm' ? '上报中...' : '确认今日映射'}
+            </button>
+          </div>
+
+          {isCurrentSynced && activeMapping && (
+            <div className="cloud-sync-ok">
+              <CheckCircle2 size={12} />
+              <span>
+                已同步今日映射（{activeMapping.mapping_date} ·{' '}
+                {activeMapping.boss_published_title}）
+              </span>
+            </div>
+          )}
+        </>
+      )}
+
+      {showWordbookSync && syncedWordbooks && (
+        <div className="cloud-wordbooks-list">
+          <div className="field-label">已同步云端词库（{syncedWordbooks.length}）</div>
+          {syncedWordbooks.length === 0 ? (
+            <div className="empty-hint">暂无可用云端词库。</div>
+          ) : (
+            syncedWordbooks.map((wb) => (
+              <div key={wb.wordbook_id} className="cloud-wb-row">
+                <div className="cloud-wb-title">
+                  {wb.company_name ? `${wb.company_name} · ` : ''}
+                  {wb.title}
+                </div>
+                <div className="cloud-wb-tags">
+                  <span className="cloud-pill cloud-pill--brand">
+                    {wb.effective_source === 'local_override'
+                      ? `个人覆写(基v${wb.override_base_version ?? wb.published_version})`
+                      : `团队版 v${wb.published_version}`}
+                  </span>
+                  {wb.has_newer_team_version && (
+                    <span className="cloud-pill cloud-pill--warn">
+                      团队已更新至 v{wb.published_version}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
