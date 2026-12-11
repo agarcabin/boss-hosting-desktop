@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   AlertTriangle,
+  Bug,
   CheckCircle2,
   Clock,
   Info,
@@ -20,6 +21,7 @@ interface AnomalyAlertBannerProps {
   onRecallBoss: () => void;
   onResumeHosting: () => void;
   onAcknowledge: () => void;
+  onReportIssue?: (alert: ActiveAlert) => void;
 }
 
 function formatDetectedTime(raw: string): string {
@@ -73,6 +75,7 @@ export function AnomalyAlertBanner({
   onRecallBoss,
   onResumeHosting,
   onAcknowledge,
+  onReportIssue,
 }: AnomalyAlertBannerProps): React.JSX.Element {
   const isBlocking =
     alert.requires_manual_resume ||
@@ -106,14 +109,27 @@ export function AnomalyAlertBanner({
             </div>
             {alert.detail && <div className="anomaly-banner__detail">{alert.detail}</div>}
           </div>
-          <button
-            type="button"
-            className="btn btn-secondary btn-xs anomaly-banner__ack-btn"
-            disabled={busyAction !== null}
-            onClick={onAcknowledge}
-          >
-            {busyAction === 'ack' ? '处理中...' : '知道了'}
-          </button>
+          <div className="btn-inline">
+            {onReportIssue && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={busyAction !== null}
+                onClick={() => onReportIssue(alert)}
+              >
+                <Bug size={11} />
+                上报
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs anomaly-banner__ack-btn"
+              disabled={busyAction !== null}
+              onClick={onAcknowledge}
+            >
+              {busyAction === 'ack' ? '处理中...' : '知道了'}
+            </button>
+          </div>
         </div>
       </section>
     );
@@ -183,6 +199,18 @@ export function AnomalyAlertBanner({
             ? '正在复查页面状态...'
             : '我已完成验证，继续托管'}
         </button>
+
+        {onReportIssue && (
+          <button
+            type="button"
+            className="btn btn-critical-recall-subtle full-width"
+            disabled={busyAction !== null}
+            onClick={() => onReportIssue(alert)}
+          >
+            <Bug size={13} />
+            上报异常给平台研发
+          </button>
+        )}
       </div>
     </section>
   );

@@ -36,6 +36,8 @@ const ROLE_LABELS: Record<PlatformRole, string> = {
 interface PlatformAuthGateProps {
   status: PlatformStatusResult;
   standalone?: boolean;
+  appVersion?: string;
+  releaseChannel?: 'stable' | 'beta';
   onAuthenticated: (
     next: PlatformStatusResult,
     options?: { autoLaunchBoss: boolean },
@@ -54,6 +56,8 @@ interface PlatformAuthGateProps {
 export function PlatformAuthGate({
   status,
   standalone = false,
+  appVersion = '0.0.1',
+  releaseChannel = 'stable',
   onAuthenticated,
   onEnterOffline,
   onRefreshPermissions,
@@ -275,6 +279,12 @@ export function PlatformAuthGate({
             <Cloud size={13} />
           </span>
           <span className="auth-titlebar__name">招呼托管桌面端</span>
+          <span
+            className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}
+            title={`当前版本 v${appVersion}（${releaseChannel === 'beta' ? '测试版通道 beta' : '正式版通道 stable'}）`}
+          >
+            v{appVersion} · {releaseChannel}
+          </span>
         </div>
         <div className="auth-titlebar__controls">
           <button

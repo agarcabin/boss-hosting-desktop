@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   Briefcase,
+  Bug,
   ChevronLeft,
   ChevronRight,
   MessageSquareText,
@@ -27,6 +28,7 @@ import type {
   RunStatusResult,
   SelectorCatalogResult,
   TakeoverItem,
+  UpdateCheckResult,
 } from './types/ipc';
 import {
   DEFAULT_PLATFORM_BASE_URL,
@@ -43,6 +45,7 @@ import { HostingTab } from './components/HostingTab';
 import { ReplyTab } from './components/ReplyTab';
 import { JobsTab } from './components/JobsTab';
 import { SettingsTab } from './components/SettingsTab';
+import { ErrorReportModal, type ErrorReportPrefill } from './components/ErrorReportModal';
 
 type TabKey = 'hosting' | 'reply' | 'jobs' | 'settings';
 
@@ -102,6 +105,7 @@ const DEFAULT_CONFIG: AppConfigResult = {
     human_mouse_trajectory: true,
     user_input_avoidance: true,
     auto_start_tray: false,
+    check_beta_updates: false,
   },
 };
 
@@ -159,8 +163,13 @@ export function App(): React.JSX.Element {
   const [alertBusyAction, setAlertBusyAction] = useState<AlertBusyAction>(null);
   const [resumeRejectedMessage, setResumeRejectedMessage] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [updateState, setUpdateState] = useState<UpdateCheckResult | null>(null);
+  const [errorReportsPending, setErrorReportsPending] = useState<number>(0);
+  const [errorModalOpen, setErrorModalOpen] = useState<boolean>(false);
+  const [errorModalPrefill, setErrorModalPrefill] = useState<ErrorReportPrefill | null>(null);
   const leaveCollapseTimerRef = useRef<number | null>(null);
   const lastStandaloneSyncRef = useRef<boolean | null>(null);
+  const lastGlobalErrTsRef = useRef<number>(0);
 
   const clearLeaveCollapseTimer = useCallback(() => {
     if (leaveCollapseTimerRef.current !== null) {
@@ -176,7 +185,53 @@ export function App(): React.JSX.Element {
     setToast({ id, level, text });
     window.setTimeout(() => {
       setToast((prev) => (prev && prev.id === id ? null : prev));
-    }, 4200);
+    }, level === 'error' ? 6000 : 4200);
+  }, []);
+
+  const openErrorReport = useCallback((prefill?: ErrorReportPrefill) => {
+    setErrorModalPrefill(prefill ?? null);
+    setErrorModalOpen(true);
+  }, []);
+
+  // Global uncaught error & unhandled rejection capture -> sanitized automatic error report.
+  useEffect(() => {
+    const reportWindowError = (title: string, message: string, stack: string) => {
+      const now = Date.now();
+      if (now - lastGlobalErrTsRef.current < 15000) return;
+      lastGlobalErrTsRef.current = now;
+      void ipc
+        .errorReportSubmit({
+          trigger_stage: 'startup',
+          error_type: 'crash',
+          severity: 'error',
+          title: title.slice(0, 200),
+          message,
+          stack_trace: stack,
+          manual: false,
+        })
+        .then((res) => setErrorReportsPending(res.pending_count))
+        .catch(() => {
+          // Avoid recursive error loops if sidecar is disconnected.
+        });
+    };
+
+    const onError = (event: ErrorEvent) => {
+      const msg = event.message || String(event.error || 'Window error');
+      const stack = event.error instanceof Error ? event.error.stack || '' : '';
+      reportWindowError(`前端未捕获异常：${msg}`, msg, stack);
+    };
+    const onRejection = (event: PromiseRejectionEvent) => {
+      const reason = event.reason;
+      const msg = reason instanceof Error ? reason.message : String(reason || 'Unhandled rejection');
+      const stack = reason instanceof Error ? reason.stack || '' : '';
+      reportWindowError(`前端未处理 Promise 异常：${msg}`, msg, stack);
+    };
+    window.addEventListener('error', onError);
+    window.addEventListener('unhandledrejection', onRejection);
+    return () => {
+      window.removeEventListener('error', onError);
+      window.removeEventListener('unhandledrejection', onRejection);
+    };
   }, []);
 
   /** Launch or wake BOSS Electron if it isn't currently visible so companion sidebar docks smoothly. */
@@ -230,7 +285,7 @@ export function App(): React.JSX.Element {
         }
       }
 
-      const [cfgRes, jobsRes, statusRes, anomalyRes, mapRes, takeRes, logRes, platRes] =
+      const [cfgRes, jobsRes, statusRes, anomalyRes, mapRes, takeRes, logRes, platRes, errStatRes, updStatRes] =
         await Promise.allSettled([
           ipc.configGet(),
           ipc.jobsList(),
@@ -240,8 +295,17 @@ export function App(): React.JSX.Element {
           ipc.replyTakeoversList(),
           ipc.logsRecent(60),
           ipc.platformStatus(),
+          ipc.errorReportStatus(),
+          ipc.updaterStatus(),
         ]);
       if (!active) return;
+      if (errStatRes.status === 'fulfilled') {
+        setErrorReportsPending(errStatRes.value.pending_count || 0);
+      }
+      if (updStatRes.status === 'fulfilled') {
+        const prepared = updStatRes.value.prepared_update ?? updStatRes.value.last_check;
+        if (prepared) setUpdateState(prepared);
+      }
       if (cfgRes.status === 'fulfilled') setConfig(cfgRes.value);
       if (platRes.status === 'fulfilled') {
         let resolvedPlat = platRes.value;
@@ -375,6 +439,9 @@ export function App(): React.JSX.Element {
           } else {
             setResumeRejectedMessage(null);
           }
+        },
+        onUpdateStatus: (upd) => {
+          if (active) setUpdateState(upd);
         },
       })
       .then((fn) => {
@@ -741,6 +808,9 @@ export function App(): React.JSX.Element {
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
   const isLeftExternal = bossWindow.dock_side === 'left_external';
+  const appVersion = hostInfo?.app_version ?? '0.0.1';
+  const releaseChannel: 'stable' | 'beta' =
+    hostInfo?.release_channel === 'beta' ? 'beta' : 'stable';
 
   if (autoLoggingIn) {
     return (
@@ -762,6 +832,8 @@ export function App(): React.JSX.Element {
         <PlatformAuthGate
           standalone
           status={platformStatus}
+          appVersion={appVersion}
+          releaseChannel={releaseChannel}
           onAuthenticated={handlePlatformAuthenticated}
           onEnterOffline={handlePlatformOffline}
           onRefreshPermissions={handleRefreshPlatformPermissions}
@@ -802,15 +874,30 @@ export function App(): React.JSX.Element {
           <span className={`brand-dot brand-dot--${healthLevel}`} />
           <h1 className="brand-title">招呼托管</h1>
           <span
+            className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}
+            title={`当前版本 v${appVersion}（${releaseChannel === 'beta' ? '测试版 beta' : '正式版 stable'}）`}
+          >
+            v{appVersion} · {releaseChannel}
+          </span>
+          <span
             className={`conn-capsule ${
               bossWindow.attached ? 'conn-capsule--ok' : 'conn-capsule--off'
             }`}
           >
-            {bossWindow.attached ? 'BOSS 已连接' : 'BOSS 待唤起'}
+            {bossWindow.attached ? '已吸附' : '待唤起'}
           </span>
         </div>
 
         <div className="header-actions">
+          <button
+            type="button"
+            className="icon-btn"
+            title="提交错误报告 / 反馈问题"
+            aria-label="提交错误报告"
+            onClick={() => openErrorReport()}
+          >
+            <Bug size={14} />
+          </button>
           <button
             type="button"
             className={`icon-btn ${isPinned ? 'is-pinned' : ''}`}
@@ -849,6 +936,18 @@ export function App(): React.JSX.Element {
           onRecallBoss={() => void handleRecallBoss()}
           onResumeHosting={() => void handleResumeHosting()}
           onAcknowledge={() => void handleAcknowledgeAlert()}
+          onReportIssue={(al) =>
+            openErrorReport({
+              title: al.title,
+              message: al.detail,
+              trigger_stage:
+                al.code === 'human_verification_required' ? 'auto_greet' : 'self_check',
+              error_type:
+                al.code === 'human_verification_required' ? 'captcha_freeze' : 'boss_ui_error',
+              severity: al.severity,
+              context_json: { alert_code: al.code },
+            })
+          }
         />
       )}
 
@@ -963,9 +1062,14 @@ export function App(): React.JSX.Element {
             config={config}
             platformStatus={platformStatus}
             hostInfo={hostInfo}
+            updateState={updateState}
+            errorReportsPending={errorReportsPending}
             onConfigUpdated={setConfig}
             onPlatformStatusUpdated={handlePlatformStatusUpdated}
+            onUpdateStateChange={setUpdateState}
+            onErrorPendingChange={setErrorReportsPending}
             onOpenAuthGate={() => setShowAuthGateOverride(true)}
+            onOpenErrorReport={() => openErrorReport()}
             onNotify={notify}
           />
         )}
@@ -999,10 +1103,38 @@ export function App(): React.JSX.Element {
         </footer>
       )}
 
+      {/* Error Report Modal */}
+      <ErrorReportModal
+        open={errorModalOpen}
+        appVersion={appVersion}
+        releaseChannel={releaseChannel}
+        prefill={errorModalPrefill}
+        onClose={() => setErrorModalOpen(false)}
+        onSubmitted={(res) => setErrorReportsPending(res.pending_count)}
+        onNotify={notify}
+      />
+
       {/* Toast Notification */}
       {toast && (
         <div className={`toast toast--${toast.level}`} role="status">
-          {toast.text}
+          <span className="toast__text">{toast.text}</span>
+          {toast.level === 'error' && (
+            <button
+              type="button"
+              className="toast__report-btn"
+              onClick={() =>
+                openErrorReport({
+                  title: toast.text.slice(0, 120),
+                  message: toast.text,
+                  trigger_stage: 'manual_feedback',
+                  error_type: 'manual_report',
+                  severity: 'error',
+                })
+              }
+            >
+              上报
+            </button>
+          )}
         </div>
       )}
     </div>

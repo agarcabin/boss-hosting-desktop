@@ -1,0 +1,1095 @@
+"""Stdlib-only Desktop Auto-Updater for Boss Hosting Desktop (v0.0.1+ dual-channel).
+
+Features:
+- Queries cloud ``GET /platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=<ver>``
+  with automatic fallback to GitHub Releases API when the cloud platform is unreachable.
+- Strict channel rules:
+  * ``stable`` channel (default, ``check_beta_updates=False``) accepts only stable releases.
+  * ``beta`` channel (``check_beta_updates=True``) accepts both stable and beta/prerelease builds.
+- **Anti-Rollback Guard against legacy pre-reset v0.1.0**:
+  The repository previously published an archived pre-reset ``v0.1.0`` tag (``2026-12-10T10:09:08Z``).
+  This updater explicitly rejects legacy pre-reset ``0.1.0`` builds (by version/epoch/cutoff/hash)
+  so ``v0.0.1+`` clients NEVER roll back to the old ``v0.1.0`` archive.
+- Streaming download with progress callback, mandatory SHA-256 checksum verification,
+  Zip-Slip-safe portable extraction, Windows safe replace-and-restart script generation
+  (waiting for running EXE exit to avoid file-lock failures while preserving bundled ``runtime/``),
+  and NSIS installer upgrade staging.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import ssl
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable
+import urllib.error
+import urllib.parse
+import urllib.request
+from zipfile import ZipFile
+
+import state_paths
+
+APP_VERSION = "0.0.1"
+DEFAULT_RELEASE_CHANNEL = "stable"
+DEFAULT_GITHUB_REPO = "agarcabin/boss-hosting-desktop"
+DEFAULT_UPDATE_TIMEOUT_SECONDS = 8.0
+DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 120.0
+
+# Legacy pre-reset archived v0.1.0 guards
+LEGACY_PRE_RESET_VERSIONS = frozenset({"0.1.0"})
+LEGACY_PRE_RESET_SHA256 = frozenset({
+    "a78303fe2ade772d4c70b908d2e8fc888a6db82aff44284511793f62282062c5",
+})
+NEW_EPOCH_CUTOFF_ISO = "2026-12-11T04:00:00Z"
+
+_SEMVER_RE = re.compile(
+    r"^\s*v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?\s*$"
+)
+_SHA256_RE = re.compile(r"\b([a-fA-F0-9]{64})\b")
+
+
+class UpdateError(RuntimeError):
+    """Structured updater error carrying a machine-readable code."""
+
+    def __init__(self, message: str, *, code: str = "update_error") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class ParsedVersion:
+    major: int
+    minor: int
+    patch: int
+    prerelease: str = ""
+    raw: str = ""
+
+    @property
+    def core(self) -> tuple[int, int, int]:
+        return (self.major, self.minor, self.patch)
+
+    @property
+    def is_prerelease(self) -> bool:
+        return bool(self.prerelease)
+
+    @property
+    def normalized(self) -> str:
+        base = f"{self.major}.{self.minor}.{self.patch}"
+        return f"{base}-{self.prerelease}" if self.prerelease else base
+
+
+def parse_version(raw: str) -> ParsedVersion | None:
+    """Parse ``v?major.minor.patch[-prerelease]`` into a comparable structure."""
+    text = str(raw or "").strip()
+    m = _SEMVER_RE.match(text)
+    if not m:
+        return None
+    return ParsedVersion(
+        major=int(m.group(1)),
+        minor=int(m.group(2)),
+        patch=int(m.group(3)),
+        prerelease=(m.group(4) or "").strip(),
+        raw=text,
+    )
+
+
+def _prerelease_sort_key(pre: str) -> tuple[tuple[int, Any], ...]:
+    parts: list[tuple[int, Any]] = []
+    for token in pre.split("."):
+        if token.isdigit():
+            parts.append((0, int(token)))
+        else:
+            parts.append((1, token.lower()))
+    return tuple(parts)
+
+
+def compare_versions(a: str, b: str) -> int:
+    """Compare two semver strings: returns -1 if a < b, 0 if equal, +1 if a > b."""
+    pa = parse_version(a)
+    pb = parse_version(b)
+    if pa is None or pb is None:
+        raise ValueError(f"invalid_semver:{a!r}:{b!r}")
+    if pa.core != pb.core:
+        return -1 if pa.core < pb.core else 1
+    if pa.is_prerelease == pb.is_prerelease:
+        if not pa.is_prerelease:
+            return 0
+        ka = _prerelease_sort_key(pa.prerelease)
+        kb = _prerelease_sort_key(pb.prerelease)
+        if ka == kb:
+            return 0
+        return -1 if ka < kb else 1
+    # Stable release outranks prerelease of the same core tuple (0.0.2 > 0.0.2-beta.1)
+    return -1 if pa.is_prerelease else 1
+
+
+def _parse_iso_timestamp(raw: str) -> datetime | None:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _parse_epoch(value: Any) -> int:
+    if isinstance(value, int):
+        return value
+    text = str(value or "").strip().lower()
+    if text.startswith("v"):
+        text = text[1:]
+    try:
+        return int(text)
+    except ValueError:
+        return 0
+
+
+def is_legacy_archived_release(
+    candidate_version: str,
+    *,
+    published_at: str = "",
+    sha256: str = "",
+    manifest_epoch: Any = None,
+    download_url: str = "",
+    portable_url: str = "",
+) -> bool:
+    """Return True iff the release candidate is a pre-reset archived v0.1.0 release.
+
+    Guards against accidental rollback when a v0.0.1+ client queries an endpoint or
+    GitHub Releases feed that still lists the archived pre-reset v0.1.0 tag.
+    """
+    clean_hash = str(sha256 or "").strip().lower()
+    if clean_hash and clean_hash in LEGACY_PRE_RESET_SHA256:
+        return True
+
+    epoch = _parse_epoch(manifest_epoch)
+    if epoch >= 2:
+        return False
+
+    cutoff = _parse_iso_timestamp(NEW_EPOCH_CUTOFF_ISO)
+    pub_dt = _parse_iso_timestamp(published_at)
+    if pub_dt is not None and cutoff is not None and pub_dt <= cutoff:
+        return True
+
+    parsed = parse_version(candidate_version)
+    if parsed is not None:
+        core_str = f"{parsed.major}.{parsed.minor}.{parsed.patch}"
+        if core_str in LEGACY_PRE_RESET_VERSIONS:
+            # Without an explicit epoch >= 2 marker, v0.1.0 is always treated as the legacy archive.
+            return True
+
+    combined_urls = f"{download_url} {portable_url}".lower()
+    if "/releases/download/v0.1.0/" in combined_urls:
+        return True
+
+    return False
+
+
+def infer_release_channel(version: str, explicit_channel: str = "", prerelease: bool = False) -> str:
+    """Resolve canonical release channel ('stable' or 'beta')."""
+    exp = str(explicit_channel or "").strip().lower()
+    if exp == "beta" or prerelease:
+        return "beta"
+    parsed = parse_version(version)
+    if parsed and parsed.is_prerelease:
+        return "beta"
+    return "stable"
+
+
+def is_candidate_eligible(
+    *,
+    current_version: str,
+    candidate_version: str,
+    requested_channel: str = "stable",
+    candidate_channel: str = "",
+    prerelease: bool = False,
+    published_at: str = "",
+    sha256: str = "",
+    manifest_epoch: Any = None,
+    download_url: str = "",
+    portable_url: str = "",
+) -> tuple[bool, str]:
+    """Evaluate whether a candidate release should be offered to ``current_version``.
+
+    Returns ``(eligible, reason)``.
+    """
+    cur = parse_version(current_version)
+    cand = parse_version(candidate_version)
+    if cur is None or cand is None:
+        return False, "invalid_version"
+
+    if is_legacy_archived_release(
+        candidate_version,
+        published_at=published_at,
+        sha256=sha256,
+        manifest_epoch=manifest_epoch,
+        download_url=download_url,
+        portable_url=portable_url,
+    ):
+        return False, "ignored_legacy_v010"
+
+    resolved_channel = infer_release_channel(
+        candidate_version,
+        explicit_channel=candidate_channel,
+        prerelease=prerelease,
+    )
+    req_ch = "beta" if str(requested_channel or "").strip().lower() == "beta" else "stable"
+    if req_ch == "stable" and resolved_channel != "stable":
+        return False, "channel_mismatch_beta_disabled"
+
+    if compare_versions(cur.normalized, cand.normalized) >= 0:
+        return False, "up_to_date"
+
+    return True, "update_available"
+
+
+def load_installed_version_info() -> dict[str, Any]:
+    """Load current app version and release channel from ``engine/version.json`` + env."""
+    version_file = state_paths.engine_root() / "version.json"
+    info: dict[str, Any] = {
+        "name": "boss-hosting-desktop",
+        "version": APP_VERSION,
+        "channel": DEFAULT_RELEASE_CHANNEL,
+        "epoch": 2,
+        "updated_at": "",
+    }
+    if version_file.is_file():
+        try:
+            data = json.loads(version_file.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                info["name"] = str(data.get("name") or info["name"])
+                info["version"] = str(data.get("version") or info["version"])
+                info["channel"] = infer_release_channel(
+                    info["version"],
+                    explicit_channel=str(data.get("channel") or ""),
+                )
+                info["epoch"] = _parse_epoch(data.get("epoch")) or 2
+                info["updated_at"] = str(data.get("updated_at") or "")
+        except (OSError, ValueError):
+            pass
+
+    env_channel = (os.environ.get("BOSS_HOSTING_RELEASE_CHANNEL") or "").strip().lower()
+    if env_channel in ("stable", "beta"):
+        info["channel"] = env_channel
+    return info
+
+
+def detect_install_layout(install_dir: Path | str | None = None) -> dict[str, Any]:
+    """Determine whether the desktop host is running as portable or installed NSIS."""
+    if install_dir is not None:
+        root = Path(install_dir).resolve()
+    else:
+        # Engine lives at <install_root>/engine -> check parent for boss-hosting-desktop.exe
+        root = state_paths.engine_root().parent.resolve()
+
+    exe_path = root / "boss-hosting-desktop.exe"
+    has_engine = (root / "engine" / "hosting_sidecar" / "server.py").is_file()
+    has_uninstaller = (root / "uninstall.exe").is_file() or (root / "Uninstall.exe").is_file()
+    has_runtime = (root / "runtime" / "python" / "python.exe").is_file()
+
+    if exe_path.is_file() and has_engine and not has_uninstaller:
+        mode = "portable"
+    elif has_uninstaller:
+        mode = "installed"
+    elif has_engine:
+        mode = "portable"
+    else:
+        mode = "installed"
+
+    return {
+        "install_mode": mode,
+        "install_dir": str(root),
+        "exe_path": str(exe_path),
+        "has_bundled_runtime": has_runtime,
+    }
+
+
+def compute_file_sha256(file_path: Path | str) -> str:
+    h = hashlib.sha256()
+    with Path(file_path).open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def verify_file_sha256(file_path: Path | str, expected_sha256: str) -> str:
+    """Verify downloaded file SHA-256; raises ``UpdateError`` on mismatch."""
+    expected = str(expected_sha256 or "").strip().lower()
+    m = _SHA256_RE.search(expected)
+    if not m:
+        raise UpdateError("更新包缺少有效的 SHA-256 校验值", code="missing_sha256")
+    expected_hex = m.group(1).lower()
+    actual_hex = compute_file_sha256(file_path)
+    if actual_hex != expected_hex:
+        raise UpdateError(
+            f"更新包 SHA-256 校验失败（预期 {expected_hex[:12]}…，实际 {actual_hex[:12]}…）",
+            code="sha256_mismatch",
+        )
+    return actual_hex
+
+
+def safe_extract_zip(zip_path: Path | str, target_dir: Path | str) -> list[str]:
+    """Extract ZIP archive into ``target_dir`` with strict Zip-Slip path traversal protection."""
+    dest_root = Path(target_dir).resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    extracted: list[str] = []
+    with ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            name = member.filename.replace("\\", "/")
+            if not name or name.startswith("/") or ".." in Path(name).parts:
+                raise UpdateError(f"更新包包含非法路径：{member.filename}", code="unsafe_zip_entry")
+            dest_path = (dest_root / name).resolve()
+            if not dest_path.is_relative_to(dest_root):
+                raise UpdateError(f"更新包路径越界：{member.filename}", code="unsafe_zip_entry")
+            if member.is_dir():
+                dest_path.mkdir(parents=True, exist_ok=True)
+            else:
+                dest_path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src, dest_path.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                extracted.append(name)
+    return extracted
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def generate_portable_apply_scripts(
+    *,
+    staged_dir: Path | str,
+    install_dir: Path | str,
+    target_version: str,
+    wait_pids: list[int] | None = None,
+    relaunch_exe_name: str = "boss-hosting-desktop.exe",
+    script_dir: Path | str | None = None,
+) -> dict[str, str]:
+    """Generate safe Windows PowerShell + CMD updater scripts for portable hot-swap.
+
+    Why an external script: Windows locks running ``boss-hosting-desktop.exe``.
+    The script waits for the host & sidecar processes to exit cleanly, replaces
+    ``boss-hosting-desktop.exe`` and ``engine/`` from the verified staged directory
+    while **preserving ``runtime/``** (bundled Python runtime) and user data, then
+    relaunches the updated executable.
+    """
+    staged = Path(staged_dir).resolve()
+    install = Path(install_dir).resolve()
+    out_dir = Path(script_dir).resolve() if script_dir is not None else staged.parent
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    ps1_path = out_dir / "apply-portable-update.ps1"
+    cmd_path = out_dir / "apply-portable-update.cmd"
+    log_path = out_dir / "apply-portable-update.log"
+
+    pid_literals = ",".join(str(int(p)) for p in (wait_pids or []) if int(p) > 0)
+    ps1_content = f"""# Boss Hosting Desktop Safe Portable Hot-Updater (v{target_version})
+$ErrorActionPreference = 'Stop'
+$StagedDir = {_ps_quote(str(staged))}
+$InstallDir = {_ps_quote(str(install))}
+$ExeName = {_ps_quote(relaunch_exe_name)}
+$LogPath = {_ps_quote(str(log_path))}
+$WaitPids = @({pid_literals})
+
+function Write-Log($msg) {{
+    $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+    Add-Content -Path $LogPath -Value "[$ts] $msg" -Encoding UTF8
+}}
+
+Write-Log "Starting portable update to v{target_version}"
+foreach ($procId in $WaitPids) {{
+    $deadline = (Get-Date).AddSeconds(30)
+    while ((Get-Date) -lt $deadline) {{
+        $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+        if (-not $p) {{ break }}
+        Start-Sleep -Milliseconds 300
+    }}
+}}
+# Also wait for any remaining host EXE in InstallDir to release file lock
+$targetExe = Join-Path $InstallDir $ExeName
+$lockDeadline = (Get-Date).AddSeconds(20)
+while ((Get-Date) -lt $lockDeadline) {{
+    $running = Get-Process -Name ([System.IO.Path]::GetFileNameWithoutExtension($ExeName)) -ErrorAction SilentlyContinue | Where-Object {{
+        try {{ $_.Path -eq $targetExe }} catch {{ $false }}
+    }}
+    if (-not $running) {{ break }}
+    Start-Sleep -Milliseconds 350
+}}
+Start-Sleep -Milliseconds 400
+
+# Replace host EXE atomically with backup rollback on failure
+$stagedExe = Join-Path $StagedDir $ExeName
+if (Test-Path $stagedExe) {{
+    $backupExe = "$targetExe.bak"
+    if (Test-Path $targetExe) {{
+        Copy-Item -Path $targetExe -Destination $backupExe -Force
+    }}
+    try {{
+        Copy-Item -Path $stagedExe -Destination $targetExe -Force
+        if (Test-Path $backupExe) {{ Remove-Item -Path $backupExe -Force -ErrorAction SilentlyContinue }}
+        Write-Log "Replaced host executable successfully"
+    }} catch {{
+        Write-Log "Failed to replace host executable: $_"
+        if (Test-Path $backupExe) {{ Copy-Item -Path $backupExe -Destination $targetExe -Force -ErrorAction SilentlyContinue }}
+        throw
+    }}
+}}
+
+# Replace engine/ directory while strictly preserving runtime/ and any user files
+$stagedEngine = Join-Path $StagedDir 'engine'
+$targetEngine = Join-Path $InstallDir 'engine'
+if (Test-Path $stagedEngine) {{
+    $backupEngine = Join-Path $InstallDir 'engine.bak'
+    if (Test-Path $backupEngine) {{ Remove-Item -Path $backupEngine -Recurse -Force -ErrorAction SilentlyContinue }}
+    if (Test-Path $targetEngine) {{
+        Move-Item -Path $targetEngine -Destination $backupEngine -Force
+    }}
+    try {{
+        Copy-Item -Path $stagedEngine -Destination $targetEngine -Recurse -Force
+        if (Test-Path $backupEngine) {{ Remove-Item -Path $backupEngine -Recurse -Force -ErrorAction SilentlyContinue }}
+        Write-Log "Replaced engine directory successfully (runtime/ preserved)"
+    }} catch {{
+        Write-Log "Failed to replace engine directory: $_"
+        if (Test-Path $backupEngine) {{
+            if (Test-Path $targetEngine) {{ Remove-Item -Path $targetEngine -Recurse -Force -ErrorAction SilentlyContinue }}
+            Move-Item -Path $backupEngine -Destination $targetEngine -Force -ErrorAction SilentlyContinue
+        }}
+        throw
+    }}
+}}
+
+if (Test-Path $targetExe) {{
+    Write-Log "Relaunching $targetExe"
+    Start-Process -FilePath $targetExe -WorkingDirectory $InstallDir
+}}
+Write-Log "Portable update to v{target_version} finished"
+"""
+    ps1_path.write_text(ps1_content, encoding="utf-8")
+
+    cmd_content = (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        f'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{ps1_path}"\r\n'
+        "endlocal\r\n"
+    )
+    cmd_path.write_text(cmd_content, encoding="utf-8")
+
+    return {
+        "ps1_path": str(ps1_path),
+        "cmd_path": str(cmd_path),
+        "log_path": str(log_path),
+    }
+
+
+def _extract_sha256_from_text(text: str) -> str:
+    m = _SHA256_RE.search(str(text or ""))
+    return m.group(1).lower() if m else ""
+
+
+class DesktopUpdater:
+    """Thread-safe dual-channel desktop updater (cloud /platform + GitHub Releases fallback)."""
+
+    def __init__(
+        self,
+        *,
+        platform_base_url_getter: Callable[[], str] | None = None,
+        platform_token_getter: Callable[[], str] | None = None,
+        github_repo: str = DEFAULT_GITHUB_REPO,
+        github_api_base: str = "https://api.github.com",
+        updates_dir: Path | str | None = None,
+        install_dir: Path | str | None = None,
+        current_version: str | None = None,
+        current_channel: str | None = None,
+        timeout_seconds: float = DEFAULT_UPDATE_TIMEOUT_SECONDS,
+        download_timeout_seconds: float = DEFAULT_DOWNLOAD_TIMEOUT_SECONDS,
+        ssl_context: ssl.SSLContext | None = None,
+        http_get_json: Callable[[str, dict[str, str], float], Any] | None = None,
+        http_get_text: Callable[[str, dict[str, str], float], str] | None = None,
+        http_download: Callable[[str, Path, dict[str, str], float, Callable[[int, int], None] | None], None] | None = None,
+        process_launcher: Callable[[list[str]], Any] | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._platform_base_url_getter = platform_base_url_getter
+        self._platform_token_getter = platform_token_getter
+        self.github_repo = github_repo
+        self.github_api_base = github_api_base.rstrip("/")
+        self._updates_dir = Path(updates_dir) if updates_dir is not None else None
+        self._install_dir = Path(install_dir) if install_dir is not None else None
+        ver_info = load_installed_version_info()
+        self.current_version = str(current_version or ver_info["version"])
+        self.current_channel = infer_release_channel(
+            self.current_version,
+            explicit_channel=str(current_channel or ver_info["channel"]),
+        )
+        self.timeout_seconds = max(1.0, float(timeout_seconds))
+        self.download_timeout_seconds = max(5.0, float(download_timeout_seconds))
+        self._ssl_context = ssl_context
+        self._http_get_json = http_get_json or self._default_http_get_json
+        self._http_get_text = http_get_text or self._default_http_get_text
+        self._http_download = http_download or self._default_http_download
+        self._process_launcher = process_launcher or self._default_launch_detached
+
+        self._last_check: dict[str, Any] | None = None
+        self._prepared_update: dict[str, Any] | None = None
+        self._download_progress: dict[str, Any] = {
+            "stage": "idle",
+            "percent": 0,
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+        }
+
+    @property
+    def updates_dir(self) -> Path:
+        return self._updates_dir if self._updates_dir is not None else state_paths.updates_dir()
+
+    def _default_headers(self, *, auth: bool = False) -> dict[str, str]:
+        headers = {
+            "User-Agent": f"BossHostingDesktop/{self.current_version}",
+            "Accept": "application/json",
+        }
+        if auth and self._platform_token_getter:
+            tok = str(self._platform_token_getter() or "").strip()
+            if tok:
+                headers["Authorization"] = f"Bearer {tok}"
+        return headers
+
+    def _default_http_get_json(self, url: str, headers: dict[str, str], timeout: float) -> Any:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw)
+
+    def _default_http_get_text(self, url: str, headers: dict[str, str], timeout: float) -> str:
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context) as resp:
+            return resp.read().decode("utf-8", errors="replace")
+
+    def _default_http_download(
+        self,
+        url: str,
+        dest: Path,
+        headers: dict[str, str],
+        timeout: float,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = dest.with_suffix(dest.suffix + ".part")
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context) as resp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                with tmp_path.open("wb") as fh:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        if on_progress is not None:
+                            on_progress(downloaded, total)
+            os.replace(tmp_path, dest)
+        finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _default_launch_detached(cmd: list[str]) -> Any:
+        kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            creation_flags = (
+                getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            )
+            kwargs["creationflags"] = creation_flags
+        return subprocess.Popen(cmd, **kwargs)
+
+    # ------------------------------------------------------------------ Query Sources
+
+    def _query_platform_latest(self, requested_channel: str) -> dict[str, Any]:
+        base = (self._platform_base_url_getter() if self._platform_base_url_getter else "").strip().rstrip("/")
+        if not base:
+            raise UpdateError("platform_base_url_missing", code="platform_unreachable")
+        query = urllib.parse.urlencode({
+            "channel": requested_channel,
+            "current_version": self.current_version,
+        })
+        url = f"{base}/api/v1/desktop/updates/latest?{query}"
+        data = self._http_get_json(url, self._default_headers(auth=True), self.timeout_seconds)
+        if not isinstance(data, dict):
+            raise UpdateError("invalid_platform_update_response", code="invalid_response")
+        return data
+
+    def _query_github_releases_fallback(self, requested_channel: str) -> dict[str, Any]:
+        url = f"{self.github_api_base}/repos/{self.github_repo}/releases?per_page=15"
+        headers = self._default_headers(auth=False)
+        headers["Accept"] = "application/vnd.github+json"
+        raw_list = self._http_get_json(url, headers, self.timeout_seconds)
+        if not isinstance(raw_list, list):
+            raise UpdateError("invalid_github_releases_response", code="invalid_response")
+
+        best_candidate: dict[str, Any] | None = None
+        best_version = ""
+        ignored_legacy = ""
+
+        for rel in raw_list:
+            if not isinstance(rel, dict) or rel.get("draft"):
+                continue
+            tag = str(rel.get("tag_name") or "").strip()
+            parsed = parse_version(tag)
+            if parsed is None:
+                continue
+            prerelease = bool(rel.get("prerelease")) or parsed.is_prerelease
+            rel_channel = "beta" if prerelease else "stable"
+            published_at = str(rel.get("published_at") or "").strip()
+
+            assets = rel.get("assets") if isinstance(rel.get("assets"), list) else []
+            installer_url = ""
+            portable_url = ""
+            installer_sha_url = ""
+            portable_sha_url = ""
+            manifest_epoch: Any = None
+            manifest_sha = ""
+            for asset in assets:
+                if not isinstance(asset, dict):
+                    continue
+                aname = str(asset.get("name") or "")
+                aurl = str(asset.get("browser_download_url") or "")
+                low = aname.lower()
+                if low.endswith(".exe") and "setup" in low:
+                    installer_url = aurl
+                elif low.endswith(".exe.sha256") and "setup" in low:
+                    installer_sha_url = aurl
+                elif low.endswith("portable.zip"):
+                    portable_url = aurl
+                elif low.endswith("portable.zip.sha256"):
+                    portable_sha_url = aurl
+                elif low == "release-manifest.json" and aurl:
+                    try:
+                        mdata = self._http_get_json(aurl, self._default_headers(auth=False), min(self.timeout_seconds, 4.0))
+                        if isinstance(mdata, dict):
+                            manifest_epoch = mdata.get("epoch")
+                            manifest_sha = str(mdata.get("portable_sha256") or mdata.get("installer_sha256") or "")
+                    except Exception:
+                        pass
+
+            eligible, reason = is_candidate_eligible(
+                current_version=self.current_version,
+                candidate_version=parsed.normalized,
+                requested_channel=requested_channel,
+                candidate_channel=rel_channel,
+                prerelease=prerelease,
+                published_at=published_at,
+                sha256=manifest_sha,
+                manifest_epoch=manifest_epoch,
+                download_url=installer_url,
+                portable_url=portable_url,
+            )
+            if reason == "ignored_legacy_v010":
+                ignored_legacy = parsed.normalized
+                continue
+            if not eligible:
+                continue
+
+            if not best_version or compare_versions(best_version, parsed.normalized) < 0:
+                best_version = parsed.normalized
+                best_candidate = {
+                    "latest_version": parsed.normalized,
+                    "channel": rel_channel,
+                    "download_url": installer_url,
+                    "portable_url": portable_url,
+                    "installer_sha256_url": installer_sha_url,
+                    "portable_sha256_url": portable_sha_url,
+                    "sha256": manifest_sha,
+                    "release_notes": str(rel.get("body") or ""),
+                    "published_at": published_at,
+                    "epoch": manifest_epoch,
+                    "source": "github_releases",
+                }
+
+        if best_candidate is None:
+            return {
+                "has_update": False,
+                "latest_version": self.current_version,
+                "channel": requested_channel,
+                "ignored_legacy_version": ignored_legacy,
+                "source": "github_releases",
+            }
+        return {"has_update": True, **best_candidate}
+
+    # ------------------------------------------------------------------ Public API
+
+    def status(self) -> dict[str, Any]:
+        layout = detect_install_layout(self._install_dir)
+        with self._lock:
+            return {
+                "ok": True,
+                "current_version": self.current_version,
+                "current_channel": self.current_channel,
+                "install_mode": layout["install_mode"],
+                "install_dir": layout["install_dir"],
+                "last_check": dict(self._last_check) if self._last_check else None,
+                "prepared_update": dict(self._prepared_update) if self._prepared_update else None,
+                "download_progress": dict(self._download_progress),
+            }
+
+    def check_for_updates(self, *, check_beta_updates: bool = False) -> dict[str, Any]:
+        """Check cloud platform (with GitHub Releases fallback) for an eligible update."""
+        requested_channel = "beta" if bool(check_beta_updates) else "stable"
+        layout = detect_install_layout(self._install_dir)
+        raw: dict[str, Any] | None = None
+        source = "platform_api"
+        platform_err = ""
+
+        try:
+            raw = self._query_platform_latest(requested_channel)
+            source = str(raw.get("source") or "platform_api")
+            if source == "github_releases":
+                source = "platform_api"
+        except Exception as exc:
+            platform_err = str(exc)
+            try:
+                raw = self._query_github_releases_fallback(requested_channel)
+                source = "github_releases"
+            except Exception as gh_exc:
+                err_result = {
+                    "ok": False,
+                    "checked": True,
+                    "current_version": self.current_version,
+                    "current_channel": self.current_channel,
+                    "requested_channel": requested_channel,
+                    "check_beta_updates": bool(check_beta_updates),
+                    "has_update": False,
+                    "ignored_legacy_version": "",
+                    "latest_version": self.current_version,
+                    "target_channel": requested_channel,
+                    "download_url": "",
+                    "portable_url": "",
+                    "sha256": "",
+                    "release_notes": "",
+                    "published_at": "",
+                    "source": "none",
+                    "install_mode": layout["install_mode"],
+                    "status": "error",
+                    "error": f"platform={platform_err}; github={gh_exc}",
+                    "message": "检查更新失败（云端平台与 GitHub 均暂不可达）",
+                    "checked_at": time.strftime("%H:%M:%S"),
+                }
+                with self._lock:
+                    self._last_check = err_result
+                return err_result
+
+        cand_ver = str(raw.get("latest_version") or raw.get("version") or "").strip()
+        cand_channel = str(raw.get("channel") or "").strip().lower()
+        download_url = str(raw.get("download_url") or "").strip()
+        portable_url = str(raw.get("portable_url") or "").strip()
+        sha256 = str(raw.get("sha256") or raw.get("portable_sha256") or raw.get("installer_sha256") or "").strip().lower()
+        published_at = str(raw.get("published_at") or "").strip()
+        release_notes = str(raw.get("release_notes") or "").strip()
+        manifest_epoch = raw.get("epoch") or raw.get("manifest_epoch")
+        ignored_legacy = str(raw.get("ignored_legacy_version") or "")
+
+        eligible = False
+        reason = "up_to_date"
+        if cand_ver:
+            eligible, reason = is_candidate_eligible(
+                current_version=self.current_version,
+                candidate_version=cand_ver,
+                requested_channel=requested_channel,
+                candidate_channel=cand_channel,
+                prerelease=(cand_channel == "beta"),
+                published_at=published_at,
+                sha256=sha256,
+                manifest_epoch=manifest_epoch,
+                download_url=download_url,
+                portable_url=portable_url,
+            )
+            if reason == "ignored_legacy_v010":
+                ignored_legacy = cand_ver
+
+        # If platform API returned the legacy v0.1.0 archive, try GitHub Releases fallback
+        # in case a newer post-reset release (e.g. v0.0.2) already exists on GitHub.
+        if reason == "ignored_legacy_v010" and source == "platform_api":
+            try:
+                gh_raw = self._query_github_releases_fallback(requested_channel)
+                if gh_raw.get("has_update") and gh_raw.get("latest_version"):
+                    raw = gh_raw
+                    source = "github_releases"
+                    cand_ver = str(raw.get("latest_version") or "")
+                    cand_channel = str(raw.get("channel") or requested_channel)
+                    download_url = str(raw.get("download_url") or "")
+                    portable_url = str(raw.get("portable_url") or "")
+                    sha256 = str(raw.get("sha256") or "")
+                    published_at = str(raw.get("published_at") or "")
+                    release_notes = str(raw.get("release_notes") or "")
+                    eligible = True
+                    reason = "update_available"
+            except Exception:
+                pass
+
+        resolved_target_channel = infer_release_channel(
+            cand_ver or self.current_version,
+            explicit_channel=cand_channel or requested_channel,
+        )
+        if eligible:
+            ch_label = "测试版 Beta" if resolved_target_channel == "beta" else "正式版"
+            msg = f"发现新版本 v{cand_ver}（{ch_label}），可自动下载校验并热更新"
+            status_str = "update_available"
+        elif ignored_legacy:
+            msg = f"当前已是最新版本 v{self.current_version}（已自动忽略历史归档版本 v{ignored_legacy}）"
+            status_str = "up_to_date"
+        else:
+            ch_label = "正式版 + Beta" if requested_channel == "beta" else "正式版"
+            msg = f"当前已是最新{ch_label} v{self.current_version}"
+            status_str = "up_to_date"
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "checked": True,
+            "current_version": self.current_version,
+            "current_channel": self.current_channel,
+            "requested_channel": requested_channel,
+            "check_beta_updates": bool(check_beta_updates),
+            "has_update": bool(eligible),
+            "reason": reason,
+            "ignored_legacy_version": ignored_legacy,
+            "latest_version": cand_ver if eligible else self.current_version,
+            "target_channel": resolved_target_channel if eligible else self.current_channel,
+            "download_url": download_url if eligible else "",
+            "portable_url": portable_url if eligible else "",
+            "sha256": sha256 if eligible else "",
+            "installer_sha256_url": str(raw.get("installer_sha256_url") or "") if eligible else "",
+            "portable_sha256_url": str(raw.get("portable_sha256_url") or "") if eligible else "",
+            "release_notes": release_notes if eligible else "",
+            "published_at": published_at if eligible else "",
+            "source": source,
+            "install_mode": layout["install_mode"],
+            "status": status_str,
+            "message": msg,
+            "checked_at": time.strftime("%H:%M:%S"),
+        }
+        with self._lock:
+            self._last_check = result
+        return result
+
+    def _resolve_expected_sha256(self, update_info: dict[str, Any], artifact_url: str, *, is_portable: bool) -> str:
+        # 1) Try sidecar .sha256 URL matching the exact chosen artifact first
+        sidecar_url = (
+            str(update_info.get("portable_sha256_url") or "")
+            if is_portable
+            else str(update_info.get("installer_sha256_url") or "")
+        ).strip()
+        if not sidecar_url and artifact_url:
+            sidecar_url = f"{artifact_url}.sha256"
+        if sidecar_url:
+            try:
+                text = self._http_get_text(sidecar_url, self._default_headers(auth=False), min(self.timeout_seconds, 6.0))
+                parsed_hash = _extract_sha256_from_text(text)
+                if parsed_hash:
+                    return parsed_hash
+            except Exception:
+                pass
+        # 2) Fall back to explicit sha256 field in manifest/API response
+        return _extract_sha256_from_text(str(update_info.get("sha256") or ""))
+
+    def download_and_prepare_update(
+        self,
+        update_info: dict[str, Any] | None = None,
+        *,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        wait_pids: list[int] | None = None,
+    ) -> dict[str, Any]:
+        """Download the update package, verify SHA-256, and stage safe hot-update files."""
+        info = dict(update_info) if update_info is not None else (dict(self._last_check) if self._last_check else {})
+        if not info.get("has_update"):
+            raise UpdateError("当前没有可下载的新版本", code="no_update_available")
+
+        target_version = str(info.get("latest_version") or "").strip()
+        if is_legacy_archived_release(
+            target_version,
+            published_at=str(info.get("published_at") or ""),
+            sha256=str(info.get("sha256") or ""),
+            download_url=str(info.get("download_url") or ""),
+            portable_url=str(info.get("portable_url") or ""),
+        ):
+            raise UpdateError("已阻止回退到历史归档版本 v0.1.0", code="blocked_legacy_rollback")
+
+        layout = detect_install_layout(self._install_dir)
+        install_mode = layout["install_mode"]
+        portable_url = str(info.get("portable_url") or "").strip()
+        installer_url = str(info.get("download_url") or "").strip()
+
+        if install_mode == "portable" and portable_url:
+            artifact_url = portable_url
+            is_portable_pkg = True
+        elif installer_url:
+            artifact_url = installer_url
+            is_portable_pkg = installer_url.lower().endswith(".zip")
+        elif portable_url:
+            artifact_url = portable_url
+            is_portable_pkg = True
+        else:
+            raise UpdateError("更新清单中缺少有效下载地址", code="missing_download_url")
+
+        safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", target_version or "unknown")
+        version_dir = self.updates_dir / safe_ver
+        version_dir.mkdir(parents=True, exist_ok=True)
+        parsed_url = urllib.parse.urlparse(artifact_url)
+        filename = Path(parsed_url.path).name or (
+            f"BossHostingDesktop-{safe_ver}-win64-portable.zip"
+            if is_portable_pkg
+            else f"BossHostingDesktop-Setup-{safe_ver}-x64.exe"
+        )
+        dest_file = version_dir / filename
+
+        def _emit_prog(stage: str, downloaded: int, total: int) -> None:
+            pct = int(round((downloaded / total) * 100)) if total > 0 else 0
+            prog = {
+                "stage": stage,
+                "version": target_version,
+                "percent": max(0, min(100, pct)),
+                "downloaded_bytes": downloaded,
+                "total_bytes": total,
+            }
+            with self._lock:
+                self._download_progress = prog
+            if on_progress is not None:
+                try:
+                    on_progress(prog)
+                except Exception:
+                    pass
+
+        _emit_prog("downloading", 0, 0)
+        try:
+            self._http_download(
+                artifact_url,
+                dest_file,
+                self._default_headers(auth=False),
+                self.download_timeout_seconds,
+                lambda dl, tot: _emit_prog("downloading", dl, tot),
+            )
+        except Exception as exc:
+            _emit_prog("error", 0, 0)
+            raise UpdateError(f"下载更新包失败：{exc}", code="download_failed") from exc
+
+        _emit_prog("verifying", dest_file.stat().st_size, dest_file.stat().st_size)
+        expected_sha = self._resolve_expected_sha256(info, artifact_url, is_portable=is_portable_pkg)
+        try:
+            verified_sha = verify_file_sha256(dest_file, expected_sha)
+        except UpdateError:
+            try:
+                dest_file.unlink()
+            except OSError:
+                pass
+            _emit_prog("error", 0, 0)
+            raise
+
+        staged_dir = ""
+        apply_scripts: dict[str, str] = {}
+        if is_portable_pkg:
+            staged_path = version_dir / "staged"
+            if staged_path.exists():
+                shutil.rmtree(staged_path, ignore_errors=True)
+            safe_extract_zip(dest_file, staged_path)
+            staged_dir = str(staged_path)
+            pids = list(wait_pids) if wait_pids is not None else [os.getpid()]
+            apply_scripts = generate_portable_apply_scripts(
+                staged_dir=staged_path,
+                install_dir=layout["install_dir"],
+                target_version=target_version,
+                wait_pids=pids,
+                script_dir=version_dir,
+            )
+
+        prepared = {
+            "ok": True,
+            "status": "ready_to_restart",
+            "version": target_version,
+            "channel": str(info.get("target_channel") or info.get("channel") or "stable"),
+            "install_mode": "portable" if is_portable_pkg else "installed",
+            "artifact_path": str(dest_file),
+            "sha256": verified_sha,
+            "staged_dir": staged_dir,
+            "apply_cmd_path": apply_scripts.get("cmd_path", ""),
+            "apply_ps1_path": apply_scripts.get("ps1_path", ""),
+            "apply_log_path": apply_scripts.get("log_path", ""),
+            "install_dir": layout["install_dir"],
+            "release_notes": str(info.get("release_notes") or ""),
+            "ready_to_restart": True,
+            "message": (
+                f"v{target_version} 更新包已下载并通过 SHA-256 校验，点击「立即重启并更新」即可安全替换重启"
+                if is_portable_pkg
+                else f"v{target_version} 安装包已下载并通过 SHA-256 校验，点击「立即重启并安装」开始升级"
+            ),
+        }
+        _emit_prog("ready_to_restart", dest_file.stat().st_size, dest_file.stat().st_size)
+        with self._lock:
+            self._prepared_update = prepared
+        return prepared
+
+    def apply_prepared_update(self, *, launch: bool = True) -> dict[str, Any]:
+        """Launch the staged portable hot-swap script or NSIS installer and request host exit."""
+        with self._lock:
+            prepared = dict(self._prepared_update) if self._prepared_update else None
+        if not prepared or not prepared.get("ready_to_restart"):
+            raise UpdateError("尚未准备好可应用的更新包，请先检查并下载更新", code="no_prepared_update")
+
+        mode = str(prepared.get("install_mode") or "installed")
+        if mode == "portable":
+            cmd_path = str(prepared.get("apply_cmd_path") or "")
+            if not cmd_path or not Path(cmd_path).is_file():
+                raise UpdateError("便携版更新替换脚本缺失，请重新下载更新", code="missing_apply_script")
+            cmd = ["cmd.exe", "/c", cmd_path]
+        else:
+            installer_path = str(prepared.get("artifact_path") or "")
+            if not installer_path or not Path(installer_path).is_file():
+                raise UpdateError("安装包文件缺失，请重新下载更新", code="missing_installer")
+            cmd = [installer_path]
+
+        launched = False
+        if launch:
+            try:
+                self._process_launcher(cmd)
+                launched = True
+            except Exception as exc:
+                raise UpdateError(f"启动更新程序失败：{exc}", code="launch_update_failed") from exc
+
+        return {
+            "ok": True,
+            "launched": launched,
+            "restart_required": True,
+            "version": prepared.get("version", ""),
+            "install_mode": mode,
+            "command": cmd,
+            "message": (
+                f"已启动 v{prepared.get('version', '')} 安全热更新脚本，应用即将退出并自动重启"
+                if mode == "portable"
+                else f"已启动 v{prepared.get('version', '')} 安装升级向导，应用即将退出"
+            ),
+        }

@@ -40,8 +40,11 @@ export interface BossWindowEvent {
   standalone_auth?: boolean;
 }
 
+export type ReleaseChannel = 'stable' | 'beta';
+
 export interface HostInfo {
   app_version: string;
+  release_channel?: ReleaseChannel;
   sidecar_connected: boolean;
   legacy_conflicts: string[];
   updater_pubkey_configured: boolean;
@@ -49,7 +52,10 @@ export interface HostInfo {
 
 export interface SystemHealthResult {
   ok: boolean;
+  app_version?: string;
+  release_channel?: ReleaseChannel;
   sidecar_version: string;
+  error_reports_pending?: number;
   boss_running: boolean;
   boss_visible: boolean;
   boss_logged_in: boolean;
@@ -153,6 +159,7 @@ export interface SelfCheckResult {
   on_secondary_display?: boolean;
   published_jobs?: BossPublishedJob[];
   published_jobs_meta?: Omit<BossPublishedJobsResult, 'jobs'>;
+  update_check?: UpdateCheckResult;
 }
 
 export interface LlmConfig {
@@ -178,6 +185,7 @@ export interface BehaviorConfig {
   human_mouse_trajectory: boolean;
   user_input_avoidance: boolean;
   auto_start_tray: boolean;
+  check_beta_updates?: boolean;
 }
 
 export interface AppConfigResult {
@@ -584,4 +592,127 @@ export interface WordbooksSyncResult {
   count: number;
   items: SyncedWordbookItem[];
   synced_at: string;
+}
+
+export interface UpdateProgress {
+  stage: 'idle' | 'downloading' | 'verifying' | 'ready_to_restart' | 'error' | string;
+  version?: string;
+  percent: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+}
+
+export interface UpdateCheckResult {
+  ok: boolean;
+  checked?: boolean;
+  current_version: string;
+  current_channel: ReleaseChannel;
+  requested_channel: ReleaseChannel;
+  check_beta_updates: boolean;
+  has_update: boolean;
+  reason?: string;
+  ignored_legacy_version?: string;
+  latest_version: string;
+  target_channel?: ReleaseChannel;
+  download_url?: string;
+  portable_url?: string;
+  sha256?: string;
+  release_notes?: string;
+  published_at?: string;
+  source?: string;
+  install_mode?: 'portable' | 'installed';
+  status: 'up_to_date' | 'update_available' | 'downloading' | 'verifying' | 'ready_to_restart' | 'error' | string;
+  ready_to_restart?: boolean;
+  artifact_path?: string;
+  progress?: UpdateProgress;
+  error?: string;
+  message: string;
+  checked_at?: string;
+}
+
+export interface UpdateApplyResult {
+  ok: boolean;
+  launched: boolean;
+  restart_required: boolean;
+  version?: string;
+  install_mode?: 'portable' | 'installed';
+  error?: string;
+  message: string;
+}
+
+export interface UpdaterStatusResult {
+  ok: boolean;
+  current_version: string;
+  current_channel: ReleaseChannel;
+  check_beta_updates: boolean;
+  install_mode: 'portable' | 'installed';
+  install_dir: string;
+  last_check: UpdateCheckResult | null;
+  prepared_update: UpdateCheckResult | null;
+  download_progress: UpdateProgress;
+}
+
+export type ErrorTriggerStage =
+  | 'startup'
+  | 'login'
+  | 'self_check'
+  | 'boss_fetch_jobs'
+  | 'display_switch'
+  | 'auto_greet'
+  | 'auto_reply'
+  | 'cloud_sync'
+  | 'auto_update'
+  | 'manual_feedback';
+
+export type ErrorReportType =
+  | 'crash'
+  | 'rpc_error'
+  | 'boss_ui_error'
+  | 'display_error'
+  | 'network_error'
+  | 'captcha_freeze'
+  | 'update_error'
+  | 'manual_report';
+
+export interface ErrorReportSubmitPayload {
+  title: string;
+  trigger_stage?: ErrorTriggerStage;
+  error_type?: ErrorReportType;
+  severity?: AlertSeverity;
+  message?: string;
+  stack_trace?: string;
+  sanitized_logs?: string;
+  context_json?: Record<string, unknown>;
+  manual?: boolean;
+  include_recent_logs?: boolean;
+}
+
+export interface ErrorReportSubmitResult {
+  ok: boolean;
+  uploaded: boolean;
+  queued: boolean;
+  deduplicated?: boolean;
+  report_id?: number | null;
+  flushed_offline?: number;
+  pending_count: number;
+  error?: string;
+  message: string;
+}
+
+export interface ErrorReportStatusResult {
+  ok: boolean;
+  app_version: string;
+  release_channel: ReleaseChannel;
+  pending_count: number;
+  online_ready: boolean;
+  last_report: ErrorReportSubmitResult | null;
+}
+
+export interface ErrorReportFlushResult {
+  ok: boolean;
+  succeeded: number;
+  requeued: number;
+  dropped: number;
+  remaining: number;
+  message: string;
 }

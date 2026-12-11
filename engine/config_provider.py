@@ -54,6 +54,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "mouse_trajectory_enabled": False,
     "input_avoidance_enabled": True,
     "auto_start_tray": False,
+    "check_beta_updates": False,
     "reply_style": "自然亲切",
     "reply_quiet_seconds": 30,
     "default_greeting_target": 150,

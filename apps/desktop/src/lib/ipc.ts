@@ -18,6 +18,10 @@ import type {
   DockMode,
   DockSide,
   EffectiveWordbookInfo,
+  ErrorReportFlushResult,
+  ErrorReportStatusResult,
+  ErrorReportSubmitPayload,
+  ErrorReportSubmitResult,
   HealthAlertEvent,
   HostInfo,
   JobDetail,
@@ -40,6 +44,9 @@ import type {
   SelfCheckResult,
   SystemHealthResult,
   TakeoverItem,
+  UpdateApplyResult,
+  UpdateCheckResult,
+  UpdaterStatusResult,
   VirtualDisplayInstallResult,
   WordbooksSyncResult,
 } from '../types/ipc';
@@ -190,6 +197,7 @@ interface PreviewEventHandlers {
   onBossWindow?: (payload: BossWindowEvent) => void;
   onLog?: (payload: LogEntry) => void;
   onHealthAlert?: (payload: HealthAlertEvent) => void;
+  onUpdateStatus?: (payload: UpdateCheckResult) => void;
 }
 
 const previewSubscribers = new Set<PreviewEventHandlers>();
@@ -259,6 +267,7 @@ const previewState: {
       human_mouse_trajectory: true,
       user_input_avoidance: true,
       auto_start_tray: false,
+      check_beta_updates: false,
     },
   },
   runStatus: {
@@ -540,7 +549,10 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        sidecar_version: '0.1.0-preview',
+        app_version: '0.0.1',
+        release_channel: 'stable',
+        sidecar_version: '0.0.1-preview',
+        error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
         boss_logged_in: false,
@@ -1415,6 +1427,103 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return structuredClone(fallbackWb) as T;
     }
 
+    case 'updater.status': {
+      const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
+      return {
+        ok: true,
+        current_version: '0.0.1',
+        current_channel: 'stable',
+        check_beta_updates: checkBeta,
+        install_mode: 'portable',
+        install_dir: 'dist/latest/portable',
+        last_check: null,
+        prepared_update: null,
+        download_progress: {
+          stage: 'idle',
+          percent: 0,
+          downloaded_bytes: 0,
+          total_bytes: 0,
+        },
+      } satisfies UpdaterStatusResult as T;
+    }
+
+    case 'updater.check': {
+      const checkBeta = Boolean(
+        params.check_beta_updates ?? previewState.config.behavior.check_beta_updates,
+      );
+      const reqCh = checkBeta ? 'beta' : 'stable';
+      return {
+        ok: true,
+        checked: true,
+        current_version: '0.0.1',
+        current_channel: 'stable',
+        requested_channel: reqCh,
+        check_beta_updates: checkBeta,
+        has_update: false,
+        ignored_legacy_version: '0.1.0',
+        latest_version: '0.0.1',
+        target_channel: 'stable',
+        source: 'preview',
+        install_mode: 'portable',
+        status: 'up_to_date',
+        message: '当前已是最新版本 v0.0.1（已自动忽略历史归档版本 v0.1.0）',
+        checked_at: new Date().toLocaleTimeString(),
+      } satisfies UpdateCheckResult as T;
+    }
+
+    case 'updater.download':
+      return {
+        ok: false,
+        current_version: '0.0.1',
+        current_channel: 'stable',
+        requested_channel: 'stable',
+        check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
+        has_update: false,
+        latest_version: '0.0.1',
+        status: 'up_to_date',
+        message: '预览模式：当前无待下载更新',
+      } satisfies UpdateCheckResult as T;
+
+    case 'updater.apply':
+      return {
+        ok: true,
+        launched: false,
+        restart_required: false,
+        version: '0.0.1',
+        install_mode: 'portable',
+        message: '预览模式：未执行真实重启替换',
+      } satisfies UpdateApplyResult as T;
+
+    case 'error_report.submit':
+      return {
+        ok: true,
+        uploaded: true,
+        queued: false,
+        report_id: 1001,
+        pending_count: 0,
+        message: '预览模式：错误报告已脱敏上传（模拟单号 #1001）',
+      } satisfies ErrorReportSubmitResult as T;
+
+    case 'error_report.status':
+      return {
+        ok: true,
+        app_version: '0.0.1',
+        release_channel: 'stable',
+        pending_count: 0,
+        online_ready: true,
+        last_report: null,
+      } satisfies ErrorReportStatusResult as T;
+
+    case 'error_report.flush':
+      return {
+        ok: true,
+        succeeded: 0,
+        requeued: 0,
+        dropped: 0,
+        remaining: 0,
+        message: '暂无待补传的离线错误报告',
+      } satisfies ErrorReportFlushResult as T;
+
     default:
       throw new Error(`Unsupported preview RPC method: ${method}`);
   }
@@ -1428,6 +1537,8 @@ export const ipc = {
     include_screenshot?: boolean;
     fetch_jobs?: boolean;
     verify_display_switch?: boolean;
+    check_updates?: boolean;
+    auto_download_update?: boolean;
   }) =>
     rpcCall<SelfCheckResult>('system.self_check', {
       ...(options?.include_screenshot !== undefined
@@ -1436,6 +1547,10 @@ export const ipc = {
       ...(options?.fetch_jobs !== undefined ? { fetch_jobs: options.fetch_jobs } : {}),
       ...(options?.verify_display_switch !== undefined
         ? { verify_display_switch: options.verify_display_switch }
+        : {}),
+      ...(options?.check_updates !== undefined ? { check_updates: options.check_updates } : {}),
+      ...(options?.auto_download_update !== undefined
+        ? { auto_download_update: options.auto_download_update }
         : {}),
     }),
   bossFetchPublishedJobs: (options?: { allow_navigation?: boolean; include_closed?: boolean }) =>
@@ -1517,9 +1632,35 @@ export const ipc = {
     rpcCall<ReplyMappingRow[]>('reply.mappings.save', { mappings }),
   replyTakeoversList: () => rpcCall<TakeoverItem[]>('reply.takeovers.list'),
 
-  // --- Logs & diagnostics ---
+  // --- Logs, diagnostics, auto-updater & error reports ---
   logsRecent: (limit = 80) => rpcCall<LogEntry[]>('logs.recent', { limit }),
   diagnosticsExport: () => rpcCall<DiagnosticsExportResult>('diagnostics.export'),
+  updaterStatus: () => rpcCall<UpdaterStatusResult>('updater.status'),
+  updaterCheck: (options?: { check_beta_updates?: boolean; auto_download?: boolean }) =>
+    rpcCall<UpdateCheckResult>('updater.check', {
+      ...(options?.check_beta_updates !== undefined
+        ? { check_beta_updates: options.check_beta_updates }
+        : {}),
+      ...(options?.auto_download !== undefined ? { auto_download: options.auto_download } : {}),
+    }),
+  updaterDownload: (updateInfo?: UpdateCheckResult) =>
+    rpcCall<UpdateCheckResult>(
+      'updater.download',
+      updateInfo ? { update_info: updateInfo as unknown as Record<string, unknown> } : {},
+    ),
+  updaterApply: (options?: { launch?: boolean }) =>
+    rpcCall<UpdateApplyResult>('updater.apply', { launch: options?.launch ?? true }),
+  errorReportSubmit: (payload: ErrorReportSubmitPayload) =>
+    rpcCall<ErrorReportSubmitResult>(
+      'error_report.submit',
+      payload as unknown as Record<string, unknown>,
+    ),
+  errorReportStatus: () => rpcCall<ErrorReportStatusResult>('error_report.status'),
+  errorReportFlush: (maxItems?: number) =>
+    rpcCall<ErrorReportFlushResult>(
+      'error_report.flush',
+      maxItems !== undefined ? { max_items: maxItems } : {},
+    ),
 
   // --- Unified Recruiting Platform Sync ---
   platformStatus: (options?: {
@@ -1798,7 +1939,8 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '0.1.0',
+      app_version: '0.0.1',
+      release_channel: 'stable',
       sidecar_connected: true,
       legacy_conflicts: [],
       updater_pubkey_configured: false,
@@ -1888,6 +2030,7 @@ export const ipc = {
     onBossWindow?: (payload: BossWindowEvent) => void;
     onLog?: (payload: LogEntry) => void;
     onHealthAlert?: (payload: HealthAlertEvent) => void;
+    onUpdateStatus?: (payload: UpdateCheckResult) => void;
   }): Promise<() => void> => {
     if (!isTauriRuntime()) {
       previewSubscribers.add(handlers);
@@ -1918,6 +2061,13 @@ export const ipc = {
       unlisteners.push(
         await listen<HealthAlertEvent>('event.health_alert', (e) =>
           handlers.onHealthAlert?.(e.payload),
+        ),
+      );
+    }
+    if (handlers.onUpdateStatus) {
+      unlisteners.push(
+        await listen<UpdateCheckResult>('event.update_status', (e) =>
+          handlers.onUpdateStatus?.(e.payload),
         ),
       );
     }

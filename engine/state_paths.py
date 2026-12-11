@@ -79,6 +79,10 @@ def updates_dir() -> Path:
     return state_dir() / "updates"
 
 
+def error_reports_queue_path() -> Path:
+    return state_dir() / "error_reports_queue.json"
+
+
 def workflow_root() -> Path:
     return state_dir() / "workflow"
 

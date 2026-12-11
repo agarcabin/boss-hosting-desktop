@@ -111,6 +111,12 @@ pub fn verify_release_artifact(
     verify_ed25519_signature(pubkey_hex, &message, &manifest.signature_hex)
 }
 
+/// Known pre-reset archived v0.1.0 SHA-256 and cutoff timestamp.
+/// Prevents v0.0.1+ builds from rolling back to the archived pre-reset v0.1.0 tag.
+pub const LEGACY_PRE_RESET_SHA256: &str =
+    "a78303fe2ade772d4c70b908d2e8fc888a6db82aff44284511793f62282062c5";
+pub const NEW_EPOCH_CUTOFF_ISO: &str = "2026-12-11T04:00:00Z";
+
 /// Parse a `major.minor.patch` semver tuple (ignoring optional leading `v` or prerelease suffix).
 fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
     let core = raw.trim().trim_start_matches('v').split('-').next()?;
@@ -121,12 +127,57 @@ fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
+/// Returns true if a release candidate belongs to the archived pre-reset v0.1.0 lineage
+/// and must be ignored by v0.0.1+ clients to prevent accidental rollback.
+pub fn is_legacy_pre_reset_release(
+    candidate_version: &str,
+    published_at: Option<&str>,
+    sha256: Option<&str>,
+    manifest_epoch: Option<u32>,
+) -> bool {
+    if let Some(hash) = sha256 {
+        if hash.trim().eq_ignore_ascii_case(LEGACY_PRE_RESET_SHA256) {
+            return true;
+        }
+    }
+    if manifest_epoch.unwrap_or(0) >= 2 {
+        return false;
+    }
+    if let Some(ts) = published_at.map(str::trim).filter(|s| !s.is_empty()) {
+        if ts <= NEW_EPOCH_CUTOFF_ISO {
+            return true;
+        }
+    }
+    matches!(parse_semver_triple(candidate_version), Some((0, 1, 0)))
+}
+
 /// Returns true if `candidate` is strictly newer than `current`.
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     match (parse_semver_triple(current), parse_semver_triple(candidate)) {
-        (Some(cur), Some(cand)) => cand > cur,
+        (Some(cur), Some(cand)) => {
+            if cand != cur {
+                return cand > cur;
+            }
+            let cur_pre = current.trim().contains('-');
+            let cand_pre = candidate.trim().contains('-');
+            cur_pre && !cand_pre
+        }
         _ => false,
     }
+}
+
+/// Safe version comparison that also blocks rollback to legacy pre-reset v0.1.0 releases.
+pub fn is_newer_version_safe(
+    current: &str,
+    candidate: &str,
+    published_at: Option<&str>,
+    sha256: Option<&str>,
+    manifest_epoch: Option<u32>,
+) -> bool {
+    if is_legacy_pre_reset_release(candidate, published_at, sha256, manifest_epoch) {
+        return false;
+    }
+    is_newer_version(current, candidate)
 }
 
 #[cfg(test)]
@@ -189,11 +240,41 @@ mod tests {
 
     #[test]
     fn test_is_newer_version() {
-        assert!(is_newer_version("0.1.0", "0.1.1"));
-        assert!(is_newer_version("0.1.0", "v0.2.0"));
+        assert!(is_newer_version("0.0.1", "0.0.2"));
+        assert!(is_newer_version("0.0.1", "v0.0.2"));
+        assert!(is_newer_version("0.0.2-beta.1", "0.0.2"));
         assert!(is_newer_version("0.9.9", "1.0.0"));
-        assert!(!is_newer_version("0.1.0", "0.1.0"));
-        assert!(!is_newer_version("0.2.0", "0.1.9"));
-        assert!(!is_newer_version("0.1.0", "invalid"));
+        assert!(!is_newer_version("0.0.1", "0.0.1"));
+        assert!(!is_newer_version("0.0.2", "0.0.1"));
+        assert!(!is_newer_version("0.0.1", "invalid"));
+    }
+
+    #[test]
+    fn test_legacy_v010_rollback_blocked() {
+        // Legacy pre-reset v0.1.0 must never be treated as an upgrade for v0.0.1
+        assert!(!is_newer_version_safe(
+            "0.0.1",
+            "0.1.0",
+            Some("2026-12-10T10:09:08Z"),
+            Some(LEGACY_PRE_RESET_SHA256),
+            None
+        ));
+        assert!(!is_newer_version_safe("0.0.1", "v0.1.0", None, None, None));
+        // Genuine post-reset v0.0.2 passes
+        assert!(is_newer_version_safe(
+            "0.0.1",
+            "0.0.2",
+            Some("2026-12-12T10:00:00Z"),
+            None,
+            Some(2)
+        ));
+        // Future post-reset v0.1.0 explicitly marked epoch 2 passes
+        assert!(is_newer_version_safe(
+            "0.0.9",
+            "0.1.0",
+            Some("2027-01-15T10:00:00Z"),
+            None,
+            Some(2)
+        ));
     }
 }

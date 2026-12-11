@@ -29,6 +29,7 @@ pub struct AppState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostInfo {
     pub app_version: String,
+    pub release_channel: String,
     pub sidecar_connected: bool,
     pub legacy_conflicts: Vec<String>,
     pub updater_pubkey_configured: bool,
@@ -191,8 +192,20 @@ fn get_host_info(app: AppHandle, state: State<'_, AppState>) -> HostInfo {
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
 
+    let release_channel = std::env::var("BOSS_HOSTING_RELEASE_CHANNEL")
+        .ok()
+        .filter(|s| s.eq_ignore_ascii_case("beta") || s.eq_ignore_ascii_case("stable"))
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            option_env!("BOSS_HOSTING_RELEASE_CHANNEL")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| s == "beta" || s == "stable")
+                .unwrap_or_else(|| "stable".to_string())
+        });
+
     HostInfo {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
+        release_channel,
         sidecar_connected: state.sidecar.is_connected(),
         legacy_conflicts: conflicts,
         updater_pubkey_configured: pubkey_configured,

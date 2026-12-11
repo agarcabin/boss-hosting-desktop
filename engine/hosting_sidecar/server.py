@@ -43,12 +43,16 @@ from adapters.boss_electron import BossElectronAdapter  # noqa: E402
 import anomaly_monitor as anomaly_mod  # noqa: E402
 import config_provider  # noqa: E402
 import electron_greeting_loop  # noqa: E402
+import error_reporter as error_reporter_mod  # noqa: E402
 from hosting_sidecar import protocol  # noqa: E402
 import ledger  # noqa: E402
 import llm_client  # noqa: E402
 import platform_client as platform_mod  # noqa: E402
 import secrets_dpapi  # noqa: E402
 import state_paths  # noqa: E402
+import updater as updater_mod  # noqa: E402
+
+APP_VERSION = updater_mod.APP_VERSION
 
 PUSH_EVENT_METHODS = frozenset({
     "event.run_state",
@@ -56,22 +60,19 @@ PUSH_EVENT_METHODS = frozenset({
     "event.boss_window",
     "event.log",
     "event.health_alert",
+    "event.update_status",
 })
 
 
-def _load_version() -> dict[str, str]:
-    version_file = state_paths.engine_root() / "version.json"
-    if version_file.is_file():
-        try:
-            data = json.loads(version_file.read_text(encoding="utf-8-sig"))
-            return {
-                "name": str(data.get("name", "boss-hosting-desktop")),
-                "version": str(data.get("version", "0.1.0")),
-                "updated_at": str(data.get("updated_at", "")),
-            }
-        except (OSError, ValueError):
-            pass
-    return {"name": "boss-hosting-desktop", "version": "0.1.0", "updated_at": ""}
+def _load_version() -> dict[str, Any]:
+    info = updater_mod.load_installed_version_info()
+    return {
+        "name": str(info.get("name", "boss-hosting-desktop")),
+        "version": str(info.get("version", APP_VERSION)),
+        "channel": str(info.get("channel", "stable")),
+        "epoch": int(info.get("epoch", 2)),
+        "updated_at": str(info.get("updated_at", "")),
+    }
 
 
 class SidecarServer:
@@ -99,6 +100,8 @@ class SidecarServer:
         max_log_entries: int = 500,
         platform_client: platform_mod.PlatformClient | None = None,
         vdd_installer_fn: Callable[[], dict[str, Any]] | None = None,
+        updater: updater_mod.DesktopUpdater | None = None,
+        error_reporter: error_reporter_mod.ErrorReporter | None = None,
     ) -> None:
         if not protocol.is_valid_bearer_token(bearer_token):
             raise ValueError("bearer_token_must_be_64_hex_chars")
@@ -144,6 +147,22 @@ class SidecarServer:
         self._secondary_switch_verified_sig: str = ""
         self._secondary_switch_verified_at: float | None = None
         self._secondary_switch_last_error: str = ""
+        self._custom_updater_injected: bool = updater is not None
+
+        ver_info = _load_version()
+        self.updater: updater_mod.DesktopUpdater = updater or updater_mod.DesktopUpdater(
+            platform_base_url_getter=lambda: self.platform_client.base_url,
+            platform_token_getter=lambda: self.platform_client.access_token,
+            current_version=str(ver_info["version"]),
+            current_channel=str(ver_info["channel"]),
+        )
+        self.error_reporter: error_reporter_mod.ErrorReporter = error_reporter or error_reporter_mod.ErrorReporter(
+            sender=self.platform_client.submit_error_report,
+            is_online_ready=lambda: self.platform_client.is_authenticated and not self.platform_client.offline_mode,
+            recent_logs_getter=self._snapshot_logs,
+            app_version=str(ver_info["version"]),
+            release_channel=str(ver_info["channel"]),
+        )
 
         if anomaly_monitor is not None:
             self.anomaly_monitor = anomaly_monitor
@@ -206,6 +225,13 @@ class SidecarServer:
             "platform.confirm_mapping": self._rpc_platform_confirm_mapping,
             "platform.sync_wordbooks": self._rpc_platform_sync_wordbooks,
             "platform.effective_wordbook": self._rpc_platform_effective_wordbook,
+            "updater.status": self._rpc_updater_status,
+            "updater.check": self._rpc_updater_check,
+            "updater.download": self._rpc_updater_download,
+            "updater.apply": self._rpc_updater_apply,
+            "error_report.submit": self._rpc_error_report_submit,
+            "error_report.status": self._rpc_error_report_status,
+            "error_report.flush": self._rpc_error_report_flush,
         }
         if auto_start_monitor:
             self.start_anomaly_monitor()
@@ -272,6 +298,45 @@ class SidecarServer:
         except Exception:
             pass
         self.log("warning", "anomaly_monitor", f"run_frozen code={alert.get('code')} run_id={run_id}")
+        code_val = str(alert.get("code") or "")
+        if code_val == "human_verification_required" or str(alert.get("severity") or "") == "critical":
+            self._safe_auto_report(
+                trigger_stage="auto_greet",
+                error_type="captcha_freeze" if code_val == "human_verification_required" else "boss_ui_error",
+                severity="critical",
+                title=str(alert.get("title") or f"托管冻结告警：{code_val}"),
+                message=str(alert.get("detail") or alert.get("message") or ""),
+                context_json={"code": code_val, "run_id": str(run_id)},
+            )
+
+    def _snapshot_logs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return list(self._logs)
+
+    def _safe_auto_report(
+        self,
+        *,
+        trigger_stage: str,
+        error_type: str,
+        severity: str,
+        title: str,
+        message: str = "",
+        stack_trace: str = "",
+        context_json: dict[str, Any] | None = None,
+    ) -> None:
+        try:
+            self.error_reporter.submit_report(
+                title=title,
+                trigger_stage=trigger_stage,
+                error_type=error_type,
+                severity=severity,
+                message=message,
+                stack_trace=stack_trace,
+                context_json=context_json,
+                manual=False,
+            )
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ Logging & Push Events
 
@@ -462,6 +527,16 @@ class SidecarServer:
                         protocol.encode_message(protocol.make_error(req_id, protocol.INVALID_PARAMS, str(exc)))
                     )
                 except Exception as exc:
+                    self._safe_auto_report(
+                        trigger_stage=error_reporter_mod.infer_stage_from_rpc_method(
+                            method if isinstance(method, str) else ""
+                        ),
+                        error_type="rpc_error",
+                        severity="error",
+                        title=f"RPC 执行异常（{method}）：{type(exc).__name__}",
+                        message=str(exc),
+                        context_json={"rpc_method": str(method or "")},
+                    )
                     conn.write_line(
                         protocol.encode_message(protocol.make_error(req_id, protocol.INTERNAL_ERROR, str(exc)))
                     )
@@ -530,7 +605,10 @@ class SidecarServer:
             "pid": os.getpid(),
             "uptime_seconds": round(time.time() - self._started_at, 2),
             "engine": engine_info,
+            "app_version": engine_info["version"],
+            "release_channel": engine_info["channel"],
             "sidecar_version": engine_info["version"],
+            "error_reports_pending": self.error_reporter.pending_count,
             "state_dir": str(state_paths.state_dir()),
             "boss_state": state_name,
             "boss_window": boss_state.get("window"),
@@ -700,6 +778,20 @@ class SidecarServer:
             "boss_electron",
             f"fetch_published_jobs ok={result.get('ok')} count={result.get('total_count', 0)} source={result.get('source', '')}",
         )
+        if not result.get("ok") and str(result.get("code") or "") not in (
+            "boss_not_running",
+            "boss_login_required",
+            "not_logged_in",
+            "tray_hidden",
+        ):
+            self._safe_auto_report(
+                trigger_stage="boss_fetch_jobs",
+                error_type="boss_ui_error",
+                severity="warning",
+                title=f"BOSS 已发布岗位拉取失败：{result.get('code') or 'unknown'}",
+                message=str(result.get("message") or ""),
+                context_json={"code": result.get("code"), "source": result.get("source")},
+            )
         return result
 
     def _rpc_display_install_virtual_display(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -770,6 +862,15 @@ class SidecarServer:
             "virtual_display",
             f"install_virtual_display ok={install_res.get('ok')} monitors={install_res.get('monitor_count')} verified={install_res.get('secondary_switch_verified')}",
         )
+        if not install_res.get("ok"):
+            self._safe_auto_report(
+                trigger_stage="display_switch",
+                error_type="display_error",
+                severity="warning",
+                title=f"虚拟副屏安装或启用失败：{install_res.get('code') or 'install_failed'}",
+                message=str(install_res.get("message") or ""),
+                context_json={"code": install_res.get("code"), "monitor_count": install_res.get("monitor_count")},
+            )
         return install_res
 
     def _rpc_display_verify_switch(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -780,6 +881,15 @@ class SidecarServer:
             "virtual_display",
             f"verify_switch verified={res.get('verified')} code={res.get('code', '')}",
         )
+        if not res.get("verified"):
+            self._safe_auto_report(
+                trigger_stage="display_switch",
+                error_type="display_error",
+                severity="warning",
+                title=f"副屏切换验证失败：{res.get('code') or 'verify_failed'}",
+                message=str(res.get("message") or ""),
+                context_json={"code": res.get("code"), "monitor_count": res.get("monitor_count")},
+            )
         return res
 
     def _build_self_check_items(self, report: dict[str, Any]) -> list[dict[str, Any]]:
@@ -930,6 +1040,43 @@ class SidecarServer:
                     "detail": str(active_alert.get("title") or active_alert.get("code") or "存在未解除异常"),
                 }
             )
+        update_info = report.get("update_check")
+        if isinstance(update_info, dict) and update_info.get("checked"):
+            if update_info.get("ready_to_restart"):
+                upd_item: dict[str, Any] = {
+                    "key": "desktop_update",
+                    "label": "客户端自动更新",
+                    "status": "warn",
+                    "detail": str(
+                        update_info.get("message")
+                        or f"v{update_info.get('latest_version', '')} 已下载并校验通过，请重启应用更新"
+                    ),
+                    "action": "apply_update",
+                }
+            elif update_info.get("has_update"):
+                upd_item = {
+                    "key": "desktop_update",
+                    "label": "客户端自动更新",
+                    "status": "warn",
+                    "detail": str(update_info.get("message") or "发现新版本可供更新"),
+                    "action": "download_update",
+                }
+            elif update_info.get("ok") is False:
+                upd_item = {
+                    "key": "desktop_update",
+                    "label": "客户端自动更新",
+                    "status": "warn",
+                    "detail": str(update_info.get("message") or "检查更新暂不可用"),
+                    "action": "check_update",
+                }
+            else:
+                upd_item = {
+                    "key": "desktop_update",
+                    "label": "客户端自动更新",
+                    "status": "pass",
+                    "detail": str(update_info.get("message") or f"当前已是最新版本 v{APP_VERSION}"),
+                }
+            items.append(upd_item)
         return items
 
     def _rpc_system_self_check(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1013,6 +1160,34 @@ class SidecarServer:
         report["on_secondary_display"] = self._display_side == "secondary"
         report["ok"] = bool(report.get("healthy"))
         report["checked_at"] = time.strftime("%H:%M:%S")
+
+        # 3) Automatic desktop update check (respecting check_beta_updates setting & anti-v0.1.0 rollback)
+        if "check_updates" in params:
+            should_check_updates = bool(params["check_updates"])
+        elif self._custom_updater_injected:
+            should_check_updates = True
+        elif "unittest" in sys.modules or os.environ.get("BOSS_HOSTING_SKIP_NETWORK_UPDATE_CHECK") == "1":
+            should_check_updates = False
+        else:
+            should_check_updates = True
+
+        if should_check_updates:
+            raw_settings = (self.provider.get_settings().get("settings") or {})
+            check_beta = bool(params.get("check_beta_updates", raw_settings.get("check_beta_updates", False)))
+            auto_download = bool(params.get("auto_download_update", True))
+            update_info = self._run_update_check(
+                check_beta_updates=check_beta,
+                auto_download=auto_download,
+            )
+            report["update_check"] = update_info
+
+        # 4) Opportunistically flush queued offline error reports during self-check
+        if self.error_reporter.pending_count > 0:
+            try:
+                report["error_reports_flushed"] = self.error_reporter.flush_queue(max_items=10)
+            except Exception:
+                pass
+
         report["items"] = self._build_self_check_items(report)
         self.emit_event("event.boss_window", {"state": report["state"], "window": report.get("window")})
         if report["blocking_issues"] and active_alert is None:
@@ -1083,6 +1258,7 @@ class SidecarServer:
             "human_mouse_trajectory": bool(st.get("mouse_trajectory_enabled", False)),
             "user_input_avoidance": bool(st.get("input_avoidance_enabled", True)),
             "auto_start_tray": bool(st.get("auto_start_tray", False)),
+            "check_beta_updates": bool(st.get("check_beta_updates", False)),
         }
         return result
 
@@ -1139,6 +1315,8 @@ class SidecarServer:
                     settings_patch["input_avoidance_enabled"] = bool(behavior_obj["user_input_avoidance"])
                 if "auto_start_tray" in behavior_obj:
                     settings_patch["auto_start_tray"] = bool(behavior_obj["auto_start_tray"])
+                if "check_beta_updates" in behavior_obj:
+                    settings_patch["check_beta_updates"] = bool(behavior_obj["check_beta_updates"])
         else:
             settings_patch = params.get("settings")
             secrets_patch = params.get("secrets")
@@ -2341,6 +2519,15 @@ class SidecarServer:
             "boss_electron",
             f"switch_display ok={ok} target={self._display_side} code={result.get('code', '')}",
         )
+        if not ok and str(result.get("code") or "") != "no_secondary_display":
+            self._safe_auto_report(
+                trigger_stage="display_switch",
+                error_type="display_error",
+                severity="warning",
+                title=f"切屏操作失败：{result.get('code') or 'switch_failed'}",
+                message=str(result.get("message") or ""),
+                context_json={"target": str(target_arg or ""), "code": result.get("code")},
+            )
         return merged
 
     # ------------------------------------------------------------------ RPC: reply.*
@@ -2651,6 +2838,11 @@ class SidecarServer:
             "platform",
             f"platform_login username={user_info.get('username', '')} role={user_info.get('role', '')} cloud_ai={result.get('cloud_ai_ready')}",
         )
+        if result.get("authenticated") and self.error_reporter.pending_count > 0:
+            try:
+                self.error_reporter.flush_queue(max_items=10)
+            except Exception:
+                pass
         return result
 
     def _rpc_platform_auto_login(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -2661,6 +2853,11 @@ class SidecarServer:
             "platform",
             f"platform_auto_login ok={result.get('ok')} auto_logged_in={result.get('auto_logged_in')} reason={result.get('reason', '')}",
         )
+        if result.get("authenticated") and self.error_reporter.pending_count > 0:
+            try:
+                self.error_reporter.flush_queue(max_items=10)
+            except Exception:
+                pass
         return result
 
     def _rpc_platform_login_prefs_save(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -2881,6 +3078,163 @@ class SidecarServer:
             return wb
         return {"ok": True, **wb_summary}
 
+    # ------------------------------------------------------------------ RPC: updater.*
+
+    def _run_update_check(
+        self,
+        *,
+        check_beta_updates: bool,
+        auto_download: bool = False,
+    ) -> dict[str, Any]:
+        info = self.updater.check_for_updates(check_beta_updates=check_beta_updates)
+        self.emit_event("event.update_status", info)
+        self.log(
+            "info" if info.get("ok") else "warn",
+            "updater",
+            f"check_updates channel={info.get('requested_channel')} has_update={info.get('has_update')} latest={info.get('latest_version')} ignored_legacy={info.get('ignored_legacy_version', '')}",
+        )
+        if not info.get("ok"):
+            self._safe_auto_report(
+                trigger_stage="auto_update",
+                error_type="update_error",
+                severity="warning",
+                title="自动更新检测失败",
+                message=str(info.get("error") or info.get("message") or ""),
+                context_json={"requested_channel": info.get("requested_channel")},
+            )
+            return info
+
+        if auto_download and info.get("has_update"):
+            try:
+                prepared = self.updater.download_and_prepare_update(
+                    info,
+                    on_progress=lambda prog: self.emit_event("event.update_status", {**info, "progress": prog, "status": prog.get("stage", "downloading")}),
+                )
+                merged = {**info, **prepared}
+                self.emit_event("event.update_status", merged)
+                self.log("info", "updater", f"update_prepared version={prepared.get('version')} mode={prepared.get('install_mode')}")
+                return merged
+            except updater_mod.UpdateError as exc:
+                err_info = {
+                    **info,
+                    "ok": False,
+                    "status": "error",
+                    "error_code": exc.code,
+                    "error": str(exc),
+                    "message": str(exc),
+                }
+                self.emit_event("event.update_status", err_info)
+                self.log("error", "updater", f"update_download_failed code={exc.code} err={exc}")
+                self._safe_auto_report(
+                    trigger_stage="auto_update",
+                    error_type="update_error",
+                    severity="error",
+                    title=f"自动更新下载/校验失败：{exc.code}",
+                    message=str(exc),
+                    context_json={"target_version": info.get("latest_version"), "code": exc.code},
+                )
+                return err_info
+        return info
+
+    def _rpc_updater_status(self, _params: dict[str, Any]) -> dict[str, Any]:
+        raw_settings = (self.provider.get_settings().get("settings") or {})
+        st = self.updater.status()
+        st["check_beta_updates"] = bool(raw_settings.get("check_beta_updates", False))
+        return st
+
+    def _rpc_updater_check(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_settings = (self.provider.get_settings().get("settings") or {})
+        check_beta = bool(params.get("check_beta_updates", raw_settings.get("check_beta_updates", False)))
+        auto_download = bool(params.get("auto_download", False))
+        return self._run_update_check(check_beta_updates=check_beta, auto_download=auto_download)
+
+    def _rpc_updater_download(self, params: dict[str, Any]) -> dict[str, Any]:
+        update_info = params.get("update_info") if isinstance(params.get("update_info"), dict) else None
+        try:
+            prepared = self.updater.download_and_prepare_update(
+                update_info,
+                on_progress=lambda prog: self.emit_event("event.update_status", {"status": prog.get("stage", "downloading"), "progress": prog}),
+            )
+            self.emit_event("event.update_status", prepared)
+            self.log("info", "updater", f"downloaded_update version={prepared.get('version')} mode={prepared.get('install_mode')}")
+            return prepared
+        except updater_mod.UpdateError as exc:
+            self.log("error", "updater", f"download_update_failed code={exc.code} err={exc}")
+            self._safe_auto_report(
+                trigger_stage="auto_update",
+                error_type="update_error",
+                severity="error",
+                title=f"更新包下载或校验失败：{exc.code}",
+                message=str(exc),
+                context_json={"code": exc.code},
+            )
+            return {
+                "ok": False,
+                "status": "error",
+                "error_code": exc.code,
+                "error": str(exc),
+                "message": str(exc),
+            }
+
+    def _rpc_updater_apply(self, params: dict[str, Any]) -> dict[str, Any]:
+        launch = bool(params.get("launch", True))
+        try:
+            res = self.updater.apply_prepared_update(launch=launch)
+            self.log("info", "updater", f"apply_update version={res.get('version')} mode={res.get('install_mode')} launched={res.get('launched')}")
+            return res
+        except updater_mod.UpdateError as exc:
+            self.log("error", "updater", f"apply_update_failed code={exc.code} err={exc}")
+            self._safe_auto_report(
+                trigger_stage="auto_update",
+                error_type="update_error",
+                severity="error",
+                title=f"应用更新失败：{exc.code}",
+                message=str(exc),
+                context_json={"code": exc.code},
+            )
+            return {
+                "ok": False,
+                "launched": False,
+                "restart_required": False,
+                "error_code": exc.code,
+                "error": str(exc),
+                "message": str(exc),
+            }
+
+    # ------------------------------------------------------------------ RPC: error_report.*
+
+    def _rpc_error_report_submit(self, params: dict[str, Any]) -> dict[str, Any]:
+        title = str(params.get("title") or "").strip()
+        if not title:
+            raise ValueError("error_report_title_required")
+        res = self.error_reporter.submit_report(
+            title=title,
+            trigger_stage=str(params.get("trigger_stage") or "manual_feedback"),
+            error_type=str(params.get("error_type") or "manual_report"),
+            severity=str(params.get("severity") or "error"),
+            message=str(params.get("message") or ""),
+            stack_trace=str(params.get("stack_trace") or ""),
+            sanitized_logs=params.get("sanitized_logs") if isinstance(params.get("sanitized_logs"), str) else None,
+            context_json=params.get("context_json") if isinstance(params.get("context_json"), dict) else None,
+            manual=bool(params.get("manual", True)),
+            include_recent_logs=bool(params.get("include_recent_logs", True)),
+        )
+        self.log(
+            "info",
+            "error_reporter",
+            f"submit_report uploaded={res.get('uploaded')} queued={res.get('queued')} pending={res.get('pending_count')}",
+        )
+        return res
+
+    def _rpc_error_report_status(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return self.error_reporter.status()
+
+    def _rpc_error_report_flush(self, params: dict[str, Any]) -> dict[str, Any]:
+        max_items = params.get("max_items")
+        res = self.error_reporter.flush_queue(max_items=int(max_items) if max_items is not None else None)
+        self.log("info", "error_reporter", f"flush_queue succeeded={res.get('succeeded')} remaining={res.get('remaining')}")
+        return res
+
 
 def serve_named_pipe(pipe_name: str, server: SidecarServer, *, stop_event: threading.Event | None = None) -> None:
     """Run the Windows Named Pipe accept loop with current-user SID DACL."""
@@ -2926,6 +3280,43 @@ def main() -> None:
     args = parser.parse_args()
     token = protocol.read_bearer_token_from_stdin()
     server = SidecarServer(bearer_token=token, auto_start_monitor=False, auto_run_loop=True)
+
+    _orig_excepthook = sys.excepthook
+
+    def _uncaught_excepthook(exc_type, exc_value, exc_tb):
+        try:
+            if isinstance(exc_value, BaseException):
+                server.error_reporter.capture_exception(
+                    exc_value,
+                    trigger_stage="startup",
+                    error_type="crash",
+                    severity="critical",
+                )
+        except Exception:
+            pass
+        _orig_excepthook(exc_type, exc_value, exc_tb)
+
+    sys.excepthook = _uncaught_excepthook
+
+    if hasattr(threading, "excepthook"):
+        _orig_thread_hook = threading.excepthook
+
+        def _uncaught_thread_hook(args):
+            try:
+                if isinstance(args.exc_value, BaseException):
+                    server.error_reporter.capture_exception(
+                        args.exc_value,
+                        trigger_stage="startup",
+                        error_type="crash",
+                        severity="critical",
+                        context_json={"thread": getattr(args.thread, "name", "")},
+                    )
+            except Exception:
+                pass
+            _orig_thread_hook(args)
+
+        threading.excepthook = _uncaught_thread_hook
+
     try:
         if args.mode == "server":
             server.start_anomaly_monitor()

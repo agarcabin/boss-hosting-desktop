@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowUpCircle,
+  Bug,
   CheckCircle2,
   ChevronDown,
   Cloud,
@@ -10,12 +12,18 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Send,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   Wifi,
 } from 'lucide-react';
-import type { AppConfigResult, HostInfo, PlatformStatusResult } from '../types/ipc';
+import type {
+  AppConfigResult,
+  HostInfo,
+  PlatformStatusResult,
+  UpdateCheckResult,
+} from '../types/ipc';
 import { DEFAULT_PLATFORM_BASE_URL, ipc } from '../lib/ipc';
 import { FocusSafeInput } from './FocusSafeField';
 
@@ -23,9 +31,14 @@ interface SettingsTabProps {
   config: AppConfigResult;
   platformStatus: PlatformStatusResult;
   hostInfo: HostInfo | null;
+  updateState: UpdateCheckResult | null;
+  errorReportsPending: number;
   onConfigUpdated: (next: AppConfigResult) => void;
   onPlatformStatusUpdated: (next: PlatformStatusResult) => void;
+  onUpdateStateChange: (next: UpdateCheckResult | null) => void;
+  onErrorPendingChange: (count: number) => void;
   onOpenAuthGate: () => void;
+  onOpenErrorReport: () => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
@@ -36,9 +49,14 @@ export function SettingsTab({
   config,
   platformStatus,
   hostInfo,
+  updateState,
+  errorReportsPending,
   onConfigUpdated,
   onPlatformStatusUpdated,
+  onUpdateStateChange,
+  onErrorPendingChange,
   onOpenAuthGate,
+  onOpenErrorReport,
   onNotify,
 }: SettingsTabProps): React.JSX.Element {
   // Advanced technical parameters remain collapsed by default for regular recruiters.
@@ -65,9 +83,16 @@ export function SettingsTab({
   const [humanMouse, setHumanMouse] = useState(config.behavior.human_mouse_trajectory);
   const [inputAvoid, setInputAvoid] = useState(config.behavior.user_input_avoidance);
   const [autoStartTray, setAutoStartTray] = useState(config.behavior.auto_start_tray);
+  const [checkBetaUpdates, setCheckBetaUpdates] = useState(
+    Boolean(config.behavior.check_beta_updates),
+  );
 
   const [busy, setBusy] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const appVersion = hostInfo?.app_version ?? '0.0.1';
+  const releaseChannel: 'stable' | 'beta' =
+    hostInfo?.release_channel === 'beta' ? 'beta' : 'stable';
 
   useEffect(() => {
     setPreset(config.llm.provider_preset);
@@ -78,6 +103,7 @@ export function SettingsTab({
     setHumanMouse(config.behavior.human_mouse_trajectory);
     setInputAvoid(config.behavior.user_input_avoidance);
     setAutoStartTray(config.behavior.auto_start_tray);
+    setCheckBetaUpdates(Boolean(config.behavior.check_beta_updates));
   }, [config]);
 
   useEffect(() => {
@@ -113,6 +139,7 @@ export function SettingsTab({
           human_mouse_trajectory: humanMouse,
           user_input_avoidance: inputAvoid,
           auto_start_tray: autoStartTray,
+          check_beta_updates: checkBetaUpdates,
         },
       });
       onConfigUpdated(saved);
@@ -170,6 +197,7 @@ export function SettingsTab({
           human_mouse_trajectory: humanMouse,
           user_input_avoidance: inputAvoid,
           auto_start_tray: autoStartTray,
+          check_beta_updates: checkBetaUpdates,
         },
       });
       onConfigUpdated(saved);
@@ -298,12 +326,94 @@ export function SettingsTab({
     }
   };
 
-  const handleCheckUpdate = () => {
-    const ver = hostInfo?.app_version ?? '0.1.0';
-    const sigState = hostInfo?.updater_pubkey_configured
-      ? 'Ed25519 验签公钥已启用'
-      : '尚未配置发布验签公钥（构建期注入）';
-    onNotify(`当前版本 v${ver} · ${sigState}`, 'info');
+  const handleToggleBetaUpdates = async (checked: boolean) => {
+    setCheckBetaUpdates(checked);
+    setBusy('save_beta_toggle');
+    try {
+      const saved = await ipc.configSave({
+        behavior: {
+          human_mouse_trajectory: humanMouse,
+          user_input_avoidance: inputAvoid,
+          auto_start_tray: autoStartTray,
+          check_beta_updates: checked,
+        },
+      });
+      onConfigUpdated(saved);
+      onNotify(
+        checked
+          ? '已开启「检测 Beta 版本更新」（下次自检或手动检查将包含测试版通道）'
+          : '已关闭「检测 Beta 版本更新」（仅检测正式版稳定通道）',
+        'info',
+      );
+    } catch (err) {
+      setCheckBetaUpdates(!checked);
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    setBusy('check_update');
+    try {
+      const res = await ipc.updaterCheck({
+        check_beta_updates: checkBetaUpdates,
+        auto_download: false,
+      });
+      onUpdateStateChange(res);
+      onNotify(res.message, res.ok ? 'info' : 'warn');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    setBusy('download_update');
+    try {
+      const res = await ipc.updaterDownload(updateState ?? undefined);
+      onUpdateStateChange(res);
+      onNotify(res.message, res.ok ? 'info' : 'error');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    setBusy('apply_update');
+    try {
+      const res = await ipc.updaterApply({ launch: true });
+      if (res.ok) {
+        onNotify(res.message || '正在启动热更新并重启应用...', 'info');
+        if (res.restart_required) {
+          window.setTimeout(() => {
+            void ipc.safeExit();
+          }, 450);
+        }
+      } else {
+        onNotify(res.message || '应用更新失败', 'error');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleFlushErrorQueue = async () => {
+    setBusy('flush_errors');
+    try {
+      const res = await ipc.errorReportFlush();
+      onErrorPendingChange(res.remaining);
+      onNotify(res.message, res.ok ? 'info' : 'warn');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
   };
 
   return (
@@ -748,9 +858,99 @@ export function SettingsTab({
         )}
       </section>
 
-      {/* Diagnostics & Ed25519 Self-Updater */}
+      {/* Diagnostics, Error Reporting & Dual-Channel Auto-Updater */}
       <section className="card">
-        <div className="card-header-mini">诊断与安全更新</div>
+        <div className="card-row">
+          <div className="card-header-mini">版本更新与错误上报</div>
+          <span
+            className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}
+          >
+            v{appVersion} · {releaseChannel === 'beta' ? '测试版 beta' : '正式版 stable'}
+          </span>
+        </div>
+
+        <label className="switch-row switch-row--toggle">
+          <span className="switch-label-group">
+            <span className="switch-label">检测 Beta 版本更新</span>
+            <span className="switch-sub-hint">
+              默认不勾选（仅检测正式版）；勾选后「一键自检」与手动检测将包含 beta 测试通道
+            </span>
+          </span>
+          <input
+            type="checkbox"
+            checked={checkBetaUpdates}
+            disabled={busy !== null}
+            onChange={(e) => void handleToggleBetaUpdates(e.target.checked)}
+          />
+        </label>
+
+        {updateState && (
+          <div
+            className={`update-status-box ${
+              updateState.ready_to_restart
+                ? 'update-status-box--ready'
+                : updateState.has_update
+                  ? 'update-status-box--avail'
+                  : updateState.ok === false
+                    ? 'update-status-box--err'
+                    : ''
+            }`}
+          >
+            <div className="update-status-box__text">{updateState.message}</div>
+            {updateState.progress &&
+              (updateState.status === 'downloading' || updateState.status === 'verifying') && (
+                <div className="update-progress-track" aria-label="更新下载进度">
+                  <div
+                    className="update-progress-fill"
+                    style={{ width: `${Math.max(4, updateState.progress.percent)}%` }}
+                  />
+                </div>
+              )}
+            {updateState.ready_to_restart ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-xs"
+                disabled={busy !== null}
+                onClick={() => void handleApplyUpdate()}
+              >
+                <ArrowUpCircle size={12} />
+                {busy === 'apply_update' ? '正在启动更新...' : '立即重启并应用更新'}
+              </button>
+            ) : updateState.has_update ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-xs"
+                disabled={busy !== null}
+                onClick={() => void handleDownloadUpdate()}
+              >
+                <Download size={12} />
+                {busy === 'download_update' ? '下载并校验 SHA-256 中...' : `下载 v${updateState.latest_version}`}
+              </button>
+            ) : null}
+          </div>
+        )}
+
+        <div className="btn-split">
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busy !== null}
+            onClick={() => void handleCheckUpdate()}
+          >
+            <ShieldCheck size={13} />
+            {busy === 'check_update' ? '检测中...' : '检查更新'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busy !== null}
+            onClick={onOpenErrorReport}
+          >
+            <Bug size={13} />
+            提交错误报告
+          </button>
+        </div>
+
         <div className="btn-split">
           <button
             type="button"
@@ -761,18 +961,21 @@ export function SettingsTab({
             <Download size={13} />
             导出脱敏诊断包
           </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={busy !== null}
-            onClick={handleCheckUpdate}
-          >
-            <ShieldCheck size={13} />
-            检查更新
-          </button>
+          {errorReportsPending > 0 && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy !== null}
+              onClick={() => void handleFlushErrorQueue()}
+            >
+              <Send size={13} />
+              补传离线报告 ({errorReportsPending})
+            </button>
+          )}
         </div>
+
         <div className="version-meta">
-          v{hostInfo?.app_version ?? '0.1.0'} · 仅允许当前用户 Named Pipe 访问 · Ed25519 + SHA-256 校验
+          v{appVersion} ({releaseChannel}) · 仅允许当前用户 Named Pipe 访问 · SHA-256 安全校验
         </div>
       </section>
     </div>

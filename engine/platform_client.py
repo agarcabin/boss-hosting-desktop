@@ -548,6 +548,12 @@ class PlatformClient:
             return self._base_url
 
     @property
+    def access_token(self) -> str:
+        """Return current bearer token strictly for in-process platform requests."""
+        with self._lock:
+            return self._access_token
+
+    @property
     def is_authenticated(self) -> bool:
         with self._lock:
             return bool(self._base_url and self._access_token and self._user)
@@ -2108,6 +2114,27 @@ class PlatformClient:
                 self._enqueue_retry("unanswered_question", body, str(exc))
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
+
+    def submit_error_report(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Submit a strictly sanitized error report to ``POST /api/v1/error-reports``."""
+        if not isinstance(payload, dict) or not str(payload.get("title") or "").strip():
+            raise ValueError("error_report_title_required")
+        return self._request_json("POST", "/error-reports", body=payload, auth_required=True)
+
+    def get_latest_desktop_update(
+        self,
+        *,
+        channel: str = "stable",
+        current_version: str = "0.0.1",
+    ) -> dict[str, Any]:
+        """Query ``GET /api/v1/desktop/updates/latest`` for desktop release metadata."""
+        ch = "beta" if str(channel or "").strip().lower() == "beta" else "stable"
+        return self._request_json(
+            "GET",
+            "/desktop/updates/latest",
+            query={"channel": ch, "current_version": str(current_version or "0.0.1").strip()},
+            auth_required=False,
+        )
 
     # ------------------------------------------------------------------ Local Retry Queue (Idempotent)
 

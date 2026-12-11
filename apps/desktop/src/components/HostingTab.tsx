@@ -2,9 +2,11 @@ import React, { useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  ArrowUpCircle,
   BookOpen,
   CheckCircle2,
   ChevronDown,
+  Download,
   ExternalLink,
   FolderOpen,
   Monitor,
@@ -175,6 +177,8 @@ export function HostingTab({
         include_screenshot: true,
         fetch_jobs: true,
         verify_display_switch: true,
+        check_updates: true,
+        auto_download_update: true,
       });
       setSelfCheck(result);
       if (Array.isArray(result.published_jobs)) {
@@ -184,12 +188,74 @@ export function HostingTab({
         );
       }
       const hasFail = result.items.some((item) => item.status === 'fail');
-      onNotify(
-        result.ok && !hasFail
-          ? '一键自检全部通过（含 BOSS 岗位与副屏切换验证）'
-          : '自检发现待处理项，请按下方操作按钮一键修复',
-        result.ok && !hasFail ? 'info' : 'warn',
-      );
+      if (result.update_check?.ready_to_restart) {
+        onNotify(
+          `发现并已自动校验新版本 v${result.update_check.latest_version}，点击自检明细中的「立即重启并更新」即可升级`,
+          'info',
+        );
+      } else {
+        onNotify(
+          result.ok && !hasFail
+            ? '一键自检全部通过（含 BOSS 岗位、副屏切换与版本更新检测）'
+            : '自检发现待处理项，请按下方操作按钮一键修复',
+          result.ok && !hasFail ? 'info' : 'warn',
+        );
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleDownloadUpdate = async () => {
+    setBusyAction('update_download');
+    try {
+      const res = await ipc.updaterDownload(selfCheck?.update_check);
+      if (res.ok && res.ready_to_restart) {
+        onNotify(res.message || '更新包已下载并通过 SHA-256 校验，请重启应用更新', 'info');
+        setSelfCheck((prev) =>
+          prev
+            ? {
+                ...prev,
+                update_check: res,
+                items: prev.items.map((it) =>
+                  it.key === 'desktop_update'
+                    ? {
+                        ...it,
+                        status: 'warn',
+                        detail: res.message || `v${res.latest_version} 已校验就绪`,
+                        action: 'apply_update',
+                      }
+                    : it,
+                ),
+              }
+            : prev,
+        );
+      } else {
+        onNotify(res.message || '下载更新包失败', 'error');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleApplyUpdate = async () => {
+    setBusyAction('update_apply');
+    try {
+      const res = await ipc.updaterApply({ launch: true });
+      if (res.ok) {
+        onNotify(res.message || '正在启动更新程序并重启应用...', 'info');
+        if (res.restart_required) {
+          window.setTimeout(() => {
+            void ipc.safeExit();
+          }, 450);
+        }
+      } else {
+        onNotify(res.message || '启动更新失败', 'error');
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -433,6 +499,45 @@ export function HostingTab({
         >
           <RefreshCw size={11} className={busyAction === 'fetch_jobs' ? 'spin' : ''} />
           重试拉取岗位
+        </button>
+      );
+    }
+    if (item.action === 'apply_update') {
+      return (
+        <button
+          type="button"
+          className="btn btn-primary btn-xs selfcheck-action-btn"
+          disabled={busyAction !== null}
+          onClick={() => void handleApplyUpdate()}
+        >
+          <ArrowUpCircle size={11} />
+          {busyAction === 'update_apply' ? '正在启动更新...' : '立即重启并更新'}
+        </button>
+      );
+    }
+    if (item.action === 'download_update') {
+      return (
+        <button
+          type="button"
+          className="btn btn-primary btn-xs selfcheck-action-btn"
+          disabled={busyAction !== null}
+          onClick={() => void handleDownloadUpdate()}
+        >
+          <Download size={11} />
+          {busyAction === 'update_download' ? '下载校验中...' : '下载并校验更新'}
+        </button>
+      );
+    }
+    if (item.action === 'check_update') {
+      return (
+        <button
+          type="button"
+          className="btn btn-secondary btn-xs selfcheck-action-btn"
+          disabled={busyAction !== null}
+          onClick={() => void handleSelfCheck()}
+        >
+          <RefreshCw size={11} />
+          重试检测更新
         </button>
       );
     }

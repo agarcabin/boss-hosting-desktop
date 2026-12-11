@@ -1,5 +1,7 @@
 {
   "name": "boss-hosting-desktop",
-  "version": "0.1.0",
-  "updated_at": "2026-12-10"
+  "version": "0.0.1",
+  "channel": "stable",
+  "epoch": 2,
+  "updated_at": "2026-12-11"
 }

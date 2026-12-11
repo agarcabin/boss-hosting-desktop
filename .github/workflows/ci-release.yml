@@ -4,11 +4,13 @@ on:
   push:
     branches:
       - main
+      - beta
     tags:
       - 'v*'
   pull_request:
     branches:
       - main
+      - beta
   workflow_dispatch:
 
 concurrency:
@@ -89,7 +91,7 @@ jobs:
   package-release:
     name: Build Windows NSIS & Portable Release
     needs: verify
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/beta' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     permissions:
       contents: write
@@ -99,6 +101,26 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve release channel and version
+        id: meta
+        run: |
+          $pkg = Get-Content "apps/desktop/package.json" -Raw | ConvertFrom-Json
+          $ref = "$env:GITHUB_REF"
+          $refName = "$env:GITHUB_REF_NAME"
+          $channel = "stable"
+          if ($ref -eq "refs/heads/beta" -or $refName -match '-(?:beta|alpha|rc)') {
+            $channel = "beta"
+          }
+          $baseVersion = if ($refName -match '^v(.+)$') { $Matches[1] } else { [string]$pkg.version }
+          $artifactVersion = if ($channel -eq "beta" -and $baseVersion -notmatch '-') { "$baseVersion-beta" } else { $baseVersion }
+          $artifactName = if ($channel -eq "beta" -and $ref -eq "refs/heads/beta") { "boss-hosting-desktop-windows-x64-beta" } else { "boss-hosting-desktop-windows-x64" }
+          "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "base_version=$baseVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "artifact_version=$artifactVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "artifact_name=$artifactName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "BOSS_HOSTING_RELEASE_CHANNEL=$channel" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Resolved release metadata: channel=$channel base_version=$baseVersion artifact_version=$artifactVersion artifact_name=$artifactName"
 
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
@@ -126,12 +148,17 @@ jobs:
 
       - name: Build Tauri 2 Windows NSIS installer
         working-directory: apps/desktop
+        env:
+          BOSS_HOSTING_RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
         run: npx tauri build --bundles nsis
 
-      - name: Assemble portable ZIP and SHA-256 checksums
+      - name: Assemble portable ZIP, release manifest, and SHA-256 checksums
+        env:
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+          ARTIFACT_VERSION: ${{ steps.meta.outputs.artifact_version }}
         run: |
-          $pkg = Get-Content "apps/desktop/package.json" -Raw | ConvertFrom-Json
-          $version = if ($env:GITHUB_REF_NAME -match '^v(.+)$') { $Matches[1] } else { $pkg.version }
+          $version = $env:ARTIFACT_VERSION
+          $channel = $env:RELEASE_CHANNEL
           $releaseOut = Join-Path $PWD "release-artifacts"
           $portableStage = Join-Path $PWD "portable-stage"
           New-Item -ItemType Directory -Force -Path $releaseOut, $portableStage | Out-Null
@@ -142,8 +169,9 @@ jobs:
           if (-not $nsisInstallers) {
             throw "Expected NSIS installer EXE in $nsisDir, found none."
           }
-          $nsisInstallers | ForEach-Object {
-            $dest = Join-Path $releaseOut "BossHostingDesktop-Setup-$version-x64.exe"
+          $installerName = "BossHostingDesktop-Setup-$version-x64.exe"
+          $nsisInstallers | Select-Object -First 1 | ForEach-Object {
+            $dest = Join-Path $releaseOut $installerName
             Copy-Item $_.FullName -Destination $dest -Force
           }
 
@@ -156,6 +184,15 @@ jobs:
           if (Test-Path "engine") {
             Copy-Item "engine" -Destination (Join-Path $portableStage "engine") -Recurse -Force
             Get-ChildItem -Path (Join-Path $portableStage "engine") -Recurse -Include "__pycache__","*.pyc",".pytest_cache" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+            # Stamp resolved channel & version into staged engine/version.json
+            $stagedVersionPath = Join-Path $portableStage "engine/version.json"
+            if (Test-Path $stagedVersionPath) {
+              $verObj = Get-Content $stagedVersionPath -Raw | ConvertFrom-Json
+              $verObj | Add-Member -NotePropertyName "channel" -NotePropertyValue $channel -Force
+              $verObj | Add-Member -NotePropertyName "version" -NotePropertyValue $version -Force
+              $verObj | Add-Member -NotePropertyName "epoch" -NotePropertyValue 2 -Force
+              $verObj | ConvertTo-Json -Depth 4 | Out-File -FilePath $stagedVersionPath -Encoding utf8
+            }
           }
 
           if (Test-Path "scripts/privacy_gate.py") {
@@ -163,21 +200,38 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
-          $zipPath = Join-Path $releaseOut "BossHostingDesktop-$version-win64-portable.zip"
+          $portableName = "BossHostingDesktop-$version-win64-portable.zip"
+          $zipPath = Join-Path $releaseOut $portableName
           Compress-Archive -Path "$portableStage\*" -DestinationPath $zipPath -Force
 
-          # Generate .sha256 sidecar files for every artifact
+          # Generate .sha256 sidecar files for installer and portable ZIP
+          $hashes = @{}
           Get-ChildItem -Path $releaseOut -File | ForEach-Object {
             $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $hashes[$_.Name] = $hash
             "$hash  $($_.Name)" | Out-File -FilePath "$($_.FullName).sha256" -Encoding ascii -NoNewline
           }
+
+          # Emit epoch-2 release manifest for deterministic anti-rollback auto-updater
+          $manifest = @{
+            name = "boss-hosting-desktop"
+            version = $version
+            channel = $channel
+            epoch = 2
+            published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            installer_file = $installerName
+            installer_sha256 = $hashes[$installerName]
+            portable_file = $portableName
+            portable_sha256 = $hashes[$portableName]
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Out-File -FilePath (Join-Path $releaseOut "release-manifest.json") -Encoding utf8
 
           Get-ChildItem -Path $releaseOut -File | Format-Table Name, Length -AutoSize
 
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: boss-hosting-desktop-windows-x64
+          name: ${{ steps.meta.outputs.artifact_name }}
           path: release-artifacts/*
           retention-days: 30
 
@@ -186,4 +240,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: release-artifacts/*
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true

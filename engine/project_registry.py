@@ -44,9 +44,9 @@ def installed_metadata():
     version_file = state_paths.engine_root() / 'version.json'
     if version_file.is_file():
         data = json.loads(version_file.read_text(encoding='utf-8-sig'))
-        return dict(version=str(data.get('version', '0.1.0')),
-                    updated_at=str(data.get('updated_at', '2026-12-10')))
-    return dict(version='0.1.0', updated_at='2026-12-10')
+        return dict(version=str(data.get('version', '0.0.1')),
+                    updated_at=str(data.get('updated_at', '2026-12-11')))
+    return dict(version='0.0.1', updated_at='2026-12-11')
 
 
 def installed_version():
