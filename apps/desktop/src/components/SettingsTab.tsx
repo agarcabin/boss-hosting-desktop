@@ -8,6 +8,7 @@ import {
   FileUp,
   LogIn,
   RefreshCw,
+  RotateCcw,
   Save,
   ShieldCheck,
   SlidersHorizontal,
@@ -15,7 +16,7 @@ import {
   Wifi,
 } from 'lucide-react';
 import type { AppConfigResult, HostInfo, PlatformStatusResult } from '../types/ipc';
-import { ipc } from '../lib/ipc';
+import { DEFAULT_PLATFORM_BASE_URL, ipc } from '../lib/ipc';
 import { FocusSafeInput } from './FocusSafeField';
 
 interface SettingsTabProps {
@@ -43,7 +44,12 @@ export function SettingsTab({
   // Advanced technical parameters remain collapsed by default for regular recruiters.
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
 
-  const [platformBaseUrl, setPlatformBaseUrl] = useState<string>(platformStatus.base_url || '');
+  const defaultPlatformUrl = (
+    platformStatus.default_base_url || DEFAULT_PLATFORM_BASE_URL
+  ).replace(/\/+$/, '');
+  const [platformBaseUrl, setPlatformBaseUrl] = useState<string>(
+    platformStatus.base_url || defaultPlatformUrl,
+  );
 
   const [preset, setPreset] = useState<'deepseek' | 'openai' | 'custom'>(
     config.llm.provider_preset,
@@ -75,8 +81,8 @@ export function SettingsTab({
   }, [config]);
 
   useEffect(() => {
-    setPlatformBaseUrl(platformStatus.base_url || '');
-  }, [platformStatus.base_url]);
+    setPlatformBaseUrl(platformStatus.base_url || defaultPlatformUrl);
+  }, [platformStatus.base_url, defaultPlatformUrl]);
 
   const isPlatformOnline = Boolean(platformStatus.authenticated && !platformStatus.offline_mode);
   const cloudRagReady = Boolean(
@@ -495,17 +501,30 @@ export function SettingsTab({
             <div className="advanced-section">
               <div className="card-row">
                 <div className="card-header-mini">自定义平台地址</div>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-xs"
-                  disabled={busy !== null || !platformBaseUrl.trim()}
-                  onClick={() => void handleSavePlatformUrl()}
-                >
-                  <Save size={11} />
-                  {platformStatus.authenticated && platformUrlChanged
-                    ? '切换并重登'
-                    : '保存地址'}
-                </button>
+                <div className="btn-inline">
+                  {platformBaseUrl.trim().replace(/\/+$/, '') !== defaultPlatformUrl && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      disabled={busy !== null}
+                      onClick={() => setPlatformBaseUrl(defaultPlatformUrl)}
+                    >
+                      <RotateCcw size={11} />
+                      恢复默认
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    disabled={busy !== null || !platformBaseUrl.trim()}
+                    onClick={() => void handleSavePlatformUrl()}
+                  >
+                    <Save size={11} />
+                    {platformStatus.authenticated && platformUrlChanged
+                      ? '切换并重登'
+                      : '保存地址'}
+                  </button>
+                </div>
               </div>
               <div className="field-group">
                 <label className="field-label" htmlFor="platform-custom-url">
@@ -521,12 +540,12 @@ export function SettingsTab({
                   id="platform-custom-url"
                   type="url"
                   className="text-input"
-                  placeholder="例如 https://platform.example.com 或 http://127.0.0.1:8095"
+                  placeholder={`默认 ${defaultPlatformUrl}`}
                   value={platformBaseUrl}
                   onChange={(e) => setPlatformBaseUrl(e.target.value)}
                 />
                 <span className="advanced-field-hint">
-                  仅在切换私有部署环境时修改；更改已登录地址后需重新登录。
+                  默认直连团队线上招聘一体化平台，一般无需修改；更改已登录地址后需重新登录。
                 </span>
               </div>
             </div>

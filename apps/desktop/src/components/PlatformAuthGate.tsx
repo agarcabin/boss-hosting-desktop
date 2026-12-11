@@ -1,18 +1,22 @@
 import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
+  CheckCircle2,
+  ChevronDown,
   Cloud,
   Lock,
   LogIn,
   LogOut,
   RefreshCw,
+  RotateCcw,
+  Server,
   ShieldCheck,
   Sparkles,
   UserPlus,
   WifiOff,
 } from 'lucide-react';
 import type { PlatformRole, PlatformStatusResult } from '../types/ipc';
-import { ipc } from '../lib/ipc';
+import { DEFAULT_PLATFORM_BASE_URL, ipc } from '../lib/ipc';
 import { FocusSafeInput } from './FocusSafeField';
 
 const ROLE_LABELS: Record<PlatformRole, string> = {
@@ -46,13 +50,18 @@ export function PlatformAuthGate({
   onLogout,
   onNotify,
 }: PlatformAuthGateProps): React.JSX.Element {
+  const defaultUrl = (status.default_base_url || DEFAULT_PLATFORM_BASE_URL).replace(/\/+$/, '');
   const [mode, setMode] = useState<'login' | 'register'>('login');
-  const [baseUrl, setBaseUrl] = useState<string>(status.base_url || 'http://127.0.0.1:8095');
+  const [baseUrl, setBaseUrl] = useState<string>(status.base_url || defaultUrl);
+  const [serverAdvancedOpen, setServerAdvancedOpen] = useState<boolean>(false);
   const [employeeName, setEmployeeName] = useState<string>('');
   const [username, setUsername] = useState<string>('');
   const [password, setPassword] = useState<string>('');
   const [busy, setBusy] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, '');
+  const isDefaultServer = !normalizedBaseUrl || normalizedBaseUrl === defaultUrl;
 
   const isGuestLocked = Boolean(
     status.authenticated &&
@@ -61,10 +70,8 @@ export function PlatformAuthGate({
   );
 
   useEffect(() => {
-    if (status.base_url) {
-      setBaseUrl(status.base_url);
-    }
-  }, [status.base_url]);
+    setBaseUrl(status.base_url || defaultUrl);
+  }, [status.base_url, defaultUrl]);
 
   const handleRefreshGuestRole = async () => {
     setBusy(true);
@@ -96,7 +103,7 @@ export function PlatformAuthGate({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    const trimmedUrl = baseUrl.trim();
+    const trimmedUrl = baseUrl.trim() || (serverAdvancedOpen ? '' : defaultUrl);
     const trimmedUser = username.trim();
     if (!trimmedUrl) {
       setErrorMsg('请先填写云端招聘一体化平台地址');
@@ -278,21 +285,6 @@ export function PlatformAuthGate({
       </div>
 
       <form className="platform-gate__form" onSubmit={(e) => void handleSubmit(e)}>
-        <div className="field-group">
-          <label className="field-label" htmlFor="platform-base-url">
-            平台服务器地址
-          </label>
-          <FocusSafeInput
-            id="platform-base-url"
-            type="url"
-            className="text-input"
-            placeholder="例如 http://127.0.0.1:8095 或 https://example.invalid/platform"
-            value={baseUrl}
-            disabled={busy}
-            onChange={(e) => setBaseUrl(e.target.value)}
-          />
-        </div>
-
         {mode === 'register' && (
           <div className="field-group">
             <label className="field-label" htmlFor="platform-employee-name">
@@ -338,6 +330,71 @@ export function PlatformAuthGate({
             disabled={busy}
             onChange={(e) => setPassword(e.target.value)}
           />
+        </div>
+
+        <div className={`platform-server-box ${serverAdvancedOpen ? 'is-open' : ''}`}>
+          <div className="platform-server-bar">
+            <span
+              className={`platform-server-status ${
+                isDefaultServer ? 'platform-server-status--default' : 'platform-server-status--custom'
+              }`}
+              title={isDefaultServer ? '默认直连团队线上招聘一体化平台' : normalizedBaseUrl}
+            >
+              {isDefaultServer ? <CheckCircle2 size={12} /> : <Server size={12} />}
+              <span>
+                {isDefaultServer ? '已连接默认云端招聘一体化平台' : '已切换自定义平台地址'}
+              </span>
+            </span>
+            <button
+              type="button"
+              className="platform-server-toggle"
+              aria-expanded={serverAdvancedOpen}
+              aria-controls="platform-server-advanced"
+              disabled={busy}
+              onClick={() => setServerAdvancedOpen((prev) => !prev)}
+            >
+              <span>切换服务器地址 / 高级</span>
+              <ChevronDown
+                size={12}
+                className={`platform-server-toggle__chevron ${serverAdvancedOpen ? 'is-open' : ''}`}
+              />
+            </button>
+          </div>
+
+          {serverAdvancedOpen && (
+            <div id="platform-server-advanced" className="platform-server-editor">
+              <div className="field-group">
+                <div className="platform-server-editor__head">
+                  <label className="field-label" htmlFor="platform-base-url">
+                    平台服务器地址
+                  </label>
+                  {!isDefaultServer && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      disabled={busy}
+                      onClick={() => setBaseUrl(defaultUrl)}
+                    >
+                      <RotateCcw size={10} />
+                      恢复默认
+                    </button>
+                  )}
+                </div>
+                <FocusSafeInput
+                  id="platform-base-url"
+                  type="url"
+                  className="text-input"
+                  placeholder={defaultUrl}
+                  value={baseUrl}
+                  disabled={busy}
+                  onChange={(e) => setBaseUrl(e.target.value)}
+                />
+                <span className="platform-server-editor__hint">
+                  默认直连团队线上招聘一体化平台，一般无需修改；本机联调可临时改为自定义地址。
+                </span>
+              </div>
+            </div>
+          )}
         </div>
 
         {errorMsg && (

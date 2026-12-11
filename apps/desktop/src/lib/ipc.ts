@@ -37,6 +37,8 @@ import type {
   WordbooksSyncResult,
 } from '../types/ipc';
 
+export const DEFAULT_PLATFORM_BASE_URL = 'https://new.jiebo.vip/platform';
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
@@ -314,8 +316,10 @@ const previewState: {
   platformStatus: {
     authenticated: false,
     offline_mode: false,
-    base_url: 'http://127.0.0.1:8095',
-    base_url_masked: 'http://12***0.1',
+    base_url: DEFAULT_PLATFORM_BASE_URL,
+    default_base_url: DEFAULT_PLATFORM_BASE_URL,
+    using_default_base_url: true,
+    base_url_masked: 'https://ne***ip/platform',
     token_masked: '',
     user: null,
     ai_profile: null,
@@ -812,11 +816,13 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         previewState.platformStatus.offline_mode = params.set_offline_mode;
       }
       if (typeof params.base_url === 'string' && params.base_url.trim()) {
-        const trimmed = params.base_url.trim();
+        const trimmed = params.base_url.trim().replace(/\/+$/, '');
         const rebind = Boolean(params.rebind);
         if (!previewState.platformStatus.authenticated) {
           previewState.platformStatus.base_url = trimmed;
           previewState.platformStatus.base_url_masked = trimmed;
+          previewState.platformStatus.using_default_base_url =
+            trimmed === DEFAULT_PLATFORM_BASE_URL;
         } else if (rebind && trimmed !== previewState.platformStatus.base_url) {
           previewState.platformStatus.authenticated = false;
           previewState.platformStatus.token_masked = '';
@@ -826,6 +832,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           previewState.platformStatus.active_mapping = null;
           previewState.platformStatus.base_url = trimmed;
           previewState.platformStatus.base_url_masked = trimmed;
+          previewState.platformStatus.using_default_base_url =
+            trimmed === DEFAULT_PLATFORM_BASE_URL;
         }
       }
       const online =
@@ -847,7 +855,10 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
 
     case 'platform.login': {
       const username = String(params.username ?? '').trim() || 'demo_recruiter';
-      const baseUrl = String(params.base_url ?? previewState.platformStatus.base_url).trim() || 'http://127.0.0.1:8095';
+      const baseUrl =
+        String(params.base_url ?? previewState.platformStatus.base_url)
+          .trim()
+          .replace(/\/+$/, '') || DEFAULT_PLATFORM_BASE_URL;
       const isGuest = username.toLowerCase().startsWith('guest');
       const aiProfile = isGuest
         ? {
@@ -885,6 +896,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         is_guest: isGuest,
         offline_mode: false,
         base_url: baseUrl,
+        default_base_url: DEFAULT_PLATFORM_BASE_URL,
+        using_default_base_url: baseUrl === DEFAULT_PLATFORM_BASE_URL,
         base_url_masked: baseUrl,
         token_masked: 'tok****mock',
         user: {
@@ -914,7 +927,10 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'platform.register': {
       const employeeName = String(params.employee_name ?? params.display_name ?? '').trim();
       const username = String(params.username ?? '').trim();
-      const baseUrl = String(params.base_url ?? previewState.platformStatus.base_url).trim() || 'http://127.0.0.1:8095';
+      const baseUrl =
+        String(params.base_url ?? previewState.platformStatus.base_url)
+          .trim()
+          .replace(/\/+$/, '') || DEFAULT_PLATFORM_BASE_URL;
       if (!employeeName) {
         throw new Error('请填写花名册白名单姓名');
       }
@@ -944,6 +960,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         authenticated: true,
         offline_mode: false,
         base_url: baseUrl,
+        default_base_url: DEFAULT_PLATFORM_BASE_URL,
+        using_default_base_url: baseUrl === DEFAULT_PLATFORM_BASE_URL,
         base_url_masked: baseUrl,
         token_masked: 'tok****mock',
         user: {

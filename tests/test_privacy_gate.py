@@ -110,8 +110,47 @@ class PrivacyGateTests(unittest.TestCase):
             ]
             self.assertEqual(len(email_findings), 2, leak_report["findings"])
 
+    def test_allows_approved_public_platform_url_while_blocking_private_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            approved = "https://" + "new." + "jiebo.vip/platform"
+            (repo / "approved.py").write_text(
+                "\n".join(
+                    [
+                        f'DEFAULT_URL = "{approved}"',
+                        f'TRAILING = "{approved}/"',
+                        f'HEALTH = "{approved}/api/v1/health"',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            ok_report = privacy_gate.scan_repository(repo, tracked_only=False)
+            self.assertTrue(ok_report["ok"], ok_report["findings"])
+
+            (repo / "blocked.txt").write_text(
+                "\n".join(
+                    [
+                        "console = https://" + "new." + "jiebo.vip/console",
+                        "rag = https://" + "new." + "jiebo.vip/rag/",
+                        "dash = https://" + "new." + "jiebo.vip/dashboard",
+                        "bare = https://" + "new." + "jiebo.vip",
+                        "insecure = http://" + "new." + "jiebo.vip/platform",
+                        f'mixed = "{approved}" and "https://' + "new." + 'jiebo.vip/console"',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            leak_report = privacy_gate.scan_repository(repo, tracked_only=False)
+            self.assertFalse(leak_report["ok"])
+            domain_findings = [
+                f for f in leak_report["findings"] if f["rule"] == "internal_domain"
+            ]
+            self.assertEqual(len(domain_findings), 6, leak_report["findings"])
+
     def test_engine_scripts_and_tests_have_zero_privacy_findings(self):
-        for sub in ("engine", "scripts", "tests"):
+        for sub in ("engine", "scripts", "tests", "apps/desktop/src"):
             report = privacy_gate.scan_repository(ROOT / sub, tracked_only=False)
             self.assertTrue(report["ok"], f"{sub} findings: {report['findings']}")
 

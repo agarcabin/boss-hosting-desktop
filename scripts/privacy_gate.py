@@ -56,6 +56,12 @@ _BINARY_SKIP_SUFFIXES = frozenset({
 })
 
 _INTERNAL_DOMAIN = "new." + "jiebo" + ".vip"
+# Narrow, boss-approved allowlist for ONLY the public HTTPS /platform entry point.
+# All other paths (/console, /rag, /dashboard), bare domain, HTTP, and IPs remain strictly blocked.
+_APPROVED_PUBLIC_PLATFORM_URL_RE = re.compile(
+    r"https://" + re.escape(_INTERNAL_DOMAIN) + r"/platform(?:/(?:api/v1/[A-Za-z0-9_/-]+)?)?(?=$|[\s'\"`)\]},;><])",
+    re.I,
+)
 
 _CONTENT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("rag_api_key", re.compile(r"\b" + "rag" + r"_(?!(?:[a-z]+_)+[a-z]+\b)[A-Za-z0-9_-]{16,}\b")),
@@ -140,6 +146,13 @@ def _is_valid_cn_id_checksum(code: str) -> bool:
     except ValueError:
         return False
     return check_map[total % 11] == code[17].upper()
+
+
+def _is_approved_public_platform_match(line: str, start: int, end: int) -> bool:
+    for allowed in _APPROVED_PUBLIC_PLATFORM_URL_RE.finditer(line):
+        if allowed.start() <= start and end <= allowed.end():
+            return True
+    return False
 
 
 def _is_suspicious_server_ip(candidate: str, line_text: str) -> bool:
@@ -244,6 +257,8 @@ def scan_file(
         for rule_name, regex in _CONTENT_RULES:
             for m in regex.finditer(line):
                 val = m.group(0)
+                if rule_name == "internal_domain" and _is_approved_public_platform_match(line, m.start(), m.end()):
+                    continue
                 if rule_name == "cn_id_card_pii" and not _is_valid_cn_id_checksum(val):
                     continue
                 if rule_name == "cn_mobile_pii" and is_vendored:

@@ -71,6 +71,12 @@ VALID_STAGE_NAMES = frozenset({
     "greet_click_verify",
 })
 
+DEFAULT_PLATFORM_BASE_URL = "https://new.jiebo.vip/platform"
+_LEGACY_DEFAULT_PLATFORM_URLS = frozenset({
+    "http://127.0.0.1:8095",
+    "http://localhost:8095",
+})
+
 DEFAULT_TIMEOUT_SECONDS = 15.0
 DEFAULT_AI_TIMEOUT_SECONDS = 30.0
 DEFAULT_MAX_RETRY_QUEUE = 200
@@ -91,6 +97,7 @@ _SCENE_TO_TASK_TYPE: dict[str, str] = {
 
 _SESSION_DPAPI_FIELDS = (
     "platform_base_url",
+    "platform_base_url_custom",
     "platform_access_token",
     "platform_user_json",
     "platform_ai_profile_json",
@@ -152,6 +159,18 @@ def normalize_base_url(raw_url: str) -> str:
     if parsed.port is not None:
         netloc = f"{netloc}:{parsed.port}"
     return f"{parsed.scheme}://{netloc}{clean_path}"
+
+
+def is_legacy_default_base_url(raw_url: str) -> bool:
+    """Return True if ``raw_url`` points to the retired localhost:8095 default."""
+    text = str(raw_url or "").strip()
+    if not text:
+        return False
+    try:
+        normalized = normalize_base_url(text).lower()
+    except ValueError:
+        return False
+    return normalized in _LEGACY_DEFAULT_PLATFORM_URLS
 
 
 def map_scene_to_task_type(scene: str) -> str:
@@ -378,7 +397,8 @@ class PlatformClient:
                 in_memory=in_memory,
             )
 
-        self._base_url: str = ""
+        self._base_url: str = DEFAULT_PLATFORM_BASE_URL
+        self._base_url_custom: bool = False
         self._access_token: str = ""
         self._user: dict[str, Any] | None = None
         self._ai_profile: dict[str, Any] | None = None
@@ -391,7 +411,9 @@ class PlatformClient:
 
         self._load_persisted_session()
         if base_url and str(base_url).strip():
-            self._base_url = normalize_base_url(base_url)
+            normalized = normalize_base_url(base_url)
+            self._base_url = normalized
+            self._base_url_custom = normalized != DEFAULT_PLATFORM_BASE_URL
 
     # ------------------------------------------------------------------ Session DPAPI Persistence
 
@@ -400,12 +422,6 @@ class PlatformClient:
             data = self._store.load()
         except Exception:
             data = {}
-        raw_url = str(data.get("platform_base_url") or "").strip()
-        if raw_url:
-            try:
-                self._base_url = normalize_base_url(raw_url)
-            except ValueError:
-                self._base_url = ""
         self._access_token = str(data.get("platform_access_token") or "").strip()
         self._user = _normalize_user(_safe_json_loads(data.get("platform_user_json", "")))
         self._ai_profile = _normalize_ai_profile(_safe_json_loads(data.get("platform_ai_profile_json", "")))
@@ -420,9 +436,42 @@ class PlatformClient:
         self._active_mapping = dict(raw_mapping) if isinstance(raw_mapping, dict) and raw_mapping else None
         self._offline_mode = str(data.get("platform_offline_mode") or "").strip() == "1"
 
+        raw_url = str(data.get("platform_base_url") or "").strip()
+        custom_flag = str(data.get("platform_base_url_custom") or "").strip() == "1"
+        has_active_session = bool(self._access_token and self._user)
+        migrated_legacy_default = False
+
+        if raw_url:
+            try:
+                normalized = normalize_base_url(raw_url)
+            except ValueError:
+                normalized = ""
+            if not normalized:
+                self._base_url = DEFAULT_PLATFORM_BASE_URL
+                self._base_url_custom = False
+            elif is_legacy_default_base_url(normalized) and not has_active_session and not custom_flag:
+                # Smoothly migrate legacy 127.0.0.1:8095 / localhost:8095 defaults to cloud /platform
+                # while keeping logged-in sessions and explicitly customized local dev URLs intact.
+                self._base_url = DEFAULT_PLATFORM_BASE_URL
+                self._base_url_custom = False
+                migrated_legacy_default = True
+            else:
+                self._base_url = normalized
+                self._base_url_custom = normalized != DEFAULT_PLATFORM_BASE_URL
+        else:
+            self._base_url = DEFAULT_PLATFORM_BASE_URL
+            self._base_url_custom = False
+
+        if migrated_legacy_default:
+            try:
+                self._persist_session()
+            except Exception:
+                pass
+
     def _persist_session(self) -> None:
         patch = {
             "platform_base_url": self._base_url,
+            "platform_base_url_custom": "1" if self._base_url_custom else "",
             "platform_access_token": self._access_token,
             "platform_user_json": json.dumps(self._user, ensure_ascii=False) if self._user else "",
             "platform_ai_profile_json": json.dumps(self._ai_profile, ensure_ascii=False) if self._ai_profile else "",
@@ -554,18 +603,22 @@ class PlatformClient:
         normalized = normalize_base_url(base_url)
         with self._lock:
             self._base_url = normalized
+            self._base_url_custom = normalized != DEFAULT_PLATFORM_BASE_URL
             self._persist_session()
             return normalized
 
     def status(self) -> dict[str, Any]:
         """Return strictly sanitized platform status (never exposes plaintext access token)."""
         with self._lock:
+            effective_base = self._base_url or DEFAULT_PLATFORM_BASE_URL
             return {
-                "authenticated": bool(self._base_url and self._access_token and self._user),
+                "authenticated": bool(effective_base and self._access_token and self._user),
                 "is_guest": self.is_guest,
                 "offline_mode": self._offline_mode,
-                "base_url": self._base_url,
-                "base_url_masked": secrets_dpapi.mask_url(self._base_url) if self._base_url else "",
+                "base_url": effective_base,
+                "default_base_url": DEFAULT_PLATFORM_BASE_URL,
+                "using_default_base_url": effective_base == DEFAULT_PLATFORM_BASE_URL,
+                "base_url_masked": secrets_dpapi.mask_url(effective_base) if effective_base else "",
                 "token_masked": secrets_dpapi.mask_secret(self._access_token) if self._access_token else "",
                 "user": dict(self._user) if self._user else None,
                 "ai_profile": dict(self._ai_profile) if self._ai_profile else None,
@@ -784,7 +837,7 @@ class PlatformClient:
         if not uname or not pwd:
             raise ValueError("username_and_password_required")
 
-        target_base = normalize_base_url(base_url) if base_url else self.base_url
+        target_base = normalize_base_url(base_url) if base_url else (self.base_url or DEFAULT_PLATFORM_BASE_URL)
         if not target_base:
             raise ValueError("platform_base_url_required")
 
@@ -813,6 +866,7 @@ class PlatformClient:
         rag_rt = _extract_rag_runtime(raw_rag)
         with self._lock:
             self._base_url = target_base
+            self._base_url_custom = target_base != DEFAULT_PLATFORM_BASE_URL
             self._access_token = token
             self._user = user_obj
             self._ai_profile = ai_obj
@@ -854,7 +908,7 @@ class PlatformClient:
         if len(pwd) < 6:
             raise ValueError("password_too_short")
 
-        target_base = normalize_base_url(base_url) if base_url else self.base_url
+        target_base = normalize_base_url(base_url) if base_url else (self.base_url or DEFAULT_PLATFORM_BASE_URL)
         if not target_base:
             raise ValueError("platform_base_url_required")
 
@@ -890,6 +944,7 @@ class PlatformClient:
         rag_rt = _extract_rag_runtime(raw_rag)
         with self._lock:
             self._base_url = target_base
+            self._base_url_custom = target_base != DEFAULT_PLATFORM_BASE_URL
             self._access_token = token
             self._user = user_obj
             self._ai_profile = ai_obj

@@ -26,7 +26,13 @@ import type {
   SelectorCatalogResult,
   TakeoverItem,
 } from './types/ipc';
-import { ipc, isTauriRuntime, normalizeHealthAlert, normalizeRunStatus } from './lib/ipc';
+import {
+  DEFAULT_PLATFORM_BASE_URL,
+  ipc,
+  isTauriRuntime,
+  normalizeHealthAlert,
+  normalizeRunStatus,
+} from './lib/ipc';
 import { EdgeStrip } from './components/EdgeStrip';
 import { AnomalyAlertBanner, type AlertBusyAction } from './components/AnomalyAlertBanner';
 import { OnboardingBanner } from './components/OnboardingBanner';
@@ -108,7 +114,9 @@ const DEFAULT_PLATFORM_STATUS: PlatformStatusResult = {
   authenticated: false,
   is_guest: false,
   offline_mode: false,
-  base_url: '',
+  base_url: DEFAULT_PLATFORM_BASE_URL,
+  default_base_url: DEFAULT_PLATFORM_BASE_URL,
+  using_default_base_url: true,
   base_url_masked: '',
   token_masked: '',
   user: null,

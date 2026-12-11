@@ -1793,6 +1793,69 @@ class PlatformClientAndSyncTests(unittest.TestCase):
         self.assertFalse(offline_cloud.use_platform_knowledge())
         self.assertEqual(offline_cloud.base, "https://legacy-kb.example.test/rag/")
 
+    def test_default_cloud_platform_url_and_legacy_localhost_migration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cipher = secrets_dpapi.InMemoryMockCipher()
+
+            # 1. Fresh client defaults directly to the cloud /platform endpoint
+            fresh_path = Path(tmp) / "fresh.dpapi"
+            fresh = pc.PlatformClient(session_path=fresh_path, cipher=cipher)
+            self.assertEqual(fresh.base_url, pc.DEFAULT_PLATFORM_BASE_URL)
+            self.assertTrue(fresh.status()["using_default_base_url"])
+            self.assertEqual(fresh.status()["default_base_url"], pc.DEFAULT_PLATFORM_BASE_URL)
+            self.assertEqual(
+                pc.normalize_base_url(pc.DEFAULT_PLATFORM_BASE_URL + "/"),
+                pc.DEFAULT_PLATFORM_BASE_URL,
+            )
+            self.assertEqual(
+                fresh._build_url("/health", base_url_override=pc.DEFAULT_PLATFORM_BASE_URL + "/"),
+                f"{pc.DEFAULT_PLATFORM_BASE_URL}/api/v1/health",
+            )
+            self.assertEqual(
+                fresh._build_url("/health", base_url_override=pc.DEFAULT_PLATFORM_BASE_URL),
+                f"{pc.DEFAULT_PLATFORM_BASE_URL}/api/v1/health",
+            )
+
+            # 2. Legacy saved localhost:8095 / 127.0.0.1:8095 while unauthenticated auto-migrates
+            for idx, legacy_url in enumerate(("http://127.0.0.1:8095", "http://localhost:8095/")):
+                legacy_path = Path(tmp) / f"legacy_{idx}.dpapi"
+                store = secrets_dpapi.SecretsStore(legacy_path, cipher=cipher)
+                store.update({"platform_base_url": legacy_url})
+
+                migrated = pc.PlatformClient(session_path=legacy_path, cipher=cipher)
+                self.assertEqual(migrated.base_url, pc.DEFAULT_PLATFORM_BASE_URL)
+                self.assertTrue(migrated.status()["using_default_base_url"])
+                self.assertEqual(store.load().get("platform_base_url"), pc.DEFAULT_PLATFORM_BASE_URL)
+
+            # 3. Authenticated legacy localhost session is NOT disrupted on startup
+            authed_path = Path(tmp) / "authed_legacy.dpapi"
+            authed_store = secrets_dpapi.SecretsStore(authed_path, cipher=cipher)
+            authed_store.update(
+                {
+                    "platform_base_url": "http://127.0.0.1:8095",
+                    "platform_access_token": "tok-local-session-123",
+                    "platform_user_json": json.dumps({"id": 1, "username": "dev_user", "role": "recruiter"}),
+                }
+            )
+            authed_client = pc.PlatformClient(session_path=authed_path, cipher=cipher)
+            self.assertTrue(authed_client.is_authenticated)
+            self.assertEqual(authed_client.base_url, "http://127.0.0.1:8095")
+            self.assertFalse(authed_client.status()["using_default_base_url"])
+
+            # 4. Manual override back to localhost:8095 for local dev is preserved across unauthenticated restarts
+            manual_path = Path(tmp) / "manual_override.dpapi"
+            manual_client = pc.PlatformClient(session_path=manual_path, cipher=cipher)
+            manual_client.set_base_url("http://127.0.0.1:8095")
+            reloaded_manual = pc.PlatformClient(session_path=manual_path, cipher=cipher)
+            self.assertEqual(reloaded_manual.base_url, "http://127.0.0.1:8095")
+            self.assertFalse(reloaded_manual.status()["using_default_base_url"])
+
+            # Resetting back to default cloud URL clears custom flag
+            reloaded_manual.set_base_url(pc.DEFAULT_PLATFORM_BASE_URL + "/")
+            reloaded_default = pc.PlatformClient(session_path=manual_path, cipher=cipher)
+            self.assertEqual(reloaded_default.base_url, pc.DEFAULT_PLATFORM_BASE_URL)
+            self.assertTrue(reloaded_default.status()["using_default_base_url"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -373,6 +373,8 @@ export interface PlatformStatusResult {
   is_guest?: boolean;
   offline_mode: boolean;
   base_url: string;
+  default_base_url?: string;
+  using_default_base_url?: boolean;
   base_url_masked: string;
   token_masked: string;
   user: PlatformUser | null;
