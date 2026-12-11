@@ -139,13 +139,16 @@ pub struct SavedBossRestore {
     pub was_zoomed: bool,
 }
 
-/// Computed placement output for both sidebar and (when pinned) BOSS window.
+/// Computed placement output for both sidebar and (when pinned/adjusted) BOSS window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DockPlacement {
     pub mode: DockMode,
     pub visible: bool,
     pub sidebar_rect: Option<Rect>,
     pub boss_target_rect: Option<Rect>,
+    /// Non-intrusive left-shift / moderate narrowing rectangle for a wide non-fullscreen BOSS
+    /// window so the companion drawer/strip docks cleanly outside `boss_adjust_rect.right`.
+    pub boss_adjust_rect: Option<Rect>,
     pub folded_inward: bool,
     pub should_restore_boss_before_move: bool,
     pub dock_side: DockSide,
@@ -219,10 +222,71 @@ fn clamp_vertical_span(boss: &BossWindowSnapshot) -> (i32, i32) {
     (top, bottom)
 }
 
+/// When a non-fullscreen BOSS window is wide enough that neither left nor right monitor
+/// margin alone fits `required_w`, compute a non-intrusive left-shift (preferred when the
+/// current width fits) or moderate narrowing to `work.width() - required_w` so the companion
+/// attaches strictly outside `boss_adjust_rect.right` without overlapping BOSS or overflowing
+/// `work.right`.
+fn compute_windowed_boss_adjust_for_right_external(
+    boss: &BossWindowSnapshot,
+    required_w: i32,
+) -> Option<Rect> {
+    if is_boss_fullscreen_or_maximized(boss) {
+        return None;
+    }
+    let work = boss.monitor.work_rect;
+    if !work.is_valid() || !boss.frame_rect.is_valid() {
+        return None;
+    }
+    let max_boss_w = work.width() - required_w;
+    let min_boss_w = boss
+        .monitor
+        .logical_to_physical(MIN_PINNED_BOSS_LOGICAL_WIDTH)
+        .max(MIN_BOSS_WINDOW_WIDTH);
+    if max_boss_w < min_boss_w {
+        return None;
+    }
+
+    let target_right = work.right - required_w;
+    let current_w = boss.frame_rect.width();
+    let target_left = if current_w <= max_boss_w {
+        (target_right - current_w).max(work.left)
+    } else {
+        work.left
+    };
+
+    let adjusted = Rect::new(
+        target_left,
+        boss.frame_rect.top,
+        target_right,
+        boss.frame_rect.bottom,
+    );
+    if adjusted.is_valid() && adjusted.width() >= min_boss_w {
+        Some(adjusted)
+    } else {
+        None
+    }
+}
+
+/// Fallback placement when the OS/UIPI or window minimum width rejects adjusting a wide
+/// non-fullscreen BOSS window: clamps the sidebar flush inside the monitor's right work edge
+/// so it never overflows off-screen.
+pub fn fallback_sidebar_rect_within_work_area(
+    boss: &BossWindowSnapshot,
+    sidebar_rect: Rect,
+) -> Rect {
+    let work = boss.monitor.work_rect;
+    let sb_w = sidebar_rect.width().max(1).min(work.width().max(1));
+    let left = (work.right - sb_w).max(work.left);
+    let right = (left + sb_w).min(work.right);
+    Rect::new(left, sidebar_rect.top, right, sidebar_rect.bottom)
+}
+
 /// Pure geometry calculation for `DockedStrip` (10px logical width).
 /// Snaps externally to BOSS right outer edge by default; mirrors to BOSS left outer edge when
-/// right margin cannot accommodate the expanded drawer while left margin can; falls back to
-/// folding inside the right edge only when neither side fits and the outer right strip overflows.
+/// right margin cannot accommodate the expanded drawer while left margin can; nudges a wide
+/// non-fullscreen BOSS window if needed so the 10px strip stays outside `boss.right` within
+/// `work.right`; folds inward only for fullscreen/maximized or ultra-narrow monitors.
 pub fn compute_strip_placement(boss: &BossWindowSnapshot) -> DockPlacement {
     let work = boss.monitor.work_rect;
     let strip_w = boss
@@ -237,24 +301,58 @@ pub fn compute_strip_placement(boss: &BossWindowSnapshot) -> DockPlacement {
     let (top, bottom) = clamp_vertical_span(boss);
 
     let preferred_side = choose_external_dock_side(boss, drawer_w);
-    let (left, right, folded_inward, dock_side) = match preferred_side {
+    let (left, right, folded_inward, dock_side, boss_adjust_rect) = match preferred_side {
         DockSide::RightExternal => {
             let outer_left = boss.frame_rect.right;
-            (outer_left, outer_left + strip_w, false, DockSide::RightExternal)
+            (
+                outer_left,
+                outer_left + strip_w,
+                false,
+                DockSide::RightExternal,
+                None,
+            )
         }
         DockSide::LeftExternal => {
             let outer_right = boss.frame_rect.left;
-            (outer_right - strip_w, outer_right, false, DockSide::LeftExternal)
+            (
+                outer_right - strip_w,
+                outer_right,
+                false,
+                DockSide::LeftExternal,
+                None,
+            )
         }
         DockSide::RightEmbedded => {
             let outer_left = boss.frame_rect.right;
             let outer_right = outer_left + strip_w;
             if outer_right <= work.right && outer_left >= work.left {
-                (outer_left, outer_right, false, DockSide::RightExternal)
+                (
+                    outer_left,
+                    outer_right,
+                    false,
+                    DockSide::RightExternal,
+                    None,
+                )
+            } else if let Some(adj) =
+                compute_windowed_boss_adjust_for_right_external(boss, strip_w)
+            {
+                (
+                    adj.right,
+                    adj.right + strip_w,
+                    false,
+                    DockSide::RightExternal,
+                    Some(adj),
+                )
             } else {
                 let inner_right = boss.frame_rect.right.min(work.right);
                 let inner_left = (inner_right - strip_w).max(work.left);
-                (inner_left, inner_left + strip_w, true, DockSide::RightEmbedded)
+                (
+                    inner_left,
+                    inner_left + strip_w,
+                    true,
+                    DockSide::RightEmbedded,
+                    None,
+                )
             }
         }
     };
@@ -264,6 +362,7 @@ pub fn compute_strip_placement(boss: &BossWindowSnapshot) -> DockPlacement {
         visible: true,
         sidebar_rect: Some(Rect::new(left, top, right, bottom)),
         boss_target_rect: None,
+        boss_adjust_rect,
         folded_inward,
         should_restore_boss_before_move: false,
         dock_side,
@@ -273,10 +372,14 @@ pub fn compute_strip_placement(boss: &BossWindowSnapshot) -> DockPlacement {
 }
 
 /// Pure geometry calculation for `DockedDrawer` (360px logical width).
-/// Expands externally on BOSS right outer edge by default; automatically mirrors externally
-/// onto BOSS left outer edge when right work-area margin is insufficient and left margin is
-/// sufficient; folds inward inside BOSS right edge only when neither side has enough room.
-/// Never leaves `[rcWork.left, rcWork.right]`.
+/// For non-fullscreen BOSS windows:
+/// 1. Docks externally on BOSS right outer edge when `work.right - boss.right >= drawer_w`.
+/// 2. Mirrors externally onto BOSS left outer edge when right margin is short and left fits.
+/// 3. If both single-side margins are `< drawer_w` (wide non-fullscreen BOSS window), computes
+///    `boss_adjust_rect` to shift left or moderately narrow BOSS to `work.width() - drawer_w`
+///    so the sidebar attaches 100% externally at `boss_adjust_rect.right == sidebar_rect.left`
+///    with zero overlap and `sidebar_rect.right <= work.right`.
+/// Folds inward only when BOSS is fullscreen/maximized or the display is too narrow.
 pub fn compute_drawer_placement(boss: &BossWindowSnapshot) -> DockPlacement {
     let work = boss.monitor.work_rect;
     let drawer_w = boss
@@ -286,20 +389,48 @@ pub fn compute_drawer_placement(boss: &BossWindowSnapshot) -> DockPlacement {
     let (top, bottom) = clamp_vertical_span(boss);
 
     let preferred_side = choose_external_dock_side(boss, drawer_w);
-    let (left, right, folded_inward, dock_side) = match preferred_side {
+    let (left, right, folded_inward, dock_side, boss_adjust_rect) = match preferred_side {
         DockSide::RightExternal => {
             let outer_left = boss.frame_rect.right;
-            (outer_left, outer_left + drawer_w, false, DockSide::RightExternal)
+            (
+                outer_left,
+                outer_left + drawer_w,
+                false,
+                DockSide::RightExternal,
+                None,
+            )
         }
         DockSide::LeftExternal => {
             let outer_right = boss.frame_rect.left;
-            (outer_right - drawer_w, outer_right, false, DockSide::LeftExternal)
+            (
+                outer_right - drawer_w,
+                outer_right,
+                false,
+                DockSide::LeftExternal,
+                None,
+            )
         }
         DockSide::RightEmbedded => {
-            let inner_right = boss.frame_rect.right.min(work.right);
-            let inner_left = (inner_right - drawer_w).max(work.left);
-            let clamped_right = (inner_left + drawer_w).min(work.right);
-            (inner_left, clamped_right, true, DockSide::RightEmbedded)
+            if let Some(adj) = compute_windowed_boss_adjust_for_right_external(boss, drawer_w) {
+                (
+                    adj.right,
+                    adj.right + drawer_w,
+                    false,
+                    DockSide::RightExternal,
+                    Some(adj),
+                )
+            } else {
+                let inner_right = boss.frame_rect.right.min(work.right);
+                let inner_left = (inner_right - drawer_w).max(work.left);
+                let clamped_right = (inner_left + drawer_w).min(work.right);
+                (
+                    inner_left,
+                    clamped_right,
+                    true,
+                    DockSide::RightEmbedded,
+                    None,
+                )
+            }
         }
     };
 
@@ -308,6 +439,7 @@ pub fn compute_drawer_placement(boss: &BossWindowSnapshot) -> DockPlacement {
         visible: true,
         sidebar_rect: Some(Rect::new(left, top, right, bottom)),
         boss_target_rect: None,
+        boss_adjust_rect,
         folded_inward,
         should_restore_boss_before_move: false,
         dock_side,
@@ -332,6 +464,7 @@ pub fn compute_fullscreen_embedded_placement(boss: &BossWindowSnapshot) -> DockP
         visible: true,
         sidebar_rect: Some(Rect::new(left, work.top, work.right, work.bottom)),
         boss_target_rect: None,
+        boss_adjust_rect: None,
         folded_inward: true,
         should_restore_boss_before_move: false,
         dock_side: DockSide::RightEmbedded,
@@ -375,6 +508,7 @@ pub fn compute_pinned_split(boss: &BossWindowSnapshot) -> Result<DockPlacement, 
         visible: true,
         sidebar_rect: Some(sidebar_rect),
         boss_target_rect: Some(boss_target_rect),
+        boss_adjust_rect: None,
         folded_inward: false,
         should_restore_boss_before_move: boss.is_zoomed,
         dock_side: DockSide::RightEmbedded,
@@ -442,6 +576,7 @@ impl DockStateMachine {
                 visible: false,
                 sidebar_rect: None,
                 boss_target_rect: None,
+                boss_adjust_rect: None,
                 folded_inward: false,
                 should_restore_boss_before_move: false,
                 dock_side: DockSide::RightExternal,
@@ -464,6 +599,7 @@ impl DockStateMachine {
                 visible: false,
                 sidebar_rect: None,
                 boss_target_rect: None,
+                boss_adjust_rect: None,
                 folded_inward: false,
                 should_restore_boss_before_move: false,
                 dock_side: DockSide::RightExternal,
@@ -872,20 +1008,27 @@ mod tests {
         // Expands leftward inside right edge: 2560 - 630 = 1930..2560
         assert_eq!(drawer.sidebar_rect, Some(Rect::new(1930, 0, 2560, 1516)));
 
-        // Near right edge (e.g. boss.right = 2300): strip fits outside, drawer folds inward
+        // Near right edge (non-fullscreen, e.g. boss.right = 2300): strip fits outside;
+        // expanded drawer adjusts wide non-fullscreen BOSS so sidebar attaches externally with zero overlap.
         let near_edge = make_boss(0x3102a, Rect::new(300, 100, 2300, 1400), mon);
         let strip_near = compute_strip_placement(&near_edge);
         assert!(!strip_near.folded_inward);
+        assert_eq!(strip_near.dock_side, DockSide::RightExternal);
         assert_eq!(
             strip_near.sidebar_rect,
             Some(Rect::new(2300, 100, 2318, 1400))
         );
 
         let drawer_near = compute_drawer_placement(&near_edge);
-        assert!(drawer_near.folded_inward);
+        assert!(!drawer_near.folded_inward);
+        assert_eq!(drawer_near.dock_side, DockSide::RightExternal);
+        assert_eq!(
+            drawer_near.boss_adjust_rect,
+            Some(Rect::new(0, 100, 1930, 1400))
+        );
         assert_eq!(
             drawer_near.sidebar_rect,
-            Some(Rect::new(1670, 100, 2300, 1400))
+            Some(Rect::new(1930, 100, 2560, 1400))
         );
     }
 
@@ -996,9 +1139,19 @@ mod tests {
         };
         let boss = make_boss(0x500, Rect::new(-1800, 40, -100, 980), left_mon);
         let drawer = compute_drawer_placement(&boss);
-        // -100 + 360 = +260 > 0 (left_mon.work_rect.right), so must fold inward to [-460, -100]
-        assert!(drawer.folded_inward);
-        assert_eq!(drawer.sidebar_rect, Some(Rect::new(-460, 40, -100, 980)));
+        // Non-fullscreen wide window on left secondary monitor: adjusts BOSS to [-1920, -360]
+        // and docks externally at [-360, 0] with zero overlap and zero overflow past work.right (0).
+        assert!(!drawer.folded_inward);
+        assert_eq!(drawer.dock_side, DockSide::RightExternal);
+        assert_eq!(drawer.boss_adjust_rect, Some(Rect::new(-1920, 40, -360, 980)));
+        assert_eq!(drawer.sidebar_rect, Some(Rect::new(-360, 40, 0, 980)));
+
+        // Maximized/fullscreen on negative-coordinate monitor still folds inward without adjusting BOSS
+        let full_boss = make_boss(0x501, Rect::new(-1920, 0, 0, 1040), left_mon);
+        let full_drawer = compute_drawer_placement(&full_boss);
+        assert!(full_drawer.folded_inward);
+        assert!(full_drawer.boss_adjust_rect.is_none());
+        assert_eq!(full_drawer.sidebar_rect, Some(Rect::new(-360, 0, 0, 1040)));
     }
 
     #[test]
@@ -1147,5 +1300,89 @@ mod tests {
             .on_pointer_leave(Some(&boss))
             .expect("unpinned drawer should collapse again after unpin");
         assert_eq!(collapsed_again.mode, DockMode::DockedStrip);
+    }
+
+    #[test]
+    fn test_wide_non_fullscreen_2358x1491_on_2560x1520_175dpi_docks_externally_without_overlap() {
+        // Real user display: 2560x1600 @ 175% DPI (168), work area 2560x1520; drawer_w = 630px.
+        // Logged-in BOSS workbench is non-fullscreen 2358x1491 (only 202px right margin < 630px).
+        let mon = MonitorWorkArea {
+            work_rect: Rect::new(0, 0, 2560, 1520),
+            monitor_rect: Rect::new(0, 0, 2560, 1600),
+            dpi_x: 168,
+            dpi_y: 168,
+        };
+        let boss = make_boss(0x3102a, Rect::new(0, 10, 2358, 1501), mon);
+        assert!(!is_boss_fullscreen_or_maximized(&boss));
+
+        // 1. Expanded drawer must shift/narrow BOSS to 1930px and dock externally with zero overlap.
+        let drawer = compute_drawer_placement(&boss);
+        assert_eq!(drawer.mode, DockMode::DockedDrawer);
+        assert_eq!(drawer.dock_side, DockSide::RightExternal);
+        assert!(!drawer.folded_inward);
+        let boss_adj = drawer
+            .boss_adjust_rect
+            .expect("wide non-fullscreen BOSS must return boss_adjust_rect");
+        let sb = drawer
+            .sidebar_rect
+            .expect("expanded drawer must return sidebar_rect");
+        assert_eq!(boss_adj, Rect::new(0, 10, 1930, 1501));
+        assert_eq!(sb, Rect::new(1930, 10, 2560, 1501));
+        assert_eq!(boss_adj.right, sb.left, "zero overlap and zero gap");
+        assert!(sb.right <= mon.work_rect.right, "sidebar must not overflow work area");
+
+        // 2. Same guarantee through DockStateMachine for both unpinned drawer and pinned external.
+        let mut sm = DockStateMachine::new();
+        let p_open = sm.reconcile(Some(&boss));
+        assert_eq!(p_open.mode, DockMode::DockedDrawer);
+        assert_eq!(p_open.dock_side, DockSide::RightExternal);
+        assert!(!p_open.folded_inward);
+        assert_eq!(p_open.boss_adjust_rect, Some(Rect::new(0, 10, 1930, 1501)));
+        assert_eq!(p_open.sidebar_rect, Some(Rect::new(1930, 10, 2560, 1501)));
+
+        let (p_pin, _) = sm.set_pinned(true, Some(&boss));
+        assert!(p_pin.is_pinned);
+        assert_eq!(p_pin.dock_side, DockSide::RightExternal);
+        assert_eq!(p_pin.boss_adjust_rect.unwrap().right, p_pin.sidebar_rect.unwrap().left);
+        assert!(p_pin.sidebar_rect.unwrap().right <= mon.work_rect.right);
+
+        // 3. After BOSS is adjusted to 1930px, collapsing to 10px strip (18px @ 175%) stays cleanly
+        // outside boss.right without overflowing work.right.
+        let adjusted_boss = make_boss(0x3102a, boss_adj, mon);
+        let strip = compute_strip_placement(&adjusted_boss);
+        assert_eq!(strip.mode, DockMode::DockedStrip);
+        assert_eq!(strip.dock_side, DockSide::RightExternal);
+        assert!(!strip.folded_inward);
+        assert!(strip.boss_adjust_rect.is_none());
+        let strip_rect = strip.sidebar_rect.unwrap();
+        assert_eq!(strip_rect.left, adjusted_boss.frame_rect.right);
+        assert!(strip_rect.right <= mon.work_rect.right);
+
+        // 4. Fallback helper clamps flush inside work.right if OS/UIPI rejects moving BOSS.
+        let fb = fallback_sidebar_rect_within_work_area(&boss, sb);
+        assert_eq!(fb, Rect::new(1930, 10, 2560, 1501));
+        assert!(fb.right <= mon.work_rect.right);
+    }
+
+    #[test]
+    fn test_medium_width_non_fullscreen_window_shifts_left_without_resizing() {
+        let mon = MonitorWorkArea {
+            work_rect: Rect::new(0, 0, 2560, 1520),
+            monitor_rect: Rect::new(0, 0, 2560, 1600),
+            dpi_x: 168,
+            dpi_y: 168,
+        };
+        // Width 1800 <= 1930 (2560 - 630), right margin 260 < 630, left margin 500 < 630.
+        // Should shift left by 370px without shrinking BOSS width!
+        let boss = make_boss(0x3102b, Rect::new(500, 60, 2300, 1460), mon);
+        let drawer = compute_drawer_placement(&boss);
+        assert_eq!(drawer.dock_side, DockSide::RightExternal);
+        assert!(!drawer.folded_inward);
+        let adj = drawer.boss_adjust_rect.expect("should shift BOSS left");
+        let sb = drawer.sidebar_rect.unwrap();
+        assert_eq!(adj.width(), 1800, "width preserved when left-shift suffices");
+        assert_eq!(adj, Rect::new(130, 60, 1930, 1460));
+        assert_eq!(adj.right, sb.left);
+        assert_eq!(sb, Rect::new(1930, 60, 2560, 1460));
     }
 }

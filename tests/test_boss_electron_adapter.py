@@ -38,6 +38,37 @@ class _FakeBackend:
         self.capture_flags_seen: list[int] = []
         self.doc_poll_counter = 0
         self.docs_ready_after_polls = 0
+        self.monitors: list[dict[str, object]] = [
+            {
+                "index": 0,
+                "is_primary": True,
+                "device": r"\\.\DISPLAY1",
+                "rect": [0, 0, 2560, 1600],
+                "work_rect": [0, 0, 2560, 1520],
+                "width": 2560,
+                "height": 1600,
+                "work_width": 2560,
+                "work_height": 1520,
+            }
+        ]
+        self.moved_to_monitors: list[tuple[int, dict[str, object]]] = []
+
+    def list_display_monitors(self) -> list[dict[str, object]]:
+        return [dict(m) for m in self.monitors]
+
+    def move_window_to_monitor(self, hwnd: int, target_monitor: dict[str, object]) -> dict[str, object]:
+        self.moved_to_monitors.append((int(hwnd), dict(target_monitor)))
+        on_primary = bool(target_monitor.get("is_primary"))
+        return {
+            "ok": True,
+            "state": "moved",
+            "hwnd": int(hwnd),
+            "was_zoomed": False,
+            "display_target": "primary" if on_primary else "secondary",
+            "display": "主屏" if on_primary else "副屏",
+            "on_secondary_display": not on_primary,
+            "device": str(target_monitor.get("device") or ""),
+        }
 
     def list_boss_processes(self) -> list[be.ProcessInfo]:
         return list(self.processes)
@@ -905,6 +936,85 @@ class BossElectronAdapterTests(unittest.TestCase):
                     action_button=greet_btn,
                     walker=walker,
                 )
+
+    def test_list_display_monitors_and_switch_display_dual_and_single_monitor(self):
+        # 1. Module-level Win32 enumeration returns a list of well-formed monitor dicts (or [] headless)
+        live_monitors = be.list_display_monitors()
+        self.assertIsInstance(live_monitors, list)
+        for m in live_monitors:
+            for key in ("index", "is_primary", "rect", "work_rect", "width", "height"):
+                self.assertIn(key, m)
+
+        # 2. Single-monitor backend -> self_check reports secondary_display_available=False,
+        #    switch_display returns friendly no_secondary_display without raising
+        backend = _FakeBackend()
+        backend.processes = [be.ProcessInfo(pid=700, exe="boss-zhipin.exe")]
+        backend.windows = [
+            be.WindowInfo(
+                hwnd=0x4100,
+                pid=700,
+                class_name="Chrome_WidgetWin_0",
+                title="BOSS直聘",
+                is_visible=True,
+                width=2358,
+                height=1491,
+                is_on_primary_monitor=True,
+                monitor_device=r"\\.\DISPLAY1",
+            )
+        ]
+        backend.docs_by_hwnd[0x4100] = [
+            be.DocumentInfo(runtime_id=(11, 1), url="https://www.zhipin.com/web/client/recommend", source_hwnd=0x4100)
+        ]
+        adapter = be.BossElectronAdapter(backend=backend)
+        sc_single = adapter.self_check(include_screenshot=False)
+        self.assertEqual(sc_single["monitor_count"], 1)
+        self.assertFalse(sc_single["secondary_display_available"])
+
+        single_switch = adapter.switch_display()
+        self.assertFalse(single_switch["ok"])
+        self.assertEqual(single_switch["code"], "no_secondary_display")
+        self.assertIn("1 块主显示器", single_switch["message"])
+        self.assertEqual(single_switch["display_target"], "primary")
+        self.assertFalse(single_switch["on_secondary_display"])
+        self.assertEqual(backend.moved_to_monitors, [])
+
+        # 3. Dual-monitor backend -> self_check reports secondary_display_available=True,
+        #    switch_display moves BOSS to secondary and toggles back to primary
+        backend.monitors.append(
+            {
+                "index": 1,
+                "is_primary": False,
+                "device": r"\\.\DISPLAY2",
+                "rect": [2560, 0, 4480, 1080],
+                "work_rect": [2560, 0, 4480, 1040],
+                "width": 1920,
+                "height": 1080,
+                "work_width": 1920,
+                "work_height": 1040,
+            }
+        )
+        sc_dual = adapter.self_check(include_screenshot=False)
+        self.assertEqual(sc_dual["monitor_count"], 2)
+        self.assertTrue(sc_dual["secondary_display_available"])
+
+        to_sec = adapter.switch_display()
+        self.assertTrue(to_sec["ok"])
+        self.assertEqual(to_sec["display_target"], "secondary")
+        self.assertEqual(to_sec["display"], "副屏")
+        self.assertTrue(to_sec["on_secondary_display"])
+        self.assertTrue(adapter.is_on_secondary_display())
+        self.assertEqual(len(backend.moved_to_monitors), 1)
+        self.assertEqual(backend.moved_to_monitors[-1][0], 0x4100)
+        self.assertEqual(backend.moved_to_monitors[-1][1]["device"], r"\\.\DISPLAY2")
+
+        to_pri = adapter.switch_display()
+        self.assertTrue(to_pri["ok"])
+        self.assertEqual(to_pri["display_target"], "primary")
+        self.assertEqual(to_pri["display"], "主屏")
+        self.assertFalse(to_pri["on_secondary_display"])
+        self.assertFalse(adapter.is_on_secondary_display())
+        self.assertEqual(len(backend.moved_to_monitors), 2)
+        self.assertEqual(backend.moved_to_monitors[-1][1]["device"], r"\\.\DISPLAY1")
 
 
 if __name__ == "__main__":

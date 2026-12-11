@@ -4,11 +4,13 @@ import {
   CheckCircle2,
   Cloud,
   Layers,
+  LogIn,
   RefreshCw,
   Send,
 } from 'lucide-react';
 import type {
   DailyMappingResult,
+  EffectiveWordbookInfo,
   PlatformStatusResult,
   SelectorCatalogResult,
   SyncedWordbookItem,
@@ -16,14 +18,28 @@ import type {
 import { ipc } from '../lib/ipc';
 import { FocusSafeInput } from './FocusSafeField';
 
+export interface CloudJobSelection {
+  company_id: number;
+  company_name: string;
+  job_id: number;
+  job_title: string;
+  wordbook_id: number | null;
+  wordbook_version: number | null;
+  boss_published_title: string;
+}
+
 interface CloudJobSelectorCardProps {
   platformStatus: PlatformStatusResult;
   catalog: SelectorCatalogResult | null;
   activeMapping: DailyMappingResult | null;
+  activeWordbook?: EffectiveWordbookInfo | null;
+  title?: string;
   disabled?: boolean;
   showWordbookSync?: boolean;
   onRefreshCatalog: () => Promise<void>;
   onMappingConfirmed: (mapping: DailyMappingResult) => void;
+  onSelectionChange?: (selection: CloudJobSelection | null) => void;
+  onOpenAuthGate?: () => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
@@ -35,12 +51,16 @@ export function CloudJobSelectorCard({
   platformStatus,
   catalog,
   activeMapping,
+  activeWordbook = null,
+  title = '云端托管岗位与映射',
   disabled = false,
   showWordbookSync = false,
   onRefreshCatalog,
   onMappingConfirmed,
+  onSelectionChange,
+  onOpenAuthGate,
   onNotify,
-}: CloudJobSelectorCardProps): React.JSX.Element | null {
+}: CloudJobSelectorCardProps): React.JSX.Element {
   const companies = catalog?.items ?? [];
   const [companyId, setCompanyId] = useState<number | ''>('');
   const [jobId, setJobId] = useState<number | ''>('');
@@ -78,8 +98,57 @@ export function CloudJobSelectorCard({
     [companyJobs, jobId],
   );
 
-  if (!platformStatus.authenticated) {
-    return null;
+  const isPlatformOnline = Boolean(
+    platformStatus.authenticated && !platformStatus.offline_mode,
+  );
+
+  useEffect(() => {
+    if (!onSelectionChange) return;
+    if (!isPlatformOnline || !selectedCompany || !selectedJob) {
+      onSelectionChange(null);
+      return;
+    }
+    onSelectionChange({
+      company_id: selectedCompany.company_id,
+      company_name: selectedCompany.company_name,
+      job_id: selectedJob.job_id,
+      job_title: selectedJob.title,
+      wordbook_id: selectedJob.wordbook?.id ?? null,
+      wordbook_version: selectedJob.wordbook?.version ?? null,
+      boss_published_title: bossPublishedTitle.trim() || selectedJob.title,
+    });
+  }, [
+    isPlatformOnline,
+    selectedCompany,
+    selectedJob,
+    bossPublishedTitle,
+    onSelectionChange,
+  ]);
+
+  if (!isPlatformOnline) {
+    return (
+      <section className="card cloud-selector-card cloud-login-prompt" aria-label={title}>
+        <div className="cloud-selector__head">
+          <Cloud size={14} className="text-brand" />
+          <span className="card-header-mini">{title}</span>
+        </div>
+        <div className="cloud-login-prompt__desc">
+          {platformStatus.offline_mode
+            ? '当前处于本机离线模式，暂未同步云端企业、统一岗位与实时词库。登录后即可一键切换云端托管。'
+            : '登录云端一体化平台后，将自动同步团队已上线的企业、统一岗位、实时词库（个人草稿优先）及云端 RAG 知识库。'}
+        </div>
+        {onOpenAuthGate && (
+          <button
+            type="button"
+            className="btn btn-primary btn-sm full-width"
+            onClick={onOpenAuthGate}
+          >
+            <LogIn size={13} />
+            登录云端平台同步岗位与词库
+          </button>
+        )}
+      </section>
+    );
   }
 
   const handleCompanyChange = (nextCompanyId: number) => {
@@ -160,11 +229,11 @@ export function CloudJobSelectorCard({
     activeMapping.job_id === selectedJob.job_id;
 
   return (
-    <section className="card cloud-selector-card" aria-label="云端融合岗位选择器">
+    <section className="card cloud-selector-card" aria-label={title}>
       <div className="card-row">
         <div className="cloud-selector__head">
           <Cloud size={13} className="text-brand" />
-          <span className="card-header-mini">云端融合岗位选择器</span>
+          <span className="card-header-mini">{title}</span>
         </div>
         <div className="btn-inline">
           {showWordbookSync && (
@@ -245,13 +314,23 @@ export function CloudJobSelectorCard({
             <div className="cloud-job-badges">
               <span
                 className={`cloud-pill ${
-                  selectedJob.wordbook ? 'cloud-pill--brand' : 'cloud-pill--muted'
+                  activeWordbook && activeWordbook.job_id === selectedJob.job_id
+                    ? activeWordbook.is_personal_override
+                      ? 'cloud-pill--brand'
+                      : 'cloud-pill--ok'
+                    : selectedJob.wordbook
+                      ? 'cloud-pill--brand'
+                      : 'cloud-pill--muted'
                 }`}
               >
                 <BookOpen size={10} />
-                {selectedJob.wordbook
-                  ? `词库 v${selectedJob.wordbook.version}`
-                  : '暂未绑定词库'}
+                {activeWordbook && activeWordbook.job_id === selectedJob.job_id
+                  ? activeWordbook.is_personal_override
+                    ? '个人草稿词库生效'
+                    : `团队正式版 v${activeWordbook.published_version}`
+                  : selectedJob.wordbook
+                    ? `词库 v${selectedJob.wordbook.version}`
+                    : '暂未绑定词库'}
               </span>
               <span
                 className={`cloud-pill ${

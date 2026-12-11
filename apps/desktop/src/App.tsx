@@ -763,6 +763,7 @@ export function App(): React.JSX.Element {
                 onRefreshEffectiveWordbook={handleRefreshEffectiveWordbook}
                 onRefreshPermissions={handleRefreshPlatformPermissions}
                 onMappingConfirmed={handleMappingConfirmed}
+                onOpenAuthGate={() => setShowAuthGateOverride(true)}
                 onNotify={notify}
               />
             )}
@@ -790,6 +791,7 @@ export function App(): React.JSX.Element {
                 }
                 onRefreshSelectorCatalog={refreshSelectorCatalog}
                 onMappingConfirmed={handleMappingConfirmed}
+                onOpenAuthGate={() => setShowAuthGateOverride(true)}
                 onNotify={notify}
               />
             )}

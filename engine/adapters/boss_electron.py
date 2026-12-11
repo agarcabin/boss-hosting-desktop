@@ -636,6 +636,104 @@ class FrameHealthResult:
 
 # ------------------------------------------------------------------ Frame health guard (Gate 0 locked)
 
+def list_display_monitors() -> list[dict[str, Any]]:
+    """Enumerate active Windows display monitors via Win32 EnumDisplayMonitors + GetMonitorInfoW.
+
+    Returns a list of dicts with ``{index, is_primary, device, rect, work_rect, width, height,
+    work_width, work_height}``. Degrades gracefully to ``[]`` on non-Windows or headless runs.
+    """
+    if os.name != "nt":
+        return []
+    try:
+        try:
+            dpi_user32 = ctypes.WinDLL("user32", use_last_error=True)
+            dpi_user32.SetThreadDpiAwarenessContext.argtypes = (wintypes.HANDLE,)
+            dpi_user32.SetThreadDpiAwarenessContext.restype = wintypes.HANDLE
+            dpi_user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            pass
+
+        user32 = ctypes.windll.user32
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", wintypes.LONG),
+                ("top", wintypes.LONG),
+                ("right", wintypes.LONG),
+                ("bottom", wintypes.LONG),
+            ]
+
+        class MONITORINFOEXW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", RECT),
+                ("rcWork", RECT),
+                ("dwFlags", wintypes.DWORD),
+                ("szDevice", wintypes.WCHAR * 32),
+            ]
+
+        cb_type = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            wintypes.HANDLE,
+            wintypes.HDC,
+            ctypes.POINTER(RECT),
+            wintypes.LPARAM,
+        )
+        raw_monitors: list[dict[str, Any]] = []
+
+        def _mon_cb(hmon: int, _hdc: int, _lprect: Any, _data: int) -> bool:
+            mi = MONITORINFOEXW()
+            mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
+            if user32.GetMonitorInfoW(wintypes.HANDLE(hmon), ctypes.byref(mi)):
+                r_left, r_top, r_right, r_bottom = (
+                    int(mi.rcMonitor.left),
+                    int(mi.rcMonitor.top),
+                    int(mi.rcMonitor.right),
+                    int(mi.rcMonitor.bottom),
+                )
+                w_left, w_top, w_right, w_bottom = (
+                    int(mi.rcWork.left),
+                    int(mi.rcWork.top),
+                    int(mi.rcWork.right),
+                    int(mi.rcWork.bottom),
+                )
+                raw_monitors.append(
+                    {
+                        "is_primary": bool(mi.dwFlags & MONITORINFOF_PRIMARY),
+                        "device": str(mi.szDevice or ""),
+                        "rect": [r_left, r_top, r_right, r_bottom],
+                        "work_rect": [w_left, w_top, w_right, w_bottom],
+                        "width": max(0, r_right - r_left),
+                        "height": max(0, r_bottom - r_top),
+                        "work_width": max(0, w_right - w_left),
+                        "work_height": max(0, w_bottom - w_top),
+                    }
+                )
+            return True
+
+        cb = cb_type(_mon_cb)
+        user32.EnumDisplayMonitors(None, None, cb, wintypes.LPARAM(0))
+        raw_monitors.sort(
+            key=lambda m: (not m["is_primary"], m["device"], m["rect"][0], m["rect"][1])
+        )
+        return [
+            {
+                "index": idx,
+                "is_primary": item["is_primary"],
+                "device": item["device"],
+                "rect": item["rect"],
+                "work_rect": item["work_rect"],
+                "width": item["width"],
+                "height": item["height"],
+                "work_width": item["work_width"],
+                "work_height": item["work_height"],
+            }
+            for idx, item in enumerate(raw_monitors)
+        ]
+    except Exception:
+        return []
+
+
 def compute_luma_stats_from_bgra(
     bgra: bytes,
     width: int,
@@ -2029,6 +2127,119 @@ class Win32BossBackend:
             return None
         return self._get_uia().RawViewWalker
 
+    def list_display_monitors(self) -> list[dict[str, Any]]:
+        return list_display_monitors()
+
+    def move_window_to_monitor(self, hwnd: int, target_monitor: dict[str, Any]) -> dict[str, Any]:
+        """Move BOSS window onto the target monitor work area without requiring an active run."""
+        if os.name != "nt":
+            raise BossElectronError("switch_display_requires_windows")
+        self._enable_dpi()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", wintypes.LONG),
+                ("top", wintypes.LONG),
+                ("right", wintypes.LONG),
+                ("bottom", wintypes.LONG),
+            ]
+
+        class MONITORINFOEXW(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", RECT),
+                ("rcWork", RECT),
+                ("dwFlags", wintypes.DWORD),
+                ("szDevice", wintypes.WCHAR * 32),
+            ]
+
+        sw_maximize = 3
+        swp_no_zorder = 0x0004
+        swp_no_activate = 0x0010
+        swp_flags = swp_no_zorder | swp_no_activate | SWP_SHOWWINDOW
+
+        work_rect = target_monitor.get("work_rect") or target_monitor.get("rect")
+        if not work_rect or len(work_rect) != 4:
+            raise BossElectronError("invalid_target_monitor_rect")
+        w_left, w_top, w_right, w_bottom = (int(work_rect[0]), int(work_rect[1]), int(work_rect[2]), int(work_rect[3]))
+        work_w = max(MIN_MAIN_WINDOW_WIDTH, w_right - w_left)
+        work_h = max(MIN_MAIN_WINDOW_HEIGHT, w_bottom - w_top)
+
+        if user32.IsIconic(int(hwnd)):
+            user32.ShowWindow(int(hwnd), SW_RESTORE)
+        was_zoomed = bool(user32.IsZoomed(int(hwnd)))
+        if was_zoomed:
+            # Windows ignores cross-monitor SetWindowPos while a window is maximized.
+            user32.ShowWindow(int(hwnd), SW_RESTORE)
+
+        cur_rect = RECT()
+        if was_zoomed or not user32.GetWindowRect(int(hwnd), ctypes.byref(cur_rect)):
+            new_x, new_y, target_w, target_h = w_left, w_top, work_w, work_h
+        else:
+            cur_w = max(MIN_MAIN_WINDOW_WIDTH, int(cur_rect.right - cur_rect.left))
+            cur_h = max(MIN_MAIN_WINDOW_HEIGHT, int(cur_rect.bottom - cur_rect.top))
+            target_w = min(cur_w, work_w)
+            target_h = min(cur_h, work_h)
+            new_x = w_left + max(0, (work_w - target_w) // 2)
+            new_y = w_top + max(0, (work_h - target_h) // 2)
+
+        try:
+            moved_ok = bool(
+                user32.SetWindowPos(
+                    int(hwnd),
+                    None,
+                    int(new_x),
+                    int(new_y),
+                    int(target_w),
+                    int(target_h),
+                    swp_flags,
+                )
+            )
+            # Second pass after crossing DPI boundary if WM_DPICHANGED shifted coordinates.
+            after_rect = RECT()
+            if moved_ok and user32.GetWindowRect(int(hwnd), ctypes.byref(after_rect)):
+                if (
+                    after_rect.left < w_left - 32
+                    or after_rect.left >= w_right
+                    or after_rect.top < w_top - 32
+                    or after_rect.top >= w_bottom
+                ):
+                    user32.SetWindowPos(
+                        int(hwnd),
+                        None,
+                        int(new_x),
+                        int(new_y),
+                        int(target_w),
+                        int(target_h),
+                        swp_flags,
+                    )
+        finally:
+            if was_zoomed:
+                user32.ShowWindow(int(hwnd), sw_maximize)
+
+        hmon_after = user32.MonitorFromWindow(int(hwnd), MONITOR_DEFAULTTONEAREST)
+        on_primary = bool(target_monitor.get("is_primary"))
+        actual_device = str(target_monitor.get("device") or "")
+        if hmon_after:
+            mi = MONITORINFOEXW()
+            mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
+            if user32.GetMonitorInfoW(wintypes.HANDLE(hmon_after), ctypes.byref(mi)):
+                on_primary = bool(mi.dwFlags & MONITORINFOF_PRIMARY)
+                actual_device = str(mi.szDevice or actual_device)
+
+        display_target = "primary" if on_primary else "secondary"
+        return {
+            "ok": True,
+            "state": "moved",
+            "hwnd": int(hwnd),
+            "was_zoomed": was_zoomed,
+            "display_target": display_target,
+            "display": "主屏" if on_primary else "副屏",
+            "on_secondary_display": not on_primary,
+            "device": actual_device,
+        }
+
     def recall_window_to_primary(self, hwnd: int) -> dict[str, Any]:
         """Move BOSS window onto primary monitor work area, restore if iconic, and bring forward."""
         if os.name != "nt":
@@ -2702,12 +2913,126 @@ class BossElectronAdapter:
             return {"nav_chat": None, "nav_recommend": None, "nav_search": None, "nav_jobs": None}
         return extract_left_nav(root, walker=self._resolve_walker(walker))
 
+    def list_display_monitors(self) -> list[dict[str, Any]]:
+        """Enumerate attached display monitors via backend or Win32 helper."""
+        backend = getattr(self, "backend", None)
+        list_fn = getattr(backend, "list_display_monitors", None)
+        if callable(list_fn):
+            try:
+                return list(list_fn())
+            except Exception:
+                return []
+        return list_display_monitors()
+
     def is_on_secondary_display(self) -> bool:
         """Return True if the currently bound BOSS window is located on a non-primary monitor."""
         win = getattr(self, "bound_window", None)
         if win is None:
             return False
         return not bool(getattr(win, "is_on_primary_monitor", True))
+
+    def switch_display(
+        self,
+        *,
+        target: str | None = None,
+        hwnd: int | None = None,
+    ) -> dict[str, Any]:
+        """Move BOSS main window between primary and secondary displays (works in idle or running state)."""
+        monitors = self.list_display_monitors()
+        primary_monitors = [m for m in monitors if bool(m.get("is_primary"))]
+        secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
+        secondary_available = len(monitors) >= 2 and len(secondary_monitors) > 0
+
+        target_hwnd = int(hwnd or 0)
+        if not target_hwnd:
+            state = self.detect_state(ax_timeout_s=0.2)
+            win = state.get("window")
+            if isinstance(win, dict) and win.get("hwnd"):
+                target_hwnd = int(win["hwnd"])
+            elif getattr(self, "bound_window", None) is not None:
+                target_hwnd = int(self.bound_window.hwnd)
+
+        currently_secondary = self.is_on_secondary_display()
+        requested = str(target or "").strip().lower()
+        if requested in ("primary", "secondary"):
+            desired = requested
+        else:
+            desired = "primary" if currently_secondary else "secondary"
+
+        if not target_hwnd:
+            return {
+                "ok": False,
+                "code": "boss_window_not_found",
+                "message": "未检测到可见的 BOSS 客户端窗口，请先点击「唤起 BOSS」",
+                "display_target": "secondary" if currently_secondary else "primary",
+                "display": "副屏" if currently_secondary else "主屏",
+                "on_secondary_display": currently_secondary,
+                "monitor_count": len(monitors),
+                "secondary_display_available": secondary_available,
+            }
+
+        if desired == "secondary" and not secondary_available:
+            return {
+                "ok": False,
+                "code": "no_secondary_display",
+                "message": "当前仅检测到 1 块主显示器，无法切换至副屏",
+                "display_target": "primary",
+                "display": "主屏",
+                "on_secondary_display": False,
+                "monitor_count": len(monitors),
+                "secondary_display_available": False,
+            }
+
+        if desired == "secondary":
+            target_mon = secondary_monitors[0]
+        elif primary_monitors:
+            target_mon = primary_monitors[0]
+        elif monitors:
+            target_mon = monitors[0]
+        else:
+            return {
+                "ok": False,
+                "code": "no_display_monitors",
+                "message": "未检测到可用显示器，请检查 Windows 显示设置",
+                "display_target": "primary",
+                "display": "主屏",
+                "on_secondary_display": False,
+                "monitor_count": 0,
+                "secondary_display_available": False,
+            }
+
+        backend = getattr(self, "backend", None)
+        move_fn = getattr(backend, "move_window_to_monitor", None)
+        if callable(move_fn):
+            res = dict(move_fn(target_hwnd, target_mon))
+        else:
+            res = {
+                "ok": True,
+                "state": "moved",
+                "hwnd": target_hwnd,
+                "display_target": desired,
+                "display": "副屏" if desired == "secondary" else "主屏",
+                "on_secondary_display": desired == "secondary",
+                "device": str(target_mon.get("device") or ""),
+            }
+
+        final_target = str(res.get("display_target") or desired)
+        on_sec = final_target == "secondary"
+        if res.get("ok") and getattr(self, "bound_window", None) is not None:
+            self.bound_window.is_on_primary_monitor = not on_sec
+            if target_mon.get("device"):
+                self.bound_window.monitor_device = str(target_mon["device"])
+            wr = target_mon.get("work_rect")
+            if isinstance(wr, (list, tuple)) and len(wr) == 4:
+                self.bound_window.monitor_work = (int(wr[0]), int(wr[1]), int(wr[2]), int(wr[3]))
+
+        res["display_target"] = final_target
+        res["display"] = "副屏" if on_sec else "主屏"
+        res["on_secondary_display"] = on_sec
+        res["monitor_count"] = len(monitors)
+        res["secondary_display_available"] = secondary_available
+        res.setdefault("message", "BOSS 已切换至副屏" if on_sec else "BOSS 已拉回主屏")
+        return res
 
     def recall_to_primary(self, hwnd: int | None = None) -> dict[str, Any]:
         """Bring BOSS window back onto primary display and foreground for manual verification."""
@@ -2796,12 +3121,18 @@ class BossElectronAdapter:
             if not cap["ok"]:
                 blocking_issues.append("screenshot_health_check_failed:" + cap["reason"])
 
+        monitors = self.list_display_monitors()
+        secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
+
         return {
             "healthy": len(blocking_issues) == 0 and state_info["state"] == "workbench_ready",
             "state": state_info["state"],
             "main_process_count": state_info["main_process_count"],
             "daemon_process_count": state_info["daemon_process_count"],
             "window": state_info["window"],
+            "monitors": monitors,
+            "monitor_count": len(monitors),
+            "secondary_display_available": len(monitors) >= 2 and len(secondary_monitors) > 0,
             "document_count": len(docs),
             "documents": docs,
             "document_layers": layers_dict,

@@ -58,10 +58,22 @@ export interface SystemHealthResult {
   active_alert?: ActiveAlert | null;
 }
 
+export interface DisplayMonitorInfo {
+  index: number;
+  is_primary: boolean;
+  device?: string;
+  rect: [number, number, number, number];
+  work_rect: [number, number, number, number];
+  width: number;
+  height: number;
+  work_width?: number;
+  work_height?: number;
+}
+
 export interface SelfCheckItem {
   key: string;
   label: string;
-  status: 'pass' | 'warn' | 'fail';
+  status: 'pass' | 'ok' | 'warn' | 'fail';
   detail: string;
 }
 
@@ -69,6 +81,11 @@ export interface SelfCheckResult {
   ok: boolean;
   checked_at: string;
   items: SelfCheckItem[];
+  monitors?: DisplayMonitorInfo[];
+  monitor_count?: number;
+  secondary_display_available?: boolean;
+  display_target?: 'primary' | 'secondary';
+  on_secondary_display?: boolean;
 }
 
 export interface LlmConfig {
@@ -155,6 +172,9 @@ export interface TodayStats {
 }
 
 export interface RunStatusResult {
+  ok?: boolean;
+  code?: string;
+  message?: string;
   phase: RunPhase;
   state?: RunPhase;
   run_id?: string | null;
@@ -165,7 +185,10 @@ export interface RunStatusResult {
   completed_count: number;
   current_step: string;
   on_secondary_display: boolean;
-  display?: 'primary' | 'secondary';
+  display?: 'primary' | 'secondary' | string;
+  display_target?: 'primary' | 'secondary';
+  monitor_count?: number;
+  secondary_display_available?: boolean;
   pause_reason?: string | null;
   active_alert?: ActiveAlert | null;
   stats: TodayStats;

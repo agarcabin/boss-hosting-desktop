@@ -620,6 +620,31 @@ class SidecarServer:
                 "detail": config_detail,
             }
         )
+        monitors = report.get("monitors")
+        if not isinstance(monitors, list):
+            try:
+                monitors = list(self.boss.list_display_monitors())
+            except Exception:
+                monitors = []
+        secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
+        if len(monitors) >= 2 and secondary_monitors:
+            sec = secondary_monitors[0]
+            sec_w = int(sec.get("width") or 0)
+            sec_h = int(sec.get("height") or 0)
+            res_part = f"分辨率 {sec_w}x{sec_h}" if sec_w > 0 and sec_h > 0 else "已就绪"
+            display_status = "pass"
+            display_detail = f"已检测到 {len(monitors)} 块显示器，副屏就绪（{res_part}），支持一键切副屏"
+        else:
+            display_status = "warn"
+            display_detail = "当前仅检测到 1 块主显示器，暂不可切副屏（接入外接副屏后可立即使用）"
+        items.append(
+            {
+                "key": "secondary_display",
+                "label": "副屏 / 多显示器检测",
+                "status": display_status,
+                "detail": display_detail,
+            }
+        )
         active_alert = report.get("active_alert")
         if isinstance(active_alert, dict):
             items.append(
@@ -647,6 +672,18 @@ class SidecarServer:
                 report["blocking_issues"].append(code_tag)
             report["healthy"] = False
         report["active_alert"] = active_alert
+        monitors = report.get("monitors")
+        if not isinstance(monitors, list):
+            try:
+                monitors = list(self.boss.list_display_monitors())
+            except Exception:
+                monitors = []
+            report["monitors"] = monitors
+        secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
+        report["monitor_count"] = len(monitors)
+        report["secondary_display_available"] = len(monitors) >= 2 and len(secondary_monitors) > 0
+        report["display_target"] = self._display_side
+        report["on_secondary_display"] = self._display_side == "secondary"
         report["ok"] = bool(report.get("healthy"))
         report["checked_at"] = time.strftime("%H:%M:%S")
         report["items"] = self._build_self_check_items(report)
@@ -1245,6 +1282,7 @@ class SidecarServer:
             "completed_count": sent,
             "current_step": current_step,
             "on_secondary_display": self._display_side == "secondary",
+            "display_target": self._display_side,
             "max_views": int(row["max_views"]) if "max_views" in row.keys() and row["max_views"] is not None else 300,
             "min_score": int(row["min_score"]),
             "profile_path": profile_path,
@@ -1635,6 +1673,7 @@ class SidecarServer:
             "completed_count": 0,
             "current_step": "待机中",
             "on_secondary_display": self._display_side == "secondary",
+            "display_target": self._display_side,
             "pause_reason": None,
             "active_alert": self.anomaly_monitor.active_alert_dict(),
             "stats": {
@@ -1671,13 +1710,20 @@ class SidecarServer:
             )
 
         ref = params.get("job_id") or params.get("profile")
+        ref_str = str(ref).strip() if ref else ""
+        cloud_ref_job_id: int | None = None
+        if ref_str.startswith("cloud:"):
+            try:
+                cloud_ref_job_id = int(ref_str.split(":", 1)[1].strip())
+            except (TypeError, ValueError):
+                cloud_ref_job_id = None
         use_cloud_mapping = bool(
             self.platform_client.is_authenticated
             and not self.platform_client.offline_mode
-            and self.platform_client.active_mapping
+            and (cloud_ref_job_id is not None or self.platform_client.active_mapping)
             and not bool(params.get("force_local", False))
         )
-        if not ref and not use_cloud_mapping:
+        if not ref_str and not use_cloud_mapping:
             raise ValueError("job_id_or_profile_required")
 
         with self._lock:
@@ -1708,10 +1754,18 @@ class SidecarServer:
             wordbook_meta: dict[str, Any] | None = None
             if use_cloud_mapping:
                 mapping = self.platform_client.active_mapping or {}
+                target_cloud_job_id = (
+                    cloud_ref_job_id if cloud_ref_job_id is not None else mapping.get("job_id")
+                )
+                target_wordbook_id = (
+                    mapping.get("wordbook_id")
+                    if mapping and mapping.get("job_id") == target_cloud_job_id
+                    else None
+                )
                 try:
                     wb = self.platform_client.fetch_effective_wordbook_markdown(
-                        job_id=mapping.get("job_id"),
-                        wordbook_id=mapping.get("wordbook_id"),
+                        job_id=target_cloud_job_id,
+                        wordbook_id=target_wordbook_id,
                         ensure_hr_format=True,
                     )
                     wordbook_meta = {k: v for k, v in wb.items() if k != "markdown"}
@@ -1736,7 +1790,7 @@ class SidecarServer:
                         ),
                     )
                 except Exception as exc:
-                    if ref:
+                    if ref_str and not ref_str.startswith("cloud:"):
                         self.log(
                             "warning",
                             "platform",
@@ -1900,21 +1954,66 @@ class SidecarServer:
         if self._display_switcher is not None:
             with contextlib.closing(self._open_ledger()) as db:
                 result = dict(self._display_switcher(db, str(run_id or "")))
-                self._display_side = "secondary" if result.get("display") == "副屏" else "primary"
+                ok = bool(result.get("ok", True))
+                if ok:
+                    self._display_side = (
+                        "secondary"
+                        if (
+                            result.get("display") == "副屏"
+                            or result.get("display_target") == "secondary"
+                            or result.get("on_secondary_display") is True
+                        )
+                        else "primary"
+                    )
+                    self.anomaly_monitor.update_boss_display_side(self._display_side == "secondary")
                 status_snapshot = self._run_summary(db, str(run_id)) if run_id else self._idle_run_status()
-            merged = {**status_snapshot, **result, "on_secondary_display": self._display_side == "secondary"}
-            self.emit_event("event.boss_window", {"display_switch": result})
+            merged = {
+                **status_snapshot,
+                **result,
+                "ok": ok,
+                "display_target": self._display_side,
+                "on_secondary_display": self._display_side == "secondary",
+            }
+            self.emit_event("event.boss_window", {"display_switch": result, "display_target": self._display_side})
             return merged
-        if not run_id:
-            raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "no_active_run")
-        import display_switch
 
-        with contextlib.closing(self._open_ledger()) as db:
-            result = dict(display_switch.toggle(db, str(run_id)))
-            self._display_side = "secondary" if result.get("display") == "副屏" else "primary"
-            status_snapshot = self._run_summary(db, str(run_id))
-        merged = {**status_snapshot, **result, "on_secondary_display": self._display_side == "secondary"}
-        self.emit_event("event.boss_window", {"display_switch": result})
+        # Standby & active runs both switch directly via BOSS Electron HWND + Win32 monitor enumeration.
+        target_arg = params.get("target")
+        result = dict(self.boss.switch_display(target=str(target_arg) if target_arg else None))
+        ok = bool(result.get("ok", False))
+        if ok:
+            self._display_side = (
+                "secondary"
+                if (
+                    result.get("display_target") == "secondary"
+                    or result.get("on_secondary_display") is True
+                    or result.get("display") == "副屏"
+                )
+                else "primary"
+            )
+            self.anomaly_monitor.update_boss_display_side(self._display_side == "secondary")
+
+        if run_id:
+            with contextlib.closing(self._open_ledger()) as db:
+                status_snapshot = self._run_summary(db, str(run_id))
+        else:
+            status_snapshot = self._idle_run_status()
+
+        merged = {
+            **status_snapshot,
+            **result,
+            "ok": ok,
+            "display_target": self._display_side,
+            "on_secondary_display": self._display_side == "secondary",
+        }
+        self.emit_event("event.boss_window", {"display_switch": result, "display_target": self._display_side})
+        if ok:
+            self.emit_event("event.run_state", merged)
+        self.log(
+            "info" if ok else "warn",
+            "boss_electron",
+            f"switch_display ok={ok} target={self._display_side} code={result.get('code', '')}",
+        )
         return merged
 
     # ------------------------------------------------------------------ RPC: reply.*

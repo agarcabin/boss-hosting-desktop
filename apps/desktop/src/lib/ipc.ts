@@ -113,12 +113,17 @@ export function normalizeRunStatus(
   fallback: RunStatusResult,
 ): RunStatusResult {
   const rawPhase = (raw.phase ?? raw.state ?? fallback.phase) as RunPhase;
-  const displayStr = typeof raw.display === 'string' ? raw.display : undefined;
+  const displayTargetStr =
+    typeof raw.display_target === 'string'
+      ? raw.display_target
+      : typeof raw.display === 'string'
+        ? raw.display
+        : undefined;
   const onSecondary =
     typeof raw.on_secondary_display === 'boolean'
       ? raw.on_secondary_display
-      : displayStr !== undefined
-        ? displayStr === 'secondary'
+      : displayTargetStr !== undefined
+        ? displayTargetStr === 'secondary' || displayTargetStr === '副屏'
         : fallback.on_secondary_display;
 
   const rawStats = (raw.stats ?? {}) as Partial<RunStatusResult['stats']> & {
@@ -508,6 +513,30 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked_at: new Date().toLocaleTimeString(),
+        monitors: [
+          {
+            index: 0,
+            is_primary: true,
+            device: 'DISPLAY1',
+            rect: [0, 0, 2560, 1600],
+            work_rect: [0, 0, 2560, 1520],
+            width: 2560,
+            height: 1600,
+          },
+          {
+            index: 1,
+            is_primary: false,
+            device: 'DISPLAY2',
+            rect: [2560, 0, 4480, 1080],
+            work_rect: [2560, 0, 4480, 1040],
+            width: 1920,
+            height: 1080,
+          },
+        ],
+        monitor_count: 2,
+        secondary_display_available: true,
+        display_target: previewState.runStatus.on_secondary_display ? 'secondary' : 'primary',
+        on_secondary_display: previewState.runStatus.on_secondary_display,
         items: [
           { key: 'boss_proc', label: 'BOSS 官方客户端进程', status: 'pass', detail: '已就绪（预览）' },
           { key: 'uia3', label: 'Win32 UIA3 COM 引擎', status: 'pass', detail: 'LegacyIAccessible 优先' },
@@ -528,6 +557,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
                 : previewState.config.configured
                   ? '已完成本机加密配置'
                   : '待登录云端平台或高级设置配置',
+          },
+          {
+            key: 'secondary_display',
+            label: '副屏 / 多显示器检测',
+            status: 'pass',
+            detail: '已检测到 2 块显示器，副屏就绪（分辨率 1920x1080），支持一键切副屏',
           },
         ],
       } satisfies SelfCheckResult as T;
@@ -668,10 +703,23 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
 
     case 'run.start': {
       const jobId = String(params.job_id ?? previewState.jobs[0].id);
-      const job = previewState.jobs.find((j) => j.id === jobId);
+      let resolvedTitle = jobId;
+      if (jobId.startsWith('cloud:')) {
+        const numericId = Number(jobId.slice('cloud:'.length));
+        for (const comp of previewState.selectorCatalog.items) {
+          const foundCloud = comp.jobs.find((j) => j.job_id === numericId);
+          if (foundCloud) {
+            resolvedTitle = `${comp.company_name} · ${foundCloud.title}`;
+            break;
+          }
+        }
+      } else {
+        const job = previewState.jobs.find((j) => j.id === jobId);
+        resolvedTitle = job?.title ?? jobId;
+      }
       previewState.runStatus.phase = 'running';
       previewState.runStatus.active_job_id = jobId;
-      previewState.runStatus.active_job_title = job?.title ?? jobId;
+      previewState.runStatus.active_job_title = resolvedTitle;
       previewState.runStatus.target_count = Number(params.target_count ?? 25);
       previewState.runStatus.current_step = '预览模式：模拟托管运行中';
       return structuredClone(previewState.runStatus) as T;
@@ -715,9 +763,25 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       previewState.runStatus.current_step = '已安全终止';
       return structuredClone(previewState.runStatus) as T;
 
-    case 'run.switch_display':
-      previewState.runStatus.on_secondary_display = !previewState.runStatus.on_secondary_display;
-      return structuredClone(previewState.runStatus) as T;
+    case 'run.switch_display': {
+      const requested = typeof params.target === 'string' ? params.target : '';
+      const nextSecondary =
+        requested === 'secondary'
+          ? true
+          : requested === 'primary'
+            ? false
+            : !previewState.runStatus.on_secondary_display;
+      previewState.runStatus.on_secondary_display = nextSecondary;
+      previewState.runStatus.display_target = nextSecondary ? 'secondary' : 'primary';
+      previewState.runStatus.display = nextSecondary ? 'secondary' : 'primary';
+      previewState.runStatus.secondary_display_available = true;
+      previewState.runStatus.monitor_count = 2;
+      return {
+        ...structuredClone(previewState.runStatus),
+        ok: true,
+        message: nextSecondary ? 'BOSS 已切换至副屏' : 'BOSS 已拉回主屏',
+      } as T;
+    }
 
     case 'reply.mappings.get':
       return structuredClone(previewState.mappings) as T;
@@ -1079,7 +1143,8 @@ export const ipc = {
   runPause: () => rpcCall<RunStatusResult>('run.pause'),
   runResume: () => rpcCall<RunStatusResult>('run.resume'),
   runStop: () => rpcCall<RunStatusResult>('run.stop'),
-  runSwitchDisplay: () => rpcCall<RunStatusResult>('run.switch_display'),
+  runSwitchDisplay: (target?: 'primary' | 'secondary') =>
+    rpcCall<RunStatusResult>('run.switch_display', target ? { target } : {}),
 
   // --- Reply mappings & takeovers ---
   replyMappingsGet: () => rpcCall<ReplyMappingRow[]>('reply.mappings.get'),

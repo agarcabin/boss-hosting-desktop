@@ -148,6 +148,7 @@ impl DockManager {
                         visible: false,
                         sidebar_rect: None,
                         boss_target_rect: None,
+                        boss_adjust_rect: None,
                         folded_inward: false,
                         should_restore_boss_before_move: false,
                         dock_side: DockSide::RightExternal,
@@ -388,7 +389,8 @@ mod win_imp {
     };
 
     use crate::dock_geometry::{
-        is_eligible_boss_window, MonitorWorkArea, Rect, SavedBossRestore,
+        fallback_sidebar_rect_within_work_area, is_eligible_boss_window, MonitorWorkArea, Rect,
+        SavedBossRestore,
     };
 
     static HOOK_SIGNAL_TX: OnceLock<Mutex<Option<mpsc::SyncSender<()>>>> = OnceLock::new();
@@ -623,6 +625,8 @@ mod win_imp {
                 return;
             }
 
+            let mut effective_sb_rect = placement.sidebar_rect;
+
             // If PinnedSplit requires resizing BOSS, restore maximized state first then position.
             if let Some(boss_rect) = placement.boss_target_rect {
                 if placement.should_restore_boss_before_move {
@@ -639,9 +643,42 @@ mod win_imp {
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     );
                 }
+            } else if let Some(adj_rect) = placement.boss_adjust_rect {
+                // Wide non-fullscreen BOSS window: non-intrusively shift/narrow BOSS to make room
+                // on its right outer edge so the sidebar docks 100% externally with zero overlap.
+                if !IsZoomed(boss_hwnd).as_bool() && boss_snap.frame_rect != adj_rect {
+                    let move_res = SetWindowPos(
+                        boss_hwnd,
+                        HWND::default(),
+                        adj_rect.left,
+                        adj_rect.top,
+                        adj_rect.width(),
+                        adj_rect.height(),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    if let Some(sb_rect) = effective_sb_rect {
+                        let work = boss_snap.monitor.work_rect;
+                        let sb_w = sb_rect.width();
+                        let actual_frame =
+                            read_window_frame_rect(boss_hwnd).unwrap_or(boss_snap.frame_rect);
+                        if move_res.is_ok() && actual_frame.right + sb_w <= work.right {
+                            let flush_left = actual_frame.right.max(work.left);
+                            effective_sb_rect = Some(Rect::new(
+                                flush_left,
+                                sb_rect.top,
+                                (flush_left + sb_w).min(work.right),
+                                sb_rect.bottom,
+                            ));
+                        } else {
+                            // OS/UIPI or window min-width rejected adjustment: clamp inside right work edge.
+                            effective_sb_rect =
+                                Some(fallback_sidebar_rect_within_work_area(boss_snap, sb_rect));
+                        }
+                    }
+                }
             }
 
-            if let Some(sb_rect) = placement.sidebar_rect {
+            if let Some(sb_rect) = effective_sb_rect {
                 // Keep sidebar immediately above BOSS in Z-order without ever using HWND_TOPMOST.
                 let prev_above_boss = GetWindow(boss_hwnd, GW_HWNDPREV).ok();
                 match prev_above_boss {
@@ -1094,5 +1131,79 @@ mod tests {
             .unwrap()
             .expect("unpinned drawer should collapse after unpin");
         assert_eq!(collapsed_ev.mode, DockMode::DockedStrip);
+    }
+
+    #[test]
+    fn test_dock_manager_wide_non_fullscreen_external_dock_and_fullscreen_roundtrip() {
+        let dock = DockManager::new();
+        let mon_175 = MonitorWorkArea {
+            work_rect: Rect::new(0, 0, 2560, 1520),
+            monitor_rect: Rect::new(0, 0, 2560, 1600),
+            dpi_x: 168,
+            dpi_y: 168,
+        };
+        let wide_boss = BossWindowSnapshot {
+            hwnd: 0x3102a,
+            pid: 4242,
+            class_name: "Chrome_WidgetWin_0".to_string(),
+            title: "BOSS直聘".to_string(),
+            frame_rect: Rect::new(0, 10, 2358, 1501),
+            is_visible: true,
+            is_iconic: false,
+            is_zoomed: false,
+            is_foreground: true,
+            monitor: mon_175,
+        };
+
+        {
+            let mut g = dock.inner.lock().unwrap();
+            let placement = g.sm.reconcile(Some(&wide_boss));
+            assert_eq!(placement.mode, DockMode::DockedDrawer);
+            assert_eq!(placement.dock_side, DockSide::RightExternal);
+            assert!(!placement.folded_inward);
+            let boss_adj = placement.boss_adjust_rect.expect("must adjust wide windowed BOSS");
+            let sb = placement.sidebar_rect.expect("must place sidebar");
+            assert_eq!(boss_adj.right, sb.left);
+            assert!(sb.right <= mon_175.work_rect.right);
+
+            g.last_snapshot = Some(wide_boss.clone());
+            g.last_event.mode = placement.mode;
+            g.last_event.folded_inward = placement.folded_inward;
+            g.last_event.dock_side = placement.dock_side;
+            g.last_event.is_pinned = placement.is_pinned;
+            g.last_event.is_fullscreen_embedded = placement.is_fullscreen_embedded;
+        }
+        assert_eq!(dock.current_status().dock_side, DockSide::RightExternal);
+        assert!(!dock.current_status().folded_inward);
+
+        // Pinning keeps external dock without folding inward
+        let pinned_ev = dock.set_pinned(true).unwrap();
+        assert!(pinned_ev.is_pinned);
+        assert_eq!(pinned_ev.dock_side, DockSide::RightExternal);
+        assert!(!pinned_ev.folded_inward);
+
+        // Maximizing enters fullscreen embedded pinned; unmaximizing returns to external dock
+        let mut zoomed = wide_boss.clone();
+        zoomed.frame_rect = Rect::new(0, 0, 2560, 1520);
+        zoomed.is_zoomed = true;
+        {
+            let mut g = dock.inner.lock().unwrap();
+            let p_full = g.sm.reconcile(Some(&zoomed));
+            assert!(p_full.is_fullscreen_embedded);
+            assert!(p_full.is_pinned);
+            assert!(p_full.boss_adjust_rect.is_none());
+            g.last_snapshot = Some(zoomed);
+        }
+        {
+            let mut g = dock.inner.lock().unwrap();
+            let p_back = g.sm.reconcile(Some(&wide_boss));
+            assert!(!p_back.is_fullscreen_embedded);
+            assert_eq!(p_back.dock_side, DockSide::RightExternal);
+            assert!(!p_back.folded_inward);
+            assert_eq!(
+                p_back.boss_adjust_rect.unwrap().right,
+                p_back.sidebar_rect.unwrap().left
+            );
+        }
     }
 }

@@ -1221,6 +1221,128 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         cli.close()
         t.join(timeout=2)
 
+    def test_self_check_secondary_display_and_standby_switch_display(self):
+        """Verify secondary_display self-check item and standby (idle) run.switch_display without no_active_run."""
+
+        class _MonitorAwareBoss(_StubBossAdapter):
+            def __init__(self, monitors: list[dict[str, object]]) -> None:
+                super().__init__()
+                self.monitors = monitors
+                self.bound_window = be.WindowInfo(
+                    hwnd=0x3102A,
+                    pid=4242,
+                    class_name="Chrome_WidgetWin_0",
+                    title="BOSS直聘",
+                    is_visible=True,
+                    width=2358,
+                    height=1491,
+                    is_on_primary_monitor=True,
+                    monitor_device=r"\\.\DISPLAY1",
+                )
+                self.backend = None
+
+            def list_display_monitors(self) -> list[dict[str, object]]:
+                return [dict(m) for m in self.monitors]
+
+        primary_mon = {
+            "index": 0,
+            "is_primary": True,
+            "device": r"\\.\DISPLAY1",
+            "rect": [0, 0, 2560, 1600],
+            "work_rect": [0, 0, 2560, 1520],
+            "width": 2560,
+            "height": 1600,
+        }
+        secondary_mon = {
+            "index": 1,
+            "is_primary": False,
+            "device": r"\\.\DISPLAY2",
+            "rect": [2560, 0, 4480, 1080],
+            "work_rect": [2560, 0, 4480, 1040],
+            "width": 1920,
+            "height": 1080,
+        }
+
+        # Case 1: Single display -> self_check warns, standby switch_display returns friendly no_secondary_display
+        boss_single = _MonitorAwareBoss([primary_mon])
+        srv_single = SidecarServer(
+            bearer_token=self.token,
+            provider=self.provider,
+            boss_adapter=boss_single,
+            db_path=self.state / "ledger_disp_single.sqlite3",
+            reply_db_path=self.state / "reply_disp_single.sqlite3",
+            reply_prefs_root=self.root / "Desktop" / "自动招呼" / "04 回复配置",
+        )
+        s1, c1 = protocol.make_in_memory_pair()
+        t1 = threading.Thread(target=srv_single.serve_connection, args=(s1,), daemon=True)
+        t1.start()
+        self.addCleanup(c1.close)
+
+        _rpc_call(c1, "auth.hello", {"token": self.token, "client": "boss-hosting-desktop", "protocol": "2.0"}, req_id=1)
+        sc1, _ = _rpc_call(c1, "system.self_check", {"include_screenshot": False}, req_id=2)
+        self.assertFalse(sc1["result"]["secondary_display_available"])
+        self.assertEqual(sc1["result"]["monitor_count"], 1)
+        disp_item1 = next(i for i in sc1["result"]["items"] if i["key"] == "secondary_display")
+        self.assertEqual(disp_item1["status"], "warn")
+        self.assertIn("1 块主显示器", disp_item1["detail"])
+
+        # Standby run.switch_display (no active run!) MUST NOT raise no_active_run
+        sw1, _ = _rpc_call(c1, "run.switch_display", {}, req_id=3)
+        self.assertNotIn("error", sw1)
+        self.assertFalse(sw1["result"]["ok"])
+        self.assertEqual(sw1["result"]["code"], "no_secondary_display")
+        self.assertIn("1 块主显示器", sw1["result"]["message"])
+        self.assertFalse(sw1["result"]["on_secondary_display"])
+        self.assertEqual(sw1["result"]["display_target"], "primary")
+        c1.close()
+        t1.join(timeout=2)
+
+        # Case 2: Dual displays -> self_check passes with resolution, standby switch_display toggles cleanly
+        boss_dual = _MonitorAwareBoss([primary_mon, secondary_mon])
+        srv_dual = SidecarServer(
+            bearer_token=self.token,
+            provider=self.provider,
+            boss_adapter=boss_dual,
+            db_path=self.state / "ledger_disp_dual.sqlite3",
+            reply_db_path=self.state / "reply_disp_dual.sqlite3",
+            reply_prefs_root=self.root / "Desktop" / "自动招呼" / "04 回复配置",
+        )
+        s2, c2 = protocol.make_in_memory_pair()
+        t2 = threading.Thread(target=srv_dual.serve_connection, args=(s2,), daemon=True)
+        t2.start()
+        self.addCleanup(c2.close)
+
+        _rpc_call(c2, "auth.hello", {"token": self.token, "client": "boss-hosting-desktop", "protocol": "2.0"}, req_id=1)
+        sc2, _ = _rpc_call(c2, "system.self_check", {"include_screenshot": False}, req_id=2)
+        self.assertTrue(sc2["result"]["secondary_display_available"])
+        self.assertEqual(sc2["result"]["monitor_count"], 2)
+        disp_item2 = next(i for i in sc2["result"]["items"] if i["key"] == "secondary_display")
+        self.assertEqual(disp_item2["status"], "pass")
+        self.assertIn("2 块显示器", disp_item2["detail"])
+        self.assertIn("1920x1080", disp_item2["detail"])
+
+        # Standby toggle to secondary
+        sw_sec, _ = _rpc_call(c2, "run.switch_display", {}, req_id=3)
+        self.assertNotIn("error", sw_sec)
+        self.assertTrue(sw_sec["result"]["ok"])
+        self.assertTrue(sw_sec["result"]["on_secondary_display"])
+        self.assertEqual(sw_sec["result"]["display_target"], "secondary")
+        self.assertEqual(sw_sec["result"]["phase"], "idle")
+
+        # Verify run.status reflects display_target='secondary'
+        st_sec, _ = _rpc_call(c2, "run.status", {}, req_id=4)
+        self.assertTrue(st_sec["result"]["on_secondary_display"])
+        self.assertEqual(st_sec["result"]["display_target"], "secondary")
+
+        # Standby toggle back to primary
+        sw_pri, _ = _rpc_call(c2, "run.switch_display", {}, req_id=5)
+        self.assertNotIn("error", sw_pri)
+        self.assertTrue(sw_pri["result"]["ok"])
+        self.assertFalse(sw_pri["result"]["on_secondary_display"])
+        self.assertEqual(sw_pri["result"]["display_target"], "primary")
+        c2.close()
+        t2.join(timeout=2)
+
 
 if __name__ == "__main__":
     unittest.main()

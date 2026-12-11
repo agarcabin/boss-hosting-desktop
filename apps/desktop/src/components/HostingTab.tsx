@@ -3,6 +3,7 @@ import {
   Activity,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
   AlertTriangle,
   XCircle,
   Play,
@@ -10,6 +11,7 @@ import {
   Square,
   Monitor,
   ExternalLink,
+  FolderOpen,
   RefreshCw,
 } from 'lucide-react';
 import type {
@@ -22,9 +24,9 @@ import type {
   SelectorCatalogResult,
   SelfCheckResult,
 } from '../types/ipc';
-import { ipc } from '../lib/ipc';
+import { ipc, normalizeRunStatus } from '../lib/ipc';
 import { FocusSafeInput } from './FocusSafeField';
-import { CloudJobSelectorCard } from './CloudJobSelectorCard';
+import { CloudJobSelectorCard, type CloudJobSelection } from './CloudJobSelectorCard';
 
 interface HostingTabProps {
   bossWindow: BossWindowEvent;
@@ -40,6 +42,7 @@ interface HostingTabProps {
   onRefreshEffectiveWordbook?: () => Promise<void>;
   onRefreshPermissions?: () => Promise<PlatformStatusResult>;
   onMappingConfirmed: (mapping: DailyMappingResult) => void;
+  onOpenAuthGate: () => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
@@ -57,14 +60,18 @@ export function HostingTab({
   onRefreshEffectiveWordbook,
   onRefreshPermissions,
   onMappingConfirmed,
+  onOpenAuthGate,
   onNotify,
 }: HostingTabProps): React.JSX.Element {
   const [targetCount, setTargetCount] = useState<number>(runStatus.target_count || 25);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [selfCheck, setSelfCheck] = useState<SelfCheckResult | null>(null);
+  const [selectedCloudJob, setSelectedCloudJob] = useState<CloudJobSelection | null>(null);
+  const [offlineFallbackOpen, setOfflineFallbackOpen] = useState<boolean>(false);
 
   const isRunning = runStatus.phase === 'running';
   const isPaused = runStatus.phase === 'paused';
+  const isOfflineMode = Boolean(platformStatus.offline_mode);
   const isPlatformOnline = Boolean(
     platformStatus.authenticated && !platformStatus.offline_mode,
   );
@@ -78,6 +85,21 @@ export function HostingTab({
     platformStatus.active_wordbook ??
     activeMapping?.effective_wordbook ??
     null;
+
+  const secondaryCheckItem = selfCheck?.items.find((item) => item.key === 'secondary_display');
+  const secondaryDisplayAvailable: boolean | null =
+    typeof selfCheck?.secondary_display_available === 'boolean'
+      ? selfCheck.secondary_display_available
+      : secondaryCheckItem
+        ? secondaryCheckItem.status === 'pass' || secondaryCheckItem.status === 'ok'
+        : typeof runStatus.secondary_display_available === 'boolean'
+          ? runStatus.secondary_display_available
+          : null;
+  const isOnSecondaryDisplay = Boolean(
+    runStatus.on_secondary_display || runStatus.display_target === 'secondary',
+  );
+  const switchDisplayDisabled =
+    busyAction !== null || (!isOnSecondaryDisplay && secondaryDisplayAvailable === false);
 
   const dockSideLabel = bossWindow.is_fullscreen_embedded
     ? '全屏内嵌固定'
@@ -123,17 +145,34 @@ export function HostingTab({
       );
       return;
     }
-    const cloudJobRef = isPlatformOnline && activeMapping ? `cloud:${activeMapping.job_id}` : '';
-    const jobId = cloudJobRef || selectedJobId || jobs[0]?.id;
-    if (!jobId) {
-      onNotify(
-        isPlatformOnline
-          ? '请先在上方「云端融合岗位选择器」中选定企业与岗位并点击「确认今日映射」'
-          : '请先在桌面「02 招呼配置」中准备至少一个岗位规则',
-        'warn',
-      );
+
+    let jobId = '';
+    if (isPlatformOnline) {
+      const targetCloudJobId = selectedCloudJob?.job_id ?? activeMapping?.job_id ?? null;
+      if (targetCloudJobId !== null) {
+        jobId = `cloud:${targetCloudJobId}`;
+      } else {
+        onNotify(
+          '请先在上方「云端托管岗位与映射」中选择企业与统一岗位（点击「刷新目录」同步最新云端岗位）',
+          'warn',
+        );
+        return;
+      }
+    } else if (isOfflineMode) {
+      jobId = selectedJobId || jobs[0]?.id || '';
+      if (!jobId) {
+        onNotify(
+          '当前为本机离线模式，请先在下方折叠的「本机离线岗位目录」中准备本地岗位，或登录云端平台同步岗位',
+          'warn',
+        );
+        return;
+      }
+    } else {
+      onNotify('请先登录云端平台同步企业、岗位与实时词库后再开始托管', 'warn');
+      onOpenAuthGate();
       return;
     }
+
     setBusyAction('start');
     try {
       const conflicts = await ipc.checkLegacyConflicts();
@@ -142,7 +181,12 @@ export function HostingTab({
         return;
       }
       const next = await ipc.runStart(jobId, Math.max(1, targetCount));
-      onRunStatusChange(next);
+      onRunStatusChange(
+        normalizeRunStatus(
+          next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+          runStatus,
+        ),
+      );
       onNotify(
         next.active_wordbook
           ? `托管任务已启动（已加载${next.active_wordbook.display_label}）`
@@ -197,9 +241,30 @@ export function HostingTab({
   const handleSwitchDisplay = async () => {
     setBusyAction('display');
     try {
-      const next = await ipc.runSwitchDisplay();
-      onRunStatusChange(next);
-      onNotify(next.on_secondary_display ? 'BOSS 已移至副屏运行' : 'BOSS 已召回主屏', 'info');
+      const desiredTarget: 'primary' | 'secondary' = isOnSecondaryDisplay
+        ? 'primary'
+        : 'secondary';
+      const rawNext = await ipc.runSwitchDisplay(desiredTarget);
+      const normalized = normalizeRunStatus(
+        rawNext as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+        runStatus,
+      );
+      onRunStatusChange(normalized);
+      if (rawNext.ok === false) {
+        if (rawNext.code === 'no_secondary_display' && selfCheck) {
+          setSelfCheck({ ...selfCheck, secondary_display_available: false });
+        }
+        onNotify(
+          rawNext.message || '当前仅检测到 1 块主显示器，无法切换至副屏',
+          'warn',
+        );
+      } else {
+        onNotify(
+          rawNext.message ||
+            (normalized.on_secondary_display ? 'BOSS 已切换至副屏' : 'BOSS 已拉回主屏'),
+          'info',
+        );
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -259,7 +324,9 @@ export function HostingTab({
           <div className="selfcheck-list">
             {selfCheck.items.map((item) => (
               <div key={item.key} className="selfcheck-item">
-                {item.status === 'pass' && <CheckCircle2 size={13} className="text-ok" />}
+                {(item.status === 'pass' || item.status === 'ok') && (
+                  <CheckCircle2 size={13} className="text-ok" />
+                )}
                 {item.status === 'warn' && <AlertTriangle size={13} className="text-warn" />}
                 {item.status === 'fail' && <XCircle size={13} className="text-err" />}
                 <span className="selfcheck-label">{item.label}</span>
@@ -270,14 +337,18 @@ export function HostingTab({
         )}
       </section>
 
-      {/* Unified Cloud Selector & Daily Mapping (shown when logged into platform) */}
+      {/* Primary Entry: Unified Cloud Jobs & Daily Mapping */}
       <CloudJobSelectorCard
         platformStatus={platformStatus}
         catalog={selectorCatalog}
         activeMapping={platformStatus.active_mapping}
+        activeWordbook={activeWordbook}
+        title="云端托管岗位与映射"
         disabled={isRunning || isGuestOnline}
         onRefreshCatalog={onRefreshSelectorCatalog}
         onMappingConfirmed={onMappingConfirmed}
+        onSelectionChange={setSelectedCloudJob}
+        onOpenAuthGate={onOpenAuthGate}
         onNotify={onNotify}
       />
 
@@ -367,32 +438,18 @@ export function HostingTab({
         </section>
       )}
 
-      {/* Job & Target Controls */}
+      {/* Hosting Target & Run Controls (Cloud-first; no local desktop folder dependency) */}
       <section className="card">
-        <div className="field-group">
-          <label className="field-label" htmlFor="hosting-job-select">
-            {isPlatformOnline && activeMapping
-              ? '本地备用岗位目录（已启用云端实时词库，无需手动维护）'
-              : '桌面托管岗位（02 招呼配置）'}
-          </label>
-          <select
-            id="hosting-job-select"
-            className="select-input"
-            value={selectedJobId}
-            onChange={(e) => onSelectJobId(e.target.value)}
-            disabled={isRunning}
-          >
-            {jobs.length === 0 ? (
-              <option value="">暂无岗位配置，请先检查桌面目录</option>
-            ) : (
-              jobs.map((job) => (
-                <option key={job.id} value={job.id}>
-                  {job.company} · {job.title}
-                </option>
-              ))
-            )}
-          </select>
-        </div>
+        {isPlatformOnline && (selectedCloudJob || activeMapping) && (
+          <div className="cloud-active-job-summary">
+            <span className="field-label">当前托管目标</span>
+            <div className="cloud-active-job-summary__val">
+              {selectedCloudJob
+                ? `${selectedCloudJob.company_name} · ${selectedCloudJob.job_title}`
+                : activeMapping?.boss_published_title}
+            </div>
+          </div>
+        )}
 
         <div className="field-row">
           <div className="field-group flex-1">
@@ -455,15 +512,80 @@ export function HostingTab({
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={busyAction !== null}
+            disabled={switchDisplayDisabled}
             onClick={handleSwitchDisplay}
-            title="将 BOSS 切换至副屏/虚拟副屏，或召回主屏"
+            title={
+              !isOnSecondaryDisplay && secondaryDisplayAvailable === false
+                ? '未检测到副屏（当前仅检测到 1 块主显示器，接入外接副屏后点击「一键自检」即可启用）'
+                : isOnSecondaryDisplay
+                  ? '将 BOSS 窗口拉回主屏'
+                  : '将 BOSS 窗口切换至副屏（待机与运行中均可随时切换）'
+            }
           >
             <Monitor size={13} />
-            {runStatus.on_secondary_display ? '召回主屏' : '切副屏'}
+            {isOnSecondaryDisplay ? '拉回主屏' : '切到副屏'}
           </button>
         </div>
+
+        {!isOnSecondaryDisplay && secondaryDisplayAvailable === false && (
+          <div className="display-single-hint">
+            未检测到副屏（当前仅 1 块主显示器，接入外接副屏后点击「一键自检」即可启用）
+          </div>
+        )}
       </section>
+
+      {/* Local Offline Fallback Panel (ONLY shown when user explicitly entered offline mode) */}
+      {isOfflineMode && (
+        <section className="card advanced-card" aria-label="本机离线岗位目录兜底">
+          <button
+            type="button"
+            className="advanced-toggle"
+            aria-expanded={offlineFallbackOpen}
+            onClick={() => setOfflineFallbackOpen((prev) => !prev)}
+          >
+            <div className="advanced-toggle__left">
+              <FolderOpen size={14} className="advanced-toggle__icon" />
+              <div className="advanced-toggle__text">
+                <span className="advanced-toggle__title">本机离线岗位目录（兜底）</span>
+                <span className="advanced-toggle__sub">
+                  仅离线模式下使用本地规则文件（已发现 {jobs.length} 个岗位）
+                </span>
+              </div>
+            </div>
+            <ChevronDown
+              size={14}
+              className={`advanced-toggle__chevron ${offlineFallbackOpen ? 'is-open' : ''}`}
+            />
+          </button>
+
+          {offlineFallbackOpen && (
+            <div className="advanced-body">
+              <div className="field-group">
+                <label className="field-label" htmlFor="hosting-job-select">
+                  本机离线岗位
+                </label>
+                <select
+                  id="hosting-job-select"
+                  className="select-input"
+                  value={selectedJobId}
+                  onChange={(e) => onSelectJobId(e.target.value)}
+                  disabled={isRunning}
+                >
+                  {jobs.length === 0 ? (
+                    <option value="">本机离线目录暂无岗位文件</option>
+                  ) : (
+                    jobs.map((job) => (
+                      <option key={job.id} value={job.id}>
+                        {job.company} · {job.title}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Today's 5 KPI Metrics */}
       <section className="card">
