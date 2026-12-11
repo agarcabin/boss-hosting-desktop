@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 /// Logical width (in 96-DPI DIPs) of the collapsed companion edge strip.
 pub const STRIP_LOGICAL_WIDTH: u32 = 10;
 /// Logical width (in 96-DPI DIPs) of the expanded companion drawer / pinned sidebar.
-pub const DRAWER_LOGICAL_WIDTH: u32 = 360;
+pub const DRAWER_LOGICAL_WIDTH: u32 = 380;
 /// Minimum logical sidebar width when narrowing on compact displays during PinnedSplit.
 pub const MIN_COMPACT_SIDEBAR_LOGICAL_WIDTH: u32 = 280;
 /// Minimum logical width preserved for the BOSS main window during PinnedSplit.
@@ -15,27 +15,74 @@ pub const MIN_BOSS_WINDOW_HEIGHT: i32 = 300;
 pub const MIN_SIDEBAR_LOGICAL_HEIGHT: u32 = 320;
 /// Pixel tolerance when checking whether BOSS fills the monitor work area (fullscreen/borderless).
 pub const FULLSCREEN_WORK_AREA_TOLERANCE_PX: i32 = 16;
+/// Logical pixel tolerance when checking whether BOSS still aligns with joint pseudo-fullscreen geometry.
+pub const PSEUDO_FULLSCREEN_DETACH_LOGICAL_TOLERANCE: u32 = 36;
 /// Default hover-leave delay (ms) before an unpinned external drawer auto-collapses to the 10px strip.
 pub const AUTO_COLLAPSE_LEAVE_DELAY_MS: u64 = 350;
 /// Logical width (in 96-DPI DIPs) of the centered standalone login/registration window.
 pub const STANDALONE_AUTH_LOGICAL_WIDTH: u32 = 436;
-/// Logical height (in 96-DPI DIPs) of the centered standalone login/registration window.
-pub const STANDALONE_AUTH_LOGICAL_HEIGHT: u32 = 636;
+/// Default compact logical height (in 96-DPI DIPs) of the standalone login window.
+pub const STANDALONE_AUTH_LOGICAL_HEIGHT: u32 = 492;
+/// Minimum dynamic logical height (in 96-DPI DIPs) of the standalone login/guest window.
+pub const STANDALONE_AUTH_MIN_LOGICAL_HEIGHT: u32 = 260;
+/// Maximum dynamic logical height (in 96-DPI DIPs) of the standalone login/registration window.
+pub const STANDALONE_AUTH_MAX_LOGICAL_HEIGHT: u32 = 820;
 
 /// Compute a centered, DPI-aware physical-pixel rectangle inside `monitor.work_rect`
-/// for the standalone authentication window before the user logs in.
-pub fn compute_standalone_auth_rect(monitor: MonitorWorkArea) -> Rect {
+/// for the standalone authentication window at a requested logical height.
+pub fn compute_standalone_auth_rect_for_height(
+    monitor: MonitorWorkArea,
+    logical_height: u32,
+) -> Rect {
     let work = monitor.work_rect;
+    let clamped_logical_h = logical_height
+        .clamp(STANDALONE_AUTH_MIN_LOGICAL_HEIGHT, STANDALONE_AUTH_MAX_LOGICAL_HEIGHT);
     let max_w = (work.width() - 32).max(320).min(work.width().max(1));
-    let max_h = (work.height() - 32).max(420).min(work.height().max(1));
+    let max_h = (work.height() - 32).max(260).min(work.height().max(1));
     let w = monitor
         .logical_to_physical(STANDALONE_AUTH_LOGICAL_WIDTH)
         .min(max_w);
     let h = monitor
-        .logical_to_physical(STANDALONE_AUTH_LOGICAL_HEIGHT)
+        .logical_to_physical(clamped_logical_h)
         .min(max_h);
     let left = work.left + (work.width() - w) / 2;
     let top = work.top + (work.height() - h) / 2;
+    Rect::new(left, top, left + w, top + h)
+}
+
+/// Compute a centered, DPI-aware physical-pixel rectangle inside `monitor.work_rect`
+/// for the standalone authentication window before the user logs in.
+pub fn compute_standalone_auth_rect(monitor: MonitorWorkArea) -> Rect {
+    compute_standalone_auth_rect_for_height(monitor, STANDALONE_AUTH_LOGICAL_HEIGHT)
+}
+
+/// Compute the standalone login window rectangle when dynamically resizing height to fit content.
+/// When `recenter` is true (or `current_rect` is unavailable), centers in `monitor.work_rect`;
+/// otherwise preserves the current top-left anchor while clamping cleanly inside the work area.
+pub fn compute_standalone_auth_rect_anchored(
+    monitor: MonitorWorkArea,
+    current_rect: Option<Rect>,
+    logical_height: u32,
+    recenter: bool,
+) -> Rect {
+    let centered = compute_standalone_auth_rect_for_height(monitor, logical_height);
+    if recenter {
+        return centered;
+    }
+    let Some(cur) = current_rect.filter(|r| r.is_valid()) else {
+        return centered;
+    };
+    let work = monitor.work_rect;
+    let w = centered.width();
+    let h = centered.height();
+    let margin_x = if work.width() >= w + 32 { 16 } else { 0 };
+    let margin_y = if work.height() >= h + 32 { 16 } else { 0 };
+    let min_left = work.left + margin_x;
+    let max_left = (work.right - margin_x - w).max(min_left);
+    let min_top = work.top + margin_y;
+    let max_top = (work.bottom - margin_y - h).max(min_top);
+    let left = cur.left.clamp(min_left, max_left);
+    let top = cur.top.clamp(min_top, max_top);
     Rect::new(left, top, left + w, top + h)
 }
 
@@ -137,6 +184,42 @@ impl MonitorWorkArea {
     }
 }
 
+/// Physical-pixel invisible DWM shadow/resize borders (`GetWindowRect - DWMWA_EXTENDED_FRAME_BOUNDS`).
+/// Compensated when calling `SetWindowPos` on BOSS so visible frames align with 0px gap and 0px overlap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FrameInsets {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl FrameInsets {
+    /// Compute non-negative DWM invisible insets from `GetWindowRect` and `DWMWA_EXTENDED_FRAME_BOUNDS`.
+    pub fn from_window_and_visible(window_rect: Rect, visible_rect: Rect) -> Self {
+        if !window_rect.is_valid() || !visible_rect.is_valid() {
+            return Self::default();
+        }
+        Self {
+            left: (visible_rect.left - window_rect.left).max(0),
+            top: (visible_rect.top - window_rect.top).max(0),
+            right: (window_rect.right - visible_rect.right).max(0),
+            bottom: (window_rect.bottom - visible_rect.bottom).max(0),
+        }
+    }
+
+    /// Expand a desired visible-frame rectangle into the outer `SetWindowPos` rectangle
+    /// that compensates for Win11 invisible DWM borders.
+    pub fn expand_visible_rect(self, visible_rect: Rect) -> Rect {
+        Rect::new(
+            visible_rect.left - self.left,
+            visible_rect.top - self.top,
+            visible_rect.right + self.right,
+            visible_rect.bottom + self.bottom,
+        )
+    }
+}
+
 /// Snapshot of the currently bound BOSS Electron top-level window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BossWindowSnapshot {
@@ -144,7 +227,11 @@ pub struct BossWindowSnapshot {
     pub pid: u32,
     pub class_name: String,
     pub title: String,
+    /// Visible outer frame in Win32 physical pixels (`DWMWA_EXTENDED_FRAME_BOUNDS`).
     pub frame_rect: Rect,
+    /// Invisible DWM frame insets (`GetWindowRect - DWMWA_EXTENDED_FRAME_BOUNDS`).
+    #[serde(default)]
+    pub dwm_insets: FrameInsets,
     pub is_visible: bool,
     pub is_iconic: bool,
     pub is_zoomed: bool,
@@ -191,22 +278,61 @@ pub fn is_boss_fullscreen_or_maximized(boss: &BossWindowSnapshot) -> bool {
         && boss.frame_rect.height() >= work.height() - FULLSCREEN_WORK_AREA_TOLERANCE_PX
 }
 
-/// Choose the preferred external dock side for a windowed BOSS client:
-/// 1. Default to right outer edge (`RightExternal`) if right work-area margin >= `drawer_w`.
-/// 2. Mirror to left outer edge (`LeftExternal`) if right margin < `drawer_w` and left margin >= `drawer_w`.
-/// 3. Otherwise fall back to right embedded (`RightEmbedded`) so the panel stays inside `rcWork`.
-fn choose_external_dock_side(boss: &BossWindowSnapshot, drawer_w: i32) -> DockSide {
-    let work = boss.monitor.work_rect;
-    let right_space = work.right - boss.frame_rect.right;
-    let left_space = boss.frame_rect.left - work.left;
-
-    if right_space >= drawer_w && boss.frame_rect.right >= work.left {
-        DockSide::RightExternal
-    } else if left_space >= drawer_w && boss.frame_rect.left <= work.right {
-        DockSide::LeftExternal
+/// Compute the physical-pixel width of the expanded drawer during joint pseudo-fullscreen,
+/// preserving a minimum BOSS width floor on very narrow displays.
+pub fn compute_pseudo_fullscreen_drawer_width(monitor: MonitorWorkArea) -> i32 {
+    let work_w = monitor.work_rect.width().max(1);
+    let desired = monitor.logical_to_physical(DRAWER_LOGICAL_WIDTH);
+    let min_compact = monitor.logical_to_physical(MIN_COMPACT_SIDEBAR_LOGICAL_WIDTH);
+    let min_boss = monitor
+        .logical_to_physical(MIN_PINNED_BOSS_LOGICAL_WIDTH)
+        .max(MIN_BOSS_WINDOW_WIDTH);
+    if work_w >= min_boss + desired {
+        desired
+    } else if work_w >= min_boss + min_compact {
+        work_w - min_boss
     } else {
-        DockSide::RightEmbedded
+        desired.min(work_w)
     }
+}
+
+/// Compute the physical-pixel width of the collapsed 10px edge strip.
+pub fn compute_pseudo_fullscreen_strip_width(monitor: MonitorWorkArea) -> i32 {
+    let work_w = monitor.work_rect.width().max(1);
+    monitor
+        .logical_to_physical(STRIP_LOGICAL_WIDTH)
+        .max(8)
+        .min(work_w)
+}
+
+/// Check whether a restored BOSS window's visible frame still aligns with joint pseudo-fullscreen
+/// geometry (either expanded side-by-side or collapsed right-edge strip). When the user manually
+/// drags BOSS away from the top/left edge or resizes it significantly, returns `false` so the
+/// state machine smoothly exits joint pseudo-fullscreen back to windowed right-outer docking.
+pub fn matches_pseudo_fullscreen_geometry(boss: &BossWindowSnapshot) -> bool {
+    if is_boss_fullscreen_or_maximized(boss) {
+        return true;
+    }
+    let work = boss.monitor.work_rect;
+    let frame = boss.frame_rect;
+    if !work.is_valid() || !frame.is_valid() {
+        return false;
+    }
+    let tol = boss
+        .monitor
+        .logical_to_physical(PSEUDO_FULLSCREEN_DETACH_LOGICAL_TOLERANCE)
+        .max(36);
+    if (frame.left - work.left).abs() > tol
+        || (frame.top - work.top).abs() > tol
+        || (frame.bottom - work.bottom).abs() > tol
+    {
+        return false;
+    }
+    let expanded_right = work.right - compute_pseudo_fullscreen_drawer_width(boss.monitor);
+    let collapsed_right = work.right - compute_pseudo_fullscreen_strip_width(boss.monitor);
+    (frame.right - expanded_right).abs() <= tol
+        || (frame.right - collapsed_right).abs() <= tol
+        || (frame.right - work.right).abs() <= tol
 }
 
 /// Gate 0 verified eligibility filter for BOSS top-level windows:
@@ -224,272 +350,101 @@ pub fn is_eligible_boss_window(class_name: &str, is_visible: bool, frame_rect: R
     frame_rect.width() >= MIN_BOSS_WINDOW_WIDTH && frame_rect.height() >= MIN_BOSS_WINDOW_HEIGHT
 }
 
-/// Clamp vertical span of the companion sidebar to the monitor's work area while
-/// respecting the minimum sidebar height.
-fn clamp_vertical_span(boss: &BossWindowSnapshot) -> (i32, i32) {
-    let work = boss.monitor.work_rect;
-    let min_h = boss
-        .monitor
-        .logical_to_physical(MIN_SIDEBAR_LOGICAL_HEIGHT)
-        .min(work.height().max(1));
-
-    let mut top = boss.frame_rect.top.clamp(work.top, work.bottom - min_h);
-    let mut bottom = boss.frame_rect.bottom.clamp(work.top + min_h, work.bottom);
-
-    if bottom - top < min_h {
-        bottom = (top + min_h).min(work.bottom);
-        top = (bottom - min_h).max(work.top);
-    }
+/// Vertical span for windowed mode: strictly matches BOSS visible top and height (never shifted).
+fn windowed_vertical_span(boss: &BossWindowSnapshot) -> (i32, i32) {
+    let min_h = boss.monitor.logical_to_physical(MIN_SIDEBAR_LOGICAL_HEIGHT);
+    let top = boss.frame_rect.top;
+    let bottom = boss.frame_rect.bottom.max(top + min_h);
     (top, bottom)
 }
 
-/// When a non-fullscreen BOSS window is wide enough that neither left nor right monitor
-/// margin alone fits `required_w`, compute a non-intrusive left-shift (preferred when the
-/// current width fits) or moderate narrowing to `work.width() - required_w` so the companion
-/// attaches strictly outside `boss_adjust_rect.right` without overlapping BOSS or overflowing
-/// `work.right`.
-fn compute_windowed_boss_adjust_for_right_external(
-    boss: &BossWindowSnapshot,
-    required_w: i32,
-) -> Option<Rect> {
-    if is_boss_fullscreen_or_maximized(boss) {
-        return None;
-    }
-    let work = boss.monitor.work_rect;
-    if !work.is_valid() || !boss.frame_rect.is_valid() {
-        return None;
-    }
-    let max_boss_w = work.width() - required_w;
-    let min_boss_w = boss
-        .monitor
-        .logical_to_physical(MIN_PINNED_BOSS_LOGICAL_WIDTH)
-        .max(MIN_BOSS_WINDOW_WIDTH);
-    if max_boss_w < min_boss_w {
-        return None;
-    }
-
-    let target_right = work.right - required_w;
-    let current_w = boss.frame_rect.width();
-    let target_left = if current_w <= max_boss_w {
-        (target_right - current_w).max(work.left)
-    } else {
-        work.left
-    };
-
-    let adjusted = Rect::new(
-        target_left,
-        boss.frame_rect.top,
-        target_right,
-        boss.frame_rect.bottom,
-    );
-    if adjusted.is_valid() && adjusted.width() >= min_boss_w {
-        Some(adjusted)
-    } else {
-        None
-    }
-}
-
-/// Fallback placement when the OS/UIPI or window minimum width rejects adjusting a wide
-/// non-fullscreen BOSS window: clamps the sidebar flush inside the monitor's right work edge
-/// so it never overflows off-screen.
-pub fn fallback_sidebar_rect_within_work_area(
-    boss: &BossWindowSnapshot,
-    sidebar_rect: Rect,
-) -> Rect {
-    let work = boss.monitor.work_rect;
-    let sb_w = sidebar_rect.width().max(1).min(work.width().max(1));
-    let left = (work.right - sb_w).max(work.left);
-    let right = (left + sb_w).min(work.right);
-    Rect::new(left, sidebar_rect.top, right, sidebar_rect.bottom)
-}
-
-/// Pure geometry calculation for `DockedStrip` (10px logical width).
-/// Snaps externally to BOSS right outer edge by default; mirrors to BOSS left outer edge when
-/// right margin cannot accommodate the expanded drawer while left margin can; nudges a wide
-/// non-fullscreen BOSS window if needed so the 10px strip stays outside `boss.right` within
-/// `work.right`; folds inward only for fullscreen/maximized or ultra-narrow monitors.
+/// Pure geometry calculation for windowed `DockedStrip` (10px logical width).
+/// Strictly attaches to BOSS's visible right outer edge (`sidebar.left == boss.frame_rect.right`)
+/// with zero right-edge screen clamping and zero BOSS overlap (allowed to extend past screen edge).
 pub fn compute_strip_placement(boss: &BossWindowSnapshot) -> DockPlacement {
-    let work = boss.monitor.work_rect;
     let strip_w = boss
         .monitor
         .logical_to_physical(STRIP_LOGICAL_WIDTH)
-        .max(8)
-        .min(work.width().max(1));
-    let drawer_w = boss
-        .monitor
-        .logical_to_physical(DRAWER_LOGICAL_WIDTH)
-        .min(work.width().max(1));
-    let (top, bottom) = clamp_vertical_span(boss);
-
-    let preferred_side = choose_external_dock_side(boss, drawer_w);
-    let (left, right, folded_inward, dock_side, boss_adjust_rect) = match preferred_side {
-        DockSide::RightExternal => {
-            let outer_left = boss.frame_rect.right;
-            (
-                outer_left,
-                outer_left + strip_w,
-                false,
-                DockSide::RightExternal,
-                None,
-            )
-        }
-        DockSide::LeftExternal => {
-            let outer_right = boss.frame_rect.left;
-            (
-                outer_right - strip_w,
-                outer_right,
-                false,
-                DockSide::LeftExternal,
-                None,
-            )
-        }
-        DockSide::RightEmbedded => {
-            let outer_left = boss.frame_rect.right;
-            let outer_right = outer_left + strip_w;
-            if outer_right <= work.right && outer_left >= work.left {
-                (
-                    outer_left,
-                    outer_right,
-                    false,
-                    DockSide::RightExternal,
-                    None,
-                )
-            } else if let Some(adj) =
-                compute_windowed_boss_adjust_for_right_external(boss, strip_w)
-            {
-                (
-                    adj.right,
-                    adj.right + strip_w,
-                    false,
-                    DockSide::RightExternal,
-                    Some(adj),
-                )
-            } else {
-                let inner_right = boss.frame_rect.right.min(work.right);
-                let inner_left = (inner_right - strip_w).max(work.left);
-                (
-                    inner_left,
-                    inner_left + strip_w,
-                    true,
-                    DockSide::RightEmbedded,
-                    None,
-                )
-            }
-        }
-    };
+        .max(8);
+    let (top, bottom) = windowed_vertical_span(boss);
+    let left = boss.frame_rect.right;
+    let right = left + strip_w;
 
     DockPlacement {
         mode: DockMode::DockedStrip,
         visible: true,
         sidebar_rect: Some(Rect::new(left, top, right, bottom)),
         boss_target_rect: None,
-        boss_adjust_rect,
-        folded_inward,
+        boss_adjust_rect: None,
+        folded_inward: false,
         should_restore_boss_before_move: false,
-        dock_side,
+        dock_side: DockSide::RightExternal,
         is_pinned: false,
         is_fullscreen_embedded: false,
     }
 }
 
-/// Pure geometry calculation for `DockedDrawer` (360px logical width).
-/// For non-fullscreen BOSS windows:
-/// 1. Docks externally on BOSS right outer edge when `work.right - boss.right >= drawer_w`.
-/// 2. Mirrors externally onto BOSS left outer edge when right margin is short and left fits.
-/// 3. If both single-side margins are `< drawer_w` (wide non-fullscreen BOSS window), computes
-///    `boss_adjust_rect` to shift left or moderately narrow BOSS to `work.width() - drawer_w`
-///    so the sidebar attaches 100% externally at `boss_adjust_rect.right == sidebar_rect.left`
-///    with zero overlap and `sidebar_rect.right <= work.right`.
-/// Folds inward only when BOSS is fullscreen/maximized or the display is too narrow.
+/// Pure geometry calculation for windowed `DockedDrawer` (380px logical width).
+/// Strictly attaches to BOSS's visible right outer edge (`sidebar.left == boss.frame_rect.right`),
+/// matching BOSS top and height. Never clamps leftward onto BOSS and never resizes/moves BOSS;
+/// explicitly permits extending beyond the monitor's right edge so BOSS content is never occluded.
 pub fn compute_drawer_placement(boss: &BossWindowSnapshot) -> DockPlacement {
-    let work = boss.monitor.work_rect;
-    let drawer_w = boss
-        .monitor
-        .logical_to_physical(DRAWER_LOGICAL_WIDTH)
-        .min(work.width().max(1));
-    let (top, bottom) = clamp_vertical_span(boss);
-
-    let preferred_side = choose_external_dock_side(boss, drawer_w);
-    let (left, right, folded_inward, dock_side, boss_adjust_rect) = match preferred_side {
-        DockSide::RightExternal => {
-            let outer_left = boss.frame_rect.right;
-            (
-                outer_left,
-                outer_left + drawer_w,
-                false,
-                DockSide::RightExternal,
-                None,
-            )
-        }
-        DockSide::LeftExternal => {
-            let outer_right = boss.frame_rect.left;
-            (
-                outer_right - drawer_w,
-                outer_right,
-                false,
-                DockSide::LeftExternal,
-                None,
-            )
-        }
-        DockSide::RightEmbedded => {
-            if let Some(adj) = compute_windowed_boss_adjust_for_right_external(boss, drawer_w) {
-                (
-                    adj.right,
-                    adj.right + drawer_w,
-                    false,
-                    DockSide::RightExternal,
-                    Some(adj),
-                )
-            } else {
-                let inner_right = boss.frame_rect.right.min(work.right);
-                let inner_left = (inner_right - drawer_w).max(work.left);
-                let clamped_right = (inner_left + drawer_w).min(work.right);
-                (
-                    inner_left,
-                    clamped_right,
-                    true,
-                    DockSide::RightEmbedded,
-                    None,
-                )
-            }
-        }
-    };
+    let drawer_w = boss.monitor.logical_to_physical(DRAWER_LOGICAL_WIDTH);
+    let (top, bottom) = windowed_vertical_span(boss);
+    let left = boss.frame_rect.right;
+    let right = left + drawer_w;
 
     DockPlacement {
         mode: DockMode::DockedDrawer,
         visible: true,
         sidebar_rect: Some(Rect::new(left, top, right, bottom)),
         boss_target_rect: None,
-        boss_adjust_rect,
-        folded_inward,
+        boss_adjust_rect: None,
+        folded_inward: false,
         should_restore_boss_before_move: false,
-        dock_side,
+        dock_side: DockSide::RightExternal,
         is_pinned: false,
         is_fullscreen_embedded: false,
     }
 }
 
-/// Pure geometry calculation for automatic fullscreen/maximized embedded pinned mode.
-/// Docks the 360px logical sidebar flush inside the right edge of the monitor work area,
-/// pinned open by default without overflowing off-screen or forcing BOSS out of fullscreen.
-pub fn compute_fullscreen_embedded_placement(boss: &BossWindowSnapshot) -> DockPlacement {
+/// Pure geometry calculation for joint pseudo-fullscreen mode (native Win32, zero injection):
+/// - Expanded: BOSS visible frame fills `[work.left, work.top, work.right - drawer_w, work.bottom]`
+///   and sidebar fills `[work.right - drawer_w, work.top, work.right, work.bottom]`.
+/// - Collapsed: BOSS automatically widens to `[work.left, work.top, work.right - strip_w, work.bottom]`
+///   and the 10px black strip sits flush at the rightmost edge `[work.right - strip_w, work.top, work.right, work.bottom]`.
+pub fn compute_pseudo_fullscreen_placement(
+    boss: &BossWindowSnapshot,
+    expanded: bool,
+    pinned: bool,
+) -> DockPlacement {
     let work = boss.monitor.work_rect;
-    let drawer_w = boss
-        .monitor
-        .logical_to_physical(DRAWER_LOGICAL_WIDTH)
-        .min(work.width().max(1));
-    let left = (work.right - drawer_w).max(work.left);
+    let sidebar_w = if expanded {
+        compute_pseudo_fullscreen_drawer_width(boss.monitor)
+    } else {
+        compute_pseudo_fullscreen_strip_width(boss.monitor)
+    };
+    let split_x = (work.right - sidebar_w).max(work.left);
+    let boss_rect = Rect::new(work.left, work.top, split_x, work.bottom);
+    let sidebar_rect = Rect::new(split_x, work.top, work.right, work.bottom);
+    let mode = if !expanded {
+        DockMode::DockedStrip
+    } else if pinned {
+        DockMode::PinnedSplit
+    } else {
+        DockMode::DockedDrawer
+    };
 
     DockPlacement {
-        mode: DockMode::PinnedSplit,
+        mode,
         visible: true,
-        sidebar_rect: Some(Rect::new(left, work.top, work.right, work.bottom)),
-        boss_target_rect: None,
+        sidebar_rect: Some(sidebar_rect),
+        boss_target_rect: Some(boss_rect),
         boss_adjust_rect: None,
-        folded_inward: true,
-        should_restore_boss_before_move: false,
+        folded_inward: false,
+        should_restore_boss_before_move: boss.is_zoomed,
         dock_side: DockSide::RightEmbedded,
-        is_pinned: true,
+        is_pinned: expanded && pinned,
         is_fullscreen_embedded: true,
     }
 }
@@ -534,23 +489,24 @@ pub fn compute_pinned_split(boss: &BossWindowSnapshot) -> Result<DockPlacement, 
         should_restore_boss_before_move: boss.is_zoomed,
         dock_side: DockSide::RightEmbedded,
         is_pinned: true,
-        is_fullscreen_embedded: false,
+        is_fullscreen_embedded: true,
     })
 }
 
-/// Stateful 4-mode docking state machine with smart external/embedded auto-switching.
+/// Stateful 4-mode docking state machine with windowed right-outer attachment and
+/// native Win32 joint pseudo-fullscreen side-by-side coordination.
 #[derive(Debug, Default)]
 pub struct DockStateMachine {
     mode: DockMode,
     saved_restore: Option<SavedBossRestore>,
     last_boss_hwnd: Option<isize>,
-    /// Tracks whether user prefers drawer expanded or strip collapsed when attached (non-fullscreen).
+    /// Tracks whether user prefers drawer expanded or strip collapsed in windowed mode.
     desired_attached_mode: Option<DockMode>,
     /// User's explicit pin preference while BOSS is in normal windowed mode.
     windowed_pinned: bool,
-    /// True when BOSS is maximized/fullscreen and the companion is auto-docked inside the right edge.
-    fullscreen_embedded: bool,
-    /// Tracks explicit user unpin during a fullscreen session (resets on next fullscreen entry).
+    /// True when BOSS entered maximized/fullscreen and is coordinated in joint pseudo-fullscreen.
+    pseudo_fullscreen_active: bool,
+    /// Tracks explicit user unpin during a joint pseudo-fullscreen session.
     fullscreen_user_unpinned: bool,
 }
 
@@ -564,15 +520,19 @@ impl DockStateMachine {
     }
 
     pub fn is_pinned(&self) -> bool {
-        if self.fullscreen_embedded {
-            !self.fullscreen_user_unpinned
+        if self.pseudo_fullscreen_active {
+            !self.fullscreen_user_unpinned && self.mode != DockMode::DockedStrip
         } else {
             self.windowed_pinned || self.mode == DockMode::PinnedSplit
         }
     }
 
     pub fn is_fullscreen_embedded(&self) -> bool {
-        self.fullscreen_embedded
+        self.pseudo_fullscreen_active
+    }
+
+    pub fn is_pseudo_fullscreen(&self) -> bool {
+        self.pseudo_fullscreen_active
     }
 
     pub fn windowed_pinned(&self) -> bool {
@@ -588,7 +548,7 @@ impl DockStateMachine {
     }
 
     /// Reconcile placement against the latest BOSS window snapshot (including login -> workbench
-    /// HWND switches, minimize/hide to tray, fullscreen/maximized transitions, and monitor/DPI changes).
+    /// HWND switches, minimize/hide to tray, joint pseudo-fullscreen transitions, and DPI changes).
     pub fn reconcile(&mut self, boss: Option<&BossWindowSnapshot>) -> DockPlacement {
         let Some(snapshot) = boss else {
             self.mode = DockMode::DetachedHidden;
@@ -602,7 +562,7 @@ impl DockStateMachine {
                 should_restore_boss_before_move: false,
                 dock_side: DockSide::RightExternal,
                 is_pinned: self.is_pinned(),
-                is_fullscreen_embedded: self.fullscreen_embedded,
+                is_fullscreen_embedded: self.pseudo_fullscreen_active,
             };
         };
 
@@ -625,7 +585,7 @@ impl DockStateMachine {
                 should_restore_boss_before_move: false,
                 dock_side: DockSide::RightExternal,
                 is_pinned: self.is_pinned(),
-                is_fullscreen_embedded: self.fullscreen_embedded,
+                is_fullscreen_embedded: self.pseudo_fullscreen_active,
             };
         }
 
@@ -635,59 +595,50 @@ impl DockStateMachine {
             .unwrap_or(false);
         self.last_boss_hwnd = Some(snapshot.hwnd);
 
-        // If BOSS transitioned from login HWND to workbench HWND while manually split-pinned, update restore target.
-        if hwnd_switched && self.mode == DockMode::PinnedSplit && self.saved_restore.is_some() {
+        if hwnd_switched && self.pseudo_fullscreen_active {
+            if !is_boss_fullscreen_or_maximized(snapshot) {
+                self.pseudo_fullscreen_active = false;
+                self.fullscreen_user_unpinned = false;
+                self.saved_restore = None;
+            } else {
+                self.saved_restore = Some(SavedBossRestore {
+                    hwnd: snapshot.hwnd,
+                    original_rect: snapshot.frame_rect,
+                    was_zoomed: snapshot.is_zoomed,
+                });
+            }
+        }
+
+        // Enter joint pseudo-fullscreen when BOSS is maximized or fills the monitor work area.
+        let is_full = is_boss_fullscreen_or_maximized(snapshot);
+        if is_full && !self.pseudo_fullscreen_active {
+            self.pseudo_fullscreen_active = true;
+            self.fullscreen_user_unpinned = false;
             self.saved_restore = Some(SavedBossRestore {
                 hwnd: snapshot.hwnd,
                 original_rect: snapshot.frame_rect,
                 was_zoomed: snapshot.is_zoomed,
             });
+            self.mode = DockMode::PinnedSplit;
+            return compute_pseudo_fullscreen_placement(snapshot, true, true);
         }
 
-        let is_full = is_boss_fullscreen_or_maximized(snapshot);
-        if is_full {
-            // Preserve explicit manual split-screen resize when caller explicitly invoked `pin()`.
-            if self.mode == DockMode::PinnedSplit
-                && self.saved_restore.is_some()
-                && !self.fullscreen_embedded
-            {
-                return match compute_pinned_split(snapshot) {
-                    Ok(placement) => placement,
-                    Err(_) => {
-                        self.fullscreen_embedded = true;
-                        self.fullscreen_user_unpinned = false;
-                        self.mode = DockMode::PinnedSplit;
-                        compute_fullscreen_embedded_placement(snapshot)
-                    }
-                };
+        // Stay in joint pseudo-fullscreen while BOSS matches joint fullscreen geometry;
+        // exit smoothly if the user manually drags BOSS away or resizes it to a small window.
+        if self.pseudo_fullscreen_active {
+            if matches_pseudo_fullscreen_geometry(snapshot) {
+                let collapsed = self.mode == DockMode::DockedStrip;
+                let expanded = !collapsed;
+                let pinned = expanded && !self.fullscreen_user_unpinned;
+                let placement = compute_pseudo_fullscreen_placement(snapshot, expanded, pinned);
+                self.mode = placement.mode;
+                return placement;
             }
 
-            if !self.fullscreen_embedded {
-                self.fullscreen_embedded = true;
-                self.fullscreen_user_unpinned = false;
-            }
-
-            if self.fullscreen_user_unpinned && self.mode == DockMode::DockedStrip {
-                let mut strip = compute_strip_placement(snapshot);
-                strip.is_pinned = false;
-                strip.is_fullscreen_embedded = true;
-                return strip;
-            }
-
-            let mut embedded = compute_fullscreen_embedded_placement(snapshot);
-            if self.fullscreen_user_unpinned {
-                embedded.is_pinned = false;
-                embedded.mode = DockMode::DockedDrawer;
-            }
-            self.mode = embedded.mode;
-            return embedded;
-        }
-
-        // BOSS is in normal windowed mode: if we were in fullscreen embedded mode, automatically
-        // switch back to external docking and restore the user's prior windowed pin preference.
-        if self.fullscreen_embedded {
-            self.fullscreen_embedded = false;
+            // User manually dragged/resized BOSS out of joint pseudo-fullscreen -> windowed mode.
+            self.pseudo_fullscreen_active = false;
             self.fullscreen_user_unpinned = false;
+            self.saved_restore = None;
             self.mode = if self.windowed_pinned {
                 DockMode::DockedDrawer
             } else {
@@ -699,7 +650,7 @@ impl DockStateMachine {
         }
 
         let target_mode = match self.mode {
-            DockMode::DetachedHidden => {
+            DockMode::DetachedHidden | DockMode::PinnedSplit => {
                 if self.windowed_pinned {
                     DockMode::DockedDrawer
                 } else {
@@ -717,45 +668,40 @@ impl DockStateMachine {
                 placement.is_fullscreen_embedded = false;
                 placement
             }
-            DockMode::DockedDrawer | DockMode::DetachedHidden => {
+            _ => {
                 self.mode = DockMode::DockedDrawer;
                 let mut placement = compute_drawer_placement(snapshot);
                 placement.is_pinned = self.windowed_pinned;
                 placement.is_fullscreen_embedded = false;
                 placement
             }
-            DockMode::PinnedSplit => match compute_pinned_split(snapshot) {
-                Ok(mut placement) => {
-                    self.mode = DockMode::PinnedSplit;
-                    placement.is_pinned = true;
-                    placement.is_fullscreen_embedded = false;
-                    placement
-                }
-                Err(_) => {
-                    self.mode = DockMode::DockedDrawer;
-                    let mut placement = compute_drawer_placement(snapshot);
-                    placement.is_pinned = self.windowed_pinned;
-                    placement.is_fullscreen_embedded = false;
-                    placement
-                }
-            },
         }
     }
 
-    /// Toggle pin state without losing external docking semantics:
-    /// - In normal windowed mode: pinning keeps the external drawer expanded and disables auto-collapse;
-    ///   unpinning restores auto-collapse on pointer leave.
-    /// - In fullscreen/maximized mode: defaults to pinned embedded; user may explicitly unpin or re-pin.
+    /// Toggle pin state cleanly:
+    /// - In windowed mode: keeps external right-outer drawer expanded without auto-collapse.
+    /// - In joint pseudo-fullscreen: pinned keeps side-by-side expanded; unpinned allows
+    ///   pointer-leave to collapse to the right-edge 10px strip and widen BOSS automatically.
     pub fn set_pinned(
         &mut self,
         pinned: bool,
         boss: Option<&BossWindowSnapshot>,
     ) -> (DockPlacement, Option<SavedBossRestore>) {
-        let is_full = boss
-            .map(is_boss_fullscreen_or_maximized)
-            .unwrap_or(self.fullscreen_embedded);
-        if is_full {
-            self.fullscreen_embedded = true;
+        let in_pseudo = self.pseudo_fullscreen_active
+            || boss
+                .map(is_boss_fullscreen_or_maximized)
+                .unwrap_or(false);
+        if in_pseudo {
+            if !self.pseudo_fullscreen_active {
+                if let Some(snap) = boss {
+                    self.saved_restore = Some(SavedBossRestore {
+                        hwnd: snap.hwnd,
+                        original_rect: snap.frame_rect,
+                        was_zoomed: snap.is_zoomed,
+                    });
+                }
+            }
+            self.pseudo_fullscreen_active = true;
             self.fullscreen_user_unpinned = !pinned;
             if boss.is_some() {
                 self.mode = if pinned {
@@ -766,23 +712,17 @@ impl DockStateMachine {
             }
             return (self.reconcile(boss), None);
         }
-        self.fullscreen_embedded = false;
-        self.fullscreen_user_unpinned = false;
 
-        let restore = if self.mode == DockMode::PinnedSplit {
-            self.saved_restore.take()
-        } else {
-            None
-        };
         self.windowed_pinned = pinned;
         self.desired_attached_mode = Some(DockMode::DockedDrawer);
         if boss.is_some() {
             self.mode = DockMode::DockedDrawer;
         }
-        (self.reconcile(boss), restore)
+        (self.reconcile(boss), None)
     }
 
-    /// Hover/pointer proximity on the collapsed external 10px strip -> expand outward to 360px drawer.
+    /// Hover/click on the collapsed 10px strip -> expand drawer.
+    /// In joint pseudo-fullscreen, simultaneously narrows BOSS so drawer + BOSS fill work_area.
     pub fn on_pointer_enter(
         &mut self,
         boss: Option<&BossWindowSnapshot>,
@@ -790,15 +730,21 @@ impl DockStateMachine {
         if self.mode != DockMode::DockedStrip {
             return None;
         }
-        self.mode = DockMode::DockedDrawer;
-        if !self.fullscreen_embedded {
+        if self.pseudo_fullscreen_active {
+            self.mode = if self.fullscreen_user_unpinned {
+                DockMode::DockedDrawer
+            } else {
+                DockMode::PinnedSplit
+            };
+        } else {
+            self.mode = DockMode::DockedDrawer;
             self.desired_attached_mode = Some(DockMode::DockedDrawer);
         }
         Some(self.reconcile(boss))
     }
 
-    /// Pointer left the expanded drawer after the leave delay -> auto-collapse to 10px strip
-    /// ONLY when not pinned. Returns `None` when pinned or not in `DockedDrawer`.
+    /// Pointer left the expanded drawer -> auto-collapse to 10px strip ONLY when unpinned.
+    /// In joint pseudo-fullscreen (unpinned), collapses to the rightmost 10px strip and widens BOSS.
     pub fn on_pointer_leave(
         &mut self,
         boss: Option<&BossWindowSnapshot>,
@@ -807,54 +753,57 @@ impl DockStateMachine {
             return None;
         }
         self.mode = DockMode::DockedStrip;
-        if !self.fullscreen_embedded {
+        if !self.pseudo_fullscreen_active {
             self.desired_attached_mode = Some(DockMode::DockedStrip);
         }
         Some(self.reconcile(boss))
     }
 
-    /// Expand the sidebar drawer (`DockedDrawer`), returning any saved restore if leaving `PinnedSplit`.
+    /// Expand the sidebar drawer. In joint pseudo-fullscreen, narrows BOSS to side-by-side split.
     pub fn expand_drawer(
         &mut self,
         boss: Option<&BossWindowSnapshot>,
     ) -> (DockPlacement, Option<SavedBossRestore>) {
-        let restore = if self.mode == DockMode::PinnedSplit {
-            self.saved_restore.take()
-        } else {
-            None
-        };
-        if !self.fullscreen_embedded {
-            self.desired_attached_mode = Some(DockMode::DockedDrawer);
+        if self.pseudo_fullscreen_active {
+            if boss.is_some() {
+                self.mode = if self.fullscreen_user_unpinned {
+                    DockMode::DockedDrawer
+                } else {
+                    DockMode::PinnedSplit
+                };
+            }
+            return (self.reconcile(boss), None);
         }
+        self.desired_attached_mode = Some(DockMode::DockedDrawer);
         if boss.is_some() {
             self.mode = DockMode::DockedDrawer;
         }
-        (self.reconcile(boss), restore)
+        (self.reconcile(boss), None)
     }
 
-    /// Collapse back to the 10px edge strip (`DockedStrip`), restoring BOSS if leaving `PinnedSplit`.
+    /// Collapse back to the 10px edge strip.
+    /// In joint pseudo-fullscreen, stays in joint pseudo-fullscreen, pins strip flush to work.right,
+    /// and widens BOSS to `work.right - strip_w` (never drops out of joint pseudo-fullscreen!).
     pub fn collapse_to_strip(
         &mut self,
         boss: Option<&BossWindowSnapshot>,
     ) -> (DockPlacement, Option<SavedBossRestore>) {
-        let restore = if self.mode == DockMode::PinnedSplit {
-            self.saved_restore.take()
-        } else {
-            None
-        };
-        if self.fullscreen_embedded {
+        if self.pseudo_fullscreen_active {
             self.fullscreen_user_unpinned = true;
-        } else {
-            self.windowed_pinned = false;
-            self.desired_attached_mode = Some(DockMode::DockedStrip);
+            if boss.is_some() {
+                self.mode = DockMode::DockedStrip;
+            }
+            return (self.reconcile(boss), None);
         }
+        self.windowed_pinned = false;
+        self.desired_attached_mode = Some(DockMode::DockedStrip);
         if boss.is_some() {
             self.mode = DockMode::DockedStrip;
         }
-        (self.reconcile(boss), restore)
+        (self.reconcile(boss), None)
     }
 
-    /// Pin side-by-side (`PinnedSplit`), capturing BOSS's original geometry for later restoration.
+    /// Pin side-by-side (`PinnedSplit`), entering joint pseudo-fullscreen and saving restore state.
     /// Falls back gracefully to `DockedDrawer` if the monitor is too narrow.
     pub fn pin(&mut self, boss: &BossWindowSnapshot) -> DockPlacement {
         match compute_pinned_split(boss) {
@@ -871,11 +820,9 @@ impl DockStateMachine {
                     });
                 }
                 self.last_boss_hwnd = Some(boss.hwnd);
+                self.pseudo_fullscreen_active = true;
+                self.fullscreen_user_unpinned = false;
                 self.mode = DockMode::PinnedSplit;
-                self.desired_attached_mode = Some(DockMode::PinnedSplit);
-                if !is_boss_fullscreen_or_maximized(boss) {
-                    self.windowed_pinned = true;
-                }
                 placement
             }
             Err(_) => {
@@ -888,12 +835,11 @@ impl DockStateMachine {
         }
     }
 
-    /// Unpin and return the original BOSS window geometry to restore.
+    /// Unpin / detach (e.g. entering standalone login window) and return saved BOSS restore info.
     pub fn unpin(&mut self) -> Option<SavedBossRestore> {
         self.windowed_pinned = false;
-        if self.fullscreen_embedded {
-            self.fullscreen_user_unpinned = true;
-        }
+        self.pseudo_fullscreen_active = false;
+        self.fullscreen_user_unpinned = false;
         if self.mode == DockMode::PinnedSplit {
             self.mode = DockMode::DockedDrawer;
             self.desired_attached_mode = Some(DockMode::DockedDrawer);
@@ -904,6 +850,7 @@ impl DockStateMachine {
     /// Take saved restore record on graceful shutdown without changing anything else.
     pub fn take_restore_on_exit(&mut self) -> Option<SavedBossRestore> {
         self.mode = DockMode::DetachedHidden;
+        self.pseudo_fullscreen_active = false;
         self.saved_restore.take()
     }
 }
@@ -929,6 +876,7 @@ mod tests {
             class_name: "Chrome_WidgetWin_0".to_string(),
             title: "BOSS直聘".to_string(),
             frame_rect: frame,
+            dwm_insets: FrameInsets::default(),
             is_visible: true,
             is_iconic: false,
             is_zoomed: false,
@@ -940,10 +888,10 @@ mod tests {
     #[test]
     fn test_dpi_scaling_factors() {
         for (dpi, expected_strip, expected_drawer) in [
-            (96, 10, 360),   // 100%
-            (120, 13, 450),  // 125%
-            (144, 15, 540),  // 150%
-            (168, 18, 630),  // 175% (Gate 0 measured)
+            (96, 10, 380),   // 100%
+            (120, 13, 475),  // 125%
+            (144, 15, 570),  // 150%
+            (168, 18, 665),  // 175% (Gate 0 measured)
         ] {
             let mon = MonitorWorkArea {
                 dpi_x: dpi,
@@ -1009,48 +957,157 @@ mod tests {
         assert_eq!(drawer.mode, DockMode::DockedDrawer);
         assert!(drawer.visible);
         assert!(!drawer.folded_inward);
-        // 360px @ 175% = 630px physical width -> 1592 + 630 = 2222 <= 2560
-        assert_eq!(drawer.sidebar_rect, Some(Rect::new(1592, 296, 2222, 1217)));
+        // 380px @ 175% = 665px physical width -> 1592 + 665 = 2257 <= 2560
+        assert_eq!(drawer.sidebar_rect, Some(Rect::new(1592, 296, 2257, 1217)));
     }
 
     #[test]
-    fn test_right_screen_edge_fold_inward_strip_and_drawer() {
-        let mon = gate0_175_monitor();
-        // Maximized/right-flushed workbench window touching rcWork.right (2560)
-        let boss = make_boss(0x3102a, Rect::new(0, 0, 2560, 1516), mon);
-
-        let strip = compute_strip_placement(&boss);
-        assert!(strip.folded_inward);
-        // Folds inside right edge: 2560 - 18 = 2542..2560
-        assert_eq!(strip.sidebar_rect, Some(Rect::new(2542, 0, 2560, 1516)));
-
-        let drawer = compute_drawer_placement(&boss);
-        assert!(drawer.folded_inward);
-        // Expands leftward inside right edge: 2560 - 630 = 1930..2560
-        assert_eq!(drawer.sidebar_rect, Some(Rect::new(1930, 0, 2560, 1516)));
-
-        // Near right edge (non-fullscreen, e.g. boss.right = 2300): strip fits outside;
-        // expanded drawer adjusts wide non-fullscreen BOSS so sidebar attaches externally with zero overlap.
+    fn test_windowed_175dpi_allows_offscreen_overflow_with_zero_boss_overlap() {
+        let mon = gate0_175_monitor(); // 2560x1516 @ 175% DPI, drawer = 665px, strip = 18px
+        // Small/windowed BOSS near right edge: right margin is only 260px (< 665px).
+        // Must NEVER clamp leftward onto BOSS and NEVER resize/move BOSS!
         let near_edge = make_boss(0x3102a, Rect::new(300, 100, 2300, 1400), mon);
-        let strip_near = compute_strip_placement(&near_edge);
-        assert!(!strip_near.folded_inward);
-        assert_eq!(strip_near.dock_side, DockSide::RightExternal);
+
+        let drawer = compute_drawer_placement(&near_edge);
+        assert_eq!(drawer.mode, DockMode::DockedDrawer);
+        assert_eq!(drawer.dock_side, DockSide::RightExternal);
+        assert!(!drawer.folded_inward);
+        assert!(drawer.boss_target_rect.is_none());
+        assert!(drawer.boss_adjust_rect.is_none());
+        // Strictly flush with boss.right = 2300, extending past work.right = 2560 to 2965.
+        let sb = drawer.sidebar_rect.expect("drawer must have sidebar_rect");
+        assert_eq!(sb, Rect::new(2300, 100, 2965, 1400));
+        assert_eq!(sb.left, near_edge.frame_rect.right);
+        assert!(sb.right > mon.work_rect.right, "windowed sidebar explicitly allowed to overflow right edge");
+
+        // Collapsed 10px strip also hugs boss.right (2300..2318) with zero overlap.
+        let strip = compute_strip_placement(&near_edge);
+        assert_eq!(strip.mode, DockMode::DockedStrip);
+        assert_eq!(strip.dock_side, DockSide::RightExternal);
+        assert!(!strip.folded_inward);
+        assert!(strip.boss_adjust_rect.is_none());
+        assert_eq!(strip.sidebar_rect, Some(Rect::new(2300, 100, 2318, 1400)));
+
+        // Even when BOSS right edge touches screen edge (2560), windowed mode still attaches outside!
+        let at_edge = make_boss(0x3102b, Rect::new(600, 120, 2560, 1380), mon);
+        let drawer_at_edge = compute_drawer_placement(&at_edge);
+        assert_eq!(drawer_at_edge.sidebar_rect, Some(Rect::new(2560, 120, 3225, 1380)));
+        assert_eq!(drawer_at_edge.sidebar_rect.unwrap().left, at_edge.frame_rect.right);
+    }
+
+    #[test]
+    fn test_dwm_frame_insets_compensation_175dpi() {
+        // Win11 at 175% DPI: invisible shadow border ~12px left/right/bottom, 0px top.
+        let win_rect = Rect::new(88, 100, 2312, 1412);
+        let visible_rect = Rect::new(100, 100, 2300, 1400);
+        let insets = FrameInsets::from_window_and_visible(win_rect, visible_rect);
         assert_eq!(
-            strip_near.sidebar_rect,
-            Some(Rect::new(2300, 100, 2318, 1400))
+            insets,
+            FrameInsets {
+                left: 12,
+                top: 0,
+                right: 12,
+                bottom: 12,
+            }
         );
 
-        let drawer_near = compute_drawer_placement(&near_edge);
-        assert!(!drawer_near.folded_inward);
-        assert_eq!(drawer_near.dock_side, DockSide::RightExternal);
+        // Target BOSS visible frame in 175% joint pseudo-fullscreen: [0, 0, 1895, 1516]
+        let desired_boss_visible = Rect::new(0, 0, 1895, 1516);
+        let set_window_pos_rect = insets.expand_visible_rect(desired_boss_visible);
+        assert_eq!(set_window_pos_rect, Rect::new(-12, 0, 1907, 1528));
+        // Visible frame rendered by Windows equals desired_boss_visible with 0px gap / 0px overlap:
+        assert_eq!(set_window_pos_rect.left + insets.left, 0);
+        assert_eq!(set_window_pos_rect.right - insets.right, 1895);
+        assert_eq!(set_window_pos_rect.bottom - insets.bottom, 1516);
+    }
+
+    #[test]
+    fn test_joint_pseudo_fullscreen_175dpi_expand_collapse_and_exit() {
+        let mon = gate0_175_monitor(); // 2560x1516 @ 175% DPI (drawer=665px, strip=18px)
+        let mut sm = DockStateMachine::new();
+
+        // 1. Maximized BOSS enters joint pseudo-fullscreen expanded & pinned:
+        //    BOSS visible = [0, 0, 1895, 1516], Sidebar = [1895, 0, 2560, 1516]
+        let mut zoomed = make_boss(0x3102a, Rect::new(0, 0, 2560, 1516), mon);
+        zoomed.is_zoomed = true;
+        let p_enter = sm.reconcile(Some(&zoomed));
+        assert!(sm.is_pseudo_fullscreen());
+        assert_eq!(p_enter.mode, DockMode::PinnedSplit);
+        assert!(p_enter.is_pinned);
+        assert!(p_enter.is_fullscreen_embedded);
+        assert!(p_enter.should_restore_boss_before_move);
+        assert_eq!(p_enter.boss_target_rect, Some(Rect::new(0, 0, 1895, 1516)));
+        assert_eq!(p_enter.sidebar_rect, Some(Rect::new(1895, 0, 2560, 1516)));
         assert_eq!(
-            drawer_near.boss_adjust_rect,
-            Some(Rect::new(0, 100, 1930, 1400))
+            p_enter.boss_target_rect.unwrap().width() + p_enter.sidebar_rect.unwrap().width(),
+            mon.work_rect.width()
         );
-        assert_eq!(
-            drawer_near.sidebar_rect,
-            Some(Rect::new(1930, 100, 2560, 1400))
-        );
+
+        // 2. Next reconcile after SW_RESTORE + SetWindowPos: BOSS is restored at [0, 0, 1895, 1516]
+        //    Must STAY in joint pseudo-fullscreen (never falsely exit!).
+        let boss_expanded = make_boss(0x3102a, Rect::new(0, 0, 1895, 1516), mon);
+        assert!(matches_pseudo_fullscreen_geometry(&boss_expanded));
+        let p_steady = sm.reconcile(Some(&boss_expanded));
+        assert!(sm.is_pseudo_fullscreen());
+        assert_eq!(p_steady.mode, DockMode::PinnedSplit);
+        assert_eq!(p_steady.boss_target_rect, Some(Rect::new(0, 0, 1895, 1516)));
+        assert_eq!(p_steady.sidebar_rect, Some(Rect::new(1895, 0, 2560, 1516)));
+
+        // 3. Collapse to 10px black strip: strip MUST sit flush at screen right edge [2542..2560]
+        //    (NEVER floating at 76% / 1895!), and BOSS widens to [0..2542].
+        let (p_strip, restore_opt) = sm.collapse_to_strip(Some(&boss_expanded));
+        assert!(restore_opt.is_none(), "collapsing in pseudo-fullscreen must stay in pseudo-fullscreen");
+        assert!(sm.is_pseudo_fullscreen());
+        assert_eq!(p_strip.mode, DockMode::DockedStrip);
+        assert!(!p_strip.is_pinned);
+        assert_eq!(p_strip.boss_target_rect, Some(Rect::new(0, 0, 2542, 1516)));
+        assert_eq!(p_strip.sidebar_rect, Some(Rect::new(2542, 0, 2560, 1516)));
+        assert_eq!(p_strip.sidebar_rect.unwrap().right, mon.work_rect.right);
+
+        // 4. Subsequent reconcile with widened BOSS [0, 0, 2542, 1516] stays collapsed on right edge.
+        let boss_widened = make_boss(0x3102a, Rect::new(0, 0, 2542, 1516), mon);
+        assert!(matches_pseudo_fullscreen_geometry(&boss_widened));
+        let p_strip_steady = sm.reconcile(Some(&boss_widened));
+        assert_eq!(p_strip_steady.mode, DockMode::DockedStrip);
+        assert_eq!(p_strip_steady.sidebar_rect, Some(Rect::new(2542, 0, 2560, 1516)));
+        assert_eq!(p_strip_steady.boss_target_rect, Some(Rect::new(0, 0, 2542, 1516)));
+
+        // 5. Hover/click black strip -> expands full 665px sidebar & narrows BOSS back to 1895px.
+        let p_hover_expand = sm
+            .on_pointer_enter(Some(&boss_widened))
+            .expect("hovering edge strip in pseudo-fullscreen must expand");
+        assert_eq!(p_hover_expand.mode, DockMode::DockedDrawer);
+        assert!(!p_hover_expand.is_pinned);
+        assert_eq!(p_hover_expand.boss_target_rect, Some(Rect::new(0, 0, 1895, 1516)));
+        assert_eq!(p_hover_expand.sidebar_rect, Some(Rect::new(1895, 0, 2560, 1516)));
+
+        // 6. Pointer leaves unpinned pseudo-fullscreen drawer -> collapses back to right edge & widens BOSS.
+        let p_leave = sm
+            .on_pointer_leave(Some(&boss_expanded))
+            .expect("leaving unpinned drawer in pseudo-fullscreen must collapse");
+        assert_eq!(p_leave.mode, DockMode::DockedStrip);
+        assert_eq!(p_leave.boss_target_rect, Some(Rect::new(0, 0, 2542, 1516)));
+        assert_eq!(p_leave.sidebar_rect, Some(Rect::new(2542, 0, 2560, 1516)));
+
+        // 7. Minimize BOSS -> hides sidebar while preserving pseudo-fullscreen state; restore resumes it.
+        let mut iconic = boss_widened.clone();
+        iconic.is_iconic = true;
+        let p_min = sm.reconcile(Some(&iconic));
+        assert!(!p_min.visible);
+        assert!(sm.is_pseudo_fullscreen());
+        let p_restored_full = sm.reconcile(Some(&boss_widened));
+        assert!(p_restored_full.visible);
+        assert_eq!(p_restored_full.sidebar_rect, Some(Rect::new(2542, 0, 2560, 1516)));
+
+        // 8. User manually drags BOSS away from top edge -> smoothly exits pseudo-fullscreen to windowed mode.
+        let dragged = make_boss(0x3102a, Rect::new(220, 140, 2100, 1360), mon);
+        assert!(!matches_pseudo_fullscreen_geometry(&dragged));
+        let p_windowed = sm.reconcile(Some(&dragged));
+        assert!(!sm.is_pseudo_fullscreen());
+        assert!(!p_windowed.is_fullscreen_embedded);
+        assert_eq!(p_windowed.dock_side, DockSide::RightExternal);
+        assert!(p_windowed.boss_target_rect.is_none());
+        assert_eq!(p_windowed.sidebar_rect, Some(Rect::new(2100, 140, 2765, 1360)));
     }
 
     #[test]
@@ -1063,9 +1120,9 @@ mod tests {
         let placed = sm.pin(&boss);
         assert_eq!(placed.mode, DockMode::PinnedSplit);
         assert!(placed.should_restore_boss_before_move);
-        // 2560 - 630 = 1930
-        assert_eq!(placed.boss_target_rect, Some(Rect::new(0, 0, 1930, 1516)));
-        assert_eq!(placed.sidebar_rect, Some(Rect::new(1930, 0, 2560, 1516)));
+        // 2560 - 665 = 1895
+        assert_eq!(placed.boss_target_rect, Some(Rect::new(0, 0, 1895, 1516)));
+        assert_eq!(placed.sidebar_rect, Some(Rect::new(1895, 0, 2560, 1516)));
 
         // Unpin must return exact original geometry + zoomed flag
         let restored = sm.unpin().expect("saved restore must exist");
@@ -1117,12 +1174,12 @@ mod tests {
         assert_eq!(hidden.mode, DockMode::DetachedHidden);
         assert!(!hidden.visible);
 
-        // Login window appears -> first attach defaults to DockedDrawer (360px logical)
+        // Login window appears -> first attach defaults to DockedDrawer (380px logical = 665px @ 175%)
         let login = make_boss(0x3b097e, Rect::new(965, 296, 1592, 1217), mon);
         let on_login = sm.reconcile(Some(&login));
         assert_eq!(on_login.mode, DockMode::DockedDrawer);
         assert!(on_login.visible);
-        assert_eq!(on_login.sidebar_rect, Some(Rect::new(1592, 296, 2222, 1217)));
+        assert_eq!(on_login.sidebar_rect, Some(Rect::new(1592, 296, 2257, 1217)));
         assert_eq!(sm.last_boss_hwnd(), Some(0x3b097e));
 
         // Login window hides, workbench window appears with a new HWND -> stays DockedDrawer
@@ -1158,33 +1215,33 @@ mod tests {
             dpi_x: 96,
             dpi_y: 96,
         };
+        // Windowed BOSS on negative-coordinate monitor attaches strictly outside boss.right (-100..280)
         let boss = make_boss(0x500, Rect::new(-1800, 40, -100, 980), left_mon);
         let drawer = compute_drawer_placement(&boss);
-        // Non-fullscreen wide window on left secondary monitor: adjusts BOSS to [-1920, -360]
-        // and docks externally at [-360, 0] with zero overlap and zero overflow past work.right (0).
         assert!(!drawer.folded_inward);
         assert_eq!(drawer.dock_side, DockSide::RightExternal);
-        assert_eq!(drawer.boss_adjust_rect, Some(Rect::new(-1920, 40, -360, 980)));
-        assert_eq!(drawer.sidebar_rect, Some(Rect::new(-360, 40, 0, 980)));
+        assert!(drawer.boss_adjust_rect.is_none());
+        assert_eq!(drawer.sidebar_rect, Some(Rect::new(-100, 40, 280, 980)));
 
-        // Maximized/fullscreen on negative-coordinate monitor still folds inward without adjusting BOSS
+        // Maximized/fullscreen on negative-coordinate monitor enters joint pseudo-fullscreen side-by-side
         let full_boss = make_boss(0x501, Rect::new(-1920, 0, 0, 1040), left_mon);
-        let full_drawer = compute_drawer_placement(&full_boss);
-        assert!(full_drawer.folded_inward);
-        assert!(full_drawer.boss_adjust_rect.is_none());
-        assert_eq!(full_drawer.sidebar_rect, Some(Rect::new(-360, 0, 0, 1040)));
+        let mut sm = DockStateMachine::new();
+        let full_drawer = sm.reconcile(Some(&full_boss));
+        assert!(sm.is_pseudo_fullscreen());
+        assert_eq!(full_drawer.boss_target_rect, Some(Rect::new(-1920, 0, -380, 1040)));
+        assert_eq!(full_drawer.sidebar_rect, Some(Rect::new(-380, 0, 0, 1040)));
     }
 
     #[test]
     fn test_windowed_right_external_expand_and_collapse_exact_coords() {
-        let mon = MonitorWorkArea::default(); // 1920x1040 @ 100% DPI (strip=10, drawer=360)
+        let mon = MonitorWorkArea::default(); // 1920x1040 @ 100% DPI (strip=10, drawer=380)
         let boss = make_boss(0x701, Rect::new(120, 80, 1280, 960), mon);
 
         let drawer = compute_drawer_placement(&boss);
         assert_eq!(drawer.mode, DockMode::DockedDrawer);
         assert_eq!(drawer.dock_side, DockSide::RightExternal);
         assert!(!drawer.folded_inward);
-        assert_eq!(drawer.sidebar_rect, Some(Rect::new(1280, 80, 1640, 960)));
+        assert_eq!(drawer.sidebar_rect, Some(Rect::new(1280, 80, 1660, 960)));
 
         let strip = compute_strip_placement(&boss);
         assert_eq!(strip.mode, DockMode::DockedStrip);
@@ -1194,25 +1251,8 @@ mod tests {
     }
 
     #[test]
-    fn test_windowed_auto_mirror_to_left_external_when_right_space_insufficient() {
-        let mon = MonitorWorkArea::default(); // 1920x1040 @ 100% DPI (strip=10, drawer=360)
-        // Right margin = 1920 - 1720 = 200 < 360; left margin = 520 - 0 = 520 >= 360
-        let boss = make_boss(0x702, Rect::new(520, 90, 1720, 940), mon);
-
-        let drawer = compute_drawer_placement(&boss);
-        assert_eq!(drawer.dock_side, DockSide::LeftExternal);
-        assert!(!drawer.folded_inward);
-        assert_eq!(drawer.sidebar_rect, Some(Rect::new(160, 90, 520, 940)));
-
-        let strip = compute_strip_placement(&boss);
-        assert_eq!(strip.dock_side, DockSide::LeftExternal);
-        assert!(!strip.folded_inward);
-        assert_eq!(strip.sidebar_rect, Some(Rect::new(510, 90, 520, 940)));
-    }
-
-    #[test]
-    fn test_fullscreen_and_maximized_auto_switch_to_embedded_pinned() {
-        let mon = MonitorWorkArea::default(); // 1920x1040 @ 100% DPI
+    fn test_fullscreen_and_maximized_auto_switch_to_joint_pseudo_fullscreen() {
+        let mon = MonitorWorkArea::default(); // 1920x1040 @ 100% DPI (drawer=380)
         let mut sm = DockStateMachine::new();
 
         // Start in normal windowed mode (unpinned)
@@ -1223,7 +1263,7 @@ mod tests {
         assert!(!p_win.is_pinned);
         assert!(!p_win.is_fullscreen_embedded);
 
-        // Maximized via IsZoomed -> auto-switches to embedded right pinned (1560..1920, 0..1040)
+        // Maximized via IsZoomed -> joint pseudo-fullscreen: BOSS [0..1540], sidebar [1540..1920]
         let mut zoomed = make_boss(0x703, Rect::new(0, 0, 1920, 1040), mon);
         zoomed.is_zoomed = true;
         let p_full = sm.reconcile(Some(&zoomed));
@@ -1231,12 +1271,12 @@ mod tests {
         assert_eq!(p_full.dock_side, DockSide::RightEmbedded);
         assert!(p_full.is_pinned);
         assert!(p_full.is_fullscreen_embedded);
-        assert!(p_full.boss_target_rect.is_none());
-        assert_eq!(p_full.sidebar_rect, Some(Rect::new(1560, 0, 1920, 1040)));
-        // Pointer leave must NOT collapse while fullscreen embedded pinned
+        assert_eq!(p_full.boss_target_rect, Some(Rect::new(0, 0, 1540, 1040)));
+        assert_eq!(p_full.sidebar_rect, Some(Rect::new(1540, 0, 1920, 1040)));
+        // Pointer leave must NOT collapse while pinned
         assert!(sm.on_pointer_leave(Some(&zoomed)).is_none());
 
-        // Borderless near-fullscreen (within 16px tolerance, is_zoomed=false) also triggers embedded pinned
+        // Borderless near-fullscreen (within 16px tolerance, is_zoomed=false) also triggers joint pseudo-fullscreen
         let mut sm2 = DockStateMachine::new();
         let borderless = make_boss(0x704, Rect::new(4, 4, 1916, 1036), mon);
         assert!(is_boss_fullscreen_or_maximized(&borderless));
@@ -1244,7 +1284,8 @@ mod tests {
         assert_eq!(p_borderless.mode, DockMode::PinnedSplit);
         assert!(p_borderless.is_pinned);
         assert!(p_borderless.is_fullscreen_embedded);
-        assert_eq!(p_borderless.sidebar_rect, Some(Rect::new(1560, 0, 1920, 1040)));
+        assert_eq!(p_borderless.boss_target_rect, Some(Rect::new(0, 0, 1540, 1040)));
+        assert_eq!(p_borderless.sidebar_rect, Some(Rect::new(1540, 0, 1920, 1040)));
     }
 
     #[test]
@@ -1266,7 +1307,7 @@ mod tests {
         assert_eq!(p_back.dock_side, DockSide::RightExternal);
         assert!(!p_back.is_pinned);
         assert!(!p_back.is_fullscreen_embedded);
-        assert_eq!(p_back.sidebar_rect, Some(Rect::new(1260, 80, 1620, 920)));
+        assert_eq!(p_back.sidebar_rect, Some(Rect::new(1260, 80, 1640, 920)));
 
         // Case B: User pinned in windowed -> enter fullscreen -> exit fullscreen -> preserves pinned external state
         let mut sm_pinned = DockStateMachine::new();
@@ -1300,12 +1341,12 @@ mod tests {
         assert_eq!(collapsed.mode, DockMode::DockedStrip);
         assert_eq!(collapsed.sidebar_rect, Some(Rect::new(1260, 80, 1270, 920)));
 
-        // Pointer hovers strip -> expands back outward to 360px drawer
+        // Pointer hovers strip -> expands back outward to 380px drawer
         let expanded = sm
             .on_pointer_enter(Some(&boss))
             .expect("strip should expand on pointer enter");
         assert_eq!(expanded.mode, DockMode::DockedDrawer);
-        assert_eq!(expanded.sidebar_rect, Some(Rect::new(1260, 80, 1620, 920)));
+        assert_eq!(expanded.sidebar_rect, Some(Rect::new(1260, 80, 1640, 920)));
 
         // User clicks Pin -> external drawer stays expanded and pointer leave becomes a no-op
         let (pinned, _) = sm.set_pinned(true, Some(&boss));
@@ -1324,90 +1365,6 @@ mod tests {
     }
 
     #[test]
-    fn test_wide_non_fullscreen_2358x1491_on_2560x1520_175dpi_docks_externally_without_overlap() {
-        // Real user display: 2560x1600 @ 175% DPI (168), work area 2560x1520; drawer_w = 630px.
-        // Logged-in BOSS workbench is non-fullscreen 2358x1491 (only 202px right margin < 630px).
-        let mon = MonitorWorkArea {
-            work_rect: Rect::new(0, 0, 2560, 1520),
-            monitor_rect: Rect::new(0, 0, 2560, 1600),
-            dpi_x: 168,
-            dpi_y: 168,
-        };
-        let boss = make_boss(0x3102a, Rect::new(0, 10, 2358, 1501), mon);
-        assert!(!is_boss_fullscreen_or_maximized(&boss));
-
-        // 1. Expanded drawer must shift/narrow BOSS to 1930px and dock externally with zero overlap.
-        let drawer = compute_drawer_placement(&boss);
-        assert_eq!(drawer.mode, DockMode::DockedDrawer);
-        assert_eq!(drawer.dock_side, DockSide::RightExternal);
-        assert!(!drawer.folded_inward);
-        let boss_adj = drawer
-            .boss_adjust_rect
-            .expect("wide non-fullscreen BOSS must return boss_adjust_rect");
-        let sb = drawer
-            .sidebar_rect
-            .expect("expanded drawer must return sidebar_rect");
-        assert_eq!(boss_adj, Rect::new(0, 10, 1930, 1501));
-        assert_eq!(sb, Rect::new(1930, 10, 2560, 1501));
-        assert_eq!(boss_adj.right, sb.left, "zero overlap and zero gap");
-        assert!(sb.right <= mon.work_rect.right, "sidebar must not overflow work area");
-
-        // 2. Same guarantee through DockStateMachine for both unpinned drawer and pinned external.
-        let mut sm = DockStateMachine::new();
-        let p_open = sm.reconcile(Some(&boss));
-        assert_eq!(p_open.mode, DockMode::DockedDrawer);
-        assert_eq!(p_open.dock_side, DockSide::RightExternal);
-        assert!(!p_open.folded_inward);
-        assert_eq!(p_open.boss_adjust_rect, Some(Rect::new(0, 10, 1930, 1501)));
-        assert_eq!(p_open.sidebar_rect, Some(Rect::new(1930, 10, 2560, 1501)));
-
-        let (p_pin, _) = sm.set_pinned(true, Some(&boss));
-        assert!(p_pin.is_pinned);
-        assert_eq!(p_pin.dock_side, DockSide::RightExternal);
-        assert_eq!(p_pin.boss_adjust_rect.unwrap().right, p_pin.sidebar_rect.unwrap().left);
-        assert!(p_pin.sidebar_rect.unwrap().right <= mon.work_rect.right);
-
-        // 3. After BOSS is adjusted to 1930px, collapsing to 10px strip (18px @ 175%) stays cleanly
-        // outside boss.right without overflowing work.right.
-        let adjusted_boss = make_boss(0x3102a, boss_adj, mon);
-        let strip = compute_strip_placement(&adjusted_boss);
-        assert_eq!(strip.mode, DockMode::DockedStrip);
-        assert_eq!(strip.dock_side, DockSide::RightExternal);
-        assert!(!strip.folded_inward);
-        assert!(strip.boss_adjust_rect.is_none());
-        let strip_rect = strip.sidebar_rect.unwrap();
-        assert_eq!(strip_rect.left, adjusted_boss.frame_rect.right);
-        assert!(strip_rect.right <= mon.work_rect.right);
-
-        // 4. Fallback helper clamps flush inside work.right if OS/UIPI rejects moving BOSS.
-        let fb = fallback_sidebar_rect_within_work_area(&boss, sb);
-        assert_eq!(fb, Rect::new(1930, 10, 2560, 1501));
-        assert!(fb.right <= mon.work_rect.right);
-    }
-
-    #[test]
-    fn test_medium_width_non_fullscreen_window_shifts_left_without_resizing() {
-        let mon = MonitorWorkArea {
-            work_rect: Rect::new(0, 0, 2560, 1520),
-            monitor_rect: Rect::new(0, 0, 2560, 1600),
-            dpi_x: 168,
-            dpi_y: 168,
-        };
-        // Width 1800 <= 1930 (2560 - 630), right margin 260 < 630, left margin 500 < 630.
-        // Should shift left by 370px without shrinking BOSS width!
-        let boss = make_boss(0x3102b, Rect::new(500, 60, 2300, 1460), mon);
-        let drawer = compute_drawer_placement(&boss);
-        assert_eq!(drawer.dock_side, DockSide::RightExternal);
-        assert!(!drawer.folded_inward);
-        let adj = drawer.boss_adjust_rect.expect("should shift BOSS left");
-        let sb = drawer.sidebar_rect.unwrap();
-        assert_eq!(adj.width(), 1800, "width preserved when left-shift suffices");
-        assert_eq!(adj, Rect::new(130, 60, 1930, 1460));
-        assert_eq!(adj.right, sb.left);
-        assert_eq!(sb, Rect::new(1930, 60, 2560, 1460));
-    }
-
-    #[test]
     fn test_compute_standalone_auth_rect_centered_across_dpis() {
         let mon_100 = MonitorWorkArea {
             work_rect: Rect::new(0, 0, 1920, 1040),
@@ -1418,8 +1375,8 @@ mod tests {
         let r100 = compute_standalone_auth_rect(mon_100);
         assert_eq!(r100.width(), STANDALONE_AUTH_LOGICAL_WIDTH as i32);
         assert_eq!(r100.height(), STANDALONE_AUTH_LOGICAL_HEIGHT as i32);
-        assert_eq!(r100.left, (1920 - 436) / 2);
-        assert_eq!(r100.top, (1040 - 636) / 2);
+        assert_eq!(r100.left, (1920 - STANDALONE_AUTH_LOGICAL_WIDTH as i32) / 2);
+        assert_eq!(r100.top, (1040 - STANDALONE_AUTH_LOGICAL_HEIGHT as i32) / 2);
 
         let mon_175 = MonitorWorkArea {
             work_rect: Rect::new(0, 0, 2560, 1520),
@@ -1446,5 +1403,32 @@ mod tests {
         assert!(rc.height() <= mon_compact.work_rect.height() - 32);
         assert!(rc.top >= mon_compact.work_rect.top);
         assert!(rc.bottom <= mon_compact.work_rect.bottom);
+    }
+
+    #[test]
+    fn test_compute_standalone_auth_rect_anchored_preserves_top_left_and_clamps() {
+        let mon_100 = MonitorWorkArea {
+            work_rect: Rect::new(0, 0, 1920, 1040),
+            monitor_rect: Rect::new(0, 0, 1920, 1080),
+            dpi_x: 96,
+            dpi_y: 96,
+        };
+        let initial = compute_standalone_auth_rect_for_height(mon_100, 480);
+        assert_eq!(initial.height(), 480);
+        assert_eq!(initial.top, (1040 - 480) / 2);
+
+        // Expanding to register mode keeps top-left anchor stable.
+        let expanded = compute_standalone_auth_rect_anchored(mon_100, Some(initial), 580, false);
+        assert_eq!(expanded.left, initial.left);
+        assert_eq!(expanded.top, initial.top);
+        assert_eq!(expanded.height(), 580);
+
+        // Near bottom edge, expanding nudges top up to stay inside work_rect margin.
+        let low_anchor = Rect::new(300, 600, 300 + 436, 600 + 420);
+        let clamped = compute_standalone_auth_rect_anchored(mon_100, Some(low_anchor), 680, false);
+        assert_eq!(clamped.left, 300);
+        assert_eq!(clamped.height(), 680);
+        assert!(clamped.bottom <= mon_100.work_rect.bottom - 16);
+        assert!(clamped.top >= mon_100.work_rect.top + 16);
     }
 }

@@ -4,7 +4,6 @@ import {
   Briefcase,
   Bug,
   ChevronLeft,
-  ChevronRight,
   MessageSquareText,
   Pin,
   PinOff,
@@ -239,15 +238,23 @@ export function App(): React.JSX.Element {
     try {
       const dock = await ipc.getDockStatus();
       if (dock.boss_running && dock.boss_visible) {
+        setBossWindow(dock);
         return;
       }
       await ipc.wakeBossClient();
+      notify('已自动启动 BOSS 客户端，窗口出现后将自动平滑磁吸', 'info');
       try {
         await ipc.systemWakeBoss();
       } catch {
         // Ignore transient sidecar errors while BOSS Electron warms up.
       }
-      notify('已自动启动 BOSS 客户端，窗口出现后将自动平滑磁吸', 'info');
+      // Refresh authoritative Rust dock state once BOSS finishes warming up.
+      try {
+        const refreshed = await ipc.getDockStatus();
+        setBossWindow(refreshed);
+      } catch {
+        // Background event.boss_window will still sync when BOSS becomes visible.
+      }
     } catch (err) {
       notify(
         `自动打开 BOSS 未成功：${err instanceof Error ? err.message : String(err)}`,
@@ -400,7 +407,15 @@ export function App(): React.JSX.Element {
     void ipc
       .subscribeEvents({
         onBossWindow: (ev) => {
-          if (active) setBossWindow(ev);
+          if (
+            active &&
+            ev &&
+            typeof ev === 'object' &&
+            typeof ev.attached === 'boolean' &&
+            typeof ev.mode === 'string'
+          ) {
+            setBossWindow(ev);
+          }
         },
         onRunState: (st) => {
           if (!active) return;
@@ -502,7 +517,6 @@ export function App(): React.JSX.Element {
     );
     if (
       currentlyPinned ||
-      bossWindow.is_fullscreen_embedded ||
       bossWindow.focus_input_mode ||
       bossWindow.mode !== 'docked_drawer'
     ) {
@@ -523,7 +537,6 @@ export function App(): React.JSX.Element {
     }, AUTO_COLLAPSE_LEAVE_DELAY_MS);
   }, [
     bossWindow.focus_input_mode,
-    bossWindow.is_fullscreen_embedded,
     bossWindow.is_pinned,
     bossWindow.mode,
     clearLeaveCollapseTimer,
@@ -807,7 +820,6 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
-  const isLeftExternal = bossWindow.dock_side === 'left_external';
   const appVersion = hostInfo?.app_version ?? '0.0.1';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' ? 'beta' : 'stable';
@@ -877,7 +889,7 @@ export function App(): React.JSX.Element {
             className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}
             title={`当前版本 v${appVersion}（${releaseChannel === 'beta' ? '测试版 beta' : '正式版 stable'}）`}
           >
-            v{appVersion} · {releaseChannel}
+            {releaseChannel === 'beta' ? `v${appVersion}-beta` : `v${appVersion}`}
           </span>
           <span
             className={`conn-capsule ${
@@ -904,11 +916,11 @@ export function App(): React.JSX.Element {
             title={
               bossWindow.is_fullscreen_embedded
                 ? isPinned
-                  ? 'BOSS 全屏/最大化已自动内嵌右侧固定（点击可临时取消固定）'
-                  : '重新固定在右侧内嵌位置'
+                  ? 'BOSS 联合全屏中：已固定并列（点击取消固定后移开鼠标可收起为右边缘细条）'
+                  : '重新固定在联合全屏右侧并列位置'
                 : isPinned
                   ? '取消固定（恢复鼠标移出自动缩回外缘条）'
-                  : '固定展开（外挂在 BOSS 窗口外侧不自动缩回）'
+                  : '固定展开（外挂在 BOSS 窗口右侧不自动缩回）'
             }
             aria-label={isPinned ? '取消固定' : '固定展开'}
             onClick={() => void toggleDockPinned(!isPinned)}
@@ -922,7 +934,7 @@ export function App(): React.JSX.Element {
             aria-label="收起侧边栏"
             onClick={() => void switchDockMode('docked_strip')}
           >
-            {isLeftExternal ? <ChevronLeft size={15} /> : <ChevronRight size={15} />}
+            <ChevronLeft size={15} />
           </button>
         </div>
       </header>

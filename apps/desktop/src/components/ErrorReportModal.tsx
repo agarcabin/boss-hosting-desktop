@@ -198,8 +198,10 @@ export function ErrorReportModal({
 
           <div className="field-group">
             <label className="field-label" htmlFor="err-report-title">
-              问题简述
-              <span className="field-req">*</span>
+              <span className="field-label__text">
+                问题简述
+                <span className="field-req">*</span>
+              </span>
             </label>
             <FocusSafeInput
               id="err-report-title"

@@ -793,9 +793,14 @@ mod win_pipe {
                         }
                     }
                     Ok(IncomingFrame::Notification { method, params }) => {
-                        let _ = app.emit(&method, &params);
-                        if method == "event.health_alert" {
-                            let _ = crate::alerts::handle_incoming_health_alert(app, &params);
+                        if method == "event.boss_window" {
+                            use tauri::Manager;
+                            app.state::<crate::AppState>().dock.signal_reconcile();
+                        } else {
+                            let _ = app.emit(&method, &params);
+                            if method == "event.health_alert" {
+                                let _ = crate::alerts::handle_incoming_health_alert(app, &params);
+                            }
                         }
                     }
                     Err(_) => {}

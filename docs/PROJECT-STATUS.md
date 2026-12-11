@@ -91,7 +91,7 @@ boss-hosting-desktop/
 ## 二、截至 v0.0.1 已完成能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **全端统一版本号 `0.0.1`**（`package.json`、`tauri.conf.json`、`Cargo.toml`、`app.manifest`、`engine/version.json`、Sidecar `APP_VERSION`、以及桌面端登录窗/侧栏头部/设置页明确显示 `v0.0.1 · stable` 或 `v0.0.1 · beta`）。
+- **全端统一版本号 `0.0.1`**（`package.json`、`tauri.conf.json`、`Cargo.toml`、`app.manifest`、`engine/version.json`、Sidecar `APP_VERSION`、以及桌面端登录窗/侧栏头部紧凑显示 `v0.0.1` 或 `v0.0.1-beta`，设置页显示完整通道详情）。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.0.1-x64.exe`、`BossHostingDesktop-0.0.1-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -110,8 +110,12 @@ boss-hosting-desktop/
   - 前端自动捕获与交互：`ErrorBoundary` 渲染崩溃兜底、`window.error` & `unhandledrejection` 拦截；侧栏顶栏、告警横幅、错误提示 Toast 与设置页均提供「提交错误报告」弹窗入口。
 - **离线持久化重试队列**：离线或未登录时将已脱敏报告写入 `%LOCALAPPDATA%\BossHostingDesktop\error_reports_queue.json`，登录后、一键自检时或手动点击「补传离线报告」自动补传。
 
-### 4. 已验证核心业务能力（前期迭代）
-- **独立居中登录窗 + 3 项默认勾选 DPAPI 启动偏好**（记住密码、自动登录、登录时打开 BOSS）+ 游客只读门禁；
+### 4. 已验证核心业务能力（前期迭代与实机修补）
+- **独立居中登录窗 + 任务栏可见 + 动态贴合高度**：默认紧凑高度贴合内容无多余底部留白，切换注册/展开高级服务器/错误提示时经 `ResizeObserver` + `resize_standalone_auth_window` 保持锚点平滑伸缩；登录窗模式下通过 `set_skip_taskbar(false)` + `WS_EX_APPWINDOW` 常驻 Windows 任务栏且支持最小化还原；3 项默认勾选 DPAPI 启动偏好（记住密码、自动登录、登录时打开 BOSS）+ 游客只读门禁；
+- **175% 高 DPI 纯物理像素伴生外挂与联合伪全屏**：
+  - 全链路使用 Win32 物理像素 + `DWMWA_EXTENDED_FRAME_BOUNDS` 隐形阴影边框补偿（`FrameInsets`），做到 0px 缝隙、0px 遮挡；
+  - 小窗模式严格贴齐 BOSS 可见右外缘（`sidebar.left == boss_visible.right`），彻底取消向右边界 clamp 回推，允许侧栏超出屏幕右边缘以杜绝任何情况下遮挡 BOSS 正文；
+  - BOSS 最大化/全屏时进入原生 Win32 联合伪全屏（零注入、零风控）：展开态与 BOSS 左右并列铺满整个 `work_area`（`380 * scale`）；收起态精准贴齐屏幕最右边缘（`10 * scale` 黑色长条）且 BOSS 同步自动拓宽；移入/点击细条恢复并列，手动拖拽/缩放 BOSS 时平滑退出回到小窗外挂模式；
 - **云端一体化平台直连**：默认接入线上 `/platform` 接口，自动匹配云端 DeepSeek 与云端 RAG 知识库，拉取企业/岗位目录与实时词库（个人草稿优先于团队正式版）；
 - **BOSS 在招岗位实时映射与拼音搜索**：自动扫描 BOSS「职位管理」在招岗位，支持离线全拼/首字母搜索匹配云端岗位，并支持托管运行中热切换；
 - **虚拟副屏（Parsec VDD）自检与切换往返验证**：自检真实验证 BOSS 窗口切入副屏并切回主屏，单屏时一键引导安装启用虚拟副屏；
@@ -132,6 +136,22 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1` — `2026-12-11`（实机反馈全量修复：登录窗动态高度与任务栏可见、175% DPI 联合伪全屏、BOSS 岗位拉取签名修复与顶栏细节）
+- **175% 高 DPI 外挂对齐与原生 Win32 联合伪全屏（`dock_geometry.rs` / `dock_manager.rs` / `App.tsx` / `app.css`）**：
+  - 引入 `FrameInsets`（`GetWindowRect - DWMWA_EXTENDED_FRAME_BOUNDS`）精确补偿 Win11 隐形阴影边框，全链路纯物理像素计算，消除 175% DPI 偏移与遮挡；
+  - 小窗模式彻底移除右边界 clamp 与向左回推逻辑，侧栏严格贴齐 BOSS 可见右外缘且允许超出屏幕右边缘，绝不遮挡 BOSS 内容；
+  - 实现纯 Win32 零注入「联合伪全屏」：BOSS 最大化/铺满工作区时自动 `SW_RESTORE` + DWM 补偿并列排版（展开 `380 * scale` 与 BOSS 严丝合缝铺满 `work_area`；收起时 10px 黑色长条精准贴齐 `work_area.right` 且 BOSS 同步拓宽占满剩余屏幕；悬停/点击细条实时恢复并列；手动拖拽/改变 BOSS 尺寸平滑退出）；
+  - 补充 175% DPI（`2560x1600`, `dpi=168`）全套 Rust 几何与状态机单元测试，并将主侧栏右上角收起按钮图标由 `>` 调整为 `<`。
+- **独立登录窗紧凑动态高度、星号对齐与 Windows 任务栏可见（`PlatformAuthGate.tsx` / `ErrorReportModal.tsx` / `lib.rs` / `tray.rs` / `tauri.conf.json`）**：
+  - 移除 `.auth-footer` 多余 `margin-top: auto` 撑开留白，通过 `ResizeObserver` + `resize_standalone_auth_window` 紧贴内容动态增高/收缩（初始居中、展开/收起保持稳定顶左锚点）；
+  - 统一「登录账号 *」「登录密码 *」「花名册姓名 *」「问题简述 *」的 `.field-label__text` 内联排版，星号紧贴文字；
+  - 启动及独立登录窗/退出登录返回登录窗/最小化前强制调用 `set_skip_taskbar(false)` 与 `WS_EX_APPWINDOW`（先隐后显刷新任务栏项），确保 Windows 任务栏稳定可见与最小化还原；切入外挂侧栏后恢复 `set_skip_taskbar(true)`。
+- **修复 `BossElectronAdapter.discover_documents()` 参数错误与登录拉起 BOSS 刷新（`boss_electron.py` / `sidecar.rs` / `App.tsx`）**：
+  - 修正 `fetch_published_jobs()` 两处误传 `ax_timeout_s` 为标准 `timeout_s`，补充真实实例化 `BossElectronAdapter`（含 `job/list` 直接读取、`nav_jobs` 跳转轮询与 `SidecarServer` 端到端 `boss.fetch_published_jobs` / `system.self_check`）的非纯 mock 单测；
+  - 完善 Rust/Python 对 `C:\APP\BOSS直聘\boss-zhipin\boss-zhipin.exe` 及目录树扫描发现逻辑；修复 Sidecar 局部 `event.boss_window` 通知覆写前端 `BossWindowEvent` 的问题，启动 BOSS 后主动触发多轮 Rust 磁吸刷新。
+- **主侧栏顶栏单行不折行（`App.tsx` / `app.css`）**：
+  - 为 `.brand-title` 添加 `white-space: nowrap; flex-shrink: 0`，精简版本徽章为 `v0.0.1`（Beta 通道显示 `v0.0.1-beta`）并紧凑化顶栏间距。
 
 ### `v0.0.1` — `2026-12-11`（收官升级：版本归零 + 双分支自动更新 + 错误报告闭环 + 项目文档体系）
 - **版本与双分支 CI**：全端统一版本为 `0.0.1`（Tauri/Cargo/package.json/manifest/Python Sidecar/UI 角标）；`.github/workflows/ci-release.yml` 升级支持 `main`（`stable`）与 `beta`（`beta`）双分支构建、渠道注入与 `release-manifest.json`（`epoch: 2`）生成；创建并同步 `origin/beta` 分支。

@@ -14,16 +14,16 @@
       {
         "label": "main",
         "title": "招呼托管",
-        "width": 360,
+        "width": 380,
         "height": 760,
         "minWidth": 10,
-        "minHeight": 320,
+        "minHeight": 240,
         "resizable": false,
         "decorations": false,
         "transparent": true,
         "shadow": false,
         "visible": false,
-        "skipTaskbar": true,
+        "skipTaskbar": false,
         "alwaysOnTop": false,
         "focus": false
       }

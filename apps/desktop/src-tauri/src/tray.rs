@@ -58,6 +58,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                 MENU_TOGGLE_SIDEBAR => {
                     if state.dock.is_standalone_auth() {
                         if let Ok(ev) = state.dock.set_standalone_auth_mode(true) {
+                            crate::sync_window_taskbar_visibility(app, true);
                             let _ = app.emit("event.boss_window", &ev);
                         }
                         return;
@@ -108,6 +109,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                 let state = app.state::<AppState>();
                 if state.dock.is_standalone_auth() {
                     if let Ok(ev) = state.dock.set_standalone_auth_mode(true) {
+                        crate::sync_window_taskbar_visibility(app, true);
                         let _ = app.emit("event.boss_window", &ev);
                     }
                     return;

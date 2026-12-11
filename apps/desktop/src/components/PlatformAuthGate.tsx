@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -92,6 +92,12 @@ export function PlatformAuthGate({
   const [busy, setBusy] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const titlebarRef = useRef<HTMLElement | null>(null);
+  const gateRef = useRef<HTMLElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
+  const lastHeightRef = useRef<number>(0);
+  const didInitialCenterRef = useRef<boolean>(false);
+
   const normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, '');
   const isDefaultServer = !normalizedBaseUrl || normalizedBaseUrl === defaultUrl;
 
@@ -134,6 +140,62 @@ export function PlatformAuthGate({
       username.trim() !== '' &&
       username.trim() === (prefs?.saved_username || ''),
   );
+
+  // Dynamically sync standalone login window height tightly to rendered content.
+  useEffect(() => {
+    if (!standalone) return;
+    let rafId = 0;
+
+    const syncWindowHeight = () => {
+      const contentEl = contentRef.current;
+      const gateEl = gateRef.current;
+      if (!contentEl || !gateEl) return;
+
+      const titleH = titlebarRef.current?.getBoundingClientRect().height ?? 38;
+      const gateStyle = window.getComputedStyle(gateEl);
+      const padTop = parseFloat(gateStyle.paddingTop) || 0;
+      const padBottom = parseFloat(gateStyle.paddingBottom) || 0;
+      const innerH = contentEl.getBoundingClientRect().height;
+      // +2px accounts for top & bottom 1px border of .auth-window
+      const desired = Math.ceil(titleH + padTop + padBottom + innerH + 2);
+      if (!Number.isFinite(desired) || desired < 200) return;
+      if (Math.abs(desired - lastHeightRef.current) <= 1) return;
+
+      lastHeightRef.current = desired;
+      const recenter = !didInitialCenterRef.current;
+      didInitialCenterRef.current = true;
+      void ipc.resizeStandaloneAuthWindow(desired, recenter).catch(() => {
+        // Ignore transient host resize errors in browser preview.
+      });
+    };
+
+    const scheduleSync = () => {
+      window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(syncWindowHeight);
+    };
+
+    scheduleSync();
+    const settleTimer = window.setTimeout(scheduleSync, 80);
+
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && contentRef.current) {
+      observer = new ResizeObserver(scheduleSync);
+      observer.observe(contentRef.current);
+    }
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(settleTimer);
+      observer?.disconnect();
+    };
+  }, [
+    standalone,
+    mode,
+    serverAdvancedOpen,
+    errorMsg,
+    isGuestLocked,
+    savedCredReadyForCurrentUser,
+  ]);
 
   const handleToggleRemember = (checked: boolean) => {
     setRememberPassword(checked);
@@ -271,6 +333,7 @@ export function PlatformAuthGate({
   const renderTitlebar = () =>
     standalone ? (
       <header
+        ref={titlebarRef}
         className="auth-titlebar"
         onMouseDown={handleTitlebarMouseDown}
       >
@@ -283,7 +346,7 @@ export function PlatformAuthGate({
             className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}
             title={`当前版本 v${appVersion}（${releaseChannel === 'beta' ? '测试版通道 beta' : '正式版通道 stable'}）`}
           >
-            v{appVersion} · {releaseChannel}
+            {releaseChannel === 'beta' ? `v${appVersion}-beta` : `v${appVersion}`}
           </span>
         </div>
         <div className="auth-titlebar__controls">
@@ -314,10 +377,12 @@ export function PlatformAuthGate({
       <div className={standalone ? 'auth-window' : 'auth-embedded'}>
         {renderTitlebar()}
         <section
+          ref={gateRef}
           className={`platform-gate guest-gate-card ${standalone ? 'platform-gate--standalone' : ''}`}
           aria-label="游客身份权限限制提示"
         >
-          <div className="platform-gate__hero">
+          <div ref={contentRef} className="platform-gate__content">
+            <div className="platform-gate__hero">
             <div className="platform-gate__icon guest-gate__icon">
               <Lock size={18} />
             </div>
@@ -376,6 +441,7 @@ export function PlatformAuthGate({
               本机离线模式
             </button>
           </div>
+          </div>
         </section>
       </div>
     );
@@ -385,9 +451,11 @@ export function PlatformAuthGate({
     <div className={standalone ? 'auth-window' : 'auth-embedded'}>
       {renderTitlebar()}
       <section
+        ref={gateRef}
         className={`platform-gate ${standalone ? 'platform-gate--standalone' : ''}`}
         aria-label="云端招聘平台登录与账号注册"
       >
+        <div ref={contentRef} className="platform-gate__content">
         <div className="platform-gate__hero">
           <div className="platform-gate__icon">
             <Cloud size={20} />
@@ -433,8 +501,10 @@ export function PlatformAuthGate({
           {mode === 'register' && (
             <div className="field-group">
               <label className="field-label" htmlFor="platform-employee-name">
-                花名册姓名
-                <span className="field-req">*</span>
+                <span className="field-label__text">
+                  花名册姓名
+                  <span className="field-req">*</span>
+                </span>
               </label>
               <FocusSafeInput
                 id="platform-employee-name"
@@ -451,8 +521,10 @@ export function PlatformAuthGate({
 
           <div className="field-group">
             <label className="field-label" htmlFor="platform-username">
-              登录账号
-              <span className="field-req">*</span>
+              <span className="field-label__text">
+                登录账号
+                <span className="field-req">*</span>
+              </span>
             </label>
             <FocusSafeInput
               id="platform-username"
@@ -474,7 +546,7 @@ export function PlatformAuthGate({
 
           <div className="field-group">
             <label className="field-label" htmlFor="platform-password">
-              <span>
+              <span className="field-label__text">
                 {mode === 'login' ? '登录密码' : '设置密码（至少 6 位）'}
                 <span className="field-req">*</span>
               </span>
@@ -650,6 +722,7 @@ export function PlatformAuthGate({
             <WifiOff size={12} />
             本机离线模式
           </button>
+        </div>
         </div>
       </section>
     </div>

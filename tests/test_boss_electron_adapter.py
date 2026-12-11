@@ -1016,6 +1016,193 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertEqual(len(backend.moved_to_monitors), 2)
         self.assertEqual(backend.moved_to_monitors[-1][1]["device"], r"\\.\DISPLAY1")
 
+    def test_fetch_published_jobs_real_adapter_uses_discover_documents_signature(self):
+        """Regression test: real BossElectronAdapter.fetch_published_jobs() must call
+        real discover_documents(hwnd, timeout_s=...) without invalid kwargs (e.g. ax_timeout_s)
+        both directly on job/list and during nav_jobs -> 职位管理 navigation, as well as via
+        SidecarServer boss.fetch_published_jobs and system.self_check."""
+        import os
+        import tempfile
+        from unittest import mock
+
+        from hosting_sidecar import protocol, server
+        import config_provider
+        import secrets_dpapi
+
+        clock = _FakeClock()
+        backend = _FakeBackend()
+        walker = _MockRawViewWalker()
+        backend.raw_view_walker = walker
+        backend.processes = [be.ProcessInfo(pid=800, exe="boss-zhipin.exe")]
+        backend.windows = [
+            be.WindowInfo(
+                hwnd=0x5200,
+                pid=800,
+                class_name="Chrome_WidgetWin_0",
+                title="BOSS直聘",
+                is_visible=True,
+                width=1920,
+                height=1040,
+                is_on_primary_monitor=True,
+                monitor_device=r"\\.\DISPLAY1",
+            )
+        ]
+
+        job_list_el = _MockUiaNode(
+            be.CT_DOCUMENT,
+            children=[
+                _MockUiaNode(
+                    be.CT_LIST_ITEM,
+                    children=[
+                        _MockUiaNode(be.CT_TEXT, name="CNC操作员"),
+                        _MockUiaNode(be.CT_TEXT, name="示例工厂"),
+                        _MockUiaNode(be.CT_TEXT, name="苏州"),
+                        _MockUiaNode(be.CT_TEXT, name="7-9K"),
+                        _MockUiaNode(be.CT_TEXT, name="开放中"),
+                    ],
+                ),
+            ],
+        )
+
+        # Case 1: Already on job/list document -> exercises discover_documents(win.hwnd, timeout_s=0.35)
+        backend.docs_by_hwnd[0x5200] = [
+            be.DocumentInfo(
+                runtime_id=(42, 1),
+                url="https://www.zhipin.com/web/client/job/list",
+                source_hwnd=0x5200,
+                element=job_list_el,
+            )
+        ]
+        adapter = be.BossElectronAdapter(
+            backend=backend,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+        )
+        res = adapter.fetch_published_jobs(allow_navigation=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["source"], "job_management")
+        self.assertEqual(res["total_count"], 1)
+        self.assertEqual(res["jobs"][0]["title"], "CNC操作员")
+
+        # Case 2: Start on Recommend page and click nav_jobs -> exercises BOTH discover_documents calls
+        # (initial timeout_s=0.35 AND navigation poll timeout_s=0.25) with real discover_documents().
+        switched_to_jobs = {"done": False}
+        restored_to_rec = {"done": False}
+
+        class _NavButtonNode(_MockUiaNode):
+            def __init__(self, label: str, on_invoke):
+                super().__init__(
+                    be.CT_HYPERLINK,
+                    name=label,
+                    bounds={"x": 10, "y": 100, "width": 60, "height": 32},
+                    legacy_action="press",
+                )
+                self._on_invoke = on_invoke
+
+            def GetCurrentPattern(self, pattern_id: int):
+                if pattern_id == be.PAT_LEGACY:
+                    cb = self._on_invoke
+
+                    class _Leg:
+                        CurrentDefaultAction = "press"
+
+                        def DoDefaultAction(self_inner):
+                            cb()
+
+                    return _Leg()
+                return super().GetCurrentPattern(pattern_id)
+
+        def _enter_jobs():
+            switched_to_jobs["done"] = True
+            backend.docs_by_hwnd[0x5200] = [
+                be.DocumentInfo(
+                    runtime_id=(42, 10),
+                    url="https://www.zhipin.com/web/client/job/list",
+                    source_hwnd=0x5200,
+                    element=job_list_el,
+                )
+            ]
+
+        def _restore_rec():
+            restored_to_rec["done"] = True
+
+        shell_el = _MockUiaNode(
+            be.CT_DOCUMENT,
+            children=[
+                _NavButtonNode("推荐牛人", _restore_rec),
+                _NavButtonNode("职位管理", _enter_jobs),
+            ],
+        )
+        backend.docs_by_hwnd[0x5200] = [
+            be.DocumentInfo(
+                runtime_id=(42, 2),
+                url="https://www.zhipin.com/web/client/recommend",
+                source_hwnd=0x5200,
+                element=shell_el,
+            )
+        ]
+
+        res_nav = adapter.fetch_published_jobs(allow_navigation=True, wait_seconds=1.0)
+        self.assertTrue(switched_to_jobs["done"])
+        self.assertTrue(restored_to_rec["done"])
+        self.assertTrue(res_nav["ok"])
+        self.assertEqual(res_nav["source"], "job_management")
+        self.assertEqual(res_nav["total_count"], 1)
+
+        # Case 3: SidecarServer end-to-end with real BossElectronAdapter (self_check + boss.fetch_published_jobs)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            configs = root / "configs"
+            configs.mkdir(parents=True)
+            state_dir = root / "state"
+            state_dir.mkdir(parents=True)
+
+            class _MemCipher:
+                def protect(self, data: bytes) -> bytes:
+                    return data
+
+                def unprotect(self, data: bytes) -> bytes:
+                    return data
+
+            provider = config_provider.LocalDesktopConfigProvider(
+                configs_root=configs,
+                secrets_store=secrets_dpapi.SecretsStore(
+                    state_dir / "secrets.dpapi",
+                    cipher=_MemCipher(),
+                ),
+            )
+            srv = server.SidecarServer(
+                bearer_token=protocol.generate_bearer_token(),
+                provider=provider,
+                boss_adapter=adapter,
+                db_path=state_dir / "ledger.db",
+                reply_db_path=state_dir / "reply.db",
+            )
+            rpc_jobs = srv.dispatch("boss.fetch_published_jobs", {"allow_navigation": True})
+            self.assertTrue(rpc_jobs["ok"])
+            self.assertEqual(rpc_jobs["total_count"], 1)
+
+            rpc_sc = srv.dispatch(
+                "system.self_check",
+                {
+                    "include_screenshot": False,
+                    "fetch_jobs": True,
+                    "verify_display_switch": False,
+                    "check_updates": False,
+                },
+            )
+            self.assertEqual(rpc_sc["state"], "workbench_ready")
+            self.assertEqual(len(rpc_sc["published_jobs"]), 1)
+
+            # Case 4: BOSS exe discovery via BOSS_ZHIPIN_EXE and search directory fallback
+            fake_install = root / "BOSS直聘" / "boss-zhipin"
+            fake_install.mkdir(parents=True)
+            fake_exe = fake_install / "boss-zhipin.exe"
+            fake_exe.write_bytes(b"stub")
+            with mock.patch.dict(os.environ, {"BOSS_ZHIPIN_EXE": str(fake_exe)}, clear=False):
+                resolved = adapter.resolve_exe_path(processes=[])
+                self.assertEqual(resolved, fake_exe)
+
 
 if __name__ == "__main__":
     unittest.main()

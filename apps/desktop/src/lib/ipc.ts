@@ -1878,6 +1878,15 @@ export const ipc = {
     };
   },
 
+  resizeStandaloneAuthWindow: async (logicalHeight: number, recenter = false): Promise<void> => {
+    if (isTauriRuntime()) {
+      await invoke<void>('resize_standalone_auth_window', {
+        logicalHeight: Math.round(logicalHeight),
+        recenter,
+      });
+    }
+  },
+
   startWindowDrag: async (): Promise<void> => {
     if (isTauriRuntime()) {
       await invoke<void>('start_window_drag');

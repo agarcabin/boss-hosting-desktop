@@ -122,6 +122,14 @@ fn set_input_focus_mode(state: State<'_, AppState>, enabled: bool) -> Result<(),
     state.dock.set_input_focus_mode(enabled)
 }
 
+/// Sync Windows taskbar visibility via Tauri's `set_skip_taskbar` (`ITaskbarList`).
+/// Standalone login window is always visible in the taskbar; docked companion sidebar skips it.
+pub fn sync_window_taskbar_visibility<R: Runtime>(app: &AppHandle<R>, show_in_taskbar: bool) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_skip_taskbar(!show_in_taskbar);
+    }
+}
+
 #[tauri::command]
 fn set_standalone_auth_mode(
     app: AppHandle,
@@ -129,8 +137,20 @@ fn set_standalone_auth_mode(
     enabled: bool,
 ) -> Result<BossWindowEvent, String> {
     let ev = state.dock.set_standalone_auth_mode(enabled)?;
+    sync_window_taskbar_visibility(&app, enabled);
     let _ = app.emit("event.boss_window", &ev);
     Ok(ev)
+}
+
+#[tauri::command]
+fn resize_standalone_auth_window(
+    state: State<'_, AppState>,
+    logical_height: u32,
+    recenter: Option<bool>,
+) -> Result<(), String> {
+    state
+        .dock
+        .resize_standalone_auth_window(logical_height, recenter.unwrap_or(false))
 }
 
 #[tauri::command]
@@ -143,7 +163,10 @@ fn start_window_drag(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn minimize_window(app: AppHandle) -> Result<(), String> {
+fn minimize_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if state.dock.is_standalone_auth() {
+        sync_window_taskbar_visibility(&app, true);
+    }
     if let Some(win) = app.get_webview_window("main") {
         win.minimize()
             .map_err(|e| format!("窗口最小化失败：{e}"))?;
@@ -329,6 +352,7 @@ pub fn run() {
             dock_pointer_leave,
             set_input_focus_mode,
             set_standalone_auth_mode,
+            resize_standalone_auth_window,
             start_window_drag,
             minimize_window,
             get_dock_status,
@@ -347,6 +371,7 @@ pub fn run() {
 
             #[cfg(windows)]
             if let Some(main_win) = app.get_webview_window("main") {
+                let _ = main_win.set_skip_taskbar(false);
                 if let Ok(hwnd) = main_win.hwnd() {
                     #[allow(clippy::unnecessary_cast)]
                     let raw_hwnd = hwnd.0 as isize;

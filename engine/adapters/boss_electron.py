@@ -49,7 +49,17 @@ BOSS_DAEMON_EXE = "boss-zhipin-daemon.exe"
 BOSS_PROCESS_NAMES = frozenset({BOSS_MAIN_EXE, BOSS_DAEMON_EXE})
 DEFAULT_BOSS_EXE_CANDIDATES = (
     Path(r"C:\APP\BOSS直聘\boss-zhipin\boss-zhipin.exe"),
+    Path(r"C:\APP\BOSS直聘\boss-zhipin.exe"),
+    Path(r"D:\APP\BOSS直聘\boss-zhipin\boss-zhipin.exe"),
     Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "boss-zhipin" / "boss-zhipin.exe",
+    Path(os.environ.get("ProgramFiles", "")) / "BOSS直聘" / "boss-zhipin" / "boss-zhipin.exe",
+    Path(os.environ.get("ProgramFiles(x86)", "")) / "BOSS直聘" / "boss-zhipin" / "boss-zhipin.exe",
+)
+DEFAULT_BOSS_SEARCH_DIRS = (
+    Path(r"C:\APP\BOSS直聘\boss-zhipin"),
+    Path(r"C:\APP\BOSS直聘"),
+    Path(r"D:\APP\BOSS直聘\boss-zhipin"),
+    Path(r"D:\APP\BOSS直聘"),
 )
 
 ALLOWED_WINDOW_CLASSES = frozenset({"Chrome_WidgetWin_0", "Chrome_WidgetWin_1"})
@@ -2672,10 +2682,11 @@ class Win32BossBackend:
         }
 
     def launch_exe(self, exe_path: Path) -> None:
-        if not Path(exe_path).is_file():
-            raise FileNotFoundError(f"boss_exe_not_found:{exe_path}")
+        exe = Path(exe_path)
+        if not exe.is_file():
+            raise FileNotFoundError(f"boss_exe_not_found:{exe}")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.Popen([str(exe_path)], creationflags=flags)
+        subprocess.Popen([str(exe)], cwd=str(exe.parent), creationflags=flags)
 
     def capture_print_window_bgra(
         self,
@@ -2790,6 +2801,11 @@ class BossElectronAdapter:
     def resolve_exe_path(self, processes: list[ProcessInfo] | None = None) -> Path | None:
         if self._explicit_exe and self._explicit_exe.is_file():
             return self._explicit_exe
+        env_exe = os.environ.get("BOSS_ZHIPIN_EXE", "").strip()
+        if env_exe:
+            env_path = Path(env_exe)
+            if env_path.is_file():
+                return env_path
         procs = processes if processes is not None else self.backend.list_boss_processes()
         for proc in procs:
             if proc.exe.lower() == BOSS_MAIN_EXE and proc.path:
@@ -2802,6 +2818,19 @@ class BossElectronAdapter:
         for candidate in DEFAULT_BOSS_EXE_CANDIDATES:
             if str(candidate) and candidate.is_file():
                 return candidate
+        for search_dir in DEFAULT_BOSS_SEARCH_DIRS:
+            if not search_dir.is_dir():
+                continue
+            try:
+                for entry in search_dir.iterdir():
+                    if entry.is_file() and entry.name.lower() == BOSS_MAIN_EXE:
+                        return entry
+                    if entry.is_dir():
+                        nested = entry / BOSS_MAIN_EXE
+                        if nested.is_file():
+                            return nested
+            except OSError:
+                continue
         return self._explicit_exe
 
     @staticmethod
@@ -3485,7 +3514,7 @@ class BossElectronAdapter:
         win = getattr(self, "bound_window", None)
         backend = getattr(self, "backend", None)
         docs = (
-            self.discover_documents(win.hwnd, ax_timeout_s=0.35)
+            self.discover_documents(win.hwnd, timeout_s=0.35)
             if (win is not None and backend is not None)
             else []
         )
@@ -3520,10 +3549,10 @@ class BossElectronAdapter:
             if _is_live_element(nav_jobs):
                 try:
                     self.dispatch_action(nav_jobs)
-                    deadline = time.monotonic() + max(0.3, float(wait_seconds))
-                    while time.monotonic() < deadline:
-                        time.sleep(0.25)
-                        nav_docs = self.discover_documents(win.hwnd, ax_timeout_s=0.25)
+                    deadline = self._monotonic() + max(0.3, float(wait_seconds))
+                    while self._monotonic() < deadline:
+                        self._sleep(0.25)
+                        nav_docs = self.discover_documents(win.hwnd, timeout_s=0.25)
                         for doc in nav_docs:
                             if doc.element is not None and (
                                 BOSS_JOB_LIST_URL_RE.match(doc.url) or "/job/list" in doc.url.lower()
@@ -3569,7 +3598,7 @@ class BossElectronAdapter:
                     if _is_live_element(selector_el):
                         try:
                             self.dispatch_action(selector_el)
-                            time.sleep(0.3)
+                            self._sleep(0.3)
                             found = extract_published_jobs_from_document(
                                 rec_doc.element, walker=walker, doc_url=rec_doc.url
                             )
