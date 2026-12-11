@@ -466,6 +466,9 @@ class ElectronGreetingLoop:
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._wake_event = threading.Event()
+        self._config_lock = threading.RLock()
+        self._active_mapping_context: dict[str, Any] | None = None
+        self._active_wordbook_meta: dict[str, Any] | None = None
         self._run_id: str = str(config.run_id or "")
         self._emitted_alert_codes: set[str] = set()
 
@@ -511,6 +514,47 @@ class ElectronGreetingLoop:
     def request_stop(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+
+    def hot_swap_profile(
+        self,
+        profile_path: Path | str,
+        *,
+        job_title: str = "",
+        mapping: dict[str, Any] | None = None,
+        wordbook_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically hot-reload wordbook rules & cloud mapping context during an active run."""
+        resolved = Path(profile_path).resolve()
+        new_rules = self._load_job_rules(resolved)
+        new_job_cfg = dict(new_rules.get("hr_job_config") or {})
+        new_position = str(job_title or new_job_cfg.get("position") or resolved.stem)
+        new_namespace = str(new_rules.get("namespace") or new_position)
+        with self._config_lock:
+            self.profile_path = resolved
+            self.config.profile_path = resolved
+            self.rules = new_rules
+            self.job_cfg = new_job_cfg
+            self.position = new_position
+            self.namespace = new_namespace
+            if mapping is not None:
+                self._active_mapping_context = dict(mapping)
+            if wordbook_meta is not None:
+                self._active_wordbook_meta = dict(wordbook_meta)
+        self._emit_log(
+            "info",
+            f"已实时热切换岗位词库与云端映射：{new_position}",
+            profile=str(resolved),
+            job_id=(mapping or {}).get("job_id"),
+            company_id=(mapping or {}).get("company_id"),
+        )
+        return {
+            "ok": True,
+            "profile_path": str(resolved),
+            "position": new_position,
+            "namespace": new_namespace,
+            "mapping": dict(self._active_mapping_context) if self._active_mapping_context else None,
+            "wordbook_meta": dict(self._active_wordbook_meta) if self._active_wordbook_meta else None,
+        }
 
     # ------------------------------------------------------------------ Events & Logging
 

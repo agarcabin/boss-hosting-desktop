@@ -37,6 +37,7 @@ export interface BossWindowEvent {
   is_pinned?: boolean;
   is_fullscreen_embedded?: boolean;
   dock_side?: DockSide;
+  standalone_auth?: boolean;
 }
 
 export interface HostInfo {
@@ -75,6 +76,65 @@ export interface SelfCheckItem {
   label: string;
   status: 'pass' | 'ok' | 'warn' | 'fail';
   detail: string;
+  action?: string;
+}
+
+export interface BossPublishedJob {
+  key: string;
+  title: string;
+  raw_title?: string;
+  company?: string;
+  city?: string;
+  salary?: string;
+  experience?: string;
+  is_collective?: boolean;
+  status: 'active' | 'inactive' | 'unknown';
+  status_label: string;
+  summary?: string;
+  source?: string;
+}
+
+export interface BossPublishedJobsResult {
+  ok: boolean;
+  code: string;
+  message: string;
+  action_hint?: string;
+  source: string;
+  account_label: string;
+  jobs: BossPublishedJob[];
+  total_count: number;
+  active_count: number;
+  closed_count: number;
+  fetched_at: string;
+}
+
+export interface DisplaySwitchVerifyResult {
+  ok: boolean;
+  verified: boolean;
+  code: string;
+  message: string;
+  hwnd?: number;
+  secondary_device?: string;
+  monitor_count: number;
+  secondary_display_available: boolean;
+  returned_to_primary?: boolean;
+}
+
+export interface VirtualDisplayInstallResult {
+  ok: boolean;
+  state?: string;
+  code?: string;
+  message: string;
+  device?: string;
+  mode?: string;
+  driver_installed?: boolean;
+  driver_installed_now?: boolean;
+  virtual_display_active?: boolean;
+  monitors?: DisplayMonitorInfo[];
+  monitor_count?: number;
+  secondary_display_available?: boolean;
+  secondary_switch_verified?: boolean;
+  switch_verification?: DisplaySwitchVerifyResult;
 }
 
 export interface SelfCheckResult {
@@ -84,8 +144,15 @@ export interface SelfCheckResult {
   monitors?: DisplayMonitorInfo[];
   monitor_count?: number;
   secondary_display_available?: boolean;
+  secondary_switch_verified?: boolean;
+  secondary_display_ready?: boolean;
+  secondary_switch_error?: string;
+  vdd_driver_installed?: boolean;
+  virtual_display_active?: boolean;
   display_target?: 'primary' | 'secondary';
   on_secondary_display?: boolean;
+  published_jobs?: BossPublishedJob[];
+  published_jobs_meta?: Omit<BossPublishedJobsResult, 'jobs'>;
 }
 
 export interface LlmConfig {
@@ -352,6 +419,15 @@ export interface PlatformRagProfile {
   source: string;
 }
 
+export interface PlatformLoginPrefs {
+  remember_password: boolean;
+  auto_login: boolean;
+  auto_launch_boss: boolean;
+  saved_username: string;
+  has_saved_password: boolean;
+  auto_login_paused: boolean;
+}
+
 export interface DailyMappingResult {
   id: number;
   mapping_date: string;
@@ -363,6 +439,8 @@ export interface DailyMappingResult {
   wordbook_id: number | null;
   reply_enabled: boolean;
   effective_wordbook?: EffectiveWordbookInfo | null;
+  hot_reloaded?: boolean;
+  daily_mappings?: DailyMappingResult[];
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -383,18 +461,39 @@ export interface PlatformStatusResult {
   rag_profile?: PlatformRagProfile | null;
   cloud_rag_ready?: boolean;
   active_mapping: DailyMappingResult | null;
+  daily_mappings?: DailyMappingResult[];
   active_wordbook?: EffectiveWordbookInfo | null;
   pending_queue_size: number;
+  login_prefs?: PlatformLoginPrefs;
   message?: string;
   matched_ai_engine?: PlatformAiProfile | null;
   refresh_error?: string;
   refreshed?: boolean;
 }
 
+export interface PlatformAutoLoginResult extends PlatformStatusResult {
+  auto_logged_in: boolean;
+  skipped?: boolean;
+  reason?: string;
+}
+
+export interface PlatformDailyMappingsResult {
+  ok: boolean;
+  source: string;
+  mapping_date: string;
+  count: number;
+  items: DailyMappingResult[];
+  active_mapping: DailyMappingResult | null;
+}
+
 export interface PlatformLoginPayload {
   base_url?: string;
   username: string;
   password: string;
+  remember_password?: boolean;
+  auto_login?: boolean;
+  auto_launch_boss?: boolean;
+  use_saved_password?: boolean;
 }
 
 export interface PlatformRegisterPayload {
@@ -403,6 +502,9 @@ export interface PlatformRegisterPayload {
   display_name?: string;
   username: string;
   password: string;
+  remember_password?: boolean;
+  auto_login?: boolean;
+  auto_launch_boss?: boolean;
 }
 
 export interface PlatformRuntimeAiResult extends PlatformAiProfile {

@@ -531,6 +531,122 @@ def after_return(db, run_id, hwnd, native=None):
         return dict(state="kept", mode=_session.mode)
 
 
+def describe_error(code: str) -> str:
+    """Translate Parsec VDD / virtual display error codes to clear Chinese operator guidance."""
+    raw = str(code or "").strip()
+    base = raw.split(":", 1)[0]
+    mapping = {
+        "virtual_display_driver_missing": "尚未安装 Parsec VDD 虚拟副屏驱动，请点击安装并允许 UAC 管理员授权",
+        "virtual_display_driver_unavailable": "虚拟副屏驱动已安装但设备暂未就绪，请稍候重试或重启电脑后复检",
+        "virtual_display_driver_inaccessible": "无法打开虚拟副屏驱动句柄，请检查驱动状态或重新安装",
+        "virtual_display_driver_download_failed": "虚拟副屏驱动安装包下载失败，请检查网络连接或手动放入离线安装包",
+        "virtual_display_driver_checksum_mismatch": "虚拟副屏安装包 SHA-256 校验失败，已拒绝安装以保障安全",
+        "virtual_display_driver_signature_invalid": "虚拟副屏安装包数字签名无效（非 Parsec Cloud 签名），已拒绝安装",
+        "virtual_display_driver_signature_check_failed": "无法完成虚拟副屏安装包数字签名校验，请检查 PowerShell 环境",
+        "virtual_display_driver_install_cancelled": "已取消 UAC 管理员授权，未完成虚拟副屏驱动安装，请重新点击并允许安装",
+        "virtual_display_driver_not_ready": "驱动安装已执行但设备仍未就绪，请等待数秒后再次点击复检",
+        "virtual_display_monitor_not_detected": "已请求添加虚拟副屏但 Windows 未点亮扩展屏，请检查显示设置是否为「扩展」模式",
+        "virtual_display_primary_changed": "创建虚拟副屏后主屏发生变更，已自动回滚保护桌面布局",
+        "virtual_display_not_right_of_primary": "虚拟副屏未扩展在主屏右侧，已自动回滚，请在系统显示设置中设为扩展屏",
+        "virtual_display_ioctl_failed": "虚拟副屏驱动 IOCTL 通信失败，请尝试重新安装驱动",
+        "virtual_display_primary_not_unique": "无法确定唯一主显示器，请检查 Windows 显示设置",
+        "virtual_display_windows_only": "虚拟副屏仅支持 Windows 系统",
+    }
+    return mapping.get(base, f"虚拟副屏安装或启用失败（{raw or 'unknown_error'}）")
+
+
+def is_virtual_active() -> bool:
+    """Return True if an active virtual display session managed by this process is running."""
+    with _session_lock:
+        return bool(_session is not None and _session.index is not None and not _session.stop.is_set())
+
+
+def install_and_activate_virtual_display(
+    *,
+    db=None,
+    hwnd: int = 0,
+    native=None,
+    keep_persistent: bool = True,
+) -> dict:
+    """Install Parsec VDD driver if missing and activate a verified right-side virtual secondary display.
+
+    Designed for Boss Hosting Desktop self-check & one-click setup:
+    - Physical secondary monitor always wins (no virtual screen created when >= 2 physical monitors exist).
+    - Reuses the exact verified Parsec VDD 0.41 installer (SHA-256 + Authenticode Parsec Cloud + UAC /S).
+    - Keeps the virtual screen alive with 50ms IOCTL heartbeat in persistent mode until shutdown.
+    """
+    global _session
+    if os.name != "nt" and native is None:
+        raise VirtualDisplayError("virtual_display_windows_only")
+
+    native = native or __import__("display_switch").NativeDisplays()
+    monitors = native.monitors()
+    if len(physical_monitors(monitors)) >= 2:
+        return {
+            "ok": True,
+            "state": "physical",
+            "virtual_display_active": False,
+            "driver_installed": bool(driver_status().get("installed")),
+            "monitor_count": len(monitors),
+            "message": "已检测到真实物理副屏，无需安装虚拟副屏",
+        }
+
+    with _session_lock:
+        if _session is not None and (_session.index is None or _session.stop.is_set()):
+            _session = None
+
+        driver_before = driver_status()
+        installed_now = False
+        if not driver_before.get("installed"):
+            driver_after = _ensure_driver()
+            installed_now = bool(driver_after.get("installed"))
+        else:
+            driver_after = driver_before
+
+        if _session is None:
+            _session = _Session(native, hwnd)
+
+        if keep_persistent:
+            _session.mode = "persistent"
+        elif db is not None:
+            stored = _stored_startup(db)
+            if stored is not None:
+                _session.startup_ms = stored
+                _session.mode = _mode_for(stored)
+        _session.touch()
+        started = _session.start()
+        if db is not None and started.get("startup_ms") is not None:
+            try:
+                _remember_startup(db, float(started["startup_ms"]))
+            except Exception:
+                pass
+        if keep_persistent:
+            _session.mode = "persistent"
+        current_monitors = native.monitors()
+        monitor_info = started.get("monitor") or next(
+            (item for item in current_monitors if item["device"] == _session.device),
+            None,
+        )
+        return {
+            "ok": True,
+            "state": started.get("state", "started"),
+            "device": _session.device,
+            "mode": _session.mode,
+            "startup_ms": started.get("startup_ms"),
+            "driver_installed": bool(driver_after.get("installed", True)),
+            "driver_installed_now": installed_now,
+            "driver_version": driver_after.get("version"),
+            "virtual_display_active": True,
+            "monitor": monitor_info,
+            "monitor_count": len(current_monitors),
+            "message": (
+                "已安装 Parsec VDD 驱动并启用虚拟副屏"
+                if installed_now
+                else "已启用虚拟副屏"
+            ),
+        }
+
+
 def release_all():
     global _session
     with _session_lock:

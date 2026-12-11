@@ -12,6 +12,8 @@ import {
 import type {
   ActiveAlert,
   AppConfigResult,
+  BossPublishedJob,
+  BossPublishedJobsResult,
   BossWindowEvent,
   DailyMappingResult,
   DockMode,
@@ -138,8 +140,14 @@ export function App(): React.JSX.Element {
     DEFAULT_PLATFORM_STATUS,
   );
   const [platformHydrated, setPlatformHydrated] = useState<boolean>(false);
+  const [autoLoggingIn, setAutoLoggingIn] = useState<boolean>(false);
   const [showAuthGateOverride, setShowAuthGateOverride] = useState<boolean>(false);
   const [selectorCatalog, setSelectorCatalog] = useState<SelectorCatalogResult | null>(null);
+  const [publishedJobs, setPublishedJobs] = useState<BossPublishedJob[]>([]);
+  const [publishedJobsMeta, setPublishedJobsMeta] = useState<Omit<
+    BossPublishedJobsResult,
+    'jobs'
+  > | null>(null);
   const [runStatus, setRunStatus] = useState<RunStatusResult>(DEFAULT_RUN_STATUS);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string>('');
@@ -152,6 +160,7 @@ export function App(): React.JSX.Element {
   const [resumeRejectedMessage, setResumeRejectedMessage] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
   const leaveCollapseTimerRef = useRef<number | null>(null);
+  const lastStandaloneSyncRef = useRef<boolean | null>(null);
 
   const clearLeaveCollapseTimer = useCallback(() => {
     if (leaveCollapseTimerRef.current !== null) {
@@ -169,6 +178,28 @@ export function App(): React.JSX.Element {
       setToast((prev) => (prev && prev.id === id ? null : prev));
     }, 4200);
   }, []);
+
+  /** Launch or wake BOSS Electron if it isn't currently visible so companion sidebar docks smoothly. */
+  const ensureBossLaunchedAfterLogin = useCallback(async () => {
+    try {
+      const dock = await ipc.getDockStatus();
+      if (dock.boss_running && dock.boss_visible) {
+        return;
+      }
+      await ipc.wakeBossClient();
+      try {
+        await ipc.systemWakeBoss();
+      } catch {
+        // Ignore transient sidecar errors while BOSS Electron warms up.
+      }
+      notify('已自动启动 BOSS 客户端，窗口出现后将自动平滑磁吸', 'info');
+    } catch (err) {
+      notify(
+        `自动打开 BOSS 未成功：${err instanceof Error ? err.message : String(err)}`,
+        'warn',
+      );
+    }
+  }, [notify]);
 
   // Hydrate initial state from Tauri host + Python sidecar RPC.
   useEffect(() => {
@@ -213,10 +244,39 @@ export function App(): React.JSX.Element {
       if (!active) return;
       if (cfgRes.status === 'fulfilled') setConfig(cfgRes.value);
       if (platRes.status === 'fulfilled') {
-        setPlatformStatus(platRes.value);
+        let resolvedPlat = platRes.value;
+        const lp = resolvedPlat.login_prefs;
+        const shouldTryAutoLogin = Boolean(
+          !resolvedPlat.authenticated &&
+            !resolvedPlat.offline_mode &&
+            lp?.auto_login &&
+            lp?.has_saved_password &&
+            !lp?.auto_login_paused,
+        );
+
+        if (shouldTryAutoLogin) {
+          setAutoLoggingIn(true);
+          try {
+            const autoRes = await ipc.platformAutoLogin();
+            if (!active) return;
+            if (autoRes.auto_logged_in && autoRes.authenticated) {
+              resolvedPlat = autoRes;
+              const autoGuest = Boolean(autoRes.is_guest || autoRes.user?.role === 'guest');
+              if (!autoGuest && (autoRes.login_prefs?.auto_launch_boss ?? true)) {
+                void ensureBossLaunchedAfterLogin();
+              }
+            }
+          } catch {
+            // Silent auto-login failed -> fall through cleanly to centered login window.
+          } finally {
+            if (active) setAutoLoggingIn(false);
+          }
+        }
+
+        setPlatformStatus(resolvedPlat);
         const hydratedGuest =
-          platRes.value.is_guest || platRes.value.user?.role === 'guest';
-        if (platRes.value.authenticated && !hydratedGuest) {
+          resolvedPlat.is_guest || resolvedPlat.user?.role === 'guest';
+        if (resolvedPlat.authenticated && !hydratedGuest) {
           void ipc
             .platformSelectorCatalog()
             .then((cat) => {
@@ -224,6 +284,20 @@ export function App(): React.JSX.Element {
             })
             .catch(() => {
               // Keep UI responsive even if catalog fetch fails transiently.
+            });
+          void ipc
+            .platformDailyMappings()
+            .then((dm) => {
+              if (active && dm.items.length > 0) {
+                setPlatformStatus((prev) => ({
+                  ...prev,
+                  daily_mappings: dm.items,
+                  active_mapping: dm.active_mapping ?? prev.active_mapping,
+                }));
+              }
+            })
+            .catch(() => {
+              // Ignore transient mapping sync errors on bootstrap.
             });
         }
       }
@@ -498,7 +572,7 @@ export function App(): React.JSX.Element {
   }, []);
 
   const handlePlatformAuthenticated = useCallback(
-    (next: PlatformStatusResult) => {
+    (next: PlatformStatusResult, options?: { autoLaunchBoss: boolean }) => {
       setPlatformStatus(next);
       const guestFlag = Boolean(next.is_guest || next.user?.role === 'guest');
       setShowAuthGateOverride(false);
@@ -510,9 +584,26 @@ export function App(): React.JSX.Element {
           .catch(() => {
             // User can retry from selector card.
           });
+        void ipc
+          .platformDailyMappings()
+          .then((dm) => {
+            if (dm.items.length > 0) {
+              setPlatformStatus((prev) => ({
+                ...prev,
+                daily_mappings: dm.items,
+                active_mapping: dm.active_mapping ?? prev.active_mapping,
+              }));
+            }
+          })
+          .catch(() => {});
+        const shouldLaunchBoss =
+          options?.autoLaunchBoss ?? next.login_prefs?.auto_launch_boss ?? true;
+        if (shouldLaunchBoss) {
+          void ensureBossLaunchedAfterLogin();
+        }
       }
     },
-    [refreshConfigSnapshot],
+    [ensureBossLaunchedAfterLogin, refreshConfigSnapshot],
   );
 
   const handlePlatformOffline = useCallback(
@@ -546,11 +637,22 @@ export function App(): React.JSX.Element {
   }, [notify, refreshConfigSnapshot]);
 
   const handleMappingConfirmed = useCallback((mapping: DailyMappingResult) => {
-    setPlatformStatus((prev) => ({
-      ...prev,
-      active_mapping: mapping,
-      active_wordbook: mapping.effective_wordbook ?? prev.active_wordbook ?? null,
-    }));
+    setPlatformStatus((prev) => {
+      const nextDaily = Array.isArray(mapping.daily_mappings)
+        ? mapping.daily_mappings
+        : [
+            ...(prev.daily_mappings ?? []).filter(
+              (m) => m.boss_published_title !== mapping.boss_published_title,
+            ),
+            mapping,
+          ];
+      return {
+        ...prev,
+        active_mapping: mapping,
+        daily_mappings: nextDaily,
+        active_wordbook: mapping.effective_wordbook ?? prev.active_wordbook ?? null,
+      };
+    });
   }, []);
 
   const handleRefreshEffectiveWordbook = useCallback(async () => {
@@ -588,9 +690,34 @@ export function App(): React.JSX.Element {
     Boolean(platformStatus.cloud_rag_ready);
   const shouldShowAuthGate =
     platformHydrated &&
+    !autoLoggingIn &&
     ((!platformStatus.authenticated && !platformStatus.offline_mode) ||
       isGuestOnline ||
       showAuthGateOverride);
+
+  // Sync Tauri window geometry between centered standalone login window and docked BOSS sidebar.
+  useEffect(() => {
+    if (!platformHydrated || autoLoggingIn) return;
+    if (lastStandaloneSyncRef.current === shouldShowAuthGate) return;
+    lastStandaloneSyncRef.current = shouldShowAuthGate;
+    void ipc
+      .setStandaloneAuthMode(shouldShowAuthGate)
+      .then((ev) => setBossWindow(ev))
+      .catch(() => {
+        // Ignore transient host errors in browser preview.
+      });
+  }, [platformHydrated, autoLoggingIn, shouldShowAuthGate]);
+
+  const handlePublishedJobsChange = useCallback(
+    (
+      nextJobs: BossPublishedJob[],
+      nextMeta: Omit<BossPublishedJobsResult, 'jobs'> | null,
+    ) => {
+      setPublishedJobs(nextJobs);
+      setPublishedJobsMeta(nextMeta);
+    },
+    [],
+  );
 
   const healthLevel: HealthLevel = useMemo(() => {
     if (
@@ -611,9 +738,44 @@ export function App(): React.JSX.Element {
     return 'ok';
   }, [activeAlert, effectiveConfigured, runStatus.phase, bossWindow.attached]);
 
-  const isStrip = bossWindow.mode === 'docked_strip';
+  const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
   const isLeftExternal = bossWindow.dock_side === 'left_external';
+
+  if (autoLoggingIn) {
+    return (
+      <div className="shell-root shell-root--auth">
+        <div className="auth-splash" role="status" aria-live="polite">
+          <div className="auth-splash__spinner" />
+          <div className="auth-splash__title">正在安全自动登录...</div>
+          <div className="auth-splash__sub">正在校验 DPAPI 加密凭据并同步云端引擎</div>
+        </div>
+      </div>
+    );
+  }
+
+  // Requirement 6: Unauthenticated startup displays a centered standalone login window
+  // (no BOSS side-docking and no 4-tab main workspace bar until logged in).
+  if (shouldShowAuthGate) {
+    return (
+      <div className="shell-root shell-root--auth">
+        <PlatformAuthGate
+          standalone
+          status={platformStatus}
+          onAuthenticated={handlePlatformAuthenticated}
+          onEnterOffline={handlePlatformOffline}
+          onRefreshPermissions={handleRefreshPlatformPermissions}
+          onLogout={() => void handlePlatformLogout()}
+          onNotify={notify}
+        />
+        {toast && (
+          <div className={`toast toast--${toast.level}`} role="status" aria-live="polite">
+            {toast.text}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   if (isStrip) {
     return (
@@ -734,88 +896,78 @@ export function App(): React.JSX.Element {
 
       {/* Main Scrollable Content */}
       <main className="drawer-body">
-        {shouldShowAuthGate ? (
-          <PlatformAuthGate
-            status={platformStatus}
-            onAuthenticated={handlePlatformAuthenticated}
-            onEnterOffline={handlePlatformOffline}
+        <PlatformStatusBar
+          status={platformStatus}
+          onOpenAuthGate={() => setShowAuthGateOverride(true)}
+          onRefreshPermissions={handleRefreshPlatformPermissions}
+          onLogout={() => void handlePlatformLogout()}
+        />
+
+        {!effectiveConfigured && activeTab !== 'settings' && (
+          <OnboardingBanner onGoToSettings={() => setActiveTab('settings')} />
+        )}
+
+        {activeTab === 'hosting' && (
+          <HostingTab
+            bossWindow={bossWindow}
+            runStatus={runStatus}
+            jobs={jobs}
+            logs={logs}
+            selectedJobId={selectedJobId}
+            platformStatus={platformStatus}
+            selectorCatalog={selectorCatalog}
+            publishedJobs={publishedJobs}
+            publishedJobsMeta={publishedJobsMeta}
+            onPublishedJobsChange={handlePublishedJobsChange}
+            onSelectJobId={setSelectedJobId}
+            onRunStatusChange={setRunStatus}
+            onRefreshSelectorCatalog={refreshSelectorCatalog}
+            onRefreshEffectiveWordbook={handleRefreshEffectiveWordbook}
             onRefreshPermissions={handleRefreshPlatformPermissions}
-            onLogout={() => void handlePlatformLogout()}
+            onMappingConfirmed={handleMappingConfirmed}
+            onOpenAuthGate={() => setShowAuthGateOverride(true)}
             onNotify={notify}
           />
-        ) : (
-          <>
-            <PlatformStatusBar
-              status={platformStatus}
-              onOpenAuthGate={() => setShowAuthGateOverride(true)}
-              onRefreshPermissions={handleRefreshPlatformPermissions}
-              onLogout={() => void handlePlatformLogout()}
-            />
+        )}
 
-            {!effectiveConfigured && activeTab !== 'settings' && (
-              <OnboardingBanner onGoToSettings={() => setActiveTab('settings')} />
-            )}
+        {activeTab === 'reply' && (
+          <ReplyTab
+            mappings={mappings}
+            jobs={jobs}
+            replyQueue={replyQueue}
+            takeovers={takeovers}
+            onMappingsChange={setMappings}
+            onNotify={notify}
+          />
+        )}
 
-            {activeTab === 'hosting' && (
-              <HostingTab
-                bossWindow={bossWindow}
-                runStatus={runStatus}
-                jobs={jobs}
-                logs={logs}
-                selectedJobId={selectedJobId}
-                platformStatus={platformStatus}
-                selectorCatalog={selectorCatalog}
-                onSelectJobId={setSelectedJobId}
-                onRunStatusChange={setRunStatus}
-                onRefreshSelectorCatalog={refreshSelectorCatalog}
-                onRefreshEffectiveWordbook={handleRefreshEffectiveWordbook}
-                onRefreshPermissions={handleRefreshPlatformPermissions}
-                onMappingConfirmed={handleMappingConfirmed}
-                onOpenAuthGate={() => setShowAuthGateOverride(true)}
-                onNotify={notify}
-              />
-            )}
+        {activeTab === 'jobs' && (
+          <JobsTab
+            jobs={jobs}
+            selectedJobId={selectedJobId}
+            platformStatus={platformStatus}
+            selectorCatalog={selectorCatalog}
+            onSelectJobId={setSelectedJobId}
+            onJobUpdated={(updated) =>
+              setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)))
+            }
+            onRefreshSelectorCatalog={refreshSelectorCatalog}
+            onMappingConfirmed={handleMappingConfirmed}
+            onOpenAuthGate={() => setShowAuthGateOverride(true)}
+            onNotify={notify}
+          />
+        )}
 
-            {activeTab === 'reply' && (
-              <ReplyTab
-                mappings={mappings}
-                jobs={jobs}
-                replyQueue={replyQueue}
-                takeovers={takeovers}
-                onMappingsChange={setMappings}
-                onNotify={notify}
-              />
-            )}
-
-            {activeTab === 'jobs' && (
-              <JobsTab
-                jobs={jobs}
-                selectedJobId={selectedJobId}
-                platformStatus={platformStatus}
-                selectorCatalog={selectorCatalog}
-                onSelectJobId={setSelectedJobId}
-                onJobUpdated={(updated) =>
-                  setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)))
-                }
-                onRefreshSelectorCatalog={refreshSelectorCatalog}
-                onMappingConfirmed={handleMappingConfirmed}
-                onOpenAuthGate={() => setShowAuthGateOverride(true)}
-                onNotify={notify}
-              />
-            )}
-
-            {activeTab === 'settings' && (
-              <SettingsTab
-                config={config}
-                platformStatus={platformStatus}
-                hostInfo={hostInfo}
-                onConfigUpdated={setConfig}
-                onPlatformStatusUpdated={handlePlatformStatusUpdated}
-                onOpenAuthGate={() => setShowAuthGateOverride(true)}
-                onNotify={notify}
-              />
-            )}
-          </>
+        {activeTab === 'settings' && (
+          <SettingsTab
+            config={config}
+            platformStatus={platformStatus}
+            hostInfo={hostInfo}
+            onConfigUpdated={setConfig}
+            onPlatformStatusUpdated={handlePlatformStatusUpdated}
+            onOpenAuthGate={() => setShowAuthGateOverride(true)}
+            onNotify={notify}
+          />
         )}
       </main>
 

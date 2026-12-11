@@ -8,6 +8,8 @@ import {
   FolderOpen,
   Layers,
   Save,
+  Search,
+  X,
 } from 'lucide-react';
 import type {
   DailyMappingResult,
@@ -18,6 +20,7 @@ import type {
   SelectorCatalogResult,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
+import { filterPinyinItems } from '../lib/pinyin';
 import { FocusSafeInput } from './FocusSafeField';
 import { CloudJobSelectorCard } from './CloudJobSelectorCard';
 
@@ -57,6 +60,28 @@ export function JobsTab({
   const [draft, setDraft] = useState<JobSwitches | null>(activeJob?.switches ?? null);
   const [detail, setDetail] = useState<JobDetail | null>(null);
   const [saving, setSaving] = useState(false);
+  const [catalogSearch, setCatalogSearch] = useState('');
+
+  const filteredCloudCompanies = useMemo(() => {
+    const q = catalogSearch.trim();
+    if (!q) return cloudCompanies;
+    return cloudCompanies
+      .map((comp) => {
+        const compMatched =
+          filterPinyinItems([comp], q, (c) => c.company_name, (c) => [c.city, c.company_code])
+            .length > 0;
+        if (compMatched) return comp;
+        const matchedJobs = filterPinyinItems(
+          comp.jobs,
+          q,
+          (j) => j.title,
+          (j) => [j.job_code, j.work_location, j.wordbook?.title || ''],
+        );
+        if (matchedJobs.length === 0) return null;
+        return { ...comp, jobs: matchedJobs };
+      })
+      .filter((c): c is NonNullable<typeof c> => c !== null);
+  }, [cloudCompanies, catalogSearch]);
 
   const groupedByCompany = useMemo(() => {
     const map = new Map<string, JobSummary[]>();
@@ -150,13 +175,39 @@ export function JobsTab({
             </div>
           </div>
 
+          {cloudCompanies.length > 0 && (
+            <div className="catalog-search-bar">
+              <Search size={12} className="catalog-search-bar__icon" aria-hidden="true" />
+              <FocusSafeInput
+                type="text"
+                className="catalog-search-bar__input"
+                placeholder="筛选企业 / 岗位（支持中文 / 拼音 / 首字母）"
+                aria-label="搜索云端企业或岗位"
+                value={catalogSearch}
+                onChange={(e) => setCatalogSearch(e.target.value)}
+              />
+              {catalogSearch && (
+                <button
+                  type="button"
+                  className="catalog-search-bar__clear"
+                  aria-label="清空筛选"
+                  onClick={() => setCatalogSearch('')}
+                >
+                  <X size={11} />
+                </button>
+              )}
+            </div>
+          )}
+
           {cloudCompanies.length === 0 ? (
             <div className="empty-hint">
               云端暂无启用中的企业与岗位，请点击上方「刷新目录」同步或在 Web 管理台上线岗位。
             </div>
+          ) : filteredCloudCompanies.length === 0 ? (
+            <div className="empty-hint">未找到匹配「{catalogSearch}」的企业或岗位。</div>
           ) : (
             <div className="job-tree">
-              {cloudCompanies.map((company) => (
+              {filteredCloudCompanies.map((company) => (
                 <div key={company.company_id} className="tree-group">
                   <div className="tree-company">
                     <Building2 size={12} />

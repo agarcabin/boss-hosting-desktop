@@ -17,6 +17,7 @@ import type {
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
 import { FocusSafeInput } from './FocusSafeField';
+import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 
 export interface CloudJobSelection {
   company_id: number;
@@ -44,15 +45,15 @@ interface CloudJobSelectorCardProps {
 }
 
 /**
- * Unified cloud selector (Company -> Unified Job with wordbook version & RAG readiness)
- * + daily_job_mappings confirmation card shared by HostingTab and JobsTab.
+ * Unified cloud selector with Chinese + full-pinyin + initials searchable dropdowns
+ * and live mapping confirmation shared by HostingTab and JobsTab.
  */
 export function CloudJobSelectorCard({
   platformStatus,
   catalog,
   activeMapping,
   activeWordbook = null,
-  title = '云端托管岗位与映射',
+  title = '云端托管岗位快速切换',
   disabled = false,
   showWordbookSync = false,
   onRefreshCatalog,
@@ -70,7 +71,6 @@ export function CloudJobSelectorCard({
   const [busy, setBusy] = useState<'refresh' | 'confirm' | 'wordbooks' | null>(null);
   const [syncedWordbooks, setSyncedWordbooks] = useState<SyncedWordbookItem[] | null>(null);
 
-  // Sync default selection whenever catalog or activeMapping updates
   useEffect(() => {
     if (companies.length === 0) return;
     const matchedComp =
@@ -84,9 +84,11 @@ export function CloudJobSelectorCard({
       compJobs.find((j) => j.job_id === (activeMapping?.job_id ?? jobId)) ?? compJobs[0];
     if (matchedJob && matchedJob.job_id !== jobId) {
       setJobId(matchedJob.job_id);
-      setBossPublishedTitle((prev) => prev || activeMapping?.boss_published_title || matchedJob.title);
+      setBossPublishedTitle(
+        (prev) => activeMapping?.boss_published_title || prev || matchedJob.title,
+      );
     }
-  }, [companies, activeMapping, companyId, jobId]);
+  }, [companies, activeMapping?.company_id, activeMapping?.job_id, activeMapping?.boss_published_title]);
 
   const selectedCompany = useMemo(
     () => companies.find((c) => c.company_id === companyId) ?? companies[0] ?? null,
@@ -96,6 +98,30 @@ export function CloudJobSelectorCard({
   const selectedJob = useMemo(
     () => companyJobs.find((j) => j.job_id === jobId) ?? companyJobs[0] ?? null,
     [companyJobs, jobId],
+  );
+
+  const companyOptions: SearchableSelectOption[] = useMemo(
+    () =>
+      companies.map((comp) => ({
+        value: String(comp.company_id),
+        label: comp.company_name,
+        sublabel: `${comp.city ? `${comp.city} · ` : ''}${comp.jobs.length} 个在招岗`,
+        keywords: [comp.company_code, comp.city].filter(Boolean),
+      })),
+    [companies],
+  );
+
+  const jobOptions: SearchableSelectOption[] = useMemo(
+    () =>
+      companyJobs.map((job) => ({
+        value: String(job.job_id),
+        label: job.title,
+        sublabel: job.salary_structure || job.work_location || undefined,
+        badge: job.wordbook ? `词库 v${job.wordbook.version}` : '待绑定',
+        badgeTone: job.rag_sync.rag_ready ? 'ok' : 'brand',
+        keywords: [job.job_code, job.work_location, job.wordbook?.title || ''].filter(Boolean),
+      })),
+    [companyJobs],
   );
 
   const isPlatformOnline = Boolean(
@@ -151,21 +177,65 @@ export function CloudJobSelectorCard({
     );
   }
 
-  const handleCompanyChange = (nextCompanyId: number) => {
+  const commitMapping = async (
+    targetCompId: number,
+    targetJobId: number,
+    pubTitleOverride?: string,
+  ) => {
+    const comp = companies.find((c) => c.company_id === targetCompId);
+    const job = comp?.jobs.find((j) => j.job_id === targetJobId);
+    if (!comp || !job) return;
+    const pubTitle = (pubTitleOverride ?? bossPublishedTitle).trim() || job.title;
+    const accLabel = bossAccountLabel.trim() || '当前BOSS账号';
+    setBusy('confirm');
+    try {
+      const mapping = await ipc.platformConfirmMapping({
+        boss_account_label: accLabel,
+        boss_published_title: pubTitle,
+        company_id: comp.company_id,
+        job_id: job.job_id,
+        wordbook_id: job.wordbook?.id ?? null,
+        reply_enabled: replyEnabled,
+      });
+      onMappingConfirmed(mapping);
+      onNotify(
+        mapping.hot_reloaded
+          ? `已实时热切当前词库与映射：${comp.company_name} · ${job.title}`
+          : `已实时生效：${comp.company_name} · ${job.title}`,
+        'info',
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleCompanyChange = (rawCompanyId: string) => {
+    if (!rawCompanyId) {
+      setCompanyId('');
+      setJobId('');
+      return;
+    }
+    const nextCompanyId = Number(rawCompanyId);
     setCompanyId(nextCompanyId);
     const comp = companies.find((c) => c.company_id === nextCompanyId);
     const firstJob = comp?.jobs[0] ?? null;
     setJobId(firstJob ? firstJob.job_id : '');
     if (firstJob) {
       setBossPublishedTitle(firstJob.title);
+      void commitMapping(nextCompanyId, firstJob.job_id, firstJob.title);
     }
   };
 
-  const handleJobChange = (nextJobId: number) => {
+  const handleJobChange = (rawJobId: string) => {
+    if (!rawJobId || !selectedCompany) return;
+    const nextJobId = Number(rawJobId);
     setJobId(nextJobId);
     const job = companyJobs.find((j) => j.job_id === nextJobId);
     if (job) {
       setBossPublishedTitle(job.title);
+      void commitMapping(selectedCompany.company_id, nextJobId, job.title);
     }
   };
 
@@ -186,28 +256,7 @@ export function CloudJobSelectorCard({
       onNotify('请先选择云端企业与统一岗位', 'warn');
       return;
     }
-    const pubTitle = bossPublishedTitle.trim() || selectedJob.title;
-    const accLabel = bossAccountLabel.trim() || '当前BOSS账号';
-    setBusy('confirm');
-    try {
-      const mapping = await ipc.platformConfirmMapping({
-        boss_account_label: accLabel,
-        boss_published_title: pubTitle,
-        company_id: selectedCompany.company_id,
-        job_id: selectedJob.job_id,
-        wordbook_id: selectedJob.wordbook?.id ?? null,
-        reply_enabled: replyEnabled,
-      });
-      onMappingConfirmed(mapping);
-      onNotify(
-        `已上报今日映射：${selectedCompany.company_name} · ${selectedJob.title}`,
-        'info',
-      );
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setBusy(null);
-    }
+    await commitMapping(selectedCompany.company_id, selectedJob.job_id);
   };
 
   const handleSyncWordbooks = async () => {
@@ -267,47 +316,35 @@ export function CloudJobSelectorCard({
         <>
           <div className="field-group">
             <label className="field-label" htmlFor="cloud-company-select">
-              云端统一企业
+              云端统一企业（支持中文 / 拼音 / 首字母）
             </label>
-            <select
+            <SearchableSelect
               id="cloud-company-select"
-              className="select-input"
-              value={selectedCompany?.company_id ?? ''}
+              ariaLabel="选择云端统一企业"
+              clearable
+              value={selectedCompany ? String(selectedCompany.company_id) : ''}
+              options={companyOptions}
+              placeholder="搜索或选择云端企业..."
+              searchPlaceholder="输入中文 / 拼音 / 首字母（如 hd、qs、mk）"
               disabled={disabled || busy !== null}
-              onChange={(e) => handleCompanyChange(Number(e.target.value))}
-            >
-              {companies.map((comp) => (
-                <option key={comp.company_id} value={comp.company_id}>
-                  {comp.company_name}
-                  {comp.city ? `（${comp.city}）` : ''} · {comp.jobs.length}岗
-                </option>
-              ))}
-            </select>
+              onChange={handleCompanyChange}
+            />
           </div>
 
           <div className="field-group">
             <label className="field-label" htmlFor="cloud-job-select">
               云端统一岗位
             </label>
-            <select
+            <SearchableSelect
               id="cloud-job-select"
-              className="select-input"
-              value={selectedJob?.job_id ?? ''}
+              ariaLabel="选择云端统一岗位"
+              value={selectedJob ? String(selectedJob.job_id) : ''}
+              options={jobOptions}
+              placeholder={companyJobs.length === 0 ? '该企业下暂无启用岗位' : '搜索或选择云端岗位...'}
+              searchPlaceholder="输入岗位名 / 拼音 / 首字母..."
               disabled={disabled || busy !== null || companyJobs.length === 0}
-              onChange={(e) => handleJobChange(Number(e.target.value))}
-            >
-              {companyJobs.length === 0 ? (
-                <option value="">该企业下暂无启用岗位</option>
-              ) : (
-                companyJobs.map((job) => (
-                  <option key={job.job_id} value={job.job_id}>
-                    {job.title}
-                    {job.wordbook ? ` [词库 v${job.wordbook.version}]` : ''}
-                    {job.rag_sync.rag_ready ? ' [RAG就绪]' : ''}
-                  </option>
-                ))
-              )}
-            </select>
+              onChange={handleJobChange}
+            />
           </div>
 
           {selectedJob && (
@@ -399,7 +436,7 @@ export function CloudJobSelectorCard({
               onClick={() => void handleConfirm()}
             >
               <Send size={11} />
-              {busy === 'confirm' ? '上报中...' : '确认今日映射'}
+              {busy === 'confirm' ? '同步中...' : '实时生效'}
             </button>
           </div>
 
@@ -407,8 +444,7 @@ export function CloudJobSelectorCard({
             <div className="cloud-sync-ok">
               <CheckCircle2 size={12} />
               <span>
-                已同步今日映射（{activeMapping.mapping_date} ·{' '}
-                {activeMapping.boss_published_title}）
+                已实时生效（{activeMapping.mapping_date} · {activeMapping.boss_published_title}）
               </span>
             </div>
           )}

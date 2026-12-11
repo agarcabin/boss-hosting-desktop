@@ -133,6 +133,38 @@ BOSS_RECOMMEND_URL_RE = re.compile(
     r"^https://www\.zhipin\.com/web/(?:(?:client|chat)/recommend(?:[/?#]|$)|frame/(?:recommend|c-resume)(?:/|[?#]|$))",
     re.I,
 )
+BOSS_JOB_LIST_URL_RE = re.compile(
+    r"^https://www\.zhipin\.com/web/(?:client|chat|frame)/job/list(?:[/?#]|$)",
+    re.I,
+)
+BOSS_DATA_RECRUIT_URL_RE = re.compile(
+    r"^https://www\.zhipin\.com/web/(?:client|chat|frame)/data-recruit(?:[/?#]|$)",
+    re.I,
+)
+_BOSS_SALARY_RE = re.compile(
+    r"(?:\d+(?:\.\d+)?\s*[-~—至]\s*\d+(?:\.\d+)?\s*(?:[Kk万千]|元(?:/月|/天|/小时)?)|面议)"
+)
+_BOSS_EXPERIENCE_RE = re.compile(
+    r"(?:经验不限|在校/应届|\d+-\d+年|\d+年以上|1年以内|学历不限|初中及以下|高中|中专/中技|大专|本科|硕士|博士)"
+)
+_BOSS_JOB_DROPDOWN_IGNORE = frozenset({
+    "全部职位",
+    "全部",
+    "不限",
+    "全部岗位",
+    "发布职位",
+    "发布新职位",
+    "职位管理",
+    "招聘中",
+    "开放中",
+    "已关闭",
+    "待开放",
+    "审核中",
+    "全部状态",
+    "全部城市",
+    "筛选",
+    "重置",
+})
 BOSS_CHAT_URL_RE = re.compile(
     r"^https://www\.zhipin\.com/web/(?:client|chat)/index(?:[/?#]|$)", re.I
 )
@@ -1771,6 +1803,320 @@ def extract_left_nav(
     return nav
 
 
+def recover_boss_job_title(
+    accessible_name: str,
+    trailing_texts: list[str] | None = None,
+) -> str:
+    """Recover full BOSS job title from duplicated/ellipsized accessibility names."""
+    name = str(accessible_name or "").strip()
+    if not name:
+        return ""
+    suffix = "".join(str(t).strip() for t in (trailing_texts or []) if str(t).strip())
+    if suffix and name != suffix and name.endswith(suffix):
+        trimmed = name[: -len(suffix)].rstrip()
+        if trimmed:
+            name = trimmed
+    if "…" not in name:
+        return name.strip()
+    before = name.split("…", 1)[0].strip()
+    candidates = []
+    for start in range(1, len(before)):
+        tail = before[start:]
+        if before.startswith(tail):
+            candidates.append(start)
+    if len(candidates) == 1:
+        return before[: candidates[0]].strip()
+    return before or name.strip()
+
+
+def _build_published_job_summary(
+    *,
+    city: str = "",
+    salary: str = "",
+    company: str = "",
+    status_label: str = "",
+) -> str:
+    parts = [p for p in (city, salary, company, status_label) if p]
+    return " · ".join(parts)
+
+
+def parse_boss_published_job_card(texts: list[str]) -> dict[str, Any] | None:
+    """Parse one BOSS Job Management card exposed as ordered UIA3 accessibility texts."""
+    values = [str(v).strip() for v in (texts or []) if str(v).strip()]
+    if len(values) < 2:
+        return None
+    title = values[0]
+    if not title or title in _BOSS_JOB_DROPDOWN_IGNORE:
+        return None
+
+    offset = 1
+    is_collective = False
+    if offset < len(values) and values[offset] == "集":
+        is_collective = True
+        offset += 1
+
+    status = "unknown"
+    status_label = "在招"
+    if any(v in ("开放中", "招聘中") for v in values) or re.search(r"[（(](?:开放中|招聘中)[)）]", title):
+        status = "active"
+        status_label = "开放中"
+    elif any(v in ("已关闭", "已下线") for v in values) or re.search(r"[（(](?:关闭|已关闭)[)）]", title):
+        status = "inactive"
+        status_label = "已关闭"
+    elif any(v in ("审核中", "待开放") for v in values):
+        status = "unknown"
+        status_label = next(v for v in values if v in ("审核中", "待开放"))
+
+    salary = ""
+    experience = ""
+    for val in values[offset:]:
+        if not salary:
+            m_sal = _BOSS_SALARY_RE.search(val)
+            if m_sal:
+                salary = m_sal.group(0).strip()
+        if not experience and _BOSS_EXPERIENCE_RE.search(val):
+            experience = val
+
+    # Standard BOSS Job Management order (verified in boss-recruiting native_uia.parse_job_card_texts):
+    # [title, ('集'?,) company, city, ..., status]
+    meta_tokens = [
+        v
+        for v in values[offset:]
+        if v not in ("开放中", "招聘中", "已关闭", "已下线", "审核中", "待开放", "编辑", "关闭", "刷新", "分享", "置顶", "查看牛人", "沟通", "更多")
+        and v != salary
+        and v != experience
+        and not re.fullmatch(r"\d+", v)
+    ]
+    company = ""
+    city = ""
+    if len(meta_tokens) >= 2:
+        company = meta_tokens[0]
+        city = meta_tokens[1]
+    elif len(meta_tokens) == 1:
+        token = meta_tokens[0]
+        if len(token) <= 6 and not any(k in token for k in ("公司", "科技", "电子", "制造", "集团", "半导体")):
+            city = token
+        else:
+            company = token
+
+    if status == "unknown" and (salary or city or company):
+        status = "active"
+        status_label = "开放中"
+
+    # Must have at least one real job-card signal to avoid scraping nav/header chrome.
+    if not (salary or city or company or status in ("active", "inactive")):
+        return None
+
+    clean_title = re.sub(r"\s*[（(](?:关闭|已关闭|开放中|招聘中)[)）]\s*$", "", title).strip() or title
+    return {
+        "key": f"boss:{clean_title}",
+        "title": clean_title,
+        "raw_title": title,
+        "company": company,
+        "city": city,
+        "salary": salary,
+        "experience": experience,
+        "is_collective": is_collective,
+        "status": status,
+        "status_label": status_label,
+        "summary": _build_published_job_summary(
+            city=city,
+            salary=salary,
+            company=company,
+            status_label=status_label,
+        ),
+        "source": "job_management",
+    }
+
+
+def parse_boss_job_dropdown_option(
+    text: str,
+    trailing_texts: list[str] | None = None,
+    *,
+    source: str = "recommend_dropdown",
+) -> dict[str, Any] | None:
+    """Parse a job option from BOSS Recommend/Data-Recruit job selector dropdown."""
+    recovered = recover_boss_job_title(text, trailing_texts)
+    if not recovered:
+        return None
+    normalized = " ".join(recovered.split())
+    if normalized in _BOSS_JOB_DROPDOWN_IGNORE:
+        return None
+    if len(normalized) < 2 or len(normalized) > 120:
+        return None
+
+    closed = bool(re.search(r"[（(](?:关闭|已关闭)[)）]", normalized))
+    status = "inactive" if closed else "active"
+    status_label = "已关闭" if closed else "开放中"
+
+    salary = ""
+    m_sal = _BOSS_SALARY_RE.search(normalized)
+    if m_sal:
+        salary = m_sal.group(0).strip()
+
+    without_sal = _BOSS_SALARY_RE.sub("", normalized).strip()
+    without_status = re.sub(r"\s*[（(](?:关闭|已关闭|开放中|招聘中)[)）]\s*$", "", without_sal).strip()
+    parts = [p for p in re.split(r"[\s·|/]+", without_status) if p]
+    city = ""
+    title = without_status
+    if len(parts) >= 2 and 2 <= len(parts[-1]) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", parts[-1]):
+        # Common BOSS dropdown format: "<职位名> <城市> <薪资>" e.g. "数控车床操作工 苏州 7-9K"
+        if parts[-1] not in ("工程师", "操作工", "质检员", "主管", "经理", "专员", "助理", "实习生", "普工", "技工"):
+            city = parts[-1]
+            title = " ".join(parts[:-1]).strip() or without_status
+
+    title = title.strip()
+    if not title or title in _BOSS_JOB_DROPDOWN_IGNORE:
+        return None
+
+    return {
+        "key": f"boss:{title}",
+        "title": title,
+        "raw_title": normalized,
+        "company": "",
+        "city": city,
+        "salary": salary,
+        "experience": "",
+        "is_collective": False,
+        "status": status,
+        "status_label": status_label,
+        "summary": _build_published_job_summary(
+            city=city,
+            salary=salary,
+            status_label=status_label,
+        ),
+        "source": source,
+    }
+
+
+def extract_boss_account_name(
+    doc_element: Any,
+    *,
+    walker: Any = None,
+) -> str:
+    """Best-effort read of the logged-in BOSS recruiter display name from Layer 1/2 docs."""
+    if not _is_live_element(doc_element):
+        return ""
+    ignored = {"更多", "全部职位", "今日数据", "消息", "沟通", "推荐", "推荐牛人", "搜索", "职位", "职位管理", "招聘数据"}
+    for desc in iter_raw_descendants(doc_element, walker=walker, max_nodes=350):
+        cls = str(_element_prop(desc, "CurrentClassName", "") or "")
+        if "ui-dropmenu-label" in cls.split() and not _element_is_offscreen(desc):
+            txts = [
+                _element_name(n).strip()
+                for n in iter_raw_descendants(desc, walker=walker, max_nodes=12)
+                if _element_control_type(n) == CT_TEXT and _element_name(n).strip()
+            ]
+            if len(txts) == 1 and txts[0] not in ignored:
+                return txts[0]
+            nm = _element_name(desc).strip()
+            if nm and nm not in ignored and len(nm) <= 20:
+                return nm
+    return ""
+
+
+def extract_published_jobs_from_document(
+    doc_element: Any,
+    *,
+    walker: Any = None,
+    doc_url: str = "",
+) -> list[dict[str, Any]]:
+    """Extract published BOSS jobs from a Job Management or Recommend/Data-Recruit UIA3 document."""
+    if not _is_live_element(doc_element):
+        return []
+
+    url_lower = str(doc_url or "").lower()
+    is_job_list = bool(BOSS_JOB_LIST_URL_RE.match(url_lower)) or "/job/list" in url_lower
+    cards_by_title: dict[str, dict[str, Any]] = {}
+
+    def _record(item: dict[str, Any] | None) -> None:
+        if not item or not item.get("title"):
+            return
+        title = item["title"]
+        prev = cards_by_title.get(title)
+        if prev is None:
+            cards_by_title[title] = item
+        else:
+            # Prefer active record or richer metadata (salary/city/company)
+            prev_score = (2 if prev.get("status") == "active" else 0) + sum(
+                1 for f in ("salary", "city", "company") if prev.get(f)
+            )
+            cur_score = (2 if item.get("status") == "active" else 0) + sum(
+                1 for f in ("salary", "city", "company") if item.get(f)
+            )
+            if cur_score > prev_score:
+                cards_by_title[title] = item
+
+    # Pass 1: Job Management cards (works with both ClassName and pure MSAA Proxy semantic trees)
+    if is_job_list or not url_lower:
+        for desc in iter_raw_descendants(doc_element, walker=walker, max_nodes=1600):
+            ct = _element_control_type(desc)
+            if ct not in (CT_LIST_ITEM, CT_GROUP):
+                continue
+            if _element_is_offscreen(desc):
+                continue
+            cls = str(_element_prop(desc, "CurrentClassName", "") or "")
+            is_known_card = "job-item-container" in cls.split()
+            child_texts = [
+                _element_name(n).strip()
+                for n in iter_raw_descendants(desc, walker=walker, max_nodes=35)
+                if _element_control_type(n) == CT_TEXT and _element_name(n).strip()
+            ]
+            if not child_texts:
+                continue
+            has_job_markers = is_known_card or (
+                len(child_texts) >= 3
+                and (
+                    any(m in child_texts for m in ("开放中", "招聘中", "已关闭", "编辑", "查看牛人"))
+                    or any(_BOSS_SALARY_RE.search(t) for t in child_texts)
+                )
+            )
+            if has_job_markers:
+                _record(parse_boss_published_job_card(child_texts))
+
+    if cards_by_title:
+        return list(cards_by_title.values())
+
+    # Pass 2: Open dropdown options (Recommend page job selector or Data Recruit dropdown)
+    for desc in iter_raw_descendants(doc_element, walker=walker, max_nodes=1000):
+        ct = _element_control_type(desc)
+        if ct != CT_LIST_ITEM or _element_is_offscreen(desc):
+            continue
+        cls = str(_element_prop(desc, "CurrentClassName", "") or "")
+        name = _element_name(desc).strip()
+        child_texts = [
+            _element_name(n).strip()
+            for n in iter_raw_descendants(desc, walker=walker, max_nodes=12)
+            if _element_control_type(n) == CT_TEXT and _element_name(n).strip()
+        ]
+        if "ui-select-item" in cls.split() or (name and (_BOSS_SALARY_RE.search(name) or "全部职位" in name)):
+            _record(
+                parse_boss_job_dropdown_option(
+                    name or " ".join(child_texts),
+                    child_texts,
+                    source="data_recruit_dropdown" if "/data-recruit" in url_lower else "recommend_dropdown",
+                )
+            )
+        elif child_texts and any(_BOSS_SALARY_RE.search(t) for t in child_texts):
+            _record(
+                parse_boss_job_dropdown_option(
+                    " ".join(child_texts),
+                    None,
+                    source="recommend_dropdown",
+                )
+            )
+
+    if cards_by_title:
+        return list(cards_by_title.values())
+
+    # Pass 3: Recommend header current active job fallback (non-intrusive read-only)
+    header = extract_recommend_header(doc_element, walker=walker)
+    cur_title = str(header.get("current_job_title") or "").strip()
+    if cur_title:
+        _record(parse_boss_job_dropdown_option(cur_title, source="recommend_header"))
+
+    return list(cards_by_title.values())
+
+
 # ------------------------------------------------------------------ Platform Backend Protocol
 
 class PlatformBackend(Protocol):
@@ -3073,6 +3419,286 @@ class BossElectronAdapter:
             if res.get("brought_to_foreground"):
                 self.bound_window.is_foreground = True
         return res
+
+    def fetch_published_jobs(
+        self,
+        *,
+        allow_navigation: bool = True,
+        include_closed: bool = False,
+        wait_seconds: float = 2.5,
+    ) -> dict[str, Any]:
+        """Fetch all published jobs from the currently logged-in BOSS Electron account.
+
+        Strategy order (adapted from boss-recruiting native UIA inventory + job management):
+        1. Verify BOSS process & login state (fail with actionable hint if not running/tray/login).
+        2. Read already-loaded Job Management or Recommend/Data-Recruit documents.
+        3. If on Recommend and dropdown hasn't opened yet (with ``allow_navigation=True``),
+           open the Recommend job selector dropdown or navigate to left-nav ``职位管理`` to read
+           the complete published job list, then restore the original view cleanly.
+        """
+        state_info = self.detect_state(ax_timeout_s=0.35)
+        state_name = str(state_info.get("state") or "not_running")
+        if state_name == "not_running":
+            return {
+                "ok": False,
+                "code": "boss_not_running",
+                "message": "未检测到运行中的 BOSS 官方客户端，请先点击「唤起 BOSS」启动客户端",
+                "action_hint": "wake_boss",
+                "source": "none",
+                "account_label": "",
+                "jobs": [],
+                "total_count": 0,
+                "active_count": 0,
+                "closed_count": 0,
+                "fetched_at": time.strftime("%H:%M:%S"),
+            }
+        if state_name == "tray_hidden":
+            return {
+                "ok": False,
+                "code": "boss_tray_hidden",
+                "message": "BOSS 客户端隐藏在系统托盘中，请先点击「唤起 BOSS」显示窗口后重试",
+                "action_hint": "wake_boss",
+                "source": "none",
+                "account_label": "",
+                "jobs": [],
+                "total_count": 0,
+                "active_count": 0,
+                "closed_count": 0,
+                "fetched_at": time.strftime("%H:%M:%S"),
+            }
+        if state_name == "login_page":
+            return {
+                "ok": False,
+                "code": "boss_login_required",
+                "message": "BOSS 客户端尚未登录，请先扫码登录 BOSS 账号后再点击重新拉取",
+                "action_hint": "login_boss",
+                "source": "none",
+                "account_label": "",
+                "jobs": [],
+                "total_count": 0,
+                "active_count": 0,
+                "closed_count": 0,
+                "fetched_at": time.strftime("%H:%M:%S"),
+            }
+
+        walker = self._resolve_walker()
+        win = getattr(self, "bound_window", None)
+        backend = getattr(self, "backend", None)
+        docs = (
+            self.discover_documents(win.hwnd, ax_timeout_s=0.35)
+            if (win is not None and backend is not None)
+            else []
+        )
+        account_label = ""
+        for doc in docs:
+            if doc.element is not None:
+                found_acc = extract_boss_account_name(doc.element, walker=walker)
+                if found_acc:
+                    account_label = found_acc
+                    break
+
+        extracted: list[dict[str, Any]] = []
+        source_used = "none"
+
+        # 1) Prioritize an already-open Job Management document
+        for doc in docs:
+            if doc.element is None:
+                continue
+            if BOSS_JOB_LIST_URL_RE.match(doc.url) or "/job/list" in doc.url.lower():
+                found = extract_published_jobs_from_document(doc.element, walker=walker, doc_url=doc.url)
+                if found:
+                    extracted = found
+                    source_used = "job_management"
+                    break
+
+        # 2) If not on Job Management and navigation is allowed, visit 职位管理 cleanly and return
+        if not extracted and allow_navigation and win is not None and backend is not None:
+            layers = self.classify_document_layers(docs)
+            left_nav = self.extract_left_nav(layers.client_host, walker=walker) if layers.client_host else {}
+            prev_module = state_info.get("active_module") or "recommend"
+            nav_jobs = left_nav.get("nav_jobs")
+            if _is_live_element(nav_jobs):
+                try:
+                    self.dispatch_action(nav_jobs)
+                    deadline = time.monotonic() + max(0.3, float(wait_seconds))
+                    while time.monotonic() < deadline:
+                        time.sleep(0.25)
+                        nav_docs = self.discover_documents(win.hwnd, ax_timeout_s=0.25)
+                        for doc in nav_docs:
+                            if doc.element is not None and (
+                                BOSS_JOB_LIST_URL_RE.match(doc.url) or "/job/list" in doc.url.lower()
+                            ):
+                                found = extract_published_jobs_from_document(
+                                    doc.element, walker=walker, doc_url=doc.url
+                                )
+                                if found:
+                                    extracted = found
+                                    source_used = "job_management"
+                                    break
+                        if extracted:
+                            break
+                except Exception:
+                    pass
+                finally:
+                    # Restore previous left-nav tab so operator stays on their working page
+                    restore_target = (
+                        left_nav.get("nav_recommend")
+                        if prev_module == "recommend"
+                        else (left_nav.get("nav_chat") if prev_module == "chat" else None)
+                    )
+                    if _is_live_element(restore_target):
+                        try:
+                            self.dispatch_action(restore_target)
+                        except Exception:
+                            pass
+
+        # 3) Fallback: Recommend job selector dropdown or active recommend header
+        if not extracted:
+            layers = self.classify_document_layers(docs)
+            rec_doc = layers.recommend_frame or layers.client_host
+            if rec_doc is not None and rec_doc.element is not None:
+                found = extract_published_jobs_from_document(
+                    rec_doc.element, walker=walker, doc_url=rec_doc.url
+                )
+                if found:
+                    extracted = found
+                    source_used = str(found[0].get("source") or "recommend_header")
+                elif allow_navigation:
+                    hdr = extract_recommend_header(rec_doc.element, walker=walker)
+                    selector_el = hdr.get("job_selector")
+                    if _is_live_element(selector_el):
+                        try:
+                            self.dispatch_action(selector_el)
+                            time.sleep(0.3)
+                            found = extract_published_jobs_from_document(
+                                rec_doc.element, walker=walker, doc_url=rec_doc.url
+                            )
+                            if found:
+                                extracted = found
+                                source_used = "recommend_dropdown"
+                            # Toggle closed cleanly
+                            self.dispatch_action(selector_el)
+                        except Exception:
+                            pass
+
+        active_jobs = [j for j in extracted if j.get("status") != "inactive"]
+        closed_jobs = [j for j in extracted if j.get("status") == "inactive"]
+        returned_jobs = extracted if include_closed else active_jobs
+
+        return {
+            "ok": True,
+            "code": "ok" if returned_jobs else "no_published_jobs_found",
+            "message": (
+                f"已拉取 {len(returned_jobs)} 个 BOSS 已发布岗位"
+                if returned_jobs
+                else "当前未在 BOSS 工作台读取到已发布岗位，请确认已发布在招职位或进入「职位管理」后点击重试"
+            ),
+            "action_hint": "" if returned_jobs else "open_boss_jobs",
+            "source": source_used,
+            "account_label": account_label or "当前BOSS账号",
+            "jobs": returned_jobs,
+            "total_count": len(returned_jobs),
+            "active_count": len(active_jobs),
+            "closed_count": len(closed_jobs),
+            "fetched_at": time.strftime("%H:%M:%S"),
+        }
+
+    def verify_secondary_display_switch(
+        self,
+        *,
+        hwnd: int | None = None,
+        settle_seconds: float = 0.12,
+    ) -> dict[str, Any]:
+        """Perform a real round-trip move of the BOSS window to secondary display and back.
+
+        Only returns ``verified=True`` when:
+        1. At least 2 display monitors exist (physical or virtual secondary display).
+        2. A visible BOSS window HWND exists and is not minimized.
+        3. Moving BOSS to the secondary monitor succeeds AND lands on a non-primary monitor.
+        4. Restoring BOSS back to its original primary monitor succeeds cleanly.
+        """
+        monitors = self.list_display_monitors()
+        secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
+        if len(monitors) < 2 or not secondary_monitors:
+            return {
+                "ok": False,
+                "verified": False,
+                "code": "no_secondary_display",
+                "message": "当前仅检测到 1 块主显示器，请先点击「安装/启用虚拟副屏」或连接物理副屏",
+                "monitor_count": len(monitors),
+                "secondary_display_available": False,
+            }
+
+        target_hwnd = int(hwnd or 0)
+        if not target_hwnd:
+            state_info = self.detect_state(ax_timeout_s=0.2)
+            win = state_info.get("window")
+            if isinstance(win, dict) and win.get("hwnd"):
+                target_hwnd = int(win["hwnd"])
+            elif getattr(self, "bound_window", None) is not None:
+                target_hwnd = int(self.bound_window.hwnd)
+
+        if not target_hwnd:
+            return {
+                "ok": False,
+                "verified": False,
+                "code": "boss_window_not_found",
+                "message": "已检测到副屏，但未找到可见的 BOSS 窗口；请先点击「唤起 BOSS」后再验证副屏切换",
+                "monitor_count": len(monitors),
+                "secondary_display_available": True,
+            }
+
+        started_on_secondary = self.is_on_secondary_display()
+        to_sec = self.switch_display(target="secondary", hwnd=target_hwnd)
+        if not to_sec.get("ok") or not to_sec.get("on_secondary_display"):
+            return {
+                "ok": False,
+                "verified": False,
+                "code": str(to_sec.get("code") or "secondary_move_failed"),
+                "message": str(
+                    to_sec.get("message")
+                    or "切副屏验证失败：BOSS 窗口未能成功移动至副屏工作区"
+                ),
+                "monitor_count": len(monitors),
+                "secondary_display_available": True,
+                "move_to_secondary": to_sec,
+            }
+
+        if settle_seconds > 0:
+            time.sleep(float(settle_seconds))
+
+        returned_ok = True
+        to_pri: dict[str, Any] | None = None
+        if not started_on_secondary:
+            to_pri = self.switch_display(target="primary", hwnd=target_hwnd)
+            returned_ok = bool(to_pri.get("ok") and not to_pri.get("on_secondary_display"))
+            if not returned_ok:
+                return {
+                    "ok": False,
+                    "verified": False,
+                    "code": str(to_pri.get("code") or "primary_return_failed"),
+                    "message": str(
+                        to_pri.get("message")
+                        or "副屏移入成功，但切回主屏验证未通过，请检查显示设置"
+                    ),
+                    "monitor_count": len(monitors),
+                    "secondary_display_available": True,
+                    "move_to_secondary": to_sec,
+                    "move_to_primary": to_pri,
+                }
+
+        sec_mon = secondary_monitors[0]
+        return {
+            "ok": True,
+            "verified": True,
+            "code": "verified",
+            "hwnd": target_hwnd,
+            "secondary_device": str(to_sec.get("device") or sec_mon.get("device") or ""),
+            "monitor_count": len(monitors),
+            "secondary_display_available": True,
+            "returned_to_primary": not started_on_secondary and returned_ok,
+            "message": "副屏可切换性验证通过（BOSS 窗口已成功移入副屏并无异常切回主屏）",
+        }
 
     def self_check(self, *, include_screenshot: bool = True) -> dict[str, Any]:
         """Read-only pre-flight health check (zero clicks, zero inputs, zero disk writes)."""

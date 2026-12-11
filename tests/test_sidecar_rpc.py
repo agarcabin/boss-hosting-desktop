@@ -1283,7 +1283,8 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         self.assertFalse(sc1["result"]["secondary_display_available"])
         self.assertEqual(sc1["result"]["monitor_count"], 1)
         disp_item1 = next(i for i in sc1["result"]["items"] if i["key"] == "secondary_display")
-        self.assertEqual(disp_item1["status"], "warn")
+        self.assertEqual(disp_item1["status"], "fail")
+        self.assertEqual(disp_item1.get("action"), "install_virtual_display")
         self.assertIn("1 块主显示器", disp_item1["detail"])
 
         # Standby run.switch_display (no active run!) MUST NOT raise no_active_run

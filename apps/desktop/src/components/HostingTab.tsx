@@ -1,20 +1,23 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   BookOpen,
   CheckCircle2,
   ChevronDown,
-  AlertTriangle,
-  XCircle,
-  Play,
-  Pause,
-  Square,
-  Monitor,
   ExternalLink,
   FolderOpen,
+  Monitor,
+  MonitorUp,
+  Pause,
+  Play,
   RefreshCw,
+  Square,
+  XCircle,
 } from 'lucide-react';
 import type {
+  BossPublishedJob,
+  BossPublishedJobsResult,
   BossWindowEvent,
   DailyMappingResult,
   JobSummary,
@@ -22,11 +25,14 @@ import type {
   PlatformStatusResult,
   RunStatusResult,
   SelectorCatalogResult,
+  SelfCheckItem,
   SelfCheckResult,
 } from '../types/ipc';
 import { ipc, normalizeRunStatus } from '../lib/ipc';
 import { FocusSafeInput } from './FocusSafeField';
 import { CloudJobSelectorCard, type CloudJobSelection } from './CloudJobSelectorCard';
+import { BossJobMappingPanel } from './BossJobMappingPanel';
+import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 
 interface HostingTabProps {
   bossWindow: BossWindowEvent;
@@ -36,6 +42,12 @@ interface HostingTabProps {
   selectedJobId: string;
   platformStatus: PlatformStatusResult;
   selectorCatalog: SelectorCatalogResult | null;
+  publishedJobs: BossPublishedJob[];
+  publishedJobsMeta: Omit<BossPublishedJobsResult, 'jobs'> | null;
+  onPublishedJobsChange: (
+    jobs: BossPublishedJob[],
+    meta: Omit<BossPublishedJobsResult, 'jobs'> | null,
+  ) => void;
   onSelectJobId: (id: string) => void;
   onRunStatusChange: (next: RunStatusResult) => void;
   onRefreshSelectorCatalog: () => Promise<void>;
@@ -54,6 +66,9 @@ export function HostingTab({
   selectedJobId,
   platformStatus,
   selectorCatalog,
+  publishedJobs,
+  publishedJobsMeta,
+  onPublishedJobsChange,
   onSelectJobId,
   onRunStatusChange,
   onRefreshSelectorCatalog,
@@ -107,6 +122,17 @@ export function HostingTab({
       ? '外挂左侧'
       : '外挂右侧';
 
+  const offlineJobOptions: SearchableSelectOption[] = useMemo(
+    () =>
+      jobs.map((job) => ({
+        value: job.id,
+        label: `${job.company} · ${job.title}`,
+        sublabel: job.updated_at,
+        keywords: [job.company, job.title],
+      })),
+    [jobs],
+  );
+
   const handleWakeBoss = async () => {
     setBusyAction('wake');
     try {
@@ -124,12 +150,96 @@ export function HostingTab({
     }
   };
 
+  const handleFetchPublishedJobs = async () => {
+    setBusyAction('fetch_jobs');
+    try {
+      const res = await ipc.bossFetchPublishedJobs({ allow_navigation: true });
+      const { jobs: list, ...meta } = res;
+      onPublishedJobsChange(list || [], meta);
+      if (res.ok && res.total_count > 0) {
+        onNotify(`已拉取 ${res.total_count} 个 BOSS 已发布岗位`, 'info');
+      } else {
+        onNotify(res.message || '暂未读取到已发布岗位', res.ok ? 'warn' : 'error');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleSelfCheck = async () => {
     setBusyAction('check');
     try {
-      const result = await ipc.systemSelfCheck();
+      const result = await ipc.systemSelfCheck({
+        include_screenshot: true,
+        fetch_jobs: true,
+        verify_display_switch: true,
+      });
       setSelfCheck(result);
-      onNotify(result.ok ? '一键自检通过' : '自检发现待处理项，请查看下方明细', result.ok ? 'info' : 'warn');
+      if (Array.isArray(result.published_jobs)) {
+        onPublishedJobsChange(
+          result.published_jobs,
+          result.published_jobs_meta ?? null,
+        );
+      }
+      const hasFail = result.items.some((item) => item.status === 'fail');
+      onNotify(
+        result.ok && !hasFail
+          ? '一键自检全部通过（含 BOSS 岗位与副屏切换验证）'
+          : '自检发现待处理项，请按下方操作按钮一键修复',
+        result.ok && !hasFail ? 'info' : 'warn',
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleInstallVirtualDisplay = async () => {
+    setBusyAction('vdd_install');
+    onNotify('正在检测并启用 Parsec VDD 虚拟副屏（若弹出 UAC 请允许管理员授权）...', 'info');
+    try {
+      const installRes = await ipc.displayInstallVirtualDisplay({ verify_after: true });
+      if (!installRes.ok) {
+        onNotify(installRes.message || '虚拟副屏安装或启用失败', 'error');
+      } else if (installRes.secondary_switch_verified) {
+        onNotify(installRes.message || '虚拟副屏已启用并验证切换通过', 'info');
+      } else {
+        onNotify(
+          installRes.message || '虚拟副屏已启用，正在执行复检与切换验证',
+          'warn',
+        );
+      }
+      // Always re-run self-check so the secondary display badge reflects verified state
+      const recheck = await ipc.systemSelfCheck({
+        include_screenshot: false,
+        fetch_jobs: false,
+        verify_display_switch: true,
+      });
+      setSelfCheck(recheck);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleVerifyDisplaySwitch = async () => {
+    setBusyAction('vdd_verify');
+    try {
+      const verifyRes = await ipc.displayVerifySwitch();
+      onNotify(
+        verifyRes.message || (verifyRes.verified ? '副屏切换验证通过' : '副屏切换验证未通过'),
+        verifyRes.verified ? 'info' : 'warn',
+      );
+      const recheck = await ipc.systemSelfCheck({
+        include_screenshot: false,
+        fetch_jobs: false,
+        verify_display_switch: true,
+      });
+      setSelfCheck(recheck);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -148,12 +258,12 @@ export function HostingTab({
 
     let jobId = '';
     if (isPlatformOnline) {
-      const targetCloudJobId = selectedCloudJob?.job_id ?? activeMapping?.job_id ?? null;
+      const targetCloudJobId = activeMapping?.job_id ?? selectedCloudJob?.job_id ?? null;
       if (targetCloudJobId !== null) {
         jobId = `cloud:${targetCloudJobId}`;
       } else {
         onNotify(
-          '请先在上方「云端托管岗位与映射」中选择企业与统一岗位（点击「刷新目录」同步最新云端岗位）',
+          '请先在上方「BOSS 岗位 ⇄ 云端映射库」或「云端岗位快速切换」中选择企业与统一岗位',
           'warn',
         );
         return;
@@ -255,7 +365,7 @@ export function HostingTab({
           setSelfCheck({ ...selfCheck, secondary_display_available: false });
         }
         onNotify(
-          rawNext.message || '当前仅检测到 1 块主显示器，无法切换至副屏',
+          rawNext.message || '当前仅检测到 1 块主显示器，请先安装/启用虚拟副屏',
           'warn',
         );
       } else {
@@ -272,13 +382,70 @@ export function HostingTab({
     }
   };
 
+  const renderSelfCheckAction = (item: SelfCheckItem) => {
+    if (!item.action) return null;
+    if (item.action === 'install_virtual_display') {
+      return (
+        <button
+          type="button"
+          className="btn btn-primary btn-xs selfcheck-action-btn"
+          disabled={busyAction !== null}
+          onClick={() => void handleInstallVirtualDisplay()}
+        >
+          <MonitorUp size={11} className={busyAction === 'vdd_install' ? 'spin' : ''} />
+          {busyAction === 'vdd_install' ? '安装启用中...' : '安装/启用虚拟副屏'}
+        </button>
+      );
+    }
+    if (item.action === 'verify_display_switch') {
+      return (
+        <button
+          type="button"
+          className="btn btn-secondary btn-xs selfcheck-action-btn"
+          disabled={busyAction !== null}
+          onClick={() => void handleVerifyDisplaySwitch()}
+        >
+          <Monitor size={11} />
+          {busyAction === 'vdd_verify' ? '验证中...' : '验证副屏切换'}
+        </button>
+      );
+    }
+    if (item.action === 'wake_boss') {
+      return (
+        <button
+          type="button"
+          className="btn btn-secondary btn-xs selfcheck-action-btn"
+          disabled={busyAction !== null}
+          onClick={() => void handleWakeBoss()}
+        >
+          <ExternalLink size={11} />
+          唤起 BOSS
+        </button>
+      );
+    }
+    if (item.action === 'fetch_published_jobs' || item.action === 'open_boss_jobs') {
+      return (
+        <button
+          type="button"
+          className="btn btn-secondary btn-xs selfcheck-action-btn"
+          disabled={busyAction !== null}
+          onClick={() => void handleFetchPublishedJobs()}
+        >
+          <RefreshCw size={11} className={busyAction === 'fetch_jobs' ? 'spin' : ''} />
+          重试拉取岗位
+        </button>
+      );
+    }
+    return null;
+  };
+
   return (
     <div className="tab-stack">
-      {/* BOSS Client Status Card */}
+      {/* BOSS Client Status & One-Click Self-Check Card */}
       <section className="card">
         <div className="card-row">
           <div>
-            <div className="card-label">BOSS 客户端连接</div>
+            <div className="card-label">BOSS 客户端与环境自检</div>
             <div className="boss-status-line">
               <span
                 className={`dot ${
@@ -303,48 +470,82 @@ export function HostingTab({
               type="button"
               className="btn btn-secondary btn-xs"
               disabled={busyAction !== null}
-              onClick={handleWakeBoss}
+              onClick={() => void handleWakeBoss()}
             >
               <ExternalLink size={12} />
-              唤起 BOSS
+              唤起
             </button>
             <button
               type="button"
-              className="btn btn-secondary btn-xs"
+              className="btn btn-primary btn-xs"
               disabled={busyAction !== null}
-              onClick={handleSelfCheck}
+              onClick={() => void handleSelfCheck()}
             >
               <RefreshCw size={12} className={busyAction === 'check' ? 'spin' : ''} />
-              一键自检
+              {busyAction === 'check' ? '自检中...' : '一键自检'}
             </button>
           </div>
         </div>
 
         {selfCheck && (
-          <div className="selfcheck-list">
-            {selfCheck.items.map((item) => (
-              <div key={item.key} className="selfcheck-item">
-                {(item.status === 'pass' || item.status === 'ok') && (
-                  <CheckCircle2 size={13} className="text-ok" />
-                )}
-                {item.status === 'warn' && <AlertTriangle size={13} className="text-warn" />}
-                {item.status === 'fail' && <XCircle size={13} className="text-err" />}
-                <span className="selfcheck-label">{item.label}</span>
-                <span className="selfcheck-detail">{item.detail}</span>
-              </div>
-            ))}
+          <div className="selfcheck-list" aria-label="一键自检明细">
+            {selfCheck.items.map((item) => {
+              const isPass = item.status === 'pass' || item.status === 'ok';
+              return (
+                <div
+                  key={item.key}
+                  className={`selfcheck-row selfcheck-row--${isPass ? 'pass' : item.status}`}
+                >
+                  <div className="selfcheck-row__top">
+                    <span className="selfcheck-row__title">
+                      {isPass && <CheckCircle2 size={13} className="text-ok" />}
+                      {item.status === 'warn' && <AlertTriangle size={13} className="text-warn" />}
+                      {item.status === 'fail' && <XCircle size={13} className="text-err" />}
+                      <span className="selfcheck-label">{item.label}</span>
+                    </span>
+                    <span
+                      className={`status-chip status-chip--${isPass ? 'pass' : item.status}`}
+                    >
+                      {isPass ? '通过' : item.status === 'warn' ? '待确认' : '未通过'}
+                    </span>
+                  </div>
+                  <div className="selfcheck-row__detail">{item.detail}</div>
+                  {item.action && (
+                    <div className="selfcheck-row__actions">
+                      {renderSelfCheckAction(item)}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </section>
 
-      {/* Primary Entry: Unified Cloud Jobs & Daily Mapping */}
+      {/* Real-Time BOSS Published Jobs <-> Cloud Mapping Library */}
+      {isPlatformOnline && !isGuestOnline && (
+        <BossJobMappingPanel
+          platformStatus={platformStatus}
+          catalog={selectorCatalog}
+          publishedJobs={publishedJobs}
+          publishedJobsMeta={publishedJobsMeta}
+          isHostingRunning={isRunning || isPaused}
+          onFetchPublishedJobs={handleFetchPublishedJobs}
+          onWakeBoss={handleWakeBoss}
+          onRefreshCatalog={onRefreshSelectorCatalog}
+          onMappingConfirmed={onMappingConfirmed}
+          onNotify={onNotify}
+        />
+      )}
+
+      {/* Quick Cloud Job Selector Card (SearchableSelect + Live Switch) */}
       <CloudJobSelectorCard
         platformStatus={platformStatus}
         catalog={selectorCatalog}
         activeMapping={platformStatus.active_mapping}
         activeWordbook={activeWordbook}
-        title="云端托管岗位与映射"
-        disabled={isRunning || isGuestOnline}
+        title="云端岗位快速切换"
+        disabled={isGuestOnline}
         onRefreshCatalog={onRefreshSelectorCatalog}
         onMappingConfirmed={onMappingConfirmed}
         onSelectionChange={setSelectedCloudJob}
@@ -370,15 +571,15 @@ export function HostingTab({
                   当前生效：
                   {activeWordbook
                     ? activeWordbook.display_label
-                    : '云端实时词库（启动托管时自动拉取最新词库）'}
+                    : '云端实时词库（已就绪）'}
                 </div>
                 <div className="wordbook-live-banner__sub">
-                  映射岗位：{activeMapping.boss_published_title}
+                  当前映射：{activeMapping.boss_published_title}
                   {activeWordbook?.is_personal_override
-                    ? ' · 优先执行您的个人草稿词库'
+                    ? ' · 优先个人草稿词库'
                     : activeWordbook
-                      ? ` · 已同步团队正式版 v${activeWordbook.published_version}`
-                      : ' · 将优先匹配个人草稿，无草稿则使用正式版'}
+                      ? ` · 正式版 v${activeWordbook.published_version}`
+                      : ' · 个人草稿优先于正式版'}
                 </div>
               </div>
             </div>
@@ -403,9 +604,9 @@ export function HostingTab({
             <div className="wordbook-live-banner__info">
               <AlertTriangle size={14} />
               <div>
-                <div className="wordbook-live-banner__title">尚未确认今日岗位映射</div>
+                <div className="wordbook-live-banner__title">尚未选定当前映射岗位</div>
                 <div className="wordbook-live-banner__sub">
-                  请先在上方「云端融合岗位选择器」中选定企业与统一岗位并点击「确认今日映射」，确认后将自动加载云端实时词库（个人草稿优先于正式版）。
+                  在上方选择任意 BOSS 岗位对应的云端企业与岗位后，将立即生效并同步加载最新云端词库。
                 </div>
               </div>
             </div>
@@ -438,15 +639,15 @@ export function HostingTab({
         </section>
       )}
 
-      {/* Hosting Target & Run Controls (Cloud-first; no local desktop folder dependency) */}
+      {/* Hosting Target & Run Controls */}
       <section className="card">
-        {isPlatformOnline && (selectedCloudJob || activeMapping) && (
+        {isPlatformOnline && (activeMapping || selectedCloudJob) && (
           <div className="cloud-active-job-summary">
             <span className="field-label">当前托管目标</span>
             <div className="cloud-active-job-summary__val">
-              {selectedCloudJob
-                ? `${selectedCloudJob.company_name} · ${selectedCloudJob.job_title}`
-                : activeMapping?.boss_published_title}
+              {activeMapping
+                ? activeMapping.boss_published_title
+                : `${selectedCloudJob!.company_name} · ${selectedCloudJob!.job_title}`}
             </div>
           </div>
         )}
@@ -482,7 +683,7 @@ export function HostingTab({
               type="button"
               className="btn btn-primary"
               disabled={busyAction !== null || isGuestOnline}
-              onClick={handleStart}
+              onClick={() => void handleStart()}
             >
               <Play size={14} />
               开始托管
@@ -492,7 +693,7 @@ export function HostingTab({
               type="button"
               className="btn btn-warning"
               disabled={busyAction !== null}
-              onClick={handlePauseOrResume}
+              onClick={() => void handlePauseOrResume()}
             >
               {isPaused ? <Play size={14} /> : <Pause size={14} />}
               {isPaused ? '继续托管' : '暂停'}
@@ -503,7 +704,7 @@ export function HostingTab({
             type="button"
             className="btn btn-danger"
             disabled={(!isRunning && !isPaused) || busyAction !== null}
-            onClick={handleStop}
+            onClick={() => void handleStop()}
           >
             <Square size={13} />
             终止
@@ -513,10 +714,10 @@ export function HostingTab({
             type="button"
             className="btn btn-secondary"
             disabled={switchDisplayDisabled}
-            onClick={handleSwitchDisplay}
+            onClick={() => void handleSwitchDisplay()}
             title={
               !isOnSecondaryDisplay && secondaryDisplayAvailable === false
-                ? '未检测到副屏（当前仅检测到 1 块主显示器，接入外接副屏后点击「一键自检」即可启用）'
+                ? '未检测到副屏，请点击下方「安装/启用虚拟副屏」或连接物理副屏'
                 : isOnSecondaryDisplay
                   ? '将 BOSS 窗口拉回主屏'
                   : '将 BOSS 窗口切换至副屏（待机与运行中均可随时切换）'
@@ -528,8 +729,19 @@ export function HostingTab({
         </div>
 
         {!isOnSecondaryDisplay && secondaryDisplayAvailable === false && (
-          <div className="display-single-hint">
-            未检测到副屏（当前仅 1 块主显示器，接入外接副屏后点击「一键自检」即可启用）
+          <div className="display-single-bar">
+            <span className="display-single-hint">
+              当前仅 1 块主屏，安装虚拟副屏后即可一键切副屏托管。
+            </span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              disabled={busyAction !== null}
+              onClick={() => void handleInstallVirtualDisplay()}
+            >
+              <MonitorUp size={11} />
+              安装虚拟副屏
+            </button>
           </div>
         )}
       </section>
@@ -564,23 +776,16 @@ export function HostingTab({
                 <label className="field-label" htmlFor="hosting-job-select">
                   本机离线岗位
                 </label>
-                <select
+                <SearchableSelect
                   id="hosting-job-select"
-                  className="select-input"
+                  ariaLabel="选择本机离线岗位"
                   value={selectedJobId}
-                  onChange={(e) => onSelectJobId(e.target.value)}
-                  disabled={isRunning}
-                >
-                  {jobs.length === 0 ? (
-                    <option value="">本机离线目录暂无岗位文件</option>
-                  ) : (
-                    jobs.map((job) => (
-                      <option key={job.id} value={job.id}>
-                        {job.company} · {job.title}
-                      </option>
-                    ))
-                  )}
-                </select>
+                  options={offlineJobOptions}
+                  placeholder="本机离线目录暂无岗位文件"
+                  searchPlaceholder="搜索本地企业或岗位（支持首字母）"
+                  disabled={isRunning || jobs.length === 0}
+                  onChange={onSelectJobId}
+                />
               </div>
             </div>
           )}

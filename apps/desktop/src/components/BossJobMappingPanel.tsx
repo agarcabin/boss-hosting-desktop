@@ -1,0 +1,611 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  BookOpen,
+  Briefcase,
+  CheckCircle2,
+  ExternalLink,
+  Layers,
+  Loader2,
+  RefreshCw,
+  Sparkles,
+  Zap,
+} from 'lucide-react';
+import type {
+  BossPublishedJob,
+  BossPublishedJobsResult,
+  DailyMappingResult,
+  PlatformStatusResult,
+  SelectorCatalogResult,
+  SelectorCompanyGroup,
+  SelectorJobItem,
+} from '../types/ipc';
+import { ipc } from '../lib/ipc';
+import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
+
+interface BossJobMappingPanelProps {
+  platformStatus: PlatformStatusResult;
+  catalog: SelectorCatalogResult | null;
+  publishedJobs: BossPublishedJob[];
+  publishedJobsMeta: Omit<BossPublishedJobsResult, 'jobs'> | null;
+  isHostingRunning?: boolean;
+  onFetchPublishedJobs: () => Promise<void>;
+  onWakeBoss: () => Promise<void>;
+  onRefreshCatalog: () => Promise<void>;
+  onMappingConfirmed: (mapping: DailyMappingResult) => void;
+  onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
+}
+
+interface RowDraft {
+  companyId: number | null;
+  jobId: number | null;
+  replyEnabled: boolean;
+  saving: boolean;
+  justSavedLabel: string | null;
+  error: string | null;
+  suggested: boolean;
+}
+
+/** Suggest the best matching cloud (company, job) pair for an unmapped BOSS published job. */
+function findBestSuggestion(
+  bossJob: BossPublishedJob,
+  companies: SelectorCompanyGroup[],
+): { companyId: number; jobId: number } | null {
+  if (companies.length === 0) return null;
+  const targetTitle = (bossJob.title || '').trim().toLowerCase();
+  const targetCompany = (bossJob.company || '').trim().toLowerCase();
+  if (!targetTitle) return null;
+
+  let bestScore = 0;
+  let bestPair: { companyId: number; jobId: number } | null = null;
+
+  for (const comp of companies) {
+    const compName = (comp.company_name || '').trim().toLowerCase();
+    const compBonus =
+      targetCompany && (compName.includes(targetCompany) || targetCompany.includes(compName))
+        ? 30
+        : 0;
+    for (const job of comp.jobs) {
+      const jt = (job.title || '').trim().toLowerCase();
+      let score = compBonus;
+      if (jt === targetTitle) {
+        score += 100;
+      } else if (jt.includes(targetTitle) || targetTitle.includes(jt)) {
+        score += 70;
+      } else {
+        // Character overlap heuristic for similar titles (e.g. "数控车床工" vs "数控车床操作工")
+        let overlap = 0;
+        for (const ch of targetTitle) {
+          if (ch.trim() && jt.includes(ch)) overlap += 1;
+        }
+        const ratio = overlap / Math.max(1, targetTitle.length);
+        if (ratio >= 0.5) {
+          score += Math.round(ratio * 50);
+        }
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestPair = { companyId: comp.company_id, jobId: job.job_id };
+      }
+    }
+  }
+  return bestScore >= 40 ? bestPair : null;
+}
+
+/**
+ * Real-time BOSS Published Jobs <-> Cloud Company & Job Mapping Library.
+ * Every change immediately persists to cloud API, reloads active wordbook + RAG context,
+ * and safely hot-swaps an active hosting loop without restarting.
+ */
+export function BossJobMappingPanel({
+  platformStatus,
+  catalog,
+  publishedJobs,
+  publishedJobsMeta,
+  isHostingRunning = false,
+  onFetchPublishedJobs,
+  onWakeBoss,
+  onRefreshCatalog,
+  onMappingConfirmed,
+  onNotify,
+}: BossJobMappingPanelProps): React.JSX.Element {
+  const companies = catalog?.items ?? [];
+  const dailyMappings = platformStatus.daily_mappings ?? [];
+  const activeMapping = platformStatus.active_mapping;
+  const isPlatformOnline = Boolean(
+    platformStatus.authenticated && !platformStatus.offline_mode && !platformStatus.is_guest,
+  );
+
+  const [busyTop, setBusyTop] = useState<'fetch' | 'catalog' | 'wake' | null>(null);
+  const [drafts, setDrafts] = useState<Record<string, RowDraft>>({});
+
+  const companyOptions: SearchableSelectOption[] = useMemo(
+    () =>
+      companies.map((comp) => ({
+        value: String(comp.company_id),
+        label: comp.company_name,
+        sublabel: `${comp.city ? `${comp.city} · ` : ''}${comp.jobs.length} 个在招岗`,
+        keywords: [comp.company_code, comp.city].filter(Boolean),
+      })),
+    [companies],
+  );
+
+  const jobOptionsByCompany = useMemo(() => {
+    const map = new Map<number, SearchableSelectOption[]>();
+    for (const comp of companies) {
+      map.set(
+        comp.company_id,
+        comp.jobs.map((job: SelectorJobItem) => ({
+          value: String(job.job_id),
+          label: job.title,
+          sublabel: job.salary_structure || job.work_location || undefined,
+          badge: job.wordbook ? `v${job.wordbook.version}` : undefined,
+          badgeTone: job.rag_sync.rag_ready ? 'ok' : 'brand',
+          keywords: [job.job_code, job.work_location, job.wordbook?.title || ''].filter(Boolean),
+        })),
+      );
+    }
+    return map;
+  }, [companies]);
+
+  // Hydrate row drafts from saved daily_mappings or smart suggestions whenever jobs/catalog update
+  useEffect(() => {
+    if (publishedJobs.length === 0) return;
+    setDrafts((prev) => {
+      const next: Record<string, RowDraft> = { ...prev };
+      for (const bJob of publishedJobs) {
+        const saved =
+          dailyMappings.find((m) => m.boss_published_title === bJob.title) ??
+          (activeMapping?.boss_published_title === bJob.title ? activeMapping : undefined);
+        const existing = next[bJob.key];
+
+        if (saved) {
+          if (!existing || (!existing.saving && existing.jobId !== saved.job_id)) {
+            next[bJob.key] = {
+              companyId: saved.company_id,
+              jobId: saved.job_id,
+              replyEnabled: saved.reply_enabled !== false,
+              saving: false,
+              justSavedLabel: existing?.justSavedLabel ?? null,
+              error: null,
+              suggested: false,
+            };
+          }
+        } else if (!existing) {
+          const suggestion = findBestSuggestion(bJob, companies);
+          next[bJob.key] = {
+            companyId: suggestion?.companyId ?? null,
+            jobId: suggestion?.jobId ?? null,
+            replyEnabled: true,
+            saving: false,
+            justSavedLabel: null,
+            error: null,
+            suggested: suggestion !== null,
+          };
+        }
+      }
+      return next;
+    });
+  }, [publishedJobs, dailyMappings, activeMapping, companies]);
+
+  const applyLiveMapping = async (
+    bJob: BossPublishedJob,
+    companyId: number,
+    jobId: number,
+    replyEnabled: boolean,
+  ) => {
+    const comp = companies.find((c) => c.company_id === companyId);
+    const job = comp?.jobs.find((j) => j.job_id === jobId);
+    if (!comp || !job) return;
+
+    setDrafts((prev) => ({
+      ...prev,
+      [bJob.key]: {
+        companyId,
+        jobId,
+        replyEnabled,
+        saving: true,
+        justSavedLabel: null,
+        error: null,
+        suggested: false,
+      },
+    }));
+
+    try {
+      const accLabel = publishedJobsMeta?.account_label || '当前BOSS账号';
+      const mapping = await ipc.platformConfirmMapping({
+        boss_account_label: accLabel,
+        boss_published_title: bJob.title,
+        company_id: comp.company_id,
+        job_id: job.job_id,
+        wordbook_id: job.wordbook?.id ?? null,
+        reply_enabled: replyEnabled,
+      });
+      onMappingConfirmed(mapping);
+      setDrafts((prev) => ({
+        ...prev,
+        [bJob.key]: {
+          companyId: mapping.company_id,
+          jobId: mapping.job_id,
+          replyEnabled: mapping.reply_enabled,
+          saving: false,
+          justSavedLabel: mapping.hot_reloaded ? '已热切生效' : '已实时生效',
+          error: null,
+          suggested: false,
+        },
+      }));
+      onNotify(
+        mapping.hot_reloaded
+          ? `已实时热切映射与词库：${bJob.title} ⇄ ${comp.company_name} · ${job.title}`
+          : `映射已实时生效：${bJob.title} ⇄ ${comp.company_name} · ${job.title}`,
+        'info',
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setDrafts((prev) => ({
+        ...prev,
+        [bJob.key]: {
+          ...(prev[bJob.key] ?? {
+            companyId,
+            jobId,
+            replyEnabled,
+            suggested: false,
+          }),
+          saving: false,
+          justSavedLabel: null,
+          error: msg,
+        },
+      }));
+      onNotify(`映射实时保存失败：${msg}`, 'error');
+    }
+  };
+
+  const handleCompanySelect = (bJob: BossPublishedJob, rawCompanyId: string) => {
+    if (!rawCompanyId) {
+      setDrafts((prev) => ({
+        ...prev,
+        [bJob.key]: {
+          companyId: null,
+          jobId: null,
+          replyEnabled: prev[bJob.key]?.replyEnabled ?? true,
+          saving: false,
+          justSavedLabel: null,
+          error: null,
+          suggested: false,
+        },
+      }));
+      return;
+    }
+    const nextCompId = Number(rawCompanyId);
+    const comp = companies.find((c) => c.company_id === nextCompId);
+    const firstJob = comp?.jobs[0] ?? null;
+    const replyEnabled = drafts[bJob.key]?.replyEnabled ?? true;
+
+    if (firstJob && isPlatformOnline) {
+      void applyLiveMapping(bJob, nextCompId, firstJob.job_id, replyEnabled);
+    } else {
+      setDrafts((prev) => ({
+        ...prev,
+        [bJob.key]: {
+          companyId: nextCompId,
+          jobId: firstJob?.job_id ?? null,
+          replyEnabled,
+          saving: false,
+          justSavedLabel: null,
+          error: null,
+          suggested: false,
+        },
+      }));
+    }
+  };
+
+  const handleJobSelect = (bJob: BossPublishedJob, rawJobId: string) => {
+    const current = drafts[bJob.key];
+    if (!rawJobId || !current?.companyId) return;
+    const nextJobId = Number(rawJobId);
+    const replyEnabled = current.replyEnabled;
+    if (isPlatformOnline) {
+      void applyLiveMapping(bJob, current.companyId, nextJobId, replyEnabled);
+    }
+  };
+
+  const handleReplyToggle = (bJob: BossPublishedJob, checked: boolean) => {
+    const current = drafts[bJob.key];
+    setDrafts((prev) => ({
+      ...prev,
+      [bJob.key]: {
+        companyId: current?.companyId ?? null,
+        jobId: current?.jobId ?? null,
+        replyEnabled: checked,
+        saving: false,
+        justSavedLabel: null,
+        error: null,
+        suggested: current?.suggested ?? false,
+      },
+    }));
+    if (current?.companyId && current?.jobId && isPlatformOnline) {
+      void applyLiveMapping(bJob, current.companyId, current.jobId, checked);
+    }
+  };
+
+  const handleFetchClick = async () => {
+    setBusyTop('fetch');
+    try {
+      await onFetchPublishedJobs();
+    } finally {
+      setBusyTop(null);
+    }
+  };
+
+  const handleCatalogClick = async () => {
+    setBusyTop('catalog');
+    try {
+      await onRefreshCatalog();
+      onNotify('已刷新云端企业与岗位目录', 'info');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyTop(null);
+    }
+  };
+
+  const handleWakeClick = async () => {
+    setBusyTop('wake');
+    try {
+      await onWakeBoss();
+    } finally {
+      setBusyTop(null);
+    }
+  };
+
+  if (!isPlatformOnline) {
+    return <></>;
+  }
+
+  return (
+    <section className="card boss-mapping-card" aria-label="BOSS 已发布岗位实时云端映射库">
+      <div className="card-row">
+        <div className="cloud-selector__head">
+          <Briefcase size={13} className="text-brand" />
+          <span className="card-header-mini">BOSS 岗位 ⇄ 云端映射库</span>
+          {publishedJobs.length > 0 && (
+            <span className="count-pill">{publishedJobs.length}</span>
+          )}
+        </div>
+        <div className="btn-inline">
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            disabled={busyTop !== null}
+            onClick={() => void handleFetchClick()}
+            title="从当前已登录的 BOSS 账号拉取全部已发布岗位"
+          >
+            <RefreshCw size={11} className={busyTop === 'fetch' ? 'spin' : ''} />
+            拉取岗位
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            disabled={busyTop !== null}
+            onClick={() => void handleCatalogClick()}
+            title="刷新云端企业与统一岗位目录"
+          >
+            <Layers size={11} className={busyTop === 'catalog' ? 'spin' : ''} />
+            云端库
+          </button>
+        </div>
+      </div>
+
+      <div className="boss-mapping-sub">
+        <Zap size={11} />
+        <span>
+          {isHostingRunning
+            ? '修改映射后自动热切换当前词库与 RAG 上下文，无需重启'
+            : '支持中文 / 拼音 / 首字母搜索（如 hd、qs、mk），选择即实时保存生效'}
+        </span>
+      </div>
+
+      {publishedJobs.length === 0 ? (
+        <div className="boss-mapping-empty">
+          <div className="boss-mapping-empty__text">
+            {publishedJobsMeta?.message ||
+              '点击上方「一键自检」或「拉取岗位」自动获取 BOSS 已发布岗位列表。'}
+          </div>
+          <div className="btn-inline">
+            {(publishedJobsMeta?.action_hint === 'wake_boss' ||
+              publishedJobsMeta?.code === 'boss_not_running' ||
+              publishedJobsMeta?.code === 'boss_tray_hidden') && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={busyTop !== null}
+                onClick={() => void handleWakeClick()}
+              >
+                <ExternalLink size={11} />
+                唤起 BOSS
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary btn-xs"
+              disabled={busyTop !== null}
+              onClick={() => void handleFetchClick()}
+            >
+              <RefreshCw size={11} className={busyTop === 'fetch' ? 'spin' : ''} />
+              立即拉取 BOSS 岗位
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="boss-mapping-list">
+          {publishedJobs.map((bJob) => {
+            const draft = drafts[bJob.key];
+            const savedRecord = dailyMappings.find(
+              (m) => m.boss_published_title === bJob.title,
+            );
+            const isCurrentTarget =
+              activeMapping?.boss_published_title === bJob.title &&
+              activeMapping?.job_id === (draft?.jobId ?? savedRecord?.job_id);
+            const isSynced =
+              Boolean(savedRecord) &&
+              draft?.jobId === savedRecord?.job_id &&
+              draft?.companyId === savedRecord?.company_id &&
+              !draft?.saving;
+            const jobOpts =
+              draft?.companyId != null
+                ? jobOptionsByCompany.get(draft.companyId) ?? []
+                : [];
+            const selectedCloudComp = companies.find(
+              (c) => c.company_id === draft?.companyId,
+            );
+            const selectedCloudJob = selectedCloudComp?.jobs.find(
+              (j) => j.job_id === draft?.jobId,
+            );
+
+            return (
+              <div
+                key={bJob.key}
+                className={`boss-map-row ${isCurrentTarget ? 'is-active-target' : ''}`}
+              >
+                <div className="boss-map-row__head">
+                  <div className="boss-map-row__title-wrap">
+                    <span className="boss-map-row__title" title={bJob.title}>
+                      {bJob.title}
+                    </span>
+                    {bJob.summary && (
+                      <span className="boss-map-row__meta">{bJob.summary}</span>
+                    )}
+                  </div>
+
+                  <div className="boss-map-row__status">
+                    {draft?.saving ? (
+                      <span className="cloud-pill cloud-pill--brand">
+                        <Loader2 size={10} className="spin" />
+                        同步中
+                      </span>
+                    ) : isSynced ? (
+                      <span className="cloud-pill cloud-pill--ok">
+                        <CheckCircle2 size={10} />
+                        {draft?.justSavedLabel || (isCurrentTarget ? '当前生效' : '已同步')}
+                      </span>
+                    ) : draft?.suggested ? (
+                      <span className="cloud-pill cloud-pill--warn">
+                        <Sparkles size={10} />
+                        建议匹配
+                      </span>
+                    ) : (
+                      <span className="cloud-pill cloud-pill--muted">待映射</span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="boss-map-row__selectors">
+                  <div className="boss-map-row__field">
+                    <span className="boss-map-row__field-lbl">云端企业</span>
+                    <SearchableSelect
+                      compact
+                      clearable
+                      ariaLabel={`为 ${bJob.title} 选择云端企业`}
+                      value={draft?.companyId != null ? String(draft.companyId) : ''}
+                      options={companyOptions}
+                      placeholder="搜企业（支持首字母）"
+                      searchPlaceholder="输中文 / 拼音 / 首字母..."
+                      disabled={draft?.saving || companies.length === 0}
+                      onChange={(val) => handleCompanySelect(bJob, val)}
+                    />
+                  </div>
+                  <div className="boss-map-row__field">
+                    <span className="boss-map-row__field-lbl">云端岗位</span>
+                    <SearchableSelect
+                      compact
+                      ariaLabel={`为 ${bJob.title} 选择云端岗位`}
+                      value={draft?.jobId != null ? String(draft.jobId) : ''}
+                      options={jobOpts}
+                      placeholder={
+                        draft?.companyId == null ? '请先选企业' : '搜岗位（支持首字母）'
+                      }
+                      searchPlaceholder="输岗位名 / 首字母..."
+                      disabled={draft?.saving || draft?.companyId == null || jobOpts.length === 0}
+                      onChange={(val) => handleJobSelect(bJob, val)}
+                    />
+                  </div>
+                </div>
+
+                <div className="boss-map-row__foot">
+                  <label className="boss-map-row__reply-toggle">
+                    <input
+                      type="checkbox"
+                      checked={draft?.replyEnabled ?? true}
+                      disabled={draft?.saving}
+                      onChange={(e) => handleReplyToggle(bJob, e.target.checked)}
+                    />
+                    <span>自动回复</span>
+                  </label>
+
+                  <div className="boss-map-row__foot-right">
+                    {selectedCloudJob && (
+                      <span
+                        className={`mini-meta-tag ${
+                          selectedCloudJob.rag_sync.rag_ready ? 'is-ok' : 'is-muted'
+                        }`}
+                      >
+                        <BookOpen size={10} />
+                        {selectedCloudJob.wordbook
+                          ? `词库v${selectedCloudJob.wordbook.version}`
+                          : '无词库'}
+                        {selectedCloudJob.rag_sync.rag_ready ? ' · RAG✓' : ''}
+                      </span>
+                    )}
+
+                    {draft?.suggested && draft.companyId && draft.jobId && (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-xs"
+                        disabled={draft.saving}
+                        onClick={() =>
+                          void applyLiveMapping(
+                            bJob,
+                            draft.companyId!,
+                            draft.jobId!,
+                            draft.replyEnabled,
+                          )
+                        }
+                      >
+                        采纳并生效
+                      </button>
+                    )}
+
+                    {isSynced && !isCurrentTarget && draft?.companyId && draft?.jobId && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-xs"
+                        disabled={draft.saving}
+                        onClick={() =>
+                          void applyLiveMapping(
+                            bJob,
+                            draft.companyId!,
+                            draft.jobId!,
+                            draft.replyEnabled,
+                          )
+                        }
+                      >
+                        设为当前目标
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {draft?.error && (
+                  <div className="boss-map-row__error" role="alert">
+                    <AlertCircle size={11} />
+                    <span>{draft.error}</span>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}

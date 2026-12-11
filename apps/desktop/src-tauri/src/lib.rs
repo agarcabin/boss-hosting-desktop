@@ -122,6 +122,35 @@ fn set_input_focus_mode(state: State<'_, AppState>, enabled: bool) -> Result<(),
 }
 
 #[tauri::command]
+fn set_standalone_auth_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<BossWindowEvent, String> {
+    let ev = state.dock.set_standalone_auth_mode(enabled)?;
+    let _ = app.emit("event.boss_window", &ev);
+    Ok(ev)
+}
+
+#[tauri::command]
+fn start_window_drag(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.start_dragging()
+            .map_err(|e| format!("窗口拖动失败：{e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn minimize_window(app: AppHandle) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("main") {
+        win.minimize()
+            .map_err(|e| format!("窗口最小化失败：{e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn get_dock_status(state: State<'_, AppState>) -> Result<BossWindowEvent, String> {
     Ok(state.dock.current_status())
 }
@@ -286,6 +315,9 @@ pub fn run() {
             dock_pointer_enter,
             dock_pointer_leave,
             set_input_focus_mode,
+            set_standalone_auth_mode,
+            start_window_drag,
+            minimize_window,
             get_dock_status,
             wake_boss_client,
             open_desktop_dir,
@@ -305,6 +337,8 @@ pub fn run() {
                 if let Ok(hwnd) = main_win.hwnd() {
                     #[allow(clippy::unnecessary_cast)]
                     let raw_hwnd = hwnd.0 as isize;
+                    // Hold initial placement until frontend resolves standalone login vs docked mode.
+                    state.dock.set_bootstrap_hold(true);
                     state.dock.start(handle.clone(), raw_hwnd);
                 }
             }

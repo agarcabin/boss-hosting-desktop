@@ -17,6 +17,27 @@ pub const MIN_SIDEBAR_LOGICAL_HEIGHT: u32 = 320;
 pub const FULLSCREEN_WORK_AREA_TOLERANCE_PX: i32 = 16;
 /// Default hover-leave delay (ms) before an unpinned external drawer auto-collapses to the 10px strip.
 pub const AUTO_COLLAPSE_LEAVE_DELAY_MS: u64 = 350;
+/// Logical width (in 96-DPI DIPs) of the centered standalone login/registration window.
+pub const STANDALONE_AUTH_LOGICAL_WIDTH: u32 = 436;
+/// Logical height (in 96-DPI DIPs) of the centered standalone login/registration window.
+pub const STANDALONE_AUTH_LOGICAL_HEIGHT: u32 = 636;
+
+/// Compute a centered, DPI-aware physical-pixel rectangle inside `monitor.work_rect`
+/// for the standalone authentication window before the user logs in.
+pub fn compute_standalone_auth_rect(monitor: MonitorWorkArea) -> Rect {
+    let work = monitor.work_rect;
+    let max_w = (work.width() - 32).max(320).min(work.width().max(1));
+    let max_h = (work.height() - 32).max(420).min(work.height().max(1));
+    let w = monitor
+        .logical_to_physical(STANDALONE_AUTH_LOGICAL_WIDTH)
+        .min(max_w);
+    let h = monitor
+        .logical_to_physical(STANDALONE_AUTH_LOGICAL_HEIGHT)
+        .min(max_h);
+    let left = work.left + (work.width() - w) / 2;
+    let top = work.top + (work.height() - h) / 2;
+    Rect::new(left, top, left + w, top + h)
+}
 
 /// Four-state docking state machine for the companion sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -1384,5 +1405,46 @@ mod tests {
         assert_eq!(adj, Rect::new(130, 60, 1930, 1460));
         assert_eq!(adj.right, sb.left);
         assert_eq!(sb, Rect::new(1930, 60, 2560, 1460));
+    }
+
+    #[test]
+    fn test_compute_standalone_auth_rect_centered_across_dpis() {
+        let mon_100 = MonitorWorkArea {
+            work_rect: Rect::new(0, 0, 1920, 1040),
+            monitor_rect: Rect::new(0, 0, 1920, 1080),
+            dpi_x: 96,
+            dpi_y: 96,
+        };
+        let r100 = compute_standalone_auth_rect(mon_100);
+        assert_eq!(r100.width(), STANDALONE_AUTH_LOGICAL_WIDTH as i32);
+        assert_eq!(r100.height(), STANDALONE_AUTH_LOGICAL_HEIGHT as i32);
+        assert_eq!(r100.left, (1920 - 436) / 2);
+        assert_eq!(r100.top, (1040 - 636) / 2);
+
+        let mon_175 = MonitorWorkArea {
+            work_rect: Rect::new(0, 0, 2560, 1520),
+            monitor_rect: Rect::new(0, 0, 2560, 1600),
+            dpi_x: 168,
+            dpi_y: 168,
+        };
+        let r175 = compute_standalone_auth_rect(mon_175);
+        assert_eq!(r175.width(), mon_175.logical_to_physical(STANDALONE_AUTH_LOGICAL_WIDTH));
+        assert_eq!(r175.height(), mon_175.logical_to_physical(STANDALONE_AUTH_LOGICAL_HEIGHT));
+        assert!(r175.left > mon_175.work_rect.left);
+        assert!(r175.right < mon_175.work_rect.right);
+        assert!(r175.top > mon_175.work_rect.top);
+        assert!(r175.bottom < mon_175.work_rect.bottom);
+
+        // Compact 1366x728 work area clamps cleanly within margin.
+        let mon_compact = MonitorWorkArea {
+            work_rect: Rect::new(0, 0, 1366, 728),
+            monitor_rect: Rect::new(0, 0, 1366, 768),
+            dpi_x: 144,
+            dpi_y: 144,
+        };
+        let rc = compute_standalone_auth_rect(mon_compact);
+        assert!(rc.height() <= mon_compact.work_rect.height() - 32);
+        assert!(rc.top >= mon_compact.work_rect.top);
+        assert!(rc.bottom <= mon_compact.work_rect.bottom);
     }
 }

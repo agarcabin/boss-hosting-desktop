@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Clock, FolderOpen, Save, UserCheck, MessageSquareWarning } from 'lucide-react';
 import type {
   JobSummary,
@@ -7,6 +7,7 @@ import type {
   TakeoverItem,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
+import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 
 interface ReplyTabProps {
   mappings: ReplyMappingRow[];
@@ -26,6 +27,17 @@ export function ReplyTab({
   onNotify,
 }: ReplyTabProps): React.JSX.Element {
   const [saving, setSaving] = useState(false);
+
+  const jobOptions: SearchableSelectOption[] = useMemo(
+    () =>
+      jobs.map((j) => ({
+        value: j.id,
+        label: j.title,
+        sublabel: j.company,
+        keywords: [j.company, j.title],
+      })),
+    [jobs],
+  );
 
   const updateRow = (index: number, patch: Partial<ReplyMappingRow>) => {
     const next = mappings.map((row, i) => (i === index ? { ...row, ...patch } : row));
@@ -124,18 +136,16 @@ export function ReplyTab({
                     <span className="mini-count">{row.pending_count}</span>
                   )}
                 </div>
-                <select
-                  className="select-input select-input--compact"
+                <SearchableSelect
+                  compact
+                  clearable
+                  ariaLabel={`为 ${row.boss_job_name} 选择绑定规则`}
                   value={row.config_job_id}
-                  onChange={(e) => updateRow(idx, { config_job_id: e.target.value })}
-                >
-                  <option value="">不绑定</option>
-                  {jobs.map((j) => (
-                    <option key={j.id} value={j.id}>
-                      {j.title}
-                    </option>
-                  ))}
-                </select>
+                  options={jobOptions}
+                  placeholder="不绑定"
+                  searchPlaceholder="搜索岗位 / 首字母..."
+                  onChange={(val) => updateRow(idx, { config_job_id: val })}
+                />
               </div>
             ))}
           </div>

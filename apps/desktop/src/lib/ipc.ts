@@ -7,11 +7,14 @@ import type {
   AnomalyStatusResult,
   AppConfigResult,
   AppConfigSavePayload,
+  BossPublishedJob,
+  BossPublishedJobsResult,
   BossWindowEvent,
   ConnectivityTestResult,
   DailyMappingPayload,
   DailyMappingResult,
   DiagnosticsExportResult,
+  DisplaySwitchVerifyResult,
   DockMode,
   DockSide,
   EffectiveWordbookInfo,
@@ -21,7 +24,10 @@ import type {
   JobSummary,
   JobSwitches,
   LogEntry,
+  PlatformAutoLoginResult,
+  PlatformDailyMappingsResult,
   PlatformLoginPayload,
+  PlatformLoginPrefs,
   PlatformRegisterPayload,
   PlatformRuntimeAiResult,
   PlatformStatusResult,
@@ -34,6 +40,7 @@ import type {
   SelfCheckResult,
   SystemHealthResult,
   TakeoverItem,
+  VirtualDisplayInstallResult,
   WordbooksSyncResult,
 } from '../types/ipc';
 
@@ -205,25 +212,34 @@ const previewState: {
   dockMode: DockMode;
   dockPinned: boolean;
   dockSide: DockSide;
+  standaloneAuth: boolean;
   configured: boolean;
   config: AppConfigResult;
   runStatus: RunStatusResult;
   activeAlert: ActiveAlert | null;
   previewResumeRejectOnce: boolean;
   jobs: JobSummary[];
+  publishedJobs: BossPublishedJob[];
+  previewHasSecondaryDisplay: boolean;
+  previewSwitchVerified: boolean;
   mappings: ReplyMappingRow[];
   takeovers: TakeoverItem[];
   logs: LogEntry[];
   platformStatus: PlatformStatusResult;
   selectorCatalog: SelectorCatalogResult;
   syncedWordbooks: WordbooksSyncResult;
+  savedPasswordInMemory: string;
 } = {
   dockMode: 'docked_drawer',
   dockPinned: false,
   dockSide: 'right_external',
+  standaloneAuth: false,
   configured: false,
   activeAlert: null,
   previewResumeRejectOnce: false,
+  previewHasSecondaryDisplay: true,
+  previewSwitchVerified: true,
+  savedPasswordInMemory: '',
   config: {
     configured: false,
     llm: {
@@ -289,6 +305,30 @@ const previewState: {
       },
     },
   ],
+  publishedJobs: [
+    {
+      key: 'boss:数控车床操作工',
+      title: '数控车床操作工',
+      company: '示例智造科技',
+      city: '苏州',
+      salary: '7-9K',
+      status: 'active',
+      status_label: '开放中',
+      summary: '苏州 · 7-9K · 开放中',
+      source: 'job_management',
+    },
+    {
+      key: 'boss:SMT 质检员',
+      title: 'SMT 质检员',
+      company: '测试秋水半导体',
+      city: '无锡',
+      salary: '6-8K',
+      status: 'active',
+      status_label: '开放中',
+      summary: '无锡 · 6-8K · 开放中',
+      source: 'job_management',
+    },
+  ],
   mappings: [
     {
       boss_job_name: '高级前端工程师',
@@ -327,11 +367,20 @@ const previewState: {
     rag_profile: null,
     cloud_rag_ready: false,
     active_mapping: null,
+    daily_mappings: [],
     pending_queue_size: 0,
+    login_prefs: {
+      remember_password: true,
+      auto_login: true,
+      auto_launch_boss: true,
+      saved_username: '',
+      has_saved_password: false,
+      auto_login_paused: false,
+    },
   },
   selectorCatalog: {
-    company_count: 1,
-    job_count: 2,
+    company_count: 3,
+    job_count: 4,
     items: [
       {
         company_id: 101,
@@ -378,6 +427,64 @@ const previewState: {
               active_slices: 0,
               last_synced_at: null,
               rag_ready: false,
+            },
+          },
+        ],
+      },
+      {
+        company_id: 102,
+        company_code: 'COMP-DEMO02',
+        company_name: '测试秋水半导体科技',
+        city: '无锡',
+        status: 'active',
+        jobs: [
+          {
+            job_id: 203,
+            job_code: 'JOB-DEMO03',
+            title: '晶圆测试技术员（示例）',
+            salary_structure: '综合 8000-11000 元/月',
+            work_location: '高新区示例路',
+            status: 'active',
+            content_sha256: 'demo_sha_203',
+            wordbook: {
+              id: 303,
+              code: 'WB-DEMO03',
+              title: '晶圆测试词库',
+              version: 4,
+            },
+            rag_sync: {
+              active_slices: 8,
+              last_synced_at: '2026-12-11T08:30:00Z',
+              rag_ready: true,
+            },
+          },
+        ],
+      },
+      {
+        company_id: 103,
+        company_code: 'COMP-DEMO03',
+        company_name: '演示美康精密电子',
+        city: '昆山',
+        status: 'active',
+        jobs: [
+          {
+            job_id: 204,
+            job_code: 'JOB-DEMO04',
+            title: '产线装配技工（示例）',
+            salary_structure: '综合 6800-8500 元/月',
+            work_location: '开发西区示例厂区',
+            status: 'active',
+            content_sha256: 'demo_sha_204',
+            wordbook: {
+              id: 304,
+              code: 'WB-DEMO04',
+              title: '装配技工词库',
+              version: 2,
+            },
+            rag_sync: {
+              active_slices: 4,
+              last_synced_at: '2026-12-11T09:00:00Z',
+              rag_ready: true,
             },
           },
         ],
@@ -513,41 +620,133 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       } satisfies AnomalyAcknowledgeResult as T;
     }
 
-    case 'system.self_check':
+    case 'boss.fetch_published_jobs':
+      return {
+        ok: true,
+        code: 'ok',
+        message: `已拉取 ${previewState.publishedJobs.length} 个 BOSS 已发布岗位（预览）`,
+        source: 'job_management',
+        account_label: '演示BOSS账号',
+        jobs: structuredClone(previewState.publishedJobs),
+        total_count: previewState.publishedJobs.length,
+        active_count: previewState.publishedJobs.length,
+        closed_count: 0,
+        fetched_at: new Date().toLocaleTimeString(),
+      } satisfies BossPublishedJobsResult as T;
+
+    case 'display.install_virtual_display': {
+      previewState.previewHasSecondaryDisplay = true;
+      previewState.previewSwitchVerified = true;
+      return {
+        ok: true,
+        state: 'started',
+        device: 'DISPLAY2',
+        mode: 'persistent',
+        driver_installed: true,
+        driver_installed_now: false,
+        virtual_display_active: true,
+        monitor_count: 2,
+        secondary_display_available: true,
+        secondary_switch_verified: true,
+        message: '预览模式：已启用 Parsec VDD 虚拟副屏，且切副屏往返验证通过',
+      } satisfies VirtualDisplayInstallResult as T;
+    }
+
+    case 'display.verify_switch': {
+      if (!previewState.previewHasSecondaryDisplay) {
+        return {
+          ok: false,
+          verified: false,
+          code: 'no_secondary_display',
+          message: '当前仅检测到 1 块主显示器，请先安装/启用虚拟副屏',
+          monitor_count: 1,
+          secondary_display_available: false,
+        } satisfies DisplaySwitchVerifyResult as T;
+      }
+      previewState.previewSwitchVerified = true;
+      return {
+        ok: true,
+        verified: true,
+        code: 'verified',
+        secondary_device: 'DISPLAY2',
+        monitor_count: 2,
+        secondary_display_available: true,
+        returned_to_primary: true,
+        message: '副屏可切换性验证通过（BOSS 窗口已成功移入副屏并无异常切回主屏）',
+      } satisfies DisplaySwitchVerifyResult as T;
+    }
+
+    case 'system.self_check': {
+      const hasSec = previewState.previewHasSecondaryDisplay;
+      const verified = hasSec && previewState.previewSwitchVerified;
+      const monitors = hasSec
+        ? [
+            {
+              index: 0,
+              is_primary: true,
+              device: 'DISPLAY1',
+              rect: [0, 0, 2560, 1600] as [number, number, number, number],
+              work_rect: [0, 0, 2560, 1520] as [number, number, number, number],
+              width: 2560,
+              height: 1600,
+            },
+            {
+              index: 1,
+              is_primary: false,
+              device: 'DISPLAY2',
+              rect: [2560, 0, 4480, 1080] as [number, number, number, number],
+              work_rect: [2560, 0, 4480, 1040] as [number, number, number, number],
+              width: 1920,
+              height: 1080,
+            },
+          ]
+        : [
+            {
+              index: 0,
+              is_primary: true,
+              device: 'DISPLAY1',
+              rect: [0, 0, 2560, 1600] as [number, number, number, number],
+              work_rect: [0, 0, 2560, 1520] as [number, number, number, number],
+              width: 2560,
+              height: 1600,
+            },
+          ];
       return {
         ok: true,
         checked_at: new Date().toLocaleTimeString(),
-        monitors: [
-          {
-            index: 0,
-            is_primary: true,
-            device: 'DISPLAY1',
-            rect: [0, 0, 2560, 1600],
-            work_rect: [0, 0, 2560, 1520],
-            width: 2560,
-            height: 1600,
-          },
-          {
-            index: 1,
-            is_primary: false,
-            device: 'DISPLAY2',
-            rect: [2560, 0, 4480, 1080],
-            work_rect: [2560, 0, 4480, 1040],
-            width: 1920,
-            height: 1080,
-          },
-        ],
-        monitor_count: 2,
-        secondary_display_available: true,
+        monitors,
+        monitor_count: monitors.length,
+        secondary_display_available: hasSec,
+        secondary_switch_verified: verified,
+        secondary_display_ready: verified,
+        vdd_driver_installed: hasSec,
+        virtual_display_active: false,
         display_target: previewState.runStatus.on_secondary_display ? 'secondary' : 'primary',
         on_secondary_display: previewState.runStatus.on_secondary_display,
+        published_jobs: structuredClone(previewState.publishedJobs),
+        published_jobs_meta: {
+          ok: true,
+          code: 'ok',
+          message: `已拉取 ${previewState.publishedJobs.length} 个 BOSS 已发布岗位`,
+          source: 'job_management',
+          account_label: '演示BOSS账号',
+          total_count: previewState.publishedJobs.length,
+          active_count: previewState.publishedJobs.length,
+          closed_count: 0,
+          fetched_at: new Date().toLocaleTimeString(),
+        },
         items: [
           { key: 'boss_proc', label: 'BOSS 官方客户端进程', status: 'pass', detail: '已就绪（预览）' },
-          { key: 'uia3', label: 'Win32 UIA3 COM 引擎', status: 'pass', detail: 'LegacyIAccessible 优先' },
-          { key: 'dpapi', label: 'Windows DPAPI 凭据加密', status: 'pass', detail: '未明文落盘' },
+          {
+            key: 'boss_published_jobs',
+            label: 'BOSS 已发布岗位拉取',
+            status: 'pass',
+            detail: `已拉取 ${previewState.publishedJobs.length} 个已发布在招岗位（账号：演示BOSS账号）`,
+          },
+          { key: 'uia3', label: 'Win32 UIA3 文档读取', status: 'pass', detail: 'LegacyIAccessible 优先' },
           {
             key: 'config',
-            label: 'AI 复盘与云端 RAG 配置',
+            label: 'AI 复盘与云端 RAG 凭据',
             status:
               previewState.config.configured ||
               previewState.platformStatus.cloud_ai_ready ||
@@ -564,12 +763,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           },
           {
             key: 'secondary_display',
-            label: '副屏 / 多显示器检测',
-            status: 'pass',
-            detail: '已检测到 2 块显示器，副屏就绪（分辨率 1920x1080），支持一键切副屏',
+            label: '副屏 / 虚拟副屏与切换验证',
+            status: verified ? 'pass' : 'fail',
+            detail: verified
+              ? '已检测到 2 块显示器，副屏就绪（分辨率 1920x1080），切副屏往返验证通过'
+              : hasSec
+                ? '已检测到副屏，但切副屏验证尚未通过，请点击验证'
+                : '当前仅检测到 1 块主显示器（无副屏），请点击「安装/启用虚拟副屏」自动部署并验证切换',
+            action: verified ? undefined : hasSec ? 'verify_display_switch' : 'install_virtual_display',
           },
         ],
       } satisfies SelfCheckResult as T;
+    }
 
     case 'config.get': {
       const cloudAiReady = Boolean(previewState.platformStatus.cloud_ai_ready);
@@ -855,11 +1060,20 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
 
     case 'platform.login': {
       const username = String(params.username ?? '').trim() || 'demo_recruiter';
+      const password = String(params.password ?? '');
+      const rememberPwd = params.remember_password !== false;
+      const autoLogin = params.auto_login !== false && rememberPwd;
+      const autoLaunchBoss = params.auto_launch_boss !== false;
       const baseUrl =
         String(params.base_url ?? previewState.platformStatus.base_url)
           .trim()
           .replace(/\/+$/, '') || DEFAULT_PLATFORM_BASE_URL;
       const isGuest = username.toLowerCase().startsWith('guest');
+      if (rememberPwd && password) {
+        previewState.savedPasswordInMemory = password;
+      } else if (!rememberPwd) {
+        previewState.savedPasswordInMemory = '';
+      }
       const aiProfile = isGuest
         ? {
             configured: false,
@@ -917,11 +1131,86 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         cloud_ai_ready: !isGuest,
         rag_profile: ragProfile,
         cloud_rag_ready: !isGuest,
+        login_prefs: {
+          remember_password: rememberPwd,
+          auto_login: autoLogin,
+          auto_launch_boss: autoLaunchBoss,
+          saved_username: username,
+          has_saved_password: Boolean(rememberPwd && previewState.savedPasswordInMemory),
+          auto_login_paused: false,
+        },
         message: isGuest
           ? '当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限'
           : '登录成功，已自动就绪云端 RAG 知识库与 DeepSeek 引擎（ds****mock）',
       };
       return structuredClone(previewState.platformStatus) as T;
+    }
+
+    case 'platform.auto_login': {
+      const prefs = previewState.platformStatus.login_prefs;
+      if (
+        !prefs ||
+        prefs.auto_login_paused ||
+        !prefs.auto_login ||
+        !prefs.has_saved_password ||
+        !prefs.saved_username
+      ) {
+        return {
+          ...structuredClone(previewState.platformStatus),
+          ok: false,
+          auto_logged_in: false,
+          skipped: true,
+          reason: prefs?.auto_login_paused ? 'paused_after_logout' : 'no_saved_credentials',
+        } satisfies PlatformAutoLoginResult as T;
+      }
+      const logged = previewRpc<PlatformStatusResult>('platform.login', {
+        username: prefs.saved_username,
+        use_saved_password: true,
+        remember_password: prefs.remember_password,
+        auto_login: prefs.auto_login,
+        auto_launch_boss: prefs.auto_launch_boss,
+      });
+      return {
+        ...logged,
+        auto_logged_in: true,
+        skipped: false,
+        reason: 'credentials_auto_login',
+      } satisfies PlatformAutoLoginResult as T;
+    }
+
+    case 'platform.login_prefs.save': {
+      const prev = previewState.platformStatus.login_prefs ?? {
+        remember_password: true,
+        auto_login: true,
+        auto_launch_boss: true,
+        saved_username: '',
+        has_saved_password: false,
+        auto_login_paused: false,
+      };
+      const nextRemember =
+        typeof params.remember_password === 'boolean'
+          ? params.remember_password
+          : prev.remember_password;
+      const nextAuto =
+        typeof params.auto_login === 'boolean'
+          ? params.auto_login && nextRemember
+          : prev.auto_login && nextRemember;
+      const nextBoss =
+        typeof params.auto_launch_boss === 'boolean'
+          ? params.auto_launch_boss
+          : prev.auto_launch_boss;
+      if (!nextRemember || params.clear_saved_password) {
+        previewState.savedPasswordInMemory = '';
+      }
+      const updated: PlatformLoginPrefs = {
+        ...prev,
+        remember_password: nextRemember,
+        auto_login: nextAuto,
+        auto_launch_boss: nextBoss,
+        has_saved_password: Boolean(nextRemember && previewState.savedPasswordInMemory),
+      };
+      previewState.platformStatus.login_prefs = updated;
+      return { ok: true, login_prefs: structuredClone(updated) } as T;
     }
 
     case 'platform.register': {
@@ -984,6 +1273,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     }
 
     case 'platform.logout': {
+      const prevPrefs = previewState.platformStatus.login_prefs;
       previewState.platformStatus = {
         ...previewState.platformStatus,
         ok: true,
@@ -995,9 +1285,31 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         rag_profile: null,
         cloud_rag_ready: false,
         active_mapping: null,
+        login_prefs: prevPrefs
+          ? { ...prevPrefs, auto_login_paused: true }
+          : {
+              remember_password: true,
+              auto_login: true,
+              auto_launch_boss: true,
+              saved_username: '',
+              has_saved_password: false,
+              auto_login_paused: true,
+            },
       };
       return structuredClone(previewState.platformStatus) as T;
     }
+
+    case 'platform.daily_mappings':
+      return {
+        ok: true,
+        source: 'local_cache',
+        mapping_date: new Date().toISOString().slice(0, 10),
+        count: (previewState.platformStatus.daily_mappings ?? []).length,
+        items: structuredClone(previewState.platformStatus.daily_mappings ?? []),
+        active_mapping: previewState.platformStatus.active_mapping
+          ? structuredClone(previewState.platformStatus.active_mapping)
+          : null,
+      } satisfies PlatformDailyMappingsResult as T;
 
     case 'platform.runtime_ai': {
       const profile = previewState.platformStatus.ai_profile ?? {
@@ -1047,7 +1359,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           : `云端实时词库（正式版 v${pubVer}）`,
       };
       const mapping: DailyMappingResult = {
-        id: 1,
+        id: Date.now() % 100000,
         mapping_date: String(params.mapping_date ?? today),
         recruiter_id: previewState.platformStatus.user?.id ?? 7,
         boss_account_label: String(params.boss_account_label ?? '当前BOSS账号'),
@@ -1057,10 +1369,22 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         wordbook_id: wbIdNum,
         reply_enabled: params.reply_enabled !== false,
         effective_wordbook: effectiveWordbook,
+        hot_reloaded: previewState.runStatus.phase === 'running',
         updated_at: new Date().toISOString(),
       };
       previewState.platformStatus.active_mapping = mapping;
       previewState.platformStatus.active_wordbook = effectiveWordbook;
+      const prevList = previewState.platformStatus.daily_mappings ?? [];
+      const idx = prevList.findIndex(
+        (m) => m.boss_published_title === mapping.boss_published_title,
+      );
+      if (idx >= 0) {
+        prevList[idx] = mapping;
+      } else {
+        prevList.push(mapping);
+      }
+      previewState.platformStatus.daily_mappings = prevList;
+      mapping.daily_mappings = structuredClone(prevList);
       return structuredClone(mapping) as T;
     }
 
@@ -1097,10 +1421,33 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
 }
 
 export const ipc = {
-  // --- System & Anomaly ---
+  // --- System, BOSS Jobs, Virtual Display & Anomaly ---
   systemHealth: () => rpcCall<SystemHealthResult>('system.health'),
   systemWakeBoss: () => rpcCall<{ ok: boolean; message?: string }>('system.wake_boss'),
-  systemSelfCheck: () => rpcCall<SelfCheckResult>('system.self_check'),
+  systemSelfCheck: (options?: {
+    include_screenshot?: boolean;
+    fetch_jobs?: boolean;
+    verify_display_switch?: boolean;
+  }) =>
+    rpcCall<SelfCheckResult>('system.self_check', {
+      ...(options?.include_screenshot !== undefined
+        ? { include_screenshot: options.include_screenshot }
+        : {}),
+      ...(options?.fetch_jobs !== undefined ? { fetch_jobs: options.fetch_jobs } : {}),
+      ...(options?.verify_display_switch !== undefined
+        ? { verify_display_switch: options.verify_display_switch }
+        : {}),
+    }),
+  bossFetchPublishedJobs: (options?: { allow_navigation?: boolean; include_closed?: boolean }) =>
+    rpcCall<BossPublishedJobsResult>('boss.fetch_published_jobs', {
+      allow_navigation: options?.allow_navigation ?? true,
+      include_closed: options?.include_closed ?? false,
+    }),
+  displayInstallVirtualDisplay: (options?: { verify_after?: boolean }) =>
+    rpcCall<VirtualDisplayInstallResult>('display.install_virtual_display', {
+      verify_after: options?.verify_after ?? true,
+    }),
+  displayVerifySwitch: () => rpcCall<DisplaySwitchVerifyResult>('display.verify_switch'),
   recallBoss: async (): Promise<RecallBossResult> => {
     if (isTauriRuntime()) {
       return invoke<RecallBossResult>('recall_boss');
@@ -1194,15 +1541,38 @@ export const ipc = {
       'platform.login',
       payload as unknown as Record<string, unknown>,
     ),
+  platformAutoLogin: (options?: { base_url?: string }) =>
+    rpcCall<PlatformAutoLoginResult>(
+      'platform.auto_login',
+      options?.base_url ? { base_url: options.base_url } : {},
+    ),
+  platformSaveLoginPrefs: (prefs: {
+    remember_password?: boolean;
+    auto_login?: boolean;
+    auto_launch_boss?: boolean;
+    clear_saved_password?: boolean;
+  }) =>
+    rpcCall<{ ok: boolean; login_prefs: PlatformLoginPrefs }>(
+      'platform.login_prefs.save',
+      prefs as unknown as Record<string, unknown>,
+    ),
   platformRegister: (payload: PlatformRegisterPayload) =>
     rpcCall<PlatformStatusResult>(
       'platform.register',
       payload as unknown as Record<string, unknown>,
     ),
-  platformLogout: (options?: { revoke_remote?: boolean }) =>
+  platformLogout: (options?: { revoke_remote?: boolean; clear_saved_password?: boolean }) =>
     rpcCall<PlatformStatusResult>('platform.logout', {
       revoke_remote: options?.revoke_remote ?? true,
+      ...(options?.clear_saved_password !== undefined
+        ? { clear_saved_password: options.clear_saved_password }
+        : {}),
     }),
+  platformDailyMappings: (options?: { mapping_date?: string }) =>
+    rpcCall<PlatformDailyMappingsResult>(
+      'platform.daily_mappings',
+      options?.mapping_date ? { mapping_date: options.mapping_date } : {},
+    ),
   platformRuntimeAi: (options?: { refresh?: boolean }) =>
     rpcCall<PlatformRuntimeAiResult>('platform.runtime_ai', {
       refresh: options?.refresh ?? true,
@@ -1339,6 +1709,43 @@ export const ipc = {
   setInputFocusMode: async (enabled: boolean): Promise<void> => {
     if (isTauriRuntime()) {
       await invoke<void>('set_input_focus_mode', { enabled });
+    }
+  },
+
+  setStandaloneAuthMode: async (enabled: boolean): Promise<BossWindowEvent> => {
+    if (isTauriRuntime()) {
+      return invoke<BossWindowEvent>('set_standalone_auth_mode', { enabled });
+    }
+    previewState.standaloneAuth = enabled;
+    return {
+      attached: !enabled && previewState.dockMode !== 'detached_hidden',
+      hwnd: 0x3102a,
+      pid: 113264,
+      title: 'BOSS直聘（预览）',
+      mode: enabled ? 'detached_hidden' : previewState.dockMode,
+      folded_inward: false,
+      is_zoomed: false,
+      is_foreground: true,
+      dpi_scale: 1.75,
+      boss_running: true,
+      boss_visible: true,
+      focus_input_mode: enabled,
+      is_pinned: previewState.dockPinned,
+      is_fullscreen_embedded: false,
+      dock_side: previewState.dockSide,
+      standalone_auth: enabled,
+    };
+  },
+
+  startWindowDrag: async (): Promise<void> => {
+    if (isTauriRuntime()) {
+      await invoke<void>('start_window_drag');
+    }
+  },
+
+  minimizeWindow: async (): Promise<void> => {
+    if (isTauriRuntime()) {
+      await invoke<void>('minimize_window');
     }
   },
 

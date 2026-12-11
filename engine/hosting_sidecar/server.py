@@ -98,6 +98,7 @@ class SidecarServer:
         loop_stop_timeout_seconds: float = 5.0,
         max_log_entries: int = 500,
         platform_client: platform_mod.PlatformClient | None = None,
+        vdd_installer_fn: Callable[[], dict[str, Any]] | None = None,
     ) -> None:
         if not protocol.is_valid_bearer_token(bearer_token):
             raise ValueError("bearer_token_must_be_64_hex_chars")
@@ -136,6 +137,13 @@ class SidecarServer:
         self._started_at = time.time()
         self._health_alerts: list[dict[str, Any]] = []
         self._display_side = "primary"
+        self._vdd_installer_fn = vdd_installer_fn
+        self._published_jobs: list[dict[str, Any]] = []
+        self._published_jobs_meta: dict[str, Any] = {}
+        self._secondary_switch_verified: bool = False
+        self._secondary_switch_verified_sig: str = ""
+        self._secondary_switch_verified_at: float | None = None
+        self._secondary_switch_last_error: str = ""
 
         if anomaly_monitor is not None:
             self.anomaly_monitor = anomaly_monitor
@@ -162,6 +170,9 @@ class SidecarServer:
             "system.wake_boss": self._rpc_system_wake_boss,
             "system.self_check": self._rpc_system_self_check,
             "system.recall_boss": self._rpc_system_recall_boss,
+            "boss.fetch_published_jobs": self._rpc_boss_fetch_published_jobs,
+            "display.install_virtual_display": self._rpc_display_install_virtual_display,
+            "display.verify_switch": self._rpc_display_verify_switch,
             "anomaly.status": self._rpc_anomaly_status,
             "anomaly.acknowledge": self._rpc_anomaly_acknowledge,
             "config.get": self._rpc_config_get,
@@ -185,10 +196,13 @@ class SidecarServer:
             "diagnostics.export": self._rpc_diagnostics_export,
             "platform.status": self._rpc_platform_status,
             "platform.login": self._rpc_platform_login,
+            "platform.auto_login": self._rpc_platform_auto_login,
+            "platform.login_prefs.save": self._rpc_platform_login_prefs_save,
             "platform.register": self._rpc_platform_register,
             "platform.logout": self._rpc_platform_logout,
             "platform.runtime_ai": self._rpc_platform_runtime_ai,
             "platform.selector_catalog": self._rpc_platform_selector_catalog,
+            "platform.daily_mappings": self._rpc_platform_daily_mappings,
             "platform.confirm_mapping": self._rpc_platform_confirm_mapping,
             "platform.sync_wordbooks": self._rpc_platform_sync_wordbooks,
             "platform.effective_wordbook": self._rpc_platform_effective_wordbook,
@@ -232,6 +246,11 @@ class SidecarServer:
                 if thread is not None and thread.is_alive() and thread is not threading.current_thread():
                     thread.join(timeout=timeout_seconds or self._loop_stop_timeout_seconds)
         self.stop_anomaly_monitor()
+        try:
+            import virtual_display as vdd_mod
+            vdd_mod.release_all()
+        except Exception:
+            pass
 
     def _on_anomaly_freeze(self, alert: dict[str, Any], run_id: str | None) -> None:
         if not run_id:
@@ -549,11 +568,225 @@ class SidecarServer:
         self.log("info", "boss_electron", f"recall_boss ok={result.get('ok')} display={result.get('display')}")
         return result
 
-    def _build_self_check_items(self, report: dict[str, Any]) -> list[dict[str, str]]:
+    @staticmethod
+    def _monitors_signature(monitors: list[dict[str, Any]]) -> str:
+        parts = []
+        for idx, mon in enumerate(monitors):
+            dev = str(mon.get("device") or f"M{idx}")
+            rect = mon.get("work_rect") or mon.get("rect") or []
+            parts.append(f"{dev}:{int(bool(mon.get('is_primary')))}:{rect}")
+        return "|".join(sorted(parts))
+
+    @staticmethod
+    def _vdd_driver_status_safe() -> dict[str, Any]:
+        try:
+            import virtual_display as vdd_mod
+            status = dict(vdd_mod.driver_status())
+            status["virtual_active"] = bool(vdd_mod.is_virtual_active())
+            return status
+        except Exception:
+            return {"installed": False, "virtual_active": False}
+
+    def _run_verify_secondary_switch(self, *, settle_seconds: float = 0.08) -> dict[str, Any]:
+        verify_fn = getattr(self.boss, "verify_secondary_display_switch", None)
+        if callable(verify_fn):
+            res = dict(verify_fn(settle_seconds=settle_seconds))
+        else:
+            # Compatible fallback for lightweight mock adapters implementing list_display_monitors + switch_display
+            monitors = list(self.boss.list_display_monitors()) if hasattr(self.boss, "list_display_monitors") else []
+            secondary = [m for m in monitors if not bool(m.get("is_primary"))]
+            if len(monitors) < 2 or not secondary:
+                res = {
+                    "ok": False,
+                    "verified": False,
+                    "code": "no_secondary_display",
+                    "message": "当前仅检测到 1 块主显示器，请先安装/启用虚拟副屏",
+                    "monitor_count": len(monitors),
+                    "secondary_display_available": False,
+                }
+            elif hasattr(self.boss, "switch_display"):
+                started_sec = bool(getattr(self.boss, "is_on_secondary_display", lambda: False)())
+                to_sec = dict(self.boss.switch_display(target="secondary"))
+                if not to_sec.get("ok") or not to_sec.get("on_secondary_display"):
+                    res = {
+                        "ok": False,
+                        "verified": False,
+                        "code": str(to_sec.get("code") or "secondary_move_failed"),
+                        "message": str(to_sec.get("message") or "BOSS 窗口未能成功切换至副屏"),
+                        "monitor_count": len(monitors),
+                        "secondary_display_available": True,
+                    }
+                else:
+                    if not started_sec:
+                        to_pri = dict(self.boss.switch_display(target="primary"))
+                        if not to_pri.get("ok") or to_pri.get("on_secondary_display"):
+                            res = {
+                                "ok": False,
+                                "verified": False,
+                                "code": str(to_pri.get("code") or "primary_return_failed"),
+                                "message": str(to_pri.get("message") or "切回主屏验证未通过"),
+                                "monitor_count": len(monitors),
+                                "secondary_display_available": True,
+                            }
+                        else:
+                            res = {
+                                "ok": True,
+                                "verified": True,
+                                "code": "verified",
+                                "monitor_count": len(monitors),
+                                "secondary_display_available": True,
+                                "returned_to_primary": True,
+                                "message": "副屏可切换性验证通过（已确认 BOSS 窗口可正常移入副屏并切回主屏）",
+                            }
+                    else:
+                        res = {
+                            "ok": True,
+                            "verified": True,
+                            "code": "verified",
+                            "monitor_count": len(monitors),
+                            "secondary_display_available": True,
+                            "returned_to_primary": False,
+                            "message": "副屏可切换性验证通过",
+                        }
+            else:
+                res = {
+                    "ok": False,
+                    "verified": False,
+                    "code": "switch_display_unsupported",
+                    "message": "当前环境不支持副屏切换验证",
+                    "monitor_count": len(monitors),
+                    "secondary_display_available": len(monitors) >= 2 and len(secondary) > 0,
+                }
+
+        monitors_now = list(self.boss.list_display_monitors()) if hasattr(self.boss, "list_display_monitors") else []
+        sig = self._monitors_signature(monitors_now)
+        with self._lock:
+            if res.get("ok") and res.get("verified"):
+                self._secondary_switch_verified = True
+                self._secondary_switch_verified_sig = sig
+                self._secondary_switch_verified_at = time.time()
+                self._secondary_switch_last_error = ""
+            else:
+                self._secondary_switch_verified = False
+                self._secondary_switch_verified_sig = ""
+                self._secondary_switch_last_error = str(res.get("message") or res.get("code") or "verification_failed")
+        return res
+
+    def _rpc_boss_fetch_published_jobs(self, params: dict[str, Any]) -> dict[str, Any]:
+        allow_nav = bool(params.get("allow_navigation", True))
+        include_closed = bool(params.get("include_closed", False))
+        fetch_fn = getattr(self.boss, "fetch_published_jobs", None)
+        if callable(fetch_fn):
+            result = dict(fetch_fn(allow_navigation=allow_nav, include_closed=include_closed))
+        else:
+            result = {
+                "ok": True,
+                "code": "ok",
+                "message": "当前模拟适配器未提供已发布岗位列表",
+                "action_hint": "",
+                "source": "mock",
+                "account_label": "当前BOSS账号",
+                "jobs": [],
+                "total_count": 0,
+                "active_count": 0,
+                "closed_count": 0,
+                "fetched_at": time.strftime("%H:%M:%S"),
+            }
+        with self._lock:
+            self._published_jobs = list(result.get("jobs") or [])
+            self._published_jobs_meta = {k: v for k, v in result.items() if k != "jobs"}
+        self.log(
+            "info" if result.get("ok") else "warn",
+            "boss_electron",
+            f"fetch_published_jobs ok={result.get('ok')} count={result.get('total_count', 0)} source={result.get('source', '')}",
+        )
+        return result
+
+    def _rpc_display_install_virtual_display(self, params: dict[str, Any]) -> dict[str, Any]:
+        verify_after = bool(params.get("verify_after", True))
+        if self._vdd_installer_fn is not None:
+            install_res = dict(self._vdd_installer_fn())
+        else:
+            import virtual_display as vdd_mod
+            boss_hwnd = 0
+            try:
+                state = self.boss.detect_state(ax_timeout_s=0.2)
+                win = state.get("window")
+                if isinstance(win, dict) and win.get("hwnd"):
+                    boss_hwnd = int(win["hwnd"])
+            except Exception:
+                pass
+            try:
+                with contextlib.closing(self._open_ledger()) as db:
+                    install_res = dict(
+                        vdd_mod.install_and_activate_virtual_display(
+                            db=db,
+                            hwnd=boss_hwnd,
+                            keep_persistent=True,
+                        )
+                    )
+            except vdd_mod.VirtualDisplayError as exc:
+                code = str(exc)
+                install_res = {
+                    "ok": False,
+                    "code": code.split(":", 1)[0],
+                    "message": vdd_mod.describe_error(code),
+                    "virtual_display_active": False,
+                }
+            except Exception as exc:
+                install_res = {
+                    "ok": False,
+                    "code": "virtual_display_install_error",
+                    "message": f"安装或启用虚拟副屏失败：{exc}",
+                    "virtual_display_active": False,
+                }
+
+        monitors = list(self.boss.list_display_monitors()) if hasattr(self.boss, "list_display_monitors") else []
+        secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
+        install_res["monitors"] = monitors
+        install_res["monitor_count"] = len(monitors)
+        install_res["secondary_display_available"] = len(monitors) >= 2 and len(secondary_monitors) > 0
+
+        if install_res.get("ok") and verify_after and install_res["secondary_display_available"]:
+            verify_res = self._run_verify_secondary_switch(
+                settle_seconds=float(params.get("settle_seconds", 0.08))
+            )
+            install_res["switch_verification"] = verify_res
+            install_res["secondary_switch_verified"] = bool(verify_res.get("verified"))
+            if verify_res.get("verified"):
+                install_res["message"] = (
+                    f"{install_res.get('message', '虚拟副屏已启用')}，且切副屏往返验证通过"
+                )
+            else:
+                install_res["message"] = (
+                    f"{install_res.get('message', '虚拟副屏已启用')}，但切副屏验证尚未通过："
+                    f"{verify_res.get('message', '')}"
+                )
+        else:
+            install_res.setdefault("secondary_switch_verified", False)
+
+        self.log(
+            "info" if install_res.get("ok") else "warn",
+            "virtual_display",
+            f"install_virtual_display ok={install_res.get('ok')} monitors={install_res.get('monitor_count')} verified={install_res.get('secondary_switch_verified')}",
+        )
+        return install_res
+
+    def _rpc_display_verify_switch(self, params: dict[str, Any]) -> dict[str, Any]:
+        settle = float(params.get("settle_seconds", 0.08))
+        res = self._run_verify_secondary_switch(settle_seconds=settle)
+        self.log(
+            "info" if res.get("verified") else "warn",
+            "virtual_display",
+            f"verify_switch verified={res.get('verified')} code={res.get('code', '')}",
+        )
+        return res
+
+    def _build_self_check_items(self, report: dict[str, Any]) -> list[dict[str, Any]]:
         state_name = str(report.get("state") or "not_running")
         main_procs = int(report.get("main_process_count") or 0)
         doc_count = int(report.get("document_count") or 0)
-        items: list[dict[str, str]] = [
+        items: list[dict[str, Any]] = [
             {
                 "key": "boss_proc",
                 "label": "BOSS 官方客户端进程",
@@ -563,6 +796,7 @@ class SidecarServer:
                     if state_name != "not_running"
                     else "未运行，请点击「唤起 BOSS」"
                 ),
+                **({"action": "wake_boss"} if state_name == "not_running" else {}),
             },
             {
                 "key": "boss_login",
@@ -581,6 +815,33 @@ class SidecarServer:
                 ),
             },
         ]
+        # BOSS published jobs item
+        pub_meta = report.get("published_jobs_meta")
+        pub_jobs = report.get("published_jobs")
+        if isinstance(pub_meta, dict) and pub_meta:
+            pub_count = len(pub_jobs) if isinstance(pub_jobs, list) else int(pub_meta.get("total_count") or 0)
+            if pub_meta.get("ok") and pub_count > 0:
+                pub_status = "pass"
+                pub_detail = f"已拉取 {pub_count} 个已发布在招岗位（账号：{pub_meta.get('account_label') or '当前BOSS账号'}）"
+                pub_action = ""
+            elif state_name != "workbench_ready":
+                pub_status = "warn"
+                pub_detail = str(pub_meta.get("message") or "BOSS 登录后将自动拉取已发布岗位")
+                pub_action = str(pub_meta.get("action_hint") or "")
+            else:
+                pub_status = "warn"
+                pub_detail = str(pub_meta.get("message") or "未读取到在招岗位，请进入「职位管理」后点击重试")
+                pub_action = "fetch_published_jobs"
+            item_pub: dict[str, Any] = {
+                "key": "boss_published_jobs",
+                "label": "BOSS 已发布岗位拉取",
+                "status": pub_status,
+                "detail": pub_detail,
+            }
+            if pub_action:
+                item_pub["action"] = pub_action
+            items.append(item_pub)
+
         shot = report.get("screenshot_check")
         if isinstance(shot, dict):
             items.append(
@@ -627,24 +888,38 @@ class SidecarServer:
             except Exception:
                 monitors = []
         secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
+        switch_verified = bool(report.get("secondary_switch_verified", False))
+        vdd_active = bool(report.get("virtual_display_active", False))
+        display_action = ""
         if len(monitors) >= 2 and secondary_monitors:
             sec = secondary_monitors[0]
             sec_w = int(sec.get("width") or 0)
             sec_h = int(sec.get("height") or 0)
             res_part = f"分辨率 {sec_w}x{sec_h}" if sec_w > 0 and sec_h > 0 else "已就绪"
-            display_status = "pass"
-            display_detail = f"已检测到 {len(monitors)} 块显示器，副屏就绪（{res_part}），支持一键切副屏"
+            kind_part = "虚拟副屏" if vdd_active else "副屏"
+            if switch_verified:
+                display_status = "pass"
+                display_detail = (
+                    f"已检测到 {len(monitors)} 块显示器，{kind_part}就绪（{res_part}），切副屏往返验证通过"
+                )
+            else:
+                display_status = "fail"
+                err_hint = str(report.get("secondary_switch_error") or "尚未完成 BOSS 窗口切副屏验证")
+                display_detail = f"已检测到 {len(monitors)} 块显示器（{res_part}），但切副屏未验证通过：{err_hint}"
+                display_action = "verify_display_switch"
         else:
-            display_status = "warn"
-            display_detail = "当前仅检测到 1 块主显示器，暂不可切副屏（接入外接副屏后可立即使用）"
-        items.append(
-            {
-                "key": "secondary_display",
-                "label": "副屏 / 多显示器检测",
-                "status": display_status,
-                "detail": display_detail,
-            }
-        )
+            display_status = "fail"
+            display_detail = "当前仅检测到 1 块主显示器（无副屏），请点击「安装/启用虚拟副屏」自动部署并验证切换"
+            display_action = "install_virtual_display"
+        disp_item: dict[str, Any] = {
+            "key": "secondary_display",
+            "label": "副屏 / 虚拟副屏与切换验证",
+            "status": display_status,
+            "detail": display_detail,
+        }
+        if display_action:
+            disp_item["action"] = display_action
+        items.append(disp_item)
         active_alert = report.get("active_alert")
         if isinstance(active_alert, dict):
             items.append(
@@ -659,6 +934,8 @@ class SidecarServer:
 
     def _rpc_system_self_check(self, params: dict[str, Any]) -> dict[str, Any]:
         include_screenshot = bool(params.get("include_screenshot", True))
+        fetch_jobs_flag = bool(params.get("fetch_jobs", True))
+        verify_switch_flag = bool(params.get("verify_display_switch", True))
         report = dict(self.boss.self_check(include_screenshot=include_screenshot))
         anomaly_check = self.anomaly_monitor.clear_if_resolved(
             run_id=self._active_run_id,
@@ -672,6 +949,23 @@ class SidecarServer:
                 report["blocking_issues"].append(code_tag)
             report["healthy"] = False
         report["active_alert"] = active_alert
+
+        # 1) Auto-fetch BOSS published jobs during self-check
+        if fetch_jobs_flag:
+            if hasattr(self.boss, "fetch_published_jobs"):
+                jobs_res = self._rpc_boss_fetch_published_jobs(
+                    {
+                        "allow_navigation": bool(params.get("allow_job_navigation", True)),
+                        "include_closed": False,
+                    }
+                )
+                report["published_jobs"] = list(jobs_res.get("jobs") or [])
+                report["published_jobs_meta"] = {k: v for k, v in jobs_res.items() if k != "jobs"}
+            else:
+                report["published_jobs"] = list(self._published_jobs)
+                report["published_jobs_meta"] = dict(self._published_jobs_meta)
+
+        # 2) Monitor topology + mandatory real secondary-display switchability verification
         monitors = report.get("monitors")
         if not isinstance(monitors, list):
             try:
@@ -680,8 +974,41 @@ class SidecarServer:
                 monitors = []
             report["monitors"] = monitors
         secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
+        secondary_available = len(monitors) >= 2 and len(secondary_monitors) > 0
+        mon_sig = self._monitors_signature(monitors)
+        vdd_status = self._vdd_driver_status_safe()
+
+        switch_verified = False
+        switch_error = ""
+        if secondary_available:
+            with self._lock:
+                already_verified = bool(
+                    self._secondary_switch_verified and self._secondary_switch_verified_sig == mon_sig
+                )
+            if already_verified:
+                switch_verified = True
+            elif verify_switch_flag:
+                verify_res = self._run_verify_secondary_switch(
+                    settle_seconds=float(params.get("settle_seconds", 0.05))
+                )
+                switch_verified = bool(verify_res.get("verified"))
+                if not switch_verified:
+                    switch_error = str(verify_res.get("message") or verify_res.get("code") or "")
+            else:
+                switch_error = "待执行切副屏验证"
+        else:
+            with self._lock:
+                self._secondary_switch_verified = False
+                self._secondary_switch_verified_sig = ""
+            switch_error = "未检测到副屏"
+
         report["monitor_count"] = len(monitors)
-        report["secondary_display_available"] = len(monitors) >= 2 and len(secondary_monitors) > 0
+        report["secondary_display_available"] = secondary_available
+        report["secondary_switch_verified"] = switch_verified
+        report["secondary_display_ready"] = bool(secondary_available and switch_verified)
+        report["secondary_switch_error"] = switch_error
+        report["vdd_driver_installed"] = bool(vdd_status.get("installed"))
+        report["virtual_display_active"] = bool(vdd_status.get("virtual_active"))
         report["display_target"] = self._display_side
         report["on_secondary_display"] = self._display_side == "secondary"
         report["ok"] = bool(report.get("healthy"))
@@ -2301,7 +2628,23 @@ class SidecarServer:
         username = str(params.get("username") or "").strip()
         password = str(params.get("password") or "")
         base_url = str(params.get("base_url") or "").strip() or None
-        result = self.platform_client.login(username, password, base_url=base_url)
+        remember_password = (
+            bool(params["remember_password"]) if "remember_password" in params else None
+        )
+        auto_login = bool(params["auto_login"]) if "auto_login" in params else None
+        auto_launch_boss = (
+            bool(params["auto_launch_boss"]) if "auto_launch_boss" in params else None
+        )
+        use_saved_password = bool(params.get("use_saved_password", False))
+        result = self.platform_client.login(
+            username,
+            password,
+            base_url=base_url,
+            remember_password=remember_password,
+            auto_login=auto_login,
+            auto_launch_boss=auto_launch_boss,
+            use_saved_password=use_saved_password,
+        )
         user_info = result.get("user") or {}
         self.log(
             "info",
@@ -2310,6 +2653,25 @@ class SidecarServer:
         )
         return result
 
+    def _rpc_platform_auto_login(self, params: dict[str, Any]) -> dict[str, Any]:
+        base_url = str(params.get("base_url") or "").strip() or None
+        result = self.platform_client.auto_login(base_url=base_url)
+        self.log(
+            "info",
+            "platform",
+            f"platform_auto_login ok={result.get('ok')} auto_logged_in={result.get('auto_logged_in')} reason={result.get('reason', '')}",
+        )
+        return result
+
+    def _rpc_platform_login_prefs_save(self, params: dict[str, Any]) -> dict[str, Any]:
+        prefs = self.platform_client.update_login_prefs(
+            remember_password=bool(params["remember_password"]) if "remember_password" in params else None,
+            auto_login=bool(params["auto_login"]) if "auto_login" in params else None,
+            auto_launch_boss=bool(params["auto_launch_boss"]) if "auto_launch_boss" in params else None,
+            clear_saved_password=bool(params.get("clear_saved_password", False)),
+        )
+        return {"ok": True, "login_prefs": prefs}
+
     def _rpc_platform_register(self, params: dict[str, Any]) -> dict[str, Any]:
         username = str(params.get("username") or "").strip()
         password = str(params.get("password") or "")
@@ -2317,7 +2679,25 @@ class SidecarServer:
         employee_name = str(params.get("employee_name") or "").strip()
         full_name = str(params.get("full_name") or "").strip()
         base_url = str(params.get("base_url") or "").strip() or None
-        reserved = {"username", "password", "display_name", "employee_name", "full_name", "base_url", "client_type"}
+        remember_password = (
+            bool(params["remember_password"]) if "remember_password" in params else None
+        )
+        auto_login = bool(params["auto_login"]) if "auto_login" in params else None
+        auto_launch_boss = (
+            bool(params["auto_launch_boss"]) if "auto_launch_boss" in params else None
+        )
+        reserved = {
+            "username",
+            "password",
+            "display_name",
+            "employee_name",
+            "full_name",
+            "base_url",
+            "client_type",
+            "remember_password",
+            "auto_login",
+            "auto_launch_boss",
+        }
         extra = {k: v for k, v in params.items() if k not in reserved and v is not None}
         result = self.platform_client.register(
             username,
@@ -2326,6 +2706,9 @@ class SidecarServer:
             employee_name=employee_name,
             full_name=full_name,
             base_url=base_url,
+            remember_password=remember_password,
+            auto_login=auto_login,
+            auto_launch_boss=auto_launch_boss,
             **extra,
         )
         user_info = result.get("user") or {}
@@ -2338,7 +2721,11 @@ class SidecarServer:
 
     def _rpc_platform_logout(self, params: dict[str, Any]) -> dict[str, Any]:
         revoke_remote = bool(params.get("revoke_remote", True))
-        result = self.platform_client.logout(revoke_remote=revoke_remote)
+        clear_saved = bool(params.get("clear_saved_password", False))
+        result = self.platform_client.logout(
+            revoke_remote=revoke_remote,
+            clear_saved_password=clear_saved,
+        )
         self.log("info", "platform", "platform_logout completed")
         return result
 
@@ -2367,8 +2754,12 @@ class SidecarServer:
         active_only = bool(params.get("active_only", True))
         return self.platform_client.get_selector_catalog(active_only=active_only)
 
+    def _rpc_platform_daily_mappings(self, params: dict[str, Any]) -> dict[str, Any]:
+        mapping_date = str(params.get("mapping_date") or "").strip() or None
+        return self.platform_client.get_daily_mappings(mapping_date=mapping_date)
+
     def _rpc_platform_confirm_mapping(self, params: dict[str, Any]) -> dict[str, Any]:
-        boss_account_label = str(params.get("boss_account_label") or "").strip()
+        boss_account_label = str(params.get("boss_account_label") or "").strip() or "当前BOSS账号"
         boss_published_title = str(params.get("boss_published_title") or "").strip()
         raw_company_id = params.get("company_id")
         raw_job_id = params.get("job_id")
@@ -2387,20 +2778,84 @@ class SidecarServer:
         self.log(
             "info",
             "platform",
-            f"confirm_daily_mapping job_id={result.get('job_id')} company_id={result.get('company_id')}",
+            f"confirm_daily_mapping title={boss_published_title} job_id={result.get('job_id')} company_id={result.get('company_id')}",
         )
-        # Opportunistically prefetch effective cloud wordbook metadata for immediate UI visibility
+        # Immediately fetch effective cloud wordbook (HR-compatible) and hot-reload runtime state!
+        hot_reloaded = False
+        wb_summary: dict[str, Any] | None = None
+        wb_cache_path = ""
         try:
             wb = self.platform_client.fetch_effective_wordbook_markdown(
                 job_id=result.get("job_id"),
                 wordbook_id=result.get("wordbook_id"),
+                ensure_hr_format=True,
             )
+            wb_cache_path = str(wb.get("cache_path") or "")
             wb_summary = {k: v for k, v in wb.items() if k != "markdown"}
-            self._active_wordbook_info = wb_summary
+            with self._lock:
+                self._active_wordbook_info = wb_summary
+                self._active_job_id = f"cloud:{result.get('job_id')}"
+                self._active_job_title = str(
+                    wb_summary.get("job_title")
+                    or boss_published_title
+                    or wb_summary.get("title")
+                    or f"cloud:{result.get('job_id')}"
+                )
             result = {**result, "effective_wordbook": wb_summary}
         except Exception:
             pass
-        return result
+
+        # Safe live hot-swap into an active (running or paused) ElectronGreetingLoop without restarting!
+        with self._lock:
+            active_loop = self._active_loop
+            active_run_id = self._active_run_id
+            active_cfg = self._active_loop_config
+        if active_loop is not None and wb_cache_path and hasattr(active_loop, "hot_swap_profile"):
+            try:
+                active_loop.hot_swap_profile(
+                    Path(wb_cache_path),
+                    job_title=str((wb_summary or {}).get("job_title") or boss_published_title),
+                    mapping=result,
+                    wordbook_meta=wb_summary,
+                )
+                if active_cfg is not None:
+                    active_cfg.profile_path = Path(wb_cache_path)
+                hot_reloaded = True
+            except Exception as exc:
+                self.log("warning", "platform", f"mapping_hot_swap_failed error={type(exc).__name__}: {exc}")
+
+        # Sync live mapping into local reply preferences for immediate RAG/reply routing
+        try:
+            prefs = self._open_reply_preferences()
+            cloud_ref = f"cloud:{result.get('job_id')}"
+            prefs.save(
+                boss_account_label,
+                [
+                    {
+                        "title": boss_published_title,
+                        "enabled": bool(result.get("reply_enabled", True)),
+                        "cloud_project": str(result.get("company_id") or ""),
+                        "cloud_position": str(result.get("job_id") or ""),
+                        "greeting_position": cloud_ref,
+                    }
+                ],
+            )
+        except Exception:
+            pass
+
+        if active_run_id:
+            try:
+                with contextlib.closing(self._open_ledger()) as db:
+                    summary = self._run_summary(db, active_run_id)
+                self.emit_event("event.run_state", summary)
+            except Exception:
+                pass
+
+        return {
+            **result,
+            "hot_reloaded": hot_reloaded,
+            "daily_mappings": self.platform_client.daily_mappings_list(),
+        }
 
     def _rpc_platform_sync_wordbooks(self, params: dict[str, Any]) -> dict[str, Any]:
         raw_company_id = params.get("company_id")

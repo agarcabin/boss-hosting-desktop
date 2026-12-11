@@ -56,6 +56,12 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                     let _ = state.dock.wake_boss_client();
                 }
                 MENU_TOGGLE_SIDEBAR => {
+                    if state.dock.is_standalone_auth() {
+                        if let Ok(ev) = state.dock.set_standalone_auth_mode(true) {
+                            let _ = app.emit("event.boss_window", &ev);
+                        }
+                        return;
+                    }
                     let current = state.dock.current_mode();
                     let next = match current {
                         DockMode::DockedDrawer | DockMode::PinnedSplit => DockMode::DockedStrip,
@@ -100,6 +106,12 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             {
                 let app = tray.app_handle();
                 let state = app.state::<AppState>();
+                if state.dock.is_standalone_auth() {
+                    if let Ok(ev) = state.dock.set_standalone_auth_mode(true) {
+                        let _ = app.emit("event.boss_window", &ev);
+                    }
+                    return;
+                }
                 let current = state.dock.current_mode();
                 let next = if current == DockMode::DockedDrawer {
                     DockMode::DockedStrip
