@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  Briefcase,
   Bug,
   ChevronLeft,
+  Hand,
   MessageSquareText,
   Pin,
   PinOff,
@@ -42,12 +42,12 @@ import { AnomalyAlertBanner, type AlertBusyAction } from './components/AnomalyAl
 import { OnboardingBanner } from './components/OnboardingBanner';
 import { PlatformAuthGate, PlatformStatusBar } from './components/PlatformAuthGate';
 import { HostingTab } from './components/HostingTab';
+import { GreetingTab, type GreetingSubTab } from './components/GreetingTab';
 import { ReplyTab } from './components/ReplyTab';
-import { JobsTab } from './components/JobsTab';
 import { SettingsTab } from './components/SettingsTab';
 import { ErrorReportModal, type ErrorReportPrefill } from './components/ErrorReportModal';
 
-type TabKey = 'hosting' | 'reply' | 'jobs' | 'settings';
+type TabKey = 'hosting' | 'greeting' | 'reply' | 'settings';
 
 interface ToastMessage {
   id: number;
@@ -137,6 +137,8 @@ const DEFAULT_PLATFORM_STATUS: PlatformStatusResult = {
 
 export function App(): React.JSX.Element {
   const [activeTab, setActiveTab] = useState<TabKey>('hosting');
+  const [greetingSubTab, setGreetingSubTab] = useState<GreetingSubTab>('settings');
+  const [hudVisible, setHudVisible] = useState<boolean>(false);
   const [bossWindow, setBossWindow] = useState<BossWindowEvent>(DEFAULT_BOSS_WINDOW);
   const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
   const [config, setConfig] = useState<AppConfigResult>(DEFAULT_CONFIG);
@@ -274,13 +276,17 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     let active = true;
     const bootstrap = async () => {
-      const [dockRes, infoRes] = await Promise.allSettled([
+      const [dockRes, infoRes, hudRes] = await Promise.allSettled([
         ipc.getDockStatus(),
         ipc.getHostInfo(),
+        ipc.getHudBarVisible(),
       ]);
       if (!active) return;
       if (dockRes.status === 'fulfilled') {
         setBossWindow(dockRes.value);
+      }
+      if (hudRes.status === 'fulfilled') {
+        setHudVisible(Boolean(hudRes.value));
       }
       if (infoRes.status === 'fulfilled') {
         setHostInfo(infoRes.value);
@@ -502,6 +508,9 @@ export function App(): React.JSX.Element {
         },
         onUpdateStatus: (upd) => {
           if (active) setUpdateState(upd);
+        },
+        onHudState: (st) => {
+          if (active) setHudVisible(Boolean(st?.visible));
         },
       })
       .then((fn) => {
@@ -846,6 +855,23 @@ export function App(): React.JSX.Element {
       });
   }, [platformHydrated, autoLoggingIn, shouldShowAuthGate]);
 
+  const handleToggleHudBar = useCallback(
+    async (visible: boolean) => {
+      try {
+        const next = await ipc.setHudBarVisible(visible);
+        setHudVisible(Boolean(next));
+      } catch (err) {
+        notify(err instanceof Error ? err.message : String(err), 'error');
+      }
+    },
+    [notify],
+  );
+
+  const handleOpenGreetingRecords = useCallback(() => {
+    setGreetingSubTab('records');
+    setActiveTab('greeting');
+  }, []);
+
   const handlePublishedJobsChange = useCallback(
     (
       nextJobs: BossPublishedJob[],
@@ -878,7 +904,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
-  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.2';
+  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.3';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -1023,7 +1049,7 @@ export function App(): React.JSX.Element {
         />
       )}
 
-      {/* 4 Primary Navigation Tabs */}
+      {/* 4 Primary Navigation Tabs (strict order: 托管 / 招呼 / 回复 / 设置) */}
       <nav className="tab-bar" aria-label="主功能导航">
         <button
           type="button"
@@ -1032,6 +1058,19 @@ export function App(): React.JSX.Element {
         >
           <Activity size={13} />
           <span>托管</span>
+        </button>
+        <button
+          type="button"
+          className={`tab-btn ${activeTab === 'greeting' ? 'is-active' : ''}`}
+          onClick={() => setActiveTab('greeting')}
+        >
+          <Hand size={13} />
+          <span>招呼</span>
+          {(runStatus.stats.review ?? runStatus.stats.takeover) > 0 && (
+            <span className="tab-badge">
+              {runStatus.stats.review ?? runStatus.stats.takeover}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -1045,14 +1084,6 @@ export function App(): React.JSX.Element {
               {replyQueue.pending_count + takeovers.length}
             </span>
           )}
-        </button>
-        <button
-          type="button"
-          className={`tab-btn ${activeTab === 'jobs' ? 'is-active' : ''}`}
-          onClick={() => setActiveTab('jobs')}
-        >
-          <Briefcase size={13} />
-          <span>岗位</span>
         </button>
         <button
           type="button"
@@ -1090,6 +1121,10 @@ export function App(): React.JSX.Element {
             publishedJobs={publishedJobs}
             publishedJobsMeta={publishedJobsMeta}
             performanceSync={performanceSync}
+            hudVisible={hudVisible}
+            takeoverCount={takeovers.length}
+            onToggleHudBar={handleToggleHudBar}
+            onOpenGreetingRecords={handleOpenGreetingRecords}
             onPublishedJobsChange={handlePublishedJobsChange}
             onPerformanceSyncChange={setPerformanceSync}
             onSelectJobId={setSelectedJobId}
@@ -1103,19 +1138,10 @@ export function App(): React.JSX.Element {
           />
         )}
 
-        {activeTab === 'reply' && (
-          <ReplyTab
-            mappings={mappings}
-            jobs={jobs}
-            replyQueue={replyQueue}
-            takeovers={takeovers}
-            onMappingsChange={setMappings}
-            onNotify={notify}
-          />
-        )}
-
-        {activeTab === 'jobs' && (
-          <JobsTab
+        {activeTab === 'greeting' && (
+          <GreetingTab
+            initialSubTab={greetingSubTab}
+            runStatus={runStatus}
             jobs={jobs}
             selectedJobId={selectedJobId}
             platformStatus={platformStatus}
@@ -1125,8 +1151,20 @@ export function App(): React.JSX.Element {
               setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)))
             }
             onRefreshSelectorCatalog={refreshSelectorCatalog}
+            onRefreshEffectiveWordbook={handleRefreshEffectiveWordbook}
             onMappingConfirmed={handleMappingConfirmed}
             onOpenAuthGate={() => setShowAuthGateOverride(true)}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'reply' && (
+          <ReplyTab
+            mappings={mappings}
+            jobs={jobs}
+            replyQueue={replyQueue}
+            takeovers={takeovers}
+            onMappingsChange={setMappings}
             onNotify={notify}
           />
         )}

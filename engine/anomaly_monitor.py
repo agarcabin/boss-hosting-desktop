@@ -656,6 +656,7 @@ class AnomalyMonitor:
         interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
         db_path: Path | str | None = None,
         get_active_run_id: Callable[[], str | None] | None = None,
+        is_hosting_active: Callable[[], bool] | None = None,
         on_alert: Callable[[dict[str, Any]], None] | None = None,
         on_freeze: Callable[[dict[str, Any], str | None], None] | None = None,
         on_clear: Callable[[dict[str, Any]], None] | None = None,
@@ -670,6 +671,7 @@ class AnomalyMonitor:
         self.interval_seconds = max(0.05, float(interval_seconds))
         self.db_path = Path(db_path) if db_path is not None else None
         self._get_active_run_id = get_active_run_id
+        self._is_hosting_active = is_hosting_active
         self._on_alert = on_alert
         self._on_freeze = on_freeze
         self._on_clear = on_clear
@@ -711,8 +713,21 @@ class AnomalyMonitor:
                 return None
         return None
 
+    def _hosting_is_active(self) -> bool:
+        if self._is_hosting_active is None:
+            return True
+        try:
+            return bool(self._is_hosting_active())
+        except Exception:
+            return False
+
     def _apply_detected_alert(self, alert: AnomalyAlert, run_id: str | None) -> InspectionResult:
         alert.run_id = run_id
+        # Idle / stopped state must NEVER spam desktop Toast or beep for WINDOW_LOST
+        if alert.code == AnomalyCode.WINDOW_LOST and not self._hosting_is_active():
+            alert.send_toast = False
+            alert.play_sound = False
+            alert.severity = "info"
         emitted = False
         deduplicated = False
         frozen = False

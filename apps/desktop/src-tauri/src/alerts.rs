@@ -163,19 +163,45 @@ pub fn play_critical_beep() {
 #[cfg(not(windows))]
 pub fn play_critical_beep() {}
 
-/// Trigger a non-blocking Windows desktop notification using a hidden PowerShell subprocess.
-/// Passes title/body exclusively via environment variables to avoid any script injection.
+/// Copy a UTF-8 string into a fixed-size UTF-16 Win32 buffer with guaranteed NUL termination.
+#[cfg(windows)]
+fn write_wide_fixed<const N: usize>(buf: &mut [u16; N], text: &str) {
+    if N == 0 {
+        return;
+    }
+    let mut idx = 0usize;
+    for unit in text.encode_utf16() {
+        if idx + 1 >= N {
+            break;
+        }
+        buf[idx] = unit;
+        idx += 1;
+    }
+    buf[idx] = 0;
+}
+
+/// Trigger a native Win32 notification directly from `boss-hosting-desktop.exe` using
+/// `Shell_NotifyIconW` (`NIF_INFO` balloon notification) — NEVER spawning `powershell.exe`
+/// and NEVER showing `Windows PowerShell` as the notification sender.
 #[cfg(windows)]
 pub fn spawn_windows_toast(title: &str, detail: &str) {
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows::Win32::Foundation::{HINSTANCE, HWND};
+    use windows::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_RESPECT_QUIET_TIME, NIIF_WARNING,
+        NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, LoadIconW, HMENU, HWND_MESSAGE, IDI_WARNING,
+        WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    static NEXT_UID: AtomicU32 = AtomicU32::new(7100);
 
     let safe_title = {
-        let s = sanitize_toast_text(title, 96);
+        let s = sanitize_toast_text(title, 60);
         if s.is_empty() {
-            "招呼托管异常提醒".to_string()
+            "招呼托管平台桌面端".to_string()
         } else {
             s
         }
@@ -188,52 +214,50 @@ pub fn spawn_windows_toast(title: &str, detail: &str) {
             s
         }
     };
-
-    const PS_TOAST_SCRIPT: &str = concat!(
-        "$ErrorActionPreference = 'Stop'; ",
-        "try { ",
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; ",
-        "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; ",
-        "$t = [System.Security.SecurityElement]::Escape($env:BOSS_TOAST_TITLE); ",
-        "$b = [System.Security.SecurityElement]::Escape($env:BOSS_TOAST_BODY); ",
-        "$xml = \"<toast duration='short'><visual><binding template='ToastGeneric'><text>$t</text><text>$b</text></binding></visual></toast>\"; ",
-        "$doc = New-Object Windows.Data.Xml.Dom.XmlDocument; ",
-        "$doc.LoadXml($xml); ",
-        "$toast = [Windows.UI.Notifications.ToastNotification]::new($doc); ",
-        "$aumid = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'; ",
-        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid).Show($toast); ",
-        "} catch { ",
-        "try { ",
-        "Add-Type -AssemblyName System.Windows.Forms; ",
-        "$n = New-Object System.Windows.Forms.NotifyIcon; ",
-        "$n.Icon = [System.Drawing.SystemIcons]::Warning; ",
-        "$n.Visible = $true; ",
-        "$n.ShowBalloonTip(5000, $env:BOSS_TOAST_TITLE, $env:BOSS_TOAST_BODY, [System.Windows.Forms.ToolTipIcon]::Warning); ",
-        "Start-Sleep -Milliseconds 1200; ",
-        "$n.Dispose(); ",
-        "} catch {} ",
-        "}"
-    );
+    let uid = NEXT_UID.fetch_add(1, Ordering::Relaxed);
 
     let _ = std::thread::Builder::new()
-        .name("boss-win-toast".to_string())
-        .spawn(move || {
-            let _ = Command::new("powershell.exe")
-                .args([
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    PS_TOAST_SCRIPT,
-                ])
-                .env("BOSS_TOAST_TITLE", safe_title)
-                .env("BOSS_TOAST_BODY", safe_body)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
+        .name("boss-win-notify".to_string())
+        .spawn(move || unsafe {
+            let class_name: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            let win_title: Vec<u16> = "招呼托管平台桌面端\0".encode_utf16().collect();
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::PCWSTR(class_name.as_ptr()),
+                windows::core::PCWSTR(win_title.as_ptr()),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                HMENU::default(),
+                HINSTANCE::default(),
+                None,
+            )
+            .unwrap_or(HWND::default());
+
+            let mut nid = NOTIFYICONDATAW::default();
+            nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+            nid.hWnd = hwnd;
+            nid.uID = uid;
+            nid.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+            nid.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME;
+            if let Ok(icon) = LoadIconW(HINSTANCE::default(), IDI_WARNING) {
+                nid.hIcon = icon;
+            }
+            write_wide_fixed(&mut nid.szTip, "招呼托管平台桌面端");
+            write_wide_fixed(&mut nid.szInfoTitle, &safe_title);
+            write_wide_fixed(&mut nid.szInfo, &safe_body);
+
+            let added = Shell_NotifyIconW(NIM_ADD, &nid).as_bool();
+            if added {
+                std::thread::sleep(std::time::Duration::from_millis(6000));
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            }
+            if !hwnd.0.is_null() {
+                let _ = DestroyWindow(hwnd);
+            }
         });
 }
 
@@ -366,6 +390,23 @@ mod tests {
             "cleared": true,
             "cleared_code": "window_lost",
             "active_alert": null
+        });
+        let action = evaluate_health_alert(&payload);
+        assert_eq!(action.code, "window_lost");
+        assert!(!action.play_sound);
+        assert!(!action.send_toast);
+        assert!(!action.auto_expand_drawer);
+    }
+
+    #[test]
+    fn test_idle_window_lost_alert_suppresses_toast_sound_and_expand() {
+        let payload = json!({
+            "severity": "info",
+            "code": "window_lost",
+            "title": "BOSS 客户端窗口已关闭或失联，已自动暂停托管",
+            "detail": "BOSS 客户端窗口当前处于隐藏/托盘状态",
+            "play_sound": false,
+            "send_toast": false
         });
         let action = evaluate_health_alert(&payload);
         assert_eq!(action.code, "window_lost");

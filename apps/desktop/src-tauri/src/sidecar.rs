@@ -127,6 +127,23 @@ pub fn parse_ndjson_line(line: &str) -> Result<IncomingFrame, String> {
     Err("JSON-RPC frame missing both `id` and `method`".to_string())
 }
 
+/// Build command-line arguments for launching the Python Sidecar (`server.py`).
+/// Secret token is NEVER passed on argv (delivered once via private stdin);
+/// `--parent-pid` gives the Sidecar a second orphan-prevention watchdog alongside the Job Object.
+pub fn build_sidecar_spawn_args(
+    script_path: &std::path::Path,
+    pipe_name: &str,
+    parent_pid: u32,
+) -> Vec<String> {
+    vec![
+        script_path.to_string_lossy().to_string(),
+        "--pipe".to_string(),
+        pipe_name.to_string(),
+        "--parent-pid".to_string(),
+        parent_pid.to_string(),
+    ]
+}
+
 /// Resolve the bundled or workspace Python interpreter and `engine/hosting_sidecar/server.py`.
 pub fn resolve_sidecar_paths() -> Option<(PathBuf, PathBuf)> {
     let exe_dir = std::env::current_exe()
@@ -707,11 +724,10 @@ mod win_pipe {
                 .map_err(|e| format!("CreateEventW(write) failed: {e}"))?
         });
 
-        // Launch Python Sidecar with pipe name only; secret token is NEVER placed in argv.
+        // Launch Python Sidecar with pipe name + parent PID; secret token is NEVER placed in argv.
+        let spawn_args = build_sidecar_spawn_args(script_path, &pipe_name, std::process::id());
         let mut child = Command::new(python_exe)
-            .arg(script_path)
-            .arg("--pipe")
-            .arg(&pipe_name)
+            .args(&spawn_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -967,5 +983,19 @@ mod tests {
                 "invalid Tauri 2 event name: {mapped}"
             );
         }
+    }
+
+    #[test]
+    fn test_build_sidecar_spawn_args_includes_parent_pid_and_no_secret() {
+        let args = build_sidecar_spawn_args(
+            std::path::Path::new("C:\\app\\engine\\hosting_sidecar\\server.py"),
+            r"\\.\pipe\BossHostingDesktop_1234_abcd",
+            1234,
+        );
+        assert_eq!(args[1], "--pipe");
+        assert_eq!(args[2], r"\\.\pipe\BossHostingDesktop_1234_abcd");
+        assert_eq!(args[3], "--parent-pid");
+        assert_eq!(args[4], "1234");
+        assert!(!args.iter().any(|a| a.contains("token")));
     }
 }

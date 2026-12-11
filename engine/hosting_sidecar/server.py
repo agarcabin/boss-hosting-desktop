@@ -191,6 +191,8 @@ class SidecarServer:
                 self.anomaly_monitor._on_clear = self._on_anomaly_cleared
             if self.anomaly_monitor._get_active_run_id is None:
                 self.anomaly_monitor._get_active_run_id = lambda: self._active_run_id
+            if getattr(self.anomaly_monitor, "_is_hosting_active", None) is None:
+                self.anomaly_monitor._is_hosting_active = self.is_hosting_active
             if self.anomaly_monitor.db_path is None:
                 self.anomaly_monitor.db_path = self.db_path
         else:
@@ -199,6 +201,7 @@ class SidecarServer:
                 interval_seconds=monitor_interval_seconds,
                 db_path=self.db_path,
                 get_active_run_id=lambda: self._active_run_id,
+                is_hosting_active=self.is_hosting_active,
                 on_alert=self.emit_health_alert,
                 on_freeze=self._on_anomaly_freeze,
                 on_clear=self._on_anomaly_cleared,
@@ -232,9 +235,11 @@ class SidecarServer:
             "run.resume": self._rpc_run_resume,
             "run.stop": self._rpc_run_stop,
             "run.switch_display": self._rpc_run_switch_display,
+            "run.greeting_records": self._rpc_run_greeting_records,
             "reply.mappings.get": self._rpc_reply_mappings_get,
             "reply.mappings.save": self._rpc_reply_mappings_save,
             "reply.takeovers.list": self._rpc_reply_takeovers_list,
+            "reply.records.list": self._rpc_reply_records_list,
             "logs.recent": self._rpc_logs_recent,
             "diagnostics.export": self._rpc_diagnostics_export,
             "platform.status": self._rpc_platform_status,
@@ -595,12 +600,39 @@ class SidecarServer:
                     self._desktop_connections.discard(conn)
         return delivered
 
-    def emit_health_alert(self, alert: dict[str, Any]) -> None:
+    def is_hosting_active(self) -> bool:
+        """Return True only while a greeting run or active hosting loop is genuinely running."""
         with self._lock:
-            self._health_alerts.append(alert)
+            run_id = self._active_run_id
+            loop_thread = self._loop_thread
+            loop_alive = bool(loop_thread is not None and loop_thread.is_alive())
+        if not run_id:
+            return False
+        if loop_alive:
+            try:
+                with contextlib.closing(self._open_ledger()) as db:
+                    return ledger.control_state(db, str(run_id)) == "running"
+            except Exception:
+                return True
+        try:
+            with contextlib.closing(self._open_ledger()) as db:
+                return ledger.control_state(db, str(run_id)) == "running"
+        except Exception:
+            return False
+
+    def emit_health_alert(self, alert: dict[str, Any]) -> None:
+        payload = dict(alert or {})
+        code = str(payload.get("code") or "")
+        if code == anomaly_mod.AnomalyCode.WINDOW_LOST.value and not self.is_hosting_active():
+            # Never pop desktop Toast or beep for WINDOW_LOST while hosting is idle/stopped.
+            payload["send_toast"] = False
+            payload["play_sound"] = False
+            payload["severity"] = "info"
+        with self._lock:
+            self._health_alerts.append(payload)
             if len(self._health_alerts) > 50:
                 self._health_alerts = self._health_alerts[-50:]
-        self.emit_event("event.health_alert", alert)
+        self.emit_event("event.health_alert", payload)
 
     # ------------------------------------------------------------------ Connection Loop & Auth Gate
 
@@ -2319,6 +2351,7 @@ class SidecarServer:
                 "skipped": skipped,
                 "review": review,
             },
+            "recent_outcomes": self._query_greeting_records(db, run_id=run_id, limit=3),
             "display": self._display_side,
         }
         if stage:
@@ -2702,6 +2735,7 @@ class SidecarServer:
                 "skipped": 0,
                 "review": 0,
             },
+            "recent_outcomes": self._safe_recent_greeting_records(limit=3),
             "display": self._display_side,
         }
 
@@ -3008,8 +3042,40 @@ class SidecarServer:
             return merged
 
         # Standby & active runs both switch directly via BOSS Electron HWND + Win32 monitor enumeration.
-        target_arg = params.get("target")
-        result = dict(self.boss.switch_display(target=str(target_arg) if target_arg else None))
+        target_arg = str(params.get("target") or "").strip().lower() or None
+        result = dict(self.boss.switch_display(target=target_arg))
+        # Defensive guard: target=='primary' must never fail with no_secondary_display on single-monitor hosts.
+        if target_arg == "primary" and not result.get("ok") and str(result.get("code") or "") == "no_secondary_display":
+            recall_fn = getattr(self.boss, "recall_to_primary", None)
+            if callable(recall_fn):
+                recall_res = dict(recall_fn())
+                if recall_res.get("ok"):
+                    result = {
+                        **recall_res,
+                        "ok": True,
+                        "display_target": "primary",
+                        "display": "主屏",
+                        "on_secondary_display": False,
+                        "message": "BOSS 已安全回到主屏",
+                    }
+                else:
+                    result = {
+                        "ok": True,
+                        "state": "primary_guaranteed",
+                        "display_target": "primary",
+                        "display": "主屏",
+                        "on_secondary_display": False,
+                        "message": "BOSS 已在主屏（当前为单屏模式）",
+                    }
+            else:
+                result = {
+                    "ok": True,
+                    "state": "primary_guaranteed",
+                    "display_target": "primary",
+                    "display": "主屏",
+                    "on_secondary_display": False,
+                    "message": "BOSS 已在主屏",
+                }
         ok = bool(result.get("ok", False))
         if ok:
             self._display_side = (
@@ -3039,10 +3105,11 @@ class SidecarServer:
         self.emit_event("event.boss_window", {"display_switch": result, "display_target": self._display_side})
         if ok:
             self.emit_event("event.run_state", merged)
+        logged_target = target_arg or self._display_side
         self.log(
             "info" if ok else "warn",
             "boss_electron",
-            f"switch_display ok={ok} target={self._display_side} code={result.get('code', '')}",
+            f"switch_display ok={ok} target={logged_target} actual={self._display_side} code={result.get('code', '')}",
         )
         if not ok and str(result.get("code") or "") != "no_secondary_display":
             self._safe_auto_report(
@@ -3054,6 +3121,186 @@ class SidecarServer:
                 context_json={"target": str(target_arg or ""), "code": result.get("code")},
             )
         return merged
+
+    def _query_greeting_records(
+        self,
+        db: Any,
+        *,
+        run_id: str | None = None,
+        decision: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Read PII-safe candidate greeting decision records from SQLite ledger."""
+        cap = max(1, min(300, int(limit or 100)))
+        norm_dec = str(decision or "").strip().lower()
+        if norm_dec in ("", "all"):
+            norm_dec = ""
+        records: list[dict[str, Any]] = []
+        try:
+            where = []
+            args: list[Any] = []
+            if run_id:
+                where.append("a.run_id = ?")
+                args.append(str(run_id))
+            if norm_dec:
+                where.append("a.decision = ?")
+                args.append(norm_dec)
+            clause = ("WHERE " + " AND ".join(where)) if where else ""
+            rows = db.execute(
+                f"""SELECT a.run_id, a.candidate_hash, a.candidate_name, a.assessed_at, a.updated_at,
+                           a.electronic_score, a.overall_score, a.decision, a.pros, a.cons,
+                           a.electronic_evidence, ri.position AS run_position
+                    FROM assessments a
+                    LEFT JOIN run_identity ri ON ri.run_id = a.run_id
+                    {clause}
+                    ORDER BY COALESCE(a.assessed_at, a.updated_at) DESC, a.rowid DESC
+                    LIMIT ?""",
+                (*args, cap),
+            ).fetchall()
+            for r in rows:
+                ev: dict[str, Any] = {}
+                raw_ev = r["electronic_evidence"]
+                if isinstance(raw_ev, str) and raw_ev.strip().startswith("{"):
+                    try:
+                        parsed_ev = json.loads(raw_ev)
+                        if isinstance(parsed_ev, dict):
+                            ev = parsed_ev
+                    except ValueError:
+                        pass
+                dec = str(r["decision"] or ev.get("decision") or "review")
+                reason_code = str(ev.get("reason_code") or "")
+                reason_zh = str(r["cons"] or ev.get("reason_zh") or electron_greeting_loop.format_decision_reason_zh(reason_code, dec))
+                hits = ev.get("hits") if isinstance(ev.get("hits"), list) else (
+                    [x.strip() for x in str(r["pros"] or "").split("、") if x.strip()]
+                )
+                neg_hits = ev.get("negative_hits") if isinstance(ev.get("negative_hits"), list) else []
+                records.append(
+                    {
+                        "id": f"{r['run_id']}:{r['candidate_hash'][:12]}",
+                        "run_id": str(r["run_id"] or ""),
+                        "timestamp": str(r["assessed_at"] or r["updated_at"] or ""),
+                        "candidate_alias": llm_client.redact_pii(str(ev.get("candidate_alias") or r["candidate_name"] or f"候选人#{str(r['candidate_hash'])[:6]}")),
+                        "job_title": str(ev.get("job_title") or r["run_position"] or self._active_job_title or ""),
+                        "decision": dec,
+                        "score": r["overall_score"] if r["overall_score"] is not None else r["electronic_score"],
+                        "hits": hits[:12],
+                        "negative_hits": neg_hits[:12],
+                        "reason_code": reason_code,
+                        "reason_zh": llm_client.redact_pii(reason_zh)[:200],
+                        "duration_seconds": ev.get("duration_seconds"),
+                        "ai_decision": str(ev.get("ai_decision") or ""),
+                    }
+                )
+        except Exception:
+            records = []
+
+        # Backfill from run_audit + candidates when older runs have no assessments rows yet
+        if len(records) < cap:
+            try:
+                remaining = cap - len(records)
+                seen_keys = {rec["id"] for rec in records}
+                where = ["ra.event IN ('candidate_sent', 'candidate_skipped', 'candidate_review', 'candidate_unknown')"]
+                args = []
+                if run_id:
+                    where.append("ra.run_id = ?")
+                    args.append(str(run_id))
+                if norm_dec:
+                    where.append("ra.event = ?")
+                    args.append(f"candidate_{norm_dec}")
+                audit_rows = db.execute(
+                    f"""SELECT ra.id, ra.run_id, ra.at, ra.event, ra.detail, ri.position AS run_position
+                        FROM run_audit ra
+                        LEFT JOIN run_identity ri ON ri.run_id = ra.run_id
+                        WHERE {' AND '.join(where)}
+                        ORDER BY ra.id DESC
+                        LIMIT ?""",
+                    (*args, remaining),
+                ).fetchall()
+                for ar in audit_rows:
+                    rec_id = f"audit-{ar['id']}"
+                    if rec_id in seen_keys:
+                        continue
+                    dec = str(ar["event"] or "").replace("candidate_", "") or "review"
+                    raw_reason = str(ar["detail"] or "")
+                    records.append(
+                        {
+                            "id": rec_id,
+                            "run_id": str(ar["run_id"] or ""),
+                            "timestamp": str(ar["at"] or ""),
+                            "candidate_alias": f"历史记录#{ar['id']}",
+                            "job_title": str(ar["run_position"] or self._active_job_title or ""),
+                            "decision": dec,
+                            "score": None,
+                            "hits": [],
+                            "negative_hits": [],
+                            "reason_code": raw_reason,
+                            "reason_zh": electron_greeting_loop.format_decision_reason_zh(raw_reason, dec),
+                            "duration_seconds": None,
+                            "ai_decision": "",
+                        }
+                    )
+            except Exception:
+                pass
+        return records[:cap]
+
+    def _safe_recent_greeting_records(self, *, limit: int = 3) -> list[dict[str, Any]]:
+        try:
+            with contextlib.closing(self._open_ledger()) as db:
+                return self._query_greeting_records(db, limit=limit)
+        except Exception:
+            return []
+
+    def _rpc_run_greeting_records(self, params: dict[str, Any]) -> dict[str, Any]:
+        run_id = str(params.get("run_id") or "").strip() or None
+        decision = str(params.get("decision") or "all").strip().lower()
+        limit = int(params.get("limit") or 100)
+        with contextlib.closing(self._open_ledger()) as db:
+            items = self._query_greeting_records(db, run_id=run_id, decision=decision, limit=limit)
+            all_items = items if decision in ("", "all") else self._query_greeting_records(db, run_id=run_id, decision="all", limit=300)
+        counts = {"all": len(all_items), "sent": 0, "skipped": 0, "review": 0, "unknown": 0}
+        for it in all_items:
+            d = str(it.get("decision") or "")
+            if d in counts:
+                counts[d] += 1
+        return {
+            "ok": True,
+            "items": items,
+            "counts": counts,
+            "filter": decision,
+        }
+
+    def _rpc_reply_records_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Return sent auto-reply records + quiet queue + handoff takeovers for the Reply Records view."""
+        limit = max(1, min(200, int(params.get("limit") or 80)))
+        takeovers_data = self._rpc_reply_takeovers_list(params)
+        sent_records: list[dict[str, Any]] = []
+        try:
+            prefs = self._open_reply_preferences()
+            raw_history = prefs.data.get("sent_replies") or prefs.data.get("reply_records") or []
+            if isinstance(raw_history, list):
+                for idx, row in enumerate(reversed(raw_history[-limit:])):
+                    if not isinstance(row, dict):
+                        continue
+                    sent_records.append(
+                        {
+                            "id": str(row.get("id") or f"reply-{idx}"),
+                            "timestamp": str(row.get("timestamp") or row.get("sent_at") or ""),
+                            "candidate_alias": llm_client.redact_pii(str(row.get("candidate_alias") or row.get("candidate") or "候选人")),
+                            "job_title": str(row.get("job_title") or row.get("job") or ""),
+                            "question_summary": llm_client.redact_pii(str(row.get("question_summary") or row.get("question") or ""))[:160],
+                            "reply_text": llm_client.redact_pii(str(row.get("reply_text") or row.get("reply") or ""))[:240],
+                            "knowledge_track": str(row.get("knowledge_track") or "公开轨 (external)"),
+                        }
+                    )
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "sent_records": sent_records,
+            "takeovers": list(takeovers_data.get("takeovers") or []),
+            "quiet_queue": list(takeovers_data.get("quiet_queue") or []),
+            "rag_channel": "external",
+        }
 
     # ------------------------------------------------------------------ RPC: reply.*
 
@@ -3872,6 +4119,52 @@ def run_named_pipe_client(pipe_name: str, server: SidecarServer, *, timeout_sec:
     server.serve_connection(conn)
 
 
+def _start_parent_process_watchdog(parent_pid: int, on_parent_exit: Callable[[], None]) -> threading.Thread | None:
+    """Watch the parent Rust host PID and terminate this Sidecar immediately if parent exits.
+
+    Acts as an ironclad second safety net alongside Windows Job Object (KILL_ON_JOB_CLOSE)
+    to make orphan Python Sidecar processes impossible.
+    """
+    if parent_pid <= 0 or parent_pid == os.getpid():
+        return None
+
+    def _watch() -> None:
+        if os.name == "nt":
+            try:
+                import ctypes
+
+                SYNCHRONIZE = 0x00100000
+                WAIT_OBJECT_0 = 0x00000000
+                INFINITE = 0xFFFFFFFF
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                handle = kernel32.OpenProcess(SYNCHRONIZE, False, int(parent_pid))
+                if not handle:
+                    # Parent is already gone (or inaccessible because it exited)
+                    on_parent_exit()
+                    return
+                try:
+                    res = kernel32.WaitForSingleObject(handle, INFINITE)
+                    if res == WAIT_OBJECT_0:
+                        on_parent_exit()
+                finally:
+                    kernel32.CloseHandle(handle)
+                return
+            except Exception:
+                pass
+        # Portable fallback polling os.kill(pid, 0)
+        while True:
+            time.sleep(1.0)
+            try:
+                os.kill(parent_pid, 0)
+            except OSError:
+                on_parent_exit()
+                return
+
+    t = threading.Thread(target=_watch, name=f"parent-pid-watchdog-{parent_pid}", daemon=True)
+    t.start()
+    return t
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Boss Hosting Desktop Python Sidecar Server")
     parser.add_argument("--pipe", required=True, help=r"Named pipe path (\\.\pipe\BossHostingDesktop_<pid>_<nonce>)")
@@ -3887,9 +4180,26 @@ def main() -> None:
         default=10.0,
         help="Seconds to wait when connecting to the host Named Pipe in client mode",
     )
+    parser.add_argument(
+        "--parent-pid",
+        type=int,
+        default=0,
+        help="Parent Rust host PID; Sidecar self-terminates immediately if parent exits",
+    )
     args = parser.parse_args()
     token = protocol.read_bearer_token_from_stdin()
     server = SidecarServer(bearer_token=token, auto_start_monitor=False, auto_run_loop=True)
+
+    def _on_parent_gone() -> None:
+        try:
+            server.stop_anomaly_monitor()
+            server.shutdown(timeout_seconds=1.0)
+        except Exception:
+            pass
+        os._exit(0)
+
+    if int(args.parent_pid or 0) > 0:
+        _start_parent_process_watchdog(int(args.parent_pid), _on_parent_gone)
 
     _orig_excepthook = sys.excepthook
 

@@ -73,7 +73,90 @@ COWORKER_MORE_HINTS = ("加载更多", "查看更多", "展开更多")
 _EXACT_DATE_RE = re.compile(
     r"(?<!\d)(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}(?::\d{2})?)?|(?:今天|昨天)(?:\s*\d{1,2}:\d{2})?)(?!\d)"
 )
+_EXACT_DATE_RE = re.compile(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2}:\d{2}(?::\d{2})?")
+_DATE_ONLY_RE = re.compile(r"(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)")
+_MONTH_DAY_RE = re.compile(
+    r"(?<!\d)(\d{1,2})[-/月](\d{1,2})日?(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?(?!\d)"
+)
+_DAY_WORD_RE = re.compile(r"(今天|昨天|前天)(?:\s*(\d{1,2}):(\d{2})(?::(\d{2}))?)?")
 _RELATIVE_TIME_RE = re.compile(r"(\d{1,4})\s*(天|小时|分钟)前|刚刚")
+
+
+def format_decision_reason_zh(reason: str, status: str = "") -> str:
+    """Translate internal greeting loop reason codes into clear Chinese explanations for UI logs."""
+    raw = str(reason or "").strip()
+    if not raw:
+        return {
+            "sent": "规则与复盘通过，已成功发送打招呼",
+            "skipped": "未满足岗位筛选条件，已自动跳过",
+            "review": "存在不确定项，已转人工复核",
+            "unknown": "已触发打招呼但未收到回执确认",
+        }.get(status, "已处理")
+    head = raw.split("|", 1)[0].strip()
+    exact_map = {
+        "already_greeted": "推荐页卡片已显示沟通过，自动跳过",
+        "overlay_already_greeted": "简历浮层显示已沟通过，自动跳过",
+        "list_veto": "命中列表卡片否决词，自动跳过",
+        "list_prefilter_miss": "未命中列表卡片初筛词，自动跳过",
+        "resume_overlay_not_opened": "未能打开电子简历浮层，转人工复核",
+        "coworker_within_threshold": "同事近期已沟通过，按避重规则跳过",
+        "coworker_time_unreadable": "同事沟通时间格式无法解析，保守转人工",
+        "coworker_unreadable_review": "同事沟通记录不完整，保守转人工",
+        "coworker_progress_unavailable": "同事沟通记录区域不可读，保守转人工",
+        "coworker_history_incomplete_requires_fresh_lookup": "同事沟通记录存在未展开更多项，保守转人工",
+        "capture_black_frame": "简历截屏异常（黑屏/低熵），暂停并转人工",
+        "ocr_empty_text": "电子简历 OCR 未识别出有效文字，转人工",
+        "hr_job_eligible": "命中电子简历正向词库且分值达标，符合要求",
+        "hr_job": "命中电子简历正向词库且分值达标，符合要求",
+        "hr_job_ineligible": "未满足电子简历词库条件，自动跳过",
+        "negative_below_threshold": "命中减分词后低于合格线，自动跳过",
+        "ai_overall_review_suitable": "AI 整体复盘判定合适，建议打招呼",
+        "ai_overall_review_unsuitable": "AI 整体复盘判定不合适，自动跳过",
+        "location_mismatch": "候选人偏好地点与岗位不符，自动跳过",
+        "location_unknown": "未识别到候选人偏好地点，按配置跳过",
+        "intent_mismatch": "候选人求职意愿不符，自动跳过",
+        "intent_unknown": "未识别到候选人求职意愿，按配置跳过",
+        "communication_boss_mismatch": "沟通率低于岗位门槛，自动跳过",
+        "communication_boss_unknown": "沟通率未知，按配置跳过",
+        "analyzer_absent": "缺少牛人分析器信息，按配置跳过",
+        "greeting_button_unavailable": "未找到可点击的「打招呼」按钮，转人工",
+        "dry_run_eligible": "试运行校验通过（符合打招呼条件，未真实点击）",
+        "llm_auth_circuit_open": "AI 复盘鉴权熔断，已暂停并转人工",
+    }
+    if head in exact_map:
+        return exact_map[head]
+    if head.startswith("coworker_within_or_exactly_"):
+        return f"同事近期已沟通（{head.replace('coworker_within_or_exactly_', '')} 内），自动跳过"
+    if head.startswith("ocr_exception:"):
+        return f"电子简历 OCR 调用异常（{head.split(':', 1)[1]}），转人工"
+    if head.startswith("ai_overall_review_fail_closed:"):
+        return f"AI 复盘降级转人工（{head.split(':', 1)[1]}）"
+    if head.startswith("ai_overall_review_validation_failed:"):
+        return f"AI 复盘输出校验未通过（{head.split(':', 1)[1]}），转人工"
+    if head.startswith("ai_overall_review_exception:"):
+        return f"AI 复盘调用异常（{head.split(':', 1)[1]}），转人工"
+    if head.startswith("coworker_reader_exception:"):
+        return f"同事记录读取异常（{head.split(':', 1)[1]}），转人工"
+    if "button_flipped_to:" in raw or "overlay_button_flipped_to:" in raw:
+        return "规则与复盘通过，已确认打招呼成功"
+    return llm_client.redact_pii(raw)[:160]
+
+
+def _extract_candidate_alias(card: be.RecommendCard | None, candidate_id: str) -> str:
+    """Return a short, PII-safe candidate display alias (surname/short handle, no phone/email/ID)."""
+    if card is not None:
+        for txt in card.texts or ():
+            s = llm_client.redact_pii(str(txt or "").strip())
+            if not s or len(s) > 24:
+                continue
+            if any(k in s for k in ("活跃", "刚刚", "本日", "本周", "本月", "年", "岁", "本科", "大专", "高中", "初中", "硕士", "K", "k", "打招呼", "继续沟通")):
+                continue
+            # Keep surname + mask given name if standard 2-4 CJK name
+            if re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", s):
+                return f"{s[0]}{'*' * (len(s) - 1)}"
+            if re.fullmatch(r"[\u4e00-\u9fa5](?:先生|女士|同学|师傅)", s):
+                return s
+    return f"候选人#{candidate_id[-6:]}" if candidate_id else "候选人"
 
 
 class _LoopHalt(Exception):
@@ -239,6 +322,29 @@ def build_highlighted_bgra_png(
     return encode_bgra_to_png(bytes(buf), width, height)
 
 
+_WINRT_CJK_GAP_RE = re.compile(
+    r"(?<=[\u3400-\u9fff\u3000-\u303f\uff00-\uffef])[ \t]+(?=[\u3400-\u9fff\u3000-\u303f\uff00-\uffef])"
+)
+_WINRT_CJK_NUM_GAP_RE = re.compile(
+    r"(?<=[\u3400-\u9fff])[ \t]+(?=\d)|(?<=\d)[ \t]+(?=[\u3400-\u9fff])"
+)
+
+
+def normalize_winrt_ocr_text(raw: str) -> str:
+    """Collapse spurious single-character CJK spaces injected by Windows WinRT zh-Hans OCR.
+
+    Windows ``Windows.Media.Ocr.OcrEngine`` joins every CJK character with a space
+    (e.g. ``"装 配 工 质 检"``), which breaks multi-character Chinese keyword matching
+    unless collapsed per line while keeping newlines and Latin word spacing intact.
+    """
+    lines = []
+    for line in str(raw or "").splitlines():
+        s = _WINRT_CJK_GAP_RE.sub("", line)
+        s = _WINRT_CJK_NUM_GAP_RE.sub("", s)
+        lines.append(s.strip())
+    return "\n".join(ln for ln in lines if ln)
+
+
 def run_windows_ocr_on_bgra(
     bgra: bytes,
     width: int,
@@ -256,15 +362,20 @@ def run_windows_ocr_on_bgra(
     with tempfile.TemporaryDirectory(prefix="boss-ocr-") as tmp_dir:
         tmp_img = Path(tmp_dir) / "resume-crop.png"
         tmp_img.write_bytes(png_bytes)
-        cmd = powershell_host.command(script, "-ImagePath", str(tmp_img), "-Language", language)
-        proc = subprocess.run(
-            cmd,
-            check=True,
-            capture_output=True,
-            timeout=timeout_seconds,
-            env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
-            **hidden_options(),
-        )
+        cmd = powershell_host.winrt_command(script, "-ImagePath", str(tmp_img), "-Language", language)
+        try:
+            proc = subprocess.run(
+                cmd,
+                check=True,
+                capture_output=True,
+                timeout=timeout_seconds,
+                env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+                **hidden_options(),
+            )
+        except subprocess.CalledProcessError as exc:
+            err_tail = decode_output(exc.stderr).strip().splitlines()
+            detail = llm_client.redact_pii(err_tail[-1])[:120] if err_tail else f"rc={exc.returncode}"
+            raise RuntimeError(f"windows_ocr_failed:{detail}") from exc
         stdout = decode_output(proc.stdout).strip()
         if not stdout:
             raise ValueError("windows_ocr_empty_stdout")
@@ -275,7 +386,7 @@ def run_windows_ocr_on_bgra(
             raise ValueError("windows_ocr_invalid_payload")
         return {
             "ok": True,
-            "text": str(payload.get("text") or ""),
+            "text": normalize_winrt_ocr_text(str(payload.get("text") or "")),
             "line_count": int(payload.get("lineCount") or 0),
             "language": str(payload.get("language") or language),
         }
@@ -324,17 +435,51 @@ def parse_coworker_observation_from_overlay(
     parsed_records: list[dict[str, str]] = []
     unreadable_record_found = False
     has_load_more = any(any(m in txt for m in COWORKER_MORE_HINTS) for txt in all_texts)
+    now_cn = now_utc.astimezone(coworker_progress.CN_TZ)
+
+    def _fmt_cn_stamp(dt_val: datetime) -> str:
+        s = dt_val.strftime("%Y-%m-%d %H:%M:%S%z")
+        return s[:-2] + ":" + s[-2:] if len(s) >= 5 else s
 
     for txt in texts:
         exact_matches = _EXACT_DATE_RE.findall(txt)
         if exact_matches:
             for m in exact_matches:
-                parsed_records.append({"greeting_at": m.strip(), "evidence": "UIA:同事沟通时间记录"})
+                norm = m.strip().replace("/", "-")
+                parts = re.split(r"[- T:]", norm)
+                if len(parts) >= 5:
+                    y, mo, d, hh, mm = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
+                    ss = int(parts[5]) if len(parts) >= 6 else 0
+                    try:
+                        stamp = datetime(y, mo, d, hh, mm, ss, tzinfo=coworker_progress.CN_TZ)
+                        parsed_records.append({"greeting_at": _fmt_cn_stamp(stamp), "evidence": "UIA:同事沟通时间记录"})
+                    except ValueError:
+                        unreadable_record_found = True
             continue
+
+        day_word = _DAY_WORD_RE.search(txt)
+        if day_word:
+            offset_days = {"今天": 0, "昨天": 1, "前天": 2}[day_word.group(1)]
+            base_day = (now_cn - timedelta(days=offset_days)).replace(hour=0, minute=0, second=0, microsecond=0)
+            if day_word.group(2) and day_word.group(3):
+                try:
+                    stamp = base_day.replace(
+                        hour=int(day_word.group(2)),
+                        minute=int(day_word.group(3)),
+                        second=int(day_word.group(4) or 0),
+                    )
+                except ValueError:
+                    stamp = min(now_cn, base_day.replace(hour=23, minute=59, second=59))
+            else:
+                # Conservative latest moment of that day (clamped to now_cn) so recent contacts are never missed
+                stamp = min(now_cn, base_day.replace(hour=23, minute=59, second=59))
+            parsed_records.append({"greeting_at": _fmt_cn_stamp(stamp), "evidence": "UIA:同事相对日期记录"})
+            continue
+
         rel_match = _RELATIVE_TIME_RE.search(txt)
         if rel_match:
             if rel_match.group(0) == "刚刚":
-                stamp = now_utc.astimezone(coworker_progress.CN_TZ)
+                stamp = now_cn
             else:
                 qty = int(rel_match.group(1))
                 unit = rel_match.group(2)
@@ -348,11 +493,39 @@ def parse_coworker_observation_from_overlay(
                 stamp = (now_utc - delta).astimezone(coworker_progress.CN_TZ)
             parsed_records.append(
                 {
-                    "greeting_at": stamp.strftime("%Y-%m-%d %H:%M:%S%z")[:-2] + ":" + stamp.strftime("%z")[-2:],
+                    "greeting_at": _fmt_cn_stamp(stamp),
                     "evidence": "UIA:同事相对沟通时间",
                 }
             )
             continue
+
+        date_only = _DATE_ONLY_RE.search(txt)
+        if date_only:
+            try:
+                y, mo, d = int(date_only.group(1)), int(date_only.group(2)), int(date_only.group(3))
+                stamp = min(now_cn, datetime(y, mo, d, 23, 59, 59, tzinfo=coworker_progress.CN_TZ))
+                parsed_records.append({"greeting_at": _fmt_cn_stamp(stamp), "evidence": "UIA:同事沟通日期记录"})
+                continue
+            except ValueError:
+                pass
+
+        md_match = _MONTH_DAY_RE.search(txt)
+        if md_match:
+            try:
+                mo, d = int(md_match.group(1)), int(md_match.group(2))
+                hh = int(md_match.group(3)) if md_match.group(3) else 23
+                mm = int(md_match.group(4)) if md_match.group(4) else 59
+                ss = int(md_match.group(5)) if md_match.group(5) else (0 if md_match.group(3) else 59)
+                y = now_cn.year
+                cand_dt = datetime(y, mo, d, hh, mm, ss, tzinfo=coworker_progress.CN_TZ)
+                if cand_dt > now_cn + timedelta(days=1):
+                    cand_dt = datetime(y - 1, mo, d, hh, mm, ss, tzinfo=coworker_progress.CN_TZ)
+                stamp = min(now_cn, cand_dt)
+                parsed_records.append({"greeting_at": _fmt_cn_stamp(stamp), "evidence": "UIA:同事月日沟通记录"})
+                continue
+            except ValueError:
+                pass
+
         if any(marker in txt for marker in ("向Ta发起沟通", "向 Ta 发起沟通", "发起沟通", "沟通过")):
             unreadable_record_found = True
 
@@ -671,10 +844,49 @@ class ElectronGreetingLoop:
         status: str,
         electronic_opened: bool = False,
         reason: str = "",
+        card: be.RecommendCard | None = None,
+        score_detail: dict[str, Any] | None = None,
+        duration_seconds: float | None = None,
+        ai_decision: str = "",
     ) -> None:
         if status not in ("pending", "sent", "not-sent", "unknown", "skipped", "review"):
             status = "review"
         stamp = ledger.iso(self._clock())
+        reason_clean = llm_client.redact_pii(str(reason or ""))[:200]
+        reason_zh = format_decision_reason_zh(reason_clean, status)
+        alias = _extract_candidate_alias(card, candidate_id)
+        score_val = (
+            int(score_detail["score"])
+            if isinstance(score_detail, dict) and isinstance(score_detail.get("score"), (int, float))
+            else None
+        )
+        pos_hits = [
+            str(h.get("word") or "")
+            for h in ((score_detail or {}).get("hits") or [])
+            if isinstance(h, dict) and h.get("word")
+        ]
+        neg_hits = [
+            str(h.get("word") or "")
+            for h in ((score_detail or {}).get("negative_hits") or [])
+            if isinstance(h, dict) and h.get("word")
+        ]
+        pos_hits = list(dict.fromkeys(pos_hits))[:12]
+        neg_hits = list(dict.fromkeys(neg_hits))[:12]
+        with self._config_lock:
+            job_label = str(self.boss_job_title or self.position or "")
+        detail_meta = {
+            "candidate_id": candidate_id,
+            "candidate_alias": alias,
+            "job_title": job_label,
+            "decision": status,
+            "score": score_val,
+            "hits": pos_hits,
+            "negative_hits": neg_hits,
+            "reason_code": reason_clean,
+            "reason_zh": reason_zh,
+            "duration_seconds": round(max(0.0, float(duration_seconds)), 2) if duration_seconds is not None else None,
+            "ai_decision": str(ai_decision or ""),
+        }
         with contextlib.closing(ledger.connect(self.db_path)) as db:
             with run_safety.action_lock(db):
                 digest = hashlib.sha256(f"{self._run_id}\x00{candidate_id}".encode("utf-8")).hexdigest()
@@ -715,11 +927,50 @@ class ElectronGreetingLoop:
                            updated_at = excluded.updated_at""",
                     (digest, self.namespace, self._run_id, status, stamp, sent_at, stamp),
                 )
-                if reason:
+                if reason_clean:
                     db.execute(
                         "INSERT INTO run_audit(run_id, at, event, detail) VALUES (?, ?, ?, ?)",
-                        (self._run_id, stamp, f"candidate_{status}", llm_client.redact_pii(reason)[:200]),
+                        (self._run_id, stamp, f"candidate_{status}", reason_clean),
                     )
+                try:
+                    db.execute(
+                        """INSERT INTO assessments(
+                               run_id, candidate_hash, candidate_name, started_at, ended_at,
+                               electronic_score, electronic_evidence, overall_score, decision,
+                               pros, cons, electronic_enabled, send_status, updated_at, assessed_at
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(run_id, candidate_hash) DO UPDATE SET
+                               candidate_name = excluded.candidate_name,
+                               ended_at = excluded.ended_at,
+                               electronic_score = excluded.electronic_score,
+                               electronic_evidence = excluded.electronic_evidence,
+                               overall_score = excluded.overall_score,
+                               decision = excluded.decision,
+                               pros = excluded.pros,
+                               cons = excluded.cons,
+                               send_status = excluded.send_status,
+                               updated_at = excluded.updated_at,
+                               assessed_at = excluded.assessed_at""",
+                        (
+                            self._run_id,
+                            digest,
+                            alias,
+                            stamp,
+                            stamp,
+                            score_val,
+                            json.dumps(detail_meta, ensure_ascii=False),
+                            score_val,
+                            status,
+                            "、".join(pos_hits),
+                            reason_zh,
+                            1 if electronic_opened else 0,
+                            status,
+                            stamp,
+                            stamp,
+                        ),
+                    )
+                except Exception:
+                    pass
 
     def _freeze_run_with_reason(self, pause_reason: str, alert: dict[str, Any] | None = None) -> None:
         if not self._run_id or not self.db_path.exists():
@@ -1289,7 +1540,9 @@ class ElectronGreetingLoop:
             )
             summary.skipped += 1
             summary.already_greeted_skipped += 1
-            self._ledger_record_candidate(candidate_id, status="skipped", reason="already_greeted")
+            self._ledger_record_candidate(
+                candidate_id, status="skipped", reason="already_greeted", card=card, duration_seconds=0.0
+            )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "skipped", "reason": "already_greeted"}
             )
@@ -1317,7 +1570,9 @@ class ElectronGreetingLoop:
             reason = "list_veto" if list_res.get("vetoed") else "list_prefilter_miss"
             summary.skipped += 1
             summary.list_skipped += 1
-            self._ledger_record_candidate(candidate_id, status="skipped", reason=reason)
+            self._ledger_record_candidate(
+                candidate_id, status="skipped", reason=reason, card=card, duration_seconds=0.0
+            )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "skipped", "reason": reason}
             )
@@ -1344,7 +1599,13 @@ class ElectronGreetingLoop:
         )
         if overlay is None or not overlay.capture_bounds():
             summary.review += 1
-            self._ledger_record_candidate(candidate_id, status="review", reason="resume_overlay_not_opened")
+            self._ledger_record_candidate(
+                candidate_id,
+                status="review",
+                reason="resume_overlay_not_opened",
+                card=card,
+                duration_seconds=self._monotonic() - opened_at,
+            )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": "resume_overlay_not_opened"}
             )
@@ -1369,7 +1630,12 @@ class ElectronGreetingLoop:
             summary.skipped += 1
             summary.already_greeted_skipped += 1
             self._ledger_record_candidate(
-                candidate_id, status="skipped", electronic_opened=True, reason="overlay_already_greeted"
+                candidate_id,
+                status="skipped",
+                electronic_opened=True,
+                reason="overlay_already_greeted",
+                card=card,
+                duration_seconds=self._monotonic() - opened_at,
             )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "skipped", "reason": "overlay_already_greeted"}
@@ -1397,7 +1663,12 @@ class ElectronGreetingLoop:
             summary.skipped += 1
             summary.coworker_skipped += 1
             self._ledger_record_candidate(
-                candidate_id, status="skipped", electronic_opened=True, reason=reason
+                candidate_id,
+                status="skipped",
+                electronic_opened=True,
+                reason=reason,
+                card=card,
+                duration_seconds=self._monotonic() - opened_at,
             )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "skipped", "reason": reason}
@@ -1420,7 +1691,12 @@ class ElectronGreetingLoop:
             reason = str(coworker_res.get("reason") or "coworker_unreadable_review")
             summary.review += 1
             self._ledger_record_candidate(
-                candidate_id, status="review", electronic_opened=True, reason=reason
+                candidate_id,
+                status="review",
+                electronic_opened=True,
+                reason=reason,
+                card=card,
+                duration_seconds=self._monotonic() - opened_at,
             )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": reason}
@@ -1451,7 +1727,12 @@ class ElectronGreetingLoop:
             )
             summary.review += 1
             self._ledger_record_candidate(
-                candidate_id, status="review", electronic_opened=True, reason="capture_black_frame"
+                candidate_id,
+                status="review",
+                electronic_opened=True,
+                reason="capture_black_frame",
+                card=card,
+                duration_seconds=self._monotonic() - opened_at,
             )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": "capture_black_frame"}
@@ -1479,7 +1760,12 @@ class ElectronGreetingLoop:
         if not ocr_ok:
             summary.review += 1
             self._ledger_record_candidate(
-                candidate_id, status="review", electronic_opened=True, reason=ocr_reason
+                candidate_id,
+                status="review",
+                electronic_opened=True,
+                reason=ocr_reason,
+                card=card,
+                duration_seconds=self._monotonic() - opened_at,
             )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": ocr_reason}
@@ -1512,7 +1798,14 @@ class ElectronGreetingLoop:
         except _LoopHalt:
             summary.review += 1
             self._ledger_record_candidate(
-                candidate_id, status="review", electronic_opened=True, reason="llm_auth_circuit_open"
+                candidate_id,
+                status="review",
+                electronic_opened=True,
+                reason="llm_auth_circuit_open",
+                card=card,
+                score_detail=score_detail,
+                duration_seconds=self._monotonic() - opened_at,
+                ai_decision="circuit_open",
             )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": "llm_auth_circuit_open"}
@@ -1552,7 +1845,14 @@ class ElectronGreetingLoop:
         if decision == "review":
             summary.review += 1
             self._ledger_record_candidate(
-                candidate_id, status="review", electronic_opened=True, reason=reason
+                candidate_id,
+                status="review",
+                electronic_opened=True,
+                reason=reason,
+                card=card,
+                score_detail=score_detail,
+                duration_seconds=self._monotonic() - opened_at,
+                ai_decision=ai_decision,
             )
             summary.candidate_outcomes.append(
                 {
@@ -1582,7 +1882,14 @@ class ElectronGreetingLoop:
         if decision != "greet":
             summary.skipped += 1
             self._ledger_record_candidate(
-                candidate_id, status="skipped", electronic_opened=True, reason=reason
+                candidate_id,
+                status="skipped",
+                electronic_opened=True,
+                reason=reason,
+                card=card,
+                score_detail=score_detail,
+                duration_seconds=self._monotonic() - opened_at,
+                ai_decision=ai_decision,
             )
             summary.candidate_outcomes.append(
                 {
@@ -1613,7 +1920,14 @@ class ElectronGreetingLoop:
         if self.config.dry_run:
             summary.dry_run_eligible += 1
             self._ledger_record_candidate(
-                candidate_id, status="skipped", electronic_opened=True, reason="dry_run_eligible"
+                candidate_id,
+                status="skipped",
+                electronic_opened=True,
+                reason="dry_run_eligible",
+                card=card,
+                score_detail=score_detail,
+                duration_seconds=self._monotonic() - opened_at,
+                ai_decision=ai_decision,
             )
             summary.candidate_outcomes.append(
                 {
@@ -1643,7 +1957,14 @@ class ElectronGreetingLoop:
         if overlay.greeting_button is None or overlay.greeting_button_name != "打招呼":
             summary.review += 1
             self._ledger_record_candidate(
-                candidate_id, status="review", electronic_opened=True, reason="greeting_button_unavailable"
+                candidate_id,
+                status="review",
+                electronic_opened=True,
+                reason="greeting_button_unavailable",
+                card=card,
+                score_detail=score_detail,
+                duration_seconds=self._monotonic() - opened_at,
+                ai_decision=ai_decision,
             )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": "greeting_button_unavailable"}
@@ -1683,6 +2004,10 @@ class ElectronGreetingLoop:
             status=final_status,
             electronic_opened=True,
             reason=f"{reason}|{receipt_reason}",
+            card=card,
+            score_detail=score_detail,
+            duration_seconds=self._monotonic() - opened_at,
+            ai_decision=ai_decision,
         )
         summary.candidate_outcomes.append(
             {

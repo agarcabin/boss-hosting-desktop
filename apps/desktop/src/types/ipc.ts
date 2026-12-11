@@ -285,6 +285,69 @@ export interface TodayStats {
   greeted: number;
   replied: number;
   takeover: number;
+  skipped?: number;
+  sent?: number;
+  review?: number;
+}
+
+export interface GreetingRecordItem {
+  id: string;
+  run_id: string;
+  timestamp: string;
+  candidate_alias: string;
+  job_title: string;
+  decision: 'sent' | 'skipped' | 'review' | 'unknown' | string;
+  score: number | null;
+  hits: string[];
+  negative_hits: string[];
+  reason_code: string;
+  reason_zh: string;
+  duration_seconds: number | null;
+  ai_decision: string;
+}
+
+export interface GreetingRecordsResult {
+  ok: boolean;
+  items: GreetingRecordItem[];
+  counts: {
+    all: number;
+    sent: number;
+    skipped: number;
+    review: number;
+    unknown: number;
+  };
+  filter: string;
+}
+
+export interface SentReplyRecordItem {
+  id: string;
+  timestamp: string;
+  candidate_alias: string;
+  job_title: string;
+  question_summary: string;
+  reply_text: string;
+  knowledge_track: string;
+}
+
+export interface ReplyRecordsResult {
+  ok: boolean;
+  sent_records: SentReplyRecordItem[];
+  takeovers: TakeoverItem[];
+  quiet_queue: Array<Record<string, unknown>>;
+  rag_channel: string;
+}
+
+export interface HudStateEvent {
+  visible: boolean;
+}
+
+export interface PlatformRetryQueueFlushResult {
+  ok: boolean;
+  flushed?: number;
+  succeeded?: number;
+  remaining?: number;
+  pending_queue_size?: number;
+  message?: string;
 }
 
 export interface RunStatusResult {
@@ -307,6 +370,8 @@ export interface RunStatusResult {
   secondary_display_available?: boolean;
   pause_reason?: string | null;
   active_alert?: ActiveAlert | null;
+  started_at?: string | null;
+  recent_outcomes?: GreetingRecordItem[];
   stats: TodayStats;
 }
 

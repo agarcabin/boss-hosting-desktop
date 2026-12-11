@@ -31,6 +31,36 @@ pub const STANDALONE_AUTH_LOGICAL_HEIGHT: u32 = 340;
 pub const STANDALONE_AUTH_MIN_LOGICAL_HEIGHT: u32 = 240;
 /// Maximum dynamic logical height (in 96-DPI DIPs) of the standalone login/registration window.
 pub const STANDALONE_AUTH_MAX_LOGICAL_HEIGHT: u32 = 960;
+/// Logical width (in 96-DPI DIPs) of the primary-display top floating HUD bar.
+pub const HUD_BAR_LOGICAL_WIDTH: u32 = 760;
+/// Minimum logical width of the HUD bar on compact screens.
+pub const HUD_BAR_MIN_LOGICAL_WIDTH: u32 = 520;
+/// Logical height (in 96-DPI DIPs) of the primary-display top floating HUD bar.
+pub const HUD_BAR_LOGICAL_HEIGHT: u32 = 46;
+/// Logical top offset below primary monitor work area top edge.
+pub const HUD_BAR_TOP_MARGIN_LOGICAL: u32 = 8;
+
+/// Compute the DPI-aware physical-pixel rectangle for the top floating HUD bar,
+/// horizontally centered near the top edge of the primary monitor work area.
+/// Uses ceiling DPI scaling so 100%~200% DPI never clips capsule content.
+pub fn compute_hud_bar_rect(primary_monitor: MonitorWorkArea) -> Rect {
+    let work = primary_monitor.work_rect;
+    let margin_x = primary_monitor.logical_to_physical_ceil(24);
+    let margin_top = primary_monitor.logical_height_to_physical_ceil(HUD_BAR_TOP_MARGIN_LOGICAL);
+    let max_w = (work.width() - margin_x * 2).max(280).min(work.width().max(1));
+    let min_w = primary_monitor
+        .logical_to_physical_ceil(HUD_BAR_MIN_LOGICAL_WIDTH)
+        .min(max_w);
+    let w = primary_monitor
+        .logical_to_physical_ceil(HUD_BAR_LOGICAL_WIDTH)
+        .clamp(min_w, max_w);
+    let h = primary_monitor
+        .logical_height_to_physical_ceil(HUD_BAR_LOGICAL_HEIGHT)
+        .min(work.height().max(1));
+    let left = work.left + (work.width() - w) / 2;
+    let top = (work.top + margin_top).min((work.bottom - h).max(work.top));
+    Rect::new(left, top, left + w, top + h)
+}
 
 /// Compute a centered, DPI-aware physical-pixel rectangle inside `monitor.work_rect`
 /// for the standalone authentication window at a requested logical height.
@@ -1652,5 +1682,57 @@ mod tests {
         assert!(recovered.bottom <= primary.work_rect.bottom);
         assert_eq!(recovered.width(), on_secondary.width());
         assert_eq!(recovered.height(), on_secondary.height());
+    }
+
+    #[test]
+    fn test_compute_hud_bar_rect_top_centered_across_dpis_and_narrow_screens() {
+        let cases = [
+            // (work_w, work_h, dpi)
+            (1920, 1040, 96u32),
+            (2560, 1400, 144u32),
+            (2560, 1520, 168u32), // 175% DPI
+            (3840, 2080, 192u32), // 200% DPI
+            (1024, 728, 96u32),   // compact display
+        ];
+        for (work_w, work_h, dpi) in cases {
+            let mon = MonitorWorkArea {
+                work_rect: Rect::new(0, 0, work_w, work_h),
+                monitor_rect: Rect::new(0, 0, work_w, work_h + 40),
+                dpi_x: dpi,
+                dpi_y: dpi,
+            };
+            let rect = compute_hud_bar_rect(mon);
+            assert!(rect.is_valid(), "HUD rect invalid for {work_w}x{work_h}@{dpi}");
+            assert!(rect.left >= mon.work_rect.left);
+            assert!(rect.right <= mon.work_rect.right);
+            assert!(rect.top >= mon.work_rect.top);
+            assert!(rect.bottom <= mon.work_rect.bottom);
+
+            // Horizontally centered within 1px rounding tolerance
+            let left_gap = rect.left - mon.work_rect.left;
+            let right_gap = mon.work_rect.right - rect.right;
+            assert!(
+                (left_gap - right_gap).abs() <= 1,
+                "HUD bar must be top-centered: left_gap={left_gap}, right_gap={right_gap}"
+            );
+            // Height strictly scaled via ceiling DPI (never clipped below logical height)
+            let expected_h = mon.logical_height_to_physical_ceil(HUD_BAR_LOGICAL_HEIGHT);
+            assert_eq!(rect.height(), expected_h);
+            // Anchored near top of primary work area
+            assert_eq!(rect.top, mon.logical_height_to_physical_ceil(HUD_BAR_TOP_MARGIN_LOGICAL));
+        }
+
+        // Verify tauri.conf.json declares the hud_bar window with alwaysOnTop & skipTaskbar
+        let conf_text = include_str!("../tauri.conf.json");
+        let conf: serde_json::Value = serde_json::from_str(conf_text).expect("valid tauri.conf.json");
+        let wins = conf["app"]["windows"].as_array().expect("windows array");
+        let hud = wins
+            .iter()
+            .find(|w| w.get("label").and_then(|v| v.as_str()) == Some("hud_bar"))
+            .expect("hud_bar window must exist in tauri.conf.json");
+        assert_eq!(hud.get("alwaysOnTop").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(hud.get("skipTaskbar").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(hud.get("decorations").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(hud.get("resizable").and_then(|v| v.as_bool()), Some(false));
     }
 }

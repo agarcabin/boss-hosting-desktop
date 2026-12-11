@@ -372,9 +372,15 @@ class TestUpdaterLogic(unittest.TestCase):
                 error_reporter=err_rep,
             )
 
-            # Default config has check_beta_updates == False
+            # Default config follows installed channel (beta builds default check_beta_updates=True;
+            # user can explicitly toggle it off to query stable channel).
+            installed_ch = updater.load_installed_version_info().get("channel")
             cfg = srv.dispatch("config.get", {})
-            self.assertFalse(cfg["behavior"]["check_beta_updates"])
+            self.assertEqual(cfg["behavior"]["check_beta_updates"], installed_ch == "beta")
+
+            # Explicitly disabling beta updates persists and queries channel=stable
+            saved_stable = srv.dispatch("config.save", {"behavior": {"check_beta_updates": False}})
+            self.assertFalse(saved_stable["behavior"]["check_beta_updates"])
 
             # system.self_check automatically checks stable channel and downloads & stages 0.0.2!
             sc = srv.dispatch("system.self_check", {"include_screenshot": False, "fetch_jobs": False})

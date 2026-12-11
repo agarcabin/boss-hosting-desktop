@@ -132,6 +132,12 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                                         .and_then(|v| v.as_bool())
                                         .unwrap_or(false);
                                     if ok {
+                                        let on_sec = target == "secondary"
+                                            || val
+                                                .get("on_secondary_display")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false);
+                                        let _ = crate::set_hud_bar_visible_inner(&app_handle, on_sec);
                                         let st = app_handle.state::<AppState>();
                                         st.dock.signal_reconcile();
                                         std::thread::sleep(std::time::Duration::from_millis(160));

@@ -9,6 +9,7 @@ import {
   Download,
   FileUp,
   LogIn,
+  MonitorUp,
   RefreshCw,
   RotateCcw,
   Save,
@@ -90,7 +91,7 @@ export function SettingsTab({
   const [busy, setBusy] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.2';
+  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.3';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -409,6 +410,36 @@ export function SettingsTab({
       const res = await ipc.errorReportFlush();
       onErrorPendingChange(res.remaining);
       onNotify(res.message, res.ok ? 'info' : 'warn');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleFlushPlatformRetryQueue = async () => {
+    setBusy('flush_platform_queue');
+    try {
+      const res = await ipc.platformRetryQueueFlush();
+      const refreshed = await ipc.platformStatus();
+      onPlatformStatusUpdated(refreshed);
+      onNotify(
+        res.message || `已尝试补传离线遥测队列，剩余 ${res.remaining ?? res.pending_queue_size ?? 0} 条`,
+        res.ok ? 'info' : 'warn',
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleInstallVddFromSettings = async () => {
+    setBusy('vdd_install');
+    onNotify('正在检测并启用 Parsec VDD 虚拟副屏（不会自动切屏）...', 'info');
+    try {
+      const res = await ipc.displayInstallVirtualDisplay({ verify_after: false });
+      onNotify(res.message || (res.ok ? '虚拟副屏已就绪' : '虚拟副屏安装或启用未完成'), res.ok ? 'info' : 'warn');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -856,6 +887,42 @@ export function SettingsTab({
             </button>
           </div>
         )}
+      </section>
+
+      {/* Virtual Display & Offline Telemetry Retry Queue Card */}
+      <section className="card">
+        <div className="card-header-mini">虚拟副屏与离线队列</div>
+        <div className="kv-list">
+          <div className="kv-row">
+            <span className="kv-label">虚拟副屏（Parsec VDD）</span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              disabled={busy !== null}
+              onClick={() => void handleInstallVddFromSettings()}
+            >
+              <MonitorUp size={11} />
+              {busy === 'vdd_install' ? '检测启用中...' : '安装 / 检测虚拟副屏'}
+            </button>
+          </div>
+          <div className="kv-row">
+            <span className="kv-label">离线待补传队列</span>
+            <div className="btn-inline">
+              <span className="badge badge--neutral">
+                积压 {platformStatus.pending_queue_size ?? 0} 条
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={busy !== null}
+                onClick={() => void handleFlushPlatformRetryQueue()}
+              >
+                <Send size={11} />
+                {busy === 'flush_platform_queue' ? '补传中...' : '立即补传'}
+              </button>
+            </div>
+          </div>
+        </div>
       </section>
 
       {/* Diagnostics, Error Reporting & Dual-Channel Auto-Updater */}

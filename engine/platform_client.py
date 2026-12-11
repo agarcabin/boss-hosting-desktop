@@ -2070,20 +2070,27 @@ class PlatformClient:
         runtime = cfg.get("runtime_rules") if isinstance(cfg.get("runtime_rules"), dict) else {}
         ai_cfg = cfg.get("ai_review") if isinstance(cfg.get("ai_review"), dict) else {}
 
-        def _join_kw(values: Any) -> str:
-            if not isinstance(values, list):
-                return ""
+        _TOGGLE_PLACEHOLDERS = frozenset({"开", "关", "（无）", "(无)", "无", "none", "null", "-"})
+
+        def _extract_kw_list(values: Any) -> list[str]:
+            if isinstance(values, str):
+                raw_items = [x.strip() for x in re.split(r"[、，,；;\n]+", values) if x.strip()]
+            elif isinstance(values, list):
+                raw_items = values
+            else:
+                return []
             cleaned: list[str] = []
-            for v in values:
+            for v in raw_items:
                 if isinstance(v, dict):
-                    kw = str(v.get("keyword") or "").strip()
-                    if kw:
-                        cleaned.append(kw)
+                    kw = str(v.get("keyword") or v.get("word") or v.get("text") or "").strip()
                 else:
-                    s = str(v or "").strip()
-                    if s and s != "（无）":
-                        cleaned.append(s)
-            return "、".join(dict.fromkeys(cleaned))
+                    kw = str(v or "").strip()
+                if kw and kw.lower() not in _TOGGLE_PLACEHOLDERS:
+                    cleaned.append(kw)
+            return list(dict.fromkeys(cleaned))
+
+        def _join_kw(values: Any) -> str:
+            return "、".join(_extract_kw_list(values))
 
         heading = (
             str(job_title or meta.get("job_title") or title or "").strip()
@@ -2094,21 +2101,65 @@ class PlatformClient:
 
         ab = resume.get("ab_groups") if isinstance(resume.get("ab_groups"), dict) else {}
         resume_lines: list[str] = []
+        non_empty_groups: list[str] = []
         for group_key in sorted(ab.keys()):
             joined = _join_kw(ab.get(group_key))
             if joined:
-                resume_lines.append(f"{group_key}：{joined}")
+                norm_key = str(group_key).strip().upper()
+                if re.fullmatch(r"[A-Z][0-9]*", norm_key):
+                    resume_lines.append(f"{norm_key}：{joined}")
+                    non_empty_groups.append(norm_key)
+        # Support A1+B1/B2 formula convention when B1 and B2 are both present alongside A1
+        if len(non_empty_groups) >= 2:
+            if set(non_empty_groups) == {"A1", "B1", "B2"}:
+                resume_lines.append("匹配方式：A1+B1/B2")
+            elif "A1" in non_empty_groups and any(k.startswith("B") for k in non_empty_groups):
+                b_keys = [k for k in non_empty_groups if k.startswith("B")]
+                other_keys = [k for k in non_empty_groups if k != "A1" and not k.startswith("B")]
+                parts = ["A1", "/".join(b_keys)] + other_keys
+                resume_lines.append(f"匹配方式：{'+'.join(parts)}")
         if not resume_lines:
             plain_inc = _join_kw(resume.get("include_keywords"))
             if plain_inc:
                 resume_lines.append(plain_inc)
-        resume_deduct = _join_kw(resume.get("deduct_keywords"))
+        deduct_list = _extract_kw_list(resume.get("deduct_keywords"))
+        veto_list = _extract_kw_list(resume.get("veto_keywords"))
+        resume_deduct = "、".join(dict.fromkeys(deduct_list + veto_list))
 
         view_sec = max(0, int(runtime.get("resume_view_seconds_min", 8) or 0))
         rest_sec = max(0, int(runtime.get("rest_seconds", 30) or 0))
         coworker_days = max(0, int(runtime.get("coworker_days", 7) or 0))
         triple_str = "开" if runtime.get("three_sentence_enabled", False) else "关"
-        ai_str = "开" if ai_cfg.get("enabled", False) else "关"
+        ai_enabled = bool(ai_cfg.get("enabled", False))
+        ai_str = "开" if ai_enabled else "关"
+        ai_on_pass_str = "开" if bool(ai_cfg.get("review_on_pass", False)) else "关"
+
+        raw_locs = _extract_kw_list(meta.get("location_preferences"))
+        loc_enabled = bool(raw_locs)
+        loc_str = "开" if loc_enabled else "关"
+
+        other_lines = [
+            f"- 单简历查看时间不低于：{view_sec} 秒",
+            f"- 连续招呼五次后额外休息：{rest_sec} 秒",
+            f"- 同事几天以上可打招呼（填 0 为不判断同事）：{coworker_days} 天",
+            f"- 三句招呼（关闭为单句）：{triple_str}",
+            f"- 减分至合格线后AI整体复盘：{ai_str}",
+            f"- 过及格线就进行AI整体复盘：{ai_on_pass_str}",
+            f"- 偏好地点筛选：{loc_str}",
+        ]
+        try:
+            comm_min = float(meta.get("communication_rate_min") or 0)
+            if 0 < comm_min <= 100:
+                other_lines.append(f"- 沟通Boss门槛：{int(comm_min) if comm_min.is_integer() else comm_min}%")
+        except (TypeError, ValueError):
+            pass
+
+        extra_sections: list[str] = []
+        persona_prompt = str(ai_cfg.get("persona_prompt") or "").strip()
+        if persona_prompt:
+            extra_sections.extend(["", "## AI整体复盘规则", persona_prompt])
+        if raw_locs:
+            extra_sections.extend(["", "## 偏好地点筛选", "、".join(raw_locs)])
 
         compiled = "\n".join(
             [
@@ -2134,13 +2185,8 @@ class PlatformClient:
                 "关",
                 "",
                 "## 三、其他配置",
-                f"- 单简历查看时间不低于：{view_sec} 秒",
-                f"- 连续招呼五次后额外休息：{rest_sec} 秒",
-                f"- 同事几天以上可打招呼（填 0 为不判断同事）：{coworker_days} 天",
-                f"- 三句招呼（关闭为单句）：{triple_str}",
-                f"- 减分至合格线后AI整体复盘：{ai_str}",
-                "- 过及格线就进行AI整体复盘：关",
-                "- 偏好地点筛选：关",
+                *other_lines,
+                *extra_sections,
                 "",
             ]
         )

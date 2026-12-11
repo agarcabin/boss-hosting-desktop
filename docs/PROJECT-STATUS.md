@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **当前版本**：`v0.0.1-beta.2`（`beta` 测试版通道；`main` 正式版保持 `v0.0.1`，纪元 `epoch: 2`）
+- **当前版本**：`v0.0.1-beta.3`（`beta` 测试版通道；`main` 正式版保持 `v0.0.1`，纪元 `epoch: 2`）
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **更新日期**：`2026-12-11`
 
@@ -19,19 +19,21 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.2）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.3）
 │       ├── src/
-│       │   ├── main.tsx                # React 入口（挂载 ErrorBoundary）
-│       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、全局错误拦截与上报弹窗
+│       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
+│       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
 │       │   ├── components/
 │       │   │   ├── PlatformAuthGate.tsx    # 极简独立居中登录窗（标题「招呼托管平台桌面端」、外部网页注册链接、折叠高级设置）
-│       │   │   ├── HostingTab.tsx          # 一键自检（含岗位拉取、昨日业绩采集、副屏就绪检测与自动更新）、托管启停与统计
-│       │   │   ├── BossJobMappingPanel.tsx # 托管页唯一核心：BOSS 在招岗位 + 实时指标 ⇄ 云端企业/岗位映射、目标切换与昨日业绩状态条
-│       │   │   ├── CloudJobSelectorCard.tsx# 岗位页云端企业/岗位快捷选择与实时词库状态（已从托管页移除冗余卡片）
+│       │   │   ├── HostingTab.tsx          # 一键自检、BOSS 在招岗位映射、丰富 7 维托管看板、最近 3 条判断摘要与悬浮条开关
+│       │   │   ├── GreetingTab.tsx         # 「招呼」主标签（招呼设置：云端词库/离线模式；招呼记录：台账筛选与中文转人工原因）
+│       │   │   ├── HudBarApp.tsx           # 主屏顶部悬浮看板条（置顶无边框胶囊，实时统计、异常红警、一键暂停/切回主屏）
+│       │   │   ├── BossJobMappingPanel.tsx # 托管页核心：BOSS 在招岗位 + 实时指标 ⇄ 云端企业/岗位映射、目标切换与昨日业绩状态条
+│       │   │   ├── CloudJobSelectorCard.tsx# 词库页云端企业/岗位快捷选择与实时词库状态
 │       │   │   ├── SearchableSelect.tsx    # 离线支持汉字/全拼/拼音首字母搜索的下拉框
-│       │   │   ├── ReplyTab.tsx            # 自动回复映射、静默队列与人工接管列表
-│       │   │   ├── JobsTab.tsx             # 云端岗位词库同步、本地离线岗位开关配置
-│       │   │   ├── SettingsTab.tsx         # 云端 RAG/AI 默认状态、Beta 更新开关、更新与错误上报面板
+│       │   │   ├── ReplyTab.tsx            # 「回复」主标签（回复设置：三轨 RAG 公开轨锁死 + 岗位白名单；回复记录：静默队列/接管/明细）
+│       │   │   ├── JobsTab.tsx             # 云端岗位词库同步、本地离线岗位开关配置（内嵌于招呼设置）
+│       │   │   ├── SettingsTab.tsx         # 云端 RAG/AI 状态、Parsec VDD 虚拟副屏、离线补传队列、Beta 更新开关与错误上报
 │       │   │   ├── AnomalyAlertBanner.tsx  # 置顶异常/人机验证冻结告警条（召回主屏/复查恢复/一键上报）
 │       │   │   ├── ErrorBoundary.tsx       # React 渲染崩溃兜底与自动上报
 │       │   │   ├── ErrorReportModal.tsx    # 手动提交错误报告弹窗
@@ -46,26 +48,27 @@ boss-hosting-desktop/
 │       │   │   ├── pinyin.ts               # 离线拼音全拼/首字母索引与匹配算法
 │       │   │   └── pinyinData.ts           # 内置离线汉字拼音字典
 │       │   ├── types/ipc.ts                # 前后端 IPC/RPC 完整 TypeScript 类型契约
-│       │   └── styles/app.css              # 极简扁平桌面设计系统样式表
+│       │   └── styles/app.css              # 极简扁平桌面设计系统样式表（含 HUD 悬浮条与记录明细样式）
 │       ├── tests/
 │       │   ├── auth_gate.test.ts           # 极简登录窗文案与外部注册 URL 单元测试
 │       │   ├── wordbook_notice.test.ts     # 云端词库版本变更提醒与安全链接前端单元测试
+│       │   ├── tabs_and_hud.test.ts        # 4 页签顺序、分段记录视图与顶部悬浮看板条配置单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.2）
-│           ├── tauri.conf.json             # Tauri 2 窗口/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.2）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.2）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.3）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.3）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.3）
 │           └── src/
-│               ├── lib.rs                  # Tauri 命令导出、HostInfo（含版本/通道）、安全退出
-│               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸与独立登录窗几何管理
-│               ├── dock_geometry.rs        # 外挂左/右、全屏内嵌与 DPI 坐标计算
-│               ├── sidecar.rs              # Named Pipe（当前用户 SID DACL）+ Job Object 守护 Python 内核
+│               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
+│               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
+│               ├── dock_geometry.rs        # 外挂左/右、全屏内嵌、顶部悬浮条与 DPI 坐标计算
+│               ├── sidecar.rs              # Named Pipe（当前用户 SID DACL）+ Job Object + `--parent-pid` 双保险守护
 │               ├── single_instance.rs      # 单实例与旧版进程互斥冲突检测
-│               ├── alerts.rs               # 关键异常桌面提醒与音频告警
-│               ├── tray.rs                 # 系统托盘菜单与交互
+│               ├── alerts.rs               # 原生 Win32 `Shell_NotifyIconW` 桌面提醒（零 PowerShell 署名）与音频告警
+│               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.0.1-beta.2、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.0.1-beta.3、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报与业务调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -142,6 +145,29 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1-beta.3` — `2026-12-11`（根治 9 人全落「转人工」与云端词库空表/污染、更新误报、主屏切屏边界、孤儿 Sidecar/PowerShell 通知署名，并重构 4 页签 + 主屏顶部悬浮看板条）
+- **根治「实机托管 9/9 全落转人工（`viewed=9, sent=0, skipped=0, review=9`）」全链路缺陷（`powershell_host.py` / `windows_ocr.ps1` / `electron_greeting_loop.py` / `platform_client.py` / `overall_review.py`）**：
+  - 查实实机台账 `run_audit` 8/9 落 `ocr_exception:CalledProcessError`、1/9 落 `coworker_time_unreadable`：
+    1. **WinRT OCR 宿主根因**：`windows_ocr.ps1` 使用 `[Windows.Media.Ocr.OcrEngine, ..., ContentType=WindowsRuntime]`，PowerShell 7（`pwsh.exe`）已移除 WinRT 类型投影导致 100% 崩溃；新增 `powershell_host.winrt_command()` 显式固定使用 Windows PowerShell 5.1（`powershell.exe`），并在 `windows_ocr.ps1` 强制设置 UTF-8 控制台输出编码；
+    2. **同事沟通时间格式扩展**：`parse_coworker_observation_from_overlay()` 新增对 BOSS 实机常见格式（`今天/昨天/前天 [HH:MM]`、`YYYY-MM-DD`、`YYYY/MM/DD`、`MM-DD [HH:MM]`、`MM月DD日`）的解析与保守时间锚定，消除误报 `coworker_time_unreadable`；
+    3. **云端词库编译修复**：修复 `_compile_hr_compatible_markdown()` 过滤导入残留的开关词占位（如实机 `job_223` 中 `deduct_keywords: ["开"]` / `location_preferences: ["开"]` 污染全部简历扣分），并完整编译 `ab_groups`（`A1+B1/B2`）、`veto_keywords`、`communication_rate_min`、`location_preferences` 与 `ai_review.persona_prompt`；
+    4. **AI 复盘原句容错与可追溯明细**：`overall_review.validate()` 兼容 OCR 换行造成的空白差异；`_ledger_record_candidate()` 同步写入结构化 `assessments` 判定明细与中文原因（`format_decision_reason_zh`），新增 `run.greeting_records` 与 `reply.records.list` RPC。
+- **修复 Beta 更新误报与切回主屏边界 Bug（`config_provider.py` / `updater.py` / `boss_electron.py` / `server.py`）**：
+  - `channel == "beta"` 客户端默认自动启用 `check_beta_updates=True`（尊重用户手动关闭）；`updater.check` 对缺少有效 `http(s)://` 下载地址的清单（含同主版本空包占位 `0.0.1`）一律判定 `has_update=False`（`reason=no_installable_asset`），彻底消除 `missing_download_url` 报错轰炸；
+  - `switch_display(target="primary")` 在单屏环境下绝不返回 `no_secondary_display`，始终安全保证 BOSS 回到主屏并返回 `ok=True`。
+- **杜绝孤儿 Sidecar、空闲态禁弹失联 Toast 及彻底消除 `Windows PowerShell` 通知署名（`sidecar.rs` / `server.py` / `anomaly_monitor.py` / `alerts.rs`）**：
+  - Rust `sidecar.rs` 启动 Sidecar 时同步传入 `--parent-pid <rust_pid>`，Python `server.py` 启动 Win32 `OpenProcess(SYNCHRONIZE)` + `WaitForSingleObject` 守护线程，父进程退出立即停止 `AnomalyMonitor` 并自退出，与 Windows Job Object 形成双保险；
+  - `AnomalyMonitor` 与 `SidecarServer` 在托管非运行态（idle/stopped）强制抑制 `WINDOW_LOST` 的 `send_toast` 与 `play_sound`，绝不再于空闲态弹 Toast 骚扰；
+  - `alerts.rs` 彻底移除 `powershell.exe` Toast 子进程与 PowerShell AUMID，改由宿主进程直接调用 Win32 原生 `Shell_NotifyIconW`（`NIF_INFO`）发送应用自身署名通知。
+- **重构 4 页签（`托管 / 招呼 / 回复 / 设置`）+ 主屏顶部悬浮看板条（`App.tsx` / `HostingTab.tsx` / `GreetingTab.tsx` / `ReplyTab.tsx` / `SettingsTab.tsx` / `HudBarApp.tsx` / `dock_geometry.rs` / `dock_manager.rs` / `lib.rs` / `tray.rs` / `tauri.conf.json`）**：
+  - 顶部导航精确重构为 **`托管`、`招呼`、`回复`、`设置`**；
+  - `托管`页新增 7 维托管统计网格、运行效率/阶段/词库状态条、最近 3 条候选人判断摘要及「切换到主屏顶部悬浮看板条」按钮；
+  - `招呼`页内置「招呼设置 / 招呼记录」分段视图，支持按「全部 / 已招呼 / 已跳过 / 转人工」筛选并直接展示每条候选人的分值、命中词与可读中文原因；
+  - `回复`页内置「回复设置 / 回复记录」分段视图，展示三轨 RAG 公开轨锁死状态、岗位自动回复开关、静默队列、人工接管列表与已发送自动回复明细；
+  - `设置`页新增 Parsec VDD 虚拟副屏一键检测/安装入口及离线重传队列积压条数与手动补传按钮；
+  - 新增 Tauri 2 置顶无边框透明窗口 `hud_bar`（`index.html?view=hud`，100%~200% DPI 严格主屏顶部居中定位）：切至副屏时自动展开、支持单屏主动开启、实时同步统计与红警异常状态、一键暂停/继续或切回主屏恢复侧栏，并在安全退出时自动隐藏清理；
+  - 全端统一升级版本为 **`0.0.1-beta.3`**（`app.manifest: 0.0.1.3`，`channel: "beta"`，`epoch: 2`），补充 `tests/test_beta3_greeting_updater_display_sidecar.py`、`apps/desktop/tests/tabs_and_hud.test.ts` 与 Rust HUD/Parent-PID/Idle-Alert 单元测试。
 
 ### `v0.0.1-beta.2`（Wave 2-B）— `2026-12-11`（统一升版 `0.0.1-beta.2`、端云全链路只读健康核验与旧服务收敛清单）
 - **全端统一递增至 `0.0.1-beta.2`（严守 `beta` 专属发版铁律，`main` 零改动）**：

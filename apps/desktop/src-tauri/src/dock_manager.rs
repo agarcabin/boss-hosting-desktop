@@ -578,6 +578,16 @@ fn scan_boss_exe_in_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Position the primary-display top floating HUD bar window using exact Win32 physical DPI coordinates.
+pub fn position_hud_bar_window(hud_hwnd_raw: isize) {
+    #[cfg(windows)]
+    win_imp::position_hud_bar_window(hud_hwnd_raw);
+    #[cfg(not(windows))]
+    {
+        let _ = hud_hwnd_raw;
+    }
+}
+
 #[cfg(windows)]
 mod win_imp {
     use super::*;
@@ -608,16 +618,18 @@ mod win_imp {
         SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
         CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
         EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-        EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, MSG, OBJID_WINDOW,
+        EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, HWND_TOPMOST, MSG,
+        OBJID_WINDOW,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE,
         SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT,
         WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
     use crate::dock_geometry::{
-        compute_offscreen_recovery_rect, compute_standalone_auth_rect_anchored,
-        compute_standalone_auth_rect_for_height, enforce_strip_width_needs_retry,
-        is_eligible_boss_window, FrameInsets, MonitorWorkArea, Rect, SavedBossRestore,
+        compute_hud_bar_rect, compute_offscreen_recovery_rect,
+        compute_standalone_auth_rect_anchored, compute_standalone_auth_rect_for_height,
+        enforce_strip_width_needs_retry, is_eligible_boss_window, FrameInsets, MonitorWorkArea,
+        Rect, SavedBossRestore,
     };
 
     const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
@@ -951,6 +963,36 @@ mod win_imp {
             }
         }
         mon
+    }
+
+    pub fn position_hud_bar_window(hud_hwnd_raw: isize) {
+        if hud_hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(hud_hwnd_raw as *mut c_void);
+        unsafe {
+            if !IsWindow(hwnd).as_bool() {
+                return;
+            }
+            let current = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let tool_flag = WS_EX_TOOLWINDOW.0 as i32;
+            let app_flag = WS_EX_APPWINDOW.0 as i32;
+            let updated = (current | tool_flag) & !app_flag;
+            if updated != current {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, updated);
+            }
+            let mon = sync_monitor_dpi_with_window(read_primary_monitor_work_area(), hwnd);
+            let rect = compute_hud_bar_rect(mon);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                rect.left,
+                rect.top,
+                rect.width(),
+                rect.height(),
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        }
     }
 
     pub fn apply_standalone_auth_window(

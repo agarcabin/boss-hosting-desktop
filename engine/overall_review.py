@@ -58,6 +58,10 @@ def request(rules, facts):
     return body
 
 
+def _normalize_quote_ws(text):
+    return "".join(str(text or "").split())
+
+
 def validate(answer, req):
     if not isinstance(answer, dict) or answer.get('request_id') != req['request_id']:
         raise ValueError('overall_review_stale_response')
@@ -66,7 +70,18 @@ def validate(answer, req):
     if any(not isinstance(answer.get(key), str) or not answer[key].strip() for key in ('reason','pros','cons')):
         raise ValueError('overall_review_requires_reason_pros_cons')
     quotes = answer.get('quotes')
-    if not isinstance(quotes, list) or not quotes or any(not isinstance(q, str) or not q.strip() or q not in req['full_resume'] for q in quotes):
+    resume_raw = str(req.get('full_resume') or '')
+    resume_compact = _normalize_quote_ws(resume_raw)
+    if (
+        not isinstance(quotes, list)
+        or not quotes
+        or any(
+            not isinstance(q, str)
+            or not q.strip()
+            or (q not in resume_raw and _normalize_quote_ws(q) not in resume_compact)
+            for q in quotes
+        )
+    ):
         raise ValueError('overall_review_requires_original_quotes')
     return answer
 

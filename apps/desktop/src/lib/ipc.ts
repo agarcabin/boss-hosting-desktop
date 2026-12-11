@@ -22,8 +22,11 @@ import type {
   ErrorReportStatusResult,
   ErrorReportSubmitPayload,
   ErrorReportSubmitResult,
+  GreetingRecordItem,
+  GreetingRecordsResult,
   HealthAlertEvent,
   HostInfo,
+  HudStateEvent,
   JobDetail,
   JobSummary,
   JobSwitches,
@@ -34,11 +37,13 @@ import type {
   PlatformLoginPayload,
   PlatformLoginPrefs,
   PlatformRegisterPayload,
+  PlatformRetryQueueFlushResult,
   PlatformRuntimeAiResult,
   PlatformStatusResult,
   RecallBossResult,
   ReplyMappingRow,
   ReplyQueueEvent,
+  ReplyRecordsResult,
   RunPhase,
   RunStatusResult,
   SelectorCatalogResult,
@@ -187,6 +192,20 @@ export function normalizeRunStatus(
         : typeof rawStats.review === 'number'
           ? rawStats.review
           : fallback.stats.takeover,
+    skipped:
+      typeof rawStats.skipped === 'number' ? rawStats.skipped : (fallback.stats.skipped ?? 0),
+    sent:
+      typeof rawStats.sent === 'number'
+        ? rawStats.sent
+        : typeof rawStats.greeted === 'number'
+          ? rawStats.greeted
+          : (fallback.stats.sent ?? fallback.stats.greeted),
+    review:
+      typeof rawStats.review === 'number'
+        ? rawStats.review
+        : typeof rawStats.takeover === 'number'
+          ? rawStats.takeover
+          : (fallback.stats.review ?? fallback.stats.takeover),
   };
 
   const activeAlertRaw = raw.active_alert as HealthAlertEvent | null | undefined;
@@ -197,6 +216,10 @@ export function normalizeRunStatus(
         ? normalizeHealthAlert(activeAlertRaw)
         : fallback.active_alert ?? null;
 
+  const recentOutcomes = Array.isArray(raw.recent_outcomes)
+    ? (raw.recent_outcomes as GreetingRecordItem[])
+    : (fallback.recent_outcomes ?? []);
+
   return {
     ...fallback,
     ...raw,
@@ -206,6 +229,7 @@ export function normalizeRunStatus(
     pause_reason:
       raw.pause_reason !== undefined ? (raw.pause_reason as string | null) : fallback.pause_reason ?? null,
     active_alert: activeAlert,
+    recent_outcomes: recentOutcomes,
     stats,
   };
 }
@@ -217,6 +241,7 @@ interface PreviewEventHandlers {
   onLog?: (payload: LogEntry) => void;
   onHealthAlert?: (payload: HealthAlertEvent) => void;
   onUpdateStatus?: (payload: UpdateCheckResult) => void;
+  onHudState?: (payload: HudStateEvent) => void;
 }
 
 const previewSubscribers = new Set<PreviewEventHandlers>();
@@ -582,9 +607,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '0.0.1-beta.2',
+        app_version: '0.0.1-beta.3',
         release_channel: 'beta',
-        sidecar_version: '0.0.1-beta.2-preview',
+        sidecar_version: '0.0.1-beta.3-preview',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -1523,7 +1548,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '0.0.1-beta.2',
+        current_version: '0.0.1-beta.3',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -1547,18 +1572,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '0.0.1-beta.2',
+        current_version: '0.0.1-beta.3',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '0.0.1-beta.2',
+        latest_version: '0.0.1-beta.3',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v0.0.1-beta.2（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v0.0.1-beta.3（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -1566,12 +1591,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '0.0.1-beta.2',
+        current_version: '0.0.1-beta.3',
         current_channel: 'beta',
         requested_channel: 'beta',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '0.0.1-beta.2',
+        latest_version: '0.0.1-beta.3',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -1581,7 +1606,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '0.0.1-beta.2',
+        version: '0.0.1-beta.3',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -1599,12 +1624,74 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '0.0.1-beta.2',
+        app_version: '0.0.1-beta.3',
         release_channel: 'beta',
         pending_count: 0,
         online_ready: true,
         last_report: null,
       } satisfies ErrorReportStatusResult as T;
+
+    case 'run.greeting_records': {
+      const dec = String(params.decision || 'all');
+      const sample: GreetingRecordItem[] = [
+        {
+          id: 'preview-rec-1',
+          run_id: 'preview-run',
+          timestamp: new Date().toISOString(),
+          candidate_alias: '王**',
+          job_title: previewState.runStatus.active_job_title || '示例在招岗位',
+          decision: 'sent',
+          score: 78,
+          hits: ['装配', '检验'],
+          negative_hits: [],
+          reason_code: 'hr_job_eligible|button_flipped_to:继续沟通',
+          reason_zh: '命中电子简历正向词库且分值达标，已确认打招呼成功',
+          duration_seconds: 9.2,
+          ai_decision: '',
+        },
+        {
+          id: 'preview-rec-2',
+          run_id: 'preview-run',
+          timestamp: new Date().toISOString(),
+          candidate_alias: '李**',
+          job_title: previewState.runStatus.active_job_title || '示例在招岗位',
+          decision: 'skipped',
+          score: 40,
+          hits: [],
+          negative_hits: ['兼职'],
+          reason_code: 'list_veto',
+          reason_zh: '命中列表卡片否决词，自动跳过',
+          duration_seconds: 0.2,
+          ai_decision: '',
+        },
+      ];
+      const filtered = dec === 'all' ? sample : sample.filter((x) => x.decision === dec);
+      return {
+        ok: true,
+        items: filtered,
+        counts: { all: sample.length, sent: 1, skipped: 1, review: 0, unknown: 0 },
+        filter: dec,
+      } satisfies GreetingRecordsResult as T;
+    }
+
+    case 'reply.records.list':
+      return {
+        ok: true,
+        sent_records: [],
+        takeovers: structuredClone(previewState.takeovers),
+        quiet_queue: [],
+        rag_channel: 'external',
+      } satisfies ReplyRecordsResult as T;
+
+    case 'platform.retry_queue.flush':
+      return {
+        ok: true,
+        flushed: 0,
+        succeeded: 0,
+        remaining: 0,
+        pending_queue_size: 0,
+        message: '当前无积压的离线待上报记录',
+      } satisfies PlatformRetryQueueFlushResult as T;
 
     case 'error_report.flush':
       return {
@@ -1753,12 +1840,23 @@ export const ipc = {
   runStop: () => rpcCall<RunStatusResult>('run.stop'),
   runSwitchDisplay: (target?: 'primary' | 'secondary') =>
     rpcCall<RunStatusResult>('run.switch_display', target ? { target } : {}),
+  runGreetingRecords: (options?: { run_id?: string; decision?: string; limit?: number }) =>
+    rpcCall<GreetingRecordsResult>('run.greeting_records', {
+      ...(options?.run_id ? { run_id: options.run_id } : {}),
+      ...(options?.decision ? { decision: options.decision } : {}),
+      ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+    }),
 
-  // --- Reply mappings & takeovers ---
+  // --- Reply mappings, takeovers & records ---
   replyMappingsGet: () => rpcCall<ReplyMappingRow[]>('reply.mappings.get'),
   replyMappingsSave: (mappings: ReplyMappingRow[]) =>
     rpcCall<ReplyMappingRow[]>('reply.mappings.save', { mappings }),
   replyTakeoversList: () => rpcCall<TakeoverItem[]>('reply.takeovers.list'),
+  replyRecordsList: (options?: { limit?: number }) =>
+    rpcCall<ReplyRecordsResult>(
+      'reply.records.list',
+      options?.limit !== undefined ? { limit: options.limit } : {},
+    ),
 
   // --- Logs, diagnostics, auto-updater & error reports ---
   logsRecent: (limit = 80) => rpcCall<LogEntry[]>('logs.recent', { limit }),
@@ -1865,6 +1963,30 @@ export const ipc = {
       ...(options?.job_id !== undefined ? { job_id: options.job_id } : {}),
       ...(options?.wordbook_id !== undefined ? { wordbook_id: options.wordbook_id } : {}),
     }),
+  platformRetryQueueFlush: () =>
+    rpcCall<PlatformRetryQueueFlushResult>('platform.retry_queue.flush'),
+
+  // --- Top Floating HUD Bar Window ---
+  setHudBarVisible: async (visible: boolean): Promise<boolean> => {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('set_hud_bar_visible', { visible });
+    }
+    emitPreviewEvent('onHudState', { visible });
+    return visible;
+  },
+  getHudBarVisible: async (): Promise<boolean> => {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('get_hud_bar_visible');
+    }
+    return false;
+  },
+  restoreFromHud: async (): Promise<RunStatusResult> => {
+    if (isTauriRuntime()) {
+      return invoke<RunStatusResult>('restore_from_hud');
+    }
+    emitPreviewEvent('onHudState', { visible: false });
+    return previewRpc<RunStatusResult>('run.switch_display', { target: 'primary' });
+  },
 
   // --- Native Tauri Rust Host commands ---
   setDockMode: async (mode: DockMode): Promise<BossWindowEvent> => {
@@ -2086,7 +2208,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '0.0.1-beta.2',
+      app_version: '0.0.1-beta.3',
       release_channel: 'beta',
       sidecar_connected: true,
       legacy_conflicts: [],
@@ -2178,6 +2300,7 @@ export const ipc = {
     onLog?: (payload: LogEntry) => void;
     onHealthAlert?: (payload: HealthAlertEvent) => void;
     onUpdateStatus?: (payload: UpdateCheckResult) => void;
+    onHudState?: (payload: HudStateEvent) => void;
   }): Promise<() => void> => {
     if (!isTauriRuntime()) {
       previewSubscribers.add(handlers);
@@ -2216,6 +2339,11 @@ export const ipc = {
         await listen<UpdateCheckResult>('event:update_status', (e) =>
           handlers.onUpdateStatus?.(e.payload),
         ),
+      );
+    }
+    if (handlers.onHudState) {
+      unlisteners.push(
+        await listen<HudStateEvent>('event:hud_state', (e) => handlers.onHudState?.(e.payload)),
       );
     }
     return () => {

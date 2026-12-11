@@ -38,7 +38,7 @@ from zipfile import ZipFile
 
 import state_paths
 
-APP_VERSION = "0.0.1-beta.2"
+APP_VERSION = "0.0.1-beta.3"
 DEFAULT_RELEASE_CHANNEL = "stable"
 DEFAULT_GITHUB_REPO = "agarcabin/boss-hosting-desktop"
 DEFAULT_UPDATE_TIMEOUT_SECONDS = 8.0
@@ -211,6 +211,14 @@ def infer_release_channel(version: str, explicit_channel: str = "", prerelease: 
     return "stable"
 
 
+def _has_valid_http_url(raw: Any) -> bool:
+    text = str(raw or "").strip()
+    if not text:
+        return False
+    parsed = urllib.parse.urlparse(text)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
 def is_candidate_eligible(
     *,
     current_version: str,
@@ -223,6 +231,7 @@ def is_candidate_eligible(
     manifest_epoch: Any = None,
     download_url: str = "",
     portable_url: str = "",
+    require_installable_asset: bool = False,
 ) -> tuple[bool, str]:
     """Evaluate whether a candidate release should be offered to ``current_version``.
 
@@ -254,6 +263,14 @@ def is_candidate_eligible(
 
     if compare_versions(cur.normalized, cand.normalized) >= 0:
         return False, "up_to_date"
+
+    if require_installable_asset:
+        if not (_has_valid_http_url(download_url) or _has_valid_http_url(portable_url)):
+            return False, "no_installable_asset"
+    elif cur.is_prerelease and (not cand.is_prerelease) and cur.core == cand.core:
+        # Never treat a same-core stable placeholder (e.g. 0.0.1 with empty URL) as newer than 0.0.1-beta.N
+        if not (_has_valid_http_url(download_url) or _has_valid_http_url(portable_url)):
+            return False, "no_installable_asset"
 
     return True, "update_available"
 
@@ -829,22 +846,29 @@ class DesktopUpdater:
                 manifest_epoch=manifest_epoch,
                 download_url=download_url,
                 portable_url=portable_url,
+                require_installable_asset=True,
             )
             if reason == "ignored_legacy_v010":
                 ignored_legacy = cand_ver
 
-        # If platform API returned the legacy v0.1.0 archive, try GitHub Releases fallback
-        # in case a newer post-reset release (e.g. v0.0.2) already exists on GitHub.
-        if reason == "ignored_legacy_v010" and source == "platform_api":
+        # If platform API returned the legacy v0.1.0 archive or an empty-asset placeholder,
+        # try GitHub Releases fallback in case a real installable build already exists.
+        if reason in ("ignored_legacy_v010", "no_installable_asset") and source == "platform_api":
             try:
                 gh_raw = self._query_github_releases_fallback(requested_channel)
-                if gh_raw.get("has_update") and gh_raw.get("latest_version"):
+                gh_dl = str(gh_raw.get("download_url") or "")
+                gh_port = str(gh_raw.get("portable_url") or "")
+                if (
+                    gh_raw.get("has_update")
+                    and gh_raw.get("latest_version")
+                    and (_has_valid_http_url(gh_dl) or _has_valid_http_url(gh_port))
+                ):
                     raw = gh_raw
                     source = "github_releases"
                     cand_ver = str(raw.get("latest_version") or "")
                     cand_channel = str(raw.get("channel") or requested_channel)
-                    download_url = str(raw.get("download_url") or "")
-                    portable_url = str(raw.get("portable_url") or "")
+                    download_url = gh_dl
+                    portable_url = gh_port
                     sha256 = str(raw.get("sha256") or "")
                     published_at = str(raw.get("published_at") or "")
                     release_notes = str(raw.get("release_notes") or "")

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -6,11 +6,14 @@ import {
   BookOpen,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
+  Clock,
   Download,
   ExternalLink,
   FolderOpen,
   Monitor,
   MonitorUp,
+  PanelTop,
   Pause,
   Play,
   RefreshCw,
@@ -47,6 +50,10 @@ interface HostingTabProps {
   publishedJobs: BossPublishedJob[];
   publishedJobsMeta: Omit<BossPublishedJobsResult, 'jobs'> | null;
   performanceSync: PerformanceSyncStatus | null;
+  hudVisible?: boolean;
+  takeoverCount?: number;
+  onToggleHudBar?: (visible: boolean) => Promise<void>;
+  onOpenGreetingRecords?: () => void;
   onPublishedJobsChange: (
     jobs: BossPublishedJob[],
     meta: Omit<BossPublishedJobsResult, 'jobs'> | null,
@@ -73,6 +80,10 @@ export function HostingTab({
   publishedJobs,
   publishedJobsMeta,
   performanceSync,
+  hudVisible = false,
+  takeoverCount = 0,
+  onToggleHudBar,
+  onOpenGreetingRecords,
   onPublishedJobsChange,
   onPerformanceSyncChange,
   onSelectJobId,
@@ -88,9 +99,31 @@ export function HostingTab({
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [selfCheck, setSelfCheck] = useState<SelfCheckResult | null>(null);
   const [offlineFallbackOpen, setOfflineFallbackOpen] = useState<boolean>(false);
+  const [elapsedSec, setElapsedSec] = useState<number>(0);
 
   const isRunning = runStatus.phase === 'running';
   const isPaused = runStatus.phase === 'paused';
+
+  useEffect(() => {
+    if (!runStatus.started_at || (!isRunning && !isPaused)) {
+      setElapsedSec(0);
+      return;
+    }
+    const startMs = Date.parse(runStatus.started_at);
+    if (Number.isNaN(startMs)) return;
+    const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    tick();
+    if (!isRunning) return;
+    const id = window.setInterval(tick, 1000);
+    return () => window.clearInterval(id);
+  }, [runStatus.started_at, isRunning, isPaused]);
+
+  const elapsedLabel = useMemo(() => {
+    if (elapsedSec <= 0) return '00:00';
+    const mm = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
+    const ss = String(elapsedSec % 60).padStart(2, '0');
+    return `${mm}:${ss}`;
+  }, [elapsedSec]);
   const isOfflineMode = Boolean(platformStatus.offline_mode);
   const isPlatformOnline = Boolean(
     platformStatus.authenticated && !platformStatus.offline_mode,
@@ -472,9 +505,15 @@ export function HostingTab({
           'warn',
         );
       } else {
+        // Auto-link primary top floating HUD bar when switching to/from secondary display
+        if (onToggleHudBar) {
+          void onToggleHudBar(Boolean(normalized.on_secondary_display));
+        }
         onNotify(
           rawNext.message ||
-            (normalized.on_secondary_display ? 'BOSS 已切换至副屏' : 'BOSS 已拉回主屏'),
+            (normalized.on_secondary_display
+              ? 'BOSS 已切换至副屏，主屏顶部已展开悬浮看板条'
+              : 'BOSS 已拉回主屏'),
           'info',
         );
       }
@@ -866,14 +905,26 @@ export function HostingTab({
               !isOnSecondaryDisplay && secondaryDisplayAvailable === false
                 ? '未检测到副屏，请点击下方「安装/启用虚拟副屏」或连接物理副屏'
                 : isOnSecondaryDisplay
-                  ? '将 BOSS 窗口拉回主屏'
-                  : '将 BOSS 窗口切换至副屏（待机与运行中均可随时切换）'
+                  ? '将 BOSS 窗口拉回主屏并收起悬浮条'
+                  : '将 BOSS 窗口切换至副屏，同时在主屏顶部展开悬浮看板条'
             }
           >
             <Monitor size={13} />
             {isOnSecondaryDisplay ? '拉回主屏' : '切到副屏'}
           </button>
         </div>
+
+        {onToggleHudBar && (
+          <button
+            type="button"
+            className={`btn btn-sm full-width hud-toggle-btn ${hudVisible ? 'btn-primary' : 'btn-secondary'}`}
+            disabled={busyAction !== null}
+            onClick={() => void onToggleHudBar(!hudVisible)}
+          >
+            <PanelTop size={13} />
+            {hudVisible ? '关闭主屏顶部悬浮看板条' : '切换到主屏顶部悬浮看板条'}
+          </button>
+        )}
 
         {!isOnSecondaryDisplay && secondaryDisplayAvailable === false && (
           <div className="display-single-bar">
@@ -939,30 +990,104 @@ export function HostingTab({
         </section>
       )}
 
-      {/* Today's 5 KPI Metrics */}
+      {/* Rich Hosting Run Dashboard */}
       <section className="card">
-        <div className="card-header-mini">今日托管统计</div>
-        <div className="stats-grid">
-          <div className="stat-tile">
-            <span className="stat-val">{runStatus.stats.judged}</span>
-            <span className="stat-lbl">已判断</span>
-          </div>
+        <div className="card-row">
+          <div className="card-header-mini">今日托管运行看板</div>
+          <span className="badge badge--neutral">
+            <Clock size={10} /> {isRunning || isPaused ? `运行 ${elapsedLabel}` : '待机'}
+          </span>
+        </div>
+
+        {/* Efficiency & Live Status Bar */}
+        <div className="dashboard-meta-strip">
+          <span className="dashboard-meta-chip" title={runStatus.active_job_title || '未选定岗位'}>
+            岗位：{runStatus.active_job_title || activeMapping?.boss_published_title || '待选定'}
+          </span>
+          <span className="dashboard-meta-chip">
+            词库：{activeWordbook ? `v${activeWordbook.published_version}` : '待同步'}
+          </span>
+          <span className="dashboard-meta-chip dashboard-meta-chip--stage" title={runStatus.current_step}>
+            环节：{runStatus.current_step || '待机中'}
+          </span>
+        </div>
+
+        {/* 7-Metric Hosting Grid */}
+        <div className="stats-grid stats-grid--rich">
           <div className="stat-tile">
             <span className="stat-val">{runStatus.stats.viewed}</span>
             <span className="stat-lbl">已查看</span>
+          </div>
+          <div className="stat-tile">
+            <span className="stat-val">{runStatus.stats.judged}</span>
+            <span className="stat-lbl">已判断</span>
           </div>
           <div className="stat-tile stat-tile--accent">
             <span className="stat-val">{runStatus.stats.greeted}</span>
             <span className="stat-lbl">已招呼</span>
           </div>
           <div className="stat-tile">
+            <span className="stat-val">{runStatus.stats.skipped ?? 0}</span>
+            <span className="stat-lbl">已跳过</span>
+          </div>
+          <div className="stat-tile stat-tile--warn">
+            <span className="stat-val">{runStatus.stats.review ?? runStatus.stats.takeover}</span>
+            <span className="stat-lbl">转人工</span>
+          </div>
+          <div className="stat-tile">
             <span className="stat-val">{runStatus.stats.replied}</span>
             <span className="stat-lbl">已回复</span>
           </div>
-          <div className="stat-tile stat-tile--warn">
-            <span className="stat-val">{runStatus.stats.takeover}</span>
-            <span className="stat-lbl">转人工</span>
+          <div className="stat-tile">
+            <span className="stat-val">{takeoverCount}</span>
+            <span className="stat-lbl">待接管</span>
           </div>
+        </div>
+
+        {/* Recent 3 Candidate Decision Summaries */}
+        <div className="recent-outcomes-box">
+          <div className="recent-outcomes-head">
+            <span className="recent-outcomes-title">最近候选人判断摘要</span>
+            {onOpenGreetingRecords && (
+              <button
+                type="button"
+                className="link-btn-xs"
+                onClick={onOpenGreetingRecords}
+              >
+                全部招呼记录
+                <ChevronRight size={11} />
+              </button>
+            )}
+          </div>
+          {runStatus.recent_outcomes && runStatus.recent_outcomes.length > 0 ? (
+            <div className="recent-outcomes-list">
+              {runStatus.recent_outcomes.slice(0, 3).map((rec) => (
+                <div key={rec.id} className="recent-outcome-row">
+                  <span
+                    className={`decision-pill ${
+                      rec.decision === 'sent'
+                        ? 'decision-pill--sent'
+                        : rec.decision === 'review'
+                          ? 'decision-pill--review'
+                          : 'decision-pill--skipped'
+                    }`}
+                  >
+                    {rec.decision === 'sent'
+                      ? '已招呼'
+                      : rec.decision === 'review'
+                        ? '转人工'
+                        : '已跳过'}
+                  </span>
+                  <span className="recent-outcome-alias">{rec.candidate_alias}</span>
+                  <span className="recent-outcome-reason" title={rec.reason_zh}>
+                    {rec.reason_zh}
+                  </span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="empty-hint">开始托管后，此处实时展示最近 3 位候选人的判定与原因。</div>
+          )}
         </div>
       </section>
 

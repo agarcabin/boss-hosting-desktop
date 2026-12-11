@@ -395,12 +395,22 @@ class LocalDesktopConfigProvider(ConfigProvider):
 
     def _load_raw_settings(self) -> dict[str, Any]:
         merged = copy.deepcopy(DEFAULT_SETTINGS)
+        has_explicit_beta_pref = False
         if self.settings_file.is_file():
             data = json.loads(self.settings_file.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict):
+                has_explicit_beta_pref = "check_beta_updates" in data
                 for key, value in data.items():
                     if key not in SENSITIVE_KEYS:
                         merged[key] = value
+        if not has_explicit_beta_pref:
+            try:
+                import updater as updater_mod
+                ver_info = updater_mod.load_installed_version_info()
+                if str(ver_info.get("channel") or "").strip().lower() == "beta":
+                    merged["check_beta_updates"] = True
+            except Exception:
+                pass
         merged["llm_model"] = normalize_llm_model(merged.get("llm_model"))
         return merged
 
