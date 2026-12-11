@@ -22,6 +22,7 @@ import type {
   ErrorReportStatusResult,
   ErrorReportSubmitPayload,
   ErrorReportSubmitResult,
+  ForceCurrentDialogReplyResult,
   GreetingRecordItem,
   GreetingRecordsResult,
   HealthAlertEvent,
@@ -43,6 +44,7 @@ import type {
   PlatformRuntimeAiResult,
   PlatformStatusResult,
   RecallBossResult,
+  ReplyHostingStatus,
   ReplyMappingRow,
   ReplyQueueEvent,
   ReplyRecordsResult,
@@ -71,6 +73,9 @@ const LONG_RUNNING_RPC_METHODS = new Set<string>([
   'boss.sync_yesterday_performance',
   'display.install_virtual_display',
   'display.verify_switch',
+  'run.start',
+  'run.force_start_from_current_resume',
+  'reply.force_current_dialog',
   'updater.download',
   'updater.check',
 ]);
@@ -609,9 +614,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '0.0.1-beta.4',
+        app_version: '0.0.1-beta.5',
         release_channel: 'beta',
-        sidecar_version: '0.0.1-beta.4-preview',
+        sidecar_version: '0.0.1-beta.5-preview',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -1035,8 +1040,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'run.status':
       return structuredClone(previewState.runStatus) as T;
 
-    case 'run.start': {
-      const jobId = String(params.job_id ?? previewState.jobs[0].id);
+    case 'run.start':
+    case 'run.force_start_from_current_resume': {
+      const isForceCurrent =
+        method === 'run.force_start_from_current_resume' ||
+        params.start_mode === 'force_current_resume';
+      const jobId = String(params.job_id ?? previewState.runStatus.active_job_id ?? previewState.jobs[0].id);
       let resolvedTitle = jobId;
       if (jobId.startsWith('cloud:')) {
         const numericId = Number(jobId.slice('cloud:'.length));
@@ -1051,11 +1060,19 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         const job = previewState.jobs.find((j) => j.id === jobId);
         resolvedTitle = job?.title ?? jobId;
       }
+      if (isForceCurrent && previewState.activeAlert?.code !== 'human_verification_required') {
+        previewState.activeAlert = null;
+        previewState.runStatus.active_alert = null;
+        previewState.runStatus.pause_reason = null;
+      }
       previewState.runStatus.phase = 'running';
       previewState.runStatus.active_job_id = jobId;
       previewState.runStatus.active_job_title = resolvedTitle;
       previewState.runStatus.target_count = Number(params.target_count ?? 25);
-      previewState.runStatus.current_step = '预览模式：模拟托管运行中';
+      previewState.runStatus.start_mode = isForceCurrent ? 'force_current_resume' : 'normal';
+      previewState.runStatus.current_step = isForceCurrent
+        ? '预览模式：强制从当前简历开始打招呼推进中'
+        : '预览模式：模拟托管运行中';
       return structuredClone(previewState.runStatus) as T;
     }
 
@@ -1115,6 +1132,63 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         message: nextSecondary ? 'BOSS 已切换至副屏' : 'BOSS 已拉回主屏',
       } as T;
+    }
+
+    case 'reply.status':
+    case 'reply.start':
+    case 'reply.pause':
+    case 'reply.resume':
+    case 'reply.stop': {
+      const stateMap: Record<string, 'idle' | 'running' | 'paused'> = {
+        'reply.start': 'running',
+        'reply.resume': 'running',
+        'reply.pause': 'paused',
+        'reply.stop': 'idle',
+      };
+      const nextState = stateMap[method] ?? (previewState.runStatus.phase === 'running' ? 'running' : 'idle');
+      return {
+        ok: true,
+        state: previewState.runStatus.phase === 'running' && method === 'reply.status' ? 'combined' : nextState,
+        standalone_state: nextState,
+        combined_active: previewState.runStatus.phase === 'running',
+        poll_interval_sec: 4,
+        last_scan_at: new Date().toLocaleTimeString(),
+        last_activity:
+          nextState === 'running'
+            ? '[auto_reply] 高频监听 BOSS「消息」未读红点与候选人对话中'
+            : '自动回复待机中',
+        active_candidate_label: null,
+        stats: {
+          scanned_rounds: 6,
+          unread_detected: 1,
+          replied: previewState.runStatus.stats.replied,
+          fallback_replied: 0,
+          handoffs: previewState.takeovers.length,
+          skipped: 0,
+        },
+      } satisfies ReplyHostingStatus as T;
+    }
+
+    case 'reply.force_current_dialog': {
+      const previewOnly = Boolean(params.preview_only);
+      if (!previewOnly) {
+        previewState.runStatus.stats.replied += 1;
+      }
+      return {
+        ok: true,
+        preview_only: previewOnly,
+        action: previewOnly ? 'preview' : 'replied',
+        candidate_alias: '张*',
+        job_title: previewState.platformStatus.active_mapping?.boss_published_title ?? '示例岗位',
+        question_summary: '请问上班时间和薪资怎么算？',
+        reply_text: '您好，本岗位长白班 8:00-17:30，综合薪资按计件与补贴按月准时发放，方便可以详细聊聊',
+        segments: ['您好，本岗位长白班 8:00-17:30，综合薪资按计件与补贴按月准时发放，方便可以详细聊聊'],
+        needs_verification: false,
+        cleared_anomalies: [],
+        message: previewOnly
+          ? '预览模式：已生成当前对话框拟回复内容'
+          : '预览模式：已直接向当前打开的聊天对话框发送回复',
+      } satisfies ForceCurrentDialogReplyResult as T;
     }
 
     case 'reply.mappings.get':
@@ -1571,7 +1645,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '0.0.1-beta.4',
+        current_version: '0.0.1-beta.5',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -1595,18 +1669,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '0.0.1-beta.4',
+        current_version: '0.0.1-beta.5',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '0.0.1-beta.4',
+        latest_version: '0.0.1-beta.5',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v0.0.1-beta.4（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v0.0.1-beta.5（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -1614,12 +1688,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '0.0.1-beta.4',
+        current_version: '0.0.1-beta.5',
         current_channel: 'beta',
         requested_channel: 'beta',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '0.0.1-beta.4',
+        latest_version: '0.0.1-beta.5',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -1629,7 +1703,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '0.0.1-beta.4',
+        version: '0.0.1-beta.5',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -1647,7 +1721,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '0.0.1-beta.4',
+        app_version: '0.0.1-beta.5',
         release_channel: 'beta',
         pending_count: 0,
         online_ready: true,
@@ -1862,8 +1936,36 @@ export const ipc = {
 
   // --- Run control ---
   runStatus: () => rpcCall<RunStatusResult>('run.status'),
-  runStart: (jobId: string, targetCount: number) =>
-    rpcCall<RunStatusResult>('run.start', { job_id: jobId, target_count: targetCount }),
+  runStart: (
+    jobId: string,
+    targetCount: number,
+    options?: {
+      auto_reply_enabled?: boolean;
+      start_mode?: 'normal' | 'force_current_resume';
+      clear_anomalies?: boolean;
+    },
+  ) =>
+    rpcCall<RunStatusResult>('run.start', {
+      job_id: jobId,
+      target_count: targetCount,
+      ...(options?.auto_reply_enabled !== undefined
+        ? { auto_reply_enabled: options.auto_reply_enabled }
+        : {}),
+      ...(options?.start_mode ? { start_mode: options.start_mode } : {}),
+      ...(options?.clear_anomalies !== undefined ? { clear_anomalies: options.clear_anomalies } : {}),
+    }),
+  runForceStartFromCurrentResume: (options?: {
+    job_id?: string;
+    target_count?: number;
+    auto_reply_enabled?: boolean;
+  }) =>
+    rpcCall<RunStatusResult>('run.force_start_from_current_resume', {
+      ...(options?.job_id ? { job_id: options.job_id } : {}),
+      ...(options?.target_count !== undefined ? { target_count: options.target_count } : {}),
+      ...(options?.auto_reply_enabled !== undefined
+        ? { auto_reply_enabled: options.auto_reply_enabled }
+        : {}),
+    }),
   runPause: () => rpcCall<RunStatusResult>('run.pause'),
   runResume: () => rpcCall<RunStatusResult>('run.resume'),
   runStop: () => rpcCall<RunStatusResult>('run.stop'),
@@ -1882,7 +1984,16 @@ export const ipc = {
       ...(options?.limit !== undefined ? { limit: options.limit } : {}),
     }),
 
-  // --- Reply mappings, takeovers & records ---
+  // --- Reply hosting, force-current dialog, mappings, takeovers & records ---
+  replyStatus: () => rpcCall<ReplyHostingStatus>('reply.status'),
+  replyStart: () => rpcCall<ReplyHostingStatus>('reply.start'),
+  replyPause: () => rpcCall<ReplyHostingStatus>('reply.pause'),
+  replyResume: () => rpcCall<ReplyHostingStatus>('reply.resume'),
+  replyStop: () => rpcCall<ReplyHostingStatus>('reply.stop'),
+  replyForceCurrentDialog: (options?: { preview_only?: boolean }) =>
+    rpcCall<ForceCurrentDialogReplyResult>('reply.force_current_dialog', {
+      preview_only: options?.preview_only ?? false,
+    }),
   replyMappingsGet: () => rpcCall<ReplyMappingRow[]>('reply.mappings.get'),
   replyMappingsSave: (mappings: ReplyMappingRow[]) =>
     rpcCall<ReplyMappingRow[]>('reply.mappings.save', { mappings }),
@@ -2250,7 +2361,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '0.0.1-beta.4',
+      app_version: '0.0.1-beta.5',
       release_channel: 'beta',
       sidecar_connected: true,
       legacy_conflicts: [],

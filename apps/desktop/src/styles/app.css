@@ -4311,3 +4311,104 @@ body.is-hud-window #root {
   height: 100%;
   display: block;
 }
+
+/* =========================================================================
+   0.0.1-beta.5: Force-Start From Current Resume/Dialog & Reply Hosting Panel
+   ========================================================================= */
+
+.auto-reply-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: #f0fdfa;
+  border: 1px solid #ccfbf1;
+  font-size: 11.5px;
+  color: #115e59;
+}
+
+.auto-reply-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-weight: 600;
+  user-select: none;
+}
+
+.force-action-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.btn-force {
+  background: #0f766e;
+  color: #ffffff;
+  border: 1px solid #0d9488;
+  font-weight: 600;
+}
+
+.btn-force:hover:not(:disabled) {
+  background: #115e59;
+  border-color: #0f766e;
+}
+
+.btn-force-outline {
+  background: #f0fdfa;
+  color: #0f766e;
+  border: 1px solid #5eead4;
+  font-weight: 600;
+}
+
+.btn-force-outline:hover:not(:disabled) {
+  background: #ccfbf1;
+  border-color: #14b8a6;
+}
+
+.reply-control-card {
+  border-color: #99f6e4;
+  background: linear-gradient(180deg, #f0fdfa 0%, #ffffff 100%);
+}
+
+.reply-force-result {
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #1e293b;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.reply-force-result--ok {
+  background: #f0fdfa;
+  border-color: #5eead4;
+}
+
+.reply-force-result--warn {
+  background: #fffbeb;
+  border-color: #fcd34d;
+}
+
+.reply-force-result__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-weight: 600;
+  color: #0f766e;
+}
+
+.reply-force-result--warn .reply-force-result__head {
+  color: #b45309;
+}
+
+.reply-log-mini {
+  max-height: 132px;
+}

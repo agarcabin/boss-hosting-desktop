@@ -1,17 +1,25 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Clock,
+  Eye,
   FolderOpen,
   MessageSquareText,
   MessageSquareWarning,
+  Pause,
+  Play,
   RefreshCw,
   Save,
   ShieldCheck,
   Sliders,
+  Square,
   UserCheck,
+  Zap,
 } from 'lucide-react';
 import type {
+  ForceCurrentDialogReplyResult,
   JobSummary,
+  LogEntry,
+  ReplyHostingStatus,
   ReplyMappingRow,
   ReplyQueueEvent,
   ReplyRecordsResult,
@@ -25,8 +33,11 @@ type ReplySubTab = 'settings' | 'records';
 interface ReplyTabProps {
   mappings: ReplyMappingRow[];
   jobs: JobSummary[];
+  logs?: LogEntry[];
   replyQueue: ReplyQueueEvent;
   takeovers: TakeoverItem[];
+  isGuestOnline?: boolean;
+  onClearStaleAlert?: () => void;
   onMappingsChange: (rows: ReplyMappingRow[]) => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
@@ -34,8 +45,11 @@ interface ReplyTabProps {
 export function ReplyTab({
   mappings,
   jobs,
+  logs = [],
   replyQueue,
   takeovers,
+  isGuestOnline = false,
+  onClearStaleAlert,
   onMappingsChange,
   onNotify,
 }: ReplyTabProps): React.JSX.Element {
@@ -43,6 +57,9 @@ export function ReplyTab({
   const [saving, setSaving] = useState(false);
   const [records, setRecords] = useState<ReplyRecordsResult | null>(null);
   const [loadingRecords, setLoadingRecords] = useState(false);
+  const [replyStatus, setReplyStatus] = useState<ReplyHostingStatus | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [forceResult, setForceResult] = useState<ForceCurrentDialogReplyResult | null>(null);
 
   const jobOptions: SearchableSelectOption[] = useMemo(
     () =>
@@ -55,11 +72,23 @@ export function ReplyTab({
     [jobs],
   );
 
+  const refreshReplyStatus = useCallback(async () => {
+    try {
+      const st = await ipc.replyStatus();
+      setReplyStatus(st);
+    } catch {
+      // Ignore if sidecar not yet connected
+    }
+  }, []);
+
   const loadReplyRecords = useCallback(async () => {
     setLoadingRecords(true);
     try {
       const res = await ipc.replyRecordsList({ limit: 80 });
       setRecords(res);
+      if (res.reply_status) {
+        setReplyStatus(res.reply_status);
+      }
     } catch {
       // Fall back cleanly to live props
     } finally {
@@ -68,10 +97,76 @@ export function ReplyTab({
   }, []);
 
   useEffect(() => {
+    void refreshReplyStatus();
+  }, [refreshReplyStatus, replyQueue.state, replyQueue.pending_count]);
+
+  useEffect(() => {
     if (subTab === 'records') {
       void loadReplyRecords();
     }
   }, [subTab, loadReplyRecords]);
+
+  const handleReplyControl = async (action: 'start' | 'pause' | 'resume' | 'stop') => {
+    if (isGuestOnline && (action === 'start' || action === 'resume')) {
+      onNotify('当前为游客身份（仅可浏览），无法开启自动回复托管', 'warn');
+      return;
+    }
+    setBusyAction(action);
+    try {
+      const next =
+        action === 'start'
+          ? await ipc.replyStart()
+          : action === 'pause'
+            ? await ipc.replyPause()
+            : action === 'resume'
+              ? await ipc.replyResume()
+              : await ipc.replyStop();
+      setReplyStatus(next);
+      const labelMap = {
+        start: next.message || '独立自动回复托管已开启（高频监听 BOSS 消息未读红点）',
+        pause: '自动回复托管已暂停',
+        resume: '自动回复托管已恢复监听',
+        stop: '自动回复托管已终止',
+      };
+      onNotify(labelMap[action], 'info');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleForceCurrentDialog = async (previewOnly = false) => {
+    if (isGuestOnline) {
+      onNotify('当前为游客身份（仅可浏览），无法执行回复操作', 'warn');
+      return;
+    }
+    setBusyAction(previewOnly ? 'force_preview' : 'force_reply');
+    try {
+      const res = await ipc.replyForceCurrentDialog({ preview_only: previewOnly });
+      setForceResult(res);
+      if (
+        Array.isArray(res.cleared_anomalies) &&
+        res.cleared_anomalies.length > 0 &&
+        !res.active_alert &&
+        onClearStaleAlert
+      ) {
+        onClearStaleAlert();
+      }
+      await refreshReplyStatus();
+      if (subTab === 'records' || res.ok) {
+        void loadReplyRecords();
+      }
+      onNotify(
+        res.message || (res.ok ? '已对当前聊天对话框执行自动回复' : '当前对话框未发送回复'),
+        res.ok ? 'info' : res.action === 'manual' || res.action === 'skipped' ? 'warn' : 'error',
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const updateRow = (index: number, patch: Partial<ReplyMappingRow>) => {
     const next = mappings.map((row, i) => (i === index ? { ...row, ...patch } : row));
@@ -106,9 +201,151 @@ export function ReplyTab({
 
   const effectiveTakeovers = records?.takeovers ?? takeovers;
   const sentRecords = records?.sent_records ?? [];
+  const effectivePhase = replyStatus?.state ?? replyQueue.state ?? 'idle';
+  const repliedTotal = replyStatus?.stats?.replied ?? replyQueue.stats?.replied ?? sentRecords.length;
+  const replyLogs = useMemo(
+    () =>
+      logs
+        .filter((e) => e.stage === 'auto_reply' || e.message.includes('[auto_reply]'))
+        .slice(-10),
+    [logs],
+  );
+
+  const phaseBadgeText =
+    effectivePhase === 'combined'
+      ? '联动打招呼自动回复中'
+      : effectivePhase === 'running'
+        ? '独立监听中'
+        : effectivePhase === 'paused'
+          ? '已暂停'
+          : '待机';
 
   return (
     <div className="tab-stack">
+      {/* Always-visible Top Control Card: Force Current Dialog Reply + Standalone Reply Hosting */}
+      <section className="card reply-control-card" aria-label="自动回复实操控制区">
+        <div className="card-row">
+          <div className="card-header-mini">自动回复控制中心</div>
+          <span
+            className={`cloud-pill ${
+              effectivePhase === 'running' || effectivePhase === 'combined'
+                ? 'cloud-pill--ok'
+                : 'badge--neutral'
+            }`}
+          >
+            {phaseBadgeText} · 已回复 {repliedTotal}
+          </span>
+        </div>
+
+        <div className="force-action-row">
+          <button
+            type="button"
+            className="btn btn-sm flex-1 btn-force"
+            disabled={busyAction !== null || isGuestOnline}
+            title="自动清理残留异常状态，不切换会话、不要求未读红点，直接读取当前正打开的 BOSS 聊天对话框并结合云端公开轨知识库立即生成发送回复"
+            onClick={() => void handleForceCurrentDialog(false)}
+          >
+            <Zap size={13} />
+            {busyAction === 'force_reply'
+              ? '正在读取并回复当前对话...'
+              : '强制从当前对话框开始回复'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-secondary"
+            disabled={busyAction !== null || isGuestOnline}
+            title="仅预览当前打开对话框的云端知识库拟回复话术，不执行点击发送"
+            onClick={() => void handleForceCurrentDialog(true)}
+          >
+            <Eye size={13} />
+            {busyAction === 'force_preview' ? '预览中...' : '预览'}
+          </button>
+        </div>
+
+        <div className="control-grid">
+          {effectivePhase !== 'running' && effectivePhase !== 'paused' ? (
+            <button
+              type="button"
+              className="btn btn-primary btn-xs"
+              disabled={busyAction !== null || isGuestOnline || effectivePhase === 'combined'}
+              onClick={() => void handleReplyControl('start')}
+            >
+              <Play size={12} />
+              {effectivePhase === 'combined' ? '联动自动回复中' : '开始自动回复'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-warning btn-xs"
+              disabled={busyAction !== null}
+              onClick={() =>
+                void handleReplyControl(effectivePhase === 'paused' ? 'resume' : 'pause')
+              }
+            >
+              {effectivePhase === 'paused' ? <Play size={12} /> : <Pause size={12} />}
+              {effectivePhase === 'paused' ? '继续回复' : '暂停'}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-danger btn-xs"
+            disabled={
+              busyAction !== null ||
+              (effectivePhase !== 'running' && effectivePhase !== 'paused')
+            }
+            onClick={() => void handleReplyControl('stop')}
+          >
+            <Square size={11} />
+            终止
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            disabled={loadingRecords || busyAction !== null}
+            onClick={() => {
+              void refreshReplyStatus();
+              void loadReplyRecords();
+            }}
+          >
+            <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
+            刷新记录
+          </button>
+        </div>
+
+        {forceResult && (
+          <div
+            className={`reply-force-result ${
+              forceResult.ok ? 'reply-force-result--ok' : 'reply-force-result--warn'
+            }`}
+            role="status"
+          >
+            <div className="reply-force-result__head">
+              <span>
+                {forceResult.preview_only ? '当前对话拟回复预览' : '当前对话执行结果'}
+                {forceResult.candidate_alias ? ` · ${forceResult.candidate_alias}` : ''}
+                {forceResult.job_title ? `（${forceResult.job_title}）` : ''}
+              </span>
+              <span>{forceResult.ok ? (forceResult.preview_only ? '未发送' : '已发送') : '待处理'}</span>
+            </div>
+            {forceResult.question_summary && (
+              <div className="record-card__q">候选人：{forceResult.question_summary}</div>
+            )}
+            <div>{forceResult.reply_text || forceResult.message}</div>
+          </div>
+        )}
+
+        {replyLogs.length > 0 && (
+          <div className="log-stream reply-log-mini" aria-label="自动回复实时日志">
+            {replyLogs.map((entry) => (
+              <div key={entry.id} className={`log-line log-line--${entry.level}`}>
+                <span className="log-time">{entry.timestamp}</span>
+                <span className="log-msg">{entry.message}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
       {/* Sub-navigation: 回复设置 / 回复记录 */}
       <div className="subtab-bar" role="tablist" aria-label="回复子功能切换">
         <button

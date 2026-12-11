@@ -34,6 +34,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -306,10 +307,19 @@ RESUME_CANVAS_AUTOMATION_ID = "resume"
 COWORKER_TAB_NAMES: tuple[str, ...] = (
     "同事沟通进度",
     "同事沟通记录",
-    "沟通记录",
     "同事沟通",
     "同事联系记录",
 )
+_COWORKER_TAB_LABEL_RE = re.compile(
+    r"^(?:同事沟通进度|同事沟通记录|同事沟通|同事联系记录)(?:\s*[（(]?\s*\d+\s*[)）]?)?$"
+)
+_MY_PROGRESS_TAB_LABEL_RE = re.compile(
+    r"^我的沟通(?:进度|记录)(?:\s*[（(]?\s*\d+\s*[)）]?)?$"
+)
+_OVERLAY_CLOSE_NAMES: frozenset[str] = frozenset({"关闭", "×", "✕", "✖", "╳", "close", "Close"})
+_OVERLAY_NEXT_NAMES: frozenset[str] = frozenset({"下一位", "下一个", "下一份", ">", "›", "》", "next", "Next"})
+_OVERLAY_PREV_NAMES: frozenset[str] = frozenset({"上一位", "上一个", "上一份", "<", "‹", "《", "prev", "Prev"})
+_OVERLAY_CLICK_ACTIONS: frozenset[str] = frozenset({"点击", "按", "click", "press", "打开", "open"})
 COWORKER_EMPTY_HINTS: tuple[str, ...] = (
     "暂无同事沟通记录",
     "暂无同事沟通进度",
@@ -758,6 +768,9 @@ class ResumeOverlay:
     prev_button: Any = None
     coworker_tab: Any = None
     coworker_tab_name: str = ""
+    my_progress_tab: Any = None
+    candidate_name: str = ""
+    header_texts: list[str] = field(default_factory=list)
     coworker_texts: list[str] = field(default_factory=list)
     sidebar_texts: list[str] = field(default_factory=list)
     coworker_records_raw: list[list[str]] = field(default_factory=list)
@@ -770,6 +783,25 @@ class ResumeOverlay:
             if candidate and int(candidate.get("width", 0)) > 0 and int(candidate.get("height", 0)) > 0:
                 return dict(candidate)
         return {}
+
+    def identity_signature(self) -> str:
+        """Return a deterministic candidate identity signature for anti-stuck detection.
+
+        Returns empty string when the overlay carries no candidate-identifying content
+        (e.g. minimal synthetic unit-test fixtures), avoiding false positive matches.
+        """
+        parts: list[str] = []
+        if self.candidate_name.strip():
+            parts.append(f"name:{self.candidate_name.strip()}")
+        url = self.resume_doc_url.strip()
+        if url and not url.rstrip("/").endswith("/c-resume"):
+            parts.append(f"url:{url}")
+        clean_headers = [t.strip() for t in self.header_texts if t and t.strip()]
+        if clean_headers:
+            parts.append("hdr:" + "|".join(clean_headers[:6]))
+        if not parts:
+            return ""
+        return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:20]
 
     def to_summary(self) -> dict[str, Any]:
         return {
@@ -1412,6 +1444,17 @@ def _element_automation_id(element: Any) -> str:
     return str(_element_prop(element, "CurrentAutomationId", "") or "")
 
 
+def _element_class_name(element: Any) -> str:
+    return str(_element_prop(element, "CurrentClassName", "") or "")
+
+
+def _supports_invoke(element: Any) -> bool:
+    try:
+        return element.GetCurrentPattern(PAT_INVOKE) is not None
+    except Exception:
+        return False
+
+
 def _element_is_offscreen(element: Any) -> bool:
     return bool(_element_prop(element, "CurrentIsOffscreen", False))
 
@@ -1623,6 +1666,9 @@ def extract_resume_overlay(
     coworker_tab = None
     coworker_tab_name = ""
     coworker_tab_bounds: dict[str, int] = {}
+    my_progress_tab = None
+    candidate_name = ""
+    header_texts: list[str] = []
     coworker_texts: list[str] = []
     sidebar_texts: list[str] = []
     sidebar_entries: list[tuple[dict[str, int], str]] = []
@@ -1631,10 +1677,16 @@ def extract_resume_overlay(
     coworker_list_scrollable = False
     coworker_offscreen_records = False
 
+    _header_ignore = frozenset({
+        "收藏", "转发", "举报", "不合适", "打招呼", "继续沟通", "继续打招呼", "立即沟通",
+        "关闭", "×", "✕", "下一位", "上一位", "同事沟通进度", "我的沟通进度", "协作进度",
+        "查看你和同事的沟通进度记录",
+    })
+
     def _is_within_dialog(b: dict[str, int]) -> bool:
         return b["width"] > 0 and b["height"] > 0
 
-    for desc in iter_raw_descendants(dialog, walker=walker, max_nodes=600):
+    for desc in iter_raw_descendants(dialog, walker=walker, max_nodes=700):
         ct = _element_control_type(desc)
         aid = _element_automation_id(desc)
         name = _element_name(desc).strip()
@@ -1654,15 +1706,15 @@ def extract_resume_overlay(
             elif ct == CT_GROUP and resume_canvas_group is None:
                 resume_canvas_group = desc
 
-        if ct == CT_BUTTON:
-            if name in allowed_greeting and greeting_btn is None:
+        if ct in (CT_BUTTON, CT_HYPERLINK):
+            if ct == CT_BUTTON and name in allowed_greeting and greeting_btn is None:
                 greeting_btn = desc
                 greeting_name = name
-            elif name in ("关闭", "×") and close_btn is None:
+            elif name in _OVERLAY_CLOSE_NAMES and close_btn is None:
                 close_btn = desc
-            elif name == "下一位" and next_btn is None:
+            elif name in _OVERLAY_NEXT_NAMES and next_btn is None:
                 next_btn = desc
-            elif name == "上一位" and prev_btn is None:
+            elif name in _OVERLAY_PREV_NAMES and prev_btn is None:
                 prev_btn = desc
 
         # Track right-sidebar List containers for structured coworker record extraction
@@ -1671,31 +1723,56 @@ def extract_resume_overlay(
             if rel_x >= 0.55:
                 sidebar_lists.append((b, desc))
 
-        # Coworker tab / sidebar texts (strictly excluding destructive button labels)
+        # Coworker tab / sidebar texts / candidate identity header texts
         if name and ct in (CT_TAB_ITEM, CT_TEXT, CT_BUTTON, CT_LIST_ITEM, CT_GROUP):
-            if name in coworker_tab_set and coworker_tab is None:
+            if (name in coworker_tab_set or _COWORKER_TAB_LABEL_RE.match(name)) and coworker_tab is None:
                 coworker_tab = desc
                 coworker_tab_name = name
                 coworker_tab_bounds = dict(b)
+            elif _MY_PROGRESS_TAB_LABEL_RE.match(name) and my_progress_tab is None:
+                my_progress_tab = desc
             rel_x = (b["x"] - dx) / dw if _is_within_dialog(b) else 0.0
+            rel_y = (b["y"] - dy) / dh if _is_within_dialog(b) else 0.0
             if rel_x >= 0.58 and not off and ct == CT_TEXT and name not in FORBIDDEN_DESTRUCTIVE_NAMES:
                 sidebar_texts.append(name)
                 sidebar_entries.append((b, name))
+            elif (
+                not off
+                and ct == CT_TEXT
+                and rel_x < 0.58
+                and rel_y <= 0.25
+                and name not in FORBIDDEN_DESTRUCTIVE_NAMES
+                and name not in _header_ignore
+            ):
+                if name not in header_texts and len(header_texts) < 10:
+                    header_texts.append(name)
+                if not candidate_name and (
+                    re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", name)
+                    or re.fullmatch(r"[\u4e00-\u9fa5](?:先生|女士|同学|师傅)", name)
+                ):
+                    candidate_name = name
 
-        # Gate 0.6 unnamed RawView Group relative-geometry detection for close / next / prev
-        if ct == CT_GROUP and not off and not name and _is_within_dialog(b):
-            action = _element_legacy_default_action(desc)
-            if action == "点击":
+        # Multi-DPI safe relative-geometry detection for close (top-right) / next (mid-right) / prev (mid-left).
+        # Supports 100% DPI virtual secondary displays (Parsec VDD: 12-20px icons) up to 250% DPI primary displays.
+        if (
+            ct in (CT_GROUP, CT_BUTTON, CT_HYPERLINK, CT_IMAGE, CT_TEXT)
+            and not off
+            and _is_within_dialog(b)
+            and (not name or name in _OVERLAY_CLOSE_NAMES or name in _OVERLAY_NEXT_NAMES or name in _OVERLAY_PREV_NAMES)
+        ):
+            action = _element_legacy_default_action(desc).strip().lower()
+            clickable = (action in _OVERLAY_CLICK_ACTIONS) or _supports_invoke(desc)
+            if clickable:
                 rel_x = (b["x"] - dx) / dw
                 rel_y = (b["y"] - dy) / dh
                 bw, bh = b["width"], b["height"]
-                if 20 <= bw <= 80 and 20 <= bh <= 80 and rel_x >= 0.90 and rel_y <= 0.12:
+                if 8 <= bw <= 120 and 8 <= bh <= 120 and rel_x >= 0.85 and -0.08 <= rel_y <= 0.15:
                     if close_geom_candidate is None:
                         close_geom_candidate = desc
-                elif 24 <= bw <= 96 and 24 <= bh <= 96 and rel_x >= 0.90 and 0.35 <= rel_y <= 0.65:
+                elif 8 <= bw <= 140 and 8 <= bh <= 140 and rel_x >= 0.85 and 0.28 <= rel_y <= 0.72:
                     if next_geom_candidate is None:
                         next_geom_candidate = desc
-                elif 24 <= bw <= 96 and 24 <= bh <= 96 and rel_x <= 0.08 and 0.35 <= rel_y <= 0.65:
+                elif 8 <= bw <= 140 and 8 <= bh <= 140 and rel_x <= 0.14 and 0.28 <= rel_y <= 0.72:
                     if prev_geom_candidate is None:
                         prev_geom_candidate = desc
 
@@ -1743,7 +1820,16 @@ def extract_resume_overlay(
                 if any(m in own_name for m in ("向Ta发起沟通", "向 Ta 发起沟通", "发起沟通")):
                     coworker_offscreen_records = True
                 continue
-            if item_lines:
+            item_cls = _element_class_name(child)
+            is_cw_item = ("mate-log-item" in item_cls) or any(
+                re.search(
+                    r"(?:向\s*(?:Ta|ta|TA|他|她)\s*发起沟通|发起了?沟通|已向\s*(?:Ta|ta|TA|他|她)\s*打招呼|联系了\s*(?:Ta|ta|TA|他|她)|与\s*(?:Ta|ta|TA|他|她)\s*沟通|(?<!未)沟通过)",
+                    ln,
+                    re.I,
+                )
+                for ln in item_lines
+            )
+            if item_lines and is_cw_item:
                 coworker_records_raw.append(item_lines)
 
     # Build coworker_texts: include ALL texts in the coworker panel (including standalone timestamp nodes!)
@@ -1828,6 +1914,9 @@ def extract_resume_overlay(
         prev_button=prev_btn if prev_btn is not None else prev_geom_candidate,
         coworker_tab=coworker_tab,
         coworker_tab_name=coworker_tab_name,
+        my_progress_tab=my_progress_tab,
+        candidate_name=candidate_name,
+        header_texts=header_texts,
         coworker_texts=coworker_texts,
         sidebar_texts=sidebar_texts,
         coworker_records_raw=coworker_records_raw,
@@ -2202,7 +2291,9 @@ def extract_left_nav(
         href = _element_value(desc).strip()
         b = _element_bounds(desc)
         all_links.append({"idx": idx, "el": desc, "name": name, "href": href, "bounds": b})
-        if nav["nav_chat"] is None and (BOSS_CHAT_URL_RE.match(href) or name in ("消息", "沟通")):
+        if nav["nav_chat"] is None and (
+            BOSS_CHAT_URL_RE.match(href) or bool(re.match(r"^(?:消息|沟通)(?:\s*\d+\+?)?$", name))
+        ):
             nav["nav_chat"] = desc
         elif nav["nav_recommend"] is None and (
             BOSS_RECOMMEND_HOST_URL_RE.match(href) or name in ("推荐", "推荐牛人")
@@ -3721,8 +3812,18 @@ class Win32BossBackend:
                 on_primary = bool(mi.dwFlags & MONITORINFOF_PRIMARY)
                 actual_device = str(mi.szDevice or actual_device)
 
+        final_rect_struct = RECT()
+        final_rect: list[int] | None = None
+        if user32.GetWindowRect(int(hwnd), ctypes.byref(final_rect_struct)):
+            final_rect = [
+                int(final_rect_struct.left),
+                int(final_rect_struct.top),
+                int(final_rect_struct.right),
+                int(final_rect_struct.bottom),
+            ]
+
         display_target = "primary" if on_primary else "secondary"
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "state": "moved",
             "hwnd": int(hwnd),
@@ -3732,6 +3833,54 @@ class Win32BossBackend:
             "on_secondary_display": not on_primary,
             "device": actual_device,
         }
+        if final_rect is not None:
+            out["rect"] = final_rect
+        return out
+
+    def get_window_rect(self, hwnd: int) -> tuple[int, int, int, int] | None:
+        """Query live virtual-desktop window bounds (supporting negative/offset secondary monitors)."""
+        if os.name != "nt" or not int(hwnd or 0):
+            return None
+        self._enable_dpi()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", wintypes.LONG),
+                ("top", wintypes.LONG),
+                ("right", wintypes.LONG),
+                ("bottom", wintypes.LONG),
+            ]
+
+        wr = RECT()
+        if not user32.GetWindowRect(int(hwnd), ctypes.byref(wr)):
+            return None
+        return (int(wr.left), int(wr.top), int(wr.right), int(wr.bottom))
+
+    def send_escape_key_message(self, hwnd: int) -> bool:
+        """Zero-focus WM_KEYDOWN/WM_KEYUP VK_ESCAPE fallback for stubborn modal overlays."""
+        if os.name != "nt" or not int(hwnd or 0):
+            return False
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        WM_KEYDOWN = 0x0100
+        WM_KEYUP = 0x0101
+        VK_ESCAPE = 0x1B
+        targets = [int(hwnd)]
+        try:
+            for child in self.list_render_child_hwnds(int(hwnd)):
+                if int(child) not in targets:
+                    targets.insert(0, int(child))
+        except Exception:
+            pass
+        sent = False
+        for th in targets[:3]:
+            try:
+                user32.PostMessageW(int(th), WM_KEYDOWN, VK_ESCAPE, 0x00010001)
+                user32.PostMessageW(int(th), WM_KEYUP, VK_ESCAPE, 0xC0010001)
+                sent = True
+            except Exception:
+                continue
+        return sent
 
     def recall_window_to_primary(self, hwnd: int) -> dict[str, Any]:
         """Move BOSS window onto primary monitor work area, restore if iconic, and bring forward."""
@@ -4372,12 +4521,66 @@ class BossElectronAdapter:
                 "bgra": None,
             }
 
-        win_rect = self.bound_window.rect if getattr(self, "bound_window", None) else (0, 0, width, height)
+        win_rect: tuple[int, int, int, int] | None = None
+        get_rect_fn = getattr(self.backend, "get_window_rect", None)
+        if callable(get_rect_fn):
+            try:
+                live_r = get_rect_fn(target_hwnd)
+                if (
+                    isinstance(live_r, (tuple, list))
+                    and len(live_r) == 4
+                    and (int(live_r[2]) - int(live_r[0])) > 0
+                    and (int(live_r[3]) - int(live_r[1])) > 0
+                ):
+                    win_rect = (int(live_r[0]), int(live_r[1]), int(live_r[2]), int(live_r[3]))
+                    if getattr(self, "bound_window", None) is not None and int(self.bound_window.hwnd) == target_hwnd:
+                        self.bound_window.rect = win_rect
+                        self.bound_window.width = win_rect[2] - win_rect[0]
+                        self.bound_window.height = win_rect[3] - win_rect[1]
+            except Exception:
+                win_rect = None
+        if win_rect is None:
+            win_rect = self.bound_window.rect if getattr(self, "bound_window", None) else (0, 0, width, height)
+
         wx, wy = int(win_rect[0]), int(win_rect[1])
+        win_w = max(1, int(win_rect[2]) - wx)
+        win_h = max(1, int(win_rect[3]) - wy)
         rel_x = int(bounds.get("x", bounds.get("left", 0))) - wx
         rel_y = int(bounds.get("y", bounds.get("top", 0))) - wy
         req_w = int(bounds.get("width", 0))
         req_h = int(bounds.get("height", 0))
+
+        # Mixed-DPI cross-monitor crop normalization (e.g. primary 175% DPI vs Parsec VDD secondary 100% DPI):
+        # 1) If PrintWindow bitmap dimensions differ from live GetWindowRect dimensions, scale proportionally.
+        if width > 0 and height > 0 and (abs(width - win_w) > 4 or abs(height - win_h) > 4):
+            sx = width / float(win_w)
+            sy = height / float(win_h)
+            rel_x = int(round(rel_x * sx))
+            rel_y = int(round(rel_y * sy))
+            req_w = max(1, int(round(req_w * sx)))
+            req_h = max(1, int(round(req_h * sy)))
+        # 2) If UIA CurrentBoundingRectangle reported primary-DPI virtualized coordinates overflowing a 100% DPI bitmap,
+        #    detect and normalize standard Windows DPI scale factors so secondary-display crops never miss.
+        elif width > 0 and height > 0 and (
+            rel_x >= width
+            or rel_y >= height
+            or (rel_x >= 0 and rel_x + req_w > int(width * 1.15))
+            or (rel_y >= 0 and rel_y + req_h > int(height * 1.15))
+        ):
+            for ratio in (1.25, 1.5, 1.75, 2.0, 2.25, 2.5):
+                cand_x = int(round(rel_x / ratio))
+                cand_y = int(round(rel_y / ratio))
+                cand_w = max(1, int(round(req_w / ratio)))
+                cand_h = max(1, int(round(req_h / ratio)))
+                if (
+                    0 <= cand_x < width
+                    and 0 <= cand_y < height
+                    and cand_x + cand_w <= int(width * 1.05)
+                    and cand_y + cand_h <= int(height * 1.05)
+                ):
+                    rel_x, rel_y, req_w, req_h = cand_x, cand_y, cand_w, cand_h
+                    break
+
         cropped, cw, ch = crop_bgra(bgra, width, height, x=rel_x, y=rel_y, crop_width=req_w, crop_height=req_h)
         if cw <= 0 or ch <= 0 or not cropped:
             return {
@@ -4966,6 +5169,32 @@ class BossElectronAdapter:
             return False
         return not bool(getattr(win, "is_on_primary_monitor", True))
 
+    def current_display_info(self) -> tuple[str, str]:
+        """Return ``('secondary', '副屏')`` or ``('primary', '主屏')`` for clear logging."""
+        if self.is_on_secondary_display():
+            return "secondary", "副屏"
+        return "primary", "主屏"
+
+    def dismiss_resume_overlay_fallback(self, overlay: ResumeOverlay | None = None) -> bool:
+        """Fallback modal dismissal when primary close button dispatch did not close the dialog."""
+        if overlay is not None and overlay.close_button is not None:
+            try:
+                pat = overlay.close_button.GetCurrentPattern(PAT_INVOKE)
+                if pat is not None and hasattr(pat, "Invoke"):
+                    pat.Invoke()
+                    return True
+            except Exception:
+                pass
+        win = getattr(self, "bound_window", None)
+        hwnd = int(win.hwnd) if win is not None and getattr(win, "hwnd", 0) else 0
+        esc_fn = getattr(self.backend, "send_escape_key_message", None)
+        if hwnd and callable(esc_fn):
+            try:
+                return bool(esc_fn(hwnd))
+            except Exception:
+                return False
+        return False
+
     def switch_display(
         self,
         *,
@@ -5062,6 +5291,19 @@ class BossElectronAdapter:
             wr = target_mon.get("work_rect")
             if isinstance(wr, (list, tuple)) and len(wr) == 4:
                 self.bound_window.monitor_work = (int(wr[0]), int(wr[1]), int(wr[2]), int(wr[3]))
+            moved_rect = res.get("rect")
+            if isinstance(moved_rect, (list, tuple)) and len(moved_rect) == 4:
+                self.bound_window.rect = (
+                    int(moved_rect[0]),
+                    int(moved_rect[1]),
+                    int(moved_rect[2]),
+                    int(moved_rect[3]),
+                )
+                self.bound_window.width = max(0, int(moved_rect[2]) - int(moved_rect[0]))
+                self.bound_window.height = max(0, int(moved_rect[3]) - int(moved_rect[1]))
+            mon_dpi = int(target_mon.get("dpi") or 0)
+            if mon_dpi > 0:
+                self.bound_window.dpi = mon_dpi
 
         res["display_target"] = final_target
         res["display"] = "副屏" if on_sec else "主屏"
@@ -5962,3 +6204,922 @@ class BossElectronAdapter:
             "warnings": warnings,
             "blocking_issues": blocking_issues,
         }
+
+    # ------------------------------------------------------------------ Native Chat / Auto-Reply Operations
+
+    def _find_chat_document(self) -> DocumentInfo | None:
+        docs = list(getattr(self, "bound_documents", None) or [])
+        for doc in docs:
+            if not doc.is_offscreen and BOSS_CHAT_URL_RE.match(doc.url or ""):
+                return doc
+        layers = getattr(self, "bound_layers", None)
+        if layers is not None and layers.client_host is not None and BOSS_CHAT_URL_RE.match(layers.client_host.url or ""):
+            return layers.client_host
+        for doc in docs:
+            if BOSS_CHAT_URL_RE.match(doc.url or ""):
+                return doc
+        return None
+
+    def read_unread_chat_badge(self, *, refresh_state: bool = True) -> int:
+        """Read left-nav「消息」unread red-badge count with zero focus and zero page navigation."""
+        if refresh_state or not getattr(self, "bound_documents", None):
+            with contextlib.suppress(Exception):
+                self.detect_state(ax_timeout_s=0.25)
+        layers = getattr(self, "bound_layers", None)
+        host_doc = layers.client_host if layers is not None else None
+        if host_doc is None or not _is_live_element(host_doc.element):
+            chat_doc = self._find_chat_document()
+            if chat_doc is not None and _is_live_element(chat_doc.element):
+                host_doc = chat_doc
+        if host_doc is None or not _is_live_element(host_doc.element):
+            return 0
+
+        walker = self._resolve_walker()
+        left_nav = self.extract_left_nav(host_doc, walker=walker)
+        nav_chat = left_nav.get("nav_chat")
+        chat_bounds = _element_bounds(nav_chat) if _is_live_element(nav_chat) else {"x": 0, "y": 0, "width": 0, "height": 0}
+
+        def _parse_badge_num(raw: str) -> int | None:
+            s = str(raw or "").strip()
+            m_named = re.fullmatch(r"(?:消息|沟通)\s*(\d{1,4})\+?", s)
+            if m_named:
+                return int(m_named.group(1))
+            m_num = re.fullmatch(r"(\d{1,4})\+?", s)
+            if m_num:
+                return int(m_num.group(1))
+            return None
+
+        if _is_live_element(nav_chat):
+            direct_val = _parse_badge_num(_element_name(nav_chat))
+            if direct_val is not None and direct_val > 0:
+                return direct_val
+            for sub in iter_raw_descendants(nav_chat, walker=walker, max_nodes=16):
+                if _element_is_offscreen(sub):
+                    continue
+                v = _parse_badge_num(_element_name(sub))
+                if v is not None and v > 0:
+                    return v
+
+        best_count = 0
+        for desc in iter_raw_descendants(host_doc.element, walker=walker, max_nodes=260):
+            if _element_is_offscreen(desc):
+                continue
+            ct = _element_control_type(desc)
+            nm = " ".join(_element_name(desc).split()).strip()
+            cls = _element_class_name(desc)
+            if nm:
+                m_menu = re.fullmatch(r"(?:消息|沟通)\s+(\d{1,4})\+?", nm)
+                if m_menu:
+                    return int(m_menu.group(1))
+            if any(tok in cls for tok in ("menu-chat", "chat-global-entry")):
+                for sub in iter_raw_descendants(desc, walker=walker, max_nodes=20):
+                    if _element_is_offscreen(sub):
+                        continue
+                    v = _parse_badge_num(_element_name(sub))
+                    if v is not None and v > best_count:
+                        best_count = v
+            elif ct == CT_TEXT and chat_bounds["width"] > 0 and nm:
+                v = _parse_badge_num(nm)
+                if v is not None and v > 0:
+                    b = _element_bounds(desc)
+                    if (
+                        b["width"] > 0
+                        and abs(b["x"] - chat_bounds["x"]) <= max(72, chat_bounds["width"] + 24)
+                        and abs(b["y"] - chat_bounds["y"]) <= max(48, chat_bounds["height"] + 16)
+                    ):
+                        best_count = max(best_count, v)
+        return best_count
+
+    def ensure_chat_page(
+        self,
+        *,
+        timeout_s: float = 8.0,
+        poll_interval_s: float = 0.3,
+    ) -> dict[str, Any]:
+        """Ensure BOSS Electron is on「消息」page (``/web/client/index`` or ``/web/chat/index``)."""
+        monotonic_fn = getattr(self, "_monotonic", time.monotonic)
+        sleep_fn = getattr(self, "_sleep", time.sleep)
+        started = monotonic_fn()
+        state_info = self.detect_state(ax_timeout_s=0.45)
+        state_name = str(state_info.get("state") or "not_running")
+        if state_name != "workbench_ready":
+            return {
+                "ok": False,
+                "state": state_name,
+                "reason": f"boss_not_ready:{state_name}",
+                "navigated": False,
+                "previous_module": str(state_info.get("active_module") or "unknown"),
+                "active_module": str(state_info.get("active_module") or "unknown"),
+            }
+
+        layers = getattr(self, "bound_layers", None)
+        previous_module = str(state_info.get("active_module") or (layers.active_module if layers else "unknown"))
+        chat_doc = self._find_chat_document()
+        navigated = False
+
+        if chat_doc is None or previous_module != "chat":
+            walker = self._resolve_walker()
+            left_nav = self.extract_left_nav(layers.client_host if layers else None, walker=walker)
+            nav_chat = left_nav.get("nav_chat")
+            if not _is_live_element(nav_chat):
+                return {
+                    "ok": False,
+                    "state": state_name,
+                    "reason": "nav_chat_not_found",
+                    "navigated": False,
+                    "previous_module": previous_module,
+                    "active_module": previous_module,
+                }
+            try:
+                self.dispatch_action(nav_chat)
+                navigated = True
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "state": state_name,
+                    "reason": f"nav_chat_click_failed:{exc}",
+                    "navigated": False,
+                    "previous_module": previous_module,
+                    "active_module": previous_module,
+                }
+
+        deadline = started + max(0.5, float(timeout_s))
+        while True:
+            state_info = self.detect_state(ax_timeout_s=0.4)
+            if state_info.get("state") != "workbench_ready":
+                return {
+                    "ok": False,
+                    "state": str(state_info.get("state") or "unknown"),
+                    "reason": f"boss_not_ready:{state_info.get('state')}",
+                    "navigated": navigated,
+                    "previous_module": previous_module,
+                    "active_module": str(state_info.get("active_module") or "unknown"),
+                }
+            chat_doc = self._find_chat_document()
+            if chat_doc is not None and _is_live_element(chat_doc.element):
+                break
+            now = monotonic_fn()
+            if now >= deadline:
+                break
+            sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.0, deadline - now)))
+
+        ok = chat_doc is not None and _is_live_element(chat_doc.element)
+        return {
+            "ok": ok,
+            "state": "workbench_ready",
+            "reason": "ready" if ok else "chat_document_timeout",
+            "navigated": navigated,
+            "previous_module": previous_module,
+            "active_module": "chat" if ok else str((getattr(self, "bound_layers", None) or DocumentLayers()).active_module),
+            "elapsed_s": round(monotonic_fn() - started, 3),
+        }
+
+    def scan_chat_conversations(
+        self,
+        chat_doc: DocumentInfo | Any | None = None,
+        *,
+        walker: Any = None,
+        max_items: int = 40,
+        recover_unread_tab: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Scan BOSS chat sidebar conversation list items (both class-aware and RawView semantic)."""
+        doc_obj = chat_doc if chat_doc is not None else self._find_chat_document()
+        root = doc_obj.element if isinstance(doc_obj, DocumentInfo) else doc_obj
+        if not _is_live_element(root):
+            return []
+        resolved_walker = self._resolve_walker(walker)
+        items = extract_chat_conversations(root, walker=resolved_walker, max_items=max_items)
+        if recover_unread_tab and not any(it.get("is_unread") for it in items):
+            # Try clicking the「未读」filter pill if unread badge > 0 but unread rows are scrolled below viewport
+            unread_tab = _find_clickable_node_matching(
+                root,
+                lambda txt, _n: txt == "未读" or bool(re.fullmatch(r"未读\s*[（(]?\d+\+?[)）]?", txt)),
+                walker=resolved_walker,
+                control_types=(CT_LIST_ITEM, CT_TAB_ITEM, CT_BUTTON, CT_GROUP, CT_TEXT),
+            )
+            if _is_live_element(unread_tab):
+                with contextlib.suppress(Exception):
+                    self.dispatch_action(unread_tab)
+                    self._sleep(0.35)
+                    self.detect_state(ax_timeout_s=0.3)
+                    refreshed_doc = self._find_chat_document()
+                    if refreshed_doc is not None and _is_live_element(refreshed_doc.element):
+                        switched_items = extract_chat_conversations(
+                            refreshed_doc.element, walker=resolved_walker, max_items=max_items
+                        )
+                        if switched_items:
+                            for s_it in switched_items:
+                                s_it["is_unread"] = True
+                                if not s_it.get("unread_count"):
+                                    s_it["unread_count"] = 1
+                            return switched_items
+        return items
+
+    def open_chat_conversation(
+        self,
+        item: dict[str, Any],
+        *,
+        timeout_s: float = 4.5,
+        poll_interval_s: float = 0.25,
+    ) -> dict[str, Any]:
+        """Open a chat conversation row and wait for the right-hand dialog snapshot to match."""
+        target_el = item.get("element")
+        expected_name = str(item.get("candidate_name") or "").strip()
+        expected_job = str(item.get("job_title") or "").strip()
+        if not bool(item.get("is_selected")) and _is_live_element(target_el):
+            dispatched = False
+            with contextlib.suppress(Exception):
+                self.dispatch_action(target_el)
+                dispatched = True
+            if not dispatched:
+                try:
+                    sel_pat = target_el.GetCurrentPattern(10010)
+                    if sel_pat is not None and hasattr(sel_pat, "Select"):
+                        sel_pat.Select()
+                        dispatched = True
+                except Exception:
+                    pass
+            if not dispatched:
+                return {"ok": False, "reason": "conversation_row_not_clickable"}
+
+        monotonic_fn = getattr(self, "_monotonic", time.monotonic)
+        sleep_fn = getattr(self, "_sleep", time.sleep)
+        deadline = monotonic_fn() + max(0.3, float(timeout_s))
+        last_dialog: dict[str, Any] = {"ok": False, "reason": "conversation_not_opened"}
+        while True:
+            self.detect_state(ax_timeout_s=0.3)
+            dialog = self.read_current_chat_dialog()
+            last_dialog = dialog
+            if dialog.get("ok"):
+                cur_name = str(dialog.get("candidate_name") or "").strip()
+                if not expected_name or not cur_name or cur_name == expected_name or expected_name in cur_name or cur_name in expected_name:
+                    if not dialog.get("job_title") and expected_job:
+                        dialog["job_title"] = expected_job
+                    if not dialog.get("candidate_name") and expected_name:
+                        dialog["candidate_name"] = expected_name
+                        dialog["conversation_id"] = _make_chat_conversation_id(expected_name, dialog.get("job_title", ""))
+                    return dialog
+            now = monotonic_fn()
+            if now >= deadline:
+                break
+            sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.0, deadline - now)))
+        return last_dialog
+
+    def read_current_chat_dialog(
+        self,
+        chat_doc: DocumentInfo | Any | None = None,
+        *,
+        walker: Any = None,
+    ) -> dict[str, Any]:
+        """Read the currently open BOSS chat dialog directly (zero conversation switch, zero unread requirement)."""
+        doc_obj = chat_doc if chat_doc is not None else self._find_chat_document()
+        if doc_obj is None:
+            self.detect_state(ax_timeout_s=0.35)
+            doc_obj = self._find_chat_document()
+        root = doc_obj.element if isinstance(doc_obj, DocumentInfo) else doc_obj
+        if not _is_live_element(root):
+            return {
+                "ok": False,
+                "reason": "chat_page_not_open",
+                "message": "当前 BOSS 未处于「消息」聊天界面，请先在 BOSS 打开一个聊天对话框",
+            }
+        return extract_current_chat_dialog(root, walker=self._resolve_walker(walker))
+
+    def send_chat_reply_segments(
+        self,
+        segments: list[str],
+        *,
+        expected_candidate_name: str = "",
+        receipt_timeout_s: float = 3.2,
+        poll_interval_s: float = 0.25,
+    ) -> dict[str, Any]:
+        """Write and submit 1–3 single-line reply segments into the currently open BOSS chat dialog."""
+        clean_segments = [
+            re.sub(r"[\r\n\0]+", " ", str(seg or "")).strip()
+            for seg in (segments or [])
+            if str(seg or "").strip()
+        ]
+        if not clean_segments or len(clean_segments) > 3:
+            return {"ok": False, "reason": "reply_segments_invalid"}
+
+        monotonic_fn = getattr(self, "_monotonic", time.monotonic)
+        sleep_fn = getattr(self, "_sleep", time.sleep)
+        sent_texts: list[str] = []
+
+        for idx, text in enumerate(clean_segments):
+            dialog = self.read_current_chat_dialog()
+            if not dialog.get("ok"):
+                return {"ok": False, "reason": str(dialog.get("reason") or "dialog_unavailable"), "sent_texts": sent_texts}
+            if dialog.get("closed"):
+                return {"ok": False, "reason": "conversation_closed", "sent_texts": sent_texts}
+            cur_name = str(dialog.get("candidate_name") or "").strip()
+            if expected_candidate_name and cur_name and cur_name != expected_candidate_name:
+                return {"ok": False, "reason": "conversation_changed_before_send", "sent_texts": sent_texts}
+            if str(dialog.get("draft") or "").strip():
+                return {"ok": False, "reason": "human_draft_present", "sent_texts": sent_texts}
+
+            editor = dialog.get("editor_element")
+            send_btn = dialog.get("send_button")
+            if not _is_live_element(editor):
+                return {"ok": False, "reason": "chat_editor_not_found", "sent_texts": sent_texts}
+            if not _is_live_element(send_btn):
+                return {"ok": False, "reason": "chat_send_button_not_found", "sent_texts": sent_texts}
+
+            before_msg_count = len(dialog.get("messages") or [])
+            wrote = self._write_chat_editor_text(editor, text)
+            if not wrote:
+                return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": sent_texts}
+
+            # Re-verify send button (may refresh/enable after editor input)
+            refreshed = self.read_current_chat_dialog()
+            live_send_btn = refreshed.get("send_button") if _is_live_element(refreshed.get("send_button")) else send_btn
+            try:
+                _invoke_chat_submit(live_send_btn)
+            except Exception as exc:
+                return {"ok": False, "reason": f"chat_submit_failed:{exc}", "sent_texts": sent_texts}
+
+            # Verify send receipt: editor cleared and/or new recruiter message visible
+            deadline = monotonic_fn() + max(0.3, float(receipt_timeout_s))
+            confirmed = False
+            while True:
+                sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.05, deadline - monotonic_fn())))
+                self.detect_state(ax_timeout_s=0.25)
+                after = self.read_current_chat_dialog()
+                if after.get("ok"):
+                    draft_after = str(after.get("draft") or "").strip()
+                    msgs_after = after.get("messages") or []
+                    tail_recruiter_match = any(
+                        m.get("role") == "recruiter" and (text in str(m.get("text") or "") or str(m.get("text") or "") in text)
+                        for m in msgs_after[-3:]
+                    )
+                    if not draft_after and (len(msgs_after) > before_msg_count or tail_recruiter_match):
+                        confirmed = True
+                        break
+                    if not draft_after and monotonic_fn() >= deadline:
+                        # Draft cleared cleanly after Invoke on submit
+                        confirmed = True
+                        break
+                if monotonic_fn() >= deadline:
+                    break
+
+            if not confirmed:
+                return {"ok": False, "reason": "send_receipt_unconfirmed", "sent_texts": sent_texts}
+            sent_texts.append(text)
+            if idx + 1 < len(clean_segments):
+                sleep_fn(0.35)
+
+        return {
+            "ok": True,
+            "reason": "sent",
+            "sent_texts": sent_texts,
+            "text": " ".join(sent_texts),
+        }
+
+    def _write_chat_editor_text(self, editor: Any, text: str) -> bool:
+        """Write single-line text into BOSS chat editor (zero-focus ValuePattern/Legacy first, WM_CHAR fallback)."""
+        target_norm = _normalize_chat_editor_text(text)
+        if not target_norm:
+            return False
+
+        # Tier 1a: UIA ValuePattern (10002).SetValue — works zero-focus on both primary & virtual secondary display!
+        try:
+            vp = editor.GetCurrentPattern(PAT_VALUE)
+            if vp is not None:
+                if hasattr(vp, "SetValue"):
+                    vp.SetValue(text)
+                else:
+                    import comtypes.gen.UIAutomationClient as U
+
+                    vp.QueryInterface(U.IUIAutomationValuePattern).SetValue(text)
+                if _normalize_chat_editor_text(_read_chat_editor_raw(editor)) == target_norm:
+                    return True
+        except Exception:
+            pass
+
+        # Tier 1b: UIA LegacyIAccessiblePattern (10018).SetValue
+        try:
+            lp = editor.GetCurrentPattern(PAT_LEGACY)
+            if lp is not None:
+                if hasattr(lp, "SetValue"):
+                    lp.SetValue(text)
+                else:
+                    import comtypes.gen.UIAutomationClient as U
+
+                    lp.QueryInterface(U.IUIAutomationLegacyIAccessiblePattern).SetValue(text)
+                if _normalize_chat_editor_text(_read_chat_editor_raw(editor)) == target_norm:
+                    return True
+        except Exception:
+            pass
+
+        # Tier 2: Windows PostMessageW WM_CHAR directly to render child HWND (zero global focus theft!)
+        win = getattr(self, "bound_window", None)
+        hwnd = int(win.hwnd) if win is not None and getattr(win, "hwnd", 0) else 0
+        if os.name == "nt" and hwnd:
+            try:
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                render_hwnds = list(self.backend.list_render_child_hwnds(hwnd))
+                target_render = int(render_hwnds[0]) if render_hwnds else hwnd
+                b = _element_bounds(editor)
+                if b["width"] > 0 and b["height"] > 0:
+                    pt = wintypes.POINT(b["x"] + b["width"] // 2, b["y"] + b["height"] // 2)
+                    if user32.ScreenToClient(target_render, ctypes.byref(pt)):
+                        lparam = ((int(pt.y) & 0xFFFF) << 16) | (int(pt.x) & 0xFFFF)
+                        user32.PostMessageW(target_render, 0x0201, 1, lparam)  # WM_LBUTTONDOWN
+                        user32.PostMessageW(target_render, 0x0202, 0, lparam)  # WM_LBUTTONUP
+                        self._sleep(0.05)
+                WM_CHAR = 0x0102
+                units = text.encode("utf-16-le")
+                for i in range(0, len(units), 2):
+                    code_unit = int.from_bytes(units[i : i + 2], "little")
+                    user32.PostMessageW(target_render, WM_CHAR, code_unit, 1)
+                self._sleep(0.08)
+                if _normalize_chat_editor_text(_read_chat_editor_raw(editor)) == target_norm:
+                    return True
+            except Exception:
+                pass
+        return False
+
+
+# ------------------------------------------------------------------ Pure Chat UIA Parsing Helpers
+
+import contextlib as _chat_contextlib  # noqa: E402
+contextlib = _chat_contextlib
+
+_CHAT_CONTACT_DATE_RE = re.compile(
+    r"^(?:刚刚|今天|昨天|前天|\d{1,2}分钟前|\d{1,2}小时前|\d{1,2}:\d{2}|"
+    r"\d{2,4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?|\d{1,2}月\d{1,2}日)$"
+)
+_CHAT_UNREAD_NUM_RE = re.compile(r"^(\d{1,3})\+?$")
+_CHAT_EDITOR_OBJ_CHARS_RE = re.compile(r"[\ufeff\ufffc\u200b]+")
+_CHAT_FILTER_TABS = frozenset({"全部", "未读", "新招呼", "仅沟通", "牛人", "置顶", "星标", "招呼"})
+_CHAT_DELIVERY_META = frozenset({"已读", "未读", "送达", "已送达", "发送中"})
+_CHAT_HEADER_CHROME = frozenset({
+    "换电话", "换微信", "求简历", "约面试", "不合适", "置顶", "举报", "收藏", "转发",
+    "发送", "按Enter键发送", "常用语", "表情", "图片", "附件", "更多", "查看简历", "电子简历",
+    "在线", "刚刚活跃", "今日活跃", "近一周活跃", "本月活跃",
+})
+_CHAT_SYSTEM_NOTICE_MARKERS = (
+    "该职位是集招职位",
+    "该职位为集招职位",
+    "回复需消耗沟通权益",
+    "本条消息不消耗权益",
+    "使用企业VIP回复",
+    "请求交换微信",
+    "请求交换电话",
+    "请求交换简历",
+    "交换微信已发送",
+    "交换电话已发送",
+    "撤回了一条消息",
+    "对方撤回了一条消息",
+)
+_CHAT_CLOSED_RE = re.compile(r"^(?:沟通职位已关闭|沟通已关闭|对方已关闭沟通)")
+_CHAT_POSITION_CARD_RE = re.compile(r"(?:(?:\d{4}年)?\d{1,2}月\d{1,2}日\s*)?沟通的?职位\s*[-－—：:]\s*(.+)")
+_CHAT_PURE_CLOCK_RE = re.compile(
+    r"^(?:(?:今天|昨天|前天|\d{2,4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}月\d{1,2}日)\s*)?\d{1,2}:\d{2}(?::\d{2})?$"
+)
+
+
+def _normalize_chat_editor_text(raw: str) -> str:
+    return _CHAT_EDITOR_OBJ_CHARS_RE.sub("", str(raw or "")).strip()
+
+
+def _read_chat_editor_raw(editor: Any) -> str:
+    val = _element_value(editor)
+    if val:
+        return val
+    try:
+        tp = editor.GetCurrentPattern(10014)  # TextPattern
+        if tp is not None and hasattr(tp, "DocumentRange"):
+            return str(tp.DocumentRange.GetText(-1) or "")
+    except Exception:
+        pass
+    nm = _element_name(editor).strip()
+    if nm and not nm.startswith(("请输入", "按Enter", "回复", "输入消息")):
+        return nm
+    return ""
+
+
+def _invoke_chat_submit(element: Any) -> dict[str, Any]:
+    """Invoke BOSS chat Send button — prefers UIA InvokePattern (10000) first per BOSS submit contract."""
+    if element is None:
+        raise BossElectronError("chat_submit_element_none")
+    assert_safe_action_target(element)
+    inv_err = None
+    try:
+        pat = element.GetCurrentPattern(PAT_INVOKE)
+        if pat is not None:
+            if hasattr(pat, "Invoke"):
+                pat.Invoke()
+            else:
+                import comtypes.gen.UIAutomationClient as U
+
+                pat.QueryInterface(U.IUIAutomationInvokePattern).Invoke()
+            return {"ok": True, "pattern": "InvokePattern"}
+    except Exception as exc:
+        inv_err = str(exc)
+    return dispatch_uia3_action(element) if inv_err is None else dispatch_uia3_action(element)
+
+
+def _make_chat_conversation_id(candidate_name: str, job_title: str) -> str:
+    seed = f"{candidate_name.strip()}::{job_title.strip()}"
+    return "conv-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:20]
+
+
+def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
+    """Parse ordered UIA texts inside one BOSS chat conversation list row."""
+    tokens = [" ".join(str(v or "").split()).strip() for v in (values or []) if str(v or "").strip()]
+    if not tokens:
+        return None
+    if len(tokens) == 1 and tokens[0] in _CHAT_FILTER_TABS:
+        return None
+    if tokens[0] in _CHAT_FILTER_TABS and len(tokens) <= 2:
+        return None
+
+    unread_count = 0
+    idx = 0
+    m_unread = _CHAT_UNREAD_NUM_RE.fullmatch(tokens[0])
+    if m_unread:
+        unread_count = int(m_unread.group(1))
+        idx = 1
+
+    rem = tokens[idx:]
+    if len(rem) < 2:
+        return None
+
+    date_str = ""
+    candidate_name = ""
+    job_title = ""
+    preview = ""
+
+    if _CHAT_CONTACT_DATE_RE.fullmatch(rem[0]):
+        # Standard BOSS row order: [unread], date, candidate_name, job_title, [preview...]
+        date_str = rem[0]
+        if len(rem) < 2:
+            return None
+        candidate_name = rem[1]
+        job_title = rem[2] if len(rem) >= 3 else ""
+        preview = " ".join(rem[3:]) if len(rem) >= 4 else ""
+    elif len(rem) >= 2 and _CHAT_CONTACT_DATE_RE.fullmatch(rem[1]):
+        # Alternate row order: [unread], candidate_name, date, job_title, [preview...]
+        candidate_name = rem[0]
+        date_str = rem[1]
+        job_title = rem[2] if len(rem) >= 3 else ""
+        preview = " ".join(rem[3:]) if len(rem) >= 4 else ""
+    else:
+        candidate_name = rem[0]
+        job_title = rem[1] if len(rem) >= 2 else ""
+        preview = " ".join(rem[2:]) if len(rem) >= 3 else ""
+
+    if not candidate_name or candidate_name in _CHAT_FILTER_TABS:
+        return None
+    outbound_preview = preview.startswith(("[送达]", "[已读]", "[未读]"))
+    is_unread = bool(unread_count > 0 or ("[新招呼]" in preview and not outbound_preview))
+    return {
+        "unread_count": unread_count,
+        "is_unread": is_unread,
+        "date": date_str,
+        "candidate_name": candidate_name,
+        "job_title": job_title,
+        "preview": preview,
+    }
+
+
+def _is_element_selected(node: Any, walker: Any = None) -> bool:
+    cls = _element_class_name(node).lower()
+    if any(k in cls.split() for k in ("selected", "current", "active", "is-active")):
+        return True
+    try:
+        sp = node.GetCurrentPattern(10010)  # SelectionItemPattern
+        if sp is not None and bool(getattr(sp, "CurrentIsSelected", False)):
+            return True
+    except Exception:
+        pass
+    for child in iter_raw_children(node, walker)[:3]:
+        c_cls = _element_class_name(child).lower()
+        if any(k in c_cls.split() for k in ("selected", "current", "active")):
+            return True
+    return False
+
+
+def extract_chat_conversations(
+    chat_doc_element: Any,
+    *,
+    walker: Any = None,
+    max_items: int = 40,
+) -> list[dict[str, Any]]:
+    """Extract conversation rows from the left-hand conversation list of BOSS Chat page."""
+    if not _is_live_element(chat_doc_element):
+        return []
+    doc_b = _element_bounds(chat_doc_element)
+    doc_x = doc_b["x"]
+    doc_w = max(1, doc_b["width"])
+    has_doc_bounds = doc_b["width"] > 0 and doc_b["height"] > 0
+
+    candidate_rows: list[Any] = []
+    # First look for explicit geek-item-wrap / user-list items or left-column CT_LIST_ITEMs
+    for desc in iter_raw_descendants(chat_doc_element, walker=walker, max_nodes=1200):
+        if _element_is_offscreen(desc):
+            continue
+        ct = _element_control_type(desc)
+        cls = _element_class_name(desc)
+        b = _element_bounds(desc)
+        if "geek-item-wrap" in cls.split():
+            candidate_rows.append(desc)
+            continue
+        if ct == CT_LIST_ITEM:
+            if has_doc_bounds and b["width"] > 0:
+                rel_x = (b["x"] - doc_x) / doc_w
+                if rel_x > 0.42 or b["width"] < 100 or b["height"] < 36:
+                    continue
+            candidate_rows.append(desc)
+
+    results: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for row in candidate_rows:
+        if len(results) >= max_items:
+            break
+        texts: list[str] = []
+        has_unread_class = False
+        for sub in iter_raw_descendants(row, walker=walker, max_nodes=40):
+            if _element_is_offscreen(sub):
+                continue
+            s_cls = _element_class_name(sub).lower()
+            if any(k in s_cls for k in ("badge-count", "red-point", "unread-dot", "badge-dot")):
+                has_unread_class = True
+            if _element_control_type(sub) == CT_TEXT:
+                t = " ".join(_element_name(sub).split()).strip()
+                if t:
+                    texts.append(t)
+        if not texts:
+            own = " ".join(_element_name(row).split()).strip()
+            if own:
+                texts = [own]
+        parsed = parse_chat_contact_row_texts(texts)
+        if parsed is None:
+            continue
+        if has_unread_class and not parsed["is_unread"]:
+            parsed["is_unread"] = True
+            parsed["unread_count"] = max(1, int(parsed["unread_count"] or 0))
+        conv_id = _make_chat_conversation_id(parsed["candidate_name"], parsed["job_title"])
+        if conv_id in seen_keys:
+            continue
+        seen_keys.add(conv_id)
+        results.append(
+            {
+                **parsed,
+                "conversation_id": conv_id,
+                "is_selected": _is_element_selected(row, walker),
+                "bounds": _element_bounds(row),
+                "element": row,
+            }
+        )
+    return results
+
+
+def extract_current_chat_dialog(
+    chat_doc_element: Any,
+    *,
+    walker: Any = None,
+) -> dict[str, Any]:
+    """Extract the currently open right-hand conversation dialog in BOSS Chat page."""
+    if not _is_live_element(chat_doc_element):
+        return {"ok": False, "reason": "chat_document_missing"}
+
+    doc_b = _element_bounds(chat_doc_element)
+    doc_x, doc_y = doc_b["x"], doc_b["y"]
+    doc_w = max(1, doc_b["width"])
+    doc_h = max(1, doc_b["height"])
+    has_doc_bounds = doc_b["width"] > 0 and doc_b["height"] > 0
+
+    conversations = extract_chat_conversations(chat_doc_element, walker=walker, max_items=40)
+    selected_conv = next((c for c in conversations if c.get("is_selected")), None)
+
+    editor_el: Any = None
+    send_btn: Any = None
+    header_name = ""
+    header_job = ""
+    gender = ""
+    closed = False
+    class_msg_nodes: list[Any] = []
+    right_lists: list[tuple[dict[str, int], Any]] = []
+    right_texts: list[tuple[dict[str, int], str]] = []
+
+    for desc in iter_raw_descendants(chat_doc_element, walker=walker, max_nodes=1800):
+        if _element_is_offscreen(desc):
+            continue
+        ct = _element_control_type(desc)
+        cls = _element_class_name(desc)
+        cls_tokens = set(cls.split())
+        nm = " ".join(_element_name(desc).split()).strip()
+        b = _element_bounds(desc)
+        has_b = b["width"] > 0 and b["height"] > 0
+        rel_x = ((b["x"] - doc_x) / doc_w) if (has_doc_bounds and has_b) else 0.55
+        rel_y = ((b["y"] - doc_y) / doc_h) if (has_doc_bounds and has_b) else 0.5
+
+        if ct == CT_EDIT:
+            if "boss-chat-editor-input" in cls_tokens:
+                editor_el = desc
+            elif editor_el is None and "搜索" not in nm and rel_x >= 0.28 and (not has_doc_bounds or rel_y >= 0.50):
+                editor_el = desc
+
+        if send_btn is None and ct in (CT_BUTTON, CT_GROUP):
+            if ct == CT_BUTTON and (nm in ("发送", "submit", "Send") or "submit" in cls_tokens or "btn-send" in cls_tokens):
+                send_btn = desc
+            elif ct == CT_GROUP and ("submit" in cls_tokens or "btn-send" in cls_tokens):
+                send_btn = desc
+
+        if not header_name and any(t in cls_tokens for t in ("name-box", "geek-name", "name-text")):
+            sub_txts = [
+                " ".join(_element_name(s).split()).strip()
+                for s in iter_raw_descendants(desc, walker=walker, max_nodes=12)
+                if _element_control_type(s) == CT_TEXT and _element_name(s).strip()
+            ]
+            header_name = "".join(sub_txts) or nm
+
+        if not header_job and any(t in cls_tokens for t in ("position-name", "source-job")):
+            sub_txts = [
+                " ".join(_element_name(s).split()).strip()
+                for s in iter_raw_descendants(desc, walker=walker, max_nodes=12)
+                if _element_control_type(s) == CT_TEXT and _element_name(s).strip()
+            ]
+            header_job = " ".join(sub_txts).strip() or nm
+
+        if "message-item" in cls_tokens or any(t in cls_tokens for t in ("item-friend", "item-myself", "item-system")):
+            class_msg_nodes.append(desc)
+
+        if ct == CT_LIST and rel_x >= 0.30:
+            right_lists.append((b, desc))
+
+        if ct == CT_TEXT and nm and rel_x >= 0.30:
+            if _CHAT_CLOSED_RE.match(nm):
+                closed = True
+            m_pos = _CHAT_POSITION_CARD_RE.fullmatch(nm)
+            if m_pos and not header_job:
+                header_job = m_pos.group(1).strip()
+            if nm in ("男", "男性", "性别：男"):
+                gender = "male"
+            elif nm in ("女", "女性", "性别：女"):
+                gender = "female"
+            right_texts.append((b, nm))
+
+    # Fallback send button search if button label is rendered inside a child Text node
+    if send_btn is None:
+        send_btn = _find_clickable_node_matching(
+            chat_doc_element,
+            lambda txt, _n: txt == "发送",
+            walker=walker,
+            control_types=(CT_BUTTON, CT_GROUP),
+        )
+
+    if selected_conv is not None:
+        if not header_name:
+            header_name = str(selected_conv.get("candidate_name") or "")
+        if not header_job:
+            header_job = str(selected_conv.get("job_title") or "")
+
+    # Geometric header fallback when CSS classes are stripped and sidebar was scrolled
+    if not header_name and right_texts:
+        top_texts = [
+            nm
+            for b, nm in right_texts
+            if (not has_doc_bounds or b["width"] == 0 or (b["y"] - doc_y) / doc_h <= 0.18)
+            and nm not in _CHAT_HEADER_CHROME
+            and nm not in _CHAT_FILTER_TABS
+            and nm not in _CHAT_DELIVERY_META
+            and not _CHAT_PURE_CLOCK_RE.fullmatch(nm)
+        ]
+        for cand_txt in top_texts:
+            if len(cand_txt) <= 16 and not any(k in cand_txt for k in ("沟通职位", "经验", "本科", "大专", "K", "k")):
+                header_name = cand_txt
+                break
+        if not header_job:
+            for idx_t, cand_txt in enumerate(top_texts):
+                if cand_txt in ("沟通职位", "沟通职位：") and idx_t + 1 < len(top_texts):
+                    header_job = top_texts[idx_t + 1]
+                    break
+
+    if editor_el is None and not closed:
+        return {
+            "ok": False,
+            "reason": "no_open_chat_dialog",
+            "message": "当前「消息」页未打开任何候选人聊天对话框，请先点击打开一个对话",
+        }
+
+    draft = _normalize_chat_editor_text(_read_chat_editor_raw(editor_el)) if _is_live_element(editor_el) else ""
+    editor_top = _element_bounds(editor_el)["y"] if _is_live_element(editor_el) else (doc_y + int(doc_h * 0.78))
+
+    # Extract ordered transcript messages (CSS-class-first, RawView list/geometry fallback)
+    messages: list[dict[str, Any]] = []
+    pane_left = doc_x + int(doc_w * 0.33) if has_doc_bounds else 0
+    pane_right = doc_x + doc_w if has_doc_bounds else 1000
+    pane_mid = (pane_left + pane_right) / 2.0
+
+    raw_msg_containers: list[Any] = list(class_msg_nodes)
+    if not raw_msg_containers and right_lists:
+        # Pick the right-pane transcript List sitting above the editor
+        best_list = None
+        best_count = 0
+        for lb, l_el in right_lists:
+            if has_doc_bounds and editor_top > 0 and lb["y"] >= editor_top:
+                continue
+            kids = [
+                c
+                for c in iter_raw_children(l_el, walker)
+                if _element_control_type(c) in (CT_LIST_ITEM, CT_GROUP, CT_TEXT)
+            ]
+            if len(kids) > best_count:
+                best_count = len(kids)
+                best_list = kids
+        if best_list:
+            raw_msg_containers = best_list
+
+    for idx_m, m_node in enumerate(raw_msg_containers):
+        if _element_is_offscreen(m_node):
+            continue
+        m_cls = set(_element_class_name(m_node).split())
+        child_classes: set[str] = set()
+        for ch in iter_raw_children(m_node, walker):
+            child_classes.update(_element_class_name(ch).split())
+        all_cls = m_cls | child_classes
+
+        sub_texts: list[str] = []
+        has_delivery_tag = False
+        text_bounds_xs: list[float] = []
+        for sub in iter_raw_descendants(m_node, walker=walker, max_nodes=60):
+            if _element_is_offscreen(sub):
+                continue
+            if _element_control_type(sub) == CT_TEXT:
+                val = " ".join(_element_name(sub).split()).strip()
+                if not val:
+                    continue
+                if val in _CHAT_DELIVERY_META:
+                    has_delivery_tag = True
+                    continue
+                if _CHAT_PURE_CLOCK_RE.fullmatch(val):
+                    continue
+                m_pos = _CHAT_POSITION_CARD_RE.fullmatch(val)
+                if m_pos:
+                    if not header_job:
+                        header_job = m_pos.group(1).strip()
+                    continue
+                sub_texts.append(val)
+                sb = _element_bounds(sub)
+                if sb["width"] > 0:
+                    text_bounds_xs.append(sb["x"] + sb["width"] / 2.0)
+
+        if not sub_texts:
+            own_t = " ".join(_element_name(m_node).split()).strip()
+            if own_t and own_t not in _CHAT_DELIVERY_META and not _CHAT_PURE_CLOCK_RE.fullmatch(own_t):
+                sub_texts = [own_t]
+                mb = _element_bounds(m_node)
+                if mb["width"] > 0:
+                    text_bounds_xs.append(mb["x"] + mb["width"] / 2.0)
+        body = "\n".join(sub_texts).strip()
+        if not body:
+            continue
+
+        # Determine role: system vs candidate vs recruiter
+        if "item-system" in all_cls or "message-card-wrap" in all_cls or any(
+            mk in body for mk in _CHAT_SYSTEM_NOTICE_MARKERS
+        ):
+            role = "system"
+        elif "item-friend" in all_cls or ("figure" in child_classes and "item-myself" not in all_cls):
+            role = "candidate"
+        elif "item-myself" in all_cls or has_delivery_tag:
+            role = "recruiter"
+        elif has_doc_bounds and text_bounds_xs:
+            avg_center_x = sum(text_bounds_xs) / len(text_bounds_xs)
+            role = "recruiter" if avg_center_x > pane_mid + 20 else "candidate"
+        else:
+            role = "candidate"
+
+        if role == "system":
+            continue
+
+        aid = _element_automation_id(m_node)
+        msg_id = f"aid:{aid}" if aid else f"msg-{idx_m}-{hashlib.sha256(f'{role}:{body}'.encode('utf-8')).hexdigest()[:12]}"
+        messages.append(
+            {
+                "id": msg_id,
+                "role": role,
+                "text": body,
+                "kind": "text",
+            }
+        )
+
+    candidate_name = header_name or "当前候选人"
+    job_title = header_job or ""
+    conv_id = _make_chat_conversation_id(candidate_name, job_title)
+    return {
+        "ok": True,
+        "reason": "ok",
+        "conversation_id": conv_id,
+        "candidate_name": candidate_name,
+        "candidate_gender": gender,
+        "job_title": job_title,
+        "closed": closed,
+        "draft": draft,
+        "messages": messages,
+        "editor_element": editor_el,
+        "send_button": send_btn,
+    }

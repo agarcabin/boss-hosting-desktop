@@ -21,6 +21,7 @@ import {
   RefreshCw,
   Square,
   XCircle,
+  Zap,
 } from 'lucide-react';
 import type {
   BossPublishedJob,
@@ -69,6 +70,7 @@ interface HostingTabProps {
   onRefreshPermissions?: () => Promise<PlatformStatusResult>;
   onMappingConfirmed: (mapping: DailyMappingResult) => void;
   onOpenAuthGate: () => void;
+  onClearStaleAlert?: () => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
@@ -96,9 +98,13 @@ export function HostingTab({
   onRefreshPermissions,
   onMappingConfirmed,
   onOpenAuthGate,
+  onClearStaleAlert,
   onNotify,
 }: HostingTabProps): React.JSX.Element {
   const [targetCount, setTargetCount] = useState<number>(runStatus.target_count || 25);
+  const [autoReplyEnabled, setAutoReplyEnabled] = useState<boolean>(
+    platformStatus.active_mapping?.reply_enabled !== false,
+  );
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [selfCheck, setSelfCheck] = useState<SelfCheckResult | null>(null);
   const [offlineFallbackOpen, setOfflineFallbackOpen] = useState<boolean>(false);
@@ -185,6 +191,11 @@ export function HostingTab({
       (platformStatus.is_guest || platformStatus.user?.role === 'guest'),
   );
   const activeMapping = platformStatus.active_mapping;
+  useEffect(() => {
+    if (activeMapping && typeof activeMapping.reply_enabled === 'boolean') {
+      setAutoReplyEnabled(activeMapping.reply_enabled);
+    }
+  }, [activeMapping?.job_id, activeMapping?.reply_enabled]);
   const activeWordbook =
     runStatus.active_wordbook ??
     platformStatus.active_wordbook ??
@@ -435,41 +446,47 @@ export function HostingTab({
     }
   };
 
-  const handleStart = async () => {
+  const resolveEffectiveJobId = (allowActiveFallback = false): string | null => {
     if (isGuestOnline) {
       onNotify(
         '当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限',
         'warn',
       );
-      return;
+      return null;
     }
-
-    let jobId = '';
     if (isPlatformOnline) {
       const targetCloudJobId = activeMapping?.job_id ?? null;
       if (targetCloudJobId !== null) {
-        jobId = `cloud:${targetCloudJobId}`;
-      } else {
-        onNotify(
-          '请先在上方「BOSS 岗位 ⇄ 云端映射库」中为 BOSS 岗位选择云端企业与统一岗位',
-          'warn',
-        );
-        return;
+        return `cloud:${targetCloudJobId}`;
       }
-    } else if (isOfflineMode) {
-      jobId = selectedJobId || jobs[0]?.id || '';
+      if (allowActiveFallback && runStatus.active_job_id) {
+        return runStatus.active_job_id;
+      }
+      onNotify(
+        '请先在上方「BOSS 岗位 ⇄ 云端映射库」中为 BOSS 岗位选择云端企业与统一岗位',
+        'warn',
+      );
+      return null;
+    }
+    if (isOfflineMode) {
+      const jobId = selectedJobId || jobs[0]?.id || (allowActiveFallback ? runStatus.active_job_id || '' : '');
       if (!jobId) {
         onNotify(
           '当前为本机离线模式，请先在下方折叠的「本机离线岗位目录」中准备本地岗位，或登录云端平台同步岗位',
           'warn',
         );
-        return;
+        return null;
       }
-    } else {
-      onNotify('请先登录云端平台同步企业、岗位与实时词库后再开始托管', 'warn');
-      onOpenAuthGate();
-      return;
+      return jobId;
     }
+    onNotify('请先登录云端平台同步企业、岗位与实时词库后再开始托管', 'warn');
+    onOpenAuthGate();
+    return null;
+  };
+
+  const handleStart = async () => {
+    const jobId = resolveEffectiveJobId(false);
+    if (!jobId) return;
 
     setBusyAction('start');
     try {
@@ -478,7 +495,9 @@ export function HostingTab({
         onNotify(`检测到旧版进程冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
         return;
       }
-      const next = await ipc.runStart(jobId, Math.max(1, targetCount));
+      const next = await ipc.runStart(jobId, Math.max(1, targetCount), {
+        auto_reply_enabled: autoReplyEnabled,
+      });
       onRunStatusChange(
         normalizeRunStatus(
           next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
@@ -487,8 +506,47 @@ export function HostingTab({
       );
       onNotify(
         next.active_wordbook
-          ? `托管任务已启动（已加载${next.active_wordbook.display_label}）`
+          ? `托管任务已启动（已加载${next.active_wordbook.display_label}${autoReplyEnabled ? ' · 已联动自动回复' : ''}）`
           : '托管任务已启动',
+        'info',
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleForceStartFromCurrentResume = async () => {
+    const jobId = resolveEffectiveJobId(true);
+    if (!jobId) return;
+
+    setBusyAction('force_start');
+    try {
+      const conflicts = await ipc.checkLegacyConflicts();
+      if (conflicts.length > 0) {
+        onNotify(`检测到旧版进程冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
+        return;
+      }
+      const next = await ipc.runForceStartFromCurrentResume({
+        job_id: jobId,
+        target_count: Math.max(1, targetCount),
+        auto_reply_enabled: autoReplyEnabled,
+      });
+      const normalized = normalizeRunStatus(
+        next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+        runStatus,
+      );
+      onRunStatusChange(normalized);
+      if (!normalized.active_alert && onClearStaleAlert) {
+        onClearStaleAlert();
+      }
+      const clearedHint =
+        Array.isArray(next.cleared_anomalies) && next.cleared_anomalies.length > 0
+          ? `（已清理残留异常：${next.cleared_anomalies.join(', ')}）`
+          : '';
+      onNotify(
+        `已强制从当前候选人简历开始评估打招呼并顺着往下一位推进${clearedHint}`,
         'info',
       );
     } catch (err) {
@@ -915,6 +973,19 @@ export function HostingTab({
           </div>
         </div>
 
+        <div className="auto-reply-toggle-row">
+          <label className="auto-reply-toggle-label">
+            <input
+              type="checkbox"
+              checked={autoReplyEnabled}
+              disabled={isRunning}
+              onChange={(e) => setAutoReplyEnabled(e.target.checked)}
+            />
+            <span>同步启用自动回复（检测到未读消息及时穿插回复）</span>
+          </label>
+          <span className="badge badge--neutral">{autoReplyEnabled ? '联动开启' : '仅打招呼'}</span>
+        </div>
+
         <div className="control-grid">
           {!isRunning && !isPaused ? (
             <button
@@ -963,6 +1034,19 @@ export function HostingTab({
           >
             <Monitor size={13} />
             {isOnSecondaryDisplay ? '拉回主屏' : '切到副屏'}
+          </button>
+        </div>
+
+        <div className="force-action-row">
+          <button
+            type="button"
+            className="btn btn-sm full-width btn-force-outline"
+            disabled={isRunning || busyAction !== null || isGuestOnline}
+            title="清理残留异常告警，不重置回推荐页顶部第 1 张，直接从当前已打开的候选人简历（或当前浏览位置）开始评估打招呼并顺着往下一位推进"
+            onClick={() => void handleForceStartFromCurrentResume()}
+          >
+            <Zap size={13} />
+            {busyAction === 'force_start' ? '正在定位当前简历...' : '强制从当前开始打招呼'}
           </button>
         </div>
 

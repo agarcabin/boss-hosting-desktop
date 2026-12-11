@@ -905,7 +905,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
-  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.4';
+  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.5';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -1136,6 +1136,7 @@ export function App(): React.JSX.Element {
             onRefreshPermissions={handleRefreshPlatformPermissions}
             onMappingConfirmed={handleMappingConfirmed}
             onOpenAuthGate={() => setShowAuthGateOverride(true)}
+            onClearStaleAlert={() => setActiveAlert(null)}
             onNotify={notify}
           />
         )}
@@ -1164,8 +1165,15 @@ export function App(): React.JSX.Element {
           <ReplyTab
             mappings={mappings}
             jobs={jobs}
+            logs={logs}
             replyQueue={replyQueue}
             takeovers={takeovers}
+            isGuestOnline={Boolean(
+              platformStatus.authenticated &&
+                !platformStatus.offline_mode &&
+                (platformStatus.is_guest || platformStatus.user?.role === 'guest'),
+            )}
+            onClearStaleAlert={() => setActiveAlert(null)}
             onMappingsChange={setMappings}
             onNotify={notify}
           />

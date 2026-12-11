@@ -10,6 +10,7 @@ import json
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 CN_TZ = timezone(timedelta(hours=8))
 LOCAL_EXCEL_DEDUP_ENABLED = False
@@ -17,12 +18,8 @@ LOCAL_EXCEL_DEDUP_ENABLED = False
 COWORKER_TAB_TITLES: frozenset[str] = frozenset({
     "同事沟通进度",
     "同事沟通记录",
-    "我的沟通进度",
-    "沟通进度",
-    "沟通记录",
     "同事沟通",
     "同事联系记录",
-    "协作",
 })
 
 COWORKER_EMPTY_PHRASES: tuple[str, ...] = (
@@ -43,6 +40,7 @@ COWORKER_EMPTY_PHRASES: tuple[str, ...] = (
 
 _NON_RECORD_HINTS: tuple[str, ...] = (
     "牛人分析器",
+    "我的沟通进度",
     "沟通boss",
     "求职意愿",
     "偏好地点",
@@ -51,31 +49,36 @@ _NON_RECORD_HINTS: tuple[str, ...] = (
     "查看全部",
     "暂未沟通",
     "未沟通过",
+    "活跃",
+    "在线",
+    "回复率",
+    "平均回复",
 )
 
 _RECORD_ACTION_RE = re.compile(
-    r"(?:向\s*(?:Ta|ta|TA|他|她)\s*发起沟通|发起沟通|已向\s*(?:Ta|ta|TA|他|她)\s*打招呼|联系了\s*(?:Ta|ta|TA|他|她)|与\s*(?:Ta|ta|TA|他|她)\s*沟通)",
+    r"(?:向\s*(?:Ta|ta|TA|他|她)\s*发起沟通|发起了?沟通|已向\s*(?:Ta|ta|TA|他|她)\s*打招呼|联系了\s*(?:Ta|ta|TA|他|她)|与\s*(?:Ta|ta|TA|他|她)\s*沟通|(?<!未)沟通过)",
     re.I,
 )
 
+_UNICODE_SPACE_RE = re.compile(r"[\u00a0\u1680\u2000-\u200b\u202f\u205f\u3000]+")
 _OCR_CJK_GAP_RE = re.compile(r"(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])")
 _OCR_CJK_NUM_GAP_RE = re.compile(r"(?<=[\u4e00-\u9fff])[ \t]+(?=\d)|(?<=\d)[ \t]+(?=[\u4e00-\u9fff])")
 _OCR_SPACED_YEAR_RE = re.compile(r"(?<!\d)(\d)[ \t]+(\d)[ \t]+(\d)[ \t]+(\d)(?=[ \t]*[-/.年])")
 _OCR_SPACED_TIME_RE = re.compile(
     r"(?<!\d)(\d)[ \t]*(\d)?[ \t]*:[ \t]*(\d)[ \t]*(\d)(?:[ \t]*:[ \t]*(\d)[ \t]*(\d))?(?!\d)"
 )
-_OCR_SPACED_2DIG_RE = re.compile(r"(?<=[-/.年月])[ \t]*(\d)[ \t]+(\d)(?!\d)")
+_OCR_SPACED_2DIG_RE = re.compile(r"(?<=[-/.年月])[ \t]*(\d)[ \t]+(\d)(?!\d|:)")
 _OCR_PUNCT_GAP_RE = re.compile(r"(?<=\d)[ \t]+([-/.])|([-/.])[ \t]+(?=\d)")
 _OCR_REL_2DIG_RE = re.compile(r"(?<!\d)(\d)[ \t]+(\d)(?=(?:分钟|小时|天|周|个月|月)前)")
 
+# Strict priority order:
+# 1. Full YYYY-MM-DD HH:MM(:SS) (including '.', '/', '年/月/日', multiline/whitespace)
+# 2. Full YYYY-MM-DD (date-only with 4-digit year)
+# 3. MM月DD日 [HH:MM] / MM-DD [HH:MM]
+# 4. 今天/昨天/前天 [HH:MM] and 刚刚 / N分钟|小时|天|周|个月前 (excluding 活跃/在线 activity tags)
+# 5. Standalone pure HH:MM(:SS) ONLY when no date prefix exists
 _FLEX_EXACT_DT_RE = re.compile(
-    r"(?<!\d)(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?!\d)"
-)
-_FLEX_DAY_WORD_RE = re.compile(
-    r"(今天|昨天|前天)(?:\s*(\d{1,2}):(\d{2})(?::(\d{2}))?)?"
-)
-_FLEX_RELATIVE_RE = re.compile(
-    r"刚刚|(?<!\d)(\d{1,4})\s*(分钟|小时|天|周|个月|月)前"
+    r"(?<!\d)(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:[T\s]+)(\d{1,2}):(\d{2})(?::(\d{2}))?(?!\d)"
 )
 _FLEX_DATE_ONLY_RE = re.compile(
     r"(?<!\d)(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)"
@@ -86,11 +89,21 @@ _FLEX_CN_MD_RE = re.compile(
 _FLEX_NUM_MD_RE = re.compile(
     r"(?<!\d)(?<!\d[-/.])(\d{1,2})[-/.](\d{1,2})(?![-/.]\d)(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?(?![\dkKwW万千百十岁年%％元薪天人])"
 )
+_FLEX_DAY_WORD_RE = re.compile(
+    r"(今天|昨天|前天)(?:\s*(\d{1,2}):(\d{2})(?::(\d{2}))?)?(?!\s*(?:活跃|在线))"
+)
+_FLEX_RELATIVE_RE = re.compile(
+    r"(?:刚刚|(?<!\d)(\d{1,4})\s*(分钟|小时|天|周|个月|月)前)(?!\s*(?:活跃|在线|内活跃))"
+)
+_FLEX_TIME_ONLY_RE = re.compile(
+    r"(?<!\d)(?<![-/.年月\d:])([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?!\d|:)"
+)
+_DANGLING_DATE_PREFIX_RE = re.compile(r"\d{1,4}[-/.年]\d{1,2}(?:[-/.月][^\s]{0,6})?\s*$")
 
 
 def normalize_time_text(raw: str) -> str:
     """Collapse spurious WinRT OCR spacing in Chinese/numeric coworker timestamps without merging date+time."""
-    s = str(raw or "").strip()
+    s = _UNICODE_SPACE_RE.sub(" ", str(raw or "")).strip()
     if not s:
         return ""
     s = _OCR_CJK_GAP_RE.sub("", s)
@@ -138,7 +151,11 @@ def is_coworker_chrome_or_non_record(raw: str) -> bool:
     low = norm.lower()
     if any(hint in low for hint in _NON_RECORD_HINTS):
         return True
-    if ("同事" in norm or "我的" in norm) and "沟通进度" in norm and not _RECORD_ACTION_RE.search(norm):
+    if ("同事" in norm or "我的" in norm or "协作" in norm) and (
+        "沟通进度" in norm or "沟通记录" in norm or norm in ("协作", "沟通进度", "沟通记录")
+    ) and not _RECORD_ACTION_RE.search(norm):
+        return True
+    if norm in ("我的沟通进度", "沟通进度", "沟通记录", "协作", "协作进度"):
         return True
     return False
 
@@ -154,15 +171,16 @@ def is_coworker_record_marker(raw: str) -> bool:
 def has_coworker_timestamp_candidate(raw: str) -> bool:
     """Quick predicate used by UIA sidebar extractor so standalone timestamp nodes are never dropped."""
     norm = normalize_time_text(raw)
-    if not norm:
+    if not norm or is_coworker_chrome_or_non_record(norm):
         return False
     return bool(
         _FLEX_EXACT_DT_RE.search(norm)
-        or _FLEX_DAY_WORD_RE.search(norm)
-        or _FLEX_RELATIVE_RE.search(norm)
         or _FLEX_DATE_ONLY_RE.search(norm)
         or _FLEX_CN_MD_RE.search(norm)
         or _FLEX_NUM_MD_RE.search(norm)
+        or _FLEX_DAY_WORD_RE.search(norm)
+        or _FLEX_RELATIVE_RE.search(norm)
+        or _FLEX_TIME_ONLY_RE.search(norm)
     )
 
 
@@ -190,7 +208,7 @@ def extract_greeting_timestamps(raw: str, *, reference_time: datetime) -> list[d
             parsed = handler(match)
             if parsed is not None:
                 results.append(parsed)
-                return " "
+                return " | "
             return match.group(0)
 
         remaining = pattern.sub(_repl, remaining)
@@ -198,6 +216,8 @@ def extract_greeting_timestamps(raw: str, *, reference_time: datetime) -> list[d
     def _handle_exact_dt(m: re.Match[str]) -> datetime | None:
         try:
             y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if not (2000 <= y <= 2100):
+                return None
             hh, mm, ss = int(m.group(4)), int(m.group(5)), int(m.group(6) or 0)
             return datetime(y, mo, d, hh, mm, ss, tzinfo=CN_TZ)
         except ValueError:
@@ -218,7 +238,7 @@ def extract_greeting_timestamps(raw: str, *, reference_time: datetime) -> list[d
         return min(now_cn, base_day.replace(hour=23, minute=59, second=59))
 
     def _handle_relative(m: re.Match[str]) -> datetime | None:
-        if m.group(0) == "刚刚":
+        if m.group(0).startswith("刚刚"):
             return now_cn
         qty = int(m.group(1))
         unit = m.group(2)
@@ -260,12 +280,31 @@ def extract_greeting_timestamps(raw: str, *, reference_time: datetime) -> list[d
         except ValueError:
             return None
 
+    def _handle_time_only(m: re.Match[str]) -> datetime | None:
+        # Never extract standalone HH:MM when immediately preceded by an unconsumed date prefix
+        prefix = remaining[: m.start()]
+        if _DANGLING_DATE_PREFIX_RE.search(prefix):
+            return None
+        try:
+            hh = int(m.group(1))
+            mm = int(m.group(2))
+            ss = int(m.group(3) or 0)
+            base_day = now_cn.replace(hour=0, minute=0, second=0, microsecond=0)
+            cand = base_day.replace(hour=hh, minute=mm, second=ss)
+            if cand > now_cn + timedelta(minutes=5):
+                cand -= timedelta(days=1)
+            return min(now_cn, cand)
+        except ValueError:
+            return None
+
+    # Strict descending specificity: YYYY-MM-DD HH:MM -> YYYY-MM-DD -> MM-DD -> relative/day-word -> pure HH:MM
     _consume(_FLEX_EXACT_DT_RE, _handle_exact_dt)
-    _consume(_FLEX_DAY_WORD_RE, _handle_day_word)
-    _consume(_FLEX_RELATIVE_RE, _handle_relative)
     _consume(_FLEX_DATE_ONLY_RE, _handle_date_only)
     _consume(_FLEX_CN_MD_RE, _handle_month_day)
     _consume(_FLEX_NUM_MD_RE, _handle_month_day)
+    _consume(_FLEX_DAY_WORD_RE, _handle_day_word)
+    _consume(_FLEX_RELATIVE_RE, _handle_relative)
+    _consume(_FLEX_TIME_ONLY_RE, _handle_time_only)
     return results
 
 
@@ -300,6 +339,34 @@ def date_interval(value, observed):
     return None
 
 
+def format_coworker_contact_summary(
+    stamp: datetime,
+    *,
+    at: datetime,
+    threshold_days: float = 7,
+    skipped: bool,
+) -> dict[str, Any]:
+    """Build human-readable Chinese date/days-ago explanation for coworker dedup decisions."""
+    now_cn = at.astimezone(CN_TZ)
+    stamp_cn = stamp.astimezone(CN_TZ)
+    if stamp_cn.hour == 23 and stamp_cn.minute == 59 and stamp_cn.second == 59:
+        display_time = stamp_cn.strftime("%Y-%m-%d")
+    else:
+        display_time = stamp_cn.strftime("%Y-%m-%d %H:%M")
+    days_ago = max(0, (now_cn.date() - stamp_cn.date()).days)
+    thresh_label = f"{threshold_days:g}"
+    if skipped:
+        summary_zh = f"同事 {display_time}（{days_ago} 天前）已沟通，{thresh_label} 天内自动跳过"
+    else:
+        summary_zh = f"同事上次沟通于 {display_time}（{days_ago} 天前，超过 {thresh_label} 天放行）"
+    return {
+        "display_time": display_time,
+        "days_ago": days_ago,
+        "threshold_label": thresh_label,
+        "summary_zh": summary_zh,
+    }
+
+
 def evaluate(observation: dict | None, at: datetime | None = None, threshold_days=7) -> dict:
     at = at or datetime.now(timezone.utc)
     if at.tzinfo is None:
@@ -326,19 +393,53 @@ def evaluate(observation: dict | None, at: datetime | None = None, threshold_day
     if records is None:records=[observation.get('first_greeting_at')]
     if not isinstance(records,list) or not records:return dict(result,reason='coworker_times_unreadable')
     error=None
+    valid_stamps: list[datetime] = []
     for record in records:
         value=record.get('greeting_at') if isinstance(record,dict) else record
         try:stamp=parse_greeting_time(str(value or ''))
         except (TypeError,ValueError):
             error='coworker_time_unreadable';continue
-        if stamp>at:
+        if stamp > at + timedelta(minutes=5):
             error='coworker_time_in_future';continue
+        if stamp > at:
+            stamp = at
+        valid_stamps.append(stamp)
         if stamp>=at-timedelta(days=threshold_days):
-            return dict(result,action='skip',skip=True,may_continue=False,
-                        matched_greeting_at=stamp.isoformat(),reason=f'coworker_within_or_exactly_{threshold_days:g}_days')
+            summary_info = format_coworker_contact_summary(
+                stamp, at=at, threshold_days=threshold_days, skipped=True
+            )
+            return dict(
+                result,
+                action='skip',
+                skip=True,
+                may_continue=False,
+                matched_greeting_at=stamp.isoformat(),
+                matched_display=summary_info["display_time"],
+                matched_days_ago=summary_info["days_ago"],
+                reason_zh=summary_info["summary_zh"],
+                reason=f'coworker_within_or_exactly_{threshold_days:g}_days',
+            )
     if error:return dict(result,reason=error)
     if not result['records_complete']:return dict(result,reason='coworker_history_incomplete_requires_fresh_lookup')
-    return dict(result,action='continue',may_continue=True,reason=f'all_coworker_contacts_older_than_{threshold_days:g}_days')
+    extra_old: dict[str, Any] = {}
+    if valid_stamps:
+        latest_stamp = max(valid_stamps)
+        summary_info = format_coworker_contact_summary(
+            latest_stamp, at=at, threshold_days=threshold_days, skipped=False
+        )
+        extra_old = {
+            "latest_greeting_at": latest_stamp.isoformat(),
+            "latest_display": summary_info["display_time"],
+            "latest_days_ago": summary_info["days_ago"],
+            "reason_zh": summary_info["summary_zh"],
+        }
+    return dict(
+        result,
+        action='continue',
+        may_continue=True,
+        reason=f'all_coworker_contacts_older_than_{threshold_days:g}_days',
+        **extra_old,
+    )
 
 
 def disabled(rules):

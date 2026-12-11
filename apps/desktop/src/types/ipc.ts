@@ -334,12 +334,53 @@ export interface SentReplyRecordItem {
   knowledge_track: string;
 }
 
+export type ReplyHostingPhase = 'idle' | 'running' | 'paused' | 'combined';
+
+export interface ReplyHostingStats {
+  scanned_rounds: number;
+  unread_detected: number;
+  replied: number;
+  fallback_replied: number;
+  handoffs: number;
+  skipped: number;
+}
+
+export interface ReplyHostingStatus {
+  ok: boolean;
+  state: ReplyHostingPhase;
+  standalone_state?: 'idle' | 'running' | 'paused';
+  combined_active?: boolean;
+  poll_interval_sec?: number;
+  last_scan_at?: string;
+  last_activity?: string;
+  active_candidate_label?: string | null;
+  stats: ReplyHostingStats;
+  message?: string;
+}
+
+export interface ForceCurrentDialogReplyResult {
+  ok: boolean;
+  preview_only?: boolean;
+  action: 'replied' | 'preview' | 'manual' | 'skipped' | 'frozen' | 'error' | string;
+  reason?: string;
+  candidate_alias?: string;
+  job_title?: string;
+  question_summary?: string;
+  reply_text?: string;
+  segments?: string[];
+  needs_verification?: boolean;
+  cleared_anomalies?: string[];
+  active_alert?: ActiveAlert | null;
+  message: string;
+}
+
 export interface ReplyRecordsResult {
   ok: boolean;
   sent_records: SentReplyRecordItem[];
   takeovers: TakeoverItem[];
   quiet_queue: Array<Record<string, unknown>>;
   rag_channel: string;
+  reply_status?: ReplyHostingStatus;
 }
 
 export interface HudStateEvent {
@@ -376,6 +417,8 @@ export interface RunStatusResult {
   pause_reason?: string | null;
   active_alert?: ActiveAlert | null;
   started_at?: string | null;
+  start_mode?: 'normal' | 'force_current_resume';
+  cleared_anomalies?: string[];
   recent_outcomes?: GreetingRecordItem[];
   stats: TodayStats;
 }
@@ -392,6 +435,9 @@ export interface ReplyQueueEvent {
   silence_remaining_sec: number;
   silence_total_sec: number;
   active_candidate_label: string | null;
+  state?: ReplyHostingPhase;
+  stats?: ReplyHostingStats;
+  last_activity?: string;
 }
 
 export interface TakeoverItem {

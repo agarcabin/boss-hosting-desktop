@@ -26,6 +26,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import threading
@@ -48,6 +49,7 @@ from adapters.boss_electron import (  # noqa: E402
 )
 import anomaly_monitor as anomaly_mod  # noqa: E402
 import config_provider  # noqa: E402
+import electron_auto_reply  # noqa: E402
 import electron_greeting_loop  # noqa: E402
 import error_reporter as error_reporter_mod  # noqa: E402
 from hosting_sidecar import protocol  # noqa: E402
@@ -129,6 +131,7 @@ class SidecarServer:
         self._loop_stop_timeout_seconds = max(0.2, float(loop_stop_timeout_seconds))
 
         self._lock = threading.RLock()
+        self._boss_ui_lock = threading.RLock()
         self._logs: deque[dict[str, Any]] = deque(maxlen=max(50, int(max_log_entries)))
         self._log_seq = 0
         self._connections: set[protocol.RpcConnection] = set()
@@ -209,6 +212,23 @@ class SidecarServer:
                 on_clear=self._on_anomaly_cleared,
             )
 
+        self.auto_reply_controller = electron_auto_reply.ElectronAutoReplyController(
+            boss_adapter=self.boss,
+            anomaly_monitor=self.anomaly_monitor,
+            platform_client=self.platform_client,
+            config_provider=self.provider,
+            reply_db_path=self.reply_db_path,
+            reply_prefs_root=self.reply_prefs_root,
+            ui_lock=self._boss_ui_lock,
+            on_log=lambda lvl, msg: self.log(
+                lvl,
+                "auto_reply",
+                msg if str(msg).startswith("[auto_reply]") else f"[auto_reply] {msg}",
+            ),
+            on_event=self.emit_event,
+            on_health_alert=self.emit_health_alert,
+        )
+
         self._methods: dict[str, Callable[[dict[str, Any]], Any]] = {
             "system.health": self._rpc_system_health,
             "system.wake_boss": self._rpc_system_wake_boss,
@@ -233,11 +253,18 @@ class SidecarServer:
             "jobs.update_switches": self._rpc_jobs_update_switches,
             "run.status": self._rpc_run_status,
             "run.start": self._rpc_run_start,
+            "run.force_start_from_current_resume": self._rpc_run_force_start_from_current_resume,
             "run.pause": self._rpc_run_pause,
             "run.resume": self._rpc_run_resume,
             "run.stop": self._rpc_run_stop,
             "run.switch_display": self._rpc_run_switch_display,
             "run.greeting_records": self._rpc_run_greeting_records,
+            "reply.status": self._rpc_reply_status,
+            "reply.start": self._rpc_reply_start,
+            "reply.pause": self._rpc_reply_pause,
+            "reply.resume": self._rpc_reply_resume,
+            "reply.stop": self._rpc_reply_stop,
+            "reply.force_current_dialog": self._rpc_reply_force_current_dialog,
             "reply.mappings.get": self._rpc_reply_mappings_get,
             "reply.mappings.save": self._rpc_reply_mappings_save,
             "reply.takeovers.list": self._rpc_reply_takeovers_list,
@@ -374,7 +401,9 @@ class SidecarServer:
             loop = self._active_loop
             thread = self._loop_thread
 
-        # Step 1: Stop active loop and anomaly monitor cleanly
+        # Step 1: Stop active reply controller, greeting loop, and anomaly monitor cleanly
+        with contextlib.suppress(Exception):
+            self.auto_reply_controller.stop_standalone(join_timeout=1.5)
         if run_id and (loop is not None or (thread is not None and thread.is_alive())):
             try:
                 self._stop_active_loop(
@@ -610,6 +639,10 @@ class SidecarServer:
             run_id = self._active_run_id
             loop_thread = self._loop_thread
             loop_alive = bool(loop_thread is not None and loop_thread.is_alive())
+        if getattr(self, "auto_reply_controller", None) is not None:
+            with contextlib.suppress(Exception):
+                if self.auto_reply_controller.status().get("standalone_state") == "running":
+                    return True
         if not run_id:
             return False
         if loop_alive:
@@ -2304,11 +2337,16 @@ class SidecarServer:
             cached_stats = dict(self._active_loop_stats) if (self._active_run_id == run_id and self._active_loop_stats) else None
             cached_step = self._active_step if self._active_run_id == run_id else None
         effective_override = stats_override or cached_stats
+        replied = 0
+        if getattr(self, "auto_reply_controller", None) is not None:
+            with contextlib.suppress(Exception):
+                replied = int((self.auto_reply_controller.status().get("stats") or {}).get("replied") or 0)
         if isinstance(effective_override, dict):
             sent = max(sent, int(effective_override.get("sent") or effective_override.get("greeted") or 0))
             viewed = max(viewed, int(effective_override.get("viewed") or effective_override.get("judged") or 0))
             skipped = max(skipped, int(effective_override.get("skipped") or 0))
             review = max(review, int(effective_override.get("review") or effective_override.get("takeover") or 0))
+            replied = max(replied, int(effective_override.get("replied") or 0))
 
         ui_phase = (
             "idle"
@@ -2349,7 +2387,7 @@ class SidecarServer:
                 "judged": viewed,
                 "viewed": viewed,
                 "greeted": sent,
-                "replied": 0,
+                "replied": replied,
                 "takeover": review,
                 "sent": sent,
                 "skipped": skipped,
@@ -2411,6 +2449,7 @@ class SidecarServer:
                 "sent": int(raw_stats.get("sent") or raw_stats.get("greeted") or 0),
                 "skipped": int(raw_stats.get("skipped") or 0),
                 "review": int(raw_stats.get("review") or raw_stats.get("takeover") or 0),
+                "replied": int(raw_stats.get("replied") or 0),
             }
             with self._lock:
                 if self._active_run_id == run_id:
@@ -2492,6 +2531,15 @@ class SidecarServer:
                 accepts_reporter = factory is electron_greeting_loop.ElectronGreetingLoop
             if accepts_reporter:
                 kwargs["platform_reporter"] = reporter
+        try:
+            sig_ar = inspect.signature(factory)
+            accepts_auto_reply = "auto_reply_handler" in sig_ar.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_ar.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_auto_reply = factory is electron_greeting_loop.ElectronGreetingLoop
+        if accepts_auto_reply:
+            kwargs["auto_reply_handler"] = lambda trig: self.auto_reply_controller.process_unread_round(trigger=trig)
         return factory(**kwargs)
 
     def _start_loop_thread(
@@ -2542,6 +2590,7 @@ class SidecarServer:
                             "sent": int(stats_dict.get("sent") or stats_dict.get("greeted") or 0),
                             "skipped": int(stats_dict.get("skipped") or 0),
                             "review": int(stats_dict.get("review") or stats_dict.get("takeover") or 0),
+                            "replied": int(stats_dict.get("replied") or 0),
                         }
 
             if stopping_externally:
@@ -2750,6 +2799,31 @@ class SidecarServer:
         with contextlib.closing(self._open_ledger()) as db:
             return self._run_summary(db, str(run_id))
 
+    def _is_combined_reply_active(self) -> bool:
+        with self._lock:
+            cfg = self._active_loop_config
+            thread = self._loop_thread
+            return bool(cfg is not None and cfg.auto_reply_enabled and thread is not None and thread.is_alive())
+
+    def _default_auto_reply_enabled(self, params: dict[str, Any]) -> bool:
+        if "auto_reply_enabled" in params and params["auto_reply_enabled"] is not None:
+            return bool(params["auto_reply_enabled"])
+        active_map = self.platform_client.active_mapping or {}
+        if active_map:
+            return bool(active_map.get("reply_enabled", True))
+        for m_item in self.platform_client.daily_mappings_list():
+            if isinstance(m_item, dict) and m_item.get("reply_enabled", True):
+                return True
+        return False
+
+    def _rpc_run_force_start_from_current_resume(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Clear stale anomalies/paused latches (preserving live CAPTCHA freeze) and start greeting from current open resume."""
+        merged = dict(params or {})
+        merged["start_mode"] = "force_current_resume"
+        merged["clear_anomalies"] = True
+        merged.setdefault("replace_paused", True)
+        return self._rpc_run_start(merged)
+
     def _rpc_run_start(self, params: dict[str, Any]) -> dict[str, Any]:
         # Hard gate: guest accounts on the unified platform are strictly view-only and cannot start hosting.
         if (
@@ -2763,7 +2837,62 @@ class SidecarServer:
                 {"message": platform_mod.GUEST_BLOCKED_MESSAGE},
             )
 
+        start_mode = str(params.get("start_mode") or "normal").strip() or "normal"
+        if start_mode not in ("normal", "force_current_resume"):
+            start_mode = "normal"
+        clear_anomalies = bool(params.get("clear_anomalies", start_mode == "force_current_resume"))
+        replace_paused = bool(params.get("replace_paused", start_mode == "force_current_resume"))
+
+        # When force-starting from current resume, cleanly stop any stale paused/frozen run first
+        if replace_paused:
+            stale_run_id: str | None = None
+            with self._lock:
+                cand_run_id = self._active_run_id
+            if cand_run_id:
+                should_stop_stale = False
+                try:
+                    with contextlib.closing(self._open_ledger()) as db:
+                        st = ledger.control_state(db, str(cand_run_id))
+                        if st in ("paused", "login_required", "stopped"):
+                            should_stop_stale = True
+                except Exception:
+                    should_stop_stale = not self.has_active_loop()
+                if should_stop_stale:
+                    stale_run_id = str(cand_run_id)
+            if stale_run_id:
+                self.log("info", "run", f"force_start_stopping_paused_run old_run_id={stale_run_id}")
+                self._stop_active_loop(stale_run_id, reason="replaced_by_force_current_resume")
+
+        cleared_anomalies: list[str] = []
+        if clear_anomalies:
+            clear_res = electron_auto_reply.clear_stale_anomalies_safely(
+                self.anomaly_monitor,
+                run_id=self._active_run_id,
+            )
+            cleared_anomalies = list(clear_res.get("cleared_codes") or [])
+            if cleared_anomalies:
+                self.log("info", "anomaly_monitor", f"cleared_stale_anomalies codes={cleared_anomalies}")
+                self.emit_event("event.health_alert", {"cleared": True, "cleared_codes": cleared_anomalies})
+            if not clear_res.get("ok"):
+                alert = clear_res.get("active_alert") or {}
+                code = str(alert.get("code") or "anomaly_active")
+                self.log("warning", "anomaly_monitor", f"force_start_blocked_by_live_anomaly code={code}")
+                raise protocol.ProtocolError(
+                    protocol.ANOMALY_ACTIVE,
+                    f"anomaly_still_active:{code}",
+                    {"active_alert": alert, "reason": "anomaly_still_active"},
+                )
+
         ref = params.get("job_id") or params.get("profile")
+        if not ref and start_mode == "force_current_resume":
+            ref = self._active_job_id
+            if not ref and self.platform_client.active_mapping and self.platform_client.active_mapping.get("job_id") is not None:
+                ref = f"cloud:{self.platform_client.active_mapping['job_id']}"
+            if not ref:
+                with contextlib.suppress(Exception):
+                    local_jobs = self.provider.list_jobs()
+                    if local_jobs:
+                        ref = local_jobs[0].get("project_id") or local_jobs[0].get("job_id")
         ref_str = str(ref).strip() if ref else ""
         cloud_ref_job_id: int | None = None
         if ref_str.startswith("cloud:"):
@@ -2890,12 +3019,19 @@ class SidecarServer:
                     self._active_job_id = str(job.get("project_id") or ref)
                     self._active_job_title = str(job.get("position") or job.get("display_name") or ref)
                     self._active_wordbook_info = wordbook_meta
-                    self._active_step = "托管运行中"
-                    self._active_loop_stats = {"viewed": 0, "sent": 0, "skipped": 0, "review": 0}
+                    self._active_step = (
+                        "强制从当前简历开始打招呼"
+                        if start_mode == "force_current_resume"
+                        else "托管运行中"
+                    )
+                    self._active_loop_stats = {"viewed": 0, "sent": 0, "skipped": 0, "review": 0, "replied": 0}
                 summary = self._run_summary(db, run_id)
+                summary["start_mode"] = start_mode
+                if cleared_anomalies:
+                    summary["cleared_anomalies"] = cleared_anomalies
 
             self.emit_event("event.run_state", summary)
-            self.log("info", "run", f"run_started run_id={run_id}")
+            self.log("info", "run", f"run_started run_id={run_id} start_mode={start_mode}")
 
             if self._should_run_loop:
                 boss_published_title = str(params.get("boss_published_title") or "").strip()
@@ -2911,6 +3047,11 @@ class SidecarServer:
                                 boss_published_title = str(m_item.get("boss_published_title") or "").strip()
                                 if boss_published_title:
                                     break
+                auto_reply_enabled = self._default_auto_reply_enabled(params)
+                if auto_reply_enabled:
+                    # Transition smoothly from standalone reply polling into greeting-interleaved combined reply
+                    with contextlib.suppress(Exception):
+                        self.auto_reply_controller.stop_standalone(join_timeout=1.0)
                 loop_config = electron_greeting_loop.LoopConfig(
                     profile_path=Path(job["profile"]),
                     target=target,
@@ -2921,6 +3062,8 @@ class SidecarServer:
                     run_id=run_id,
                     wait_on_pause=True,
                     boss_job_title=boss_published_title,
+                    start_mode=start_mode,
+                    auto_reply_enabled=auto_reply_enabled,
                 )
                 try:
                     self._start_loop_thread(run_id, loop_config)
@@ -3174,6 +3317,8 @@ class SidecarServer:
                 dec = str(r["decision"] or ev.get("decision") or "review")
                 reason_code = str(ev.get("reason_code") or "")
                 reason_zh = str(r["cons"] or ev.get("reason_zh") or electron_greeting_loop.format_decision_reason_zh(reason_code, dec))
+                reason_zh = re.sub(r"(\d+(?:\.\d+)?)_days\s*内", r"\1 天内", reason_zh)
+                reason_zh = re.sub(r"(\d+(?:\.\d+)?)_days", r"\1 天", reason_zh)
                 hits = ev.get("hits") if isinstance(ev.get("hits"), list) else (
                     [x.strip() for x in str(r["pros"] or "").split("、") if x.strip()]
                 )
@@ -3186,13 +3331,19 @@ class SidecarServer:
                         "candidate_alias": llm_client.redact_pii(str(ev.get("candidate_alias") or r["candidate_name"] or f"候选人#{str(r['candidate_hash'])[:6]}")),
                         "job_title": str(ev.get("job_title") or r["run_position"] or self._active_job_title or ""),
                         "decision": dec,
-                        "score": r["overall_score"] if r["overall_score"] is not None else r["electronic_score"],
+                        "score": (
+                            ev["score"]
+                            if "score" in ev
+                            else (r["electronic_score"] if r["electronic_score"] is not None else r["overall_score"])
+                        ),
                         "hits": hits[:12],
                         "negative_hits": neg_hits[:12],
                         "reason_code": reason_code,
                         "reason_zh": llm_client.redact_pii(reason_zh)[:200],
                         "duration_seconds": ev.get("duration_seconds"),
                         "ai_decision": str(ev.get("ai_decision") or ""),
+                        "display": str(ev.get("display") or ""),
+                        "display_label": str(ev.get("display_label") or ""),
                     }
                 )
         except Exception:
@@ -3203,6 +3354,7 @@ class SidecarServer:
             try:
                 remaining = cap - len(records)
                 seen_keys = {rec["id"] for rec in records}
+                assessed_run_ids = {str(rec.get("run_id") or "") for rec in records if rec.get("run_id")}
                 where = ["ra.event IN ('candidate_sent', 'candidate_skipped', 'candidate_review', 'candidate_unknown')"]
                 args = []
                 if run_id:
@@ -3221,6 +3373,8 @@ class SidecarServer:
                     (*args, remaining),
                 ).fetchall()
                 for ar in audit_rows:
+                    if str(ar["run_id"] or "") in assessed_run_ids:
+                        continue
                     rec_id = f"audit-{ar['id']}"
                     if rec_id in seen_keys:
                         continue
@@ -3366,12 +3520,69 @@ class SidecarServer:
         return {
             "ok": True,
             "sent_records": sent_records,
-            "takeovers": list(takeovers_data.get("takeovers") or []),
+            "takeovers": self._flatten_takeovers(takeovers_data),
             "quiet_queue": list(takeovers_data.get("quiet_queue") or []),
             "rag_channel": "external",
+            "reply_status": self.auto_reply_controller.status(combined_active=self._is_combined_reply_active()),
         }
 
     # ------------------------------------------------------------------ RPC: reply.*
+
+    def _assert_not_guest_for_reply(self) -> None:
+        if (
+            self.platform_client.is_authenticated
+            and not self.platform_client.offline_mode
+            and self.platform_client.is_guest
+        ):
+            raise protocol.ProtocolError(
+                protocol.FAILED_PRECONDITION,
+                "guest_role_not_permitted",
+                {"message": platform_mod.GUEST_BLOCKED_MESSAGE},
+            )
+
+    def _rpc_reply_status(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return self.auto_reply_controller.status(combined_active=self._is_combined_reply_active())
+
+    def _rpc_reply_start(self, _params: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_guest_for_reply()
+        if self._is_combined_reply_active():
+            st = self.auto_reply_controller.status(combined_active=True)
+            st["message"] = "当前自动打招呼托管正在联动执行自动回复"
+            return st
+        return self.auto_reply_controller.start_standalone()
+
+    def _rpc_reply_pause(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return self.auto_reply_controller.pause_standalone()
+
+    def _rpc_reply_resume(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_guest_for_reply()
+        gate = self.anomaly_monitor.check_before_resume(
+            run_id=self._active_run_id,
+            check_screenshot=bool(params.get("check_screenshot", False)),
+            check_selectors=bool(params.get("check_selectors", False)),
+        )
+        if not gate["can_resume"]:
+            alert = gate["alert"]
+            raise protocol.ProtocolError(
+                protocol.ANOMALY_ACTIVE,
+                f"anomaly_still_active:{alert['code']}",
+                {"active_alert": alert, "reason": "anomaly_still_active"},
+            )
+        return self.auto_reply_controller.resume_standalone()
+
+    def _rpc_reply_stop(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return self.auto_reply_controller.stop_standalone()
+
+    def _rpc_reply_force_current_dialog(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_guest_for_reply()
+        preview_only = bool(params.get("preview_only", False))
+        res = self.auto_reply_controller.force_reply_current_dialog(
+            preview_only=preview_only,
+            active_run_id=self._active_run_id,
+        )
+        if res.get("cleared_anomalies"):
+            self.emit_event("event.health_alert", {"cleared": True, "cleared_codes": res["cleared_anomalies"]})
+        return res
 
     def _open_reply_preferences(self):
         import preferences

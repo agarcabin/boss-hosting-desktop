@@ -71,6 +71,22 @@ SUCCESS_RECEIPT_HINTS = ("打招呼成功", "已打招呼", "已发送招呼", "
 COWORKER_MORE_HINTS = ("加载更多", "查看更多", "展开更多")
 
 
+def _parse_reason_meta(raw: str) -> tuple[str, dict[str, str], list[str]]:
+    parts = [p.strip() for p in str(raw or "").split("|") if p.strip()]
+    if not parts:
+        return "", {}, []
+    head = parts[0]
+    kv: dict[str, str] = {}
+    rest: list[str] = []
+    for token in parts[1:]:
+        if "=" in token:
+            k, v = token.split("=", 1)
+            kv[k.strip()] = v.strip()
+        else:
+            rest.append(token)
+    return head, kv, rest
+
+
 def format_decision_reason_zh(reason: str, status: str = "") -> str:
     """Translate internal greeting loop reason codes into clear Chinese explanations for UI logs."""
     raw = str(reason or "").strip()
@@ -81,10 +97,18 @@ def format_decision_reason_zh(reason: str, status: str = "") -> str:
             "review": "存在不确定项，已转人工复核",
             "unknown": "已触发打招呼但未收到回执确认",
         }.get(status, "已处理")
-    head = raw.split("|", 1)[0].strip()
+    head, meta_kv, extra_parts = _parse_reason_meta(raw)
+    coworker_pass = meta_kv.get("coworker_pass", "")
+
+    def _with_coworker_pass(base_text: str) -> str:
+        if coworker_pass and coworker_pass not in base_text:
+            return f"{base_text}（{coworker_pass}）"
+        return base_text
+
     exact_map = {
         "already_greeted": "推荐页卡片已显示沟通过，自动跳过",
         "overlay_already_greeted": "简历浮层显示已沟通过，自动跳过",
+        "overlay_stuck_same_candidate": "简历浮层未能切换至下一位候选人（防卡死保护），转人工复核",
         "list_veto": "命中列表卡片否决词，自动跳过",
         "list_prefilter_miss": "未命中列表卡片初筛词，自动跳过",
         "resume_overlay_not_opened": "未能打开电子简历浮层，转人工复核",
@@ -112,39 +136,76 @@ def format_decision_reason_zh(reason: str, status: str = "") -> str:
         "dry_run_eligible": "试运行校验通过（符合打招呼条件，未真实点击）",
         "llm_auth_circuit_open": "AI 复盘鉴权熔断，已暂停并转人工",
     }
+    if any("button_flipped_to:" in p or "overlay_button_flipped_to:" in p for p in ([head] + extra_parts)):
+        return _with_coworker_pass("规则与复盘通过，已确认打招呼成功")
     if head in exact_map:
-        return exact_map[head]
+        return _with_coworker_pass(exact_map[head])
     if head.startswith("coworker_within_or_exactly_"):
-        return f"同事近期已沟通（{head.replace('coworker_within_or_exactly_', '')} 内），自动跳过"
+        cw_at = meta_kv.get("coworker_at", "")
+        cw_days = meta_kv.get("days_ago", "")
+        m_thresh = re.match(r"coworker_within_or_exactly_([0-9.]+)_days", head)
+        thresh_lbl = meta_kv.get("threshold") or (
+            m_thresh.group(1) if m_thresh else head.replace("coworker_within_or_exactly_", "").replace("_days", "")
+        )
+        if cw_at and cw_days != "":
+            return f"同事 {cw_at}（{cw_days} 天前）已沟通，{thresh_lbl} 天内自动跳过"
+        return f"同事近期已沟通（{thresh_lbl} 天内），自动跳过"
     if head.startswith("ocr_exception:"):
-        return f"电子简历 OCR 调用异常（{head.split(':', 1)[1]}），转人工"
+        return _with_coworker_pass(f"电子简历 OCR 调用异常（{head.split(':', 1)[1]}），转人工")
     if head.startswith("ai_overall_review_fail_closed:"):
-        return f"AI 复盘降级转人工（{head.split(':', 1)[1]}）"
+        return _with_coworker_pass(f"AI 复盘降级转人工（{head.split(':', 1)[1]}）")
     if head.startswith("ai_overall_review_validation_failed:"):
-        return f"AI 复盘输出校验未通过（{head.split(':', 1)[1]}），转人工"
+        return _with_coworker_pass(f"AI 复盘输出校验未通过（{head.split(':', 1)[1]}），转人工")
     if head.startswith("ai_overall_review_exception:"):
-        return f"AI 复盘调用异常（{head.split(':', 1)[1]}），转人工"
+        return _with_coworker_pass(f"AI 复盘调用异常（{head.split(':', 1)[1]}），转人工")
     if head.startswith("coworker_reader_exception:"):
         return f"同事记录读取异常（{head.split(':', 1)[1]}），转人工"
-    if "button_flipped_to:" in raw or "overlay_button_flipped_to:" in raw:
-        return "规则与复盘通过，已确认打招呼成功"
-    return llm_client.redact_pii(raw)[:160]
+    cleaned = re.sub(r"(\d+(?:\.\d+)?)_days\s*内", r"\1 天内", raw)
+    cleaned = re.sub(r"(\d+(?:\.\d+)?)_days", r"\1 天", cleaned)
+    return _with_coworker_pass(llm_client.redact_pii(cleaned)[:180])
 
 
-def _extract_candidate_alias(card: be.RecommendCard | None, candidate_id: str) -> str:
+def _mask_candidate_name_token(raw_name: str) -> str:
+    s = llm_client.redact_pii(str(raw_name or "").strip())
+    if not s or len(s) > 24:
+        return ""
+    if any(
+        k in s
+        for k in (
+            "活跃", "刚刚", "本日", "本周", "本月", "年", "岁", "本科", "大专", "高中", "初中", "硕士",
+            "K", "k", "打招呼", "继续沟通", "收藏", "转发", "同事", "分析器",
+        )
+    ):
+        return ""
+    if re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", s):
+        return f"{s[0]}{'*' * (len(s) - 1)}"
+    if re.fullmatch(r"[\u4e00-\u9fa5](?:先生|女士|同学|师傅)", s):
+        return s
+    if re.fullmatch(r"[\u4e00-\u9fa5]\*+", s):
+        return s
+    return ""
+
+
+def _extract_candidate_alias(
+    card: be.RecommendCard | None,
+    candidate_id: str,
+    overlay: be.ResumeOverlay | None = None,
+) -> str:
     """Return a short, PII-safe candidate display alias (surname/short handle, no phone/email/ID)."""
     if card is not None:
         for txt in card.texts or ():
-            s = llm_client.redact_pii(str(txt or "").strip())
-            if not s or len(s) > 24:
-                continue
-            if any(k in s for k in ("活跃", "刚刚", "本日", "本周", "本月", "年", "岁", "本科", "大专", "高中", "初中", "硕士", "K", "k", "打招呼", "继续沟通")):
-                continue
-            # Keep surname + mask given name if standard 2-4 CJK name
-            if re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", s):
-                return f"{s[0]}{'*' * (len(s) - 1)}"
-            if re.fullmatch(r"[\u4e00-\u9fa5](?:先生|女士|同学|师傅)", s):
-                return s
+            masked = _mask_candidate_name_token(txt)
+            if masked:
+                return masked
+    if overlay is not None:
+        if getattr(overlay, "candidate_name", ""):
+            masked = _mask_candidate_name_token(overlay.candidate_name)
+            if masked:
+                return masked
+        for txt in getattr(overlay, "header_texts", None) or ():
+            masked = _mask_candidate_name_token(txt)
+            if masked:
+                return masked
     return f"候选人#{candidate_id[-6:]}" if candidate_id else "候选人"
 
 
@@ -185,6 +246,10 @@ class LoopConfig:
     boss_job_title: str = ""
     recommend_ready_timeout_s: float = 8.0
     empty_cards_retry_rounds: int = 3
+    start_mode: str = "normal"  # "normal" | "force_current_resume"
+    auto_reply_enabled: bool = False
+    reply_check_every_n: int = 3
+    reply_backstop_seconds: float = 40.0
 
 
 @dataclass
@@ -203,6 +268,7 @@ class LoopSummary:
     skipped: int = 0
     review: int = 0
     unknown: int = 0
+    replied: int = 0
     list_skipped: int = 0
     already_greeted_skipped: int = 0
     coworker_skipped: int = 0
@@ -227,6 +293,7 @@ class LoopSummary:
                 "skipped": self.skipped,
                 "review": self.review,
                 "unknown": self.unknown,
+                "replied": self.replied,
                 "list_skipped": self.list_skipped,
                 "already_greeted_skipped": self.already_greeted_skipped,
                 "coworker_skipped": self.coworker_skipped,
@@ -395,6 +462,30 @@ def candidate_fingerprint(card: be.RecommendCard) -> str:
     return f"card-{digest}"
 
 
+_SPLIT_DATE_LINE_RE = re.compile(
+    r"^(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}(?:月|[-/.])\d{1,2}日?|今天|昨天|前天)$"
+)
+_SPLIT_TIME_LINE_RE = re.compile(r"^(?:[01]?\d|2[0-3]):[0-5]\d(?::[0-5]\d)?$")
+
+
+def _merge_adjacent_split_date_time_lines(lines: list[str]) -> list[str]:
+    """Merge sibling UIA Text nodes when BOSS splits ``YYYY-MM-DD`` and ``HH:MM`` into two nodes."""
+    merged: list[str] = []
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        cur = coworker_progress.normalize_time_text(lines[idx]).strip()
+        if idx + 1 < total:
+            nxt = coworker_progress.normalize_time_text(lines[idx + 1]).strip()
+            if _SPLIT_DATE_LINE_RE.fullmatch(cur) and _SPLIT_TIME_LINE_RE.fullmatch(nxt):
+                merged.append(f"{cur} {nxt}")
+                idx += 2
+                continue
+        merged.append(lines[idx])
+        idx += 1
+    return merged
+
+
 def parse_coworker_observation_from_overlay(
     overlay: be.ResumeOverlay,
     *,
@@ -403,11 +494,8 @@ def parse_coworker_observation_from_overlay(
 ) -> dict[str, Any]:
     """Build a directed coworker-progress observation from Gate 0.6 ``ResumeOverlay`` without fabricating empty.
 
-    Handles both:
-    - Structured ``overlay.coworker_records_raw`` (each ``ListItem`` groups its description text
-      such as ``向Ta发起沟通`` together with its sibling timestamp node ``2026-12-10 10:58``), and
-    - Flat ``overlay.coworker_texts`` / ``overlay.sidebar_texts`` (pairing adjacent record-marker
-      and standalone timestamp lines so sibling nodes never trigger false ``coworker_time_unreadable``).
+    Strictly associates timestamps ONLY with actual coworker contact record markers (``向Ta发起沟通`` etc.),
+    never polluting coworker history with unrelated right-sidebar ``活跃`` / ``牛人分析器`` / ``我的沟通进度`` nodes.
     """
     observed_iso = now_utc.isoformat()
     raw_groups = [
@@ -447,10 +535,18 @@ def parse_coworker_observation_from_overlay(
         or getattr(overlay, "coworker_offscreen_records", False)
     )
 
-    if raw_groups:
-        # Tier 1: Structured ListItem groups (real BOSS Electron layout: description + sibling timestamp)
-        for grp in raw_groups:
-            joined = " ".join(grp)
+    coworker_groups = [
+        grp for grp in raw_groups if any(coworker_progress.is_coworker_record_marker(line) for line in grp)
+    ]
+
+    if coworker_groups:
+        # Tier 1: Structured ListItem groups containing real coworker action markers (e.g. 向Ta发起沟通 + 2026-08-15 05:20)
+        for grp in coworker_groups:
+            clean_lines = [
+                ln for ln in _merge_adjacent_split_date_time_lines(grp)
+                if not coworker_progress.is_coworker_chrome_or_non_record(ln)
+            ]
+            joined = " ".join(clean_lines)
             stamps = coworker_progress.extract_greeting_timestamps(joined, reference_time=now_utc)
             if stamps:
                 for st in stamps:
@@ -460,16 +556,14 @@ def parse_coworker_observation_from_overlay(
                             "evidence": "UIA:同事沟通列表项时间记录",
                         }
                     )
-            elif any(coworker_progress.is_coworker_record_marker(line) for line in grp):
+            else:
                 unreadable_record_found = True
     else:
-        # Tier 2: Flat text lines — filter out pure tab headers/chrome/non-record widgets,
-        # and pair adjacent record-marker + standalone-timestamp lines (sibling UIA nodes).
-        candidate_lines: list[str] = [
-            txt for txt in texts if not coworker_progress.is_coworker_chrome_or_non_record(txt)
-        ]
-        # If texts had record markers without timestamps (legacy/partial extractor), check sidebar_texts
-        # for standalone timestamp lines that may have been omitted from coworker_texts.
+        # Tier 2: Flat text lines — filter out tab headers/chrome/activity widgets, merge split date+time nodes,
+        # and ONLY accept timestamps attached to or paired with a coworker record-marker line.
+        candidate_lines: list[str] = _merge_adjacent_split_date_time_lines(
+            [txt for txt in texts if not coworker_progress.is_coworker_chrome_or_non_record(txt)]
+        )
         if (
             candidate_lines
             and any(coworker_progress.is_coworker_record_marker(ln) for ln in candidate_lines)
@@ -479,9 +573,9 @@ def parse_coworker_observation_from_overlay(
             )
             and sidebar_texts
         ):
-            candidate_lines = [
-                txt for txt in sidebar_texts if not coworker_progress.is_coworker_chrome_or_non_record(txt)
-            ]
+            candidate_lines = _merge_adjacent_split_date_time_lines(
+                [txt for txt in sidebar_texts if not coworker_progress.is_coworker_chrome_or_non_record(txt)]
+            )
 
         n = len(candidate_lines)
         consumed: set[int] = set()
@@ -494,12 +588,11 @@ def parse_coworker_observation_from_overlay(
         ]
 
         for idx in range(n):
-            if idx in consumed:
+            if idx in consumed or not line_is_marker[idx]:
                 continue
-            stamps = line_stamps[idx]
-            if stamps:
+            if line_stamps[idx]:
                 consumed.add(idx)
-                for st in stamps:
+                for st in line_stamps[idx]:
                     parsed_records.append(
                         {
                             "greeting_at": coworker_progress.format_cn_timestamp(st),
@@ -508,36 +601,33 @@ def parse_coworker_observation_from_overlay(
                     )
                 continue
 
-            if line_is_marker[idx]:
-                # Look ahead (then behind) for an unclaimed sibling timestamp-only line
-                paired_idx: int | None = None
-                if (
-                    idx + 1 < n
-                    and (idx + 1) not in consumed
-                    and line_stamps[idx + 1]
-                    and not line_is_marker[idx + 1]
-                ):
-                    paired_idx = idx + 1
-                elif (
-                    idx - 1 >= 0
-                    and (idx - 1) not in consumed
-                    and line_stamps[idx - 1]
-                    and not line_is_marker[idx - 1]
-                ):
-                    paired_idx = idx - 1
+            # Look ahead (then behind, up to 2 sibling nodes without crossing another marker)
+            paired_idx: int | None = None
+            for delta in (1, -1, 2, -2):
+                cand_idx = idx + delta
+                if cand_idx < 0 or cand_idx >= n or cand_idx in consumed or line_is_marker[cand_idx]:
+                    continue
+                # Do not jump across an intervening marker node
+                if abs(delta) == 2:
+                    mid_idx = idx + (1 if delta > 0 else -1)
+                    if line_is_marker[mid_idx]:
+                        continue
+                if line_stamps[cand_idx]:
+                    paired_idx = cand_idx
+                    break
 
-                if paired_idx is not None:
-                    consumed.add(idx)
-                    consumed.add(paired_idx)
-                    for st in line_stamps[paired_idx]:
-                        parsed_records.append(
-                            {
-                                "greeting_at": coworker_progress.format_cn_timestamp(st),
-                                "evidence": "UIA:同事沟通相邻节点时间记录",
-                            }
-                        )
-                else:
-                    unreadable_record_found = True
+            if paired_idx is not None:
+                consumed.add(idx)
+                consumed.add(paired_idx)
+                for st in line_stamps[paired_idx]:
+                    parsed_records.append(
+                        {
+                            "greeting_at": coworker_progress.format_cn_timestamp(st),
+                            "evidence": "UIA:同事沟通相邻节点时间记录",
+                        }
+                    )
+            else:
+                unreadable_record_found = True
 
     if parsed_records:
         complete = (not unreadable_record_found) and (not has_load_more) and (not has_hidden_records)
@@ -616,6 +706,7 @@ class ElectronGreetingLoop:
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         on_health_alert: Callable[[dict[str, Any]], None] | None = None,
         on_log: Callable[[dict[str, Any]], None] | None = None,
+        auto_reply_handler: Callable[[str], dict[str, Any]] | None = None,
         platform_reporter: Any | None = None,
         platform_client: Any | None = None,
         composition_visible_fn: Callable[[], bool] | None = None,
@@ -636,6 +727,7 @@ class ElectronGreetingLoop:
         self._on_progress = on_progress
         self._on_health_alert = on_health_alert
         self._on_log = on_log
+        self._auto_reply_handler = auto_reply_handler
         self._platform_reporter = platform_reporter
         self._platform_client = (
             platform_client
@@ -660,6 +752,9 @@ class ElectronGreetingLoop:
         self._pending_job_switch: bool = False
         self._run_id: str = str(config.run_id or "")
         self._emitted_alert_codes: set[str] = set()
+        self._last_processed_overlay_sig: str = ""
+        self._last_open_failure_reason: str = ""
+        self._last_reply_check_mono: float = 0.0
 
         if anomaly_monitor is not None:
             self.anomaly_monitor = anomaly_monitor
@@ -847,6 +942,17 @@ class ElectronGreetingLoop:
         except Exception:
             return "running"
 
+    def _current_display_info(self) -> tuple[str, str]:
+        disp_fn = getattr(self.boss, "current_display_info", None)
+        if callable(disp_fn):
+            try:
+                side, zh = disp_fn()
+                return str(side), str(zh)
+            except Exception:
+                pass
+        on_sec = bool(getattr(self.boss, "is_on_secondary_display", lambda: False)())
+        return ("secondary", "副屏") if on_sec else ("primary", "主屏")
+
     def _ledger_record_candidate(
         self,
         candidate_id: str,
@@ -855,6 +961,7 @@ class ElectronGreetingLoop:
         electronic_opened: bool = False,
         reason: str = "",
         card: be.RecommendCard | None = None,
+        overlay: be.ResumeOverlay | None = None,
         score_detail: dict[str, Any] | None = None,
         duration_seconds: float | None = None,
         ai_decision: str = "",
@@ -862,9 +969,10 @@ class ElectronGreetingLoop:
         if status not in ("pending", "sent", "not-sent", "unknown", "skipped", "review"):
             status = "review"
         stamp = ledger.iso(self._clock())
-        reason_clean = llm_client.redact_pii(str(reason or ""))[:200]
+        reason_clean = llm_client.redact_pii(str(reason or ""))[:240]
         reason_zh = format_decision_reason_zh(reason_clean, status)
-        alias = _extract_candidate_alias(card, candidate_id)
+        alias = _extract_candidate_alias(card, candidate_id, overlay=overlay)
+        disp_side, disp_zh = self._current_display_info()
         score_val = (
             int(score_detail["score"])
             if isinstance(score_detail, dict) and isinstance(score_detail.get("score"), (int, float))
@@ -896,7 +1004,22 @@ class ElectronGreetingLoop:
             "reason_zh": reason_zh,
             "duration_seconds": round(max(0.0, float(duration_seconds)), 2) if duration_seconds is not None else None,
             "ai_decision": str(ai_decision or ""),
+            "display": disp_side,
+            "display_label": disp_zh,
         }
+        status_label = {
+            "sent": "已打招呼",
+            "skipped": "已跳过",
+            "review": "转人工复核",
+            "unknown": "回执待确认",
+        }.get(status, status)
+        self._emit_log(
+            "info",
+            f"[{disp_zh}] 候选人 {alias} -> {status_label}：{reason_zh}",
+            candidate_alias=alias,
+            display=disp_side,
+            decision=status,
+        )
         with contextlib.closing(ledger.connect(self.db_path)) as db:
             with run_safety.action_lock(db):
                 digest = hashlib.sha256(f"{self._run_id}\x00{candidate_id}".encode("utf-8")).hexdigest()
@@ -944,17 +1067,58 @@ class ElectronGreetingLoop:
                     )
                 try:
                     db.execute(
+                        """CREATE TABLE IF NOT EXISTS assessments (
+                               run_id TEXT NOT NULL,
+                               candidate_hash TEXT NOT NULL,
+                               candidate_name TEXT NOT NULL,
+                               started_at TEXT NOT NULL,
+                               ended_at TEXT NOT NULL,
+                               list_score INTEGER,
+                               list_evidence TEXT,
+                               electronic_score INTEGER,
+                               electronic_evidence TEXT,
+                               attachment_score INTEGER,
+                               attachment_evidence TEXT,
+                               overall_score INTEGER NOT NULL DEFAULT 0,
+                               hard_requirements TEXT NOT NULL DEFAULT '',
+                               decision TEXT NOT NULL,
+                               pros TEXT NOT NULL DEFAULT '',
+                               cons TEXT NOT NULL DEFAULT '',
+                               electronic_enabled INTEGER NOT NULL DEFAULT 1,
+                               send_status TEXT NOT NULL,
+                               pdf_status TEXT NOT NULL DEFAULT 'not_applicable',
+                               pdf_path TEXT,
+                               pdf_note TEXT,
+                               updated_at TEXT NOT NULL,
+                               report_written INTEGER NOT NULL DEFAULT 0,
+                               hard_requirement_override TEXT NOT NULL DEFAULT 'false',
+                               hard_requirement_override_note TEXT,
+                               assessed_at TEXT,
+                               PRIMARY KEY(run_id, candidate_hash)
+                           )"""
+                    )
+                    existing_cols = {
+                        row[1] for row in db.execute("PRAGMA table_info(assessments)").fetchall()
+                    }
+                    if "assessed_at" not in existing_cols:
+                        db.execute("ALTER TABLE assessments ADD COLUMN assessed_at TEXT")
+                    if "hard_requirements" not in existing_cols:
+                        db.execute("ALTER TABLE assessments ADD COLUMN hard_requirements TEXT NOT NULL DEFAULT ''")
+                    hard_req = "pass" if status == "sent" else (reason_clean[:120] or status)
+                    overall_score_not_null = score_val if score_val is not None else 0
+                    db.execute(
                         """INSERT INTO assessments(
                                run_id, candidate_hash, candidate_name, started_at, ended_at,
-                               electronic_score, electronic_evidence, overall_score, decision,
-                               pros, cons, electronic_enabled, send_status, updated_at, assessed_at
-                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               electronic_score, electronic_evidence, overall_score, hard_requirements,
+                               decision, pros, cons, electronic_enabled, send_status, updated_at, assessed_at
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                            ON CONFLICT(run_id, candidate_hash) DO UPDATE SET
                                candidate_name = excluded.candidate_name,
                                ended_at = excluded.ended_at,
                                electronic_score = excluded.electronic_score,
                                electronic_evidence = excluded.electronic_evidence,
                                overall_score = excluded.overall_score,
+                               hard_requirements = excluded.hard_requirements,
                                decision = excluded.decision,
                                pros = excluded.pros,
                                cons = excluded.cons,
@@ -969,7 +1133,8 @@ class ElectronGreetingLoop:
                             stamp,
                             score_val,
                             json.dumps(detail_meta, ensure_ascii=False),
-                            score_val,
+                            overall_score_not_null,
+                            hard_req,
                             status,
                             "、".join(pos_hits),
                             reason_zh,
@@ -1173,11 +1338,23 @@ class ElectronGreetingLoop:
     # ------------------------------------------------------------------ Platform Telemetry Helpers
 
     @staticmethod
-    def _extract_candidate_name(card: be.RecommendCard, fallback: str) -> str:
-        for text in card.texts or []:
-            cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
-            if cleaned:
-                return cleaned[:64]
+    def _extract_candidate_name(
+        card: be.RecommendCard | None,
+        fallback: str,
+        overlay: be.ResumeOverlay | None = None,
+    ) -> str:
+        if card is not None:
+            for text in card.texts or []:
+                cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+                if cleaned:
+                    return cleaned[:64]
+        if overlay is not None:
+            for text in ([overlay.candidate_name] if getattr(overlay, "candidate_name", "") else []) + list(
+                getattr(overlay, "header_texts", None) or []
+            ):
+                cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+                if cleaned:
+                    return cleaned[:64]
         return fallback[:64]
 
     @staticmethod
@@ -1214,7 +1391,7 @@ class ElectronGreetingLoop:
     def _report_candidate_to_platform(
         self,
         *,
-        card: be.RecommendCard,
+        card: be.RecommendCard | None,
         candidate_id: str,
         card_decision: str,
         final_status: str,
@@ -1226,6 +1403,7 @@ class ElectronGreetingLoop:
         stage_timings: list[dict[str, Any]],
         ocr_text: str = "",
         capture_frame: tuple[bytes, int, int] | None = None,
+        overlay: be.ResumeOverlay | None = None,
     ) -> None:
         if self._platform_reporter is None:
             return
@@ -1234,7 +1412,7 @@ class ElectronGreetingLoop:
         record = {
             "candidate_uid": candidate_id,
             "candidate_hash": candidate_id,
-            "candidate_name": self._extract_candidate_name(card, candidate_id),
+            "candidate_name": self._extract_candidate_name(card, candidate_id, overlay=overlay),
             "card_decision": card_decision,
             "resume_view_seconds": round(max(0.0, float(resume_view_seconds)), 2),
             "hit_keywords": self._extract_keyword_names(detail.get("hits")),
@@ -1270,9 +1448,43 @@ class ElectronGreetingLoop:
 
     # ------------------------------------------------------------------ Overlay & Receipt Operations
 
+    def _wait_for_overlay_ready(self, *, reject_sig: str = "") -> be.ResumeOverlay | None:
+        deadline = self._monotonic() + max(0.2, float(self.config.open_overlay_timeout_s))
+        last_overlay: be.ResumeOverlay | None = None
+        while True:
+            self._pre_action_gate()
+            self.boss.detect_state(ax_timeout_s=0.3)
+            overlay = self.boss.extract_resume_overlay()
+            if overlay is not None and (
+                overlay.resume_canvas_element is not None
+                or overlay.resume_doc_element is not None
+                or overlay.capture_bounds()
+            ):
+                last_overlay = overlay
+                sig = overlay.identity_signature() if hasattr(overlay, "identity_signature") else ""
+                if not (reject_sig and sig and sig == reject_sig):
+                    return overlay
+            remaining = deadline - self._monotonic()
+            if remaining <= 0:
+                return last_overlay
+            self._sleep(min(self.config.poll_interval_s, remaining))
+
     def _open_resume_overlay(self, card: be.RecommendCard) -> be.ResumeOverlay | None:
         """Zero-focus click card open-target via LegacyIAccessible/Invoke and wait for resume overlay."""
+        self._last_open_failure_reason = ""
         self._pre_action_gate()
+
+        # Pre-open anti-stuck check: if previous candidate's modal overlay failed to close (e.g. mixed-DPI),
+        # close it FIRST so clicking ``card`` never silently bounces off the backdrop onto a stale overlay!
+        stale_overlay = self.boss.extract_resume_overlay()
+        if stale_overlay is not None:
+            _, disp_zh = self._current_display_info()
+            self._emit_log("warning", f"[{disp_zh}] 打开下一张前检测到上一位简历浮层仍未关闭，正在强制关闭...")
+            if not self._close_resume_overlay(stale_overlay):
+                self._last_open_failure_reason = "overlay_stuck_same_candidate"
+                self._emit_log("warning", f"[{disp_zh}] 简历浮层未能关闭，已触发防卡死保护避免重复跳过同一候选人")
+                return None
+
         if card.is_offscreen and card.scroll_item_supported:
             self.boss.scroll_into_view(card.element)
             self._sleep(min(0.15, self.config.poll_interval_s))
@@ -1296,38 +1508,91 @@ class ElectronGreetingLoop:
             walker=walker,
         )
         self.boss.dispatch_action(open_target)
-        deadline = self._monotonic() + max(0.2, float(self.config.open_overlay_timeout_s))
-        while True:
-            self._pre_action_gate()
-            self.boss.detect_state(ax_timeout_s=0.3)
-            overlay = self.boss.extract_resume_overlay()
-            if overlay is not None and (
-                overlay.resume_canvas_element is not None
-                or overlay.resume_doc_element is not None
-                or overlay.capture_bounds()
-            ):
-                return overlay
-            remaining = deadline - self._monotonic()
-            if remaining <= 0:
-                return overlay
-            self._sleep(min(self.config.poll_interval_s, remaining))
+        overlay = self._wait_for_overlay_ready(reject_sig=self._last_processed_overlay_sig)
+
+        # Anti-stuck same-candidate guard: if the newly opened overlay matches the previous candidate's
+        # identity signature, close, scroll card into view, and retry once; if still identical, fail closed.
+        if overlay is not None and self._last_processed_overlay_sig:
+            sig = overlay.identity_signature() if hasattr(overlay, "identity_signature") else ""
+            if sig and sig == self._last_processed_overlay_sig:
+                _, disp_zh = self._current_display_info()
+                self._emit_log(
+                    "warning",
+                    f"[{disp_zh}] 防卡死检测：浮层仍停留在上一位候选人，正在关闭浮层并滚动重试切换下一位...",
+                )
+                self._close_resume_overlay(overlay)
+                if card.scroll_item_supported:
+                    with contextlib.suppress(Exception):
+                        self.boss.scroll_into_view(card.element)
+                self._sleep(min(0.2, self.config.poll_interval_s))
+                self._pre_action_gate()
+                self.boss.dispatch_action(open_target)
+                overlay = self._wait_for_overlay_ready(reject_sig=self._last_processed_overlay_sig)
+                sig_retry = overlay.identity_signature() if (overlay is not None and hasattr(overlay, "identity_signature")) else ""
+                if overlay is not None and sig_retry and sig_retry == self._last_processed_overlay_sig:
+                    self._last_open_failure_reason = "overlay_stuck_same_candidate"
+                    self._close_resume_overlay(overlay)
+                    return None
+        return overlay
 
     def _close_resume_overlay(self, overlay: be.ResumeOverlay | None) -> bool:
-        """Close the electronic resume overlay safely via Gate 0.6 close control."""
-        if overlay is None or overlay.close_button is None:
-            return False
+        """Close the electronic resume overlay safely with multi-DPI refresh & Invoke/Escape fallback."""
+        target_ov = overlay if overlay is not None else self.boss.extract_resume_overlay()
+        if target_ov is None:
+            return True
         self._pre_action_gate()
-        self.boss.dispatch_action(overlay.close_button)
+        dispatched = False
+        if target_ov.close_button is not None:
+            with contextlib.suppress(Exception):
+                self.boss.dispatch_action(target_ov.close_button)
+                dispatched = True
+        if not dispatched:
+            fb_fn = getattr(self.boss, "dismiss_resume_overlay_fallback", None)
+            if callable(fb_fn):
+                dispatched = bool(fb_fn(target_ov))
+            if not dispatched:
+                return False
+
         deadline = self._monotonic() + max(0.1, float(self.config.close_overlay_timeout_s))
+        retried_fallback = False
+        polls = 0
         while True:
             self.boss.detect_state(ax_timeout_s=0.2)
             current = self.boss.extract_resume_overlay()
             if current is None:
                 return True
+            polls += 1
             remaining = deadline - self._monotonic()
+            if not retried_fallback and (polls >= 2 or remaining <= float(self.config.close_overlay_timeout_s) * 0.5):
+                retried_fallback = True
+                if current.close_button is not None:
+                    with contextlib.suppress(Exception):
+                        self.boss.dispatch_action(current.close_button)
+                fb_fn = getattr(self.boss, "dismiss_resume_overlay_fallback", None)
+                if callable(fb_fn):
+                    with contextlib.suppress(Exception):
+                        fb_fn(current)
             if remaining <= 0:
                 return False
             self._sleep(min(self.config.poll_interval_s, remaining))
+
+    def _advance_overlay_to_next_candidate(self, current_overlay: be.ResumeOverlay) -> be.ResumeOverlay | None:
+        """Advance directly to the next candidate inside an open resume overlay via ``下一位`` button."""
+        if current_overlay.next_button is None:
+            return None
+        prev_sig = current_overlay.identity_signature() if hasattr(current_overlay, "identity_signature") else ""
+        self._pre_action_gate()
+        try:
+            self.boss.dispatch_action(current_overlay.next_button)
+        except Exception:
+            return None
+        next_ov = self._wait_for_overlay_ready(reject_sig=prev_sig)
+        if next_ov is None or not next_ov.capture_bounds():
+            return None
+        next_sig = next_ov.identity_signature() if hasattr(next_ov, "identity_signature") else ""
+        if prev_sig and next_sig and next_sig == prev_sig:
+            return None
+        return next_ov
 
     def _verify_greeting_receipt(self, overlay: be.ResumeOverlay) -> tuple[str, str]:
         """Verify platform receipt after clicking ``打招呼``.
@@ -1391,9 +1656,38 @@ class ElectronGreetingLoop:
                 "reason": f"coworker_reader_exception:{type(exc).__name__}",
             }
 
+        # If both 同事沟通进度 and 我的沟通进度 tabs exist and 我的沟通进度 is currently obscuring coworker records,
+        # select 同事沟通进度 once and re-read cleanly.
+        if (
+            self._coworker_reader is None
+            and obs.get("state") == "unavailable"
+            and overlay.coworker_tab is not None
+            and getattr(overlay, "my_progress_tab", None) is not None
+        ):
+            with contextlib.suppress(Exception):
+                self._pre_action_gate()
+                self.boss.dispatch_action(overlay.coworker_tab)
+                self._sleep(min(0.2, self.config.poll_interval_s))
+                self.boss.detect_state(ax_timeout_s=0.25)
+                refreshed = self.boss.extract_resume_overlay()
+                if refreshed is not None:
+                    obs = parse_coworker_observation_from_overlay(
+                        refreshed,
+                        now_utc=now_utc,
+                        strict_require_tab=self.config.strict_coworker_require_tab,
+                    )
+
         # Strict evaluation: recent contact -> skip; confirmed empty/all-old/not_found(lookup_completed) -> continue;
         # anything unreadable/incomplete/unavailable -> fail-closed review (never fake empty)
-        return coworker_progress.evaluate(obs, at=now_utc, threshold_days=threshold_days)
+        res = coworker_progress.evaluate(obs, at=now_utc, threshold_days=threshold_days)
+        if res.get("skip") and res.get("matched_display") is not None:
+            res["detailed_reason"] = (
+                f"{res['reason']}|coworker_at={res['matched_display']}"
+                f"|days_ago={res.get('matched_days_ago', 0)}|threshold={threshold_days:g}"
+            )
+        elif res.get("may_continue") and res.get("latest_display"):
+            res["pass_note"] = str(res.get("reason_zh") or "")
+        return res
 
     def _capture_and_ocr_resume(self, overlay: be.ResumeOverlay) -> tuple[bool, str, str]:
         """Capture ``AutomationId='resume'`` via PrintWindow(PW_RENDERFULLCONTENT=2) and run Windows OCR."""
@@ -1523,6 +1817,490 @@ class ElectronGreetingLoop:
             return "greet", str(result.get("trigger") or "hr_job_eligible"), result
         return "skipped", str(result.get("trigger") or "hr_job_ineligible"), result
 
+    def _evaluate_open_overlay(
+        self,
+        overlay: be.ResumeOverlay,
+        *,
+        card: be.RecommendCard | None,
+        candidate_id: str,
+        summary: LoopSummary,
+        opened_at: float,
+        stage_timings: list[dict[str, Any]],
+        card_text: str = "",
+        close_when_done: bool = True,
+    ) -> str:
+        """Evaluate an already-open ``ResumeOverlay``, greet if eligible, record outcome, and optionally close."""
+        summary.electronic_opened += 1
+        ov_sig = overlay.identity_signature() if hasattr(overlay, "identity_signature") else ""
+        if ov_sig:
+            self._last_processed_overlay_sig = ov_sig
+
+        self._last_capture_frame = None
+        ocr_text = ""
+        score_detail: dict[str, Any] | None = None
+        coworker_checked = False
+        card_decision = "eligible"
+        ai_decision = ""
+        ai_reason = ""
+        coworker_pass_note = ""
+
+        def _with_pass_note(base_reason: str) -> str:
+            if coworker_pass_note and "coworker_pass=" not in base_reason:
+                return f"{base_reason}|coworker_pass={coworker_pass_note}"
+            return base_reason
+
+        # Guard if overlay button already shows greeted
+        if overlay.greeted:
+            summary.skipped += 1
+            summary.already_greeted_skipped += 1
+            self._ledger_record_candidate(
+                candidate_id,
+                status="skipped",
+                electronic_opened=True,
+                reason="overlay_already_greeted",
+                card=card,
+                overlay=overlay,
+                duration_seconds=self._monotonic() - opened_at,
+            )
+            summary.candidate_outcomes.append(
+                {"candidate_id": candidate_id, "status": "skipped", "reason": "overlay_already_greeted"}
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                overlay=overlay,
+                candidate_id=candidate_id,
+                card_decision="overlay_already_greeted",
+                final_status="skipped",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=None,
+                coworker_checked=False,
+                ai_decision="",
+                ai_reason="overlay_already_greeted",
+                stage_timings=stage_timings,
+            )
+            if close_when_done:
+                self._close_resume_overlay(overlay)
+            return "skipped"
+
+        # 4. Coworker communication check
+        coworker_checked = True
+        coworker_res = self._evaluate_coworker(overlay)
+        if coworker_res.get("skip"):
+            reason = str(
+                coworker_res.get("detailed_reason") or coworker_res.get("reason") or "coworker_within_threshold"
+            )
+            summary.skipped += 1
+            summary.coworker_skipped += 1
+            self._ledger_record_candidate(
+                candidate_id,
+                status="skipped",
+                electronic_opened=True,
+                reason=reason,
+                card=card,
+                overlay=overlay,
+                duration_seconds=self._monotonic() - opened_at,
+            )
+            summary.candidate_outcomes.append(
+                {
+                    "candidate_id": candidate_id,
+                    "status": "skipped",
+                    "reason": str(coworker_res.get("reason") or reason),
+                }
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                overlay=overlay,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="skipped",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=None,
+                coworker_checked=True,
+                ai_decision="",
+                ai_reason=reason,
+                stage_timings=stage_timings,
+            )
+            if close_when_done:
+                self._close_resume_overlay(overlay)
+            return "skipped"
+        if not coworker_res.get("may_continue"):
+            reason = str(coworker_res.get("reason") or "coworker_unreadable_review")
+            summary.review += 1
+            self._ledger_record_candidate(
+                candidate_id,
+                status="review",
+                electronic_opened=True,
+                reason=reason,
+                card=card,
+                overlay=overlay,
+                duration_seconds=self._monotonic() - opened_at,
+            )
+            summary.candidate_outcomes.append(
+                {"candidate_id": candidate_id, "status": "review", "reason": reason}
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                overlay=overlay,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="review",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=None,
+                coworker_checked=True,
+                ai_decision="",
+                ai_reason=reason,
+                stage_timings=stage_timings,
+            )
+            if close_when_done:
+                self._close_resume_overlay(overlay)
+            return "review"
+
+        coworker_pass_note = str(coworker_res.get("pass_note") or "").strip()
+        if coworker_pass_note:
+            _, disp_zh = self._current_display_info()
+            alias = _extract_candidate_alias(card, candidate_id, overlay=overlay)
+            self._emit_log("info", f"[{disp_zh}] 候选人 {alias}：{coworker_pass_note}")
+
+        # 5. Cropped PrintWindow(PW_RENDERFULLCONTENT=2) + anti-black/white assertion + Windows OCR
+        ocr_started_mono = self._monotonic()
+        ocr_started_dt = self._clock()
+        try:
+            ocr_ok, ocr_text, ocr_reason = self._capture_and_ocr_resume(overlay)
+        except _LoopHalt:
+            stage_timings.append(
+                self._make_stage_timing(candidate_id, "capture_ocr", ocr_started_mono, ocr_started_dt)
+            )
+            summary.review += 1
+            self._ledger_record_candidate(
+                candidate_id,
+                status="review",
+                electronic_opened=True,
+                reason="capture_black_frame",
+                card=card,
+                overlay=overlay,
+                duration_seconds=self._monotonic() - opened_at,
+            )
+            summary.candidate_outcomes.append(
+                {"candidate_id": candidate_id, "status": "review", "reason": "capture_black_frame"}
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                overlay=overlay,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="review",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=None,
+                coworker_checked=coworker_checked,
+                ai_decision="",
+                ai_reason="capture_black_frame",
+                stage_timings=stage_timings,
+            )
+            self._last_capture_frame = None
+            raise
+        stage_timings.append(
+            self._make_stage_timing(candidate_id, "capture_ocr", ocr_started_mono, ocr_started_dt)
+        )
+        capture_frame = self._last_capture_frame
+        self._last_capture_frame = None
+
+        if not ocr_ok:
+            summary.review += 1
+            self._ledger_record_candidate(
+                candidate_id,
+                status="review",
+                electronic_opened=True,
+                reason=_with_pass_note(ocr_reason),
+                card=card,
+                overlay=overlay,
+                duration_seconds=self._monotonic() - opened_at,
+            )
+            summary.candidate_outcomes.append(
+                {"candidate_id": candidate_id, "status": "review", "reason": ocr_reason}
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                overlay=overlay,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="review",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=None,
+                coworker_checked=coworker_checked,
+                ai_decision="",
+                ai_reason=ocr_reason,
+                stage_timings=stage_timings,
+                capture_frame=capture_frame,
+            )
+            if close_when_done:
+                self._close_resume_overlay(overlay)
+            return "review"
+
+        # 6. Job rule scoring + conditional DeepSeek AI overall review
+        try:
+            decision, reason, score_detail = self._score_and_ai_review(
+                card_text=card_text,
+                ocr_text=ocr_text,
+                summary=summary,
+                candidate_id=candidate_id,
+                stage_timings=stage_timings,
+            )
+        except _LoopHalt:
+            summary.review += 1
+            self._ledger_record_candidate(
+                candidate_id,
+                status="review",
+                electronic_opened=True,
+                reason="llm_auth_circuit_open",
+                card=card,
+                overlay=overlay,
+                score_detail=score_detail,
+                duration_seconds=self._monotonic() - opened_at,
+                ai_decision="circuit_open",
+            )
+            summary.candidate_outcomes.append(
+                {"candidate_id": candidate_id, "status": "review", "reason": "llm_auth_circuit_open"}
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                overlay=overlay,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="review",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=score_detail,
+                coworker_checked=coworker_checked,
+                ai_decision="circuit_open",
+                ai_reason="llm_auth_circuit_open",
+                stage_timings=stage_timings,
+                ocr_text=ocr_text,
+                capture_frame=capture_frame,
+            )
+            raise
+
+        if reason.startswith("ai_overall_review"):
+            ai_decision = decision
+            ai_reason = reason
+        else:
+            ai_reason = reason
+
+        # 7. Satisfy minimum view duration before acting/closing
+        min_view_s = (
+            float(self.config.min_view_seconds_override)
+            if self.config.min_view_seconds_override is not None
+            else float(self.job_cfg.get("minimum_seconds", self.job_cfg.get("average_seconds", 10.0)))
+        )
+        elapsed_view = self._monotonic() - opened_at
+        if min_view_s > elapsed_view:
+            self._interruptible_sleep(min_view_s - elapsed_view)
+
+        if decision == "review":
+            summary.review += 1
+            self._ledger_record_candidate(
+                candidate_id,
+                status="review",
+                electronic_opened=True,
+                reason=_with_pass_note(reason),
+                card=card,
+                overlay=overlay,
+                score_detail=score_detail,
+                duration_seconds=self._monotonic() - opened_at,
+                ai_decision=ai_decision,
+            )
+            summary.candidate_outcomes.append(
+                {
+                    "candidate_id": candidate_id,
+                    "status": "review",
+                    "reason": reason,
+                    "score": score_detail.get("score"),
+                }
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                overlay=overlay,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="review",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=score_detail,
+                coworker_checked=coworker_checked,
+                ai_decision=ai_decision,
+                ai_reason=ai_reason,
+                stage_timings=stage_timings,
+                ocr_text=ocr_text,
+                capture_frame=capture_frame,
+            )
+            if close_when_done:
+                self._close_resume_overlay(overlay)
+            return "review"
+
+        if decision != "greet":
+            summary.skipped += 1
+            self._ledger_record_candidate(
+                candidate_id,
+                status="skipped",
+                electronic_opened=True,
+                reason=_with_pass_note(reason),
+                card=card,
+                overlay=overlay,
+                score_detail=score_detail,
+                duration_seconds=self._monotonic() - opened_at,
+                ai_decision=ai_decision,
+            )
+            summary.candidate_outcomes.append(
+                {
+                    "candidate_id": candidate_id,
+                    "status": "skipped",
+                    "reason": reason,
+                    "score": score_detail.get("score"),
+                }
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                overlay=overlay,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="skipped",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=score_detail,
+                coworker_checked=coworker_checked,
+                ai_decision=ai_decision,
+                ai_reason=ai_reason,
+                stage_timings=stage_timings,
+                ocr_text=ocr_text,
+                capture_frame=capture_frame,
+            )
+            if close_when_done:
+                self._close_resume_overlay(overlay)
+            return "skipped"
+
+        # 8. Eligible -> Dry-run or Live Greet + Receipt Verification
+        if self.config.dry_run:
+            summary.dry_run_eligible += 1
+            self._ledger_record_candidate(
+                candidate_id,
+                status="skipped",
+                electronic_opened=True,
+                reason=_with_pass_note("dry_run_eligible"),
+                card=card,
+                overlay=overlay,
+                score_detail=score_detail,
+                duration_seconds=self._monotonic() - opened_at,
+                ai_decision=ai_decision,
+            )
+            summary.candidate_outcomes.append(
+                {
+                    "candidate_id": candidate_id,
+                    "status": "dry_run_eligible",
+                    "reason": reason,
+                    "score": score_detail.get("score"),
+                }
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                overlay=overlay,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="skipped",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=score_detail,
+                coworker_checked=coworker_checked,
+                ai_decision=ai_decision,
+                ai_reason=f"dry_run_eligible:{ai_reason}",
+                stage_timings=stage_timings,
+                ocr_text=ocr_text,
+                capture_frame=capture_frame,
+            )
+            if close_when_done:
+                self._close_resume_overlay(overlay)
+            return "dry_run_eligible"
+
+        if overlay.greeting_button is None or overlay.greeting_button_name != "打招呼":
+            summary.review += 1
+            self._ledger_record_candidate(
+                candidate_id,
+                status="review",
+                electronic_opened=True,
+                reason=_with_pass_note("greeting_button_unavailable"),
+                card=card,
+                overlay=overlay,
+                score_detail=score_detail,
+                duration_seconds=self._monotonic() - opened_at,
+                ai_decision=ai_decision,
+            )
+            summary.candidate_outcomes.append(
+                {"candidate_id": candidate_id, "status": "review", "reason": "greeting_button_unavailable"}
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                overlay=overlay,
+                candidate_id=candidate_id,
+                card_decision=card_decision,
+                final_status="review",
+                resume_view_seconds=self._monotonic() - opened_at,
+                score_detail=score_detail,
+                coworker_checked=coworker_checked,
+                ai_decision=ai_decision,
+                ai_reason="greeting_button_unavailable",
+                stage_timings=stage_timings,
+                ocr_text=ocr_text,
+                capture_frame=capture_frame,
+            )
+            if close_when_done:
+                self._close_resume_overlay(overlay)
+            return "review"
+
+        self._pre_action_gate()
+        greet_started_mono = self._monotonic()
+        greet_started_dt = self._clock()
+        self.boss.dispatch_action(overlay.greeting_button)
+        final_status, receipt_reason = self._verify_greeting_receipt(overlay)
+        stage_timings.append(
+            self._make_stage_timing(candidate_id, "greet_click_verify", greet_started_mono, greet_started_dt)
+        )
+        if final_status == "sent":
+            summary.sent += 1
+        else:
+            summary.unknown += 1
+
+        self._ledger_record_candidate(
+            candidate_id,
+            status=final_status,
+            electronic_opened=True,
+            reason=_with_pass_note(f"{reason}|{receipt_reason}"),
+            card=card,
+            overlay=overlay,
+            score_detail=score_detail,
+            duration_seconds=self._monotonic() - opened_at,
+            ai_decision=ai_decision,
+        )
+        summary.candidate_outcomes.append(
+            {
+                "candidate_id": candidate_id,
+                "status": final_status,
+                "reason": receipt_reason,
+                "score": score_detail.get("score"),
+            }
+        )
+        self._report_candidate_to_platform(
+            card=card,
+            overlay=overlay,
+            candidate_id=candidate_id,
+            card_decision=card_decision,
+            final_status=final_status,
+            resume_view_seconds=self._monotonic() - opened_at,
+            score_detail=score_detail,
+            coworker_checked=coworker_checked,
+            ai_decision=ai_decision,
+            ai_reason=f"{ai_reason}|{receipt_reason}" if ai_reason else receipt_reason,
+            stage_timings=stage_timings,
+            ocr_text=ocr_text,
+            capture_frame=capture_frame,
+        )
+        if close_when_done:
+            self._close_resume_overlay(overlay)
+        return final_status
+
     def _process_single_card(
         self,
         card: be.RecommendCard,
@@ -1532,14 +2310,7 @@ class ElectronGreetingLoop:
         """Process one candidate card end-to-end and return final status."""
         summary.viewed += 1
         stage_timings: list[dict[str, Any]] = []
-        self._last_capture_frame = None
-        ocr_text = ""
-        score_detail: dict[str, Any] | None = None
-        coworker_checked = False
         card_decision = "eligible"
-        ai_decision = ""
-        ai_reason = ""
-        opened_at: float | None = None
 
         # 1. Skip already greeted cards immediately (zero clicks)
         list_started_mono = self._monotonic()
@@ -1608,16 +2379,17 @@ class ElectronGreetingLoop:
             self._make_stage_timing(candidate_id, "open_resume", opened_at, open_started_dt)
         )
         if overlay is None or not overlay.capture_bounds():
+            fail_reason = self._last_open_failure_reason or "resume_overlay_not_opened"
             summary.review += 1
             self._ledger_record_candidate(
                 candidate_id,
                 status="review",
-                reason="resume_overlay_not_opened",
+                reason=fail_reason,
                 card=card,
                 duration_seconds=self._monotonic() - opened_at,
             )
             summary.candidate_outcomes.append(
-                {"candidate_id": candidate_id, "status": "review", "reason": "resume_overlay_not_opened"}
+                {"candidate_id": candidate_id, "status": "review", "reason": fail_reason}
             )
             self._report_candidate_to_platform(
                 card=card,
@@ -1628,421 +2400,26 @@ class ElectronGreetingLoop:
                 score_detail=None,
                 coworker_checked=False,
                 ai_decision="",
-                ai_reason="resume_overlay_not_opened",
+                ai_reason=fail_reason,
                 stage_timings=stage_timings,
             )
+            if fail_reason == "overlay_stuck_same_candidate":
+                # Modal overlay is stuck on the previous candidate (e.g. mixed-DPI secondary display close/next miss):
+                # pause immediately instead of wasting subsequent cards in a stuck loop!
+                self._freeze_run_with_reason("overlay_stuck_same_candidate")
+                raise _LoopHalt("overlay_stuck_same_candidate", state="paused")
             return "review"
 
-        summary.electronic_opened += 1
-
-        # Guard if overlay button already shows greeted
-        if overlay.greeted:
-            summary.skipped += 1
-            summary.already_greeted_skipped += 1
-            self._ledger_record_candidate(
-                candidate_id,
-                status="skipped",
-                electronic_opened=True,
-                reason="overlay_already_greeted",
-                card=card,
-                duration_seconds=self._monotonic() - opened_at,
-            )
-            summary.candidate_outcomes.append(
-                {"candidate_id": candidate_id, "status": "skipped", "reason": "overlay_already_greeted"}
-            )
-            self._report_candidate_to_platform(
-                card=card,
-                candidate_id=candidate_id,
-                card_decision="overlay_already_greeted",
-                final_status="skipped",
-                resume_view_seconds=self._monotonic() - opened_at,
-                score_detail=None,
-                coworker_checked=False,
-                ai_decision="",
-                ai_reason="overlay_already_greeted",
-                stage_timings=stage_timings,
-            )
-            self._close_resume_overlay(overlay)
-            return "skipped"
-
-        # 4. Coworker communication check
-        coworker_checked = True
-        coworker_res = self._evaluate_coworker(overlay)
-        if coworker_res.get("skip"):
-            reason = str(coworker_res.get("reason") or "coworker_within_threshold")
-            summary.skipped += 1
-            summary.coworker_skipped += 1
-            self._ledger_record_candidate(
-                candidate_id,
-                status="skipped",
-                electronic_opened=True,
-                reason=reason,
-                card=card,
-                duration_seconds=self._monotonic() - opened_at,
-            )
-            summary.candidate_outcomes.append(
-                {"candidate_id": candidate_id, "status": "skipped", "reason": reason}
-            )
-            self._report_candidate_to_platform(
-                card=card,
-                candidate_id=candidate_id,
-                card_decision=card_decision,
-                final_status="skipped",
-                resume_view_seconds=self._monotonic() - opened_at,
-                score_detail=None,
-                coworker_checked=True,
-                ai_decision="",
-                ai_reason=reason,
-                stage_timings=stage_timings,
-            )
-            self._close_resume_overlay(overlay)
-            return "skipped"
-        if not coworker_res.get("may_continue"):
-            reason = str(coworker_res.get("reason") or "coworker_unreadable_review")
-            summary.review += 1
-            self._ledger_record_candidate(
-                candidate_id,
-                status="review",
-                electronic_opened=True,
-                reason=reason,
-                card=card,
-                duration_seconds=self._monotonic() - opened_at,
-            )
-            summary.candidate_outcomes.append(
-                {"candidate_id": candidate_id, "status": "review", "reason": reason}
-            )
-            self._report_candidate_to_platform(
-                card=card,
-                candidate_id=candidate_id,
-                card_decision=card_decision,
-                final_status="review",
-                resume_view_seconds=self._monotonic() - opened_at,
-                score_detail=None,
-                coworker_checked=True,
-                ai_decision="",
-                ai_reason=reason,
-                stage_timings=stage_timings,
-            )
-            self._close_resume_overlay(overlay)
-            return "review"
-
-        # 5. Cropped PrintWindow(PW_RENDERFULLCONTENT=2) + anti-black/white assertion + Windows OCR
-        ocr_started_mono = self._monotonic()
-        ocr_started_dt = self._clock()
-        try:
-            ocr_ok, ocr_text, ocr_reason = self._capture_and_ocr_resume(overlay)
-        except _LoopHalt:
-            stage_timings.append(
-                self._make_stage_timing(candidate_id, "capture_ocr", ocr_started_mono, ocr_started_dt)
-            )
-            summary.review += 1
-            self._ledger_record_candidate(
-                candidate_id,
-                status="review",
-                electronic_opened=True,
-                reason="capture_black_frame",
-                card=card,
-                duration_seconds=self._monotonic() - opened_at,
-            )
-            summary.candidate_outcomes.append(
-                {"candidate_id": candidate_id, "status": "review", "reason": "capture_black_frame"}
-            )
-            self._report_candidate_to_platform(
-                card=card,
-                candidate_id=candidate_id,
-                card_decision=card_decision,
-                final_status="review",
-                resume_view_seconds=self._monotonic() - opened_at,
-                score_detail=None,
-                coworker_checked=coworker_checked,
-                ai_decision="",
-                ai_reason="capture_black_frame",
-                stage_timings=stage_timings,
-            )
-            self._last_capture_frame = None
-            raise
-        stage_timings.append(
-            self._make_stage_timing(candidate_id, "capture_ocr", ocr_started_mono, ocr_started_dt)
-        )
-        capture_frame = self._last_capture_frame
-        self._last_capture_frame = None
-
-        if not ocr_ok:
-            summary.review += 1
-            self._ledger_record_candidate(
-                candidate_id,
-                status="review",
-                electronic_opened=True,
-                reason=ocr_reason,
-                card=card,
-                duration_seconds=self._monotonic() - opened_at,
-            )
-            summary.candidate_outcomes.append(
-                {"candidate_id": candidate_id, "status": "review", "reason": ocr_reason}
-            )
-            self._report_candidate_to_platform(
-                card=card,
-                candidate_id=candidate_id,
-                card_decision=card_decision,
-                final_status="review",
-                resume_view_seconds=self._monotonic() - opened_at,
-                score_detail=None,
-                coworker_checked=coworker_checked,
-                ai_decision="",
-                ai_reason=ocr_reason,
-                stage_timings=stage_timings,
-                capture_frame=capture_frame,
-            )
-            self._close_resume_overlay(overlay)
-            return "review"
-
-        # 6. Job rule scoring + conditional DeepSeek AI overall review
-        try:
-            decision, reason, score_detail = self._score_and_ai_review(
-                card_text=card_text,
-                ocr_text=ocr_text,
-                summary=summary,
-                candidate_id=candidate_id,
-                stage_timings=stage_timings,
-            )
-        except _LoopHalt:
-            summary.review += 1
-            self._ledger_record_candidate(
-                candidate_id,
-                status="review",
-                electronic_opened=True,
-                reason="llm_auth_circuit_open",
-                card=card,
-                score_detail=score_detail,
-                duration_seconds=self._monotonic() - opened_at,
-                ai_decision="circuit_open",
-            )
-            summary.candidate_outcomes.append(
-                {"candidate_id": candidate_id, "status": "review", "reason": "llm_auth_circuit_open"}
-            )
-            self._report_candidate_to_platform(
-                card=card,
-                candidate_id=candidate_id,
-                card_decision=card_decision,
-                final_status="review",
-                resume_view_seconds=self._monotonic() - opened_at,
-                score_detail=score_detail,
-                coworker_checked=coworker_checked,
-                ai_decision="circuit_open",
-                ai_reason="llm_auth_circuit_open",
-                stage_timings=stage_timings,
-                ocr_text=ocr_text,
-                capture_frame=capture_frame,
-            )
-            raise
-
-        if reason.startswith("ai_overall_review"):
-            ai_decision = decision
-            ai_reason = reason
-        else:
-            ai_reason = reason
-
-        # 7. Satisfy minimum view duration before acting/closing
-        min_view_s = (
-            float(self.config.min_view_seconds_override)
-            if self.config.min_view_seconds_override is not None
-            else float(self.job_cfg.get("minimum_seconds", self.job_cfg.get("average_seconds", 10.0)))
-        )
-        elapsed_view = self._monotonic() - opened_at
-        if min_view_s > elapsed_view:
-            self._interruptible_sleep(min_view_s - elapsed_view)
-
-        if decision == "review":
-            summary.review += 1
-            self._ledger_record_candidate(
-                candidate_id,
-                status="review",
-                electronic_opened=True,
-                reason=reason,
-                card=card,
-                score_detail=score_detail,
-                duration_seconds=self._monotonic() - opened_at,
-                ai_decision=ai_decision,
-            )
-            summary.candidate_outcomes.append(
-                {
-                    "candidate_id": candidate_id,
-                    "status": "review",
-                    "reason": reason,
-                    "score": score_detail.get("score"),
-                }
-            )
-            self._report_candidate_to_platform(
-                card=card,
-                candidate_id=candidate_id,
-                card_decision=card_decision,
-                final_status="review",
-                resume_view_seconds=self._monotonic() - opened_at,
-                score_detail=score_detail,
-                coworker_checked=coworker_checked,
-                ai_decision=ai_decision,
-                ai_reason=ai_reason,
-                stage_timings=stage_timings,
-                ocr_text=ocr_text,
-                capture_frame=capture_frame,
-            )
-            self._close_resume_overlay(overlay)
-            return "review"
-
-        if decision != "greet":
-            summary.skipped += 1
-            self._ledger_record_candidate(
-                candidate_id,
-                status="skipped",
-                electronic_opened=True,
-                reason=reason,
-                card=card,
-                score_detail=score_detail,
-                duration_seconds=self._monotonic() - opened_at,
-                ai_decision=ai_decision,
-            )
-            summary.candidate_outcomes.append(
-                {
-                    "candidate_id": candidate_id,
-                    "status": "skipped",
-                    "reason": reason,
-                    "score": score_detail.get("score"),
-                }
-            )
-            self._report_candidate_to_platform(
-                card=card,
-                candidate_id=candidate_id,
-                card_decision=card_decision,
-                final_status="skipped",
-                resume_view_seconds=self._monotonic() - opened_at,
-                score_detail=score_detail,
-                coworker_checked=coworker_checked,
-                ai_decision=ai_decision,
-                ai_reason=ai_reason,
-                stage_timings=stage_timings,
-                ocr_text=ocr_text,
-                capture_frame=capture_frame,
-            )
-            self._close_resume_overlay(overlay)
-            return "skipped"
-
-        # 8. Eligible -> Dry-run or Live Greet + Receipt Verification
-        if self.config.dry_run:
-            summary.dry_run_eligible += 1
-            self._ledger_record_candidate(
-                candidate_id,
-                status="skipped",
-                electronic_opened=True,
-                reason="dry_run_eligible",
-                card=card,
-                score_detail=score_detail,
-                duration_seconds=self._monotonic() - opened_at,
-                ai_decision=ai_decision,
-            )
-            summary.candidate_outcomes.append(
-                {
-                    "candidate_id": candidate_id,
-                    "status": "dry_run_eligible",
-                    "reason": reason,
-                    "score": score_detail.get("score"),
-                }
-            )
-            self._report_candidate_to_platform(
-                card=card,
-                candidate_id=candidate_id,
-                card_decision=card_decision,
-                final_status="skipped",
-                resume_view_seconds=self._monotonic() - opened_at,
-                score_detail=score_detail,
-                coworker_checked=coworker_checked,
-                ai_decision=ai_decision,
-                ai_reason=f"dry_run_eligible:{ai_reason}",
-                stage_timings=stage_timings,
-                ocr_text=ocr_text,
-                capture_frame=capture_frame,
-            )
-            self._close_resume_overlay(overlay)
-            return "dry_run_eligible"
-
-        if overlay.greeting_button is None or overlay.greeting_button_name != "打招呼":
-            summary.review += 1
-            self._ledger_record_candidate(
-                candidate_id,
-                status="review",
-                electronic_opened=True,
-                reason="greeting_button_unavailable",
-                card=card,
-                score_detail=score_detail,
-                duration_seconds=self._monotonic() - opened_at,
-                ai_decision=ai_decision,
-            )
-            summary.candidate_outcomes.append(
-                {"candidate_id": candidate_id, "status": "review", "reason": "greeting_button_unavailable"}
-            )
-            self._report_candidate_to_platform(
-                card=card,
-                candidate_id=candidate_id,
-                card_decision=card_decision,
-                final_status="review",
-                resume_view_seconds=self._monotonic() - opened_at,
-                score_detail=score_detail,
-                coworker_checked=coworker_checked,
-                ai_decision=ai_decision,
-                ai_reason="greeting_button_unavailable",
-                stage_timings=stage_timings,
-                ocr_text=ocr_text,
-                capture_frame=capture_frame,
-            )
-            self._close_resume_overlay(overlay)
-            return "review"
-
-        self._pre_action_gate()
-        greet_started_mono = self._monotonic()
-        greet_started_dt = self._clock()
-        self.boss.dispatch_action(overlay.greeting_button)
-        final_status, receipt_reason = self._verify_greeting_receipt(overlay)
-        stage_timings.append(
-            self._make_stage_timing(candidate_id, "greet_click_verify", greet_started_mono, greet_started_dt)
-        )
-        if final_status == "sent":
-            summary.sent += 1
-        else:
-            summary.unknown += 1
-
-        self._ledger_record_candidate(
-            candidate_id,
-            status=final_status,
-            electronic_opened=True,
-            reason=f"{reason}|{receipt_reason}",
-            card=card,
-            score_detail=score_detail,
-            duration_seconds=self._monotonic() - opened_at,
-            ai_decision=ai_decision,
-        )
-        summary.candidate_outcomes.append(
-            {
-                "candidate_id": candidate_id,
-                "status": final_status,
-                "reason": receipt_reason,
-                "score": score_detail.get("score"),
-            }
-        )
-        self._report_candidate_to_platform(
+        return self._evaluate_open_overlay(
+            overlay,
             card=card,
             candidate_id=candidate_id,
-            card_decision=card_decision,
-            final_status=final_status,
-            resume_view_seconds=self._monotonic() - opened_at,
-            score_detail=score_detail,
-            coworker_checked=coworker_checked,
-            ai_decision=ai_decision,
-            ai_reason=f"{ai_reason}|{receipt_reason}" if ai_reason else receipt_reason,
+            summary=summary,
+            opened_at=opened_at,
             stage_timings=stage_timings,
-            ocr_text=ocr_text,
-            capture_frame=capture_frame,
+            card_text=card_text,
+            close_when_done=True,
         )
-        self._close_resume_overlay(overlay)
-        return final_status
 
     def _infer_active_module(self, state_info: dict[str, Any]) -> str:
         layers = getattr(self.boss, "bound_layers", None)
@@ -2156,6 +2533,178 @@ class ElectronGreetingLoop:
             ),
         )
 
+    # ------------------------------------------------------------------ Combined Auto-Reply & Force-Current Entry
+
+    def _maybe_interleave_auto_reply(
+        self,
+        summary: LoopSummary,
+        *,
+        trigger: str,
+        force_scan: bool = False,
+    ) -> None:
+        """Interleave unread message auto-reply at safe candidate boundaries, then restore Recommend page."""
+        if not self.config.auto_reply_enabled or self._auto_reply_handler is None or self.config.dry_run:
+            return
+        self._pre_action_gate()
+        unread = 0
+        badge_fn = getattr(self.boss, "read_unread_chat_badge", None)
+        if callable(badge_fn):
+            try:
+                unread = max(0, int(badge_fn() or 0))
+            except Exception:
+                unread = 0
+        now_mono = self._monotonic()
+        backstop_s = float(self.config.reply_backstop_seconds)
+        backstop_due = backstop_s > 0 and (now_mono - self._last_reply_check_mono) >= backstop_s
+        if unread <= 0 and not force_scan and not backstop_due:
+            return
+        self._last_reply_check_mono = now_mono
+        reply_res = self._auto_reply_handler(f"{trigger}:unread_badge={unread}")
+        if isinstance(reply_res, dict):
+            replied_delta = max(0, int(reply_res.get("replied_count") or 0))
+            if replied_delta > 0:
+                summary.replied += replied_delta
+                self._emit_progress(summary, stage="auto_reply_interleaved", detail=f"replied={replied_delta}")
+            if reply_res.get("navigated_chat"):
+                self._pre_action_gate()
+                state_after = self.boss.detect_state(ax_timeout_s=0.4)
+                if state_after.get("state") == "workbench_ready":
+                    self._ensure_recommend_ready(state_after, force_job_sync=False)
+
+    def _run_force_current_resume_entry(
+        self,
+        summary: LoopSummary,
+        seen_candidates: set[str],
+        *,
+        consecutive_greetings: int,
+        rest_after: int,
+        rest_seconds: float,
+    ) -> int:
+        """Start directly from the currently open BOSS resume overlay (or current scroll position) without resetting."""
+        self._pre_action_gate()
+        state_info = self.boss.detect_state(ax_timeout_s=0.35)
+        if state_info.get("state") != "workbench_ready":
+            return consecutive_greetings
+
+        # Preserve current Recommend scroll offset & open overlay — do NOT force job dropdown switch on entry!
+        self._recommend_job_synced = True
+        _, disp_zh = self._current_display_info()
+        open_ov = self.boss.extract_resume_overlay()
+
+        if open_ov is not None and open_ov.capture_bounds():
+            cur_ov: be.ResumeOverlay | None = open_ov
+            processed_names: list[str] = []
+            step_idx = 0
+            while (
+                cur_ov is not None
+                and summary.sent < self.config.target
+                and summary.viewed < self.config.max_views
+            ):
+                self._pre_action_gate()
+                step_idx += 1
+                ov_sig = cur_ov.identity_signature() if hasattr(cur_ov, "identity_signature") else ""
+                cid = f"overlay-{ov_sig}" if ov_sig else f"current-resume-{step_idx}-{uuid.uuid4().hex[:8]}"
+                seen_candidates.add(cid)
+                alias = _extract_candidate_alias(None, cid, overlay=cur_ov)
+                if step_idx == 1:
+                    self._emit_log("info", f"[{disp_zh}] 强制从当前开始打招呼：已定位当前打开简历（{alias}），直接评估推进")
+                summary.viewed += 1
+                opened_at = self._monotonic()
+                card_txt = "\n".join(
+                    cur_ov.header_texts
+                    or ([cur_ov.candidate_name] if getattr(cur_ov, "candidate_name", "") else [])
+                )
+                if getattr(cur_ov, "candidate_name", "").strip():
+                    processed_names.append(cur_ov.candidate_name.strip())
+
+                outcome = self._evaluate_open_overlay(
+                    cur_ov,
+                    card=None,
+                    candidate_id=cid,
+                    summary=summary,
+                    opened_at=opened_at,
+                    stage_timings=[],
+                    card_text=card_txt,
+                    close_when_done=False,
+                )
+                self._emit_progress(summary, stage="candidate_processed", detail=outcome)
+
+                if outcome == "sent":
+                    consecutive_greetings += 1
+                    if summary.sent >= self.config.target:
+                        self._close_resume_overlay(cur_ov)
+                        summary.state = "completed"
+                        summary.stop_reason = "target_reached"
+                        return consecutive_greetings
+                    if rest_after > 0 and consecutive_greetings >= rest_after and rest_seconds > 0:
+                        consecutive_greetings = 0
+                        self._close_resume_overlay(cur_ov)
+                        self._maybe_interleave_auto_reply(summary, trigger="rest_interval", force_scan=True)
+                        self._emit_log("info", f"rest_after_greetings count={rest_after} seconds={rest_seconds}")
+                        self._emit_progress(summary, stage="resting", detail=f"{rest_seconds}s")
+                        self._interruptible_sleep(rest_seconds)
+                        break
+
+                if summary.viewed >= self.config.max_views:
+                    self._close_resume_overlay(cur_ov)
+                    summary.state = "completed"
+                    summary.stop_reason = "max_views_reached"
+                    return consecutive_greetings
+
+                # Check if unread chat messages arrived — if so, close overlay so we can service unread messages immediately
+                badge_fn = getattr(self.boss, "read_unread_chat_badge", None)
+                unread_now = 0
+                if self.config.auto_reply_enabled and callable(badge_fn):
+                    with contextlib.suppress(Exception):
+                        unread_now = int(badge_fn() or 0)
+                if unread_now > 0:
+                    self._close_resume_overlay(cur_ov)
+                    self._maybe_interleave_auto_reply(summary, trigger="unread_badge", force_scan=True)
+                    break
+
+                # Step directly to next candidate via overlay 下一位 button when available
+                next_ov = self._advance_overlay_to_next_candidate(cur_ov)
+                if next_ov is not None:
+                    cur_ov = next_ov
+                    continue
+                self._close_resume_overlay(cur_ov)
+                break
+
+            # Mark cards up to the last processed overlay candidate (or offscreen-above cards) as seen
+            # so card-list continuation advances downward from the very next candidate without restarting at card #1.
+            cards_after = self.boss.extract_recommend_cards()
+            if cards_after:
+                anchor_idx = -1
+                if processed_names:
+                    target_names = set(processed_names)
+                    for idx_c, c_item in enumerate(cards_after):
+                        if any(nm in " ".join(c_item.texts) for nm in target_names):
+                            anchor_idx = idx_c
+                if anchor_idx >= 0:
+                    for c_skip in cards_after[: anchor_idx + 1]:
+                        seen_candidates.add(candidate_fingerprint(c_skip))
+                else:
+                    first_vis = next((i for i, c_it in enumerate(cards_after) if not c_it.is_offscreen), 0)
+                    for c_skip in cards_after[:first_vis]:
+                        seen_candidates.add(candidate_fingerprint(c_skip))
+            return consecutive_greetings
+
+        # No open overlay: start from the currently visible on-screen card at current scroll position (skip offscreen-above)
+        if self._infer_active_module(state_info) == "recommend":
+            cards_now = self.boss.extract_recommend_cards()
+            if cards_now:
+                first_visible_idx = next((i for i, c_it in enumerate(cards_now) if not c_it.is_offscreen), 0)
+                if first_visible_idx > 0:
+                    for c_skip in cards_now[:first_visible_idx]:
+                        seen_candidates.add(candidate_fingerprint(c_skip))
+                    self._emit_log(
+                        "info",
+                        f"[{disp_zh}] 强制从当前浏览位置开始打招呼：保留当前滚动位置（跳过上方 {first_visible_idx} 张已滚过卡片）",
+                    )
+                else:
+                    self._emit_log("info", f"[{disp_zh}] 强制从当前推荐列表可见候选人开始打招呼")
+        return consecutive_greetings
+
     # ------------------------------------------------------------------ Main Loop
 
     def run(self) -> LoopSummary:
@@ -2171,6 +2720,8 @@ class ElectronGreetingLoop:
         )
         seen_candidates: set[str] = set()
         consecutive_greetings = 0
+        candidates_since_reply_check = 0
+        self._last_reply_check_mono = self._monotonic()
         rest_after = (
             int(self.config.rest_after_greetings_override)
             if self.config.rest_after_greetings_override is not None
@@ -2182,8 +2733,13 @@ class ElectronGreetingLoop:
             else float(self.job_cfg.get("rest_seconds", 30.0))
         )
         empty_scroll_rounds = 0
+        force_entry_pending = str(self.config.start_mode or "normal") == "force_current_resume"
 
-        self._emit_log("info", f"loop_started target={self.config.target} dry_run={self.config.dry_run}")
+        self._emit_log(
+            "info",
+            f"loop_started target={self.config.target} dry_run={self.config.dry_run} "
+            f"start_mode={self.config.start_mode} auto_reply={self.config.auto_reply_enabled}",
+        )
         self._emit_progress(summary, stage="started")
         if self._platform_reporter is not None:
             try:
@@ -2193,6 +2749,18 @@ class ElectronGreetingLoop:
 
         while True:
             try:
+                if force_entry_pending:
+                    force_entry_pending = False
+                    consecutive_greetings = self._run_force_current_resume_entry(
+                        summary,
+                        seen_candidates,
+                        consecutive_greetings=consecutive_greetings,
+                        rest_after=rest_after,
+                        rest_seconds=rest_seconds,
+                    )
+                    if summary.state == "completed":
+                        break
+
                 if summary.sent >= self.config.target:
                     summary.state = "completed"
                     summary.stop_reason = "target_reached"
@@ -2204,6 +2772,9 @@ class ElectronGreetingLoop:
 
                 # Pre-step safety gate before inspecting/scrolling cards
                 self._pre_action_gate()
+
+                # Check unread messages before scanning next batch of recommend cards
+                self._maybe_interleave_auto_reply(summary, trigger="batch_boundary")
 
                 state_info = self.boss.detect_state(ax_timeout_s=0.3)
                 if state_info.get("state") != "workbench_ready":
@@ -2293,6 +2864,7 @@ class ElectronGreetingLoop:
                     seen_candidates.add(cid)
                     outcome = self._process_single_card(card, cid, summary)
                     self._emit_progress(summary, stage="candidate_processed", detail=outcome)
+                    candidates_since_reply_check += 1
 
                     if outcome == "sent":
                         consecutive_greetings += 1
@@ -2302,12 +2874,25 @@ class ElectronGreetingLoop:
                             break
                         if rest_after > 0 and consecutive_greetings >= rest_after and rest_seconds > 0:
                             consecutive_greetings = 0
+                            candidates_since_reply_check = 0
+                            self._maybe_interleave_auto_reply(summary, trigger="rest_interval", force_scan=True)
                             self._emit_log(
                                 "info",
                                 f"rest_after_greetings count={rest_after} seconds={rest_seconds}",
                             )
                             self._emit_progress(summary, stage="resting", detail=f"{rest_seconds}s")
                             self._interruptible_sleep(rest_seconds)
+                            continue
+
+                    every_n = max(1, int(self.config.reply_check_every_n or 3))
+                    force_reply_scan = candidates_since_reply_check >= every_n
+                    if force_reply_scan:
+                        candidates_since_reply_check = 0
+                    self._maybe_interleave_auto_reply(
+                        summary,
+                        trigger="every_n" if force_reply_scan else "after_candidate",
+                        force_scan=force_reply_scan,
+                    )
 
                 if summary.state == "completed":
                     break

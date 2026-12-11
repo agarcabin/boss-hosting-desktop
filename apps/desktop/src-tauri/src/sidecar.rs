@@ -35,6 +35,9 @@ pub fn rpc_timeout_for_method(method: &str) -> Duration {
         | "boss.sync_yesterday_performance"
         | "display.install_virtual_display"
         | "display.verify_switch"
+        | "run.start"
+        | "run.force_start_from_current_resume"
+        | "reply.force_current_dialog"
         | "updater.download"
         | "updater.check" => Duration::from_secs(LONG_RPC_TIMEOUT_SECS),
         _ => Duration::from_secs(RPC_TIMEOUT_SECS),
@@ -943,6 +946,9 @@ mod tests {
             "boss.sync_yesterday_performance",
             "display.install_virtual_display",
             "display.verify_switch",
+            "run.start",
+            "run.force_start_from_current_resume",
+            "reply.force_current_dialog",
             "updater.download",
             "updater.check",
         ] {

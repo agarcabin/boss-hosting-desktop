@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **当前版本**：`v0.0.1-beta.4`（`beta` 测试版通道；`main` 正式版保持 `v0.0.1`，纪元 `epoch: 2`）
+- **当前版本**：`v0.0.1-beta.5`（`beta` 测试版通道；`main` 正式版保持 `v0.0.1`，纪元 `epoch: 2`）
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **更新日期**：`2026-12-11`
 
@@ -19,20 +19,20 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.4）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.5）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
 │       │   ├── components/
 │       │   │   ├── PlatformAuthGate.tsx    # 极简独立居中登录窗（标题「招呼托管平台桌面端」、外部网页注册链接、折叠高级设置）
-│       │   │   ├── HostingTab.tsx          # 一键自检、BOSS 在招岗位映射、丰富 7 维托管看板、实时日志一键复制/导出与悬浮条开关
-│       │   │   ├── GreetingTab.tsx         # 「招呼」主标签（招呼设置：云端词库/离线模式；招呼记录：本次/今日与全部历史切换、复制摘要与中文原因）
+│       │   │   ├── HostingTab.tsx          # 一键自检、BOSS 在招岗位映射、同步自动回复联动、「强制从当前开始打招呼」、7 维托管看板与日志复制/导出
+│       │   │   ├── GreetingTab.tsx         # 「招呼」主标签（招呼设置：云端词库/离线模式；招呼记录：本次/今日与全部历史切换、复制摘要与可读天数原因）
 │       │   │   ├── BrandCloudIcon.tsx      # 统一绿底白云彩品牌矢量徽标组件（与图标套件、托盘与 favicon 一致）
 │       │   │   ├── HudBarApp.tsx           # 主屏顶部悬浮看板条（置顶无边框胶囊，实时统计、异常红警、一键暂停/切回主屏）
 │       │   │   ├── BossJobMappingPanel.tsx # 托管页核心：BOSS 在招岗位 + 实时指标 ⇄ 云端企业/岗位映射、目标切换与昨日业绩状态条
 │       │   │   ├── CloudJobSelectorCard.tsx# 词库页云端企业/岗位快捷选择与实时词库状态
 │       │   │   ├── SearchableSelect.tsx    # 离线支持汉字/全拼/拼音首字母搜索的下拉框
-│       │   │   ├── ReplyTab.tsx            # 「回复」主标签（回复设置：三轨 RAG 公开轨锁死 + 岗位白名单；回复记录：静默队列/接管/明细）
+│       │   │   ├── ReplyTab.tsx            # 「回复」主标签（顶部自动回复控制中心、「强制从当前对话框开始回复」+预览、独立监听启停、实时[auto_reply]日志流）
 │       │   │   ├── JobsTab.tsx             # 云端岗位词库同步、本地离线岗位开关配置（内嵌于招呼设置）
 │       │   │   ├── SettingsTab.tsx         # 云端 RAG/AI 状态、Parsec VDD 虚拟副屏、离线补传队列、Beta 更新开关与错误上报
 │       │   │   ├── AnomalyAlertBanner.tsx  # 置顶异常/人机验证冻结告警条（召回主屏/复查恢复/一键上报）
@@ -56,11 +56,12 @@ boss-hosting-desktop/
 │       │   ├── wordbook_notice.test.ts     # 云端词库版本变更提醒与安全链接前端单元测试
 │       │   ├── tabs_and_hud.test.ts        # 4 页签顺序、分段记录视图与顶部悬浮看板条配置单测
 │       │   ├── log_tools.test.ts           # 日志脱敏复制/导出格式化、明细摘要与全端图标统一单测
+│       │   ├── beta5_force_and_reply.test.ts # 双「强制从当前开始」入口、自动回复控制中心与 RPC 超时契约单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.4）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.4）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.4）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.5）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.5）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.5）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -71,16 +72,17 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.0.1-beta.4、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.0.1-beta.5、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
-│   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报与业务调度
+│   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
 │   ├── platform_client.py              # 云端 /platform/ 客户端、DPAPI 会话存储与离线重试队列
 │   ├── updater.py                      # 双通道自动更新、防 v0.1.0 回退、SHA-256 校验与便携版热替换脚本
 │   ├── error_reporter.py               # 严格脱敏错误上报器与持久化离线重试队列
-│   ├── adapters/boss_electron.py       # BOSS Electron Win32 UIA3 自动化、在招岗位拉取与副屏切屏验证
+│   ├── adapters/boss_electron.py       # BOSS Electron Win32 UIA3 自动化（多 DPI 副屏安全裁剪、消息未读会话扫描与零抢焦点发信）
 │   ├── virtual_display.py              # Parsec VDD 虚拟副屏自动安装、启用与检测
-│   ├── electron_greeting_loop.py       # 推荐牛人自动筛选与打招呼主循环（支持映射热切换）
+│   ├── electron_greeting_loop.py       # 推荐牛人自动筛选与打招呼主循环（支持当前简历强制起步、防卡同一候选人与自动回复穿插）
+│   ├── electron_auto_reply.py          # 原生 BOSS Electron 自动回复控制器（独立高频轮询 + 打招呼联动穿插 + 当前对话框强制回复）
 │   ├── anomaly_monitor.py              # 页面异常、人机验证、登录失效、黑屏监控与强制冻结
 │   ├── llm_client.py                   # AI 复盘客户端、PII 脱敏、数据围栏与 401/402/403 熔断
 │   ├── config_provider.py              # 非敏感配置（含 check_beta_updates）与 DPAPI 凭据隔离
@@ -148,6 +150,22 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1-beta.5` — `2026-12-11`（深度对齐原版招呼/回复闭环 Skill：根治同事沟通 >7 天误判、修复副屏混合 DPI 裁剪与防卡死同一候选人、打通独立/联动自动回复闭环、新增双「强制从当前开始」实操入口）
+- **根治同事沟通超过 7 天（如 `2026-08-15 05:20`，118 天前）仍被误判为「`7_days` 内，自动跳过」（`engine/coworker_progress.py` / `engine/adapters/boss_electron.py` / `engine/electron_greeting_loop.py` / `engine/hosting_sidecar/server.py`）**：
+  - **严格时间解析优先级**：按 `YYYY-MM-DD HH:MM(:SS)`（兼容 `-`/`.`/`/`/`年月日`） > `YYYY-MM-DD` > `MM月DD日` / `MM-DD` > `今天/昨天/前天 [HH:MM]` 与 `刚刚/N分钟前/N小时前/N天前`（排除 `活跃`/`在线` 后缀） > 独立纯 `HH:MM`（仅当左侧无残缺日期前缀时才锚定为今天）递减消费匹配区间，彻底杜绝从 `2026-08-15 05:20` 中截出 `05:20` 当成今天、或把右侧栏 `刚刚活跃`/`今日活跃`/`我的沟通进度` 混入同事沟通记录；
+  - **人类可读日期与天数决策文案**：全面消除生硬的 `7_days`，7 天内自动跳过明确输出 `同事 YYYY-MM-DD HH:MM（N 天前）已沟通，7 天内自动跳过`，超过 7 天放行则在运行日志与候选人评估明细同步记录 `同事上次沟通于 YYYY-MM-DD HH:MM（N 天前，超过 7 天放行）`；当「我的沟通进度」遮挡同事面板时自动点击切回「同事沟通进度」复读。
+- **根治切至副屏（如 Parsec VDD 100% DPI vs 主屏 175% DPI）后连续刷「简历浮层显示已沟通过，自动跳过」（`engine/adapters/boss_electron.py` / `engine/electron_greeting_loop.py`）**：
+  - **跨 DPI 浮层控件识别与实时坐标裁剪**：放宽 `extract_resume_overlay` 对 100% DPI 副屏下小尺寸（`16x16`/`20x20`）无名关闭 `×` 与翻页 `>`/`<` 图标控件的几何识别阈值（`8..120px` / `8..140px`，覆盖 `Group`/`Button`/`Hyperlink`/`Image`/`Text`）；`switch_display` 与 `capture_region_frame` 实时刷新 `GetWindowRect` 并自动归一化主副屏混合 DPI 缩放偏移，杜绝副屏负/高偏移坐标或 DPI 混算导致点偏和截空；
+  - **防卡死同一候选人检测与显示器日志透明化**：打开新卡片前若残留旧浮层先验证关闭（含 `InvokePattern` 与零抢焦点 `WM_KEYDOWN VK_ESCAPE` 兜底），新浮层比对 `ResumeOverlay.identity_signature()` 发现与上一位候选人完全相同时自动关闭重试或安全中止（`overlay_stuck_same_candidate`），并在侧栏日志与决策明细全程打印 `[主屏]` / `[副屏]` 与脱敏候选人标识。
+- **深度对齐 `boss-auto-reply` 与 `boss-recruiting` 打通自动回复双模式闭环（`engine/adapters/boss_electron.py` / `engine/electron_auto_reply.py` / `engine/electron_greeting_loop.py` / `engine/hosting_sidecar/server.py` / `ReplyTab.tsx` / `HostingTab.tsx`）**：
+  - 新增 `BossElectronAdapter` 原生聊天能力：左侧「消息」未读红点读取（`read_unread_chat_badge`）、会话列表扫描与「未读」筛选恢复（`scan_chat_conversations`）、当前会话气泡/职位头/人工草稿几何与 DOM 双路径读取（`read_current_chat_dialog`）及三层零抢焦点输入框写入 + `InvokePattern` 优先发送校验（`send_chat_reply_segments`）；
+  - 新增 `ElectronAutoReplyController`：支持**独立回复托管模式**（「回复」页一键启动高频轮询未读消息）与**打招呼+自动回复联动模式**（「托管」页默认勾选「同步启用自动回复」，在检测到未读红点 > 0、每处理 N 人及休息间隙自动穿插切至「消息」页回复未读候选人后再自动切回「推荐」页继续打招呼），调用云端公开轨 `/platform/api/v1/knowledge/query`（`channel="external"`, `include_internal=False`），无答案时发送待核实保底话术并上报未答问题单，全程实时推送 `[auto_reply]` 日志流与防重复轮次指纹。
+- **新增双「强制从当前开始」实操入口（`server.py` / `sidecar.rs` / `ipc.ts` / `HostingTab.tsx` / `ReplyTab.tsx`）**：
+  - **回复页新增 `强制从当前对话框开始回复`**（`reply.force_current_dialog`，支持直接发送与「预览」）：先自动清理残留非验证异常（如历史 `window_lost`），不切换会话、不要求未读红点，直接读取 BOSS 当前已打开聊天窗口内的候选人对话并结合映射岗位调用云端知识库生成回复发送；
+  - **托管页新增 `强制从当前开始打招呼`**（`run.force_start_from_current_resume`）：自动清理残留异常与旧暂停状态（若遇真实人机验证 CAPTCHA 仍严格按红线立即冻结绝不绕过），不重置回推荐页顶部第 1 张卡片，直接从当前已打开的电子简历浮层（或当前滚动位置卡片）开始评估、打招呼并顺次推进 `下一位` 直至完成配额。
+- **发版升至 `0.0.1-beta.5`（仅推送 `beta`，`main` 零改动）**：
+  - 全端统一升级版本为 **`0.0.1-beta.5`**（`app.manifest: 0.0.1.5`，`channel: "beta"`, `epoch: 2`），Rust `sidecar.rs` 为两项强制起步 RPC 配置 120s 长超时预算，新增 `tests/test_beta5_coworker_display_reply_force.py` 与 `apps/desktop/tests/beta5_force_and_reply.test.ts`。
 
 ### `v0.0.1-beta.4` — `2026-12-11`（根治全员命中「同事沟通时间格式无法解析，保守转人工」+ 新增日志一键复制/导出与明细筛选 + 全端统一绿底白云彩图标套件）
 - **P0 根治「同事沟通时间格式无法解析，保守转人工（`coworker_time_unreadable`）」（`engine/adapters/boss_electron.py` / `engine/coworker_progress.py` / `engine/electron_greeting_loop.py`）**：
