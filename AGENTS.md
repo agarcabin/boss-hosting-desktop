@@ -32,7 +32,7 @@
 
 | 路径 | 职责 |
 | :--- | :--- |
-| `apps/desktop/package.json` | 前端依赖、版本（当前 `beta` 为 `0.0.1-beta.1`）与脚本（`typecheck`/`test`/`build`） |
+| `apps/desktop/package.json` | 前端依赖、版本（当前 `beta` 为 `0.0.1-beta.2`）与脚本（`typecheck`/`test`/`build`） |
 | `apps/desktop/src/App.tsx` | 主应用状态机、独立登录窗与侧栏切换、全局异常捕获、错误上报弹窗挂载 |
 | `apps/desktop/src/components/PlatformAuthGate.tsx` | 独立居中登录/白名单注册窗、版本通道角标、3 项 DPAPI 启动选项 |
 | `apps/desktop/src/components/HostingTab.tsx` | 一键自检（含 BOSS 岗位拉取、虚拟副屏验证与自动更新）、实时映射、启停托管 |

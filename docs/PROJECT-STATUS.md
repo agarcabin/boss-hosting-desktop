@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **当前版本**：`v0.0.1-beta.1`（`beta` 测试版通道；`main` 正式版保持 `v0.0.1`，纪元 `epoch: 2`）
+- **当前版本**：`v0.0.1-beta.2`（`beta` 测试版通道；`main` 正式版保持 `v0.0.1`，纪元 `epoch: 2`）
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **更新日期**：`2026-12-11`
 
@@ -19,7 +19,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（v0.0.1）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.2）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、全局错误拦截与上报弹窗
@@ -52,9 +52,9 @@ boss-hosting-desktop/
 │       │   ├── wordbook_notice.test.ts     # 云端词库版本变更提醒与安全链接前端单元测试
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（v0.0.1）
-│           ├── tauri.conf.json             # Tauri 2 窗口/安全 CSP/NSIS 打包配置（v0.0.1）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（0.0.1.0）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.2）
+│           ├── tauri.conf.json             # Tauri 2 窗口/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.2）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.2）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo（含版本/通道）、安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸与独立登录窗几何管理
@@ -65,7 +65,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单与交互
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.0.1、通道 stable/beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.0.1-beta.2、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报与业务调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -87,6 +87,7 @@ boss-hosting-desktop/
 ├── tests/                              # Python 离线单元测试集（45+ 测试文件）
 └── docs/
     ├── PROJECT-STATUS.md               # 本文件（实时项目说明书）
+    ├── CONVERGENCE-CHECKLIST.md        # 旧服务（/console、/rag、/dashboard、kanban）收敛至 /platform/ 核对清单
     ├── PLAN.md                         # 初始总体架构与分阶段设计方案
     └── GATE0-ELECTRON-SELECTORS.md     # BOSS Electron UIA3 控件树探测基准
 ```
@@ -130,9 +131,9 @@ boss-hosting-desktop/
 
 ## 三、当前待办与端云联调注意事项
 
-1. **云端 `/platform/api/v1/desktop/updates/latest` 清理历史 `v0.1.0` 归档（建议服务端同步处理）**：
-   - 经 `2026-12-11` 实测，线上 `GET /platform/api/v1/desktop/updates/latest?channel=stable&current_version=0.0.1` 当前仍会从 GitHub Releases 读取到历史归档标签 `v0.1.0`（`published_at: 2026-12-10T10:09:08Z`，`source: github_releases`）并返回 `has_update: true`。
-   - **桌面端已内置强防回退保护**，会自动忽略该历史 `v0.1.0` 并判定 `v0.0.1` 为当前最新；但建议后续在云端平台服务端同步过滤历史 `v0.1.0`（或在发布 `v0.0.1` / `v0.0.2` 正式 Release 后在云端发布表写入新纪元记录），避免服务端接口返回过期的 `has_update: true`。
+1. **云端 `/platform/api/v1/desktop/updates/latest` 历史 `v0.1.0` 已拦截 + Beta 发布记录补齐**：
+   - 经 `2026-12-11` Wave 2-B 实测，线上 `GET /platform/api/v1/desktop/updates/latest`（`stable` 与 `beta`）已由服务端数据库基线接管（`source: database`，`latest_version: 0.0.1`），**不再返回历史归档 `v0.1.0`**；桌面端同时保留 Python/Rust 双侧防 `v0.1.0` 回退保护。
+   - 后续可在发布正式或 Beta 产物后向服务端发布表写入对应 `0.0.1-beta.2` / `0.0.2` 的下载 URL 与 `sha256`，使客户端一键自检可直接触发云端自动下载更新。
 2. **Ed25519 发布验签公钥注入（后续发版增强）**：
    - 当前所有更新包均已强制执行 SHA-256 校验；Rust 侧已完备支持 Ed25519 验签（`apps/desktop/src-tauri/src/updater.rs`），后续正式对外大规模分发时可在 CI Secrets 注入签发私钥并在 `tauri.conf.json` 配置公钥。
 3. **本机便携版运行时说明**：
@@ -141,6 +142,18 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1-beta.2`（Wave 2-B）— `2026-12-11`（统一升版 `0.0.1-beta.2`、端云全链路只读健康核验与旧服务收敛清单）
+- **全端统一递增至 `0.0.1-beta.2`（严守 `beta` 专属发版铁律，`main` 零改动）**：
+  - 同步递增 `apps/desktop/package.json`、`apps/desktop/package-lock.json`、`apps/desktop/src-tauri/tauri.conf.json`、`apps/desktop/src-tauri/Cargo.toml`、`apps/desktop/src-tauri/app.manifest`（`0.0.1.2`）、`engine/version.json`（`version: "0.0.1-beta.2"`, `channel: "beta"`, `epoch: 2`）、`engine/updater.py` `APP_VERSION` 以及前端默认回退与预览 Mock 版本常量；
+  - 将 `apps/desktop/tests/wordbook_notice.test.ts` 正式纳入 `npm test` 套件，并修复 `apps/desktop/src/lib/wordbookNotice.ts` 的 ESM `.ts` 扩展名导入以兼容 Node 24 原生 TypeScript 测试运行器；
+  - 增强 `tests/test_recommend_navigation_and_models.py` 的 `test_beta_version_alignment` 断言，覆盖 `app.manifest` 四段版本号（`0.0.1.2`）与 `epoch == 2` 一致性校验。
+- **端云全链路只读/安全连通核验（对接线上 `/platform/`，零真实发信/零绕过验证）**：
+  - 实测 `GET /platform/api/v1/desktop/updates/latest`（`channel=beta&current_version=0.0.1-beta.1` 与 `channel=stable&current_version=0.0.1`），确认服务端已由数据库基线接管（`source=database`、`latest_version=0.0.1`）且与客户端双侧阻断历史 `v0.1.0`；
+  - 实测确认 `%LOCALAPPDATA%\BossHostingDesktop\platform_retry_queue.json` 路径初始化就绪，并通过隔离临时目录验证离线入队落盘 → 新实例重载恢复 → 在线 `flush_retry_queue()` 成功补传清零闭环；
+  - 实测确认 `engine/combined_reply/backend/scripts/cloud.py` 调用 `query_knowledge()` 硬锁 `channel="external"`、`include_internal=False`，且在服务端模拟返回 `internal` 来源时二次拦截并强制转人工（`action="manual"`, `blocked_internal_sources=1`）。
+- **新增《旧服务收敛切换核对清单》（[docs/CONVERGENCE-CHECKLIST.md](CONVERGENCE-CHECKLIST.md)）**：
+  - 系统整理旧 `/console/`、`/rag/`、`/dashboard/` 与 `kanban.agar-cabin.site` 迁移至统一 `/platform/` 前的逐项对账、观察期与回滚预案（不改动线上旧服务），并通过 `privacy_gate.py` 0 findings 校验。
 
 ### `beta`（Wave 1-B）— `2026-12-11`（桌面端可靠闭环补齐：平台断网重传队列落盘持久化 + 自动回复三轨 RAG 对外锁死与来源日志 + 云端词库版本变更提醒）
 - **平台断网重传队列磁盘持久化与自动补传（`engine/state_paths.py` / `engine/platform_client.py` / `engine/hosting_sidecar/server.py`）**：

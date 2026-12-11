@@ -1,5 +1,5 @@
 import type { EffectiveWordbookInfo, SyncedWordbookItem } from '../types/ipc';
-import { DEFAULT_WEB_PLATFORM_BASE_URL } from './authLinks';
+import { DEFAULT_WEB_PLATFORM_BASE_URL } from './authLinks.ts';
 
 export interface WordbookVersionNoticeModel {
   key: string;

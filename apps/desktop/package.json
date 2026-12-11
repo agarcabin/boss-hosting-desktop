@@ -1,12 +1,12 @@
 {
   "name": "boss-hosting-desktop",
   "private": true,
-  "version": "0.0.1-beta.1",
+  "version": "0.0.1-beta.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/pinyin.test.ts tests/auth_gate.test.ts",
+    "test": "node --test tests/pinyin.test.ts tests/auth_gate.test.ts tests/wordbook_notice.test.ts",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri"
