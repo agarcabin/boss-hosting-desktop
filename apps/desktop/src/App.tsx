@@ -171,6 +171,11 @@ export function App(): React.JSX.Element {
   const leaveCollapseTimerRef = useRef<number | null>(null);
   const lastStandaloneSyncRef = useRef<boolean | null>(null);
   const lastGlobalErrTsRef = useRef<number>(0);
+  const activeAlertCodeRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activeAlertCodeRef.current = activeAlert?.code ?? null;
+  }, [activeAlert]);
 
   const clearLeaveCollapseTimer = useCallback(() => {
     if (leaveCollapseTimerRef.current !== null) {
@@ -432,6 +437,20 @@ export function App(): React.JSX.Element {
             typeof ev.mode === 'string'
           ) {
             setBossWindow(ev);
+            if (ev.attached && ev.boss_visible && activeAlertCodeRef.current === 'window_lost') {
+              void ipc
+                .getAnomalyStatus({ inspect: true, clear_if_resolved: true })
+                .then((st) => {
+                  if (!active) return;
+                  if (!st.active_alert) {
+                    setActiveAlert(null);
+                    setResumeRejectedMessage(null);
+                  }
+                })
+                .catch(() => {
+                  // Ignore transient check errors.
+                });
+            }
           }
         },
         onRunState: (st) => {
@@ -460,6 +479,15 @@ export function App(): React.JSX.Element {
         },
         onHealthAlert: (rawAlert) => {
           if (!active) return;
+          const rawObj = rawAlert as unknown as Record<string, unknown>;
+          if (rawObj && rawObj.cleared === true) {
+            const clearedCode = typeof rawObj.cleared_code === 'string' ? rawObj.cleared_code : '';
+            setActiveAlert((prev) =>
+              !prev || !clearedCode || prev.code === clearedCode ? null : prev,
+            );
+            setResumeRejectedMessage(null);
+            return;
+          }
           const normalized = normalizeHealthAlert(rawAlert);
           setActiveAlert(normalized);
           if (normalized.reminder) {
@@ -569,10 +597,20 @@ export function App(): React.JSX.Element {
           on_secondary_display: false,
           display: 'primary',
         }));
-        setActiveAlert((prev) =>
-          prev ? { ...prev, boss_on_secondary_display: false } : prev,
-        );
-        notify('已将 BOSS 窗口召回至主屏前台，请人工完成验证后再恢复', 'info');
+        if (
+          res.cleared_window_lost ||
+          res.active_alert === null ||
+          activeAlert?.code === 'window_lost'
+        ) {
+          setActiveAlert(null);
+          setResumeRejectedMessage(null);
+          notify('已将 BOSS 窗口召回至主屏前台，窗口失联状态已解除', 'info');
+        } else {
+          setActiveAlert((prev) =>
+            prev ? { ...prev, boss_on_secondary_display: false } : prev,
+          );
+          notify('已将 BOSS 窗口召回至主屏前台，请人工完成验证后再恢复', 'info');
+        }
       } else {
         notify(`召回 BOSS 失败（${res.reason ?? '未找到窗口'}）`, 'error');
       }
@@ -581,7 +619,7 @@ export function App(): React.JSX.Element {
     } finally {
       setAlertBusyAction(null);
     }
-  }, [notify]);
+  }, [activeAlert?.code, notify]);
 
   const handleResumeHosting = useCallback(async () => {
     setAlertBusyAction('resume');
@@ -614,7 +652,10 @@ export function App(): React.JSX.Element {
         );
       } else if (rawMsg.includes('no_active_run')) {
         try {
-          const check = await ipc.getAnomalyStatus({ inspect: true });
+          const check = await ipc.getAnomalyStatus({
+            inspect: true,
+            clear_if_resolved: true,
+          });
           if (check.active_alert) {
             setActiveAlert(normalizeHealthAlert(check.active_alert));
             setResumeRejectedMessage(

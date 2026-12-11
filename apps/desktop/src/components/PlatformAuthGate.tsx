@@ -1,9 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
-  CheckCircle2,
   ChevronDown,
   Cloud,
+  ExternalLink,
   Eye,
   EyeOff,
   KeyRound,
@@ -13,15 +13,17 @@ import {
   Minus,
   RefreshCw,
   RotateCcw,
-  Server,
   ShieldCheck,
   Sparkles,
-  UserPlus,
   WifiOff,
   X,
 } from 'lucide-react';
 import type { PlatformRole, PlatformStatusResult } from '../types/ipc';
 import { DEFAULT_PLATFORM_BASE_URL, ipc } from '../lib/ipc';
+import {
+  buildPlatformRegisterUrl,
+  STANDALONE_LOGIN_WINDOW_TITLE,
+} from '../lib/authLinks';
 import { FocusSafeInput } from './FocusSafeField';
 
 const ROLE_LABELS: Record<PlatformRole, string> = {
@@ -67,10 +69,8 @@ export function PlatformAuthGate({
   const defaultUrl = (status.default_base_url || DEFAULT_PLATFORM_BASE_URL).replace(/\/+$/, '');
   const prefs = status.login_prefs;
 
-  const [mode, setMode] = useState<'login' | 'register'>('login');
   const [baseUrl, setBaseUrl] = useState<string>(status.base_url || defaultUrl);
-  const [serverAdvancedOpen, setServerAdvancedOpen] = useState<boolean>(false);
-  const [employeeName, setEmployeeName] = useState<string>('');
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
   const [username, setUsername] = useState<string>(prefs?.saved_username || '');
   const [password, setPassword] = useState<string>('');
   const [showPassword, setShowPassword] = useState<boolean>(false);
@@ -102,6 +102,7 @@ export function PlatformAuthGate({
 
   const normalizedBaseUrl = baseUrl.trim().replace(/\/+$/, '');
   const isDefaultServer = !normalizedBaseUrl || normalizedBaseUrl === defaultUrl;
+  const registerUrl = buildPlatformRegisterUrl(baseUrl, defaultUrl);
 
   const isGuestLocked = Boolean(
     status.authenticated &&
@@ -135,8 +136,7 @@ export function PlatformAuthGate({
   ]);
 
   const savedCredReadyForCurrentUser = Boolean(
-    mode === 'login' &&
-      useSavedPassword &&
+    useSavedPassword &&
       prefs?.has_saved_password &&
       !password &&
       username.trim() !== '' &&
@@ -232,8 +232,7 @@ export function PlatformAuthGate({
     };
   }, [
     standalone,
-    mode,
-    serverAdvancedOpen,
+    advancedOpen,
     errorMsg,
     isGuestLocked,
     savedCredReadyForCurrentUser,
@@ -282,10 +281,20 @@ export function PlatformAuthGate({
     }
   };
 
+  const handleOpenExternalRegister = async (e: React.MouseEvent<HTMLAnchorElement>) => {
+    e.preventDefault();
+    try {
+      await ipc.openExternalUrl(registerUrl);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      onNotify(`打开网页注册页失败：${msg}`, 'error');
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
-    const trimmedUrl = baseUrl.trim() || (serverAdvancedOpen ? '' : defaultUrl);
+    const trimmedUrl = baseUrl.trim() || (advancedOpen ? '' : defaultUrl);
     const trimmedUser = username.trim();
     if (!trimmedUrl) {
       setErrorMsg('请先填写云端招聘一体化平台地址');
@@ -299,40 +308,18 @@ export function PlatformAuthGate({
       setErrorMsg('请输入登录密码');
       return;
     }
-    if (mode === 'register') {
-      if (!employeeName.trim()) {
-        setErrorMsg('白名单注册需要填写花名册中的真实姓名');
-        return;
-      }
-      if (password.length < 6) {
-        setErrorMsg('密码长度至少需要 6 位');
-        return;
-      }
-    }
 
     setBusy(true);
     try {
-      const next =
-        mode === 'login'
-          ? await ipc.platformLogin({
-              base_url: trimmedUrl,
-              username: trimmedUser,
-              password,
-              remember_password: rememberPassword,
-              auto_login: autoLogin,
-              auto_launch_boss: autoLaunchBoss,
-              use_saved_password: savedCredReadyForCurrentUser,
-            })
-          : await ipc.platformRegister({
-              base_url: trimmedUrl,
-              employee_name: employeeName.trim(),
-              display_name: employeeName.trim(),
-              username: trimmedUser,
-              password,
-              remember_password: rememberPassword,
-              auto_login: autoLogin,
-              auto_launch_boss: autoLaunchBoss,
-            });
+      const next = await ipc.platformLogin({
+        base_url: trimmedUrl,
+        username: trimmedUser,
+        password,
+        remember_password: rememberPassword,
+        auto_login: autoLogin,
+        auto_launch_boss: autoLaunchBoss,
+        use_saved_password: savedCredReadyForCurrentUser,
+      });
       setPassword('');
       onAuthenticated(next, { autoLaunchBoss });
       const isGuestResp = Boolean(next.is_guest || next.user?.role === 'guest');
@@ -384,7 +371,7 @@ export function PlatformAuthGate({
           <span className="auth-titlebar__mark" aria-hidden="true">
             <Cloud size={13} />
           </span>
-          <span className="auth-titlebar__name">招呼托管桌面端</span>
+          <span className="auth-titlebar__name">{STANDALONE_LOGIN_WINDOW_TITLE}</span>
           <span
             className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}
             title={`当前版本 v${appVersion}（${releaseChannel === 'beta' ? '测试版通道 beta' : '正式版通道 stable'}）`}
@@ -499,281 +486,222 @@ export function PlatformAuthGate({
       {renderTitlebar()}
       <section
         ref={gateRef}
-        className={`platform-gate ${
+        className={`platform-gate platform-gate--minimal ${
           standalone
             ? `platform-gate--standalone ${needsScroll ? 'platform-gate--scrollable' : ''}`
             : ''
         }`}
-        aria-label="云端招聘平台登录与账号注册"
+        aria-label={STANDALONE_LOGIN_WINDOW_TITLE}
       >
         <div ref={contentRef} className="platform-gate__content">
-        <div className="platform-gate__hero">
-          <div className="platform-gate__icon">
-            <Cloud size={20} />
-          </div>
-          <div className="platform-gate__hero-text">
-            <h1 className="platform-gate__title">登录招聘一体化平台</h1>
-            <p className="platform-gate__sub">
-              自动同步云端企业岗位、实时词库与专属 DeepSeek 引擎
-            </p>
-          </div>
-        </div>
-
-        <div className="segmented full-width platform-gate__tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'login'}
-            className={`seg-btn flex-1 ${mode === 'login' ? 'is-active' : ''}`}
-            disabled={busy}
-            onClick={() => {
-              setMode('login');
-              setErrorMsg(null);
-            }}
-          >
-            账号登录
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'register'}
-            className={`seg-btn flex-1 ${mode === 'register' ? 'is-active' : ''}`}
-            disabled={busy}
-            onClick={() => {
-              setMode('register');
-              setErrorMsg(null);
-            }}
-          >
-            账号注册
-          </button>
-        </div>
-
-        <form className="platform-gate__form" onSubmit={(e) => void handleSubmit(e)}>
-          {mode === 'register' && (
+          <form className="platform-gate__form" onSubmit={(e) => void handleSubmit(e)}>
             <div className="field-group">
-              <label className="field-label" htmlFor="platform-employee-name">
+              <label className="field-label" htmlFor="platform-username">
                 <span className="field-label__text">
-                  花名册姓名
+                  登录账号
                   <span className="field-req">*</span>
                 </span>
               </label>
               <FocusSafeInput
-                id="platform-employee-name"
+                id="platform-username"
                 type="text"
                 className="text-input text-input--auth"
-                placeholder="请输入管理员预录的花名册真实姓名"
-                value={employeeName}
+                placeholder="请输入平台用户名"
+                value={username}
                 disabled={busy}
-                autoComplete="name"
-                onChange={(e) => setEmployeeName(e.target.value)}
-              />
-            </div>
-          )}
-
-          <div className="field-group">
-            <label className="field-label" htmlFor="platform-username">
-              <span className="field-label__text">
-                登录账号
-                <span className="field-req">*</span>
-              </span>
-            </label>
-            <FocusSafeInput
-              id="platform-username"
-              type="text"
-              className="text-input text-input--auth"
-              placeholder={mode === 'login' ? '请输入平台用户名' : '设置登录用户名（至少 2 位）'}
-              value={username}
-              disabled={busy}
-              autoComplete="username"
-              onChange={(e) => {
-                const val = e.target.value;
-                setUsername(val);
-                if (prefs?.saved_username && val.trim() !== prefs.saved_username) {
-                  setUseSavedPassword(false);
-                }
-              }}
-            />
-          </div>
-
-          <div className="field-group">
-            <label className="field-label" htmlFor="platform-password">
-              <span className="field-label__text">
-                {mode === 'login' ? '登录密码' : '设置密码（至少 6 位）'}
-                <span className="field-req">*</span>
-              </span>
-              {savedCredReadyForCurrentUser && (
-                <span className="saved-pwd-pill">
-                  <KeyRound size={11} />
-                  DPAPI 已加密记住
-                </span>
-              )}
-            </label>
-            <div className="pwd-input-wrap">
-              <FocusSafeInput
-                id="platform-password"
-                type={showPassword ? 'text' : 'password'}
-                className="text-input text-input--auth pwd-input"
-                placeholder={
-                  savedCredReadyForCurrentUser
-                    ? '已安全填充加密密码，直接点登录或输入新密码覆盖'
-                    : '请输入密码'
-                }
-                value={password}
-                disabled={busy}
-                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                autoComplete="username"
                 onChange={(e) => {
-                  setPassword(e.target.value);
-                  if (e.target.value) {
+                  const val = e.target.value;
+                  setUsername(val);
+                  if (prefs?.saved_username && val.trim() !== prefs.saved_username) {
                     setUseSavedPassword(false);
                   }
                 }}
               />
-              <button
-                type="button"
-                className="pwd-toggle-btn"
-                aria-label={showPassword ? '隐藏密码' : '显示密码'}
-                title={showPassword ? '隐藏密码' : '显示密码'}
-                tabIndex={-1}
-                onClick={() => setShowPassword((prev) => !prev)}
-              >
-                {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
-              </button>
             </div>
-          </div>
 
-          {/* Three Startup Options — Default All Checked (true) */}
-          <div className="auth-options-group" role="group" aria-label="启动与登录选项">
-            <label className="auth-checkbox" title="经 Windows DPAPI 本机加密保存，绝不明文落盘">
-              <input
-                type="checkbox"
-                checked={rememberPassword}
-                disabled={busy}
-                onChange={(e) => handleToggleRemember(e.target.checked)}
-              />
-              <span>记住密码</span>
-            </label>
-
-            <label className="auth-checkbox" title="下次打开应用时自动静默登录进入主工作区">
-              <input
-                type="checkbox"
-                checked={autoLogin}
-                disabled={busy}
-                onChange={(e) => handleToggleAutoLogin(e.target.checked)}
-              />
-              <span>自动登录</span>
-            </label>
-
-            <label className="auth-checkbox" title="登录成功后自动启动 BOSS 官方客户端并平滑磁吸">
-              <input
-                type="checkbox"
-                checked={autoLaunchBoss}
-                disabled={busy}
-                onChange={(e) => setAutoLaunchBoss(e.target.checked)}
-              />
-              <span>登录时打开 BOSS</span>
-            </label>
-          </div>
-
-          {/* Collapsed Server Disclosure */}
-          <div className={`platform-server-box ${serverAdvancedOpen ? 'is-open' : ''}`}>
-            <div className="platform-server-bar">
-              <span
-                className={`platform-server-status ${
-                  isDefaultServer ? 'platform-server-status--default' : 'platform-server-status--custom'
-                }`}
-                title={isDefaultServer ? '默认直连团队线上招聘一体化平台' : normalizedBaseUrl}
-              >
-                {isDefaultServer ? <CheckCircle2 size={12} /> : <Server size={12} />}
-                <span>
-                  {isDefaultServer ? '默认线上平台' : '自定义服务器'}
+            <div className="field-group">
+              <label className="field-label" htmlFor="platform-password">
+                <span className="field-label__text">
+                  登录密码
+                  <span className="field-req">*</span>
                 </span>
-              </span>
-              <button
-                type="button"
-                className="platform-server-toggle"
-                aria-expanded={serverAdvancedOpen}
-                aria-controls="platform-server-advanced"
-                disabled={busy}
-                onClick={() => setServerAdvancedOpen((prev) => !prev)}
-              >
-                <span>切换服务器 / 高级</span>
-                <ChevronDown
-                  size={12}
-                  className={`platform-server-toggle__chevron ${serverAdvancedOpen ? 'is-open' : ''}`}
+                {savedCredReadyForCurrentUser && (
+                  <span className="saved-pwd-pill">
+                    <KeyRound size={11} />
+                    DPAPI 已加密记住
+                  </span>
+                )}
+              </label>
+              <div className="pwd-input-wrap">
+                <FocusSafeInput
+                  id="platform-password"
+                  type={showPassword ? 'text' : 'password'}
+                  className="text-input text-input--auth pwd-input"
+                  placeholder={
+                    savedCredReadyForCurrentUser
+                      ? '已安全填充加密密码，直接点登录或输入新密码覆盖'
+                      : '请输入密码'
+                  }
+                  value={password}
+                  disabled={busy}
+                  autoComplete="current-password"
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (e.target.value) {
+                      setUseSavedPassword(false);
+                    }
+                  }}
                 />
-              </button>
+                <button
+                  type="button"
+                  className="pwd-toggle-btn"
+                  aria-label={showPassword ? '隐藏密码' : '显示密码'}
+                  title={showPassword ? '隐藏密码' : '显示密码'}
+                  tabIndex={-1}
+                  onClick={() => setShowPassword((prev) => !prev)}
+                >
+                  {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
+                </button>
+              </div>
             </div>
 
-            {serverAdvancedOpen && (
-              <div id="platform-server-advanced" className="platform-server-editor">
-                <div className="field-group">
-                  <div className="platform-server-editor__head">
-                    <label className="field-label" htmlFor="platform-base-url">
-                      平台服务器地址
-                    </label>
-                    {!isDefaultServer && (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-xs"
-                        disabled={busy}
-                        onClick={() => setBaseUrl(defaultUrl)}
-                      >
-                        <RotateCcw size={10} />
-                        恢复默认
-                      </button>
-                    )}
-                  </div>
-                  <FocusSafeInput
-                    id="platform-base-url"
-                    type="url"
-                    className="text-input"
-                    placeholder={defaultUrl}
-                    value={baseUrl}
-                    disabled={busy}
-                    onChange={(e) => setBaseUrl(e.target.value)}
-                  />
-                  <span className="platform-server-editor__hint">
-                    默认直连团队线上 /platform 服务，一般无需修改。
-                  </span>
-                </div>
+            {/* Same-row left/right: Register web hyperlink on left, Remember Password on right */}
+            <div className="auth-inline-row">
+              <a
+                href={registerUrl}
+                className="auth-register-link"
+                title={`在浏览器中打开网页端注册页面（${registerUrl}）`}
+                onClick={(e) => void handleOpenExternalRegister(e)}
+              >
+                <span>注册账号</span>
+                <ExternalLink size={12} aria-hidden="true" />
+              </a>
+
+              <label
+                className="auth-checkbox"
+                title="经 Windows DPAPI 本机加密保存，绝不明文落盘"
+              >
+                <input
+                  type="checkbox"
+                  checked={rememberPassword}
+                  disabled={busy}
+                  onChange={(e) => handleToggleRemember(e.target.checked)}
+                />
+                <span>记住密码</span>
+              </label>
+            </div>
+
+            {errorMsg && (
+              <div className="platform-gate__error" role="alert">
+                <AlertCircle size={13} />
+                <span>{errorMsg}</span>
               </div>
             )}
-          </div>
 
-          {errorMsg && (
-            <div className="platform-gate__error" role="alert">
-              <AlertCircle size={13} />
-              <span>{errorMsg}</span>
+            <button
+              type="submit"
+              className="btn btn-primary btn-auth-submit full-width"
+              disabled={busy}
+            >
+              <LogIn size={15} />
+              {busy ? '正在安全登录...' : '立即登录'}
+            </button>
+
+            {/* Collapsed Advanced Settings disclosure (default collapsed) */}
+            <div className={`auth-advanced ${advancedOpen ? 'is-open' : ''}`}>
+              <button
+                type="button"
+                className="auth-advanced-toggle"
+                aria-expanded={advancedOpen}
+                aria-controls="platform-login-advanced"
+                disabled={busy}
+                onClick={() => setAdvancedOpen((prev) => !prev)}
+              >
+                <span>高级设置</span>
+                <ChevronDown
+                  size={13}
+                  className={`platform-server-toggle__chevron ${advancedOpen ? 'is-open' : ''}`}
+                />
+              </button>
+
+              {advancedOpen && (
+                <div id="platform-login-advanced" className="auth-advanced-panel">
+                  <div className="field-group">
+                    <div className="platform-server-editor__head">
+                      <label className="field-label" htmlFor="platform-base-url">
+                        平台服务器地址
+                      </label>
+                      {!isDefaultServer && (
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          disabled={busy}
+                          onClick={() => setBaseUrl(defaultUrl)}
+                        >
+                          <RotateCcw size={10} />
+                          恢复默认
+                        </button>
+                      )}
+                    </div>
+                    <FocusSafeInput
+                      id="platform-base-url"
+                      type="url"
+                      className="text-input"
+                      placeholder={defaultUrl}
+                      value={baseUrl}
+                      disabled={busy}
+                      onChange={(e) => setBaseUrl(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="auth-advanced-options" role="group" aria-label="高级启动选项">
+                    <label
+                      className="auth-checkbox"
+                      title="下次打开应用时自动静默登录进入主工作区"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={autoLogin}
+                        disabled={busy}
+                        onChange={(e) => handleToggleAutoLogin(e.target.checked)}
+                      />
+                      <span>自动登录</span>
+                    </label>
+
+                    <label
+                      className="auth-checkbox"
+                      title="登录成功后自动启动 BOSS 官方客户端并平滑磁吸"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={autoLaunchBoss}
+                        disabled={busy}
+                        onChange={(e) => setAutoLaunchBoss(e.target.checked)}
+                      />
+                      <span>登录时打开 BOSS</span>
+                    </label>
+                  </div>
+
+                  <div className="auth-advanced-footer">
+                    <span className="auth-footer__sec">
+                      <ShieldCheck size={12} />
+                      DPAPI 加密保护 · 无明文落盘
+                    </span>
+                    <button
+                      type="button"
+                      className="auth-offline-link"
+                      disabled={busy}
+                      onClick={() => void handleOffline()}
+                    >
+                      <WifiOff size={12} />
+                      本机离线模式
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
-          )}
-
-          <button type="submit" className="btn btn-primary btn-auth-submit full-width" disabled={busy}>
-            {mode === 'login' ? <LogIn size={15} /> : <UserPlus size={15} />}
-            {busy
-              ? mode === 'login'
-                ? '正在安全登录并同步引擎...'
-                : '正在核验白名单并注册...'
-              : mode === 'login'
-                ? '立即登录'
-                : '注册并登录'}
-          </button>
-        </form>
-
-        <div className="auth-footer">
-          <span className="auth-footer__sec">
-            <ShieldCheck size={12} />
-            DPAPI 加密保护 · 无明文落盘
-          </span>
-          <button
-            type="button"
-            className="auth-offline-link"
-            disabled={busy}
-            onClick={() => void handleOffline()}
-          >
-            <WifiOff size={12} />
-            本机离线模式
-          </button>
-        </div>
+          </form>
         </div>
       </section>
     </div>

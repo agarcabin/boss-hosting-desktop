@@ -235,6 +235,17 @@ impl SidecarManager {
 
     /// Forward a JSON-RPC 2.0 request to the connected Python Sidecar and await its reply.
     pub fn call_rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+        let timeout = rpc_timeout_for_method(method);
+        self.call_rpc_with_timeout(method, params, timeout)
+    }
+
+    /// Forward a JSON-RPC 2.0 request with an explicit caller-supplied timeout budget.
+    pub fn call_rpc_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let tx = {
             let guard = self
                 .inner
@@ -269,7 +280,6 @@ impl SidecarManager {
             return Err("sidecar transport channel closed".to_string());
         }
 
-        let timeout = rpc_timeout_for_method(method);
         match resp_rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(_) => {

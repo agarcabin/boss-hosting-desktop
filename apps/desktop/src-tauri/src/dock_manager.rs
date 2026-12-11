@@ -480,26 +480,51 @@ impl DockManager {
         }
     }
 
-    /// Restore any pinned BOSS window and stop WinEvent hook / patrol threads cleanly.
-    pub fn shutdown_and_restore(&self) {
+    /// Restore any pinned BOSS window, ensure BOSS and this app window are safely on the
+    /// primary monitor work area, and stop WinEvent hook / patrol threads cleanly before exit.
+    pub fn prepare_exit_to_primary(&self) {
         self.running.store(false, Ordering::SeqCst);
-        let (restore, hook_tid): (Option<SavedBossRestore>, u32) = match self.inner.lock() {
-            Ok(mut g) => (g.sm.take_restore_on_exit(), g.hook_thread_id),
-            Err(_) => (None, 0),
-        };
+        let (restore, hook_tid, sidebar_hwnd): (Option<SavedBossRestore>, u32, isize) =
+            match self.inner.lock() {
+                Ok(mut g) => (g.sm.take_restore_on_exit(), g.hook_thread_id, g.sidebar_hwnd),
+                Err(_) => (None, 0, 0),
+            };
         #[cfg(windows)]
         {
             if let Some(r) = restore {
                 win_imp::restore_boss_window(r);
             }
+            win_imp::ensure_boss_and_sidebar_on_primary(sidebar_hwnd);
             if hook_tid != 0 {
                 win_imp::stop_hook_loop(hook_tid);
             }
         }
         #[cfg(not(windows))]
         {
-            let _ = (restore, hook_tid);
+            let _ = (restore, hook_tid, sidebar_hwnd);
         }
+    }
+
+    /// Fallback helper to bring BOSS onto the primary monitor directly via Win32.
+    pub fn move_boss_to_primary_fallback(&self) -> Result<String, String> {
+        #[cfg(windows)]
+        {
+            if win_imp::ensure_boss_on_primary() {
+                win_imp::signal_reconcile_now();
+                Ok("已将 BOSS 窗口切换至主屏".to_string())
+            } else {
+                Err("未检测到可见的 BOSS 客户端窗口，请先唤起 BOSS".to_string())
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Err("display switching is only supported on Windows".to_string())
+        }
+    }
+
+    /// Restore any pinned BOSS window and stop WinEvent hook / patrol threads cleanly.
+    pub fn shutdown_and_restore(&self) {
+        self.prepare_exit_to_primary();
     }
 }
 
@@ -590,10 +615,12 @@ mod win_imp {
     };
 
     use crate::dock_geometry::{
-        compute_standalone_auth_rect_anchored, compute_standalone_auth_rect_for_height,
-        enforce_strip_width_needs_retry, is_eligible_boss_window, FrameInsets, MonitorWorkArea,
-        Rect, SavedBossRestore,
+        compute_offscreen_recovery_rect, compute_standalone_auth_rect_anchored,
+        compute_standalone_auth_rect_for_height, enforce_strip_width_needs_retry,
+        is_eligible_boss_window, FrameInsets, MonitorWorkArea, Rect, SavedBossRestore,
     };
+
+    const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 
     static HOOK_SIGNAL_TX: OnceLock<Mutex<Option<mpsc::SyncSender<()>>>> = OnceLock::new();
 
@@ -712,7 +739,28 @@ mod win_imp {
     }
 
     fn reconcile_once<R: Runtime>(app: &AppHandle<R>, inner: &Arc<Mutex<DockInner>>) {
-        let (boss_running, snapshot) = find_boss_main_window();
+        let (mut boss_running, mut snapshot) = find_boss_main_window();
+
+        // Startup & runtime off-screen recovery: if BOSS is visible & non-iconic yet stranded
+        // outside all active monitors (e.g. coordinates left behind on a disconnected virtual
+        // secondary display), safely pull it back onto the primary monitor work area.
+        if let Some(ref snap) = snapshot {
+            if snap.is_visible && !snap.is_iconic {
+                if let Some(recovery_rect) =
+                    compute_offscreen_recovery_rect(snap.frame_rect, snap.monitor)
+                {
+                    move_hwnd_visible_rect(
+                        HWND(snap.hwnd as *mut c_void),
+                        recovery_rect,
+                        snap.dwm_insets,
+                        snap.is_zoomed,
+                    );
+                    let refreshed = find_boss_main_window();
+                    boss_running = refreshed.0;
+                    snapshot = refreshed.1;
+                }
+            }
+        }
 
         let (sidebar_hwnd, maybe_placement, event_to_emit) = {
             let Ok(mut g) = inner.lock() else {
@@ -1167,6 +1215,102 @@ mod win_imp {
         }
     }
 
+    fn move_hwnd_visible_rect(
+        hwnd: HWND,
+        target_visible: Rect,
+        insets: FrameInsets,
+        was_zoomed: bool,
+    ) {
+        unsafe {
+            if !IsWindow(hwnd).as_bool() {
+                return;
+            }
+            if IsIconic(hwnd).as_bool() || was_zoomed {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let outer = insets.expand_visible_rect(target_visible);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                outer.left,
+                outer.top,
+                outer.width().max(1),
+                outer.height().max(1),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            if was_zoomed {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+
+    fn is_hwnd_on_primary_and_visible(hwnd: HWND, primary: MonitorWorkArea) -> bool {
+        unsafe {
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            let on_primary =
+                GetMonitorInfoW(hmon, &mut info).as_bool() && (info.dwFlags & MONITORINFOF_PRIMARY_FLAG) != 0;
+            if !on_primary {
+                return false;
+            }
+            if let Some((frame, _)) = read_window_frame_and_insets(hwnd) {
+                return compute_offscreen_recovery_rect(frame, primary).is_none();
+            }
+            true
+        }
+    }
+
+    fn ensure_hwnd_on_primary(hwnd: HWND, primary: MonitorWorkArea) -> bool {
+        unsafe {
+            if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
+                return false;
+            }
+            if is_hwnd_on_primary_and_visible(hwnd, primary) {
+                return true;
+            }
+            let was_zoomed = IsZoomed(hwnd).as_bool();
+            let (frame, insets) = read_window_frame_and_insets(hwnd)
+                .unwrap_or((primary.work_rect, FrameInsets::default()));
+            let work = primary.work_rect;
+            let w = frame.width().clamp(320, work.width().max(320)).min(work.width().max(1));
+            let h = frame.height().clamp(240, work.height().max(240)).min(work.height().max(1));
+            let left = work.left + (work.width() - w) / 2;
+            let top = work.top + (work.height() - h) / 2;
+            let target = if was_zoomed {
+                work
+            } else {
+                Rect::new(left, top, left + w, top + h)
+            };
+            move_hwnd_visible_rect(hwnd, target, insets, was_zoomed);
+            true
+        }
+    }
+
+    pub fn ensure_boss_on_primary() -> bool {
+        let primary = read_primary_monitor_work_area();
+        let (_, snap_opt) = find_boss_main_window();
+        if let Some(snap) = snap_opt {
+            return ensure_hwnd_on_primary(HWND(snap.hwnd as *mut c_void), primary);
+        }
+        false
+    }
+
+    pub fn ensure_boss_and_sidebar_on_primary(sidebar_hwnd_raw: isize) {
+        let primary = read_primary_monitor_work_area();
+        let _ = ensure_boss_on_primary();
+        if sidebar_hwnd_raw != 0 {
+            let sidebar_hwnd = HWND(sidebar_hwnd_raw as *mut c_void);
+            unsafe {
+                if IsWindow(sidebar_hwnd).as_bool() && IsWindowVisible(sidebar_hwnd).as_bool() {
+                    let _ = ensure_hwnd_on_primary(sidebar_hwnd, primary);
+                }
+            }
+        }
+    }
+
     pub fn restore_boss_window(restore: SavedBossRestore) {
         if restore.hwnd == 0 {
             return;
@@ -1391,10 +1535,17 @@ mod win_imp {
             );
         }
 
-        // Prefer foreground visible window, otherwise largest eligible window (workbench over popup).
+        // Prefer genuine BOSS main workbench windows (title contains "BOSS直聘", non-empty title)
+        // over auxiliary Chromium helper windows, then foreground and largest area.
         ctx.candidates.sort_by(|a, b| {
-            b.is_foreground
-                .cmp(&a.is_foreground)
+            let a_boss = a.title.contains("BOSS直聘");
+            let b_boss = b.title.contains("BOSS直聘");
+            let a_titled = !a.title.trim().is_empty();
+            let b_titled = !b.title.trim().is_empty();
+            b_boss
+                .cmp(&a_boss)
+                .then_with(|| b_titled.cmp(&a_titled))
+                .then_with(|| b.is_foreground.cmp(&a.is_foreground))
                 .then_with(|| b.frame_rect.area().cmp(&a.frame_rect.area()))
         });
 

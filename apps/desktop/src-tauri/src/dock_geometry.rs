@@ -25,10 +25,10 @@ pub const PSEUDO_FULLSCREEN_DETACH_LOGICAL_TOLERANCE: u32 = 36;
 pub const AUTO_COLLAPSE_LEAVE_DELAY_MS: u64 = 350;
 /// Logical width (in 96-DPI DIPs) of the centered standalone login/registration window.
 pub const STANDALONE_AUTH_LOGICAL_WIDTH: u32 = 436;
-/// Default compact logical height (in 96-DPI DIPs) of the standalone login window.
-pub const STANDALONE_AUTH_LOGICAL_HEIGHT: u32 = 560;
+/// Default compact logical height (in 96-DPI DIPs) of the minimal standalone login window.
+pub const STANDALONE_AUTH_LOGICAL_HEIGHT: u32 = 340;
 /// Minimum dynamic logical height (in 96-DPI DIPs) of the standalone login/guest window.
-pub const STANDALONE_AUTH_MIN_LOGICAL_HEIGHT: u32 = 260;
+pub const STANDALONE_AUTH_MIN_LOGICAL_HEIGHT: u32 = 240;
 /// Maximum dynamic logical height (in 96-DPI DIPs) of the standalone login/registration window.
 pub const STANDALONE_AUTH_MAX_LOGICAL_HEIGHT: u32 = 960;
 
@@ -92,6 +92,38 @@ pub fn compute_standalone_auth_rect_anchored(
     let left = cur.left.clamp(min_left, max_left);
     let top = cur.top.clamp(min_top, max_top);
     Rect::new(left, top, left + w, top + h)
+}
+
+/// Detect whether a visible non-iconic BOSS window sits stranded off-screen relative to its
+/// nearest active monitor (for example, coordinates left behind on a disconnected virtual
+/// secondary display). Returns `Some(safe_rect)` centered in `nearest_monitor.work_rect`
+/// when recovery is required, or `None` when the window is already visibly on-screen.
+pub fn compute_offscreen_recovery_rect(
+    frame: Rect,
+    nearest_monitor: MonitorWorkArea,
+) -> Option<Rect> {
+    if !frame.is_valid() {
+        return None;
+    }
+    let mon = nearest_monitor.monitor_rect;
+    let work = nearest_monitor.work_rect;
+    if !mon.is_valid() || !work.is_valid() {
+        return None;
+    }
+    let inter_w = (frame.right.min(mon.right) - frame.left.max(mon.left)).max(0);
+    let inter_h = (frame.bottom.min(mon.bottom) - frame.top.max(mon.top)).max(0);
+    let min_visible_w = (frame.width() / 4).clamp(40, 140);
+    let min_visible_h = (frame.height() / 4).clamp(40, 100);
+    if inter_w >= min_visible_w && inter_h >= min_visible_h {
+        return None;
+    }
+    let target_w = frame.width().clamp(MIN_BOSS_WINDOW_WIDTH, work.width().max(MIN_BOSS_WINDOW_WIDTH));
+    let target_h = frame.height().clamp(MIN_BOSS_WINDOW_HEIGHT, work.height().max(MIN_BOSS_WINDOW_HEIGHT));
+    let clamped_w = target_w.min(work.width().max(1));
+    let clamped_h = target_h.min(work.height().max(1));
+    let left = work.left + (work.width() - clamped_w) / 2;
+    let top = work.top + (work.height() - clamped_h) / 2;
+    Some(Rect::new(left, top, left + clamped_w, top + clamped_h))
 }
 
 /// Four-state docking state machine for the companion sidebar.
@@ -1587,5 +1619,38 @@ mod tests {
             assert!(enforce_strip_width_needs_retry(630, strip_w));
             assert!(enforce_strip_width_needs_retry(238, strip_w));
         }
+    }
+
+    #[test]
+    fn test_compute_offscreen_recovery_rect_pulls_disconnected_secondary_window_to_primary() {
+        let primary = MonitorWorkArea {
+            work_rect: Rect::new(0, 0, 2560, 1520),
+            monitor_rect: Rect::new(0, 0, 2560, 1600),
+            dpi_x: 168,
+            dpi_y: 168,
+        };
+        // Normal window on primary -> no recovery needed
+        let on_primary = Rect::new(120, 80, 1600, 1080);
+        assert!(compute_offscreen_recovery_rect(on_primary, primary).is_none());
+
+        // Normal window on a connected secondary monitor -> nearest monitor IS the secondary
+        let secondary = MonitorWorkArea {
+            work_rect: Rect::new(2560, 0, 4480, 1040),
+            monitor_rect: Rect::new(2560, 0, 4480, 1080),
+            dpi_x: 96,
+            dpi_y: 96,
+        };
+        let on_secondary = Rect::new(2600, 40, 4200, 980);
+        assert!(compute_offscreen_recovery_rect(on_secondary, secondary).is_none());
+
+        // Disconnected secondary -> MonitorFromWindow falls back to primary while rect is at x>=2600
+        let recovered = compute_offscreen_recovery_rect(on_secondary, primary)
+            .expect("off-screen BOSS window must be recovered onto primary work area");
+        assert!(recovered.left >= primary.work_rect.left);
+        assert!(recovered.right <= primary.work_rect.right);
+        assert!(recovered.top >= primary.work_rect.top);
+        assert!(recovered.bottom <= primary.work_rect.bottom);
+        assert_eq!(recovered.width(), on_secondary.width());
+        assert_eq!(recovered.height(), on_secondary.height());
     }
 }

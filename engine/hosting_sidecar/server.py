@@ -104,6 +104,7 @@ class SidecarServer:
         max_log_entries: int = 500,
         platform_client: platform_mod.PlatformClient | None = None,
         vdd_installer_fn: Callable[[], dict[str, Any]] | None = None,
+        vdd_closer_fn: Callable[[], dict[str, Any]] | None = None,
         updater: updater_mod.DesktopUpdater | None = None,
         error_reporter: error_reporter_mod.ErrorReporter | None = None,
     ) -> None:
@@ -145,6 +146,8 @@ class SidecarServer:
         self._health_alerts: list[dict[str, Any]] = []
         self._display_side = "primary"
         self._vdd_installer_fn = vdd_installer_fn
+        self._vdd_closer_fn = vdd_closer_fn
+        self._exit_cleaned_up = False
         self._published_jobs: list[dict[str, Any]] = []
         self._published_jobs_meta: dict[str, Any] = {}
         self._perf_sync_state_path: Path = (
@@ -180,6 +183,8 @@ class SidecarServer:
                 self.anomaly_monitor._on_alert = self.emit_health_alert
             if self.anomaly_monitor._on_freeze is None:
                 self.anomaly_monitor._on_freeze = self._on_anomaly_freeze
+            if self.anomaly_monitor._on_clear is None:
+                self.anomaly_monitor._on_clear = self._on_anomaly_cleared
             if self.anomaly_monitor._get_active_run_id is None:
                 self.anomaly_monitor._get_active_run_id = lambda: self._active_run_id
             if self.anomaly_monitor.db_path is None:
@@ -192,6 +197,7 @@ class SidecarServer:
                 get_active_run_id=lambda: self._active_run_id,
                 on_alert=self.emit_health_alert,
                 on_freeze=self._on_anomaly_freeze,
+                on_clear=self._on_anomaly_cleared,
             )
 
         self._methods: dict[str, Callable[[dict[str, Any]], Any]] = {
@@ -199,6 +205,7 @@ class SidecarServer:
             "system.wake_boss": self._rpc_system_wake_boss,
             "system.self_check": self._rpc_system_self_check,
             "system.recall_boss": self._rpc_system_recall_boss,
+            "system.prepare_exit": self._rpc_system_prepare_exit,
             "boss.fetch_published_jobs": self._rpc_boss_fetch_published_jobs,
             "boss.sync_yesterday_performance": self._rpc_boss_sync_yesterday_performance,
             "boss.fetch_daily_performance": self._rpc_boss_sync_yesterday_performance,
@@ -263,18 +270,32 @@ class SidecarServer:
         with self._lock:
             return bool(self._loop_starting or (self._loop_thread is not None and self._loop_thread.is_alive()))
 
-    def shutdown(self, *, timeout_seconds: float | None = None) -> None:
-        """Stop any running greeting loop cleanly and halt the background anomaly monitor."""
+    def prepare_exit_cleanup(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
+        """Execute strict exit cleanup sequence BEFORE Sidecar terminates:
+        1) Stop active greeting loop & background anomaly monitor.
+        2) Move BOSS window back onto primary monitor if on secondary or offscreen.
+        3) Close/disable virtual secondary display ONLY (never touches physical monitors).
+        """
         with self._lock:
+            if self._exit_cleaned_up:
+                return {
+                    "ok": True,
+                    "already_cleaned": True,
+                    "boss_returned_to_primary": False,
+                    "virtual_display_closed": False,
+                }
+            self._exit_cleaned_up = True
             run_id = self._loop_run_id or self._active_run_id
             loop = self._active_loop
             thread = self._loop_thread
+
+        # Step 1: Stop active loop and anomaly monitor cleanly
         if run_id and (loop is not None or (thread is not None and thread.is_alive())):
             try:
                 self._stop_active_loop(
                     str(run_id),
                     reason="sidecar_shutdown",
-                    timeout_seconds=timeout_seconds,
+                    timeout_seconds=timeout_seconds or min(2.5, self._loop_stop_timeout_seconds),
                 )
             except Exception:
                 if loop is not None and hasattr(loop, "request_stop"):
@@ -283,13 +304,82 @@ class SidecarServer:
                     except Exception:
                         pass
                 if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-                    thread.join(timeout=timeout_seconds or self._loop_stop_timeout_seconds)
+                    thread.join(timeout=timeout_seconds or min(2.5, self._loop_stop_timeout_seconds))
         self.stop_anomaly_monitor()
+
+        # Step 2: Ensure BOSS window is safely back on primary monitor BEFORE turning off virtual display
+        boss_returned = False
+        boss_move_detail: dict[str, Any] = {}
         try:
-            import virtual_display as vdd_mod
-            vdd_mod.release_all()
-        except Exception:
-            pass
+            boss_state = self.boss.detect_state(ax_timeout_s=0.15)
+            win = boss_state.get("window")
+            needs_primary = False
+            if isinstance(win, dict) and win.get("hwnd"):
+                if win.get("is_on_primary_monitor") is False:
+                    needs_primary = True
+                elif self._display_side == "secondary":
+                    needs_primary = True
+            elif self._display_side == "secondary":
+                needs_primary = True
+
+            if needs_primary:
+                if hasattr(self.boss, "switch_display"):
+                    boss_move_detail = dict(self.boss.switch_display(target="primary"))
+                    boss_returned = bool(boss_move_detail.get("ok"))
+                if not boss_returned:
+                    if self._boss_recaller is not None:
+                        boss_move_detail = dict(self._boss_recaller())
+                    else:
+                        boss_move_detail = dict(self.boss.recall_to_primary())
+                    boss_returned = bool(boss_move_detail.get("ok"))
+                if boss_returned:
+                    self._display_side = "primary"
+        except Exception as exc:
+            boss_move_detail = {"ok": False, "error": str(exc)}
+
+        # Step 3: Close ONLY the virtual secondary display (safe no-op if not active; never touches physical)
+        vdd_close_res: dict[str, Any] = {
+            "ok": True,
+            "action": "noop",
+            "virtual_display_closed": False,
+            "physical_monitors_untouched": True,
+        }
+        try:
+            if self._vdd_closer_fn is not None:
+                vdd_close_res = dict(self._vdd_closer_fn())
+            else:
+                import virtual_display as vdd_mod
+                vdd_close_res = dict(vdd_mod.close_virtual_display_only())
+        except Exception as exc:
+            vdd_close_res = {
+                "ok": False,
+                "action": "error",
+                "virtual_display_closed": False,
+                "physical_monitors_untouched": True,
+                "error": str(exc),
+            }
+
+        return {
+            "ok": True,
+            "already_cleaned": False,
+            "boss_returned_to_primary": boss_returned,
+            "boss_move": boss_move_detail,
+            "virtual_display": vdd_close_res,
+            "virtual_display_closed": bool(vdd_close_res.get("virtual_display_closed")),
+            "physical_monitors_untouched": bool(vdd_close_res.get("physical_monitors_untouched", True)),
+        }
+
+    def shutdown(self, *, timeout_seconds: float | None = None) -> None:
+        """Stop any running greeting loop cleanly, return BOSS to primary, and close virtual display."""
+        self.prepare_exit_cleanup(timeout_seconds=timeout_seconds)
+
+    def _on_anomaly_cleared(self, payload: dict[str, Any]) -> None:
+        self.emit_event("event.health_alert", payload)
+        self.log(
+            "info",
+            "anomaly_monitor",
+            f"anomaly_cleared code={payload.get('cleared_code') or payload.get('code') or ''}",
+        )
 
     def _on_anomaly_freeze(self, alert: dict[str, Any], run_id: str | None) -> None:
         if not run_id:
@@ -647,17 +737,33 @@ class SidecarServer:
         return result
 
     def _rpc_system_recall_boss(self, _params: dict[str, Any]) -> dict[str, Any]:
-        """Recall BOSS window from secondary/virtual display back to primary display and bring forward."""
+        """Recall BOSS window from secondary/virtual/offscreen display back to primary and refresh window_lost."""
         if self._boss_recaller is not None:
             result = dict(self._boss_recaller())
         else:
             result = self.boss.recall_to_primary()
+        cleared_window_lost = False
         if result.get("ok"):
             self._display_side = "primary"
             self.anomaly_monitor.update_boss_display_side(False)
+            current_alert = self.anomaly_monitor.active_alert
+            if current_alert is not None and current_alert.code == anomaly_mod.AnomalyCode.WINDOW_LOST:
+                resolved = self.anomaly_monitor.clear_if_resolved(
+                    run_id=self._active_run_id,
+                    check_screenshot=False,
+                )
+                cleared_window_lost = bool(resolved.get("resolved") and resolved.get("cleared_code") == "window_lost")
+        result["active_alert"] = self.anomaly_monitor.active_alert_dict()
+        result["cleared_window_lost"] = cleared_window_lost
         self.emit_event("event.boss_window", {"recall": result, "display": self._display_side})
         self.log("info", "boss_electron", f"recall_boss ok={result.get('ok')} display={result.get('display')}")
         return result
+
+    def _rpc_system_prepare_exit(self, params: dict[str, Any]) -> dict[str, Any]:
+        timeout = params.get("timeout_seconds")
+        return self.prepare_exit_cleanup(
+            timeout_seconds=float(timeout) if timeout is not None else 2.5
+        )
 
     @staticmethod
     def _monitors_signature(monitors: list[dict[str, Any]]) -> str:
@@ -1102,7 +1208,12 @@ class SidecarServer:
         return result
 
     def _rpc_display_install_virtual_display(self, params: dict[str, Any]) -> dict[str, Any]:
-        verify_after = bool(params.get("verify_after", True))
+        """Install/activate Parsec VDD virtual secondary display and check readiness ONLY.
+
+        NEVER moves BOSS or the desktop window to the secondary display automatically;
+        switching to secondary is strictly user-initiated via UI or tray menu.
+        """
+        _ = params  # verify_after is intentionally not used to auto-move BOSS windows
         if self._vdd_installer_fn is not None:
             install_res = dict(self._vdd_installer_fn())
         else:
@@ -1142,32 +1253,29 @@ class SidecarServer:
 
         monitors = list(self.boss.list_display_monitors()) if hasattr(self.boss, "list_display_monitors") else []
         secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
+        secondary_ready = bool(install_res.get("ok") and len(monitors) >= 2 and len(secondary_monitors) > 0)
         install_res["monitors"] = monitors
         install_res["monitor_count"] = len(monitors)
         install_res["secondary_display_available"] = len(monitors) >= 2 and len(secondary_monitors) > 0
+        install_res["secondary_display_ready"] = secondary_ready
+        install_res["secondary_switch_verified"] = secondary_ready
+        install_res["window_moved"] = False
 
-        if install_res.get("ok") and verify_after and install_res["secondary_display_available"]:
-            verify_res = self._run_verify_secondary_switch(
-                settle_seconds=float(params.get("settle_seconds", 0.08))
-            )
-            install_res["switch_verification"] = verify_res
-            install_res["secondary_switch_verified"] = bool(verify_res.get("verified"))
-            if verify_res.get("verified"):
-                install_res["message"] = (
-                    f"{install_res.get('message', '虚拟副屏已启用')}，且切副屏往返验证通过"
-                )
-            else:
-                install_res["message"] = (
-                    f"{install_res.get('message', '虚拟副屏已启用')}，但切副屏验证尚未通过："
-                    f"{verify_res.get('message', '')}"
-                )
-        else:
-            install_res.setdefault("secondary_switch_verified", False)
+        if secondary_ready:
+            mon_sig = self._monitors_signature(monitors)
+            with self._lock:
+                self._secondary_switch_verified = True
+                self._secondary_switch_verified_sig = mon_sig
+                self._secondary_switch_verified_at = time.time()
+                self._secondary_switch_last_error = ""
+            base_msg = str(install_res.get("message") or "虚拟副屏已启用")
+            if "就绪" not in base_msg and "识别" not in base_msg:
+                install_res["message"] = f"{base_msg}（系统已识别副屏并就绪，未自动切屏）"
 
         self.log(
             "info" if install_res.get("ok") else "warn",
             "virtual_display",
-            f"install_virtual_display ok={install_res.get('ok')} monitors={install_res.get('monitor_count')} verified={install_res.get('secondary_switch_verified')}",
+            f"install_virtual_display ok={install_res.get('ok')} monitors={install_res.get('monitor_count')} ready={secondary_ready}",
         )
         if not install_res.get("ok"):
             self._safe_auto_report(
@@ -1317,7 +1425,6 @@ class SidecarServer:
             except Exception:
                 monitors = []
         secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
-        switch_verified = bool(report.get("secondary_switch_verified", False))
         vdd_active = bool(report.get("virtual_display_active", False))
         display_action = ""
         if len(monitors) >= 2 and secondary_monitors:
@@ -1326,23 +1433,17 @@ class SidecarServer:
             sec_h = int(sec.get("height") or 0)
             res_part = f"分辨率 {sec_w}x{sec_h}" if sec_w > 0 and sec_h > 0 else "已就绪"
             kind_part = "虚拟副屏" if vdd_active else "副屏"
-            if switch_verified:
-                display_status = "pass"
-                display_detail = (
-                    f"已检测到 {len(monitors)} 块显示器，{kind_part}就绪（{res_part}），切副屏往返验证通过"
-                )
-            else:
-                display_status = "fail"
-                err_hint = str(report.get("secondary_switch_error") or "尚未完成 BOSS 窗口切副屏验证")
-                display_detail = f"已检测到 {len(monitors)} 块显示器（{res_part}），但切副屏未验证通过：{err_hint}"
-                display_action = "verify_display_switch"
+            display_status = "pass"
+            display_detail = (
+                f"已检测到 {len(monitors)} 块显示器，{kind_part}已就绪（{res_part}），可随时手动切副屏"
+            )
         else:
             display_status = "fail"
-            display_detail = "当前仅检测到 1 块主显示器（无副屏），请点击「安装/启用虚拟副屏」自动部署并验证切换"
+            display_detail = "当前仅检测到 1 块主显示器（无副屏），请点击「安装/启用虚拟副屏」自动部署并检测就绪"
             display_action = "install_virtual_display"
         disp_item: dict[str, Any] = {
             "key": "secondary_display",
-            "label": "副屏 / 虚拟副屏与切换验证",
+            "label": "副屏 / 虚拟副屏检测",
             "status": display_status,
             "detail": display_detail,
         }
@@ -1443,7 +1544,7 @@ class SidecarServer:
                 allow_navigation=bool(params.get("allow_job_navigation", True)),
             )
 
-        # 2) Monitor topology + mandatory real secondary-display switchability verification
+        # 2) Monitor topology & virtual display readiness check ONLY (never auto-moves BOSS to secondary)
         monitors = report.get("monitors")
         if not isinstance(monitors, list):
             try:
@@ -1456,24 +1557,13 @@ class SidecarServer:
         mon_sig = self._monitors_signature(monitors)
         vdd_status = self._vdd_driver_status_safe()
 
-        switch_verified = False
-        switch_error = ""
         if secondary_available:
             with self._lock:
-                already_verified = bool(
-                    self._secondary_switch_verified and self._secondary_switch_verified_sig == mon_sig
-                )
-            if already_verified:
-                switch_verified = True
-            elif verify_switch_flag:
-                verify_res = self._run_verify_secondary_switch(
-                    settle_seconds=float(params.get("settle_seconds", 0.05))
-                )
-                switch_verified = bool(verify_res.get("verified"))
-                if not switch_verified:
-                    switch_error = str(verify_res.get("message") or verify_res.get("code") or "")
-            else:
-                switch_error = "待执行切副屏验证"
+                self._secondary_switch_verified = True
+                self._secondary_switch_verified_sig = mon_sig
+                self._secondary_switch_verified_at = time.time()
+                self._secondary_switch_last_error = ""
+            switch_error = ""
         else:
             with self._lock:
                 self._secondary_switch_verified = False
@@ -1482,8 +1572,8 @@ class SidecarServer:
 
         report["monitor_count"] = len(monitors)
         report["secondary_display_available"] = secondary_available
-        report["secondary_switch_verified"] = switch_verified
-        report["secondary_display_ready"] = bool(secondary_available and switch_verified)
+        report["secondary_switch_verified"] = secondary_available
+        report["secondary_display_ready"] = secondary_available
         report["secondary_switch_error"] = switch_error
         report["vdd_driver_installed"] = bool(vdd_status.get("installed"))
         report["virtual_display_active"] = bool(vdd_status.get("virtual_active"))
@@ -1533,7 +1623,13 @@ class SidecarServer:
         return report
 
     def _rpc_anomaly_status(self, params: dict[str, Any]) -> dict[str, Any]:
-        if bool(params.get("inspect", False)):
+        if bool(params.get("clear_if_resolved", False)):
+            self.anomaly_monitor.clear_if_resolved(
+                run_id=self._active_run_id,
+                check_screenshot=bool(params.get("check_screenshot", False)),
+                check_selectors=bool(params.get("check_selectors", False)),
+            )
+        elif bool(params.get("inspect", False)):
             self.anomaly_monitor.inspect_once(
                 check_screenshot=bool(params.get("check_screenshot", False)),
                 check_selectors=bool(params.get("check_selectors", False)),

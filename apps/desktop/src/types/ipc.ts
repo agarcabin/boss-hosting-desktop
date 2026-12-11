@@ -177,7 +177,9 @@ export interface VirtualDisplayInstallResult {
   monitors?: DisplayMonitorInfo[];
   monitor_count?: number;
   secondary_display_available?: boolean;
+  secondary_display_ready?: boolean;
   secondary_switch_verified?: boolean;
+  window_moved?: boolean;
   switch_verification?: DisplaySwitchVerifyResult;
 }
 
@@ -387,6 +389,8 @@ export interface RecallBossResult {
   display: string;
   brought_to_foreground?: boolean;
   reason?: string;
+  active_alert?: ActiveAlert | null;
+  cleared_window_lost?: boolean;
 }
 
 export interface AnomalyStatusResult {

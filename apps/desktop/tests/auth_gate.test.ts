@@ -1,0 +1,92 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import {
+  buildPlatformRegisterUrl,
+  DEFAULT_WEB_PLATFORM_BASE_URL,
+  STANDALONE_LOGIN_WINDOW_TITLE,
+} from '../src/lib/authLinks.ts';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DESKTOP_ROOT = path.resolve(HERE, '..');
+
+describe('minimal standalone login gate and external register URL', () => {
+  it('constructs valid external web register URLs and rejects unsafe schemes', () => {
+    assert.equal(
+      buildPlatformRegisterUrl(DEFAULT_WEB_PLATFORM_BASE_URL),
+      `${DEFAULT_WEB_PLATFORM_BASE_URL}/?tab=register`,
+    );
+    assert.equal(
+      buildPlatformRegisterUrl(`${DEFAULT_WEB_PLATFORM_BASE_URL}///`),
+      `${DEFAULT_WEB_PLATFORM_BASE_URL}/?tab=register`,
+    );
+    assert.equal(
+      buildPlatformRegisterUrl('https://platform.example.com/platform'),
+      'https://platform.example.com/platform/?tab=register',
+    );
+    assert.equal(
+      buildPlatformRegisterUrl('http://127.0.0.1:8080/platform'),
+      'http://127.0.0.1:8080/platform/?tab=register',
+    );
+    assert.equal(
+      buildPlatformRegisterUrl(''),
+      `${DEFAULT_WEB_PLATFORM_BASE_URL}/?tab=register`,
+    );
+    assert.equal(
+      buildPlatformRegisterUrl('javascript:alert(1)'),
+      `${DEFAULT_WEB_PLATFORM_BASE_URL}/?tab=register`,
+    );
+    assert.equal(
+      buildPlatformRegisterUrl('file:///C:/Windows/cmd.exe'),
+      `${DEFAULT_WEB_PLATFORM_BASE_URL}/?tab=register`,
+    );
+  });
+
+  it('uses exact literal window title across UI, HTML, and Tauri config', () => {
+    assert.equal(STANDALONE_LOGIN_WINDOW_TITLE, '招呼托管平台桌面端');
+    const html = readFileSync(path.join(DESKTOP_ROOT, 'index.html'), 'utf-8');
+    const tauriConf = readFileSync(
+      path.join(DESKTOP_ROOT, 'src-tauri', 'tauri.conf.json'),
+      'utf-8',
+    );
+    assert.ok(html.includes('<title>招呼托管平台桌面端</title>'));
+    assert.ok(tauriConf.includes('"title": "招呼托管平台桌面端"'));
+  });
+
+  it('keeps minimal login gate free of hero/subtitle/in-app register tabs and places required controls in order', () => {
+    const src = readFileSync(
+      path.join(DESKTOP_ROOT, 'src', 'components', 'PlatformAuthGate.tsx'),
+      'utf-8',
+    );
+    // Removed legacy elements must not exist
+    assert.ok(!src.includes('登录招聘一体化平台'));
+    assert.ok(!src.includes('自动同步云端企业岗位、实时词库与专属 DeepSeek 引擎'));
+    assert.ok(!src.includes('账号注册'));
+    assert.ok(!src.includes('花名册姓名'));
+
+    // Required minimal login controls must exist in exact top-to-bottom order
+    const markers = [
+      '登录账号',
+      '登录密码',
+      '注册账号',
+      '记住密码',
+      '立即登录',
+      '高级设置',
+      '平台服务器地址',
+      '自动登录',
+      '登录时打开 BOSS',
+      'DPAPI 加密保护 · 无明文落盘',
+      '本机离线模式',
+    ];
+    let lastIdx = -1;
+    for (const marker of markers) {
+      const idx = src.indexOf(marker, Math.max(0, lastIdx));
+      assert.ok(idx > lastIdx, `Expected marker "${marker}" in order after index ${lastIdx}`);
+      lastIdx = idx;
+    }
+    // Advanced settings must default to collapsed
+    assert.ok(src.includes('useState<boolean>(false)') && src.includes('advancedOpen'));
+  });
+});

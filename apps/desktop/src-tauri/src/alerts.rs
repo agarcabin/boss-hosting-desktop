@@ -33,6 +33,28 @@ fn fallback_title_for_code(code: &str) -> &'static str {
 /// Supports both structured Phase 2-A `AnomalyAlert` payloads (`severity`, `title`, `detail`,
 /// `play_sound`, `send_toast`) and legacy host alerts (`level`, `message`).
 pub fn evaluate_health_alert(params: &Value) -> HealthAlertAction {
+    if params
+        .get("cleared")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        let code = params
+            .get("cleared_code")
+            .or_else(|| params.get("code"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        return HealthAlertAction {
+            severity: "info".to_string(),
+            code,
+            title: String::new(),
+            detail: String::new(),
+            play_sound: false,
+            send_toast: false,
+            auto_expand_drawer: false,
+        };
+    }
+
     let severity = params
         .get("severity")
         .or_else(|| params.get("level"))
@@ -336,5 +358,19 @@ mod tests {
 
         let truncated = sanitize_toast_text("一二三四五六七八九十", 5);
         assert_eq!(truncated, "一二三四五");
+    }
+
+    #[test]
+    fn test_cleared_health_alert_payload_produces_silent_noop_action() {
+        let payload = json!({
+            "cleared": true,
+            "cleared_code": "window_lost",
+            "active_alert": null
+        });
+        let action = evaluate_health_alert(&payload);
+        assert_eq!(action.code, "window_lost");
+        assert!(!action.play_sound);
+        assert!(!action.send_toast);
+        assert!(!action.auto_expand_drawer);
     }
 }

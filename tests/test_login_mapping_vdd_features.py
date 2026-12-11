@@ -577,29 +577,31 @@ class LiveMappingHotSwapAndVddSelfCheckTests(unittest.TestCase):
         self.assertEqual(disp_item1["action"], "install_virtual_display")
         self.assertFalse(res1["secondary_switch_verified"])
 
-        # 2) Install virtual display -> activates 2nd screen + runs real switch verification!
+        # 2) Install virtual display -> activates 2nd screen and checks readiness ONLY (never auto-moves BOSS!)
         inst, _ = _rpc_call(c_conn, "display.install_virtual_display", {"verify_after": True, "settle_seconds": 0.0}, req_id=3)
         self.assertTrue(inst["result"]["ok"])
         self.assertEqual(inst["result"]["monitor_count"], 2)
-        self.assertTrue(inst["result"]["secondary_switch_verified"])
-        # Window must be returned to primary after verification!
+        self.assertTrue(inst["result"]["secondary_display_ready"])
+        self.assertFalse(inst["result"]["window_moved"])
+        # Window must remain on primary (never auto-moved to secondary)!
         self.assertFalse(boss.is_on_secondary_display())
 
-        # 3) Re-run self_check -> secondary_display item is now GREEN PASS!
+        # 3) Re-run self_check -> secondary_display item is GREEN PASS without moving BOSS window!
         sc2, _ = _rpc_call(c_conn, "system.self_check", {"include_screenshot": False}, req_id=4)
         disp_item2 = next(i for i in sc2["result"]["items"] if i["key"] == "secondary_display")
         self.assertEqual(disp_item2["status"], "pass")
-        self.assertTrue(sc2["result"]["secondary_switch_verified"])
+        self.assertTrue(sc2["result"]["secondary_display_ready"])
+        self.assertFalse(boss.is_on_secondary_display())
 
-        # 4) If switch verification fails on dual displays, self_check MUST NOT mark green!
+        # 4) Even if switch_display would fail, self_check only checks monitor readiness and never triggers auto-switch!
         boss.fail_secondary_move = True
         srv._secondary_switch_verified = False
         srv._secondary_switch_verified_sig = ""
-        sc_fail, _ = _rpc_call(c_conn, "system.self_check", {"include_screenshot": False, "settle_seconds": 0.0}, req_id=5)
-        disp_fail = next(i for i in sc_fail["result"]["items"] if i["key"] == "secondary_display")
-        self.assertEqual(disp_fail["status"], "fail")
-        self.assertEqual(disp_fail["action"], "verify_display_switch")
-        self.assertFalse(sc_fail["result"]["secondary_switch_verified"])
+        sc_ready, _ = _rpc_call(c_conn, "system.self_check", {"include_screenshot": False, "settle_seconds": 0.0}, req_id=5)
+        disp_ready = next(i for i in sc_ready["result"]["items"] if i["key"] == "secondary_display")
+        self.assertEqual(disp_ready["status"], "pass")
+        self.assertTrue(sc_ready["result"]["secondary_display_ready"])
+        self.assertFalse(boss.is_on_secondary_display())
 
         # 5) Live mapping hot-swap while an active ElectronGreetingLoop is running!
         prof1 = self.configs / "job1.md"

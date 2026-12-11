@@ -24,8 +24,8 @@ boss-hosting-desktop/
 │       │   ├── main.tsx                # React 入口（挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、全局错误拦截与上报弹窗
 │       │   ├── components/
-│       │   │   ├── PlatformAuthGate.tsx    # 独立居中登录/注册窗 + 版本通道角标 + DPAPI 启动偏好
-│       │   │   ├── HostingTab.tsx          # 一键自检（含岗位拉取、昨日业绩采集、副屏验证与自动更新）、托管启停与统计
+│       │   │   ├── PlatformAuthGate.tsx    # 极简独立居中登录窗（标题「招呼托管平台桌面端」、外部网页注册链接、折叠高级设置）
+│       │   │   ├── HostingTab.tsx          # 一键自检（含岗位拉取、昨日业绩采集、副屏就绪检测与自动更新）、托管启停与统计
 │       │   │   ├── BossJobMappingPanel.tsx # 托管页唯一核心：BOSS 在招岗位 + 实时指标 ⇄ 云端企业/岗位映射、目标切换与昨日业绩状态条
 │       │   │   ├── CloudJobSelectorCard.tsx# 岗位页云端企业/岗位快捷选择与实时词库状态（已从托管页移除冗余卡片）
 │       │   │   ├── SearchableSelect.tsx    # 离线支持汉字/全拼/拼音首字母搜索的下拉框
@@ -39,12 +39,14 @@ boss-hosting-desktop/
 │       │   │   ├── FocusSafeField.tsx      # 输入焦点安全控件（防止磁吸侧栏误失焦折叠）
 │       │   │   └── OnboardingBanner.tsx    # 未配置引导横幅
 │       │   ├── lib/
+│       │   │   ├── authLinks.ts            # 外部网页端注册链接构造（`/?tab=register`）与登录窗标题常量
 │       │   │   ├── ipc.ts                  # Tauri invoke / Sidecar RPC 桥接 + 浏览器预览 Mock
 │       │   │   ├── pinyin.ts               # 离线拼音全拼/首字母索引与匹配算法
 │       │   │   └── pinyinData.ts           # 内置离线汉字拼音字典
 │       │   ├── types/ipc.ts                # 前后端 IPC/RPC 完整 TypeScript 类型契约
 │       │   └── styles/app.css              # 极简扁平桌面设计系统样式表
 │       ├── tests/
+│       │   ├── auth_gate.test.ts           # 极简登录窗文案与外部注册 URL 单元测试
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
 │           ├── Cargo.toml                  # Rust 依赖与版本（v0.0.1）
@@ -111,14 +113,14 @@ boss-hosting-desktop/
 - **离线持久化重试队列**：离线或未登录时将已脱敏报告写入 `%LOCALAPPDATA%\BossHostingDesktop\error_reports_queue.json`，登录后、一键自检时或手动点击「补传离线报告」自动补传。
 
 ### 4. 已验证核心业务能力（前期迭代与实机修补）
-- **独立居中登录窗 + 任务栏可见 + 动态贴合高度**：默认紧凑高度贴合内容无多余底部留白，切换注册/展开高级服务器/错误提示时经 `ResizeObserver` + `resize_standalone_auth_window` 保持锚点平滑伸缩；登录窗模式下通过 `set_skip_taskbar(false)` + `WS_EX_APPWINDOW` 常驻 Windows 任务栏且支持最小化还原；3 项默认勾选 DPAPI 启动偏好（记住密码、自动登录、登录时打开 BOSS）+ 游客只读门禁；
+- **独立居中登录窗 + 任务栏可见 + 动态贴合高度**：顶部标题精确为「招呼托管平台桌面端」，极简默认视图仅展示账号/密码、同行左侧「注册账号」外部浏览器跳转（`<platformBaseUrl>/?tab=register`）+ 右侧默认勾选「记住密码」、「立即登录」与默认收起的「高级设置」（展开收纳服务器地址、自动登录、登录时打开 BOSS、DPAPI 加密说明与本机离线模式）；通过 `ResizeObserver` + `resize_standalone_auth_window` 紧密自适应高度无滚动条，且经 `set_skip_taskbar(false)` + `WS_EX_APPWINDOW` 常驻 Windows 任务栏；
 - **175% 高 DPI 纯物理像素伴生外挂与联合伪全屏**：
   - 全链路使用 Win32 物理像素 + `DWMWA_EXTENDED_FRAME_BOUNDS` 隐形阴影边框补偿（`FrameInsets`），做到 0px 缝隙、0px 遮挡；
   - 小窗模式严格贴齐 BOSS 可见右外缘（`sidebar.left == boss_visible.right`），彻底取消向右边界 clamp 回推，允许侧栏超出屏幕右边缘以杜绝任何情况下遮挡 BOSS 正文；
   - BOSS 最大化/全屏时进入原生 Win32 联合伪全屏（零注入、零风控）：展开态与 BOSS 左右并列铺满整个 `work_area`（`380 * scale`）；收起态精准贴齐屏幕最右边缘（`10 * scale` 黑色长条）且 BOSS 同步自动拓宽；移入/点击细条恢复并列，手动拖拽/缩放 BOSS 时平滑退出回到小窗外挂模式；
 - **云端一体化平台直连**：默认接入线上 `/platform` 接口，自动匹配云端 DeepSeek 与云端 RAG 知识库，拉取企业/岗位目录与实时词库（个人草稿优先于团队正式版）；
 - **BOSS 在招岗位实时映射与拼音搜索**：自动扫描 BOSS「职位管理」在招岗位，支持离线全拼/首字母搜索匹配云端岗位，并支持托管运行中热切换；
-- **虚拟副屏（Parsec VDD）自检与切换往返验证**：自检真实验证 BOSS 窗口切入副屏并切回主屏，单屏时一键引导安装启用虚拟副屏；
+- **虚拟副屏（Parsec VDD）只检不切 + 托盘主副屏切换 + 退出安全收尾**：安装虚拟副屏与一键自检仅检测驱动与副屏就绪状态，绝不自动将 BOSS 或桌面端拉往副屏；系统托盘右键菜单提供「切到主屏」「切到副屏」即时切换（单屏给出友好提示）；应用退出时严格按顺序先将 BOSS 与本应用切回主屏可见工作区、再仅关闭虚拟副屏（不影响真实物理副屏）、最后优雅终止 Sidecar；
 - **人机验证零绕过冻结告警**：检测到安全验证/验证码时立即冻结，提供一键召回主屏与人工完成后复查恢复机制。
 
 ---
@@ -136,6 +138,24 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1` — `2026-12-11`（实机四项极简化改版与副屏/窗口失联根治：极简登录窗 + 窗口失联自愈 + 托盘主副屏切换 + 副屏只检不切与退出自动关闭虚拟副屏）
+- **极简独立登录窗与网页端注册超链接（`PlatformAuthGate.tsx` / `authLinks.ts` / `index.html` / `tauri.conf.json` / `lib.rs` / `app.css` / `dock_geometry.rs`）**：
+  - 窗口标题栏与宿主窗口标题统一精确为 **`招呼托管平台桌面端`**（旁保留 `v0.0.1` 徽章与最小化/关闭按钮），系统托盘 tooltip 同步更新；
+  - 彻底移除大云朵图标、大标题「登录招聘一体化平台」、副标题解释以及应用内「账号登录 / 账号注册」Tab 与注册表单；
+  - 默认展开视图按紧凑顺序仅保留：`登录账号 *`、`登录密码 *`（含显隐眼睛）、同一行左侧「注册账号」超链接（调用 Rust `open_external_url` 经 Win32 `ShellExecuteW` 在系统默认浏览器打开 `<platformBaseUrl>/?tab=register`）+ 右侧默认勾选「记住密码」、「立即登录」主按钮、默认收起的「高级设置」折叠开关；
+  - 展开「高级设置」收纳全部 4 项：平台服务器地址、默认勾选「自动登录」、默认勾选「登录时打开 BOSS」、DPAPI 加密保护说明与「本机离线模式」入口；紧凑自适应高度，175% DPI 下 0 滚动条、0 裁切。
+- **根治主屏仍误报「窗口失联」Bug 与离屏自动拉回（`boss_electron.py` / `anomaly_monitor.py` / `server.py` / `dock_geometry.rs` / `dock_manager.rs` / `alerts.rs` / `App.tsx`）**：
+  - 升级 Python 与 Rust 实时顶级窗口枚举与主窗排序，优先锁定标题含「BOSS直聘」的真实可见非最小化业务主窗，绝不被旧 HWND 或 Chromium 辅助窗口误导；
+  - 启动与运行期若检测到 BOSS 坐标停留在已断开副屏/屏幕外区域，自动安全拉回主屏工作区；
+  - `AnomalyMonitor.inspect_once()` 在确认 BOSS 主窗已可见且未最小化时自动清零过期 `window_lost` 告警并推送清除通知至前端（同时继续严格锁存人机验证等高危告警）；
+  - `system.recall_boss` 每次重新实时枚举 HWND、拉回主屏并立即清零过期 `window_lost`；空闲态点击「我已完成验证，继续托管」经 `anomaly.status(inspect=True, clear_if_resolved=True)` 真正复查并解除已恢复的告警。
+- **系统托盘新增「切到主屏 / 切到副屏」（`tray.rs` / `dock_manager.rs`）**：
+  - 托盘右键菜单新增「切到主屏」「切到副屏」，点击后后台调用 `run.switch_display` 并触发 `dock.signal_reconcile()` 同步侧栏跟随；无副屏时弹出友好 Windows 通知与非阻塞提示，绝不静默卡死。
+- **虚拟副屏只检不切 + 应用退出先切主屏再关虚拟副屏（`virtual_display.py` / `server.py` / `HostingTab.tsx` / `lib.rs` / `sidecar.rs` / `dock_manager.rs`）**：
+  - `display.install_virtual_display` 与 `system.self_check` 仅安装/启用并检测副屏就绪，彻底移除自动把 BOSS 切往副屏的动作；
+  - 新增 `virtual_display.close_virtual_display_only()`、`system.prepare_exit` RPC 及 Rust `run_exit_cleanup()`，覆盖窗口关闭按钮、托盘安全退出、`WindowEvent::CloseRequested`、`RunEvent::ExitRequested` 与 `RunEvent::Exit`：带超时保护严格按序执行 ① 将 BOSS 与本应用安全切回主屏工作区 → ② 仅关闭虚拟副屏（绝不影响物理副屏，未启用时安全跳过）→ ③ 优雅结束 Sidecar；
+  - 补充前端 `auth_gate.test.ts`、Python `test_window_lost_vdd_exit.py` 及 Rust 托盘/退出/离屏/URL 校验单元测试。
 
 ### `v0.0.1` — `2026-12-11`（实机反馈三项精准修复：独立登录窗零裁切无滚动条、耗时 RPC 超时升至 120s、岗位与业绩严格仅检开放中岗位）
 - **修复独立登录窗 175% DPI 底部裁切与竖向滚动条（`PlatformAuthGate.tsx` / `app.css` / `dock_geometry.rs` / `dock_manager.rs`）**：

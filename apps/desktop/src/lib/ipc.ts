@@ -739,8 +739,10 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         virtual_display_active: true,
         monitor_count: 2,
         secondary_display_available: true,
+        secondary_display_ready: true,
         secondary_switch_verified: true,
-        message: '预览模式：已启用 Parsec VDD 虚拟副屏，且切副屏往返验证通过',
+        window_moved: false,
+        message: '预览模式：已启用 Parsec VDD 虚拟副屏（系统已识别副屏并就绪，未自动切屏）',
       } satisfies VirtualDisplayInstallResult as T;
     }
 
@@ -855,14 +857,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           },
           {
             key: 'secondary_display',
-            label: '副屏 / 虚拟副屏与切换验证',
-            status: verified ? 'pass' : 'fail',
-            detail: verified
-              ? '已检测到 2 块显示器，副屏就绪（分辨率 1920x1080），切副屏往返验证通过'
-              : hasSec
-                ? '已检测到副屏，但切副屏验证尚未通过，请点击验证'
-                : '当前仅检测到 1 块主显示器（无副屏），请点击「安装/启用虚拟副屏」自动部署并验证切换',
-            action: verified ? undefined : hasSec ? 'verify_display_switch' : 'install_virtual_display',
+            label: '副屏 / 虚拟副屏检测',
+            status: hasSec ? 'pass' : 'fail',
+            detail: hasSec
+              ? '已检测到 2 块显示器，副屏已就绪（分辨率 1920x1080），可随时手动切副屏'
+              : '当前仅检测到 1 块主显示器（无副屏），请点击「安装/启用虚拟副屏」自动部署并检测就绪',
+            action: hasSec ? undefined : 'install_virtual_display',
           },
         ],
       } satisfies SelfCheckResult as T;
@@ -1673,7 +1673,7 @@ export const ipc = {
     }),
   displayInstallVirtualDisplay: (options?: { verify_after?: boolean }) =>
     rpcCall<VirtualDisplayInstallResult>('display.install_virtual_display', {
-      verify_after: options?.verify_after ?? true,
+      verify_after: options?.verify_after ?? false,
     }),
   displayVerifySwitch: () => rpcCall<DisplaySwitchVerifyResult>('display.verify_switch'),
   recallBoss: async (): Promise<RecallBossResult> => {
@@ -1690,18 +1690,21 @@ export const ipc = {
   },
   getAnomalyStatus: async (options?: {
     inspect?: boolean;
+    clear_if_resolved?: boolean;
     check_screenshot?: boolean;
     check_selectors?: boolean;
   }): Promise<AnomalyStatusResult> => {
     if (isTauriRuntime()) {
       return invoke<AnomalyStatusResult>('get_anomaly_status', {
         inspect: options?.inspect ?? false,
+        clearIfResolved: options?.clear_if_resolved ?? false,
         checkScreenshot: options?.check_screenshot ?? false,
         checkSelectors: options?.check_selectors ?? false,
       });
     }
     return previewRpc<AnomalyStatusResult>('anomaly.status', {
       inspect: options?.inspect ?? false,
+      clear_if_resolved: options?.clear_if_resolved ?? false,
       check_screenshot: options?.check_screenshot ?? false,
       check_selectors: options?.check_selectors ?? false,
     });
@@ -2047,6 +2050,16 @@ export const ipc = {
       return invoke<string>('open_desktop_dir', { subdir: subdir ?? null });
     }
     return `Desktop\\自动招呼${subdir ? `\\${subdir}` : ''}`;
+  },
+
+  openExternalUrl: async (url: string): Promise<string> => {
+    if (isTauriRuntime()) {
+      return invoke<string>('open_external_url', { url });
+    }
+    if (typeof window !== 'undefined' && typeof window.open === 'function') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+    return url;
   },
 
   checkLegacyConflicts: async (): Promise<string[]> => {

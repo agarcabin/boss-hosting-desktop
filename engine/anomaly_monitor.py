@@ -658,6 +658,7 @@ class AnomalyMonitor:
         get_active_run_id: Callable[[], str | None] | None = None,
         on_alert: Callable[[dict[str, Any]], None] | None = None,
         on_freeze: Callable[[dict[str, Any], str | None], None] | None = None,
+        on_clear: Callable[[dict[str, Any]], None] | None = None,
         clock_fn: Callable[[], datetime] | None = None,
     ) -> None:
         if collector is not None:
@@ -671,6 +672,7 @@ class AnomalyMonitor:
         self._get_active_run_id = get_active_run_id
         self._on_alert = on_alert
         self._on_freeze = on_freeze
+        self._on_clear = on_clear
         self._clock = clock_fn or (lambda: datetime.now(timezone.utc))
 
         self._lock = threading.RLock()
@@ -772,19 +774,51 @@ class AnomalyMonitor:
         if alert is not None:
             return self._apply_detected_alert(alert, resolved_run_id)
 
+        cleared_payload: dict[str, Any] | None = None
         with self._lock:
-            # Screen is currently clear, but manual-resume alerts stay latched until
-            # explicitly cleared via check_before_resume() or clear_if_resolved().
+            # Auto-clear stale WINDOW_LOST immediately once BOSS main window is confirmed
+            # visible & non-iconic on a valid display. CAPTCHA / security / other blocking alerts
+            # stay latched until explicit check_before_resume() or clear_if_resolved().
             if self._active_alert is not None:
-                self._active_alert.boss_on_secondary_display = bool(snapshot.boss_on_secondary_display)
-            return InspectionResult(
-                anomaly_detected=False,
-                alert=self._active_alert,
-                emitted=False,
-                deduplicated=False,
-                frozen=False,
-                screen_clear=True,
-            )
+                win_dict = snapshot.main_window if isinstance(snapshot.main_window, dict) else None
+                window_is_visible = (
+                    snapshot.boss_state in ("workbench_ready", "login_page")
+                    and (
+                        win_dict is None
+                        or (bool(win_dict.get("is_visible", True)) and not bool(win_dict.get("is_iconic", False)))
+                    )
+                )
+                if self._active_alert.code == AnomalyCode.WINDOW_LOST and window_is_visible:
+                    cleared_code = self._active_alert.code.value
+                    self._active_alert = None
+                    cleared_payload = {
+                        "cleared": True,
+                        "cleared_code": cleared_code,
+                        "code": cleared_code,
+                        "active_alert": None,
+                        "detected_at": now_iso,
+                    }
+                else:
+                    self._active_alert.boss_on_secondary_display = bool(snapshot.boss_on_secondary_display)
+            current_ref = self._active_alert
+
+        if cleared_payload is not None:
+            if resolved_run_id and self.db_path is not None:
+                clear_run_alert_in_ledger(self.db_path, resolved_run_id)
+            if self._on_clear is not None:
+                try:
+                    self._on_clear(cleared_payload)
+                except Exception:
+                    pass
+
+        return InspectionResult(
+            anomaly_detected=False,
+            alert=current_ref,
+            emitted=False,
+            deduplicated=False,
+            frozen=False,
+            screen_clear=True,
+        )
 
     def report_capture_failure(
         self,
@@ -860,6 +894,8 @@ class AnomalyMonitor:
     ) -> dict[str, Any]:
         """Mandatory resume gate: refuses blind resume if human verification/anomaly is still on screen."""
         resolved_run_id = self._resolve_run_id(run_id)
+        with self._lock:
+            prev_code = self._active_alert.code.value if self._active_alert is not None else None
         res = self.inspect_once(
             check_screenshot=check_screenshot,
             check_selectors=check_selectors,
@@ -879,13 +915,28 @@ class AnomalyMonitor:
                 "alert": reminder_payload,
             }
 
-        cleared_code: str | None = None
+        cleared_here: str | None = None
         with self._lock:
             if self._active_alert is not None:
-                cleared_code = self._active_alert.code.value
+                cleared_here = self._active_alert.code.value
                 self._active_alert = None
-        if resolved_run_id and self.db_path is not None:
-            clear_run_alert_in_ledger(self.db_path, resolved_run_id)
+        cleared_code = cleared_here or prev_code
+        if cleared_here is not None:
+            if resolved_run_id and self.db_path is not None:
+                clear_run_alert_in_ledger(self.db_path, resolved_run_id)
+            if self._on_clear is not None:
+                try:
+                    self._on_clear(
+                        {
+                            "cleared": True,
+                            "cleared_code": cleared_here,
+                            "code": cleared_here,
+                            "active_alert": None,
+                            "detected_at": _utc_iso(self._clock()),
+                        }
+                    )
+                except Exception:
+                    pass
         return {
             "can_resume": True,
             "cleared": cleared_code is not None,
@@ -903,6 +954,8 @@ class AnomalyMonitor:
     ) -> dict[str, Any]:
         """Re-check screen (e.g. during self_check) and clear active alert if the anomaly is gone."""
         resolved_run_id = self._resolve_run_id(run_id)
+        with self._lock:
+            prev_code = self._active_alert.code.value if self._active_alert is not None else None
         res = self.inspect_once(
             check_screenshot=check_screenshot,
             check_selectors=check_selectors,
@@ -913,13 +966,28 @@ class AnomalyMonitor:
                 "resolved": False,
                 "active_alert": res.alert.to_dict(),
             }
-        cleared_code: str | None = None
+        cleared_here: str | None = None
         with self._lock:
             if self._active_alert is not None:
-                cleared_code = self._active_alert.code.value
+                cleared_here = self._active_alert.code.value
                 self._active_alert = None
-        if resolved_run_id and self.db_path is not None:
-            clear_run_alert_in_ledger(self.db_path, resolved_run_id)
+        cleared_code = cleared_here or prev_code
+        if cleared_here is not None:
+            if resolved_run_id and self.db_path is not None:
+                clear_run_alert_in_ledger(self.db_path, resolved_run_id)
+            if self._on_clear is not None:
+                try:
+                    self._on_clear(
+                        {
+                            "cleared": True,
+                            "cleared_code": cleared_here,
+                            "code": cleared_here,
+                            "active_alert": None,
+                            "detected_at": _utc_iso(self._clock()),
+                        }
+                    )
+                except Exception:
+                    pass
         return {
             "resolved": True,
             "cleared_code": cleared_code,

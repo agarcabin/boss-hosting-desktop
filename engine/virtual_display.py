@@ -647,6 +647,95 @@ def install_and_activate_virtual_display(
         }
 
 
+def close_virtual_display_only(*, native=None) -> dict:
+    """Safely close/disable ONLY an active virtual secondary display on app exit.
+
+    Guarantees:
+    - Never touches physical secondary monitors.
+    - Safe no-op when no virtual display is active on this machine.
+    - Releases the in-process Parsec VDD session cleanly; if no session is tracked
+      but a stray Parsec VDD virtual output exists, removes only that Parsec VDD output.
+    """
+    global _session
+    with _session_lock:
+        if _session is not None:
+            device = _session.device
+            try:
+                _session.release()
+            finally:
+                _session = None
+            return {
+                "ok": True,
+                "action": "released_session",
+                "device": device,
+                "virtual_display_closed": True,
+                "physical_monitors_untouched": True,
+            }
+
+    if os.name != "nt" and native is None:
+        return {
+            "ok": True,
+            "action": "noop",
+            "virtual_display_closed": False,
+            "physical_monitors_untouched": True,
+        }
+
+    try:
+        disp_native = native or __import__("display_switch").NativeDisplays()
+        monitors = list(disp_native.monitors())
+    except Exception:
+        return {
+            "ok": True,
+            "action": "noop",
+            "virtual_display_closed": False,
+            "physical_monitors_untouched": True,
+        }
+
+    names = adapter_names()
+    parsec_virtuals = [
+        item
+        for item in monitors
+        if not bool(item.get("primary"))
+        and "parsec" in str(names.get(item.get("device", ""), "")).lower()
+    ]
+    if not parsec_virtuals:
+        return {
+            "ok": True,
+            "action": "noop",
+            "virtual_display_closed": False,
+            "physical_monitors_untouched": True,
+        }
+
+    # Only Parsec VDD virtual outputs are ever targeted via Parsec IOCTL_REMOVE.
+    try:
+        handle, _ = _open_device()
+    except (OSError, VirtualDisplayError):
+        return {
+            "ok": True,
+            "action": "noop_driver_unavailable",
+            "virtual_display_closed": False,
+            "physical_monitors_untouched": True,
+        }
+    try:
+        for idx in range(min(len(parsec_virtuals), 2)):
+            try:
+                _ioctl(handle, IOCTL_REMOVE, int(idx).to_bytes(2, "big"))
+            except (OSError, VirtualDisplayError):
+                pass
+    finally:
+        try:
+            _kernel32.CloseHandle(handle)
+        except OSError:
+            pass
+    cleared = _wait_no_virtual(disp_native, 3.0)
+    return {
+        "ok": True,
+        "action": "removed_stray_parsec_vdd",
+        "virtual_display_closed": bool(cleared),
+        "physical_monitors_untouched": True,
+    }
+
+
 def release_all():
     global _session
     with _session_lock:

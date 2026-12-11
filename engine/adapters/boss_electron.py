@@ -3414,18 +3414,46 @@ class Win32BossBackend:
         else:
             user32.ShowWindow(int(hwnd), SW_SHOW)
 
+        was_zoomed = bool(user32.IsZoomed(int(hwnd)))
+        cur_rect = RECT()
+        has_cur_rect = bool(user32.GetWindowRect(int(hwnd), ctypes.byref(cur_rect)))
+        is_offscreen_from_primary = False
+        if primary_work is not None and has_cur_rect:
+            pl, pt, pr, pb = primary_work
+            cw = max(1, int(cur_rect.right - cur_rect.left))
+            ch = max(1, int(cur_rect.bottom - cur_rect.top))
+            inter_w = max(0, min(int(cur_rect.right), pr) - max(int(cur_rect.left), pl))
+            inter_h = max(0, min(int(cur_rect.bottom), pb) - max(int(cur_rect.top), pt))
+            is_offscreen_from_primary = inter_w < min(200, max(100, cw // 3)) or inter_h < min(150, max(80, ch // 3))
+
         moved = False
-        if was_on_secondary and primary_work is not None:
+        if (was_on_secondary or is_offscreen_from_primary) and primary_work is not None:
             left, top, right, bottom = primary_work
+            work_w = max(MIN_MAIN_WINDOW_WIDTH, right - left)
+            work_h = max(MIN_MAIN_WINDOW_HEIGHT, bottom - top)
+            if was_zoomed:
+                user32.ShowWindow(int(hwnd), SW_RESTORE)
+                target_w, target_h, new_x, new_y = work_w, work_h, left, top
+            elif has_cur_rect:
+                cur_w = max(MIN_MAIN_WINDOW_WIDTH, int(cur_rect.right - cur_rect.left))
+                cur_h = max(MIN_MAIN_WINDOW_HEIGHT, int(cur_rect.bottom - cur_rect.top))
+                target_w = min(cur_w, work_w)
+                target_h = min(cur_h, work_h)
+                new_x = left + max(0, (work_w - target_w) // 2)
+                new_y = top + max(0, (work_h - target_h) // 2)
+            else:
+                target_w, target_h, new_x, new_y = work_w, work_h, left, top
             user32.SetWindowPos(
                 int(hwnd),
                 None,
-                left,
-                top,
-                max(MIN_MAIN_WINDOW_WIDTH, right - left),
-                max(MIN_MAIN_WINDOW_HEIGHT, bottom - top),
+                int(new_x),
+                int(new_y),
+                int(target_w),
+                int(target_h),
                 SWP_SHOWWINDOW,
             )
+            if was_zoomed:
+                user32.ShowWindow(int(hwnd), 3)  # SW_MAXIMIZE
             moved = True
 
         user32.BringWindowToTop(int(hwnd))
@@ -3434,6 +3462,7 @@ class Win32BossBackend:
             "ok": True,
             "hwnd": int(hwnd),
             "was_on_secondary_display": was_on_secondary,
+            "was_offscreen": is_offscreen_from_primary,
             "moved_to_primary": moved,
             "display": "主屏",
             "device": primary_device,
@@ -3604,6 +3633,43 @@ class BossElectronAdapter:
             and int(win.height) >= MIN_MAIN_WINDOW_HEIGHT
         )
 
+    @staticmethod
+    def is_window_offscreen(win: WindowInfo, monitors: list[dict[str, Any]]) -> bool:
+        """Return True if a visible non-iconic window sits outside all active monitors (e.g. closed VDD)."""
+        if not monitors or not win.is_visible or win.is_iconic:
+            return False
+        r = win.dwm_rect or win.rect
+        if not r or len(r) != 4:
+            return False
+        w_left, w_top, w_right, w_bottom = int(r[0]), int(r[1]), int(r[2]), int(r[3])
+        if (w_right - w_left) <= 0 or (w_bottom - w_top) <= 0:
+            return False
+        min_w = min(120, max(40, (w_right - w_left) // 4))
+        min_h = min(90, max(40, (w_bottom - w_top) // 4))
+        for mon in monitors:
+            mr = mon.get("work_rect") or mon.get("rect")
+            if not mr or len(mr) != 4:
+                continue
+            inter_w = max(0, min(w_right, int(mr[2])) - max(w_left, int(mr[0])))
+            inter_h = max(0, min(w_bottom, int(mr[3])) - max(w_top, int(mr[1])))
+            if inter_w >= min_w and inter_h >= min_h:
+                return False
+        return True
+
+    @staticmethod
+    def _main_window_rank(win: WindowInfo, monitors: list[dict[str, Any]] | None = None) -> tuple[int, int, int, int, int]:
+        title = (win.title or "").strip()
+        has_boss_title = 1 if "BOSS直聘" in title else 0
+        has_any_title = 1 if title else 0
+        on_valid_mon = 0 if (monitors and BossElectronAdapter.is_window_offscreen(win, monitors)) else 1
+        return (
+            has_boss_title,
+            has_any_title,
+            on_valid_mon,
+            1 if win.is_foreground else 0,
+            int(win.width) * int(win.height),
+        )
+
     def find_main_windows(self, processes: list[ProcessInfo] | None = None) -> list[WindowInfo]:
         procs = processes if processes is not None else self.backend.list_boss_processes()
         main_pids = {p.pid for p in procs if p.exe.lower() == BOSS_MAIN_EXE}
@@ -3611,9 +3677,37 @@ class BossElectronAdapter:
             return []
         windows = self.backend.list_top_windows(main_pids)
         eligible = [w for w in windows if self.is_eligible_main_window(w)]
-        # Prefer larger windows (e.g. workbench over small auxiliary windows) and foreground
-        eligible.sort(key=lambda w: (w.is_foreground, w.width * w.height), reverse=True)
+        monitors = self.list_display_monitors()
+        # Prefer genuine BOSS main workbench windows over Chromium auxiliary/helper windows.
+        eligible.sort(key=lambda w: self._main_window_rank(w, monitors), reverse=True)
         return eligible
+
+    def find_recoverable_boss_windows(self, processes: list[ProcessInfo] | None = None) -> list[WindowInfo]:
+        """Enumerate live BOSS top-level windows including iconic/minimized ones for recall."""
+        procs = processes if processes is not None else self.backend.list_boss_processes()
+        main_pids = {p.pid for p in procs if p.exe.lower() == BOSS_MAIN_EXE}
+        if not main_pids:
+            return []
+        windows = self.backend.list_top_windows(main_pids)
+        candidates: list[WindowInfo] = []
+        for w in windows:
+            if w.exe.lower() != BOSS_MAIN_EXE or w.class_name not in ALLOWED_WINDOW_CLASSES:
+                continue
+            if self.is_eligible_main_window(w):
+                candidates.append(w)
+            elif w.is_visible and w.is_iconic:
+                candidates.append(w)
+            elif not w.is_visible and "BOSS直聘" in (w.title or "") and int(w.width) >= MIN_MAIN_WINDOW_WIDTH and int(w.height) >= MIN_MAIN_WINDOW_HEIGHT:
+                candidates.append(w)
+        monitors = self.list_display_monitors()
+        candidates.sort(
+            key=lambda w: (
+                1 if (w.is_visible and not w.is_iconic) else 0,
+                *self._main_window_rank(w, monitors),
+            ),
+            reverse=True,
+        )
+        return candidates
 
     def discover_documents(
         self,
@@ -3717,6 +3811,35 @@ class BossElectronAdapter:
                 chosen_win, chosen_docs, chosen_state = win, docs, state
 
         assert chosen_win is not None
+        # Auto-recover BOSS window if stranded off-screen (e.g. left on a disconnected virtual display)
+        monitors = self.list_display_monitors()
+        if self.is_window_offscreen(chosen_win, monitors):
+            backend = getattr(self, "backend", None)
+            recall_fn = getattr(backend, "recall_window_to_primary", None)
+            move_fn = getattr(backend, "move_window_to_monitor", None)
+            primary_mon = next((m for m in monitors if bool(m.get("is_primary"))), monitors[0] if monitors else None)
+            recovered = False
+            try:
+                if callable(recall_fn):
+                    rec = dict(recall_fn(chosen_win.hwnd))
+                    recovered = bool(rec.get("ok"))
+                elif callable(move_fn) and primary_mon is not None:
+                    rec = dict(move_fn(chosen_win.hwnd, primary_mon))
+                    recovered = bool(rec.get("ok"))
+            except Exception:
+                recovered = False
+            if recovered:
+                refreshed = self.find_main_windows(procs)
+                match = next((w for w in refreshed if w.hwnd == chosen_win.hwnd), None)
+                if match is not None:
+                    chosen_win = match
+                elif primary_mon is not None:
+                    wr = primary_mon.get("work_rect") or primary_mon.get("rect")
+                    chosen_win.is_on_primary_monitor = True
+                    if isinstance(wr, (list, tuple)) and len(wr) == 4:
+                        chosen_win.monitor_work = (int(wr[0]), int(wr[1]), int(wr[2]), int(wr[3]))
+                        chosen_win.rect = chosen_win.monitor_work
+
         layers = classify_document_layers(chosen_docs)
         previous_hwnd = self.bound_window.hwnd if self.bound_window else None
         rebound = previous_hwnd is not None and previous_hwnd != chosen_win.hwnd
@@ -4175,12 +4298,23 @@ class BossElectronAdapter:
         return res
 
     def recall_to_primary(self, hwnd: int | None = None) -> dict[str, Any]:
-        """Bring BOSS window back onto primary display and foreground for manual verification."""
-        target_hwnd = int(hwnd or (self.bound_window.hwnd if getattr(self, "bound_window", None) else 0))
+        """Bring live BOSS main window back onto primary display and foreground.
+
+        Always re-enumerates live BOSS top-level windows when ``hwnd`` is not explicitly given
+        so stale/destroyed HWNDs or Chromium helper windows never mislead recall.
+        """
+        target_hwnd = int(hwnd or 0)
         if not target_hwnd:
             state = self.detect_state(ax_timeout_s=0.2)
             win = state.get("window")
-            target_hwnd = int(win["hwnd"]) if win and win.get("hwnd") else 0
+            if isinstance(win, dict) and win.get("hwnd"):
+                target_hwnd = int(win["hwnd"])
+            else:
+                recoverable = self.find_recoverable_boss_windows()
+                if recoverable:
+                    target_hwnd = int(recoverable[0].hwnd)
+                elif getattr(self, "bound_window", None) is not None:
+                    target_hwnd = int(self.bound_window.hwnd)
         if not target_hwnd:
             return {
                 "ok": False,
@@ -4208,10 +4342,18 @@ class BossElectronAdapter:
             }
         res = dict(recall_fn(target_hwnd))
         res.setdefault("recalled", bool(res.get("ok", True)))
-        if res.get("ok") and getattr(self, "bound_window", None) is not None:
-            self.bound_window.is_on_primary_monitor = True
-            if res.get("brought_to_foreground"):
-                self.bound_window.is_foreground = True
+        if res.get("ok"):
+            # Refresh live window state immediately after recall so bound_window reflects primary visibility
+            try:
+                refreshed = self.detect_state(ax_timeout_s=0.2)
+                res["boss_state"] = refreshed.get("state")
+                res["window"] = refreshed.get("window")
+            except Exception:
+                pass
+            if getattr(self, "bound_window", None) is not None:
+                self.bound_window.is_on_primary_monitor = True
+                if res.get("brought_to_foreground"):
+                    self.bound_window.is_foreground = True
         return res
 
     def _find_doc_matching(

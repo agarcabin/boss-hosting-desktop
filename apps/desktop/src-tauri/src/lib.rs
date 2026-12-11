@@ -7,11 +7,13 @@ pub mod tray;
 pub mod updater;
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, State};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, State, WindowEvent};
 
 use crate::dock_geometry::{
     DockMode, MIN_WINDOW_PHYSICAL_HEIGHT, MIN_WINDOW_PHYSICAL_WIDTH,
@@ -34,6 +36,7 @@ pub struct AppState {
     pub dock: DockManager,
     pub sidecar: SidecarManager,
     pub legacy_conflicts: Mutex<Vec<String>>,
+    pub exit_cleanup_started: AtomicBool,
     _single_instance: Mutex<Option<SingleInstanceGuard>>,
 }
 
@@ -97,11 +100,13 @@ async fn acknowledge_anomaly(
 async fn get_anomaly_status(
     state: State<'_, AppState>,
     inspect: Option<bool>,
+    clear_if_resolved: Option<bool>,
     check_screenshot: Option<bool>,
     check_selectors: Option<bool>,
 ) -> Result<Value, String> {
     let payload = json!({
         "inspect": inspect.unwrap_or(false),
+        "clear_if_resolved": clear_if_resolved.unwrap_or(false),
         "check_screenshot": check_screenshot.unwrap_or(false),
         "check_selectors": check_selectors.unwrap_or(false),
     });
@@ -225,6 +230,57 @@ fn open_desktop_dir(subdir: Option<String>) -> Result<String, String> {
     open_desktop_config_directory(subdir.as_deref())
 }
 
+/// Strictly validate an external HTTP/HTTPS URL before opening it in the system default browser.
+pub fn validate_external_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("外部链接地址不能为空".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("仅允许打开 http:// 或 https:// 网页链接".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("外部链接包含非法空白或控制字符".to_string());
+    }
+    if trimmed.contains('"') || trimmed.contains('\'') || trimmed.contains('`') {
+        return Err("外部链接包含非法引号字符".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<String, String> {
+    let validated = validate_external_http_url(&url)?;
+    #[cfg(windows)]
+    {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = validated.encode_utf16().chain(std::iter::once(0)).collect();
+        let ret = unsafe {
+            ShellExecuteW(
+                HWND::default(),
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (ret.0 as isize) <= 32 {
+            return Err(format!(
+                "无法调用系统默认浏览器打开页面（错误码 {}）",
+                ret.0 as isize
+            ));
+        }
+    }
+    Ok(validated)
+}
+
 #[tauri::command]
 fn check_legacy_conflicts(state: State<'_, AppState>) -> Vec<String> {
     let conflicts = detect_legacy_conflicts();
@@ -330,14 +386,65 @@ fn resolve_desktop_base_dir() -> Option<PathBuf> {
     None
 }
 
-/// Gracefully stop the sidecar runner, restore any pinned BOSS window, and exit the host.
-pub fn perform_safe_exit<R: Runtime>(app: &AppHandle<R>) {
-    let state = app.state::<AppState>();
-    if state.sidecar.is_connected() {
-        let _ = state.sidecar.call_rpc("run.stop", json!({}));
+/// Execute the idempotent 3-stage exit cleanup sequence:
+/// 1) Move BOSS & desktop app window safely onto the primary monitor work area.
+/// 2) Close/disable ONLY the virtual secondary display (never physical monitors).
+/// 3) Gracefully shut down the Sidecar process.
+pub fn execute_exit_sequence<F1, F2, F3>(
+    flag: &AtomicBool,
+    move_to_primary: F1,
+    close_virtual_display: F2,
+    shutdown_sidecar: F3,
+) -> bool
+where
+    F1: FnOnce(),
+    F2: FnOnce(),
+    F3: FnOnce(),
+{
+    if flag.swap(true, Ordering::SeqCst) {
+        return false;
     }
-    state.dock.shutdown_and_restore();
+    move_to_primary();
+    close_virtual_display();
+    shutdown_sidecar();
+    true
+}
+
+/// Run the idempotent, timeout-guarded exit cleanup before terminating the host process.
+pub fn run_exit_cleanup<R: Runtime>(app: &AppHandle<R>) {
+    let state = app.state::<AppState>();
+    if state.exit_cleanup_started.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    // Step 1: Restore pinned BOSS geometry and pull BOSS + app window safely onto primary work area.
+    state.dock.prepare_exit_to_primary();
+
+    // Step 2: Ask Sidecar (with bounded timeout) to stop any active loop, confirm BOSS is on
+    // primary, and close ONLY the virtual secondary display before shutting down Sidecar.
+    if state.sidecar.is_connected() {
+        let sidecar_clone = state.sidecar.clone();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let _ = std::thread::Builder::new()
+            .name("boss-exit-cleanup".to_string())
+            .spawn(move || {
+                let _ = sidecar_clone.call_rpc_with_timeout(
+                    "system.prepare_exit",
+                    json!({ "timeout_seconds": 2.0 }),
+                    Duration::from_secs(4),
+                );
+                let _ = done_tx.send(());
+            });
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+    }
+
+    // Step 3: Gracefully terminate the Sidecar pipe & child process.
     state.sidecar.shutdown();
+}
+
+/// Gracefully return BOSS to primary, disable virtual display if active, stop sidecar, and exit.
+pub fn perform_safe_exit<R: Runtime>(app: &AppHandle<R>) {
+    run_exit_cleanup(app);
     app.exit(0);
 }
 
@@ -372,11 +479,17 @@ pub fn run() {
         dock: DockManager::new(),
         sidecar: SidecarManager::new(),
         legacy_conflicts: Mutex::new(initial_conflicts.clone()),
+        exit_cleanup_started: AtomicBool::new(false),
         _single_instance: Mutex::new(Some(single_guard)),
     };
 
     let app = tauri::Builder::default()
         .manage(app_state)
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { .. } = event {
+                run_exit_cleanup(window.app_handle());
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             rpc_call,
             recall_boss,
@@ -394,6 +507,7 @@ pub fn run() {
             get_dock_status,
             wake_boss_client,
             open_desktop_dir,
+            open_external_url,
             check_legacy_conflicts,
             get_host_info,
             verify_update_manifest,
@@ -441,11 +555,58 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Boss Hosting Desktop");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
-            let state = app_handle.state::<AppState>();
-            state.dock.shutdown_and_restore();
-            state.sidecar.shutdown();
+    app.run(|app_handle, event| match event {
+        RunEvent::ExitRequested { .. } | RunEvent::Exit => {
+            run_exit_cleanup(app_handle);
         }
+        _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_external_http_url_accepts_register_url_and_blocks_unsafe_schemes() {
+        assert_eq!(
+            validate_external_http_url("https://platform.example.com/platform/?tab=register").unwrap(),
+            "https://platform.example.com/platform/?tab=register"
+        );
+        assert_eq!(
+            validate_external_http_url("http://127.0.0.1:8080/platform/?tab=register").unwrap(),
+            "http://127.0.0.1:8080/platform/?tab=register"
+        );
+        assert!(validate_external_http_url("").is_err());
+        assert!(validate_external_http_url("javascript:alert(1)").is_err());
+        assert!(validate_external_http_url("file:///C:/Windows/System32/cmd.exe").is_err());
+        assert!(validate_external_http_url("https://example.com/?a=1\"&b=2").is_err());
+        assert!(validate_external_http_url("https://example.com/a b").is_err());
+    }
+
+    #[test]
+    fn test_execute_exit_sequence_runs_in_strict_order_and_is_idempotent() {
+        let flag = AtomicBool::new(false);
+        let mut steps: Vec<&'static str> = Vec::new();
+        let ran1 = execute_exit_sequence(
+            &flag,
+            || steps.push("move_to_primary"),
+            || steps.push("close_virtual_display"),
+            || steps.push("shutdown_sidecar"),
+        );
+        assert!(ran1);
+        assert_eq!(
+            steps,
+            vec!["move_to_primary", "close_virtual_display", "shutdown_sidecar"]
+        );
+
+        let ran2 = execute_exit_sequence(
+            &flag,
+            || steps.push("duplicate_1"),
+            || steps.push("duplicate_2"),
+            || steps.push("duplicate_3"),
+        );
+        assert!(!ran2);
+        assert_eq!(steps.len(), 3);
+    }
 }

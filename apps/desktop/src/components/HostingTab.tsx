@@ -207,7 +207,7 @@ export function HostingTab({
         include_screenshot: true,
         fetch_jobs: true,
         sync_performance: true,
-        verify_display_switch: true,
+        verify_display_switch: false,
         check_updates: true,
         auto_download_update: true,
       });
@@ -230,7 +230,7 @@ export function HostingTab({
       } else {
         onNotify(
           result.ok && !hasFail
-            ? '一键自检全部通过（含 BOSS 岗位、副屏切换与版本更新检测）'
+            ? '一键自检全部通过（含 BOSS 岗位、副屏就绪检测与版本更新检测）'
             : '自检发现待处理项，请按下方操作按钮一键修复',
           result.ok && !hasFail ? 'info' : 'warn',
         );
@@ -301,22 +301,25 @@ export function HostingTab({
     setBusyAction('vdd_install');
     onNotify('正在检测并启用 Parsec VDD 虚拟副屏（若弹出 UAC 请允许管理员授权）...', 'info');
     try {
-      const installRes = await ipc.displayInstallVirtualDisplay({ verify_after: true });
+      const installRes = await ipc.displayInstallVirtualDisplay({ verify_after: false });
       if (!installRes.ok) {
         onNotify(installRes.message || '虚拟副屏安装或启用失败', 'error');
-      } else if (installRes.secondary_switch_verified) {
-        onNotify(installRes.message || '虚拟副屏已启用并验证切换通过', 'info');
+      } else if (installRes.secondary_display_ready || installRes.secondary_display_available) {
+        onNotify(
+          installRes.message || '虚拟副屏已启用并检测就绪（不会自动切屏，可随时手动切副屏）',
+          'info',
+        );
       } else {
         onNotify(
-          installRes.message || '虚拟副屏已启用，正在执行复检与切换验证',
+          installRes.message || '虚拟副屏已启用，正在复检副屏状态',
           'warn',
         );
       }
-      // Always re-run self-check so the secondary display badge reflects verified state
+      // Re-run self-check in read-only detection mode (never auto-moves BOSS window)
       const recheck = await ipc.systemSelfCheck({
         include_screenshot: false,
         fetch_jobs: false,
-        verify_display_switch: true,
+        verify_display_switch: false,
       });
       setSelfCheck(recheck);
     } catch (err) {
@@ -640,7 +643,7 @@ export function HostingTab({
                   ? '正在拉取 BOSS 开放中岗位（最多 2 分钟）...'
                   : busyAction === 'perf_sync'
                     ? '正在采集昨日业绩（最多 2 分钟）...'
-                    : '正在安装并验证虚拟副屏（最多 2 分钟）...'}
+                    : '正在安装并检测虚拟副屏（最多 2 分钟）...'}
             </span>
           </div>
         )}
