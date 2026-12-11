@@ -37,9 +37,11 @@ boss-hosting-desktop/
 │       │   │   ├── ErrorReportModal.tsx    # 手动提交错误报告弹窗
 │       │   │   ├── EdgeStrip.tsx           # 10px 超窄贴边状态条
 │       │   │   ├── FocusSafeField.tsx      # 输入焦点安全控件（防止磁吸侧栏误失焦折叠）
+│       │   │   ├── WordbookVersionNotice.tsx # 团队词库升级与个人草稿合并轻量提醒条（含网页端一键跳转与关闭）
 │       │   │   └── OnboardingBanner.tsx    # 未配置引导横幅
 │       │   ├── lib/
 │       │   │   ├── authLinks.ts            # 外部网页端注册链接构造（`/?tab=register`）与登录窗标题常量
+│       │   │   ├── wordbookNotice.ts       # 词库版本升级提醒判定与安全网页端词库链接构造
 │       │   │   ├── ipc.ts                  # Tauri invoke / Sidecar RPC 桥接 + 浏览器预览 Mock
 │       │   │   ├── pinyin.ts               # 离线拼音全拼/首字母索引与匹配算法
 │       │   │   └── pinyinData.ts           # 内置离线汉字拼音字典
@@ -47,6 +49,7 @@ boss-hosting-desktop/
 │       │   └── styles/app.css              # 极简扁平桌面设计系统样式表
 │       ├── tests/
 │       │   ├── auth_gate.test.ts           # 极简登录窗文案与外部注册 URL 单元测试
+│       │   ├── wordbook_notice.test.ts     # 云端词库版本变更提醒与安全链接前端单元测试
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
 │           ├── Cargo.toml                  # Rust 依赖与版本（v0.0.1）
@@ -138,6 +141,20 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `beta`（Wave 1-B）— `2026-12-11`（桌面端可靠闭环补齐：平台断网重传队列落盘持久化 + 自动回复三轨 RAG 对外锁死与来源日志 + 云端词库版本变更提醒）
+- **平台断网重传队列磁盘持久化与自动补传（`engine/state_paths.py` / `engine/platform_client.py` / `engine/hosting_sidecar/server.py`）**：
+  - 在 `state_paths.py` 新增 `platform_retry_queue_path()`（`%LOCALAPPDATA%\BossHostingDesktop\platform_retry_queue.json`）与 `wordbook_versions_path()`，并支持通过构造函数参数注入隔离路径或 `in_memory=True` 模式；
+  - `PlatformClient` 重传队列升级为原子写盘持久化（临时文件 + `fsync` + `os.replace`）：入队、出队成功、指数退避重入队均安全落盘；支持候选人、聊天、遥测、未答问题、昨日业绩与批量岗位映射全链路重启恢复与幂等补传；
+  - 落盘前严格剥离/脱敏所有密码、Bearer Token、API Key 与 PEM 私钥；超限二进制大图（`original_image_bytes`/`highlighted_image_bytes` 及超体积图片资产）仅落盘结构化元数据，并强制约束最大条目数与单文件体积上限；
+  - 启动初始化自动加载磁盘未补传任务；登录成功、自动登录、一键自检及 Sidecar 后台定时轮询任务均自动触发 `flush_retry_queue()` 补传，并新增 `platform.retry_queue.flush` RPC。
+- **自动回复显式锁死三轨 RAG 对外公开参数与来源日志（`engine/platform_client.py` / `engine/combined_reply/backend/scripts/cloud.py`）**：
+  - `PlatformClient.query_knowledge()` 与 `cloud.py` 自动回复链路显式透传并硬锁 `channel="external"`、`include_internal=False`（对外通道强制忽略内部文档，并对服务端意外返回的 `internal` 来源执行二次拦截转人工）；
+  - 返回解析与运行日志（`boss_hosting.cloud_reply` 与 `performance_log` `platform.knowledge_query`）完整保留命中轨道类型（`job_core` / `supplemental_qa` / `reference_doc`），便于端云排查。
+- **云端词库版本变更与草稿合并友好提醒（`engine/platform_client.py` / `engine/hosting_sidecar/server.py` / `apps/desktop/src/components/WordbookVersionNotice.tsx` / `apps/desktop/src/lib/wordbookNotice.ts` / `BossJobMappingPanel.tsx` / `CloudJobSelectorCard.tsx` / `app.css`）**：
+  - 后端持久化记录各词库上次已见 `published_version` / `version_label`，在同步与拉取生效词库时准确返回 `version_changed`、`version_label`、`has_personal_override` 与 `has_newer_team_version`；
+  - 前端侧栏新增轻量克制通知条「团队词库已更新至 vX.Y（若你有未提交个人草稿，可前往网页端合并）」，支持一键在浏览器跳转网页端词库管理或按版本关闭提醒；
+  - 新增 Python 离线单测 `tests/test_retry_persist_rag_guard_lexicon.py` 与前端单测 `apps/desktop/tests/wordbook_notice.test.ts` 覆盖全链路。
 
 ### `v0.0.1-beta.1` — `2026-12-11`（根治「开始托管打招呼」秒退 `no_recommend_cards` + 同步 DeepSeek 官方现役模型名 + 确立 `beta` 专属发版铁律）
 - **根治 `electron_greeting_loop` 2~4 秒秒退 `reason=no_recommend_cards`（`engine/adapters/boss_electron.py` / `engine/electron_greeting_loop.py` / `engine/hosting_sidecar/server.py`）**：

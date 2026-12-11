@@ -107,6 +107,7 @@ class SidecarServer:
         vdd_closer_fn: Callable[[], dict[str, Any]] | None = None,
         updater: updater_mod.DesktopUpdater | None = None,
         error_reporter: error_reporter_mod.ErrorReporter | None = None,
+        retry_flush_interval_seconds: float = 60.0,
     ) -> None:
         if not protocol.is_valid_bearer_token(bearer_token):
             raise ValueError("bearer_token_must_be_64_hex_chars")
@@ -161,6 +162,9 @@ class SidecarServer:
         self._secondary_switch_verified_at: float | None = None
         self._secondary_switch_last_error: str = ""
         self._custom_updater_injected: bool = updater is not None
+        self._retry_flush_interval_seconds: float = max(0.05, float(retry_flush_interval_seconds))
+        self._retry_flush_stop = threading.Event()
+        self._retry_flush_thread: threading.Thread | None = None
 
         ver_info = _load_version()
         self.updater: updater_mod.DesktopUpdater = updater or updater_mod.DesktopUpdater(
@@ -245,6 +249,7 @@ class SidecarServer:
             "platform.confirm_mapping": self._rpc_platform_confirm_mapping,
             "platform.sync_wordbooks": self._rpc_platform_sync_wordbooks,
             "platform.effective_wordbook": self._rpc_platform_effective_wordbook,
+            "platform.retry_queue.flush": self._rpc_platform_retry_queue_flush,
             "updater.status": self._rpc_updater_status,
             "updater.check": self._rpc_updater_check,
             "updater.download": self._rpc_updater_download,
@@ -258,9 +263,80 @@ class SidecarServer:
 
     def start_anomaly_monitor(self) -> None:
         self.anomaly_monitor.start()
+        self.start_retry_flush_worker()
 
     def stop_anomaly_monitor(self) -> None:
         self.anomaly_monitor.stop()
+        self.stop_retry_flush_worker()
+
+    def start_retry_flush_worker(self) -> None:
+        with self._lock:
+            if self._retry_flush_thread is not None and self._retry_flush_thread.is_alive():
+                return
+            self._retry_flush_stop.clear()
+            self._retry_flush_thread = threading.Thread(
+                target=self._retry_flush_loop,
+                name="platform-retry-flush-worker",
+                daemon=True,
+            )
+            self._retry_flush_thread.start()
+
+    def stop_retry_flush_worker(self, timeout_seconds: float = 1.0) -> None:
+        self._retry_flush_stop.set()
+        with self._lock:
+            thread = self._retry_flush_thread
+            self._retry_flush_thread = None
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=max(0.1, float(timeout_seconds)))
+
+    def _flush_platform_retry_queue_safe(
+        self,
+        *,
+        trigger: str,
+        max_items: int = 20,
+        ignore_backoff: bool = False,
+    ) -> dict[str, Any] | None:
+        if (
+            not self.platform_client.is_authenticated
+            or self.platform_client.offline_mode
+            or self.platform_client.is_guest
+            or self.platform_client.pending_queue_size <= 0
+        ):
+            return None
+        try:
+            flushed = self.platform_client.flush_retry_queue(
+                max_items=max_items,
+                ignore_backoff=ignore_backoff,
+            )
+            if int(flushed.get("succeeded") or 0) > 0 or int(flushed.get("dropped") or 0) > 0:
+                self.log(
+                    "info",
+                    "platform",
+                    (
+                        f"retry_queue_flushed trigger={trigger} "
+                        f"succeeded={flushed.get('succeeded', 0)} "
+                        f"requeued={flushed.get('requeued', 0)} "
+                        f"dropped={flushed.get('dropped', 0)} "
+                        f"remaining={flushed.get('remaining', 0)}"
+                    ),
+                )
+            return flushed
+        except Exception as exc:
+            self.log("warning", "platform", f"retry_queue_flush_failed trigger={trigger} err={type(exc).__name__}: {exc}")
+            return None
+
+    def _retry_flush_loop(self) -> None:
+        while not self._retry_flush_stop.wait(self._retry_flush_interval_seconds):
+            self._flush_platform_retry_queue_safe(trigger="periodic", max_items=20, ignore_backoff=False)
+            if (
+                self.platform_client.is_authenticated
+                and not self.platform_client.offline_mode
+                and self.error_reporter.pending_count > 0
+            ):
+                try:
+                    self.error_reporter.flush_queue(max_items=10)
+                except Exception:
+                    pass
 
     @property
     def _should_run_loop(self) -> bool:
@@ -1602,7 +1678,15 @@ class SidecarServer:
             )
             report["update_check"] = update_info
 
-        # 4) Opportunistically flush queued offline error reports during self-check
+        # 4) Opportunistically flush queued offline platform retry tasks & error reports during self-check
+        platform_retry_flushed = self._flush_platform_retry_queue_safe(
+            trigger="self_check",
+            max_items=20,
+            ignore_backoff=True,
+        )
+        if platform_retry_flushed is not None:
+            report["platform_retry_flushed"] = platform_retry_flushed
+
         if self.error_reporter.pending_count > 0:
             try:
                 report["error_reports_flushed"] = self.error_reporter.flush_queue(max_items=10)
@@ -3279,11 +3363,20 @@ class SidecarServer:
             "platform",
             f"platform_login username={user_info.get('username', '')} role={user_info.get('role', '')} cloud_ai={result.get('cloud_ai_ready')}",
         )
-        if result.get("authenticated") and self.error_reporter.pending_count > 0:
-            try:
-                self.error_reporter.flush_queue(max_items=10)
-            except Exception:
-                pass
+        if result.get("authenticated"):
+            flushed = self._flush_platform_retry_queue_safe(
+                trigger="login",
+                max_items=20,
+                ignore_backoff=True,
+            )
+            if flushed is not None:
+                result["retry_queue_flushed"] = flushed
+                result["pending_queue_size"] = self.platform_client.pending_queue_size
+            if self.error_reporter.pending_count > 0:
+                try:
+                    self.error_reporter.flush_queue(max_items=10)
+                except Exception:
+                    pass
         return result
 
     def _rpc_platform_auto_login(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -3294,11 +3387,20 @@ class SidecarServer:
             "platform",
             f"platform_auto_login ok={result.get('ok')} auto_logged_in={result.get('auto_logged_in')} reason={result.get('reason', '')}",
         )
-        if result.get("authenticated") and self.error_reporter.pending_count > 0:
-            try:
-                self.error_reporter.flush_queue(max_items=10)
-            except Exception:
-                pass
+        if result.get("authenticated"):
+            flushed = self._flush_platform_retry_queue_safe(
+                trigger="auto_login",
+                max_items=20,
+                ignore_backoff=True,
+            )
+            if flushed is not None:
+                result["retry_queue_flushed"] = flushed
+                result["pending_queue_size"] = self.platform_client.pending_queue_size
+            if self.error_reporter.pending_count > 0:
+                try:
+                    self.error_reporter.flush_queue(max_items=10)
+                except Exception:
+                    pass
         return result
 
     def _rpc_platform_login_prefs_save(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -3355,6 +3457,15 @@ class SidecarServer:
             "platform",
             f"platform_register username={user_info.get('username', '')} role={user_info.get('role', '')} cloud_ai={result.get('cloud_ai_ready')}",
         )
+        if result.get("authenticated"):
+            flushed = self._flush_platform_retry_queue_safe(
+                trigger="register",
+                max_items=20,
+                ignore_backoff=True,
+            )
+            if flushed is not None:
+                result["retry_queue_flushed"] = flushed
+                result["pending_queue_size"] = self.platform_client.pending_queue_size
         return result
 
     def _rpc_platform_logout(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -3532,7 +3643,15 @@ class SidecarServer:
             company_id=int(raw_company_id) if raw_company_id is not None else None,
             job_id=int(raw_job_id) if raw_job_id is not None else None,
         )
-        self.log("info", "platform", f"sync_wordbooks count={result.get('count', 0)}")
+        self.log(
+            "info",
+            "platform",
+            (
+                f"sync_wordbooks count={result.get('count', 0)} "
+                f"version_changed={result.get('version_changed', False)} "
+                f"has_personal_override={result.get('has_personal_override', False)}"
+            ),
+        )
         return result
 
     def _rpc_platform_effective_wordbook(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -3545,9 +3664,29 @@ class SidecarServer:
         )
         wb_summary = {k: v for k, v in wb.items() if k != "markdown"}
         self._active_wordbook_info = wb_summary
+        if wb_summary.get("version_changed") or wb_summary.get("has_newer_team_version"):
+            self.log(
+                "info",
+                "platform",
+                (
+                    f"wordbook_version_update wordbook_id={wb_summary.get('wordbook_id')} "
+                    f"version={wb_summary.get('version_label') or wb_summary.get('published_version')} "
+                    f"version_changed={wb_summary.get('version_changed')} "
+                    f"has_personal_override={wb_summary.get('has_personal_override')}"
+                ),
+            )
         if bool(params.get("include_markdown", False)):
             return wb
         return {"ok": True, **wb_summary}
+
+    def _rpc_platform_retry_queue_flush(self, params: dict[str, Any]) -> dict[str, Any]:
+        max_items = params.get("max_items")
+        ignore_backoff = bool(params.get("ignore_backoff", True))
+        flushed = self.platform_client.flush_retry_queue(
+            max_items=int(max_items) if max_items is not None else None,
+            ignore_backoff=ignore_backoff,
+        )
+        return {"ok": True, **flushed}
 
     # ------------------------------------------------------------------ RPC: updater.*
 

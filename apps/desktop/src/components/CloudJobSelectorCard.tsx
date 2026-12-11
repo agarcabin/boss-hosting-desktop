@@ -18,6 +18,7 @@ import type {
 import { ipc } from '../lib/ipc';
 import { FocusSafeInput } from './FocusSafeField';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
+import { WordbookVersionNotice } from './WordbookVersionNotice';
 
 export interface CloudJobSelection {
   company_id: number;
@@ -314,6 +315,12 @@ export function CloudJobSelectorCard({
         </div>
       ) : (
         <>
+          <WordbookVersionNotice
+            platformBaseUrl={platformStatus.base_url}
+            activeWordbook={activeWordbook}
+            syncedWordbooks={syncedWordbooks}
+            onNotify={onNotify}
+          />
           <div className="field-group">
             <label className="field-label" htmlFor="cloud-company-select">
               云端统一企业（支持中文 / 拼音 / 首字母）

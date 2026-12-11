@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.cookiejar
 import json
+import logging
 import os
 from pathlib import Path
 import random
@@ -22,6 +23,58 @@ from segmentation import split_reply_text
 _ENGINE_ROOT = str(Path(__file__).resolve().parents[3])
 if _ENGINE_ROOT not in sys.path:
     sys.path.insert(0, _ENGINE_ROOT)
+
+_RAG_LOGGER = logging.getLogger('boss_hosting.cloud_reply')
+_VALID_RAG_TRACKS = ('job_core', 'supplemental_qa', 'reference_doc')
+
+
+def _normalize_rag_track_name(raw_value):
+    val = str(raw_value or '').strip().lower()
+    if not val:
+        return ''
+    if val in _VALID_RAG_TRACKS:
+        return val
+    if val in ('core', 'job_jd', 'jd', 'job_profile', 'job_info', 'position_core'):
+        return 'job_core'
+    if val in ('qa', 'faq', 'supplemental', 'unanswered_qa', 'qa_pair', 'qa_supplement'):
+        return 'supplemental_qa'
+    if val in ('reference', 'doc', 'document', 'company_doc', 'external_doc', 'ref_doc', 'reference_document'):
+        return 'reference_doc'
+    return ''
+
+
+def _is_internal_rag_source(src):
+    if not isinstance(src, dict):
+        return False
+    if src.get('is_internal') is True or src.get('internal') is True:
+        return True
+    for key in ('visibility', 'channel', 'audience', 'access_level', 'exposure'):
+        val = str(src.get(key) or '').strip().lower()
+        if val in ('internal', 'private', 'internal_only', 'staff_only'):
+            return True
+    return False
+
+
+def _extract_rag_source_tracks(resp, sources):
+    tracks = []
+    if isinstance(resp, dict):
+        for top_key in ('source_tracks', 'hit_tracks', 'tracks'):
+            vals = resp.get(top_key)
+            if isinstance(vals, list):
+                for item in vals:
+                    norm = _normalize_rag_track_name(item)
+                    if norm and norm not in tracks:
+                        tracks.append(norm)
+    for src in sources or []:
+        if not isinstance(src, dict):
+            continue
+        for field in ('track', 'source_track', 'track_type', 'source_type', 'doc_type', 'kind', 'layer', 'type'):
+            norm = _normalize_rag_track_name(src.get(field))
+            if norm:
+                if norm not in tracks:
+                    tracks.append(norm)
+                break
+    return tracks
 
 
 def _resolve_platform_client(cfg, explicit_client=None):
@@ -594,6 +647,7 @@ class Cloud:
             for m in dialogue[-20:]
         ]
 
+        started = time.perf_counter()
         resp = self.platform_client.query_knowledge(
             question,
             job_id=int(job_id) if job_id is not None else None,
@@ -602,13 +656,78 @@ class Cloud:
             identity_id=identity_id,
             conversation=conversation,
             limit=6,
+            channel='external',
+            include_internal=False,
         )
-        sources = resp.get('sources') if isinstance(resp.get('sources'), list) else []
+        raw_sources = resp.get('sources') if isinstance(resp.get('sources'), list) else []
+        leaked_internal_count = int(resp.get('blocked_internal_sources') or 0)
+        sources = []
+        for src in raw_sources:
+            if _is_internal_rag_source(src):
+                leaked_internal_count += 1
+                continue
+            if isinstance(src, dict):
+                item = dict(src)
+                for field in ('track', 'source_track', 'track_type', 'source_type', 'doc_type', 'kind', 'layer', 'type'):
+                    norm = _normalize_rag_track_name(item.get(field))
+                    if norm:
+                        item.setdefault('track', norm)
+                        break
+                sources.append(item)
+            else:
+                sources.append(src)
+
+        source_tracks = _extract_rag_source_tracks(resp, sources)
+        tracks_csv = ','.join(source_tracks) if source_tracks else 'none'
+        emit(
+            self.cfg,
+            'platform.knowledge_query',
+            started,
+            channel='external',
+            include_internal=False,
+            scope=scope,
+            job_id=int(job_id) if job_id is not None else None,
+            company_id=int(company_id) if company_id is not None else None,
+            source_tracks=source_tracks,
+            source_count=len(sources),
+            blocked_internal_sources=leaked_internal_count,
+            needs_verification=bool(resp.get('needs_verification')),
+        )
+        _RAG_LOGGER.info(
+            'platform_rag_query channel=external include_internal=False scope=%s job_id=%s tracks=%s sources=%d blocked_internal=%d needs_verification=%s',
+            scope,
+            job_id,
+            tracks_csv,
+            len(sources),
+            leaked_internal_count,
+            bool(resp.get('needs_verification')),
+        )
+
+        if leaked_internal_count > 0:
+            _RAG_LOGGER.warning(
+                'platform_rag_internal_source_blocked channel=external job_id=%s blocked_internal=%d',
+                job_id,
+                leaked_internal_count,
+            )
+            return {
+                'action': 'manual',
+                'text': '命中内部参考文档，已拦截对外自动回复，请人工处理',
+                'sources': sources,
+                'source_tracks': source_tracks,
+                'rag_channel': 'external',
+                'include_internal': False,
+                'blocked_internal_sources': leaked_internal_count,
+                'knowledge_source': 'platform_sql_knowledge',
+                'needs_verification': True,
+            }
 
         if resp.get('needs_verification'):
             fallback_result = self.verification_reply(request, dialogue, question)
             fallback_result['knowledge_source'] = 'platform_sql_knowledge'
             fallback_result['needs_verification'] = True
+            fallback_result['source_tracks'] = source_tracks
+            fallback_result['rag_channel'] = 'external'
+            fallback_result['include_internal'] = False
             if sources:
                 fallback_result['sources'] = sources
             if not request.get('_single') and fallback_result.get('action') == 'reply':
@@ -636,6 +755,9 @@ class Cloud:
             fallback_result = self.verification_reply(request, dialogue, question)
             fallback_result['knowledge_source'] = 'platform_sql_knowledge'
             fallback_result['needs_verification'] = True
+            fallback_result['source_tracks'] = source_tracks
+            fallback_result['rag_channel'] = 'external'
+            fallback_result['include_internal'] = False
             self._dispatch_unanswered_question(
                 question=question,
                 snapshot=snapshot,
@@ -652,6 +774,9 @@ class Cloud:
                 'action': 'manual',
                 'text': '生成内容包含内部提示或引用标记，需要人工处理',
                 'sources': sources,
+                'source_tracks': source_tracks,
+                'rag_channel': 'external',
+                'include_internal': False,
                 'knowledge_source': 'platform_sql_knowledge',
                 'needs_verification': False,
             }
@@ -661,6 +786,9 @@ class Cloud:
             'text': text,
             'segments': segments,
             'sources': sources,
+            'source_tracks': source_tracks,
+            'rag_channel': 'external',
+            'include_internal': False,
             'knowledge_source': 'platform_sql_knowledge',
             'needs_verification': False,
         }
