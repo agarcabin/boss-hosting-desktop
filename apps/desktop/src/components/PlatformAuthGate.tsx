@@ -2,8 +2,10 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Cloud,
+  Lock,
   LogIn,
   LogOut,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   UserPlus,
@@ -19,12 +21,15 @@ const ROLE_LABELS: Record<PlatformRole, string> = {
   recruiting_lead: '招聘主管',
   recruiter: '招聘专员',
   sales_bd: '商务BD',
+  guest: '游客（仅浏览）',
 };
 
 interface PlatformAuthGateProps {
   status: PlatformStatusResult;
   onAuthenticated: (next: PlatformStatusResult) => void;
   onEnterOffline: (next: PlatformStatusResult) => void;
+  onRefreshPermissions?: () => Promise<PlatformStatusResult>;
+  onLogout?: () => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
@@ -37,6 +42,8 @@ export function PlatformAuthGate({
   status,
   onAuthenticated,
   onEnterOffline,
+  onRefreshPermissions,
+  onLogout,
   onNotify,
 }: PlatformAuthGateProps): React.JSX.Element {
   const [mode, setMode] = useState<'login' | 'register'>('login');
@@ -47,11 +54,44 @@ export function PlatformAuthGate({
   const [busy, setBusy] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const isGuestLocked = Boolean(
+    status.authenticated &&
+      !status.offline_mode &&
+      (status.is_guest || status.user?.role === 'guest'),
+  );
+
   useEffect(() => {
     if (status.base_url) {
       setBaseUrl(status.base_url);
     }
   }, [status.base_url]);
+
+  const handleRefreshGuestRole = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const next = onRefreshPermissions
+        ? await onRefreshPermissions()
+        : await ipc.platformStatus({ refresh: true });
+      const stillGuest = Boolean(next.is_guest || next.user?.role === 'guest');
+      if (next.refresh_error) {
+        setErrorMsg(`刷新权限失败：${next.refresh_error}`);
+      } else if (stillGuest) {
+        onNotify('当前仍为游客身份，请联系管理员在平台升级为正式角色后再刷新', 'warn');
+      } else {
+        onAuthenticated(next);
+        onNotify(
+          `权限已升级为「${next.user ? ROLE_LABELS[next.user.role] ?? next.user.role : '正式成员'}」，已解锁全部托管功能`,
+          'info',
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setErrorMsg(msg);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -95,12 +135,15 @@ export function PlatformAuthGate({
             });
       setPassword('');
       onAuthenticated(next);
+      const isGuestResp = Boolean(next.is_guest || next.user?.role === 'guest');
       onNotify(
         next.message ||
-          (next.cloud_ai_ready
-            ? '云端登录成功，已自动匹配专属 DeepSeek AI 引擎'
-            : '云端平台登录成功'),
-        'info',
+          (isGuestResp
+            ? '当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限'
+            : next.cloud_ai_ready
+              ? '云端登录成功，已自动匹配专属 DeepSeek AI 引擎'
+              : '云端平台登录成功'),
+        isGuestResp ? 'warn' : 'info',
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -123,6 +166,72 @@ export function PlatformAuthGate({
       setBusy(false);
     }
   };
+
+  if (isGuestLocked) {
+    return (
+      <section className="platform-gate guest-gate-card" aria-label="游客身份权限限制提示">
+        <div className="platform-gate__hero">
+          <div className="platform-gate__icon guest-gate__icon">
+            <Lock size={18} />
+          </div>
+          <div>
+            <h2 className="platform-gate__title">游客身份 · 托管功能已锁定</h2>
+            <p className="platform-gate__sub">
+              账号：{status.user?.display_name || status.user?.username || '游客账号'}（
+              {ROLE_LABELS.guest}）
+            </p>
+          </div>
+        </div>
+
+        <div className="guest-gate__notice" role="alert">
+          <AlertCircle size={14} />
+          <span>
+            当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限
+          </span>
+        </div>
+
+        {errorMsg && (
+          <div className="platform-gate__error" role="alert">
+            <AlertCircle size={13} />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
+        <button
+          type="button"
+          className="btn btn-primary full-width"
+          disabled={busy}
+          onClick={() => void handleRefreshGuestRole()}
+        >
+          <RefreshCw size={14} className={busy ? 'spin' : ''} />
+          {busy ? '正在查询最新权限状态...' : '刷新权限状态'}
+        </button>
+
+        <div className="btn-split">
+          {onLogout && (
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy}
+              onClick={onLogout}
+            >
+              <LogOut size={13} />
+              切换账号
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busy}
+            onClick={() => void handleOffline()}
+          >
+            <WifiOff size={13} />
+            本机离线模式
+          </button>
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section className="platform-gate" aria-label="云端招聘平台登录与白名单注册">
@@ -270,6 +379,7 @@ export function PlatformAuthGate({
 interface PlatformStatusBarProps {
   status: PlatformStatusResult;
   onOpenAuthGate: () => void;
+  onRefreshPermissions?: () => Promise<PlatformStatusResult>;
   onLogout: () => void;
 }
 
@@ -279,6 +389,7 @@ interface PlatformStatusBarProps {
 export function PlatformStatusBar({
   status,
   onOpenAuthGate,
+  onRefreshPermissions,
   onLogout,
 }: PlatformStatusBarProps): React.JSX.Element {
   if (!status.authenticated) {
@@ -301,6 +412,7 @@ export function PlatformStatusBar({
   }
 
   const user = status.user;
+  const isGuest = Boolean(status.is_guest || user?.role === 'guest');
   const roleLabel = user ? ROLE_LABELS[user.role] ?? user.role : '';
   const keyMasked = status.ai_profile?.key_masked || status.ai_profile?.masked_key || '';
 
@@ -308,14 +420,22 @@ export function PlatformStatusBar({
     <div className="platform-strip platform-strip--online">
       <div className="platform-strip__info">
         <div className="platform-strip__row">
-          <ShieldCheck size={13} className="text-ok" />
+          {isGuest ? (
+            <Lock size={13} className="text-warn" />
+          ) : (
+            <ShieldCheck size={13} className="text-ok" />
+          )}
           <span className="platform-strip__name">
             {user?.display_name || user?.username || '已登录'}
           </span>
           {roleLabel && <span className="platform-role-tag">{roleLabel}</span>}
         </div>
         <div className="platform-strip__row">
-          {status.cloud_ai_ready ? (
+          {isGuest ? (
+            <span className="platform-ai-pill platform-ai-pill--fallback">
+              游客仅可浏览 · 升级正式角色后可托管
+            </span>
+          ) : status.cloud_ai_ready ? (
             <span
               className="platform-ai-pill platform-ai-pill--ready"
               title={keyMasked ? `已自动匹配云端 DeepSeek 密钥：${keyMasked}` : '已自动匹配云端 DeepSeek 引擎'}
@@ -331,15 +451,27 @@ export function PlatformStatusBar({
         </div>
       </div>
 
-      <button
-        type="button"
-        className="icon-btn"
-        title="退出云端登录（保留本机离线能力）"
-        aria-label="退出云端登录"
-        onClick={onLogout}
-      >
-        <LogOut size={13} />
-      </button>
+      <div className="btn-inline">
+        {isGuest && onRefreshPermissions && (
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            onClick={() => void onRefreshPermissions()}
+          >
+            <RefreshCw size={11} />
+            刷新权限
+          </button>
+        )}
+        <button
+          type="button"
+          className="icon-btn"
+          title="退出云端登录（保留本机离线能力）"
+          aria-label="退出云端登录"
+          onClick={onLogout}
+        >
+          <LogOut size={13} />
+        </button>
+      </div>
     </div>
   );
 }

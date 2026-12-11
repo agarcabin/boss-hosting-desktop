@@ -4,6 +4,8 @@ export type DockMode =
   | 'docked_drawer'
   | 'pinned_split';
 
+export type DockSide = 'right_external' | 'left_external' | 'right_embedded';
+
 export type HealthLevel = 'ok' | 'warning' | 'error' | 'critical';
 
 export type AlertSeverity = 'info' | 'warning' | 'error' | 'critical';
@@ -32,6 +34,9 @@ export interface BossWindowEvent {
   boss_running: boolean;
   boss_visible: boolean;
   focus_input_mode: boolean;
+  is_pinned?: boolean;
+  is_fullscreen_embedded?: boolean;
+  dock_side?: DockSide;
 }
 
 export interface HostInfo {
@@ -155,6 +160,7 @@ export interface RunStatusResult {
   run_id?: string | null;
   active_job_id: string | null;
   active_job_title: string | null;
+  active_wordbook?: EffectiveWordbookInfo | null;
   target_count: number;
   completed_count: number;
   current_step: string;
@@ -272,7 +278,27 @@ export type PlatformRole =
   | 'admin'
   | 'recruiting_lead'
   | 'recruiter'
-  | 'sales_bd';
+  | 'sales_bd'
+  | 'guest';
+
+export interface EffectiveWordbookInfo {
+  ok?: boolean;
+  job_id: number | null;
+  wordbook_id: number | null;
+  title: string;
+  company_name: string;
+  job_title: string;
+  source: 'personal_override' | 'team_published';
+  effective_source: 'personal_override' | 'team_published';
+  is_personal_override: boolean;
+  published_version: number;
+  override_base_version: number | null;
+  has_newer_team_version: boolean;
+  override_note?: string;
+  display_label: string;
+  cache_path?: string;
+  fetched_at?: string;
+}
 
 export interface PlatformUser {
   id: number | null;
@@ -313,6 +339,7 @@ export interface DailyMappingResult {
   job_id: number;
   wordbook_id: number | null;
   reply_enabled: boolean;
+  effective_wordbook?: EffectiveWordbookInfo | null;
   created_at?: string | null;
   updated_at?: string | null;
 }
@@ -320,6 +347,7 @@ export interface DailyMappingResult {
 export interface PlatformStatusResult {
   ok?: boolean;
   authenticated: boolean;
+  is_guest?: boolean;
   offline_mode: boolean;
   base_url: string;
   base_url_masked: string;
@@ -330,10 +358,12 @@ export interface PlatformStatusResult {
   rag_profile?: PlatformRagProfile | null;
   cloud_rag_ready?: boolean;
   active_mapping: DailyMappingResult | null;
+  active_wordbook?: EffectiveWordbookInfo | null;
   pending_queue_size: number;
   message?: string;
   matched_ai_engine?: PlatformAiProfile | null;
   refresh_error?: string;
+  refreshed?: boolean;
 }
 
 export interface PlatformLoginPayload {

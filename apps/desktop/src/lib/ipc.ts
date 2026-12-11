@@ -13,6 +13,8 @@ import type {
   DailyMappingResult,
   DiagnosticsExportResult,
   DockMode,
+  DockSide,
+  EffectiveWordbookInfo,
   HealthAlertEvent,
   HostInfo,
   JobDetail,
@@ -194,6 +196,8 @@ function emitPreviewEvent<K extends keyof PreviewEventHandlers>(
  */
 const previewState: {
   dockMode: DockMode;
+  dockPinned: boolean;
+  dockSide: DockSide;
   configured: boolean;
   config: AppConfigResult;
   runStatus: RunStatusResult;
@@ -208,6 +212,8 @@ const previewState: {
   syncedWordbooks: WordbooksSyncResult;
 } = {
   dockMode: 'docked_drawer',
+  dockPinned: false,
+  dockSide: 'right_external',
   configured: false,
   activeAlert: null,
   previewResumeRejectOnce: false,
@@ -760,11 +766,14 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       }
       const online =
         previewState.platformStatus.authenticated && !previewState.platformStatus.offline_mode;
+      const isGuest = previewState.platformStatus.user?.role === 'guest';
+      previewState.platformStatus.is_guest = isGuest;
       previewState.platformStatus.cloud_ai_ready = Boolean(
-        online && previewState.platformStatus.ai_profile?.configured,
+        online && !isGuest && previewState.platformStatus.ai_profile?.configured,
       );
       previewState.platformStatus.cloud_rag_ready = Boolean(
         online &&
+          !isGuest &&
           (previewState.platformStatus.rag_profile
             ? previewState.platformStatus.rag_profile.configured
             : true),
@@ -775,27 +784,41 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'platform.login': {
       const username = String(params.username ?? '').trim() || 'demo_recruiter';
       const baseUrl = String(params.base_url ?? previewState.platformStatus.base_url).trim() || 'http://127.0.0.1:8095';
-      const aiProfile = {
-        configured: true,
-        provider: 'deepseek',
-        model: 'deepseek-chat',
-        base_url: 'https://api.deepseek.com/v1',
-        key_masked: 'ds****mock',
-        masked_key: 'ds****mock',
-        source: 'vault',
-      };
-      const ragProfile = {
-        configured: true,
-        managed_by_platform: true,
-        base_url_masked: baseUrl,
-        username_masked: `${username.slice(0, 2)}****`,
-        key_masked: 'rag_****mock',
-        source: 'platform_default',
-      };
+      const isGuest = username.toLowerCase().startsWith('guest');
+      const aiProfile = isGuest
+        ? {
+            configured: false,
+            provider: 'deepseek',
+            model: 'deepseek-chat',
+            base_url: '',
+            key_masked: '',
+            masked_key: '',
+            source: 'none',
+          }
+        : {
+            configured: true,
+            provider: 'deepseek',
+            model: 'deepseek-chat',
+            base_url: 'https://api.deepseek.com/v1',
+            key_masked: 'ds****mock',
+            masked_key: 'ds****mock',
+            source: 'vault',
+          };
+      const ragProfile = isGuest
+        ? null
+        : {
+            configured: true,
+            managed_by_platform: true,
+            base_url_masked: baseUrl,
+            username_masked: `${username.slice(0, 2)}****`,
+            key_masked: 'rag_****mock',
+            source: 'platform_default',
+          };
       previewState.platformStatus = {
         ...previewState.platformStatus,
         ok: true,
         authenticated: true,
+        is_guest: isGuest,
         offline_mode: false,
         base_url: baseUrl,
         base_url_masked: baseUrl,
@@ -803,17 +826,23 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         user: {
           id: 7,
           username,
-          display_name: username === 'demo_recruiter' ? '演示招聘专员' : username,
-          role: 'recruiter',
-          team_id: '一组',
-          team_name: '一组',
+          display_name: isGuest
+            ? '游客演示账号'
+            : username === 'demo_recruiter'
+              ? '演示招聘专员'
+              : username,
+          role: isGuest ? 'guest' : 'recruiter',
+          team_id: isGuest ? null : '一组',
+          team_name: isGuest ? '待分配' : '一组',
           is_active: true,
         },
         ai_profile: aiProfile,
-        cloud_ai_ready: true,
+        cloud_ai_ready: !isGuest,
         rag_profile: ragProfile,
-        cloud_rag_ready: true,
-        message: '登录成功，已自动就绪云端 RAG 知识库与 DeepSeek 引擎（ds****mock）',
+        cloud_rag_ready: !isGuest,
+        message: isGuest
+          ? '当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限'
+          : '登录成功，已自动就绪云端 RAG 知识库与 DeepSeek 引擎（ds****mock）',
       };
       return structuredClone(previewState.platformStatus) as T;
     }
@@ -911,6 +940,30 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
 
     case 'platform.confirm_mapping': {
       const today = new Date().toISOString().slice(0, 10);
+      const jobIdNum = Number(params.job_id ?? 201);
+      const wbIdNum = params.wordbook_id != null ? Number(params.wordbook_id) : 301;
+      const syncedMatch = previewState.syncedWordbooks.items.find(
+        (item) => item.job_id === jobIdNum || item.wordbook_id === wbIdNum,
+      );
+      const isPersonal = syncedMatch?.effective_source === 'local_override';
+      const pubVer = syncedMatch?.published_version ?? 3;
+      const effectiveWordbook: EffectiveWordbookInfo = {
+        ok: true,
+        job_id: jobIdNum,
+        wordbook_id: wbIdNum,
+        title: syncedMatch?.title ?? '云端岗位筛选词库',
+        company_name: syncedMatch?.company_name ?? '示例智造科技有限公司',
+        job_title: String(params.boss_published_title ?? syncedMatch?.job_title ?? '示例岗位'),
+        source: isPersonal ? 'personal_override' : 'team_published',
+        effective_source: isPersonal ? 'personal_override' : 'team_published',
+        is_personal_override: isPersonal,
+        published_version: pubVer,
+        override_base_version: syncedMatch?.override_base_version ?? null,
+        has_newer_team_version: Boolean(syncedMatch?.has_newer_team_version),
+        display_label: isPersonal
+          ? `云端实时词库（个人草稿 · 基 v${syncedMatch?.override_base_version ?? pubVer}）`
+          : `云端实时词库（正式版 v${pubVer}）`,
+      };
       const mapping: DailyMappingResult = {
         id: 1,
         mapping_date: String(params.mapping_date ?? today),
@@ -918,17 +971,43 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         boss_account_label: String(params.boss_account_label ?? '当前BOSS账号'),
         boss_published_title: String(params.boss_published_title ?? ''),
         company_id: Number(params.company_id ?? 101),
-        job_id: Number(params.job_id ?? 201),
-        wordbook_id: params.wordbook_id != null ? Number(params.wordbook_id) : 301,
+        job_id: jobIdNum,
+        wordbook_id: wbIdNum,
         reply_enabled: params.reply_enabled !== false,
+        effective_wordbook: effectiveWordbook,
         updated_at: new Date().toISOString(),
       };
       previewState.platformStatus.active_mapping = mapping;
+      previewState.platformStatus.active_wordbook = effectiveWordbook;
       return structuredClone(mapping) as T;
     }
 
     case 'platform.sync_wordbooks':
       return structuredClone(previewState.syncedWordbooks) as T;
+
+    case 'platform.effective_wordbook': {
+      const existing = previewState.platformStatus.active_wordbook;
+      if (existing) {
+        return structuredClone(existing) as T;
+      }
+      const fallbackWb: EffectiveWordbookInfo = {
+        ok: true,
+        job_id: previewState.platformStatus.active_mapping?.job_id ?? 201,
+        wordbook_id: previewState.platformStatus.active_mapping?.wordbook_id ?? 301,
+        title: '数控车床筛选词库',
+        company_name: '示例智造科技有限公司',
+        job_title: '数控车床操作工（示例）',
+        source: 'team_published',
+        effective_source: 'team_published',
+        is_personal_override: false,
+        published_version: 3,
+        override_base_version: null,
+        has_newer_team_version: false,
+        display_label: '云端实时词库（正式版 v3）',
+      };
+      previewState.platformStatus.active_wordbook = fallbackWb;
+      return structuredClone(fallbackWb) as T;
+    }
 
     default:
       throw new Error(`Unsupported preview RPC method: ${method}`);
@@ -1059,6 +1138,11 @@ export const ipc = {
       ...(options?.company_id !== undefined ? { company_id: options.company_id } : {}),
       ...(options?.job_id !== undefined ? { job_id: options.job_id } : {}),
     }),
+  platformEffectiveWordbook: (options?: { job_id?: number; wordbook_id?: number }) =>
+    rpcCall<EffectiveWordbookInfo>('platform.effective_wordbook', {
+      ...(options?.job_id !== undefined ? { job_id: options.job_id } : {}),
+      ...(options?.wordbook_id !== undefined ? { wordbook_id: options.wordbook_id } : {}),
+    }),
 
   // --- Native Tauri Rust Host commands ---
   setDockMode: async (mode: DockMode): Promise<BossWindowEvent> => {
@@ -1066,6 +1150,11 @@ export const ipc = {
       return invoke<BossWindowEvent>('set_dock_mode', { mode });
     }
     previewState.dockMode = mode;
+    if (mode === 'docked_strip') {
+      previewState.dockPinned = false;
+    } else if (mode === 'pinned_split') {
+      previewState.dockPinned = true;
+    }
     return {
       attached: mode !== 'detached_hidden',
       hwnd: 0x3102a,
@@ -1079,6 +1168,88 @@ export const ipc = {
       boss_running: true,
       boss_visible: true,
       focus_input_mode: false,
+      is_pinned: previewState.dockPinned,
+      is_fullscreen_embedded: false,
+      dock_side: previewState.dockSide,
+    };
+  },
+
+  setDockPinned: async (pinned: boolean): Promise<BossWindowEvent> => {
+    if (isTauriRuntime()) {
+      return invoke<BossWindowEvent>('set_dock_pinned', { pinned });
+    }
+    previewState.dockPinned = pinned;
+    previewState.dockMode = 'docked_drawer';
+    return {
+      attached: true,
+      hwnd: 0x3102a,
+      pid: 113264,
+      title: 'BOSS直聘（预览）',
+      mode: previewState.dockMode,
+      folded_inward: false,
+      is_zoomed: false,
+      is_foreground: true,
+      dpi_scale: 1.75,
+      boss_running: true,
+      boss_visible: true,
+      focus_input_mode: false,
+      is_pinned: previewState.dockPinned,
+      is_fullscreen_embedded: false,
+      dock_side: previewState.dockSide,
+    };
+  },
+
+  dockPointerEnter: async (): Promise<BossWindowEvent | null> => {
+    if (isTauriRuntime()) {
+      return invoke<BossWindowEvent | null>('dock_pointer_enter');
+    }
+    if (previewState.dockMode !== 'docked_strip') {
+      return null;
+    }
+    previewState.dockMode = 'docked_drawer';
+    return {
+      attached: true,
+      hwnd: 0x3102a,
+      pid: 113264,
+      title: 'BOSS直聘（预览）',
+      mode: 'docked_drawer',
+      folded_inward: false,
+      is_zoomed: false,
+      is_foreground: true,
+      dpi_scale: 1.75,
+      boss_running: true,
+      boss_visible: true,
+      focus_input_mode: false,
+      is_pinned: previewState.dockPinned,
+      is_fullscreen_embedded: false,
+      dock_side: previewState.dockSide,
+    };
+  },
+
+  dockPointerLeave: async (): Promise<BossWindowEvent | null> => {
+    if (isTauriRuntime()) {
+      return invoke<BossWindowEvent | null>('dock_pointer_leave');
+    }
+    if (previewState.dockPinned || previewState.dockMode !== 'docked_drawer') {
+      return null;
+    }
+    previewState.dockMode = 'docked_strip';
+    return {
+      attached: true,
+      hwnd: 0x3102a,
+      pid: 113264,
+      title: 'BOSS直聘（预览）',
+      mode: 'docked_strip',
+      folded_inward: false,
+      is_zoomed: false,
+      is_foreground: true,
+      dpi_scale: 1.75,
+      boss_running: true,
+      boss_visible: true,
+      focus_input_mode: false,
+      is_pinned: false,
+      is_fullscreen_embedded: false,
+      dock_side: previewState.dockSide,
     };
   },
 
@@ -1105,6 +1276,9 @@ export const ipc = {
       boss_running: true,
       boss_visible: true,
       focus_input_mode: false,
+      is_pinned: previewState.dockPinned,
+      is_fullscreen_embedded: false,
+      dock_side: previewState.dockSide,
     };
   },
 

@@ -102,6 +102,21 @@ fn set_dock_mode(state: State<'_, AppState>, mode: DockMode) -> Result<BossWindo
 }
 
 #[tauri::command]
+fn set_dock_pinned(state: State<'_, AppState>, pinned: bool) -> Result<BossWindowEvent, String> {
+    state.dock.set_pinned(pinned)
+}
+
+#[tauri::command]
+fn dock_pointer_enter(state: State<'_, AppState>) -> Result<Option<BossWindowEvent>, String> {
+    state.dock.handle_pointer_enter()
+}
+
+#[tauri::command]
+fn dock_pointer_leave(state: State<'_, AppState>) -> Result<Option<BossWindowEvent>, String> {
+    state.dock.handle_pointer_leave()
+}
+
+#[tauri::command]
 fn set_input_focus_mode(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     state.dock.set_input_focus_mode(enabled)
 }
@@ -267,6 +282,9 @@ pub fn run() {
             acknowledge_anomaly,
             get_anomaly_status,
             set_dock_mode,
+            set_dock_pinned,
+            dock_pointer_enter,
+            dock_pointer_leave,
             set_input_focus_mode,
             get_dock_status,
             wake_boss_client,

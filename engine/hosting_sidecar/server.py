@@ -124,6 +124,7 @@ class SidecarServer:
         self._active_run_id: str | None = None
         self._active_job_id: str | None = None
         self._active_job_title: str | None = None
+        self._active_wordbook_info: dict[str, Any] | None = None
         self._active_loop: Any | None = None
         self._loop_thread: threading.Thread | None = None
         self._loop_run_id: str | None = None
@@ -190,6 +191,7 @@ class SidecarServer:
             "platform.selector_catalog": self._rpc_platform_selector_catalog,
             "platform.confirm_mapping": self._rpc_platform_confirm_mapping,
             "platform.sync_wordbooks": self._rpc_platform_sync_wordbooks,
+            "platform.effective_wordbook": self._rpc_platform_effective_wordbook,
         }
         if auto_start_monitor:
             self.start_anomaly_monitor()
@@ -1246,6 +1248,11 @@ class SidecarServer:
             "max_views": int(row["max_views"]) if "max_views" in row.keys() and row["max_views"] is not None else 300,
             "min_score": int(row["min_score"]),
             "profile_path": profile_path,
+            "active_wordbook": (
+                dict(self._active_wordbook_info)
+                if self._active_wordbook_info
+                else self.platform_client.active_wordbook
+            ),
             "started_at": row["started_at"],
             "stop_reason": row["stop_reason"] if "stop_reason" in row.keys() else None,
             "stats": {
@@ -1619,6 +1626,11 @@ class SidecarServer:
             "phase": "idle",
             "active_job_id": self._active_job_id,
             "active_job_title": self._active_job_title,
+            "active_wordbook": (
+                dict(self._active_wordbook_info)
+                if self._active_wordbook_info
+                else self.platform_client.active_wordbook
+            ),
             "target_count": 25,
             "completed_count": 0,
             "current_step": "待机中",
@@ -1646,8 +1658,26 @@ class SidecarServer:
             return self._run_summary(db, str(run_id))
 
     def _rpc_run_start(self, params: dict[str, Any]) -> dict[str, Any]:
+        # Hard gate: guest accounts on the unified platform are strictly view-only and cannot start hosting.
+        if (
+            self.platform_client.is_authenticated
+            and not self.platform_client.offline_mode
+            and self.platform_client.is_guest
+        ):
+            raise protocol.ProtocolError(
+                protocol.FAILED_PRECONDITION,
+                "guest_role_not_permitted",
+                {"message": platform_mod.GUEST_BLOCKED_MESSAGE},
+            )
+
         ref = params.get("job_id") or params.get("profile")
-        if not ref:
+        use_cloud_mapping = bool(
+            self.platform_client.is_authenticated
+            and not self.platform_client.offline_mode
+            and self.platform_client.active_mapping
+            and not bool(params.get("force_local", False))
+        )
+        if not ref and not use_cloud_mapping:
             raise ValueError("job_id_or_profile_required")
 
         with self._lock:
@@ -1674,7 +1704,48 @@ class SidecarServer:
             self._loop_starting = True
 
         try:
-            job = self.provider.get_job(str(ref))
+            job: dict[str, Any] | None = None
+            wordbook_meta: dict[str, Any] | None = None
+            if use_cloud_mapping:
+                mapping = self.platform_client.active_mapping or {}
+                try:
+                    wb = self.platform_client.fetch_effective_wordbook_markdown(
+                        job_id=mapping.get("job_id"),
+                        wordbook_id=mapping.get("wordbook_id"),
+                        ensure_hr_format=True,
+                    )
+                    wordbook_meta = {k: v for k, v in wb.items() if k != "markdown"}
+                    job = {
+                        "project_id": f"cloud:{wb['job_id']}",
+                        "company": wb.get("company_name") or "",
+                        "position": (
+                            wb.get("job_title")
+                            or mapping.get("boss_published_title")
+                            or wb.get("title")
+                            or f"job_{wb['job_id']}"
+                        ),
+                        "display_name": wb.get("title") or wb.get("job_title") or f"云端岗位 #{wb['job_id']}",
+                        "profile": wb["cache_path"],
+                    }
+                    self.log(
+                        "info",
+                        "platform",
+                        (
+                            f"cloud_wordbook_loaded job_id={wb.get('job_id')} "
+                            f"source={wb.get('source')} version=v{wb.get('published_version')}"
+                        ),
+                    )
+                except Exception as exc:
+                    if ref:
+                        self.log(
+                            "warning",
+                            "platform",
+                            f"cloud_wordbook_fetch_failed_fallback_local error={type(exc).__name__}: {exc}",
+                        )
+                    else:
+                        raise
+            if job is None:
+                job = self.provider.get_job(str(ref))
             target = int(params.get("target") or params.get("target_count") or 150)
             max_views = int(params.get("max_views") or max(300, target))
             min_score = int(params.get("min_score") or 70)
@@ -1710,6 +1781,7 @@ class SidecarServer:
                     self._active_run_id = run_id
                     self._active_job_id = str(job.get("project_id") or ref)
                     self._active_job_title = str(job.get("position") or job.get("display_name") or ref)
+                    self._active_wordbook_info = wordbook_meta
                     self._active_step = "托管运行中"
                     self._active_loop_stats = {"viewed": 0, "sent": 0, "skipped": 0, "review": 0}
                 summary = self._run_summary(db, run_id)
@@ -2218,6 +2290,17 @@ class SidecarServer:
             "platform",
             f"confirm_daily_mapping job_id={result.get('job_id')} company_id={result.get('company_id')}",
         )
+        # Opportunistically prefetch effective cloud wordbook metadata for immediate UI visibility
+        try:
+            wb = self.platform_client.fetch_effective_wordbook_markdown(
+                job_id=result.get("job_id"),
+                wordbook_id=result.get("wordbook_id"),
+            )
+            wb_summary = {k: v for k, v in wb.items() if k != "markdown"}
+            self._active_wordbook_info = wb_summary
+            result = {**result, "effective_wordbook": wb_summary}
+        except Exception:
+            pass
         return result
 
     def _rpc_platform_sync_wordbooks(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -2229,6 +2312,20 @@ class SidecarServer:
         )
         self.log("info", "platform", f"sync_wordbooks count={result.get('count', 0)}")
         return result
+
+    def _rpc_platform_effective_wordbook(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_job_id = params.get("job_id")
+        raw_wb_id = params.get("wordbook_id")
+        wb = self.platform_client.fetch_effective_wordbook_markdown(
+            job_id=int(raw_job_id) if raw_job_id is not None else None,
+            wordbook_id=int(raw_wb_id) if raw_wb_id is not None else None,
+            ensure_hr_format=bool(params.get("ensure_hr_format", False)),
+        )
+        wb_summary = {k: v for k, v in wb.items() if k != "markdown"}
+        self._active_wordbook_info = wb_summary
+        if bool(params.get("include_markdown", False)):
+            return wb
+        return {"ok": True, **wb_summary}
 
 
 def serve_named_pipe(pipe_name: str, server: SidecarServer, *, stop_event: threading.Event | None = None) -> None:

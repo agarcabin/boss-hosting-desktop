@@ -4,8 +4,11 @@ from __future__ import annotations
 import http.cookiejar
 import json
 import os
+from pathlib import Path
 import random
 import re
+import sys
+import threading
 import time
 from performance_log import emit, timed_phase
 import unicodedata
@@ -15,6 +18,32 @@ import urllib.request
 from difflib import SequenceMatcher
 from credentials import load_bundled_setting, load_key
 from segmentation import split_reply_text
+
+_ENGINE_ROOT = str(Path(__file__).resolve().parents[3])
+if _ENGINE_ROOT not in sys.path:
+    sys.path.insert(0, _ENGINE_ROOT)
+
+
+def _resolve_platform_client(cfg, explicit_client=None):
+    """Resolve an authenticated Unified Recruiting Platform client when available (never raises)."""
+    if explicit_client is not None:
+        return explicit_client
+    if isinstance(cfg, dict) and cfg.get('platform_client') is not None:
+        return cfg['platform_client']
+    if isinstance(cfg, dict) and cfg.get('disable_platform_knowledge'):
+        return None
+    try:
+        import platform_client as pc_mod
+        import state_paths
+
+        if not state_paths.platform_session_path().is_file():
+            return None
+        client = pc_mod.PlatformClient()
+        if client.is_authenticated and not client.offline_mode and not client.is_guest:
+            return client
+    except Exception:
+        return None
+    return None
 
 
 REPLY_STYLES = ('自然亲切', '简洁直接', '耐心解释')
@@ -132,15 +161,61 @@ def resolve_cloud_username(cfg):
 
 
 class Cloud:
-    def __init__(self, cfg):
-        self.cfg = cfg
-        self.base = resolve_cloud_url(cfg)
-        self.console_base = resolve_console_url(cfg, self.base)
-        self.username = resolve_cloud_username(cfg)
+    def __init__(self, cfg, *, platform_client=None):
+        self.cfg = cfg or {}
+        self.platform_client = _resolve_platform_client(self.cfg, platform_client)
+        self._hook_threads = []
+        self._legacy_configured = False
+        if self.use_platform_knowledge():
+            try:
+                self.base = resolve_cloud_url(self.cfg)
+                self.console_base = resolve_console_url(self.cfg, self.base)
+                self.username = resolve_cloud_username(self.cfg)
+                self._legacy_configured = True
+            except ValueError:
+                self.base = self.platform_client.base_url.rstrip('/') + '/'
+                self.console_base = self.base
+                self.username = str((self.platform_client.user or {}).get('username') or 'platform')
+        else:
+            self.base = resolve_cloud_url(self.cfg)
+            self.console_base = resolve_console_url(self.cfg, self.base)
+            self.username = resolve_cloud_username(self.cfg)
+            self._legacy_configured = True
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(self.jar))
         self.logged_at = 0
         self.request_attempts = 4
+
+    def use_platform_knowledge(self):
+        client = self.platform_client
+        return bool(
+            client is not None
+            and getattr(client, 'is_authenticated', False)
+            and not getattr(client, 'offline_mode', False)
+            and not getattr(client, 'is_guest', False)
+        )
+
+    def flush_platform_hooks(self, timeout=3.0):
+        """Wait for any pending background chat-ingest / unanswered-question reporting threads."""
+        pending = list(self._hook_threads)
+        self._hook_threads = [t for t in pending if t.is_alive()]
+        for thread in pending:
+            if thread.is_alive():
+                thread.join(timeout=max(0.05, float(timeout)))
+        self._hook_threads = [t for t in self._hook_threads if t.is_alive()]
+
+    def _spawn_platform_hook(self, name, fn):
+        def _runner():
+            try:
+                fn()
+            except Exception:
+                pass
+
+        thread = threading.Thread(target=_runner, name=name, daemon=True)
+        self._hook_threads = [t for t in self._hook_threads if t.is_alive()]
+        self._hook_threads.append(thread)
+        thread.start()
+        return thread
 
     def request(self, route, payload=None, api=False, attempts=None):
         with timed_phase(self.cfg, 'cloud.request', route=route) as event:
@@ -199,6 +274,14 @@ class Cloud:
         return self.request('api/status')
 
     def capabilities(self):
+        if self.use_platform_knowledge():
+            return {
+                'stateless_hr_reply': 1,
+                'external_api': True,
+                'platform_knowledge': True,
+                'version': 'platform-sql-v1',
+                'hr_turn_items': 0,
+            }
         data = self.request('api/v1')
         if 'POST /api/v1/reply' not in data.get('endpoints', {}):
             raise ValueError('cloud_independent_reply_api_missing')
@@ -206,6 +289,31 @@ class Cloud:
                 'hr_turn_items': data.get('hr_turn_items')}
 
     def catalog(self):
+        if self.use_platform_knowledge():
+            cat = self.platform_client.get_selector_catalog(active_only=True)
+            companies = []
+            for comp in cat.get('items') or []:
+                if not isinstance(comp, dict):
+                    continue
+                positions = [
+                    str(j.get('title') or '').strip()
+                    for j in (comp.get('jobs') or [])
+                    if isinstance(j, dict) and str(j.get('title') or '').strip()
+                ]
+                companies.append({
+                    'name': str(comp.get('company_name') or ''),
+                    'chunks': sum(
+                        int((j.get('rag_sync') or {}).get('active_slices') or 0)
+                        for j in (comp.get('jobs') or [])
+                        if isinstance(j, dict)
+                    ),
+                    'positions': positions,
+                })
+            return {
+                'companies': companies,
+                'total_companies': cat.get('company_count', len(companies)),
+                'total_positions': cat.get('job_count', sum(len(c['positions']) for c in companies)),
+            }
         return self.request('api/v1/catalog', api=True)
 
     def greeting_catalog(self):
@@ -219,6 +327,9 @@ class Cloud:
                 and isinstance(item.get('positions'), list)}
 
     def health(self):
+        if self.use_platform_knowledge():
+            data = self.platform_client.health()
+            return {'ok': bool(data.get('ok', True)), 'source': 'platform_sql_knowledge', **data}
         return self.request('api/v1/health', api=True)
 
     def identities(self):
@@ -284,6 +395,12 @@ class Cloud:
                 return finalize_reply(request['snapshot'], {
                     'action': 'reply', 'text': RECRUITING_ASSISTANT,
                     'segments': [RECRUITING_ASSISTANT], 'sources': []})
+            if self.use_platform_knowledge():
+                try:
+                    return self._generate_via_platform_knowledge(request)
+                except Exception as exc:
+                    if not self._legacy_configured:
+                        raise ValueError('cloud_unavailable') from exc
             caps = self.capabilities()
             if caps.get('external_api') and caps.get('hr_turn_items') == 1:
                 result = self.generate_turn(request)
@@ -298,10 +415,266 @@ class Cloud:
                             if index not in current_indices or m['id'] in replacements]
                 request = dict(request, snapshot=dict(original, messages=filtered))
             request = dict(request, _capabilities=caps)
+        if self.use_platform_knowledge():
+            try:
+                return self._generate_via_platform_knowledge(request)
+            except Exception as exc:
+                if not self._legacy_configured:
+                    raise ValueError('cloud_unavailable') from exc
         result = self._generate(request)
         if request.get('_single') or result.get('action') != 'reply':
             return result
         return add_reply_guidance(request, finalize_reply(request['snapshot'], result))
+
+    def _extract_platform_reply_segments(self, resp):
+        """Parse styles / reply / replies from POST /api/v1/knowledge/query into safe reply segments."""
+        style_name = self.cfg.get('reply_style', REPLY_STYLES[0])
+        styles = resp.get('styles') if isinstance(resp.get('styles'), list) else []
+        raw_replies = []
+        if styles:
+            chosen = [s for s in styles if isinstance(s, dict) and s.get('style') == style_name]
+            selected = chosen[0] if chosen else next((s for s in styles if isinstance(s, dict)), None)
+            if selected:
+                if isinstance(selected.get('replies'), list):
+                    raw_replies = [str(x).strip() for x in selected['replies'] if isinstance(x, str) and x.strip()]
+                elif isinstance(selected.get('reply'), str) and selected['reply'].strip():
+                    raw_replies = [selected['reply'].strip()]
+                elif isinstance(selected.get('text'), str) and selected['text'].strip():
+                    raw_replies = [selected['text'].strip()]
+        if not raw_replies:
+            if isinstance(resp.get('replies'), list):
+                raw_replies = [str(x).strip() for x in resp['replies'] if isinstance(x, str) and x.strip()]
+            elif isinstance(resp.get('reply'), str) and resp['reply'].strip():
+                raw_replies = [resp['reply'].strip()]
+            elif isinstance(resp.get('reply'), list):
+                raw_replies = [str(x).strip() for x in resp['reply'] if isinstance(x, str) and x.strip()]
+        if not raw_replies:
+            return []
+        return safe_reply_segments(raw_replies[:3])
+
+    def _dispatch_chat_ingest(self, *, snapshot, question, reply_text, reply_source, job_id, company_id):
+        if not self.use_platform_knowledge():
+            return
+        client = self.platform_client
+        candidate_name = str(
+            snapshot.get('candidate_name')
+            or snapshot.get('candidate')
+            or snapshot.get('conversation_id')
+            or '候选人'
+        ).strip()
+        candidate_uid = str(
+            snapshot.get('candidate_uid')
+            or snapshot.get('conversation_id')
+            or ''
+        ).strip() or None
+        job_title = str(
+            snapshot.get('job_title')
+            or (client.active_mapping or {}).get('boss_published_title')
+            or ''
+        ).strip()
+        outbound_msgs = []
+        if str(question or '').strip():
+            outbound_msgs.append({
+                'direction': 'candidate',
+                'source': 'manual',
+                'content': str(question).strip(),
+                'sent_status': 'received',
+            })
+        if str(reply_text or '').strip():
+            outbound_msgs.append({
+                'direction': 'recruiter',
+                'source': reply_source if reply_source in ('auto_rag', 'manual', 'fallback', 'greeting') else 'auto_rag',
+                'content': str(reply_text).strip(),
+                'sent_status': 'sent',
+            })
+        if not outbound_msgs:
+            return
+
+        def _send():
+            client.ingest_chat(
+                candidate_name,
+                outbound_msgs,
+                candidate_uid=candidate_uid,
+                company_id=company_id,
+                job_id=job_id,
+                job_title=job_title,
+                enqueue_on_failure=True,
+            )
+
+        self._spawn_platform_hook('platform-chat-ingest', _send)
+
+    def _dispatch_unanswered_question(self, *, question, snapshot, dialogue, job_id, company_id, topic_category='general'):
+        if not self.use_platform_knowledge() or not str(question or '').strip():
+            return
+        client = self.platform_client
+        candidate_uid = str(
+            snapshot.get('candidate_uid')
+            or snapshot.get('conversation_id')
+            or ''
+        ).strip()
+        context_msgs = [
+            {'role': m.get('role', ''), 'text': str(m.get('text') or '')[:500]}
+            for m in (dialogue or [])[-8:]
+            if isinstance(m, dict) and str(m.get('text') or '').strip()
+        ]
+
+        def _send():
+            client.report_unanswered_question(
+                str(question).strip(),
+                company_id=company_id,
+                job_id=job_id,
+                candidate_uid=candidate_uid,
+                topic_category=str(topic_category or 'general').strip() or 'general',
+                context_messages=context_msgs,
+                enqueue_on_failure=True,
+            )
+
+        self._spawn_platform_hook('platform-unanswered-report', _send)
+
+    def _generate_via_platform_knowledge(self, request):
+        """Primary cloud auto-reply path: query Unified Platform SQL Knowledge Base
+        (``POST /api/v1/knowledge/query``), asynchronously archive chat turns to
+        ``/api/v1/chats/ingest``, and report ``needs_verification=True`` items to
+        ``/api/v1/unanswered-questions``.
+        """
+        snapshot = request['snapshot']
+        dialogue = [m for m in (snapshot.get('messages') or []) if m.get('role') in ('candidate', 'recruiter')]
+        if not dialogue:
+            raise ValueError('no_readable_dialogue')
+        forced = bool(request.get('force_reply'))
+        if dialogue[-1]['role'] != 'candidate' and not forced:
+            raise ValueError('latest_message_is_not_candidate')
+
+        if request.get('_focus_text') and dialogue[-1]['role'] == 'candidate':
+            question = str(request['_focus_text']).strip()
+        elif dialogue[-1]['role'] == 'candidate':
+            boundary = len(dialogue) - 1
+            while boundary > 0 and dialogue[boundary - 1]['role'] == 'candidate':
+                boundary -= 1
+            turn = [m['text'] for m in dialogue[boundary:]]
+            substantive = [t for t in turn if not _smalltalk(t)]
+            question = '\n'.join(substantive or turn)
+            if not substantive and any(_platform_intro(t) for t in turn):
+                text = '可以的，您想了解这个岗位的哪方面？'
+                return {'action': 'reply', 'text': text, 'segments': [text], 'sources': [],
+                        'knowledge_source': 'platform_sql_knowledge', 'needs_verification': False}
+        else:
+            idx = len(dialogue) - 1
+            while idx >= 0 and dialogue[idx]['role'] != 'candidate':
+                idx -= 1
+            if idx >= 0:
+                start = idx
+                while start > 0 and dialogue[start - 1]['role'] == 'candidate':
+                    start -= 1
+                question = '\n'.join(m['text'] for m in dialogue[start:idx + 1])
+            else:
+                question = '请继续跟进这位候选人'
+
+        question = question.strip() or '请继续跟进这位候选人'
+        if len(question) > 2000:
+            raise ValueError('candidate_question_too_long')
+
+        mapping = self.platform_client.active_mapping or {}
+        job_id = (
+            snapshot.get('platform_job_id')
+            or request.get('platform_job_id')
+            or mapping.get('job_id')
+            or self.cfg.get('platform_job_id')
+        )
+        company_id = (
+            snapshot.get('platform_company_id')
+            or request.get('platform_company_id')
+            or mapping.get('company_id')
+            or self.cfg.get('platform_company_id')
+        )
+        scope = 'job' if job_id is not None else ('company' if company_id is not None else 'global')
+        identity_id = str(self.cfg.get('reply_identity') or 'hr-sim').strip() or 'hr-sim'
+        conversation = [
+            {'role': m['role'], 'text': m['text']}
+            for m in dialogue[-20:]
+        ]
+
+        resp = self.platform_client.query_knowledge(
+            question,
+            job_id=int(job_id) if job_id is not None else None,
+            company_id=int(company_id) if company_id is not None else None,
+            scope=scope,
+            identity_id=identity_id,
+            conversation=conversation,
+            limit=6,
+        )
+        sources = resp.get('sources') if isinstance(resp.get('sources'), list) else []
+
+        if resp.get('needs_verification'):
+            fallback_result = self.verification_reply(request, dialogue, question)
+            fallback_result['knowledge_source'] = 'platform_sql_knowledge'
+            fallback_result['needs_verification'] = True
+            if sources:
+                fallback_result['sources'] = sources
+            if not request.get('_single') and fallback_result.get('action') == 'reply':
+                fallback_result = finalize_reply(snapshot, fallback_result)
+            self._dispatch_unanswered_question(
+                question=question,
+                snapshot=snapshot,
+                dialogue=dialogue,
+                job_id=int(job_id) if job_id is not None else None,
+                company_id=int(company_id) if company_id is not None else None,
+                topic_category=resp.get('topic_category') or 'general',
+            )
+            self._dispatch_chat_ingest(
+                snapshot=snapshot,
+                question=question,
+                reply_text=fallback_result.get('text', '') if fallback_result.get('action') == 'reply' else '',
+                reply_source='fallback',
+                job_id=int(job_id) if job_id is not None else None,
+                company_id=int(company_id) if company_id is not None else None,
+            )
+            return fallback_result
+
+        segments = self._extract_platform_reply_segments(resp)
+        if not segments:
+            fallback_result = self.verification_reply(request, dialogue, question)
+            fallback_result['knowledge_source'] = 'platform_sql_knowledge'
+            fallback_result['needs_verification'] = True
+            self._dispatch_unanswered_question(
+                question=question,
+                snapshot=snapshot,
+                dialogue=dialogue,
+                job_id=int(job_id) if job_id is not None else None,
+                company_id=int(company_id) if company_id is not None else None,
+                topic_category=resp.get('topic_category') or 'general',
+            )
+            return fallback_result
+
+        text = ' '.join(segments)
+        if re.search(r'\[\d+\]|知识库|检索|内部提醒', text):
+            return {
+                'action': 'manual',
+                'text': '生成内容包含内部提示或引用标记，需要人工处理',
+                'sources': sources,
+                'knowledge_source': 'platform_sql_knowledge',
+                'needs_verification': False,
+            }
+
+        result = {
+            'action': 'reply',
+            'text': text,
+            'segments': segments,
+            'sources': sources,
+            'knowledge_source': 'platform_sql_knowledge',
+            'needs_verification': False,
+        }
+        if not request.get('_single'):
+            result = add_reply_guidance(request, finalize_reply(snapshot, result))
+        self._dispatch_chat_ingest(
+            snapshot=snapshot,
+            question=question,
+            reply_text=result.get('text', ''),
+            reply_source='auto_rag',
+            job_id=int(job_id) if job_id is not None else None,
+            company_id=int(company_id) if company_id is not None else None,
+        )
+        return result
 
     def recruiting_reply(self, snapshot, message):
         if snapshot.get('job_recruiting_active') is True:

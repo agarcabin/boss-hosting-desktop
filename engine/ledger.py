@@ -398,7 +398,13 @@ def candidate_finish(db,args):
 
 def start(db,args):
     path = Path(args.profile).resolve()
-    if not (path.is_relative_to(PROFILE_ROOT.resolve()) or path.is_relative_to(workspace_paths.configs_dir().resolve())):
+    import state_paths
+    allowed_roots = (
+        PROFILE_ROOT.resolve(),
+        workspace_paths.configs_dir().resolve(),
+        state_paths.cloud_wordbooks_dir().resolve(),
+    )
+    if not any(path.is_relative_to(root) for root in allowed_roots):
         output(state='blocked',reason='profile_outside_skill_profiles'); return
     ok,reason,fields = profile_check(path)
     if not ok:

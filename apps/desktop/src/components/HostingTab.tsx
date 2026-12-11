@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import {
   Activity,
+  BookOpen,
   CheckCircle2,
   AlertTriangle,
   XCircle,
@@ -36,6 +37,8 @@ interface HostingTabProps {
   onSelectJobId: (id: string) => void;
   onRunStatusChange: (next: RunStatusResult) => void;
   onRefreshSelectorCatalog: () => Promise<void>;
+  onRefreshEffectiveWordbook?: () => Promise<void>;
+  onRefreshPermissions?: () => Promise<PlatformStatusResult>;
   onMappingConfirmed: (mapping: DailyMappingResult) => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
@@ -51,6 +54,8 @@ export function HostingTab({
   onSelectJobId,
   onRunStatusChange,
   onRefreshSelectorCatalog,
+  onRefreshEffectiveWordbook,
+  onRefreshPermissions,
   onMappingConfirmed,
   onNotify,
 }: HostingTabProps): React.JSX.Element {
@@ -60,6 +65,25 @@ export function HostingTab({
 
   const isRunning = runStatus.phase === 'running';
   const isPaused = runStatus.phase === 'paused';
+  const isPlatformOnline = Boolean(
+    platformStatus.authenticated && !platformStatus.offline_mode,
+  );
+  const isGuestOnline = Boolean(
+    isPlatformOnline &&
+      (platformStatus.is_guest || platformStatus.user?.role === 'guest'),
+  );
+  const activeMapping = platformStatus.active_mapping;
+  const activeWordbook =
+    runStatus.active_wordbook ??
+    platformStatus.active_wordbook ??
+    activeMapping?.effective_wordbook ??
+    null;
+
+  const dockSideLabel = bossWindow.is_fullscreen_embedded
+    ? '全屏内嵌固定'
+    : bossWindow.dock_side === 'left_external'
+      ? '外挂左侧'
+      : '外挂右侧';
 
   const handleWakeBoss = async () => {
     setBusyAction('wake');
@@ -92,9 +116,22 @@ export function HostingTab({
   };
 
   const handleStart = async () => {
-    const jobId = selectedJobId || jobs[0]?.id;
+    if (isGuestOnline) {
+      onNotify(
+        '当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限',
+        'warn',
+      );
+      return;
+    }
+    const cloudJobRef = isPlatformOnline && activeMapping ? `cloud:${activeMapping.job_id}` : '';
+    const jobId = cloudJobRef || selectedJobId || jobs[0]?.id;
     if (!jobId) {
-      onNotify('请先在桌面「02 招呼配置」中准备至少一个岗位规则', 'warn');
+      onNotify(
+        isPlatformOnline
+          ? '请先在上方「云端融合岗位选择器」中选定企业与岗位并点击「确认今日映射」'
+          : '请先在桌面「02 招呼配置」中准备至少一个岗位规则',
+        'warn',
+      );
       return;
     }
     setBusyAction('start');
@@ -106,7 +143,25 @@ export function HostingTab({
       }
       const next = await ipc.runStart(jobId, Math.max(1, targetCount));
       onRunStatusChange(next);
-      onNotify('托管任务已启动', 'info');
+      onNotify(
+        next.active_wordbook
+          ? `托管任务已启动（已加载${next.active_wordbook.display_label}）`
+          : '托管任务已启动',
+        'info',
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRefreshWordbook = async () => {
+    if (!onRefreshEffectiveWordbook) return;
+    setBusyAction('wordbook');
+    try {
+      await onRefreshEffectiveWordbook();
+      onNotify('已拉取该映射岗位的最新云端实时词库', 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -171,7 +226,7 @@ export function HostingTab({
               />
               <span className="boss-status-text">
                 {bossWindow.attached
-                  ? `已吸附（DPI ${Math.round(bossWindow.dpi_scale * 100)}%）`
+                  ? `已吸附 · ${dockSideLabel}（DPI ${Math.round(bossWindow.dpi_scale * 100)}%）`
                   : bossWindow.boss_running
                     ? '后台托盘隐藏中'
                     : '未检测到运行中的客户端'}
@@ -220,17 +275,105 @@ export function HostingTab({
         platformStatus={platformStatus}
         catalog={selectorCatalog}
         activeMapping={platformStatus.active_mapping}
-        disabled={isRunning}
+        disabled={isRunning || isGuestOnline}
         onRefreshCatalog={onRefreshSelectorCatalog}
         onMappingConfirmed={onMappingConfirmed}
         onNotify={onNotify}
       />
 
+      {/* Live Cloud Wordbook Source Status / Unmapped Guidance Banner */}
+      {isPlatformOnline && !isGuestOnline && (
+        activeMapping ? (
+          <section
+            className={`wordbook-live-banner ${
+              activeWordbook?.is_personal_override
+                ? 'wordbook-live-banner--draft'
+                : 'wordbook-live-banner--published'
+            }`}
+            aria-label="当前生效云端实时词库"
+          >
+            <div className="wordbook-live-banner__info">
+              <BookOpen size={13} />
+              <div>
+                <div className="wordbook-live-banner__title">
+                  当前生效：
+                  {activeWordbook
+                    ? activeWordbook.display_label
+                    : '云端实时词库（启动托管时自动拉取最新词库）'}
+                </div>
+                <div className="wordbook-live-banner__sub">
+                  映射岗位：{activeMapping.boss_published_title}
+                  {activeWordbook?.is_personal_override
+                    ? ' · 优先执行您的个人草稿词库'
+                    : activeWordbook
+                      ? ` · 已同步团队正式版 v${activeWordbook.published_version}`
+                      : ' · 将优先匹配个人草稿，无草稿则使用正式版'}
+                </div>
+              </div>
+            </div>
+            {onRefreshEffectiveWordbook && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={busyAction !== null}
+                onClick={() => void handleRefreshWordbook()}
+              >
+                <RefreshCw size={11} className={busyAction === 'wordbook' ? 'spin' : ''} />
+                刷新词库
+              </button>
+            )}
+          </section>
+        ) : (
+          <section
+            className="wordbook-live-banner wordbook-live-banner--unmapped"
+            role="status"
+            aria-label="尚未确认今日岗位映射提示"
+          >
+            <div className="wordbook-live-banner__info">
+              <AlertTriangle size={14} />
+              <div>
+                <div className="wordbook-live-banner__title">尚未确认今日岗位映射</div>
+                <div className="wordbook-live-banner__sub">
+                  请先在上方「云端融合岗位选择器」中选定企业与统一岗位并点击「确认今日映射」，确认后将自动加载云端实时词库（个人草稿优先于正式版）。
+                </div>
+              </div>
+            </div>
+          </section>
+        )
+      )}
+
+      {isGuestOnline && (
+        <section className="wordbook-live-banner wordbook-live-banner--unmapped" role="alert">
+          <div className="wordbook-live-banner__info">
+            <AlertTriangle size={14} />
+            <div>
+              <div className="wordbook-live-banner__title">游客身份无法启动托管</div>
+              <div className="wordbook-live-banner__sub">
+                当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限。
+              </div>
+            </div>
+          </div>
+          {onRefreshPermissions && (
+            <button
+              type="button"
+              className="btn btn-primary btn-xs"
+              disabled={busyAction !== null}
+              onClick={() => void onRefreshPermissions()}
+            >
+              <RefreshCw size={11} />
+              刷新权限状态
+            </button>
+          )}
+        </section>
+      )}
+
       {/* Job & Target Controls */}
       <section className="card">
         <div className="field-group">
           <label className="field-label" htmlFor="hosting-job-select">
-            桌面托管岗位（02 招呼配置）
+            {isPlatformOnline && activeMapping
+              ? '本地备用岗位目录（已启用云端实时词库，无需手动维护）'
+              : '桌面托管岗位（02 招呼配置）'}
           </label>
           <select
             id="hosting-job-select"
@@ -281,7 +424,7 @@ export function HostingTab({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || isGuestOnline}
               onClick={handleStart}
             >
               <Play size={14} />

@@ -73,14 +73,58 @@ class MockPlatformState:
                 "is_active": True,
                 "ai_configured": True,
                 "key_masked": "ds****1122",
-            }
+            },
+            "demo_guest": {
+                "id": 2,
+                "username": "demo_guest",
+                "password": "guest-password-123",
+                "display_name": "示例游客",
+                "role": "guest",
+                "team_id": None,
+                "team_name": "待分配",
+                "is_active": True,
+                "ai_configured": False,
+                "key_masked": "",
+            },
         }
         self.tokens: dict[str, str] = {}
         self.revoked_tokens: set[str] = set()
         self.ai_calls: list[dict[str, Any]] = []
+        self.knowledge_calls: list[dict[str, Any]] = []
         self.ai_fail_status: int | None = None
         self.telemetry_fail_status: int | None = None
         self.effective_wordbooks_forbidden: bool = False
+        self.wordbook_has_personal_override: bool = True
+        self.wordbook_published_markdown: str = (
+            "# 数控车床操作工\n\n"
+            "## 一、列表卡片\n\n### 1. 初筛词库\n数控车床、CNC、加工中心\n\n"
+            "### 2. 否决词库\n实习、兼职\n\n"
+            "## 二、电子简历\n\n### 1. 初筛词库\nA：数控车床、CNC\nB：量具、图纸\n\n"
+            "### 2. 减分词库\n保安、厨师\n\n### 3. 误判复诊\n关\n\n"
+            "## 三、其他配置\n"
+            "- 单简历查看时间不低于：0 秒\n"
+            "- 连续招呼五次后额外休息：0 秒\n"
+            "- 同事几天以上可打招呼（填 0 为不判断同事）：0 天\n"
+            "- 三句招呼（关闭为单句）：关\n"
+            "- 减分至合格线后AI整体复盘：关\n"
+            "- 过及格线就进行AI整体复盘：关\n"
+            "- 偏好地点筛选：关\n"
+        )
+        self.wordbook_personal_markdown: str = (
+            "# 数控车床操作工（个人草稿）\n\n"
+            "## 一、列表卡片\n\n### 1. 初筛词库\n数控车床、五轴加工、CNC\n\n"
+            "### 2. 否决词库\n实习、兼职、外卖\n\n"
+            "## 二、电子简历\n\n### 1. 初筛词库\nA：数控车床、五轴加工、换模调试\nB：量具、图纸、产线\n\n"
+            "### 2. 减分词库\n保安、厨师\n\n### 3. 误判复诊\n关\n\n"
+            "## 三、其他配置\n"
+            "- 单简历查看时间不低于：0 秒\n"
+            "- 连续招呼五次后额外休息：0 秒\n"
+            "- 同事几天以上可打招呼（填 0 为不判断同事）：0 天\n"
+            "- 三句招呼（关闭为单句）：关\n"
+            "- 减分至合格线后AI整体复盘：关\n"
+            "- 过及格线就进行AI整体复盘：关\n"
+            "- 偏好地点筛选：关\n"
+        )
         self.rag_config_override: dict[str, Any] | None = None
         self.mappings: list[dict[str, Any]] = []
         self.sessions: list[dict[str, Any]] = []
@@ -252,31 +296,80 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
                 if state.effective_wordbooks_forbidden:
                     self._send_json(403, {"detail": "forbidden_role"})
                     return
-                self._send_json(
-                    200,
-                    {
-                        "items": [
-                            {
-                                "wordbook_id": 501,
-                                "code": "WB-TEST01",
-                                "title": "数控车床词库",
-                                "company_id": 10,
-                                "job_id": 101,
-                                "company_name": "示例智造科技有限公司",
-                                "job_title": "数控车床操作工",
-                                "effective_source": "local_override",
-                                "published_version": 4,
-                                "override_base_version": 3,
-                                "has_newer_team_version": True,
-                                "effective_config_json": {"meta": {"job_title": "数控车床操作工"}},
-                                "effective_markdown": "# 数控车床词库 (个人覆写)",
-                                "published_config_json": {"meta": {"job_title": "数控车床操作工"}},
-                                "published_markdown": "# 数控车床词库 v4",
-                                "override_note": "本地补充工种同义词",
-                            }
-                        ]
-                    },
-                )
+                has_ov = state.wordbook_has_personal_override
+                item: dict[str, Any] = {
+                    "wordbook_id": 501,
+                    "code": "WB-TEST01",
+                    "title": "数控车床词库",
+                    "company_id": 10,
+                    "job_id": 101,
+                    "company_name": "示例智造科技有限公司",
+                    "job_title": "数控车床操作工",
+                    "effective_source": "local_override" if has_ov else "team_published",
+                    "published_version": 4,
+                    "override_base_version": 3 if has_ov else None,
+                    "has_newer_team_version": bool(has_ov),
+                    "effective_config_json": {"meta": {"job_title": "数控车床操作工"}},
+                    "effective_markdown": (
+                        state.wordbook_personal_markdown if has_ov else state.wordbook_published_markdown
+                    ),
+                    "published_config_json": {"meta": {"job_title": "数控车床操作工"}},
+                    "published_markdown": state.wordbook_published_markdown,
+                    "override_note": "本地补充工种同义词" if has_ov else "",
+                }
+                if has_ov:
+                    item["personal_override"] = {
+                        "base_version": 3,
+                        "rendered_markdown": state.wordbook_personal_markdown,
+                        "note": "本地补充工种同义词",
+                    }
+                self._send_json(200, {"items": [item]})
+                return
+
+            wb_detail_match = re.fullmatch(r"/api/v1/wordbooks/(\d+)", path)
+            if wb_detail_match:
+                wb_id = int(wb_detail_match.group(1))
+                if wb_id != 501:
+                    self._send_json(404, {"detail": "wordbook_not_found"})
+                    return
+                has_ov = state.wordbook_has_personal_override
+                detail_payload: dict[str, Any] = {
+                    "id": 501,
+                    "code": "WB-TEST01",
+                    "company_id": 10,
+                    "job_id": 101,
+                    "title": "数控车床词库",
+                    "company_name": "示例智造科技有限公司",
+                    "job_title": "数控车床操作工",
+                    "version": 4,
+                    "published_version": 4,
+                    "config_json": {"meta": {"job_title": "数控车床操作工"}},
+                    "rendered_markdown": state.wordbook_published_markdown,
+                    "published_markdown": state.wordbook_published_markdown,
+                    "has_my_override": has_ov,
+                    "my_override_markdown": state.wordbook_personal_markdown if has_ov else None,
+                    "my_override": (
+                        {
+                            "base_version": 3,
+                            "rendered_markdown": state.wordbook_personal_markdown,
+                            "note": "本地补充工种同义词",
+                            "has_newer_team_version": True,
+                        }
+                        if has_ov
+                        else None
+                    ),
+                    "personal_override": (
+                        {
+                            "base_version": 3,
+                            "rendered_markdown": state.wordbook_personal_markdown,
+                            "note": "本地补充工种同义词",
+                            "has_newer_team_version": True,
+                        }
+                        if has_ov
+                        else None
+                    ),
+                }
+                self._send_json(200, detail_payload)
                 return
 
             if path == "/api/v1/wordbooks":
@@ -294,8 +387,8 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
                                 "job_title": "数控车床操作工",
                                 "version": 4,
                                 "config_json": {},
-                                "rendered_markdown": "# 数控车床词库 v4",
-                                "has_my_override": False,
+                                "rendered_markdown": state.wordbook_published_markdown,
+                                "has_my_override": state.wordbook_has_personal_override,
                             }
                         ]
                     },
@@ -566,6 +659,63 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
                         "message_count": len(body.get("messages") or []),
                     },
                 )
+                return
+
+            if path == "/api/v1/knowledge/query":
+                body = self._read_json()
+                with state.lock:
+                    state.knowledge_calls.append(body)
+                qtext = str(body.get("question") or "")
+                if any(tok in qtext for tok in ("停车", "夫妻房", "未覆盖", "未知细节")):
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "scope": body.get("scope", "job"),
+                            "identity_id": body.get("identity_id", "hr-sim"),
+                            "job_id": body.get("job_id"),
+                            "company_id": body.get("company_id"),
+                            "needs_verification": True,
+                            "topic_category": "accommodation",
+                            "reply": "",
+                            "styles": [],
+                            "sources": [],
+                        },
+                    )
+                else:
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "scope": body.get("scope", "job"),
+                            "identity_id": body.get("identity_id", "hr-sim"),
+                            "job_id": body.get("job_id"),
+                            "company_id": body.get("company_id"),
+                            "needs_verification": False,
+                            "reply": "综合薪资7500到9500元，包吃住，车间空调环境",
+                            "styles": [
+                                {
+                                    "style": "自然亲切",
+                                    "replies": ["综合薪资7500到9500元，包吃住，车间空调环境"],
+                                    "evidence_ids": [1],
+                                },
+                                {
+                                    "style": "简洁直接",
+                                    "replies": ["月薪7500-9500元，包吃住"],
+                                    "evidence_ids": [1],
+                                },
+                            ],
+                            "sources": [
+                                {
+                                    "slice_key": "job:101:salary",
+                                    "job_id": body.get("job_id") or 101,
+                                    "company_id": body.get("company_id") or 10,
+                                    "title": "薪资与食宿待遇",
+                                    "visibility": "public",
+                                }
+                            ],
+                        },
+                    )
                 return
 
             if path == "/api/v1/unanswered-questions":
@@ -1346,6 +1496,302 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 client_conn.close()
                 t.join(timeout=3.0)
                 srv.shutdown()
+
+    def test_guest_login_blocked_and_unlocked_after_role_upgrade_refresh(self) -> None:
+        token = protocol.generate_bearer_token()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            provider = config_provider.LocalDesktopConfigProvider(
+                configs_root=root / "configs",
+                settings_file=root / "settings.json",
+                secrets_store=secrets_dpapi.SecretsStore(in_memory=True),
+            )
+            p_client = pc.PlatformClient(in_memory=True)
+            srv = sidecar_server.SidecarServer(
+                bearer_token=token,
+                provider=provider,
+                boss_adapter=_MockBossForTelemetry(),
+                db_path=root / "ledger.sqlite3",
+                reply_db_path=root / "reply.sqlite3",
+                platform_client=p_client,
+            )
+            client_conn, server_conn = protocol.make_in_memory_pair()
+            t = threading.Thread(target=srv.serve_connection, args=(server_conn,), daemon=True)
+            t.start()
+
+            def rpc(req_id: int, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+                client_conn.write_line(
+                    protocol.encode_message(protocol.make_request(method, params or {}, req_id=req_id))
+                )
+                while True:
+                    raw = client_conn.read_line()
+                    self.assertIsNotNone(raw)
+                    msg = protocol.decode_message(raw)
+                    if msg.get("id") == req_id:
+                        return msg
+
+            try:
+                rpc(1, "auth.hello", {"token": token, "client": "boss-hosting-desktop", "protocol": "2.0"})
+
+                # 1. Guest login succeeds for authentication, but marks is_guest=True and disables cloud AI/RAG
+                guest_login = rpc(
+                    2,
+                    "platform.login",
+                    {
+                        "base_url": self.base_url,
+                        "username": "demo_guest",
+                        "password": "guest-password-123",
+                    },
+                )["result"]
+                self.assertTrue(guest_login["authenticated"])
+                self.assertTrue(guest_login["is_guest"])
+                self.assertEqual(guest_login["user"]["role"], "guest")
+                self.assertFalse(guest_login["cloud_ai_ready"])
+                self.assertFalse(guest_login["cloud_rag_ready"])
+                self.assertIn("游客身份", guest_login["message"])
+
+                # 2. Starting hosting while guest is strictly blocked
+                blocked = rpc(3, "run.start", {"job_id": "cloud:101", "target_count": 5})
+                self.assertIn("error", blocked)
+                self.assertEqual(blocked["error"]["message"], "guest_role_not_permitted")
+
+                # 3. Admin upgrades guest -> recruiter on platform; client clicks Refresh (GET /api/v1/auth/me)
+                with self.state.lock:
+                    self.state.users["demo_guest"]["role"] = "recruiter"
+                    self.state.users["demo_guest"]["team_id"] = "二组"
+                    self.state.users["demo_guest"]["team_name"] = "二组"
+                    self.state.users["demo_guest"]["ai_configured"] = True
+                    self.state.users["demo_guest"]["key_masked"] = "ds****9900"
+
+                refreshed = rpc(4, "platform.status", {"refresh": True})["result"]
+                self.assertTrue(refreshed["refreshed"])
+                self.assertFalse(refreshed["is_guest"])
+                self.assertEqual(refreshed["user"]["role"], "recruiter")
+                self.assertTrue(refreshed["cloud_ai_ready"])
+                self.assertTrue(refreshed["cloud_rag_ready"])
+                self.assertEqual(refreshed["ai_profile"]["key_masked"], "ds****9900")
+            finally:
+                client_conn.close()
+                t.join(timeout=3.0)
+                srv.shutdown()
+
+    def test_cloud_wordbook_personal_override_priority_and_run_start_auto_inject(self) -> None:
+        token = protocol.generate_bearer_token()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_state_env = os.environ.get("BOSS_HOSTING_DESKTOP_STATE_DIR")
+            os.environ["BOSS_HOSTING_DESKTOP_STATE_DIR"] = str(root)
+            try:
+                # Empty local desktop configs dir: proves run.start does NOT depend on local .md!
+                empty_configs = root / "empty_desktop_configs"
+                empty_configs.mkdir(parents=True, exist_ok=True)
+                provider = config_provider.LocalDesktopConfigProvider(
+                    configs_root=empty_configs,
+                    settings_file=root / "settings.json",
+                    secrets_store=secrets_dpapi.SecretsStore(in_memory=True),
+                )
+                p_client = pc.PlatformClient(in_memory=True)
+                captured_loop_configs: list[egl.LoopConfig] = []
+
+                class _FakeLoop:
+                    def __init__(self, config: egl.LoopConfig, **_kwargs: Any) -> None:
+                        captured_loop_configs.append(config)
+
+                    def run(self) -> dict[str, Any]:
+                        return {
+                            "state": "completed",
+                            "stop_reason": "target_reached",
+                            "stats": {"viewed": 1, "sent": 1, "skipped": 0, "review": 0},
+                        }
+
+                srv = sidecar_server.SidecarServer(
+                    bearer_token=token,
+                    provider=provider,
+                    boss_adapter=_MockBossForTelemetry(),
+                    db_path=root / "ledger.sqlite3",
+                    reply_db_path=root / "reply.sqlite3",
+                    platform_client=p_client,
+                    loop_factory=_FakeLoop,
+                    auto_run_loop=True,
+                )
+                client_conn, server_conn = protocol.make_in_memory_pair()
+                t = threading.Thread(target=srv.serve_connection, args=(server_conn,), daemon=True)
+                t.start()
+
+                def rpc(req_id: int, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+                    client_conn.write_line(
+                        protocol.encode_message(protocol.make_request(method, params or {}, req_id=req_id))
+                    )
+                    while True:
+                        raw = client_conn.read_line()
+                        self.assertIsNotNone(raw)
+                        msg = protocol.decode_message(raw)
+                        if msg.get("id") == req_id:
+                            return msg
+
+                try:
+                    rpc(1, "auth.hello", {"token": token, "client": "boss-hosting-desktop", "protocol": "2.0"})
+                    rpc(
+                        2,
+                        "platform.login",
+                        {
+                            "base_url": self.base_url,
+                            "username": "demo_lead",
+                            "password": "demo-password-123",
+                        },
+                    )
+                    mapped = rpc(
+                        3,
+                        "platform.confirm_mapping",
+                        {
+                            "boss_account_label": "主号A",
+                            "boss_published_title": "数控车床操作工",
+                            "company_id": 10,
+                            "job_id": 101,
+                            "wordbook_id": 501,
+                            "reply_enabled": True,
+                        },
+                    )["result"]
+                    self.assertEqual(mapped["job_id"], 101)
+                    self.assertIsNotNone(mapped.get("effective_wordbook"))
+                    self.assertTrue(mapped["effective_wordbook"]["is_personal_override"])
+
+                    # 1. Personal draft takes priority over published v4 and caches to cloud_wordbooks/job_101.md
+                    wb_personal = p_client.fetch_effective_wordbook_markdown(job_id=101, wordbook_id=501)
+                    self.assertTrue(wb_personal["is_personal_override"])
+                    self.assertEqual(wb_personal["source"], "personal_override")
+                    cache_file = Path(wb_personal["cache_path"])
+                    self.assertEqual(cache_file.name, "job_101.md")
+                    self.assertEqual(cache_file.parent.name, "cloud_wordbooks")
+                    self.assertIn("五轴加工", cache_file.read_text(encoding="utf-8"))
+
+                    # 2. run.start auto-loads the live cloud wordbook into ElectronGreetingLoop even with zero local .md
+                    started = rpc(4, "run.start", {"target_count": 3})["result"]
+                    self.assertEqual(started["active_job_id"], "cloud:101")
+                    self.assertEqual(started["active_wordbook"]["source"], "personal_override")
+                    self.assertIn("个人草稿", started["active_wordbook"]["display_label"])
+                    self.assertEqual(len(captured_loop_configs), 1)
+                    self.assertEqual(captured_loop_configs[0].profile_path.resolve(), cache_file.resolve())
+
+                    # Wait briefly for _FakeLoop completion so next check has clean state
+                    time.sleep(0.1)
+
+                    # 3. When personal draft is absent, falls back cleanly to published v4
+                    self.state.wordbook_has_personal_override = False
+                    wb_published = p_client.fetch_effective_wordbook_markdown(job_id=101, wordbook_id=501)
+                    self.assertFalse(wb_published["is_personal_override"])
+                    self.assertEqual(wb_published["source"], "team_published")
+                    self.assertEqual(wb_published["published_version"], 4)
+                    self.assertIn("正式版 v4", wb_published["display_label"])
+                    self.assertNotIn("五轴加工", Path(wb_published["cache_path"]).read_text(encoding="utf-8"))
+                finally:
+                    client_conn.close()
+                    t.join(timeout=3.0)
+                    srv.shutdown()
+            finally:
+                if old_state_env is None:
+                    os.environ.pop("BOSS_HOSTING_DESKTOP_STATE_DIR", None)
+                else:
+                    os.environ["BOSS_HOSTING_DESKTOP_STATE_DIR"] = old_state_env
+
+    def test_cloud_reply_routes_to_platform_sql_knowledge_chats_and_unanswered(self) -> None:
+        scripts_dir = str(ROOT / "engine" / "combined_reply" / "backend" / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import cloud as cloud_mod  # noqa: E402
+
+        client = pc.PlatformClient(self.base_url, in_memory=True)
+        client.login("demo_lead", "demo-password-123")
+        client.confirm_daily_mapping(
+            boss_account_label="专员A",
+            boss_published_title="数控车床操作工",
+            company_id=10,
+            job_id=101,
+            wordbook_id=501,
+            reply_enabled=True,
+        )
+
+        # Notice cfg has NO legacy cloud_url/cloud_username: proves new platform works standalone!
+        cfg = {
+            "reply_style": "自然亲切",
+            "reply_identity": "hr-sim",
+            "allowed_jobs": ["示例智造科技有限公司"],
+        }
+        cloud = cloud_mod.Cloud(cfg, platform_client=client)
+        self.assertTrue(cloud.use_platform_knowledge())
+
+        # 1. Normal knowledge-hit reply -> queries /api/v1/knowledge/query (hr-sim) + ingests /api/v1/chats/ingest
+        normal_req = {
+            "request_id": "req-kb-01",
+            "snapshot": {
+                "conversation_id": "conv-cand-01",
+                "candidate_name": "示例求职者甲",
+                "candidate_uid": "uid-cand-01",
+                "job_id": "示例智造科技有限公司",
+                "job_title": "数控车床操作工",
+                "knowledge_position": "数控车床操作工",
+                "messages": [
+                    {"id": "m1", "role": "candidate", "text": "请问这个岗位工资多少？包吃住吗？"},
+                ],
+            },
+        }
+        res_ok = cloud.generate(normal_req)
+        cloud.flush_platform_hooks(timeout=3.0)
+
+        self.assertEqual(res_ok["action"], "reply")
+        self.assertEqual(res_ok["knowledge_source"], "platform_sql_knowledge")
+        self.assertFalse(res_ok["needs_verification"])
+        self.assertIn("7500", res_ok["text"])
+        self.assertEqual(len(self.state.knowledge_calls), 1)
+        self.assertEqual(self.state.knowledge_calls[0]["job_id"], 101)
+        self.assertEqual(self.state.knowledge_calls[0]["company_id"], 10)
+        self.assertEqual(self.state.knowledge_calls[0]["identity_id"], "hr-sim")
+        self.assertEqual(len(self.state.chats), 1)
+        self.assertEqual(self.state.chats[0]["job_id"], 101)
+        self.assertEqual(self.state.chats[0]["candidate_name"], "示例求职者甲")
+        self.assertEqual([m["source"] for m in self.state.chats[0]["messages"]], ["manual", "auto_rag"])
+        self.assertEqual(len(self.state.unanswered), 0)
+
+        # 2. Uncovered question (needs_verification=True) -> fallback reply + reports /api/v1/unanswered-questions + ingests chat
+        gap_req = {
+            "request_id": "req-kb-02",
+            "snapshot": {
+                "conversation_id": "conv-cand-02",
+                "candidate_name": "示例求职者乙",
+                "candidate_uid": "uid-cand-02",
+                "job_id": "示例智造科技有限公司",
+                "job_title": "数控车床操作工",
+                "knowledge_position": "数控车床操作工",
+                "messages": [
+                    {"id": "m2", "role": "candidate", "text": "请问园区有没有免费停车场和夫妻房？"},
+                ],
+            },
+        }
+        res_gap = cloud.generate(gap_req)
+        cloud.flush_platform_hooks(timeout=3.0)
+
+        self.assertEqual(res_gap["action"], "reply")
+        self.assertTrue(res_gap["needs_verification"])
+        self.assertIn("handoff", res_gap)
+        self.assertEqual(len(self.state.unanswered), 1)
+        self.assertEqual(self.state.unanswered[0]["job_id"], 101)
+        self.assertEqual(self.state.unanswered[0]["company_id"], 10)
+        self.assertIn("停车场", self.state.unanswered[0]["question_text"])
+        self.assertEqual(len(self.state.chats), 2)
+        self.assertEqual(self.state.chats[1]["messages"][-1]["source"], "fallback")
+
+        # 3. Offline mode gracefully falls back to legacy cloud RAG path
+        client.set_offline_mode(True)
+        offline_cloud = cloud_mod.Cloud(
+            {
+                **cfg,
+                "cloud_url": "https://legacy-kb.example.test/rag",
+                "cloud_username": "legacy_user",
+            },
+            platform_client=client,
+        )
+        self.assertFalse(offline_cloud.use_platform_knowledge())
+        self.assertEqual(offline_cloud.base, "https://legacy-kb.example.test/rag/")
 
 
 if __name__ == "__main__":

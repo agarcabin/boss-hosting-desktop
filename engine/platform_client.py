@@ -48,7 +48,12 @@ PLATFORM_ROLES = frozenset({
     "recruiting_lead",
     "recruiter",
     "sales_bd",
+    "guest",
 })
+
+GUEST_BLOCKED_MESSAGE = (
+    "当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限"
+)
 
 VALID_ASSET_KINDS = frozenset({
     "original_image",
@@ -91,6 +96,7 @@ _SESSION_DPAPI_FIELDS = (
     "platform_ai_profile_json",
     "platform_rag_profile_json",
     "platform_rag_runtime_json",
+    "platform_active_mapping_json",
     "platform_offline_mode",
 )
 
@@ -380,6 +386,7 @@ class PlatformClient:
         self._rag_runtime: dict[str, str] | None = None
         self._offline_mode: bool = False
         self._active_mapping: dict[str, Any] | None = None
+        self._active_wordbook: dict[str, Any] | None = None
         self._retry_queue: deque[_RetryTask] = deque(maxlen=max(10, int(max_retry_queue)))
 
         self._load_persisted_session()
@@ -409,6 +416,8 @@ class PlatformClient:
             if isinstance(raw_runtime, dict)
             else None
         )
+        raw_mapping = _safe_json_loads(data.get("platform_active_mapping_json", ""))
+        self._active_mapping = dict(raw_mapping) if isinstance(raw_mapping, dict) and raw_mapping else None
         self._offline_mode = str(data.get("platform_offline_mode") or "").strip() == "1"
 
     def _persist_session(self) -> None:
@@ -419,6 +428,9 @@ class PlatformClient:
             "platform_ai_profile_json": json.dumps(self._ai_profile, ensure_ascii=False) if self._ai_profile else "",
             "platform_rag_profile_json": json.dumps(self._rag_profile, ensure_ascii=False) if self._rag_profile else "",
             "platform_rag_runtime_json": json.dumps(self._rag_runtime, ensure_ascii=False) if self._rag_runtime else "",
+            "platform_active_mapping_json": (
+                json.dumps(self._active_mapping, ensure_ascii=False) if self._active_mapping else ""
+            ),
             "platform_offline_mode": "1" if self._offline_mode else "",
         }
         self._store.update(patch)
@@ -434,6 +446,16 @@ class PlatformClient:
     def is_authenticated(self) -> bool:
         with self._lock:
             return bool(self._base_url and self._access_token and self._user)
+
+    @property
+    def is_guest(self) -> bool:
+        with self._lock:
+            return bool(self._user and str(self._user.get("role") or "").strip() == "guest")
+
+    @property
+    def active_wordbook(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._active_wordbook) if self._active_wordbook else None
 
     @property
     def offline_mode(self) -> bool:
@@ -461,20 +483,27 @@ class PlatformClient:
             return len(self._retry_queue)
 
     def can_use_cloud_ai(self) -> bool:
-        """Return True iff logged into platform, not in offline mode, and DeepSeek key is matched."""
+        """Return True iff logged into platform as a formal (non-guest) user with DeepSeek matched."""
         with self._lock:
             return bool(
                 self._base_url
                 and self._access_token
                 and not self._offline_mode
+                and not self.is_guest
                 and isinstance(self._ai_profile, dict)
                 and self._ai_profile.get("configured")
             )
 
     def can_use_cloud_rag(self) -> bool:
-        """Return True iff logged into platform and platform-managed cloud RAG is available."""
+        """Return True iff logged into platform as a formal (non-guest) user with cloud RAG available."""
         with self._lock:
-            if not (self._base_url and self._access_token and self._user and not self._offline_mode):
+            if not (
+                self._base_url
+                and self._access_token
+                and self._user
+                and not self._offline_mode
+                and not self.is_guest
+            ):
                 return False
             if isinstance(self._rag_profile, dict):
                 return bool(self._rag_profile.get("configured", True))
@@ -533,6 +562,7 @@ class PlatformClient:
         with self._lock:
             return {
                 "authenticated": bool(self._base_url and self._access_token and self._user),
+                "is_guest": self.is_guest,
                 "offline_mode": self._offline_mode,
                 "base_url": self._base_url,
                 "base_url_masked": secrets_dpapi.mask_url(self._base_url) if self._base_url else "",
@@ -543,6 +573,7 @@ class PlatformClient:
                 "rag_profile": self.effective_rag_profile(),
                 "cloud_rag_ready": self.can_use_cloud_rag(),
                 "active_mapping": dict(self._active_mapping) if self._active_mapping else None,
+                "active_wordbook": dict(self._active_wordbook) if self._active_wordbook else None,
                 "pending_queue_size": len(self._retry_queue),
             }
 
@@ -791,11 +822,14 @@ class PlatformClient:
             self._persist_session()
             out = self.status()
         out["ok"] = True
-        out["message"] = (
-            f"登录成功，已自动匹配云端 DeepSeek 引擎（{ai_obj['key_masked']}）"
-            if (ai_obj and ai_obj.get("configured") and ai_obj.get("key_masked"))
-            else ("登录成功，已自动匹配云端 DeepSeek 引擎" if (ai_obj and ai_obj.get("configured")) else "登录成功")
-        )
+        if out.get("is_guest"):
+            out["message"] = GUEST_BLOCKED_MESSAGE
+        else:
+            out["message"] = (
+                f"登录成功，已自动匹配云端 DeepSeek 引擎（{ai_obj['key_masked']}）"
+                if (ai_obj and ai_obj.get("configured") and ai_obj.get("key_masked"))
+                else ("登录成功，已自动匹配云端 DeepSeek 引擎" if (ai_obj and ai_obj.get("configured")) else "登录成功")
+            )
         return out
 
     def register(
@@ -866,7 +900,11 @@ class PlatformClient:
             out = self.status()
         out["ok"] = True
         out["matched_ai_engine"] = ai_obj
-        out["message"] = str(resp.get("message") or "白名单注册成功并已自动登录")
+        out["message"] = (
+            GUEST_BLOCKED_MESSAGE
+            if out.get("is_guest")
+            else str(resp.get("message") or "白名单注册成功并已自动登录")
+        )
         return out
 
     def me(self) -> dict[str, Any]:
@@ -903,6 +941,7 @@ class PlatformClient:
             self._rag_profile = None
             self._rag_runtime = None
             self._active_mapping = None
+            self._active_wordbook = None
             self._persist_session()
             out = self.status()
         out["ok"] = True
@@ -1042,6 +1081,8 @@ class PlatformClient:
         resp = self._request_json("POST", "/mappings/daily", body=payload, auth_required=True)
         with self._lock:
             self._active_mapping = dict(resp)
+            self._active_wordbook = None
+            self._persist_session()
         return resp
 
     def sync_wordbooks(
@@ -1099,6 +1140,436 @@ class PlatformClient:
             "count": len(items),
             "items": items,
             "synced_at": _utc_now_iso(),
+        }
+
+    @staticmethod
+    def _extract_wordbook_markdown_and_source(
+        item: dict[str, Any],
+    ) -> tuple[str, bool, int, int | None, bool, str, dict[str, Any]]:
+        """Extract effective markdown prioritizing personal_override / my_override over published vN."""
+        published_version = int(item.get("published_version") or item.get("version") or 1)
+        override_base_version: int | None = item.get("override_base_version")
+        has_newer = bool(item.get("has_newer_team_version", False))
+        override_note = str(item.get("override_note") or "").strip()
+
+        for override_key in ("personal_override", "my_override"):
+            ov = item.get(override_key)
+            if isinstance(ov, dict):
+                ov_md = str(
+                    ov.get("rendered_markdown")
+                    or ov.get("effective_markdown")
+                    or ov.get("markdown")
+                    or ""
+                ).strip()
+                if ov_md:
+                    ov_base = ov.get("base_version", override_base_version)
+                    ov_newer = bool(
+                        ov.get(
+                            "has_newer_team_version",
+                            (int(ov_base) < published_version) if ov_base is not None else has_newer,
+                        )
+                    )
+                    ov_note = str(ov.get("note") or override_note).strip()
+                    ov_cfg = ov.get("config_json") if isinstance(ov.get("config_json"), dict) else {}
+                    return (
+                        ov_md,
+                        True,
+                        published_version,
+                        int(ov_base) if ov_base is not None else None,
+                        ov_newer,
+                        ov_note,
+                        ov_cfg,
+                    )
+
+        direct_override_md = str(
+            item.get("personal_override_markdown") or item.get("my_override_markdown") or ""
+        ).strip()
+        if direct_override_md:
+            cfg = item.get("effective_config_json") or item.get("config_json") or {}
+            return (
+                direct_override_md,
+                True,
+                published_version,
+                int(override_base_version) if override_base_version is not None else None,
+                has_newer,
+                override_note,
+                cfg if isinstance(cfg, dict) else {},
+            )
+
+        eff_source = str(item.get("effective_source") or "").strip().lower()
+        is_personal = eff_source in ("personal_override", "local_override") or bool(item.get("has_my_override"))
+        if is_personal:
+            md = str(
+                item.get("effective_markdown")
+                or item.get("rendered_markdown")
+                or item.get("published_markdown")
+                or ""
+            ).strip()
+            cfg = item.get("effective_config_json") or item.get("config_json") or {}
+            return (
+                md,
+                True,
+                published_version,
+                int(override_base_version) if override_base_version is not None else None,
+                has_newer,
+                override_note,
+                cfg if isinstance(cfg, dict) else {},
+            )
+
+        published_md = str(
+            item.get("published_markdown")
+            or item.get("rendered_markdown")
+            or item.get("effective_markdown")
+            or ""
+        ).strip()
+        cfg = item.get("published_config_json") or item.get("config_json") or item.get("effective_config_json") or {}
+        return (
+            published_md,
+            False,
+            published_version,
+            None,
+            False,
+            "",
+            cfg if isinstance(cfg, dict) else {},
+        )
+
+    @staticmethod
+    def _compile_hr_compatible_markdown(
+        markdown: str,
+        *,
+        config_json: dict[str, Any] | None = None,
+        title: str = "",
+        job_title: str = "",
+    ) -> str:
+        """Ensure cached cloud wordbook markdown is parseable by ``hr_job.parse``."""
+        import hr_job
+
+        raw = str(markdown or "").strip()
+        if raw and hr_job.is_hr(raw):
+            try:
+                hr_job.parse(raw)
+                return raw
+            except Exception:
+                pass
+
+        cfg = config_json if isinstance(config_json, dict) else {}
+        meta = cfg.get("meta") if isinstance(cfg.get("meta"), dict) else {}
+        card = cfg.get("card_screening") if isinstance(cfg.get("card_screening"), dict) else {}
+        resume = cfg.get("resume_screening") if isinstance(cfg.get("resume_screening"), dict) else {}
+        runtime = cfg.get("runtime_rules") if isinstance(cfg.get("runtime_rules"), dict) else {}
+        ai_cfg = cfg.get("ai_review") if isinstance(cfg.get("ai_review"), dict) else {}
+
+        def _join_kw(values: Any) -> str:
+            if not isinstance(values, list):
+                return ""
+            cleaned: list[str] = []
+            for v in values:
+                if isinstance(v, dict):
+                    kw = str(v.get("keyword") or "").strip()
+                    if kw:
+                        cleaned.append(kw)
+                else:
+                    s = str(v or "").strip()
+                    if s and s != "（无）":
+                        cleaned.append(s)
+            return "、".join(dict.fromkeys(cleaned))
+
+        heading = (
+            str(job_title or meta.get("job_title") or title or "").strip()
+            or "云端岗位词库"
+        )
+        card_inc = _join_kw(card.get("include_keywords"))
+        card_veto = _join_kw(card.get("veto_keywords"))
+
+        ab = resume.get("ab_groups") if isinstance(resume.get("ab_groups"), dict) else {}
+        resume_lines: list[str] = []
+        for group_key in sorted(ab.keys()):
+            joined = _join_kw(ab.get(group_key))
+            if joined:
+                resume_lines.append(f"{group_key}：{joined}")
+        if not resume_lines:
+            plain_inc = _join_kw(resume.get("include_keywords"))
+            if plain_inc:
+                resume_lines.append(plain_inc)
+        resume_deduct = _join_kw(resume.get("deduct_keywords"))
+
+        view_sec = max(0, int(runtime.get("resume_view_seconds_min", 8) or 0))
+        rest_sec = max(0, int(runtime.get("rest_seconds", 30) or 0))
+        coworker_days = max(0, int(runtime.get("coworker_days", 7) or 0))
+        triple_str = "开" if runtime.get("three_sentence_enabled", False) else "关"
+        ai_str = "开" if ai_cfg.get("enabled", False) else "关"
+
+        compiled = "\n".join(
+            [
+                f"# {heading}",
+                "",
+                "## 一、列表卡片",
+                "",
+                "### 1. 初筛词库",
+                card_inc,
+                "",
+                "### 2. 否决词库",
+                card_veto,
+                "",
+                "## 二、电子简历",
+                "",
+                "### 1. 初筛词库",
+                "\n".join(resume_lines),
+                "",
+                "### 2. 减分词库",
+                resume_deduct,
+                "",
+                "### 3. 误判复诊",
+                "关",
+                "",
+                "## 三、其他配置",
+                f"- 单简历查看时间不低于：{view_sec} 秒",
+                f"- 连续招呼五次后额外休息：{rest_sec} 秒",
+                f"- 同事几天以上可打招呼（填 0 为不判断同事）：{coworker_days} 天",
+                f"- 三句招呼（关闭为单句）：{triple_str}",
+                f"- 减分至合格线后AI整体复盘：{ai_str}",
+                "- 过及格线就进行AI整体复盘：关",
+                "- 偏好地点筛选：关",
+                "",
+            ]
+        )
+        hr_job.parse(compiled)
+        return compiled
+
+    def fetch_effective_wordbook_markdown(
+        self,
+        *,
+        job_id: int | None = None,
+        wordbook_id: int | None = None,
+        cache_dir: Path | str | None = None,
+        ensure_hr_format: bool = False,
+    ) -> dict[str, Any]:
+        """Fetch live cloud wordbook markdown for the mapped job (personal draft > team published vN)
+        and cache it to ``%LOCALAPPDATA%\\BossHostingDesktop\\cloud_wordbooks\\job_<id>.md``.
+        """
+        with self._lock:
+            active_map = dict(self._active_mapping) if self._active_mapping else {}
+        resolved_job_id = int(job_id) if job_id is not None else (
+            int(active_map["job_id"]) if active_map.get("job_id") is not None else None
+        )
+        resolved_wb_id = int(wordbook_id) if wordbook_id is not None else (
+            int(active_map["wordbook_id"]) if active_map.get("wordbook_id") is not None else None
+        )
+        if resolved_job_id is None and resolved_wb_id is None:
+            raise ValueError("job_id_or_wordbook_id_required")
+
+        matched: dict[str, Any] | None = None
+
+        # 1. Prefer direct detail endpoint when wordbook_id is known (returns both my_override & published)
+        if resolved_wb_id is not None:
+            try:
+                detail = self._request_json("GET", f"/wordbooks/{resolved_wb_id}", auth_required=True)
+                if isinstance(detail, dict) and (
+                    detail.get("id") is not None
+                    or detail.get("wordbook_id") is not None
+                    or detail.get("rendered_markdown")
+                    or detail.get("effective_markdown")
+                    or detail.get("personal_override")
+                    or detail.get("my_override")
+                ):
+                    matched = detail
+            except PlatformClientError as exc:
+                if exc.status_code not in (403, 404):
+                    raise
+
+        # 2. Fallback / primary lookup via /wordbooks/effective
+        if matched is None:
+            try:
+                eff_resp = self._request_json("GET", "/wordbooks/effective", auth_required=True)
+                eff_items = eff_resp.get("items") if isinstance(eff_resp.get("items"), list) else []
+                for item in eff_items:
+                    if not isinstance(item, dict):
+                        continue
+                    item_wb_id = item.get("wordbook_id") if item.get("wordbook_id") is not None else item.get("id")
+                    item_job_id = item.get("job_id")
+                    if resolved_wb_id is not None and item_wb_id is not None and int(item_wb_id) == resolved_wb_id:
+                        matched = item
+                        break
+                    if resolved_job_id is not None and item_job_id is not None and int(item_job_id) == resolved_job_id:
+                        matched = item
+                        break
+            except PlatformClientError as exc:
+                if exc.status_code not in (403, 404):
+                    raise
+
+        # 3. Fallback via GET /wordbooks?job_id=<id> -> optional detail fetch for personal override
+        if matched is None and resolved_job_id is not None:
+            list_resp = self._request_json(
+                "GET",
+                "/wordbooks",
+                query={"job_id": resolved_job_id},
+                auth_required=True,
+            )
+            list_items = list_resp.get("items") if isinstance(list_resp.get("items"), list) else []
+            for item in list_items:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("job_id") is None or int(item["job_id"]) == resolved_job_id:
+                    matched = item
+                    cand_wb_id = item.get("id") or item.get("wordbook_id")
+                    if cand_wb_id is not None:
+                        resolved_wb_id = int(cand_wb_id)
+                        try:
+                            detail = self._request_json("GET", f"/wordbooks/{resolved_wb_id}", auth_required=True)
+                            if isinstance(detail, dict) and detail:
+                                matched = detail
+                        except PlatformClientError:
+                            pass
+                    break
+
+        if matched is None:
+            raise PlatformClientError(
+                "云端未找到该映射岗位对应的实时词库",
+                status_code=404,
+                code="wordbook_not_found",
+                retryable=False,
+            )
+
+        (
+            markdown,
+            is_personal,
+            published_version,
+            override_base_version,
+            has_newer_team_version,
+            override_note,
+            cfg_json,
+        ) = self._extract_wordbook_markdown_and_source(matched)
+
+        if not markdown and not cfg_json:
+            raise PlatformClientError(
+                "云端词库内容为空，请先在平台维护并保存词库",
+                status_code=422,
+                code="wordbook_empty",
+                retryable=False,
+            )
+
+        final_wb_id = (
+            int(matched.get("wordbook_id") or matched.get("id"))
+            if (matched.get("wordbook_id") or matched.get("id")) is not None
+            else resolved_wb_id
+        )
+        final_job_id = (
+            int(matched["job_id"])
+            if matched.get("job_id") is not None
+            else resolved_job_id
+        )
+        wb_title = str(matched.get("title") or "").strip()
+        company_name = str(matched.get("company_name") or "").strip()
+        job_title = str(matched.get("job_title") or active_map.get("boss_published_title") or wb_title).strip()
+
+        text_to_write = (
+            self._compile_hr_compatible_markdown(
+                markdown,
+                config_json=cfg_json,
+                title=wb_title,
+                job_title=job_title,
+            )
+            if ensure_hr_format
+            else markdown
+        )
+
+        target_dir = Path(cache_dir) if cache_dir is not None else state_paths.cloud_wordbooks_dir()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        filename = f"job_{final_job_id}.md" if final_job_id is not None else f"wordbook_{final_wb_id}.md"
+        cache_path = target_dir / filename
+        tmp_path = cache_path.with_suffix(".md.tmp")
+        tmp_path.write_text(text_to_write, encoding="utf-8")
+        os.replace(tmp_path, cache_path)
+
+        display_label = (
+            f"云端实时词库（个人草稿 · 基 v{override_base_version or published_version}）"
+            if is_personal
+            else f"云端实时词库（正式版 v{published_version}）"
+        )
+        summary_meta = {
+            "job_id": final_job_id,
+            "wordbook_id": final_wb_id,
+            "title": wb_title,
+            "company_name": company_name,
+            "job_title": job_title,
+            "source": "personal_override" if is_personal else "team_published",
+            "effective_source": "personal_override" if is_personal else "team_published",
+            "is_personal_override": is_personal,
+            "published_version": published_version,
+            "override_base_version": override_base_version,
+            "has_newer_team_version": has_newer_team_version,
+            "override_note": override_note,
+            "display_label": display_label,
+            "cache_path": str(cache_path),
+            "fetched_at": _utc_now_iso(),
+        }
+        with self._lock:
+            self._active_wordbook = dict(summary_meta)
+        return {
+            "ok": True,
+            **summary_meta,
+            "markdown": text_to_write,
+        }
+
+    def query_knowledge(
+        self,
+        question: str,
+        *,
+        job_id: int | None = None,
+        company_id: int | None = None,
+        scope: str = "job",
+        identity_id: str = "hr-sim",
+        conversation: Any = None,
+        limit: int = 6,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Query the Unified Recruiting Platform SQL Knowledge Base (``POST /api/v1/knowledge/query``)."""
+        qtext = str(question or "").strip()
+        if not qtext:
+            raise ValueError("question_required")
+
+        with self._lock:
+            active_map = dict(self._active_mapping) if self._active_mapping else {}
+        resolved_job_id = int(job_id) if job_id is not None else (
+            int(active_map["job_id"]) if active_map.get("job_id") is not None else None
+        )
+        resolved_company_id = int(company_id) if company_id is not None else (
+            int(active_map["company_id"]) if active_map.get("company_id") is not None else None
+        )
+
+        body: dict[str, Any] = {
+            "question": qtext,
+            "scope": str(scope or "job").strip() or "job",
+            "identity_id": str(identity_id or "hr-sim").strip() or "hr-sim",
+            "limit": max(1, min(int(limit), 20)),
+        }
+        if resolved_job_id is not None:
+            body["job_id"] = resolved_job_id
+        if resolved_company_id is not None:
+            body["company_id"] = resolved_company_id
+        if conversation is not None:
+            body["conversation"] = conversation
+
+        resp = self._request_json(
+            "POST",
+            "/knowledge/query",
+            body=body,
+            auth_required=True,
+            timeout_seconds=float(timeout_seconds or self.ai_timeout_seconds),
+        )
+        return {
+            "ok": bool(resp.get("ok", True)),
+            "reply": resp.get("reply"),
+            "replies": resp.get("replies"),
+            "styles": resp.get("styles") if isinstance(resp.get("styles"), list) else [],
+            "needs_verification": bool(resp.get("needs_verification", False)),
+            "sources": resp.get("sources") if isinstance(resp.get("sources"), list) else [],
+            "scope": resp.get("scope") or body["scope"],
+            "identity_id": resp.get("identity_id") or body["identity_id"],
+            "topic_category": str(resp.get("topic_category") or "general"),
+            "job_id": resp.get("job_id", resolved_job_id),
+            "company_id": resp.get("company_id", resolved_company_id),
+            "raw": resp,
         }
 
     # ------------------------------------------------------------------ Telemetry, Candidates, Assets, Chats, Unanswered

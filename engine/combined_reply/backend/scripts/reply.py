@@ -480,15 +480,23 @@ def doctor(cfg):
     for key in required:
         if not p.get(key):
             problems.append('profile missing ' + key)
+    platform_ready = False
     try:
-        resolve_cloud_url(cfg)
-        resolve_cloud_username(cfg)
-    except ValueError as exc:
-        problems.append(str(exc))
-    if not cfg.get('allowed_jobs') or '总库' in cfg.get('allowed_jobs', []):
-        problems.append('explicit individual cloud projects required')
-    if not cfg.get('job_aliases') or any(j not in cfg.get('allowed_jobs', []) for j in cfg.get('job_aliases', {}).values()):
-        problems.append('exact page job aliases are missing or invalid')
+        from cloud import _resolve_platform_client as _rpc_client
+        platform_ready = _rpc_client(cfg) is not None
+    except Exception:
+        platform_ready = False
+    if not platform_ready:
+        try:
+            resolve_cloud_url(cfg)
+            resolve_cloud_username(cfg)
+        except ValueError as exc:
+            problems.append(str(exc))
+    if not platform_ready:
+        if not cfg.get('allowed_jobs') or '总库' in cfg.get('allowed_jobs', []):
+            problems.append('explicit individual cloud projects required')
+        if not cfg.get('job_aliases') or any(j not in cfg.get('allowed_jobs', []) for j in cfg.get('job_aliases', {}).values()):
+            problems.append('exact page job aliases are missing or invalid')
     if cfg.get('mode') not in ('agent', 'cloud'):
         problems.append('unsupported provider mode')
     return {'ready_to_listen': not problems,
@@ -502,6 +510,8 @@ def doctor(cfg):
 def cloud_preflight(cfg):
     cloud = Cloud(cfg)
     cloud.health()
+    if cloud.use_platform_knowledge():
+        return cloud
     available = jobs(cfg)
     if any(j not in available for j in cfg['allowed_jobs']):
         raise ValueError('configured_project_not_in_cloud')

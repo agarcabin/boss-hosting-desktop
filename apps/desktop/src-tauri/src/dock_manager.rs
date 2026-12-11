@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime};
 
 use crate::dock_geometry::{
-    BossWindowSnapshot, DockMode, DockPlacement, DockStateMachine, SavedBossRestore,
+    BossWindowSnapshot, DockMode, DockPlacement, DockSide, DockStateMachine, SavedBossRestore,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +24,9 @@ pub struct BossWindowEvent {
     pub boss_running: bool,
     pub boss_visible: bool,
     pub focus_input_mode: bool,
+    pub is_pinned: bool,
+    pub is_fullscreen_embedded: bool,
+    pub dock_side: DockSide,
 }
 
 impl Default for BossWindowEvent {
@@ -41,6 +44,9 @@ impl Default for BossWindowEvent {
             boss_running: false,
             boss_visible: false,
             focus_input_mode: false,
+            is_pinned: false,
+            is_fullscreen_embedded: false,
+            dock_side: DockSide::RightExternal,
         }
     }
 }
@@ -144,6 +150,9 @@ impl DockManager {
                         boss_target_rect: None,
                         folded_inward: false,
                         should_restore_boss_before_move: false,
+                        dock_side: DockSide::RightExternal,
+                        is_pinned: false,
+                        is_fullscreen_embedded: false,
                     },
                     restore,
                 )
@@ -172,7 +181,107 @@ impl DockManager {
         g.last_event.mode = placement.mode;
         g.last_event.folded_inward = placement.folded_inward;
         g.last_event.focus_input_mode = g.focus_input_mode;
+        g.last_event.is_pinned = placement.is_pinned;
+        g.last_event.is_fullscreen_embedded = placement.is_fullscreen_embedded;
+        g.last_event.dock_side = placement.dock_side;
         Ok(g.last_event.clone())
+    }
+
+    /// Toggle pin state cleanly: in windowed mode keeps the external drawer open (no auto-collapse);
+    /// in fullscreen/maximized mode toggles the embedded pin state.
+    pub fn set_pinned(&self, pinned: bool) -> Result<BossWindowEvent, String> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| "dock manager lock poisoned".to_string())?;
+        let boss_snap = g.last_snapshot.clone();
+        let sidebar_hwnd = g.sidebar_hwnd;
+        let (placement, restore_opt) = g.sm.set_pinned(pinned, boss_snap.as_ref());
+
+        #[cfg(windows)]
+        {
+            if let Some(restore) = restore_opt {
+                win_imp::restore_boss_window(restore);
+            }
+            win_imp::apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (sidebar_hwnd, restore_opt, placement);
+        }
+
+        g.last_event.mode = placement.mode;
+        g.last_event.folded_inward = placement.folded_inward;
+        g.last_event.focus_input_mode = g.focus_input_mode;
+        g.last_event.is_pinned = placement.is_pinned;
+        g.last_event.is_fullscreen_embedded = placement.is_fullscreen_embedded;
+        g.last_event.dock_side = placement.dock_side;
+        Ok(g.last_event.clone())
+    }
+
+    /// Expand the collapsed 10px edge strip outward on pointer proximity/hover while preserving
+    /// `WS_EX_NOACTIVATE` so BOSS never loses focus.
+    pub fn handle_pointer_enter(&self) -> Result<Option<BossWindowEvent>, String> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| "dock manager lock poisoned".to_string())?;
+        let boss_snap = g.last_snapshot.clone();
+        let sidebar_hwnd = g.sidebar_hwnd;
+        let Some(placement) = g.sm.on_pointer_enter(boss_snap.as_ref()) else {
+            return Ok(None);
+        };
+
+        #[cfg(windows)]
+        {
+            win_imp::apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (sidebar_hwnd, placement);
+        }
+
+        g.last_event.mode = placement.mode;
+        g.last_event.folded_inward = placement.folded_inward;
+        g.last_event.focus_input_mode = g.focus_input_mode;
+        g.last_event.is_pinned = placement.is_pinned;
+        g.last_event.is_fullscreen_embedded = placement.is_fullscreen_embedded;
+        g.last_event.dock_side = placement.dock_side;
+        Ok(Some(g.last_event.clone()))
+    }
+
+    /// Auto-collapse an unpinned external drawer back to the 10px edge strip after pointer leave.
+    /// No-op when pinned, in fullscreen embedded mode, or while user is typing in an input field.
+    pub fn handle_pointer_leave(&self) -> Result<Option<BossWindowEvent>, String> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| "dock manager lock poisoned".to_string())?;
+        if g.focus_input_mode {
+            return Ok(None);
+        }
+        let boss_snap = g.last_snapshot.clone();
+        let sidebar_hwnd = g.sidebar_hwnd;
+        let Some(placement) = g.sm.on_pointer_leave(boss_snap.as_ref()) else {
+            return Ok(None);
+        };
+
+        #[cfg(windows)]
+        {
+            win_imp::apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (sidebar_hwnd, placement);
+        }
+
+        g.last_event.mode = placement.mode;
+        g.last_event.folded_inward = placement.folded_inward;
+        g.last_event.focus_input_mode = g.focus_input_mode;
+        g.last_event.is_pinned = placement.is_pinned;
+        g.last_event.is_fullscreen_embedded = placement.is_fullscreen_embedded;
+        g.last_event.dock_side = placement.dock_side;
+        Ok(Some(g.last_event.clone()))
     }
 
     /// Auto-expand from collapsed `DockedStrip` to `DockedDrawer` on critical alerts,
@@ -412,6 +521,9 @@ mod win_imp {
                     boss_running,
                     boss_visible: snap.is_visible && !snap.is_iconic,
                     focus_input_mode: g.focus_input_mode,
+                    is_pinned: placement.is_pinned,
+                    is_fullscreen_embedded: placement.is_fullscreen_embedded,
+                    dock_side: placement.dock_side,
                 }
             } else {
                 BossWindowEvent {
@@ -427,6 +539,9 @@ mod win_imp {
                     boss_running,
                     boss_visible: false,
                     focus_input_mode: g.focus_input_mode,
+                    is_pinned: placement.is_pinned,
+                    is_fullscreen_embedded: placement.is_fullscreen_embedded,
+                    dock_side: placement.dock_side,
                 }
             };
 
@@ -893,5 +1008,91 @@ mod tests {
 
         // Already DockedDrawer -> no-op
         assert!(dock.expand_from_strip_if_collapsed().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_dock_manager_pointer_leave_pin_and_fullscreen_transitions() {
+        let dock = DockManager::new();
+        let windowed = sample_boss_snapshot();
+        {
+            let mut g = dock.inner.lock().unwrap();
+            let placement = g.sm.reconcile(Some(&windowed));
+            g.last_snapshot = Some(windowed.clone());
+            g.last_event.mode = placement.mode;
+            g.last_event.is_pinned = placement.is_pinned;
+            g.last_event.is_fullscreen_embedded = placement.is_fullscreen_embedded;
+            g.last_event.dock_side = placement.dock_side;
+        }
+        assert_eq!(dock.current_mode(), DockMode::DockedDrawer);
+        assert!(!dock.current_status().is_pinned);
+        assert_eq!(dock.current_status().dock_side, DockSide::RightExternal);
+
+        // Pointer leaves unpinned drawer -> auto-collapses to 10px strip
+        let left_ev = dock
+            .handle_pointer_leave()
+            .unwrap()
+            .expect("unpinned drawer should collapse on pointer leave");
+        assert_eq!(left_ev.mode, DockMode::DockedStrip);
+        assert!(!left_ev.is_pinned);
+
+        // Pointer enters strip -> expands outward preserving NOACTIVATE (focus_input_mode=false)
+        let enter_ev = dock
+            .handle_pointer_enter()
+            .unwrap()
+            .expect("strip should expand on pointer enter");
+        assert_eq!(enter_ev.mode, DockMode::DockedDrawer);
+        assert!(!enter_ev.focus_input_mode);
+
+        // Pin -> pointer leave must keep drawer expanded
+        let pinned_ev = dock.set_pinned(true).unwrap();
+        assert!(pinned_ev.is_pinned);
+        assert_eq!(pinned_ev.mode, DockMode::DockedDrawer);
+        assert_eq!(pinned_ev.dock_side, DockSide::RightExternal);
+        assert!(dock.handle_pointer_leave().unwrap().is_none());
+
+        // Fullscreen BOSS -> auto-switches to embedded right pinned; exiting restores pinned external
+        let mut zoomed = windowed.clone();
+        zoomed.frame_rect = Rect::new(0, 0, 1920, 1040);
+        zoomed.is_zoomed = true;
+        {
+            let mut g = dock.inner.lock().unwrap();
+            let p_full = g.sm.reconcile(Some(&zoomed));
+            g.last_snapshot = Some(zoomed.clone());
+            g.last_event.mode = p_full.mode;
+            g.last_event.is_pinned = p_full.is_pinned;
+            g.last_event.is_fullscreen_embedded = p_full.is_fullscreen_embedded;
+            g.last_event.dock_side = p_full.dock_side;
+        }
+        let full_status = dock.current_status();
+        assert_eq!(full_status.mode, DockMode::PinnedSplit);
+        assert!(full_status.is_pinned);
+        assert!(full_status.is_fullscreen_embedded);
+        assert_eq!(full_status.dock_side, DockSide::RightEmbedded);
+        assert!(dock.handle_pointer_leave().unwrap().is_none());
+
+        // Exit fullscreen -> returns to external dock and preserves user's pinned preference
+        {
+            let mut g = dock.inner.lock().unwrap();
+            let p_win = g.sm.reconcile(Some(&windowed));
+            g.last_snapshot = Some(windowed.clone());
+            g.last_event.mode = p_win.mode;
+            g.last_event.is_pinned = p_win.is_pinned;
+            g.last_event.is_fullscreen_embedded = p_win.is_fullscreen_embedded;
+            g.last_event.dock_side = p_win.dock_side;
+        }
+        let restored = dock.current_status();
+        assert_eq!(restored.mode, DockMode::DockedDrawer);
+        assert!(restored.is_pinned);
+        assert!(!restored.is_fullscreen_embedded);
+        assert_eq!(restored.dock_side, DockSide::RightExternal);
+
+        // Unpin -> pointer leave collapses again
+        let unpinned_ev = dock.set_pinned(false).unwrap();
+        assert!(!unpinned_ev.is_pinned);
+        let collapsed_ev = dock
+            .handle_pointer_leave()
+            .unwrap()
+            .expect("unpinned drawer should collapse after unpin");
+        assert_eq!(collapsed_ev.mode, DockMode::DockedStrip);
     }
 }

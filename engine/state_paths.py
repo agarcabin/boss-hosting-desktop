@@ -91,6 +91,10 @@ def launches_dir() -> Path:
     return state_dir() / "launches"
 
 
+def cloud_wordbooks_dir() -> Path:
+    return state_dir() / "cloud_wordbooks"
+
+
 def project_metadata_dir() -> Path:
     configured = (os.environ.get("BOSS_PROJECT_METADATA_DIR") or "").strip()
     if configured:

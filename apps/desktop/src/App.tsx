@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Briefcase,
+  ChevronLeft,
   ChevronRight,
   MessageSquareText,
   Pin,
@@ -56,7 +57,12 @@ const DEFAULT_BOSS_WINDOW: BossWindowEvent = {
   boss_running: false,
   boss_visible: false,
   focus_input_mode: false,
+  is_pinned: false,
+  is_fullscreen_embedded: false,
+  dock_side: 'right_external',
 };
+
+const AUTO_COLLAPSE_LEAVE_DELAY_MS = 350;
 
 const DEFAULT_RUN_STATUS: RunStatusResult = {
   phase: 'idle',
@@ -100,6 +106,7 @@ const DEFAULT_REPLY_QUEUE: ReplyQueueEvent = {
 
 const DEFAULT_PLATFORM_STATUS: PlatformStatusResult = {
   authenticated: false,
+  is_guest: false,
   offline_mode: false,
   base_url: '',
   base_url_masked: '',
@@ -110,6 +117,7 @@ const DEFAULT_PLATFORM_STATUS: PlatformStatusResult = {
   rag_profile: null,
   cloud_rag_ready: false,
   active_mapping: null,
+  active_wordbook: null,
   pending_queue_size: 0,
 };
 
@@ -135,6 +143,16 @@ export function App(): React.JSX.Element {
   const [alertBusyAction, setAlertBusyAction] = useState<AlertBusyAction>(null);
   const [resumeRejectedMessage, setResumeRejectedMessage] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const leaveCollapseTimerRef = useRef<number | null>(null);
+
+  const clearLeaveCollapseTimer = useCallback(() => {
+    if (leaveCollapseTimerRef.current !== null) {
+      window.clearTimeout(leaveCollapseTimerRef.current);
+      leaveCollapseTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => clearLeaveCollapseTimer, [clearLeaveCollapseTimer]);
 
   const notify = useCallback((text: string, level: 'info' | 'warn' | 'error' = 'info') => {
     const id = Date.now();
@@ -188,7 +206,9 @@ export function App(): React.JSX.Element {
       if (cfgRes.status === 'fulfilled') setConfig(cfgRes.value);
       if (platRes.status === 'fulfilled') {
         setPlatformStatus(platRes.value);
-        if (platRes.value.authenticated) {
+        const hydratedGuest =
+          platRes.value.is_guest || platRes.value.user?.role === 'guest';
+        if (platRes.value.authenticated && !hydratedGuest) {
           void ipc
             .platformSelectorCatalog()
             .then((cat) => {
@@ -287,6 +307,7 @@ export function App(): React.JSX.Element {
 
   const switchDockMode = useCallback(
     async (mode: DockMode) => {
+      clearLeaveCollapseTimer();
       try {
         const next = await ipc.setDockMode(mode);
         setBossWindow(next);
@@ -294,8 +315,70 @@ export function App(): React.JSX.Element {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [notify],
+    [clearLeaveCollapseTimer, notify],
   );
+
+  const toggleDockPinned = useCallback(
+    async (nextPinned: boolean) => {
+      clearLeaveCollapseTimer();
+      try {
+        const next = await ipc.setDockPinned(nextPinned);
+        setBossWindow(next);
+      } catch (err) {
+        notify(err instanceof Error ? err.message : String(err), 'error');
+      }
+    },
+    [clearLeaveCollapseTimer, notify],
+  );
+
+  const handleStripExpand = useCallback(async () => {
+    clearLeaveCollapseTimer();
+    try {
+      const next = await ipc.dockPointerEnter();
+      if (next) {
+        setBossWindow(next);
+      } else {
+        const fallback = await ipc.setDockMode('docked_drawer');
+        setBossWindow(fallback);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), 'error');
+    }
+  }, [clearLeaveCollapseTimer, notify]);
+
+  const scheduleDrawerLeaveCollapse = useCallback(() => {
+    clearLeaveCollapseTimer();
+    const currentlyPinned = Boolean(
+      bossWindow.is_pinned || bossWindow.mode === 'pinned_split',
+    );
+    if (
+      currentlyPinned ||
+      bossWindow.is_fullscreen_embedded ||
+      bossWindow.focus_input_mode ||
+      bossWindow.mode !== 'docked_drawer'
+    ) {
+      return;
+    }
+    leaveCollapseTimerRef.current = window.setTimeout(() => {
+      leaveCollapseTimerRef.current = null;
+      void ipc
+        .dockPointerLeave()
+        .then((next) => {
+          if (next) {
+            setBossWindow(next);
+          }
+        })
+        .catch(() => {
+          // Ignore transient host errors on hover leave.
+        });
+    }, AUTO_COLLAPSE_LEAVE_DELAY_MS);
+  }, [
+    bossWindow.focus_input_mode,
+    bossWindow.is_fullscreen_embedded,
+    bossWindow.is_pinned,
+    bossWindow.mode,
+    clearLeaveCollapseTimer,
+  ]);
 
   const handleRecallBoss = useCallback(async () => {
     setAlertBusyAction('recall');
@@ -409,14 +492,17 @@ export function App(): React.JSX.Element {
   const handlePlatformAuthenticated = useCallback(
     (next: PlatformStatusResult) => {
       setPlatformStatus(next);
+      const guestFlag = Boolean(next.is_guest || next.user?.role === 'guest');
       setShowAuthGateOverride(false);
       refreshConfigSnapshot();
-      void ipc
-        .platformSelectorCatalog()
-        .then((cat) => setSelectorCatalog(cat))
-        .catch(() => {
-          // User can retry from selector card.
-        });
+      if (!guestFlag) {
+        void ipc
+          .platformSelectorCatalog()
+          .then((cat) => setSelectorCatalog(cat))
+          .catch(() => {
+            // User can retry from selector card.
+          });
+      }
     },
     [refreshConfigSnapshot],
   );
@@ -455,16 +541,48 @@ export function App(): React.JSX.Element {
     setPlatformStatus((prev) => ({
       ...prev,
       active_mapping: mapping,
+      active_wordbook: mapping.effective_wordbook ?? prev.active_wordbook ?? null,
     }));
   }, []);
 
+  const handleRefreshEffectiveWordbook = useCallback(async () => {
+    const wb = await ipc.platformEffectiveWordbook();
+    setPlatformStatus((prev) => ({
+      ...prev,
+      active_wordbook: wb,
+    }));
+  }, []);
+
+  const handleRefreshPlatformPermissions = useCallback(async () => {
+    const next = await ipc.platformStatus({ refresh: true });
+    setPlatformStatus(next);
+    refreshConfigSnapshot();
+    const stillGuest = Boolean(next.is_guest || next.user?.role === 'guest');
+    if (next.authenticated && !stillGuest) {
+      void ipc
+        .platformSelectorCatalog()
+        .then((cat) => setSelectorCatalog(cat))
+        .catch(() => {
+          // User can retry from selector card.
+        });
+    }
+    return next;
+  }, [refreshConfigSnapshot]);
+
+  const isGuestOnline = Boolean(
+    platformStatus.authenticated &&
+      !platformStatus.offline_mode &&
+      (platformStatus.is_guest || platformStatus.user?.role === 'guest'),
+  );
   const effectiveConfigured =
     config.configured ||
     platformStatus.cloud_ai_ready ||
     Boolean(platformStatus.cloud_rag_ready);
   const shouldShowAuthGate =
     platformHydrated &&
-    ((!platformStatus.authenticated && !platformStatus.offline_mode) || showAuthGateOverride);
+    ((!platformStatus.authenticated && !platformStatus.offline_mode) ||
+      isGuestOnline ||
+      showAuthGateOverride);
 
   const healthLevel: HealthLevel = useMemo(() => {
     if (
@@ -486,7 +604,8 @@ export function App(): React.JSX.Element {
   }, [activeAlert, effectiveConfigured, runStatus.phase, bossWindow.attached]);
 
   const isStrip = bossWindow.mode === 'docked_strip';
-  const isPinned = bossWindow.mode === 'pinned_split';
+  const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
+  const isLeftExternal = bossWindow.dock_side === 'left_external';
 
   if (isStrip) {
     return (
@@ -495,14 +614,18 @@ export function App(): React.JSX.Element {
           health={healthLevel}
           activeAlert={activeAlert}
           replyQueue={replyQueue}
-          onExpand={() => void switchDockMode('docked_drawer')}
+          onExpand={() => void handleStripExpand()}
         />
       </div>
     );
   }
 
   return (
-    <div className="shell-root shell-root--drawer">
+    <div
+      className="shell-root shell-root--drawer"
+      onMouseEnter={clearLeaveCollapseTimer}
+      onMouseLeave={scheduleDrawerLeaveCollapse}
+    >
       {/* Top Bar */}
       <header className="drawer-header">
         <div className="brand-block">
@@ -521,11 +644,17 @@ export function App(): React.JSX.Element {
           <button
             type="button"
             className={`icon-btn ${isPinned ? 'is-pinned' : ''}`}
-            title={isPinned ? '取消固定并排（恢复 BOSS 原窗口）' : '固定并排（Pin）'}
-            aria-label={isPinned ? '取消固定并排' : '固定并排'}
-            onClick={() =>
-              void switchDockMode(isPinned ? 'docked_drawer' : 'pinned_split')
+            title={
+              bossWindow.is_fullscreen_embedded
+                ? isPinned
+                  ? 'BOSS 全屏/最大化已自动内嵌右侧固定（点击可临时取消固定）'
+                  : '重新固定在右侧内嵌位置'
+                : isPinned
+                  ? '取消固定（恢复鼠标移出自动缩回外缘条）'
+                  : '固定展开（外挂在 BOSS 窗口外侧不自动缩回）'
             }
+            aria-label={isPinned ? '取消固定' : '固定展开'}
+            onClick={() => void toggleDockPinned(!isPinned)}
           >
             {isPinned ? <PinOff size={14} /> : <Pin size={14} />}
           </button>
@@ -536,7 +665,7 @@ export function App(): React.JSX.Element {
             aria-label="收起侧边栏"
             onClick={() => void switchDockMode('docked_strip')}
           >
-            <ChevronRight size={15} />
+            {isLeftExternal ? <ChevronLeft size={15} /> : <ChevronRight size={15} />}
           </button>
         </div>
       </header>
@@ -602,6 +731,8 @@ export function App(): React.JSX.Element {
             status={platformStatus}
             onAuthenticated={handlePlatformAuthenticated}
             onEnterOffline={handlePlatformOffline}
+            onRefreshPermissions={handleRefreshPlatformPermissions}
+            onLogout={() => void handlePlatformLogout()}
             onNotify={notify}
           />
         ) : (
@@ -609,6 +740,7 @@ export function App(): React.JSX.Element {
             <PlatformStatusBar
               status={platformStatus}
               onOpenAuthGate={() => setShowAuthGateOverride(true)}
+              onRefreshPermissions={handleRefreshPlatformPermissions}
               onLogout={() => void handlePlatformLogout()}
             />
 
@@ -628,6 +760,8 @@ export function App(): React.JSX.Element {
                 onSelectJobId={setSelectedJobId}
                 onRunStatusChange={setRunStatus}
                 onRefreshSelectorCatalog={refreshSelectorCatalog}
+                onRefreshEffectiveWordbook={handleRefreshEffectiveWordbook}
+                onRefreshPermissions={handleRefreshPlatformPermissions}
                 onMappingConfirmed={handleMappingConfirmed}
                 onNotify={notify}
               />
