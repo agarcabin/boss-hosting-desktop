@@ -2,9 +2,9 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **当前版本**：`v0.0.1-beta.5`（`beta` 测试版通道；`main` 正式版保持 `v0.0.1`，纪元 `epoch: 2`）
+- **当前版本**：`v0.0.1-beta.6`（`beta` 测试版通道；`main` 正式版保持 `v0.0.1`，纪元 `epoch: 2`）
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
-- **更新日期**：`2026-12-11`
+- **更新日期**：`2026-12-12`
 
 ---
 
@@ -19,7 +19,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.5）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.6）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -43,6 +43,7 @@ boss-hosting-desktop/
 │       │   │   ├── WordbookVersionNotice.tsx # 团队词库升级与个人草稿合并轻量提醒条（含网页端一键跳转与关闭）
 │       │   │   └── OnboardingBanner.tsx    # 未配置引导横幅
 │       │   ├── lib/
+│       │   │   ├── alertProtocol.ts        # 前后端统一告警清除匹配协议（兼容 cleared_code / cleared_codes，杜绝空码误抹真 CAPTCHA）
 │       │   │   ├── authLinks.ts            # 外部网页端注册链接构造（`/?tab=register`）与登录窗标题常量
 │       │   │   ├── wordbookNotice.ts       # 词库版本升级提醒判定与安全网页端词库链接构造
 │       │   │   ├── ipc.ts                  # Tauri invoke / Sidecar RPC 桥接 + 浏览器预览 Mock（含日志复制/导出与记录范围筛选）
@@ -57,11 +58,12 @@ boss-hosting-desktop/
 │       │   ├── tabs_and_hud.test.ts        # 4 页签顺序、分段记录视图与顶部悬浮看板条配置单测
 │       │   ├── log_tools.test.ts           # 日志脱敏复制/导出格式化、明细摘要与全端图标统一单测
 │       │   ├── beta5_force_and_reply.test.ts # 双「强制从当前开始」入口、自动回复控制中心与 RPC 超时契约单测
+│       │   ├── beta6_codex_15_findings.test.ts # 0.0.1-beta.6 告警清除防误抹、强制起步岗位对齐与退出超时前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.5）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.5）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.5）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.6）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.6）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.6）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -72,7 +74,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.0.1-beta.5、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.0.1-beta.6、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -150,6 +152,28 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1-beta.6` — `2026-12-12`（一次性彻底根治 Codex 复查与逐行核实确认的全部 15 项源码级缺陷：3 P0 + 11 P1 + 1 P2）
+- **P0 高危红线根治（3 项）**：
+  1. **错会话防发送（`boss_electron.py` / `electron_auto_reply.py`）**：`open_chat_conversation` 超时或点击未切换时绝不返回旧会话快照（明确返回 `{ok: False, reason: conversation_switch_timeout | conversation_mismatch}`）；打开会话后、每段消息写入编辑器前、点击发送按钮前及回执轮询全程严格校验非空一致的 `(candidate_name, job_title, conversation_id)`，缺身份或切窗立即中止发送；
+  2. **独立自动回复独立取消令牌与防旧线程复活（`electron_auto_reply.py` / `electron_greeting_loop.py`）**：每次独立回复启动分配全新 `threading.Event` 取消令牌（绝不再对旧令牌执行 `clear()`），保留退出中线程引用并在其完全结束前拒绝并发新起线程；在云端生成返回后、打开会话前及每段写入/提交前逐级复查取消/暂停信号，联动模式同步向下透传打招呼循环停止/暂停信号；
+  3. **多段回复逐段人机验证（CAPTCHA）即时阻断（`boss_electron.py` / `electron_auto_reply.py`）**：将 `safety_check_fn` 与 `cancel_check_fn` 透传进入 `send_chat_reply_segments`，在每一段写入前、提交前及回执轮询期间实时检查 `detect_state()` 与异常锁存，一旦触发验证码或登录失效立即阻断后续所有段落并冻结。
+- **P1 可靠性、防串岗、DPI、加密与退出安全根治（11 项）**：
+  4. **中文/OCR 日期保留空格防退化今天 & 无年份 `02-29` 闰年推断（`coworker_progress.py` / `electron_greeting_loop.py`）**：归一化全角数字与标点，修正 OCR 间距规则绝不删除「日」与 `HH:MM` 之间的空格（同时兼容紧邻 `日05:20`）；带日期前缀却日历校验失败的残缺片段整段剥离并保守转人工复核（绝不残留 `HH:MM` 退化成今天）；非闰年遇到无年份 `02-29` / `2月29日` 自动回溯最近有效过去闰年（如 `2024-02-29`）；
+  5. **175% 混合 DPI 确定性换算（`boss_electron.py`）**：彻底移除 `for ratio in (1.25, 1.5, 1.75...)` 盲猜枚举，统一依据目标显示器/窗口真实物理 DPI 与主屏 DPI 精确换算，坐标系无法确定或越界时直接拒绝该帧转人工复核，绝不将错裁区域送入 OCR；
+  6. **简历浮层同姓防碰撞与异步节点防误放行（`boss_electron.py` / `electron_greeting_loop.py`）**：融合姓名、年龄/学历/工作年限槽位、公司/院校正文锚点与元素标识构造稳定签名，剥离 `刚刚活跃`/`在线` 等易变标签，并识别同一候选人异步追加 DOM 节点，杜绝误判为「下一位」或同姓撞车；
+  7. **统一 BOSS UI 互斥所有权 & 联动返回刷新 UIA 卡片（`server.py` / `electron_greeting_loop.py` / `electron_auto_reply.py`）**：启动打招呼时无论是否勾选联动均先停止独立回复轮询并互斥拦截并发 `reply.start`/`reply.resume`，关键 UI 动作共用 `_boss_ui_lock`；联动切去「消息」再回「推荐」后立即重置 `_recommend_job_synced = False` 强制重验岗位下拉并立刻 `break` 跳出旧 `unseen` 卡片循环重抓新鲜 UIA 节点；
+  8. **强制从当前简历起步岗位一致性核验 & 精确游标恢复（`server.py` / `electron_greeting_loop.py` / `HostingTab.tsx` / `ipc.ts`）**：启动前只读比对 BOSS 推荐页当前选中岗位与云端映射岗位（已绑定其他映射自动对齐词库，未绑定明确拦截防拿 A 岗词库打 B 岗人）；退出浮层恢复列表游标改用精确首行姓名 + 特征匹配首个/最近卡片，绝不子串扫到末尾误跳过中间候选人；
+  9. **严禁回执超时假成功 & 已读失败会话防丢跟进（`boss_electron.py` / `electron_auto_reply.py`）**：彻底移除「输入框清空且超时即判成功」兜底，必须观察到同会话新增招聘者气泡才判 `sent`（未确认返回 `send_receipt_unconfirmed` 锁定该轮转人工核对防重发）；未读会话点开变已读后若云端生成瞬时失败，记入待重试集合于下一轮自动补检；
+  10. **预览与未确认发送零云端入库污染（`cloud.py` / `electron_auto_reply.py`）**：拆分知识库生成与 `chats/ingest(sent)` / `unanswered-questions` 副作用（`defer_side_effects=True`），预览模式与发送失败/未确认回执一律 0 云端写入，仅在真实发送回执确认后提交；
+  11. **自动轮询禁缺标题静默回退 & 原子 `(company_id, job_id)` 防跨企拼凑（`electron_auto_reply.py` / `cloud.py`）**：自动轮询（`allow_active_fallback=False`）遇到缺岗位标题或未映射岗位一律明确转人工，`cloud.py` 严格按同一映射原子解析 `(company_id, job_id)`，绝不从另一岗位的 `active_mapping` 拼凑 `company_id`；
+  12. **强制起步先只读预检再停旧任务 & 告警清除协议统一（`server.py` / `electron_auto_reply.py` / `alertProtocol.ts` / `App.tsx` / `HudBarApp.tsx` / `alerts.rs`）**：强制启动先执行只读异常与岗位预检，遇真实 CAPTCHA 直接阻断且完整保留原暂停任务；前后端统一支持 `cleared_code` 与 `cleared_codes`，仅当非空精确命中当前告警码时才清除，彻底杜绝空码误抹真 CAPTCHA 横幅；
+  13. **离线重传队列聊天 PII 落盘 DPAPI 加密（`platform_client.py`）**：对 `platform_retry_queue.json` 中的任务载荷（含 `chat_ingest`、`unanswered_question` 候选人姓名与原始对话）启用 Windows DPAPI 当前用户加密落盘，防止本地明文留存候选人隐私；
+  14. **退出未确认回主屏禁关虚拟副屏 & 放宽退出超时（`server.py` / `lib.rs`）**：`prepare_exit_cleanup` 在 `needs_primary=True` 时必须确认 BOSS 已回到主屏才允许关闭 Parsec VDD（失败返回 `ok=False` 并保留副屏防丢窗）；Rust `system.prepare_exit` RPC 超时放宽至 `9s/10s` 并收紧内部线程 join 预算至 `1.8s`。
+- **P2 同事沟通展示口径统一（1 项）**：
+  15. **多记录一律取最新时间 & `168 小时` / 自然日边界对齐（`coworker_progress.py`）**：先完整解析全部有效记录并排序取最大时间再做阈值判定与文案生成（彻底消除记录顺序影响显示），并在第 7 自然日跨小时边界明确输出已满/未满小时数与 `7 天/168 小时` 口径，消除「7 天前，超过 7 天放行」自相矛盾文案。
+- **发版升至 `0.0.1-beta.6`（严守 `beta` 专属发版铁律，`main` 零改动）**：
+  - 全端统一升级版本为 **`0.0.1-beta.6`**（`app.manifest: 0.0.1.6`，`channel: "beta"`，`epoch: 2`），新增 `tests/test_beta6_codex_15_findings.py`、`apps/desktop/tests/beta6_codex_15_findings.test.ts` 与 Rust 告警清除单测。
 
 ### `v0.0.1-beta.5` — `2026-12-11`（深度对齐原版招呼/回复闭环 Skill：根治同事沟通 >7 天误判、修复副屏混合 DPI 裁剪与防卡死同一候选人、打通独立/联动自动回复闭环、新增双「强制从当前开始」实操入口）
 - **根治同事沟通超过 7 天（如 `2026-08-15 05:20`，118 天前）仍被误判为「`7_days` 内，自动跳过」（`engine/coworker_progress.py` / `engine/adapters/boss_electron.py` / `engine/electron_greeting_loop.py` / `engine/hosting_sidecar/server.py`）**：

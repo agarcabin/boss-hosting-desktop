@@ -37,6 +37,7 @@ import {
   normalizeHealthAlert,
   normalizeRunStatus,
 } from './lib/ipc';
+import { resolveAlertAfterClearEvent } from './lib/alertProtocol';
 import { EdgeStrip } from './components/EdgeStrip';
 import { AnomalyAlertBanner, type AlertBusyAction } from './components/AnomalyAlertBanner';
 import { OnboardingBanner } from './components/OnboardingBanner';
@@ -488,11 +489,13 @@ export function App(): React.JSX.Element {
           if (!active) return;
           const rawObj = rawAlert as unknown as Record<string, unknown>;
           if (rawObj && rawObj.cleared === true) {
-            const clearedCode = typeof rawObj.cleared_code === 'string' ? rawObj.cleared_code : '';
-            setActiveAlert((prev) =>
-              !prev || !clearedCode || prev.code === clearedCode ? null : prev,
-            );
-            setResumeRejectedMessage(null);
+            setActiveAlert((prev) => {
+              const { nextAlert, didClear } = resolveAlertAfterClearEvent(prev, rawObj);
+              if (didClear) {
+                setResumeRejectedMessage(null);
+              }
+              return nextAlert;
+            });
             return;
           }
           const normalized = normalizeHealthAlert(rawAlert);
@@ -905,7 +908,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
-  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.5';
+  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.6';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 

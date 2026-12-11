@@ -40,10 +40,29 @@ pub fn evaluate_health_alert(params: &Value) -> HealthAlertAction {
     {
         let code = params
             .get("cleared_code")
-            .or_else(|| params.get("code"))
             .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                params
+                    .get("cleared_codes")
+                    .and_then(|v| v.as_array())
+                    .and_then(|arr| {
+                        arr.iter()
+                            .filter_map(|it| it.as_str())
+                            .map(|s| s.trim())
+                            .find(|s| !s.is_empty())
+                    })
+            })
+            .or_else(|| {
+                params
+                    .get("code")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default()
+            .to_string();
         return HealthAlertAction {
             severity: "info".to_string(),
             code,
@@ -396,6 +415,16 @@ mod tests {
         assert!(!action.play_sound);
         assert!(!action.send_toast);
         assert!(!action.auto_expand_drawer);
+
+        let plural_payload = json!({
+            "cleared": true,
+            "cleared_codes": ["window_lost", "selector_mismatch"],
+            "active_alert": null
+        });
+        let plural_action = evaluate_health_alert(&plural_payload);
+        assert_eq!(plural_action.code, "window_lost");
+        assert!(!plural_action.play_sound);
+        assert!(!plural_action.send_toast);
     }
 
     #[test]

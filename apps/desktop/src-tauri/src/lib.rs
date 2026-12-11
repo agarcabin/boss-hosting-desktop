@@ -509,12 +509,12 @@ pub fn run_exit_cleanup<R: Runtime>(app: &AppHandle<R>) {
             .spawn(move || {
                 let _ = sidecar_clone.call_rpc_with_timeout(
                     "system.prepare_exit",
-                    json!({ "timeout_seconds": 2.0 }),
-                    Duration::from_secs(4),
+                    json!({ "timeout_seconds": 1.8 }),
+                    Duration::from_secs(9),
                 );
                 let _ = done_tx.send(());
             });
-        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        let _ = done_rx.recv_timeout(Duration::from_secs(10));
     }
 
     // Step 3: Gracefully terminate the Sidecar pipe & child process.

@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import type { ActiveAlert, RunStatusResult } from '../types/ipc';
 import { ipc, normalizeHealthAlert, normalizeRunStatus } from '../lib/ipc';
+import { resolveAlertAfterClearEvent } from '../lib/alertProtocol';
 
 const INITIAL_HUD_RUN: RunStatusResult = {
   phase: 'idle',
@@ -71,7 +72,7 @@ export function HudBarApp(): React.JSX.Element {
           if (!active) return;
           const obj = raw as unknown as Record<string, unknown>;
           if (obj && obj.cleared === true) {
-            setActiveAlert(null);
+            setActiveAlert((prev) => resolveAlertAfterClearEvent(prev, obj).nextAlert);
             return;
           }
           setActiveAlert(normalizeHealthAlert(raw));

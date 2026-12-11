@@ -45,6 +45,7 @@ if _REPLY_BACKEND not in sys.path:
 from adapters.boss_electron import (  # noqa: E402
     BossElectronAdapter,
     is_closed_job_title,
+    match_recommend_job_title as BossElectronAdapter_match_job,
     yesterday_china_iso,
 )
 import anomaly_monitor as anomaly_mod  # noqa: E402
@@ -401,15 +402,19 @@ class SidecarServer:
             loop = self._active_loop
             thread = self._loop_thread
 
-        # Step 1: Stop active reply controller, greeting loop, and anomaly monitor cleanly
+        # Step 1: Stop active reply controller, greeting loop, and anomaly monitor with tight join budgets
+        # so moving BOSS back to primary & closing virtual display always have ample time before RPC timeout.
+        join_budget = min(1.8, max(0.3, float(timeout_seconds))) if timeout_seconds is not None else 1.8
+        reply_join_s = min(0.6, max(0.15, join_budget * 0.35))
+        loop_join_s = min(1.1, max(0.2, join_budget * 0.65))
         with contextlib.suppress(Exception):
-            self.auto_reply_controller.stop_standalone(join_timeout=1.5)
+            self.auto_reply_controller.stop_standalone(join_timeout=reply_join_s)
         if run_id and (loop is not None or (thread is not None and thread.is_alive())):
             try:
                 self._stop_active_loop(
                     str(run_id),
                     reason="sidecar_shutdown",
-                    timeout_seconds=timeout_seconds or min(2.5, self._loop_stop_timeout_seconds),
+                    timeout_seconds=loop_join_s,
                 )
             except Exception:
                 if loop is not None and hasattr(loop, "request_stop"):
@@ -418,38 +423,77 @@ class SidecarServer:
                     except Exception:
                         pass
                 if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-                    thread.join(timeout=timeout_seconds or min(2.5, self._loop_stop_timeout_seconds))
-        self.stop_anomaly_monitor()
+                    thread.join(timeout=loop_join_s)
+        self.anomaly_monitor.stop()
+        self.stop_retry_flush_worker(timeout_seconds=0.3)
 
-        # Step 2: Ensure BOSS window is safely back on primary monitor BEFORE turning off virtual display
+        # Step 2: Ensure BOSS window is CONFIRMED back on primary monitor BEFORE turning off virtual display
         boss_returned = False
+        needs_primary = False
         boss_move_detail: dict[str, Any] = {}
         try:
             boss_state = self.boss.detect_state(ax_timeout_s=0.15)
             win = boss_state.get("window")
-            needs_primary = False
+            boss_state_name = str(boss_state.get("state") or "")
             if isinstance(win, dict) and win.get("hwnd"):
-                if win.get("is_on_primary_monitor") is False:
+                if win.get("is_on_primary_monitor") is False or self._display_side == "secondary":
                     needs_primary = True
-                elif self._display_side == "secondary":
-                    needs_primary = True
-            elif self._display_side == "secondary":
+            elif self._display_side == "secondary" and boss_state_name != "not_running":
                 needs_primary = True
 
             if needs_primary:
                 if hasattr(self.boss, "switch_display"):
-                    boss_move_detail = dict(self.boss.switch_display(target="primary"))
-                    boss_returned = bool(boss_move_detail.get("ok"))
+                    with contextlib.suppress(Exception):
+                        boss_move_detail = dict(self.boss.switch_display(target="primary") or {})
+                        boss_returned = bool(boss_move_detail.get("ok"))
                 if not boss_returned:
                     if self._boss_recaller is not None:
-                        boss_move_detail = dict(self._boss_recaller())
+                        boss_move_detail = dict(self._boss_recaller() or {})
                     else:
-                        boss_move_detail = dict(self.boss.recall_to_primary())
+                        boss_move_detail = dict(self.boss.recall_to_primary() or {})
                     boss_returned = bool(boss_move_detail.get("ok"))
+                if boss_returned:
+                    # Re-verify live window coordinates confirm BOSS is no longer on secondary monitor
+                    with contextlib.suppress(Exception):
+                        verify_state = self.boss.detect_state(ax_timeout_s=0.15)
+                        v_win = verify_state.get("window")
+                        if isinstance(v_win, dict) and v_win.get("hwnd") and v_win.get("is_on_primary_monitor") is False:
+                            boss_returned = False
+                            boss_move_detail["verify_failed"] = "window_still_on_secondary_monitor"
                 if boss_returned:
                     self._display_side = "primary"
         except Exception as exc:
+            needs_primary = True
+            boss_returned = False
             boss_move_detail = {"ok": False, "error": str(exc)}
+
+        # Hard safety gate: NEVER close virtual secondary display if BOSS failed to return to primary!
+        if needs_primary and not boss_returned:
+            with self._lock:
+                self._exit_cleaned_up = False
+            vdd_skipped = {
+                "ok": False,
+                "action": "aborted_boss_still_on_secondary",
+                "reason": "boss_return_to_primary_unconfirmed",
+                "virtual_display_closed": False,
+                "physical_monitors_untouched": True,
+            }
+            self.log(
+                "warning",
+                "display",
+                f"prepare_exit_aborted_vdd_close reason=boss_return_to_primary_unconfirmed detail={boss_move_detail}",
+            )
+            return {
+                "ok": False,
+                "reason": "boss_return_to_primary_unconfirmed",
+                "already_cleaned": False,
+                "needs_primary": True,
+                "boss_returned_to_primary": False,
+                "boss_move": boss_move_detail,
+                "virtual_display": vdd_skipped,
+                "virtual_display_closed": False,
+                "physical_monitors_untouched": True,
+            }
 
         # Step 3: Close ONLY the virtual secondary display (safe no-op if not active; never touches physical)
         vdd_close_res: dict[str, Any] = {
@@ -474,8 +518,9 @@ class SidecarServer:
             }
 
         return {
-            "ok": True,
+            "ok": bool(vdd_close_res.get("ok", True)),
             "already_cleaned": False,
+            "needs_primary": needs_primary,
             "boss_returned_to_primary": boss_returned,
             "boss_move": boss_move_detail,
             "virtual_display": vdd_close_res,
@@ -488,11 +533,25 @@ class SidecarServer:
         self.prepare_exit_cleanup(timeout_seconds=timeout_seconds)
 
     def _on_anomaly_cleared(self, payload: dict[str, Any]) -> None:
-        self.emit_event("event.health_alert", payload)
+        enriched = dict(payload or {})
+        codes: list[str] = []
+        raw_single = str(enriched.get("cleared_code") or enriched.get("code") or "").strip()
+        if raw_single:
+            codes.append(raw_single)
+        for item in enriched.get("cleared_codes") or []:
+            s = str(item or "").strip()
+            if s and s not in codes:
+                codes.append(s)
+        if not codes:
+            return
+        enriched["cleared"] = True
+        enriched["cleared_code"] = codes[0]
+        enriched["cleared_codes"] = codes
+        self.emit_event("event.health_alert", enriched)
         self.log(
             "info",
             "anomaly_monitor",
-            f"anomaly_cleared code={payload.get('cleared_code') or payload.get('code') or ''}",
+            f"anomaly_cleared code={','.join(codes)}",
         )
 
     def _on_anomaly_freeze(self, alert: dict[str, Any], run_id: str | None) -> None:
@@ -2533,13 +2592,21 @@ class SidecarServer:
                 kwargs["platform_reporter"] = reporter
         try:
             sig_ar = inspect.signature(factory)
-            accepts_auto_reply = "auto_reply_handler" in sig_ar.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_ar.parameters.values()
-            )
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_ar.parameters.values())
+            accepts_auto_reply = "auto_reply_handler" in sig_ar.parameters or has_var_kw
+            accepts_ui_lock = "ui_lock" in sig_ar.parameters or has_var_kw
         except (TypeError, ValueError):
             accepts_auto_reply = factory is electron_greeting_loop.ElectronGreetingLoop
+            accepts_ui_lock = factory is electron_greeting_loop.ElectronGreetingLoop
         if accepts_auto_reply:
-            kwargs["auto_reply_handler"] = lambda trig: self.auto_reply_controller.process_unread_round(trigger=trig)
+            kwargs["auto_reply_handler"] = (
+                lambda trig, cancel_check_fn=None: self.auto_reply_controller.process_unread_round(
+                    trigger=trig,
+                    cancel_check_fn=cancel_check_fn,
+                )
+            )
+        if accepts_ui_lock:
+            kwargs["ui_lock"] = self._boss_ui_lock
         return factory(**kwargs)
 
     def _start_loop_thread(
@@ -2843,36 +2910,14 @@ class SidecarServer:
         clear_anomalies = bool(params.get("clear_anomalies", start_mode == "force_current_resume"))
         replace_paused = bool(params.get("replace_paused", start_mode == "force_current_resume"))
 
-        # When force-starting from current resume, cleanly stop any stale paused/frozen run first
-        if replace_paused:
-            stale_run_id: str | None = None
-            with self._lock:
-                cand_run_id = self._active_run_id
-            if cand_run_id:
-                should_stop_stale = False
-                try:
-                    with contextlib.closing(self._open_ledger()) as db:
-                        st = ledger.control_state(db, str(cand_run_id))
-                        if st in ("paused", "login_required", "stopped"):
-                            should_stop_stale = True
-                except Exception:
-                    should_stop_stale = not self.has_active_loop()
-                if should_stop_stale:
-                    stale_run_id = str(cand_run_id)
-            if stale_run_id:
-                self.log("info", "run", f"force_start_stopping_paused_run old_run_id={stale_run_id}")
-                self._stop_active_loop(stale_run_id, reason="replaced_by_force_current_resume")
-
+        # Step 1 (Read-only safety precheck FIRST): verify no live CAPTCHA / login-expiry exists BEFORE
+        # stopping or replacing any existing paused run!
         cleared_anomalies: list[str] = []
         if clear_anomalies:
             clear_res = electron_auto_reply.clear_stale_anomalies_safely(
                 self.anomaly_monitor,
                 run_id=self._active_run_id,
             )
-            cleared_anomalies = list(clear_res.get("cleared_codes") or [])
-            if cleared_anomalies:
-                self.log("info", "anomaly_monitor", f"cleared_stale_anomalies codes={cleared_anomalies}")
-                self.emit_event("event.health_alert", {"cleared": True, "cleared_codes": cleared_anomalies})
             if not clear_res.get("ok"):
                 alert = clear_res.get("active_alert") or {}
                 code = str(alert.get("code") or "anomaly_active")
@@ -2882,7 +2927,19 @@ class SidecarServer:
                     f"anomaly_still_active:{code}",
                     {"active_alert": alert, "reason": "anomaly_still_active"},
                 )
+            cleared_anomalies = [str(c).strip() for c in (clear_res.get("cleared_codes") or []) if str(c).strip()]
+            if cleared_anomalies:
+                self.log("info", "anomaly_monitor", f"cleared_stale_anomalies codes={cleared_anomalies}")
+                self.emit_event(
+                    "event.health_alert",
+                    {
+                        "cleared": True,
+                        "cleared_code": cleared_anomalies[0],
+                        "cleared_codes": cleared_anomalies,
+                    },
+                )
 
+        # Step 2: Resolve job target & verify BOSS Recommend current job alignment BEFORE killing any paused run
         ref = params.get("job_id") or params.get("profile")
         if not ref and start_mode == "force_current_resume":
             ref = self._active_job_id
@@ -2908,6 +2965,139 @@ class SidecarServer:
         )
         if not ref_str and not use_cloud_mapping:
             raise ValueError("job_id_or_profile_required")
+
+        boss_published_title = str(params.get("boss_published_title") or "").strip()
+        aligned_boss_job: str | None = None
+        if use_cloud_mapping and not boss_published_title:
+            active_map = self.platform_client.active_mapping or {}
+            if active_map and (cloud_ref_job_id is None or active_map.get("job_id") == cloud_ref_job_id):
+                boss_published_title = str(active_map.get("boss_published_title") or "").strip()
+            if not boss_published_title and cloud_ref_job_id is not None:
+                for m_item in self.platform_client.daily_mappings_list():
+                    if isinstance(m_item, dict) and m_item.get("job_id") == cloud_ref_job_id:
+                        boss_published_title = str(m_item.get("boss_published_title") or "").strip()
+                        if boss_published_title:
+                            break
+
+        if start_mode == "force_current_resume":
+            read_rec_job_fn = getattr(self.boss, "read_current_recommend_job_title", None)
+            live_boss_job = read_rec_job_fn().strip() if callable(read_rec_job_fn) else ""
+            if live_boss_job:
+                allow_auto_align = bool(params.get("allow_auto_align_mapping", True))
+                if use_cloud_mapping:
+                    active_map = self.platform_client.active_mapping or {}
+                    expected_title = boss_published_title
+                    if not expected_title:
+                        if active_map and (cloud_ref_job_id is None or active_map.get("job_id") == cloud_ref_job_id):
+                            expected_title = str(active_map.get("job_title") or "").strip()
+                    if not expected_title or BossElectronAdapter_match_job(expected_title, live_boss_job) <= 0:
+                        matched_map: dict[str, Any] | None = None
+                        best_sc = 0
+                        if allow_auto_align:
+                            all_maps = list(self.platform_client.daily_mappings_list() or [])
+                            if active_map and all(
+                                m.get("job_id") != active_map.get("job_id") for m in all_maps if isinstance(m, dict)
+                            ):
+                                all_maps.insert(0, active_map)
+                            for m_cand in all_maps:
+                                if not isinstance(m_cand, dict) or m_cand.get("job_id") is None:
+                                    continue
+                                cand_bt = str(m_cand.get("boss_published_title") or m_cand.get("job_title") or "").strip()
+                                sc = BossElectronAdapter_match_job(cand_bt, live_boss_job)
+                                if sc > best_sc:
+                                    best_sc = sc
+                                    matched_map = m_cand
+                        if matched_map is not None:
+                            cloud_ref_job_id = int(matched_map["job_id"])
+                            ref = f"cloud:{cloud_ref_job_id}"
+                            ref_str = str(ref)
+                            boss_published_title = str(
+                                matched_map.get("boss_published_title") or matched_map.get("job_title") or live_boss_job
+                            ).strip()
+                            aligned_boss_job = boss_published_title
+                            self.log(
+                                "info",
+                                "run",
+                                f"force_start_auto_aligned_mapping live_boss_job={live_boss_job!r} cloud_job_id={cloud_ref_job_id}",
+                            )
+                        else:
+                            msg = (
+                                f"BOSS 推荐页当前选中岗位「{live_boss_job}」与已绑定托管岗位"
+                                f"「{expected_title or '当前映射'}」不一致，且未找到匹配的已绑定云端映射；"
+                                "请先在映射面板绑定或切换对应岗位后再启动，避免错用词库"
+                            )
+                            self.log("warning", "run", f"force_start_job_mismatch live={live_boss_job!r} expected={expected_title!r}")
+                            raise protocol.ProtocolError(
+                                protocol.FAILED_PRECONDITION,
+                                "recommend_job_mapping_mismatch",
+                                {
+                                    "boss_current_job": live_boss_job,
+                                    "mapped_job": expected_title,
+                                    "message": msg,
+                                },
+                            )
+                else:
+                    local_preview = self.provider.get_job(str(ref))
+                    expected_local = str(
+                        boss_published_title
+                        or local_preview.get("position")
+                        or local_preview.get("display_name")
+                        or ""
+                    ).strip()
+                    if expected_local and BossElectronAdapter_match_job(expected_local, live_boss_job) <= 0:
+                        matched_local: dict[str, Any] | None = None
+                        if allow_auto_align and not params.get("profile"):
+                            best_local_sc = 0
+                            with contextlib.suppress(Exception):
+                                for lj in self.provider.list_jobs() or []:
+                                    if not isinstance(lj, dict):
+                                        continue
+                                    lj_title = str(lj.get("position") or lj.get("display_name") or "").strip()
+                                    sc = BossElectronAdapter_match_job(lj_title, live_boss_job)
+                                    if sc > best_local_sc:
+                                        best_local_sc = sc
+                                        matched_local = lj
+                        if matched_local is not None:
+                            ref = matched_local.get("project_id") or matched_local.get("job_id") or ref
+                            ref_str = str(ref)
+                            boss_published_title = str(
+                                matched_local.get("position") or matched_local.get("display_name") or live_boss_job
+                            ).strip()
+                            aligned_boss_job = boss_published_title
+                        else:
+                            msg = (
+                                f"BOSS 推荐页当前选中岗位「{live_boss_job}」与当前所选岗位「{expected_local}」不一致，"
+                                "请先对齐岗位后再从当前简历启动，避免串岗错用词库"
+                            )
+                            raise protocol.ProtocolError(
+                                protocol.FAILED_PRECONDITION,
+                                "recommend_job_mapping_mismatch",
+                                {
+                                    "boss_current_job": live_boss_job,
+                                    "mapped_job": expected_local,
+                                    "message": msg,
+                                },
+                            )
+
+        # Step 3: Prechecks passed! Now safely stop any stale paused/frozen run if replace_paused=True
+        if replace_paused:
+            stale_run_id: str | None = None
+            with self._lock:
+                cand_run_id = self._active_run_id
+            if cand_run_id:
+                should_stop_stale = False
+                try:
+                    with contextlib.closing(self._open_ledger()) as db:
+                        st = ledger.control_state(db, str(cand_run_id))
+                        if st in ("paused", "login_required", "stopped"):
+                            should_stop_stale = True
+                except Exception:
+                    should_stop_stale = not self.has_active_loop()
+                if should_stop_stale:
+                    stale_run_id = str(cand_run_id)
+            if stale_run_id:
+                self.log("info", "run", f"force_start_stopping_paused_run old_run_id={stale_run_id}")
+                self._stop_active_loop(stale_run_id, reason="replaced_by_force_current_resume")
 
         with self._lock:
             if self._loop_starting or (self._loop_thread is not None and self._loop_thread.is_alive()):
@@ -3029,29 +3219,24 @@ class SidecarServer:
                 summary["start_mode"] = start_mode
                 if cleared_anomalies:
                     summary["cleared_anomalies"] = cleared_anomalies
+                if aligned_boss_job:
+                    summary["aligned_boss_job"] = aligned_boss_job
 
             self.emit_event("event.run_state", summary)
             self.log("info", "run", f"run_started run_id={run_id} start_mode={start_mode}")
 
             if self._should_run_loop:
-                boss_published_title = str(params.get("boss_published_title") or "").strip()
-                if not boss_published_title and use_cloud_mapping:
-                    active_map = self.platform_client.active_mapping or {}
-                    if active_map and (
-                        cloud_ref_job_id is None or active_map.get("job_id") == cloud_ref_job_id
-                    ):
-                        boss_published_title = str(active_map.get("boss_published_title") or "").strip()
-                    if not boss_published_title and cloud_ref_job_id is not None:
-                        for m_item in self.platform_client.daily_mappings_list():
-                            if isinstance(m_item, dict) and m_item.get("job_id") == cloud_ref_job_id:
-                                boss_published_title = str(m_item.get("boss_published_title") or "").strip()
-                                if boss_published_title:
-                                    break
                 auto_reply_enabled = self._default_auto_reply_enabled(params)
-                if auto_reply_enabled:
-                    # Transition smoothly from standalone reply polling into greeting-interleaved combined reply
-                    with contextlib.suppress(Exception):
-                        self.auto_reply_controller.stop_standalone(join_timeout=1.0)
+                # Always coordinate exclusive BOSS UI ownership: stop any standalone auto-reply worker
+                # BEFORE starting greeting loop, REGARDLESS of whether combined auto_reply_enabled is True or False!
+                with contextlib.suppress(Exception):
+                    self.auto_reply_controller.stop_standalone(join_timeout=2.0)
+                if self.auto_reply_controller.is_standalone_active_or_stopping():
+                    raise protocol.ProtocolError(
+                        protocol.CONFLICT,
+                        "auto_reply_worker_still_stopping",
+                        {"message": "独立自动回复线程正在安全退出中，请稍候再启动自动打招呼"},
+                    )
                 loop_config = electron_greeting_loop.LoopConfig(
                     profile_path=Path(job["profile"]),
                     target=target,
@@ -3549,6 +3734,15 @@ class SidecarServer:
             st = self.auto_reply_controller.status(combined_active=True)
             st["message"] = "当前自动打招呼托管正在联动执行自动回复"
             return st
+        if self.has_active_loop():
+            raise protocol.ProtocolError(
+                protocol.CONFLICT,
+                "greeting_run_active_ui_busy",
+                {
+                    "active_run_id": self._active_run_id,
+                    "message": "当前正在运行自动打招呼托管，为防止双线程争抢 BOSS 窗口，请先停止打招呼或启用联动自动回复",
+                },
+            )
         return self.auto_reply_controller.start_standalone()
 
     def _rpc_reply_pause(self, _params: dict[str, Any]) -> dict[str, Any]:
@@ -3556,6 +3750,19 @@ class SidecarServer:
 
     def _rpc_reply_resume(self, params: dict[str, Any]) -> dict[str, Any]:
         self._assert_not_guest_for_reply()
+        if self._is_combined_reply_active():
+            st = self.auto_reply_controller.status(combined_active=True)
+            st["message"] = "当前自动打招呼托管正在联动执行自动回复"
+            return st
+        if self.has_active_loop():
+            raise protocol.ProtocolError(
+                protocol.CONFLICT,
+                "greeting_run_active_ui_busy",
+                {
+                    "active_run_id": self._active_run_id,
+                    "message": "当前正在运行自动打招呼托管，为防止双线程争抢 BOSS 窗口，请先停止打招呼或启用联动自动回复",
+                },
+            )
         gate = self.anomaly_monitor.check_before_resume(
             run_id=self._active_run_id,
             check_screenshot=bool(params.get("check_screenshot", False)),
@@ -3580,8 +3787,16 @@ class SidecarServer:
             preview_only=preview_only,
             active_run_id=self._active_run_id,
         )
-        if res.get("cleared_anomalies"):
-            self.emit_event("event.health_alert", {"cleared": True, "cleared_codes": res["cleared_anomalies"]})
+        cleared_list = [str(c).strip() for c in (res.get("cleared_anomalies") or []) if str(c).strip()]
+        if cleared_list and not res.get("active_alert"):
+            self.emit_event(
+                "event.health_alert",
+                {
+                    "cleared": True,
+                    "cleared_code": cleared_list[0],
+                    "cleared_codes": cleared_list,
+                },
+            )
         return res
 
     def _open_reply_preferences(self):

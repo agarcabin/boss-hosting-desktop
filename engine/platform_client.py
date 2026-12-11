@@ -534,6 +534,51 @@ def _sanitize_retry_value(value: Any, *, depth: int = 0) -> Any:
     return _scrub_retry_text(repr(value), max_length=1000)
 
 
+def _contains_omitted_binary(value: Any, *, depth: int = 0) -> bool:
+    if depth > 8:
+        return False
+    if isinstance(value, dict):
+        if value.get("binary_omitted") is True:
+            return True
+        return any(_contains_omitted_binary(v, depth=depth + 1) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_omitted_binary(it, depth=depth + 1) for it in value)
+    return False
+
+
+def _mask_fallback_name(raw_name: str) -> str:
+    s = str(raw_name or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 1:
+        return "*"
+    return s[0] + ("*" * min(6, len(s) - 1))
+
+
+def _redact_retry_pii_fallback(value: Any, *, key_hint: str = "", depth: int = 0) -> Any:
+    """PII-minimizing fallback used ONLY on non-Windows environments where Win32 DPAPI is unavailable."""
+    if depth > 8:
+        return "[MAX_DEPTH]"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        import llm_client as _llm_mod
+
+        redacted = _llm_mod.redact_pii(_scrub_retry_text(value, max_length=16000))
+        if key_hint in ("candidate_name", "name"):
+            return _mask_fallback_name(redacted)
+        return redacted
+    if isinstance(value, (list, tuple)):
+        return [_redact_retry_pii_fallback(it, key_hint=key_hint, depth=depth + 1) for it in value]
+    if isinstance(value, dict):
+        return {
+            str(k): _redact_retry_pii_fallback(v, key_hint=str(k).strip().lower(), depth=depth + 1)
+            for k, v in value.items()
+            if not _is_sensitive_retry_key(str(k))
+        }
+    return _scrub_retry_text(repr(value), max_length=1000)
+
+
 def _normalize_knowledge_track(source: Any) -> str:
     if not isinstance(source, dict):
         return "unknown"
@@ -675,6 +720,17 @@ class PlatformClient:
                 cipher=cipher,
                 in_memory=in_memory,
             )
+
+        if cipher is not None:
+            self._retry_cipher: secrets_dpapi.SecretCipher | None = cipher
+        elif secrets_store is not None and not secrets_store.in_memory:
+            self._retry_cipher = secrets_store.cipher
+        elif os.name == "nt":
+            self._retry_cipher = secrets_dpapi.WindowsDpapiCipher(
+                description="BossHostingDesktop RetryQueue"
+            )
+        else:
+            self._retry_cipher = None
 
         if retry_queue_path is not None:
             self._retry_queue_path: Path | None = Path(retry_queue_path)
@@ -2918,22 +2974,59 @@ class PlatformClient:
             if not isinstance(disk_payload, dict):
                 disk_payload = {}
 
-        return {
+        has_omitted_binary = _contains_omitted_binary(disk_payload)
+        entry: dict[str, Any] = {
             "kind": kind,
-            "payload": disk_payload,
             "attempts": max(0, int(task.attempts)),
             "created_at": float(task.created_at),
             "next_retry_at": float(task.next_retry_at),
             "last_error": _scrub_retry_text(task.last_error, max_length=300),
         }
+        if has_omitted_binary:
+            entry["binary_omitted"] = True
 
-    @staticmethod
-    def _deserialize_retry_task_from_disk(raw: Any) -> _RetryTask | None:
+        # Encrypt retry payload (including chat_ingest / unanswered_question candidate PII & messages) via DPAPI
+        encrypted_b64: str | None = None
+        if self._retry_cipher is not None:
+            try:
+                raw_json = json.dumps(disk_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                ct = self._retry_cipher.protect(raw_json)
+                encrypted_b64 = base64.b64encode(ct).decode("ascii")
+            except Exception:
+                encrypted_b64 = None
+
+        if encrypted_b64 is not None:
+            entry["scheme"] = "dpapi-current-user"
+            entry["payload_dpapi"] = encrypted_b64
+        else:
+            # Safe non-Windows fallback: never persist unredacted candidate chat PII in plaintext
+            entry["scheme"] = "redacted-fallback"
+            fallback_payload = _redact_retry_pii_fallback(disk_payload)
+            entry["payload"] = fallback_payload if isinstance(fallback_payload, dict) else {}
+
+        return entry
+
+    def _deserialize_retry_task_from_disk(self, raw: Any) -> _RetryTask | None:
         if not isinstance(raw, dict):
             return None
         kind = str(raw.get("kind") or "").strip()
-        payload = raw.get("payload")
-        if not kind or not isinstance(payload, dict):
+        if not kind:
+            return None
+
+        payload: Any = None
+        enc_b64 = raw.get("payload_dpapi")
+        if isinstance(enc_b64, str) and enc_b64:
+            if self._retry_cipher is None:
+                return None
+            try:
+                plaintext = self._retry_cipher.unprotect(base64.b64decode(enc_b64))
+                payload = json.loads(plaintext.decode("utf-8"))
+            except Exception:
+                return None
+        else:
+            payload = raw.get("payload")
+
+        if not isinstance(payload, dict):
             return None
         restored_payload = dict(payload)
         if kind == "candidate_asset" and isinstance(restored_payload.get("image_bytes_b64"), str):
@@ -2978,7 +3071,7 @@ class PlatformClient:
             serialized = [self._serialize_retry_task_for_disk(t) for t in tasks_snapshot]
 
             def _encode(entries: list[dict[str, Any]]) -> bytes:
-                wrapper = {"version": 1, "items": entries}
+                wrapper = {"version": 2, "items": entries}
                 return (json.dumps(wrapper, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
             encoded = _encode(serialized)

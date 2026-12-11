@@ -101,38 +101,58 @@ def clear_stale_anomalies_safely(
     *,
     run_id: str | None = None,
 ) -> dict[str, Any]:
-    """Clear stale non-CAPTCHA latches while strictly enforcing live CAPTCHA / login-expiry freeze."""
-    latched = anomaly_monitor.active_alert_dict()
-    cleared_codes: list[str] = []
-    if latched is not None:
-        code = str(latched.get("code") or "")
-        if code in STALE_CLEARABLE_ANOMALY_CODES:
-            anomaly_monitor.acknowledge(code=code)
-            cleared_codes.append(code)
+    """Read-only precheck live BOSS state first, then clear stale non-CAPTCHA latches if safe."""
+    latched_before = anomaly_monitor.active_alert_dict()
+    prev_code = str(latched_before.get("code") or "").strip() if isinstance(latched_before, dict) else ""
 
-    # Re-inspect live BOSS state (read-only) — NEVER bypass human_verification_required or login_expired!
-    res = anomaly_monitor.clear_if_resolved(
-        run_id=run_id,
+    # Step 1: Read-only live inspection FIRST so live CAPTCHA / login-expiry / missing window
+    # blocks immediately without prematurely emitting any cleared events or killing paused runs.
+    insp = anomaly_monitor.inspect_once(
         check_screenshot=False,
         check_selectors=False,
+        run_id=run_id,
     )
-    active_after = res.get("active_alert")
-    if active_after is None:
-        insp = anomaly_monitor.inspect_once(
-            check_screenshot=False,
-            check_selectors=False,
-            run_id=run_id,
-        )
-        if insp.anomaly_detected and insp.alert is not None:
-            active_after = insp.alert.to_dict()
+    if insp.anomaly_detected and insp.alert is not None:
+        live_alert = insp.alert.to_dict()
+        live_code = str(live_alert.get("code") or "")
+        if (
+            live_code not in STALE_CLEARABLE_ANOMALY_CODES
+            or live_code == anomaly_mod.AnomalyCode.WINDOW_LOST.value
+        ):
+            return {
+                "ok": False,
+                "cleared_codes": [],
+                "cleared_code": None,
+                "active_alert": live_alert,
+            }
 
-    blocked = active_after is not None and str(active_after.get("code") or "") not in STALE_CLEARABLE_ANOMALY_CODES
-    if active_after is not None and str(active_after.get("code") or "") == anomaly_mod.AnomalyCode.WINDOW_LOST.value:
-        # Window is still genuinely missing right now
-        blocked = True
+    # Step 2: Live state is clear of critical anomalies; record any auto-cleared code or clear stale latches
+    cleared_codes: list[str] = []
+    latched = anomaly_monitor.active_alert_dict()
+    if prev_code and latched is None:
+        cleared_codes.append(prev_code)
+    if latched is not None:
+        code = str(latched.get("code") or "").strip()
+        if code in STALE_CLEARABLE_ANOMALY_CODES:
+            anomaly_monitor.acknowledge(code=code)
+            if code not in cleared_codes:
+                cleared_codes.append(code)
+        else:
+            res = anomaly_monitor.clear_if_resolved(
+                run_id=run_id,
+                check_screenshot=False,
+                check_selectors=False,
+            )
+            c_code = str(res.get("cleared_code") or "").strip()
+            if res.get("cleared") and c_code and c_code not in cleared_codes:
+                cleared_codes.append(c_code)
+
+    active_after = anomaly_monitor.active_alert_dict()
+    blocked = active_after is not None
     return {
         "ok": not blocked,
-        "cleared_codes": cleared_codes,
+        "cleared_codes": cleared_codes if not blocked else [],
+        "cleared_code": (cleared_codes[0] if (cleared_codes and not blocked) else None),
         "active_alert": active_after,
     }
 
@@ -177,12 +197,16 @@ class ElectronAutoReplyController:
 
         self._state_lock = threading.RLock()
         self._standalone_state: str = "idle"  # "idle" | "running" | "paused"
-        self._stop_event = threading.Event()
+        self._run_cancel_event: threading.Event | None = None
         self._pause_event = threading.Event()
         self._wake_event = threading.Event()
         self._thread: threading.Thread | None = None
 
         self._replied_fingerprints: set[str] = set()
+        self._unconfirmed_turns: dict[str, dict[str, Any]] = {}
+        self._pending_retry_conversations: dict[str, dict[str, Any]] = {}
+        self._pending_retry_ttl_s: float = 600.0
+        self._pending_retry_max_attempts: int = 3
         self._stats: dict[str, int] = {
             "scanned_rounds": 0,
             "unread_detected": 0,
@@ -327,7 +351,7 @@ class ElectronAutoReplyController:
                     best_score = score
                     best_map = m
 
-        if best_map is None and (allow_active_fallback or not clean_title):
+        if best_map is None and allow_active_fallback:
             if active_map and active_map.get("job_id") is not None:
                 best_map = active_map
             elif candidates:
@@ -347,7 +371,7 @@ class ElectronAutoReplyController:
                 "mapped_boss_title": m_title,
             }
 
-        # Check local preferences fallback
+        # Check local preferences fallback (strictly requires non-empty clean_title match)
         if clean_title and local_lookup:
             for rec in local_lookup:
                 bt = str(rec.get("boss_title") or "").strip()
@@ -356,14 +380,15 @@ class ElectronAutoReplyController:
                     jid = int(gp.split(":", 1)[1]) if gp.startswith("cloud:") and gp.split(":", 1)[1].isdigit() else None
                     cid_raw = str(rec.get("cloud_company") or "")
                     cid = int(cid_raw) if cid_raw.isdigit() else None
-                    return {
-                        "mapped": True,
-                        "reply_enabled": True if allow_active_fallback else bool(rec.get("enabled", True)),
-                        "company_id": cid,
-                        "job_id": jid,
-                        "job_title": clean_title,
-                        "mapped_boss_title": bt,
-                    }
+                    if jid is not None:
+                        return {
+                            "mapped": True,
+                            "reply_enabled": True if allow_active_fallback else bool(rec.get("enabled", True)),
+                            "company_id": cid,
+                            "job_id": jid,
+                            "job_title": clean_title,
+                            "mapped_boss_title": bt,
+                        }
 
         if allow_active_fallback:
             return {
@@ -378,6 +403,7 @@ class ElectronAutoReplyController:
         return {
             "mapped": False,
             "reply_enabled": False,
+            "unmapped_reason": "missing_job_title" if not clean_title else "job_not_mapped",
             "company_id": None,
             "job_id": None,
             "job_title": clean_title,
@@ -491,6 +517,64 @@ class ElectronAutoReplyController:
 
     # ------------------------------------------------------------------ Core Dialog Execution
 
+    def _prune_pending_retry_conversations(self) -> None:
+        now_m = self._monotonic()
+        with self._state_lock:
+            expired = [
+                cid
+                for cid, meta in self._pending_retry_conversations.items()
+                if (now_m - float(meta.get("updated_at") or 0.0)) > self._pending_retry_ttl_s
+            ]
+            for cid in expired:
+                self._pending_retry_conversations.pop(cid, None)
+
+    def _record_pending_retry_conversation(
+        self,
+        conversation_id: str,
+        *,
+        candidate_name: str,
+        job_title: str,
+        question_summary: str,
+        reason: str,
+    ) -> None:
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return
+        alias = mask_candidate_alias(candidate_name)
+        escalate_handoff = False
+        with self._state_lock:
+            prev = self._pending_retry_conversations.get(cid)
+            attempts = int((prev or {}).get("attempts") or 0) + 1
+            if attempts >= self._pending_retry_max_attempts:
+                self._pending_retry_conversations.pop(cid, None)
+                self._stats["handoffs"] += 1
+                escalate_handoff = True
+            else:
+                self._pending_retry_conversations[cid] = {
+                    "conversation_id": cid,
+                    "candidate_name": candidate_name,
+                    "job_title": job_title,
+                    "attempts": attempts,
+                    "last_reason": reason,
+                    "updated_at": self._monotonic(),
+                }
+        if escalate_handoff:
+            self._persist_handoff(
+                conversation_id=cid,
+                candidate_alias=alias,
+                job_title=job_title,
+                question_summary=question_summary,
+                reason=f"已读会话自动重试达到上限（{reason}），转人工跟进",
+            )
+            self._log("warning", f"会话 {alias}（{job_title}）重试已达上限，已转人工跟进：{reason}")
+
+    def _clear_pending_retry_conversation(self, conversation_id: str) -> None:
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return
+        with self._state_lock:
+            self._pending_retry_conversations.pop(cid, None)
+
     def _execute_dialog_reply(
         self,
         dialog: dict[str, Any],
@@ -498,11 +582,19 @@ class ElectronAutoReplyController:
         *,
         force: bool = False,
         preview_only: bool = False,
+        allow_active_mapping_fallback: bool = False,
+        cancel_check_fn: Callable[[], str | None] | None = None,
     ) -> dict[str, Any]:
-        candidate_name = str(dialog.get("candidate_name") or "当前候选人").strip()
+        valid_id, id_reason = be._has_valid_chat_identity(dialog)
+        candidate_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
         alias = mask_candidate_alias(candidate_name)
-        job_title = str(dialog.get("job_title") or mapping_info.get("job_title") or "当前岗位").strip()
-        conv_id = str(dialog.get("conversation_id") or be._make_chat_conversation_id(candidate_name, job_title))
+        job_title = " ".join(str(dialog.get("job_title") or "").split()).strip()
+        conv_id = str(dialog.get("conversation_id") or "").strip()
+        if not valid_id:
+            msg = f"聊天会话身份不完整（{id_reason}），为防止错发已中止自动回复"
+            self._log("warning", msg)
+            return {"ok": False, "action": "manual", "reason": id_reason, "message": msg}
+
         messages = list(dialog.get("messages") or [])
         draft = str(dialog.get("draft") or "").strip()
 
@@ -526,13 +618,32 @@ class ElectronAutoReplyController:
             }
 
         turn_fp = compute_turn_fingerprint(conv_id, messages)
-        if not force and turn_fp in self._replied_fingerprints:
-            return {
-                "ok": False,
-                "action": "skipped",
-                "reason": "already_replied_turn",
-                "message": f"会话 {alias} 当前轮次已回复过，防重跳过",
-            }
+        if not force and not preview_only:
+            if turn_fp in self._replied_fingerprints:
+                return {
+                    "ok": False,
+                    "action": "skipped",
+                    "reason": "already_replied_turn",
+                    "message": f"会话 {alias} 当前轮次已回复过，防重跳过",
+                }
+            if turn_fp in self._unconfirmed_turns:
+                return {
+                    "ok": False,
+                    "action": "skipped",
+                    "reason": "pending_receipt_verification",
+                    "message": f"会话 {alias} 上次发送回执待核对，避免盲目重复发送",
+                }
+
+        if cancel_check_fn is not None:
+            creason = cancel_check_fn()
+            if creason:
+                return {
+                    "ok": False,
+                    "action": "cancelled",
+                    "reason": f"cancelled:{creason}",
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "message": f"自动回复已取消（{creason}）",
+                }
 
         # Ensure messages is non-empty for Cloud.generate even when force=True on an empty/new dialog
         effective_messages = (
@@ -557,6 +668,9 @@ class ElectronAutoReplyController:
             "conversation_id": conv_id,
             "snapshot": snapshot,
             "force_reply": bool(force),
+            "preview_only": bool(preview_only),
+            "defer_side_effects": True,
+            "allow_active_mapping_fallback": bool(allow_active_mapping_fallback),
             "platform_job_id": mapping_info.get("job_id"),
             "platform_company_id": mapping_info.get("company_id"),
         }
@@ -566,116 +680,228 @@ class ElectronAutoReplyController:
 
         cloud_cli, cleanup = self._build_cloud_engine()
         try:
-            gen_result = dict(cloud_cli.generate(request) or {})
-            # In explicit force-current-dialog mode, never silently skip courtesy/greeting openers ("您好")
-            if force and gen_result.get("action") == "skip" and hasattr(cloud_cli, "_generate_via_platform_knowledge"):
-                if cloud_cli.use_platform_knowledge():
-                    gen_result = dict(cloud_cli._generate_via_platform_knowledge(request) or {})
-        except Exception as exc:
-            err_msg = f"云端知识库生成回复失败（{alias}）：{llm_client.redact_pii(str(exc))[:120]}"
-            self._log("error", err_msg)
-            return {"ok": False, "action": "error", "reason": f"cloud_generate_failed:{exc}", "message": err_msg}
+            try:
+                gen_result = dict(cloud_cli.generate(request) or {})
+                # In explicit force-current-dialog mode, never silently skip courtesy/greeting openers ("您好")
+                if force and gen_result.get("action") == "skip" and hasattr(cloud_cli, "_generate_via_platform_knowledge"):
+                    if cloud_cli.use_platform_knowledge():
+                        gen_result = dict(cloud_cli._generate_via_platform_knowledge(request) or {})
+            except Exception as exc:
+                err_msg = f"云端知识库生成回复失败（{alias}）：{llm_client.redact_pii(str(exc))[:120]}"
+                self._log("error", err_msg)
+                return {
+                    "ok": False,
+                    "action": "error",
+                    "reason": f"cloud_generate_failed:{exc}",
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "message": err_msg,
+                }
+
+            # Re-check cancellation token IMMEDIATELY after cloud generation returns before touching UI or cloud ingest!
+            if not preview_only and cancel_check_fn is not None:
+                creason = cancel_check_fn()
+                if creason:
+                    msg = f"自动回复已在生成返回后响应取消/暂停信号（{creason}），放弃发送"
+                    self._log("info", msg)
+                    return {
+                        "ok": False,
+                        "action": "cancelled",
+                        "reason": f"cancelled:{creason}",
+                        "candidate_alias": alias,
+                        "job_title": job_title,
+                        "question_summary": llm_client.redact_pii(question)[:160],
+                        "message": msg,
+                    }
+
+            action = str(gen_result.get("action") or "manual")
+            if action == "skip":
+                skip_reason = str(gen_result.get("reason") or "skipped_by_policy")
+                with self._state_lock:
+                    self._stats["skipped"] += 1
+                self._replied_fingerprints.add(turn_fp)
+                self._log("info", f"会话 {alias} 无需自动追发（{skip_reason}）")
+                return {"ok": True, "action": "skipped", "reason": skip_reason, "candidate_alias": alias, "job_title": job_title}
+
+            if action != "reply":
+                handoff_reason = str(gen_result.get("text") or gen_result.get("reason") or "需人工确认后回复")
+                with self._state_lock:
+                    self._stats["handoffs"] += 1
+                if not preview_only:
+                    self._replied_fingerprints.add(turn_fp)
+                    self._persist_handoff(
+                        conversation_id=conv_id,
+                        candidate_alias=alias,
+                        job_title=job_title,
+                        question_summary=question,
+                        reason=handoff_reason,
+                    )
+                self._log("warning", f"已转人工接管 {alias}（{job_title}）：{handoff_reason}")
+                return {
+                    "ok": False,
+                    "action": "manual",
+                    "reason": str(gen_result.get("reason") or "manual_handoff"),
+                    "candidate_alias": alias,
+                    "job_title": job_title,
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "reply_text": "",
+                    "message": f"已转人工处理（{alias}）：{handoff_reason}",
+                }
+
+            raw_segments = gen_result.get("segments")
+            if isinstance(raw_segments, list) and raw_segments:
+                segments = [str(s).strip() for s in raw_segments if str(s).strip()]
+            else:
+                txt = str(gen_result.get("text") or "").strip()
+                segments = [txt] if txt else []
+            if not segments:
+                return {
+                    "ok": False,
+                    "action": "error",
+                    "reason": "empty_reply_segments",
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "message": f"知识库未返回可发送的回复文本（{alias}）",
+                }
+            while len(segments) > 3:
+                if len(segments[0]) <= 16:
+                    segments = [f"{segments[0]}，{segments[1]}", *segments[2:]]
+                else:
+                    segments = [*segments[:2], " ".join(segments[2:])]
+
+            full_reply_text = " ".join(segments)
+            needs_verification = bool(gen_result.get("needs_verification", False))
+
+            if preview_only:
+                self._log("info", f"[预览] 当前对话框 {alias}（{job_title}）拟回复：{full_reply_text}")
+                return {
+                    "ok": True,
+                    "preview_only": True,
+                    "action": "preview",
+                    "candidate_alias": alias,
+                    "job_title": job_title,
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "reply_text": llm_client.redact_pii(full_reply_text),
+                    "segments": [llm_client.redact_pii(s) for s in segments],
+                    "needs_verification": needs_verification,
+                    "message": f"已生成预览回复（{alias}）：{llm_client.redact_pii(full_reply_text)[:120]}",
+                }
+
+            if cancel_check_fn is not None:
+                creason = cancel_check_fn()
+                if creason:
+                    msg = f"发送前收到取消/暂停信号（{creason}），已中止发送"
+                    self._log("info", msg)
+                    return {
+                        "ok": False,
+                        "action": "cancelled",
+                        "reason": f"cancelled:{creason}",
+                        "candidate_alias": alias,
+                        "job_title": job_title,
+                        "question_summary": llm_client.redact_pii(question)[:160],
+                        "message": msg,
+                    }
+
+            alert = self._safety_check()
+            if alert is not None:
+                msg = f"发送前检测到异常/人机验证（{alert.get('code')}），已立即安全冻结"
+                self._log("warning", msg)
+                return {
+                    "ok": False,
+                    "action": "frozen",
+                    "reason": f"anomaly:{alert.get('code')}",
+                    "active_alert": alert,
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "message": msg,
+                }
+
+            send_res = self.boss.send_chat_reply_segments(
+                segments,
+                expected_candidate_name=candidate_name,
+                expected_job_title=job_title,
+                expected_conversation_id=conv_id,
+                safety_check_fn=self._safety_check,
+                cancel_check_fn=cancel_check_fn,
+            )
+            if not send_res.get("ok"):
+                err_reason = str(send_res.get("reason") or "send_failed")
+                partial_sent = list(send_res.get("sent_texts") or [])
+                if err_reason == "send_receipt_unconfirmed" or partial_sent:
+                    with self._state_lock:
+                        self._unconfirmed_turns[turn_fp] = {
+                            "conversation_id": conv_id,
+                            "candidate_alias": alias,
+                            "job_title": job_title,
+                            "reason": err_reason,
+                            "sent_texts": partial_sent,
+                            "recorded_at": self._monotonic(),
+                        }
+                        self._stats["handoffs"] += 1
+                    self._persist_handoff(
+                        conversation_id=conv_id,
+                        candidate_alias=alias,
+                        job_title=job_title,
+                        question_summary=question,
+                        reason=f"发送回执待人工核对（{err_reason}），已锁定该轮防重避免重复发信",
+                    )
+                if send_res.get("frozen") or err_reason.startswith("anomaly:"):
+                    active_al = send_res.get("active_alert") or self.anomaly_monitor.active_alert_dict()
+                    msg = f"分段发送期间检测到异常/人机验证（{err_reason}），已立即阻断后续发送并冻结"
+                    self._log("warning", msg)
+                    return {
+                        "ok": False,
+                        "action": "frozen",
+                        "reason": err_reason,
+                        "active_alert": active_al,
+                        "sent_texts": partial_sent,
+                        "candidate_alias": alias,
+                        "job_title": job_title,
+                        "question_summary": llm_client.redact_pii(question)[:160],
+                        "message": msg,
+                    }
+                if send_res.get("cancelled") or err_reason.startswith("cancelled:"):
+                    msg = f"分段发送期间收到停止/取消信号（{err_reason}），已立即终止后续发送"
+                    self._log("info", msg)
+                    return {
+                        "ok": False,
+                        "action": "cancelled",
+                        "reason": err_reason,
+                        "sent_texts": partial_sent,
+                        "candidate_alias": alias,
+                        "job_title": job_title,
+                        "question_summary": llm_client.redact_pii(question)[:160],
+                        "message": msg,
+                    }
+                msg = f"发送回复未确认成功（{alias}）：{err_reason}"
+                self._log("warning", msg)
+                return {
+                    "ok": False,
+                    "action": "unconfirmed" if err_reason == "send_receipt_unconfirmed" else "error",
+                    "reason": err_reason,
+                    "sent_texts": partial_sent,
+                    "pending_verification": err_reason == "send_receipt_unconfirmed" or bool(partial_sent),
+                    "candidate_alias": alias,
+                    "job_title": job_title,
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "reply_text": llm_client.redact_pii(full_reply_text),
+                    "message": msg,
+                }
+
+            # Commit cloud side effects (chats/ingest(sent) & unanswered-questions) ONLY after verified send receipt!
+            if hasattr(cloud_cli, "commit_deferred_side_effects"):
+                with contextlib.suppress(Exception):
+                    cloud_cli.commit_deferred_side_effects(gen_result, sent_reply_text=full_reply_text)
+            if hasattr(cloud_cli, "flush_platform_hooks"):
+                with contextlib.suppress(Exception):
+                    cloud_cli.flush_platform_hooks(timeout=1.5)
         finally:
             if hasattr(cloud_cli, "flush_platform_hooks"):
                 with contextlib.suppress(Exception):
                     cloud_cli.flush_platform_hooks(timeout=1.5)
             cleanup()
 
-        action = str(gen_result.get("action") or "manual")
-        if action == "skip":
-            skip_reason = str(gen_result.get("reason") or "skipped_by_policy")
-            with self._state_lock:
-                self._stats["skipped"] += 1
-            self._replied_fingerprints.add(turn_fp)
-            self._log("info", f"会话 {alias} 无需自动追发（{skip_reason}）")
-            return {"ok": True, "action": "skipped", "reason": skip_reason, "candidate_alias": alias, "job_title": job_title}
-
-        if action != "reply":
-            handoff_reason = str(gen_result.get("text") or gen_result.get("reason") or "需人工确认后回复")
-            with self._state_lock:
-                self._stats["handoffs"] += 1
-            if not preview_only:
-                self._replied_fingerprints.add(turn_fp)
-                self._persist_handoff(
-                    conversation_id=conv_id,
-                    candidate_alias=alias,
-                    job_title=job_title,
-                    question_summary=question,
-                    reason=handoff_reason,
-                )
-            self._log("warning", f"已转人工接管 {alias}（{job_title}）：{handoff_reason}")
-            return {
-                "ok": False,
-                "action": "manual",
-                "reason": "manual_handoff",
-                "candidate_alias": alias,
-                "job_title": job_title,
-                "question_summary": llm_client.redact_pii(question)[:160],
-                "reply_text": "",
-                "message": f"已转人工处理（{alias}）：{handoff_reason}",
-            }
-
-        raw_segments = gen_result.get("segments")
-        if isinstance(raw_segments, list) and raw_segments:
-            segments = [str(s).strip() for s in raw_segments if str(s).strip()]
-        else:
-            txt = str(gen_result.get("text") or "").strip()
-            segments = [txt] if txt else []
-        if not segments:
-            return {
-                "ok": False,
-                "action": "error",
-                "reason": "empty_reply_segments",
-                "message": f"知识库未返回可发送的回复文本（{alias}）",
-            }
-
-        full_reply_text = " ".join(segments)
-        needs_verification = bool(gen_result.get("needs_verification", False))
-
-        if preview_only:
-            self._log("info", f"[预览] 当前对话框 {alias}（{job_title}）拟回复：{full_reply_text}")
-            return {
-                "ok": True,
-                "preview_only": True,
-                "action": "preview",
-                "candidate_alias": alias,
-                "job_title": job_title,
-                "question_summary": llm_client.redact_pii(question)[:160],
-                "reply_text": llm_client.redact_pii(full_reply_text),
-                "segments": [llm_client.redact_pii(s) for s in segments],
-                "needs_verification": needs_verification,
-                "message": f"已生成预览回复（{alias}）：{llm_client.redact_pii(full_reply_text)[:120]}",
-            }
-
-        alert = self._safety_check()
-        if alert is not None:
-            msg = f"发送前检测到异常/人机验证（{alert.get('code')}），已立即安全冻结"
-            self._log("warning", msg)
-            return {
-                "ok": False,
-                "action": "frozen",
-                "reason": f"anomaly:{alert.get('code')}",
-                "active_alert": alert,
-                "message": msg,
-            }
-
-        send_res = self.boss.send_chat_reply_segments(segments, expected_candidate_name=candidate_name)
-        if not send_res.get("ok"):
-            err_reason = str(send_res.get("reason") or "send_failed")
-            msg = f"发送回复未确认成功（{alias}）：{err_reason}"
-            self._log("warning", msg)
-            return {
-                "ok": False,
-                "action": "error",
-                "reason": err_reason,
-                "candidate_alias": alias,
-                "job_title": job_title,
-                "reply_text": llm_client.redact_pii(full_reply_text),
-                "message": msg,
-            }
-
-        self._replied_fingerprints.add(turn_fp)
+        self._clear_pending_retry_conversation(conv_id)
         with self._state_lock:
+            self._unconfirmed_turns.pop(turn_fp, None)
+            self._replied_fingerprints.add(turn_fp)
             self._stats["replied"] += 1
             if needs_verification:
                 self._stats["fallback_replied"] += 1
@@ -715,9 +941,20 @@ class ElectronAutoReplyController:
         *,
         trigger: str = "poll",
         max_conversations: int = 6,
+        cancel_check_fn: Callable[[], str | None] | None = None,
     ) -> dict[str, Any]:
         """Scan BOSS「消息」unread conversations and reply to all eligible threads in one round."""
         with self.ui_lock:
+            if cancel_check_fn is not None:
+                creason = cancel_check_fn()
+                if creason:
+                    return {
+                        "ok": False,
+                        "reason": f"cancelled:{creason}",
+                        "replied_count": 0,
+                        "navigated_chat": False,
+                    }
+
             alert = self._safety_check()
             if alert is not None:
                 return {
@@ -728,6 +965,7 @@ class ElectronAutoReplyController:
                     "navigated_chat": False,
                 }
 
+            self._prune_pending_retry_conversations()
             badge_count = 0
             with contextlib.suppress(Exception):
                 badge_count = max(0, int(self.boss.read_unread_chat_badge(refresh_state=True) or 0))
@@ -752,63 +990,238 @@ class ElectronAutoReplyController:
                 self._stats["unread_detected"] += len(unread_items)
                 self._last_scan_at = self._clock().astimezone(CN_TZ).strftime("%H:%M:%S")
                 rounds = self._stats["scanned_rounds"]
+                pending_retry_ids = set(self._pending_retry_conversations.keys())
 
-            if unread_items or badge_count > 0 or trigger != "standalone_poll" or rounds == 1 or rounds % 15 == 0:
+            if unread_items or pending_retry_ids or badge_count > 0 or trigger != "standalone_poll" or rounds == 1 or rounds % 15 == 0:
                 self._log(
                     "info",
                     f"扫描消息列表（{trigger}）：未读红点={badge_count}，可见会话={len(conversations)}，待处理未读={len(unread_items)}",
                 )
 
-            # Also inspect currently open selected dialog if a candidate just replied inside the active thread
+            # Build target queue: unread rows + previously opened rows awaiting transient retry + active selected row
             targets: list[dict[str, Any]] = list(unread_items)
-            selected_item = next((c for c in conversations if c.get("is_selected") and not c.get("is_unread")), None)
+            target_ids = {str(t.get("conversation_id") or "") for t in targets if t.get("conversation_id")}
+            if pending_retry_ids:
+                for conv_row in conversations:
+                    cid = str(conv_row.get("conversation_id") or "").strip()
+                    if cid and cid in pending_retry_ids and cid not in target_ids:
+                        targets.append(conv_row)
+                        target_ids.add(cid)
+
+            selected_item = next(
+                (
+                    c
+                    for c in conversations
+                    if c.get("is_selected")
+                    and not c.get("is_unread")
+                    and str(c.get("conversation_id") or "") not in target_ids
+                ),
+                None,
+            )
             if selected_item is not None and not targets:
                 cur_dlg = self.boss.read_current_chat_dialog()
                 if cur_dlg.get("ok") and not cur_dlg.get("closed") and not str(cur_dlg.get("draft") or "").strip():
                     msgs = cur_dlg.get("messages") or []
                     if msgs and msgs[-1].get("role") == "candidate":
                         fp = compute_turn_fingerprint(str(cur_dlg.get("conversation_id") or ""), msgs)
-                        if fp not in self._replied_fingerprints:
+                        if fp not in self._replied_fingerprints and fp not in self._unconfirmed_turns:
                             targets.append(selected_item)
 
             replied_count = 0
+            aborted_reason: str | None = None
+            active_alert_out: dict[str, Any] | None = None
             outcomes: list[dict[str, Any]] = []
             for idx, item in enumerate(targets[: max(1, int(max_conversations))]):
+                if cancel_check_fn is not None:
+                    creason = cancel_check_fn()
+                    if creason:
+                        aborted_reason = f"cancelled:{creason}"
+                        break
                 alert = self._safety_check()
                 if alert is not None:
+                    aborted_reason = f"anomaly:{alert.get('code')}"
+                    active_alert_out = alert
                     break
-                cand_name = str(item.get("candidate_name") or "候选人")
+
+                cand_name = " ".join(str(item.get("candidate_name") or "").split()).strip()
+                row_job = " ".join(str(item.get("job_title") or "").split()).strip()
+                row_conv_id = str(item.get("conversation_id") or "").strip()
                 alias = mask_candidate_alias(cand_name)
-                row_job = str(item.get("job_title") or "")
-                mapping_info = self._resolve_job_mapping(row_job, allow_active_fallback=False)
-                if not mapping_info.get("reply_enabled"):
-                    self._log("info", f"跳过未启用自动回复的岗位会话：{alias}（{row_job or '未映射岗位'}）")
+
+                if (
+                    not cand_name
+                    or cand_name in be._PLACEHOLDER_CHAT_CANDIDATE_NAMES
+                    or not row_conv_id
+                ):
+                    msg = f"会话列表项缺少稳定身份标识（{alias}），已转人工处理"
+                    self._log("warning", msg)
+                    outcomes.append({"ok": False, "action": "manual", "reason": "conversation_identity_incomplete", "message": msg})
                     continue
 
+                if not row_job or row_job in be._PLACEHOLDER_CHAT_JOB_TITLES:
+                    self._clear_pending_retry_conversation(row_conv_id)
+                    with self._state_lock:
+                        self._stats["handoffs"] += 1
+                    msg = f"会话 {alias} 缺少职位标题，禁止静默回退其他岗位映射，已转人工处理"
+                    self._persist_handoff(
+                        conversation_id=row_conv_id,
+                        candidate_alias=alias,
+                        job_title="未识别岗位",
+                        question_summary=str(item.get("preview") or item.get("snippet") or "")[:160],
+                        reason="会话缺少岗位标题，禁止串岗自动回复",
+                    )
+                    self._log("warning", msg)
+                    outcomes.append({"ok": False, "action": "manual", "reason": "missing_job_title", "candidate_alias": alias, "message": msg})
+                    continue
+
+                mapping_info = self._resolve_job_mapping(row_job, allow_active_fallback=False)
+                if not mapping_info.get("mapped"):
+                    self._clear_pending_retry_conversation(row_conv_id)
+                    with self._state_lock:
+                        self._stats["handoffs"] += 1
+                    msg = f"会话 {alias}（{row_job}）未匹配到明确云端岗位映射，禁止回退默认岗位，已转人工处理"
+                    self._persist_handoff(
+                        conversation_id=row_conv_id,
+                        candidate_alias=alias,
+                        job_title=row_job,
+                        question_summary=str(item.get("preview") or item.get("snippet") or "")[:160],
+                        reason=f"岗位「{row_job}」未绑定云端映射，禁止串岗自动回复",
+                    )
+                    self._log("warning", msg)
+                    outcomes.append({"ok": False, "action": "manual", "reason": "job_not_mapped", "candidate_alias": alias, "job_title": row_job, "message": msg})
+                    continue
+
+                if not mapping_info.get("reply_enabled"):
+                    self._clear_pending_retry_conversation(row_conv_id)
+                    self._log("info", f"跳过未启用自动回复的岗位会话：{alias}（{row_job}）")
+                    continue
+
+                if cancel_check_fn is not None:
+                    creason = cancel_check_fn()
+                    if creason:
+                        aborted_reason = f"cancelled:{creason}"
+                        break
+
+                was_unread_or_retry = bool(item.get("is_unread")) or (row_conv_id in pending_retry_ids)
                 self._emit_queue_event(pending_count=max(1, len(targets) - idx), candidate_label=f"{alias} · {row_job}")
-                self._log("info", f"进入未读候选人会话：{alias}（{row_job or mapping_info.get('job_title')}）")
+                self._log("info", f"进入未读候选人会话：{alias}（{row_job}）")
                 dialog = self.boss.open_chat_conversation(item)
                 if not dialog.get("ok"):
-                    self._log("warning", f"未能打开会话 {alias}：{dialog.get('reason')}")
+                    open_reason = str(dialog.get("reason") or "conversation_switch_timeout")
+                    self._log("warning", f"未能打开目标会话 {alias}（已拦截防错发）：{open_reason}")
+                    outcomes.append(
+                        {
+                            "ok": False,
+                            "action": "error",
+                            "reason": open_reason,
+                            "candidate_alias": alias,
+                            "job_title": row_job,
+                        }
+                    )
                     continue
 
-                # Re-resolve mapping if dialog header revealed full job title
-                dlg_job = str(dialog.get("job_title") or row_job)
-                if dlg_job and dlg_job != row_job:
-                    refreshed_map = self._resolve_job_mapping(dlg_job, allow_active_fallback=False)
-                    if refreshed_map.get("mapped"):
-                        mapping_info = refreshed_map
+                # Strict post-open identity verification: dialog MUST match the clicked row item!
+                matched_open, mismatch_reason = be._chat_dialog_matches_expected(
+                    dialog,
+                    expected_name=cand_name,
+                    expected_job=row_job,
+                    expected_conv_id=row_conv_id,
+                )
+                if not matched_open:
+                    msg = f"打开会话后右侧窗口身份与目标不一致（{alias}：{mismatch_reason}），已立即中止发送"
+                    self._log("warning", msg)
+                    outcomes.append(
+                        {
+                            "ok": False,
+                            "action": "error",
+                            "reason": "conversation_mismatch",
+                            "detail_reason": mismatch_reason,
+                            "candidate_alias": alias,
+                            "job_title": row_job,
+                            "message": msg,
+                        }
+                    )
+                    continue
+
+                dlg_conv_id = str(dialog.get("conversation_id") or row_conv_id).strip()
+                dlg_job = " ".join(str(dialog.get("job_title") or "").split()).strip()
+                if not dlg_job or dlg_job in be._PLACEHOLDER_CHAT_JOB_TITLES:
+                    self._clear_pending_retry_conversation(row_conv_id)
+                    self._clear_pending_retry_conversation(dlg_conv_id)
+                    with self._state_lock:
+                        self._stats["handoffs"] += 1
+                    self._persist_handoff(
+                        conversation_id=dlg_conv_id,
+                        candidate_alias=alias,
+                        job_title=row_job,
+                        question_summary="",
+                        reason="右侧对话窗口缺少明确职位标识，已转人工处理",
+                    )
+                    outcomes.append({"ok": False, "action": "manual", "reason": "missing_job_identity", "candidate_alias": alias})
+                    continue
+
+                # Re-resolve mapping if dialog header revealed full (untruncated) job title; NEVER keep stale mapping on miss!
+                if dlg_job != row_job:
+                    mapping_info = self._resolve_job_mapping(dlg_job, allow_active_fallback=False)
+                    if not mapping_info.get("mapped"):
+                        self._clear_pending_retry_conversation(row_conv_id)
+                        self._clear_pending_retry_conversation(dlg_conv_id)
+                        with self._state_lock:
+                            self._stats["handoffs"] += 1
+                        msg = f"会话右侧完整岗位「{dlg_job}」未绑定云端映射，已转人工处理防止串岗"
+                        self._persist_handoff(
+                            conversation_id=dlg_conv_id,
+                            candidate_alias=alias,
+                            job_title=dlg_job,
+                            question_summary="",
+                            reason=msg,
+                        )
+                        self._log("warning", msg)
+                        outcomes.append({"ok": False, "action": "manual", "reason": "job_not_mapped", "candidate_alias": alias, "job_title": dlg_job, "message": msg})
+                        continue
                     if not mapping_info.get("reply_enabled"):
+                        self._clear_pending_retry_conversation(row_conv_id)
+                        self._clear_pending_retry_conversation(dlg_conv_id)
                         continue
 
-                res = self._execute_dialog_reply(dialog, mapping_info, force=False, preview_only=False)
+                res = self._execute_dialog_reply(
+                    dialog,
+                    mapping_info,
+                    force=False,
+                    preview_only=False,
+                    allow_active_mapping_fallback=False,
+                    cancel_check_fn=cancel_check_fn,
+                )
                 outcomes.append(res)
                 if res.get("ok") and res.get("action") == "replied":
                     replied_count += 1
+                    self._clear_pending_retry_conversation(row_conv_id)
+                    self._clear_pending_retry_conversation(dlg_conv_id)
+                elif res.get("action") in ("skipped", "manual", "unconfirmed") or res.get("pending_verification"):
+                    self._clear_pending_retry_conversation(row_conv_id)
+                    self._clear_pending_retry_conversation(dlg_conv_id)
+                elif was_unread_or_retry and not res.get("sent_texts"):
+                    # Unread badge was cleared when BOSS opened the thread, but reply did not send (e.g. cloud timeout):
+                    # remember this thread so the next poll round re-checks it instead of losing follow-up!
+                    self._record_pending_retry_conversation(
+                        dlg_conv_id,
+                        candidate_name=cand_name,
+                        job_title=dlg_job,
+                        question_summary=str(res.get("question_summary") or ""),
+                        reason=str(res.get("reason") or "reply_incomplete"),
+                    )
+
+                if res.get("action") == "frozen" or str(res.get("reason") or "").startswith("anomaly:"):
+                    aborted_reason = str(res.get("reason") or "anomaly:active")
+                    active_alert_out = res.get("active_alert") or self.anomaly_monitor.active_alert_dict()
+                    break
+                if res.get("action") == "cancelled" or str(res.get("reason") or "").startswith("cancelled:"):
+                    aborted_reason = str(res.get("reason") or "cancelled:requested")
+                    break
 
             self._emit_queue_event(pending_count=0, candidate_label=None)
-            return {
-                "ok": True,
+            out: dict[str, Any] = {
+                "ok": aborted_reason is None,
                 "badge_count": badge_count,
                 "scanned_count": len(conversations),
                 "unread_count": len(unread_items),
@@ -816,6 +1229,11 @@ class ElectronAutoReplyController:
                 "navigated_chat": navigated_chat,
                 "outcomes": outcomes,
             }
+            if aborted_reason is not None:
+                out["reason"] = aborted_reason
+            if active_alert_out is not None:
+                out["active_alert"] = active_alert_out
+            return out
 
     def force_reply_current_dialog(
         self,
@@ -878,20 +1296,27 @@ class ElectronAutoReplyController:
                 mapping_info,
                 force=True,
                 preview_only=preview_only,
+                allow_active_mapping_fallback=True,
             )
             res["cleared_anomalies"] = clear_res["cleared_codes"]
             return res
 
     # ------------------------------------------------------------------ Standalone Background Hosting
 
+    def is_standalone_active_or_stopping(self) -> bool:
+        with self._state_lock:
+            return bool(self._standalone_state != "idle" or (self._thread is not None and self._thread.is_alive()))
+
     def status(self, *, combined_active: bool = False) -> dict[str, Any]:
         with self._state_lock:
             st = self._standalone_state
+            stopping = bool(st == "idle" and self._thread is not None and self._thread.is_alive())
             effective_state = "combined" if (combined_active and st == "idle") else st
             return {
                 "ok": True,
                 "state": effective_state,
                 "standalone_state": st,
+                "stopping": stopping,
                 "combined_active": bool(combined_active),
                 "poll_interval_sec": self.poll_interval_s,
                 "last_scan_at": self._last_scan_at,
@@ -901,21 +1326,52 @@ class ElectronAutoReplyController:
             }
 
     def start_standalone(self) -> dict[str, Any]:
+        stale_thread: threading.Thread | None = None
         with self._state_lock:
-            if self._standalone_state == "running" and self._thread is not None and self._thread.is_alive():
-                return self.status()
-            if self._standalone_state == "paused" and self._thread is not None and self._thread.is_alive():
-                self._pause_event.clear()
-                self._standalone_state = "running"
-                self._wake_event.set()
-                self._log("info", "已恢复独立自动回复托管监听")
-                return self.status()
+            if (
+                self._thread is not None
+                and self._thread.is_alive()
+                and self._run_cancel_event is not None
+                and self._run_cancel_event.is_set()
+            ):
+                stale_thread = self._thread
+        if stale_thread is not None and stale_thread is not threading.current_thread():
+            stale_thread.join(timeout=0.05)
 
-            self._stop_event.clear()
+        with self._state_lock:
+            live_thread = self._thread is not None and self._thread.is_alive()
+            token_active = self._run_cancel_event is not None and not self._run_cancel_event.is_set()
+            if live_thread:
+                if self._standalone_state == "running" and token_active:
+                    return self.status()
+                if self._standalone_state == "paused" and token_active:
+                    self._pause_event.clear()
+                    self._standalone_state = "running"
+                    self._wake_event.set()
+                    self._log("info", "已恢复独立自动回复托管监听")
+                    return self.status()
+                # Previous thread has been cancelled via stop_standalone() but is still exiting — refuse second thread!
+                if self._run_cancel_event is not None:
+                    self._run_cancel_event.set()
+                st = self.status()
+                st["ok"] = False
+                st["reason"] = "previous_worker_still_stopping"
+                st["stopping"] = True
+                st["message"] = "上一轮自动回复线程正在安全退出中，请稍候再试"
+                return st
+
+            # Allocate a brand-new per-run cancellation event (NEVER clear() an old run's Event!)
+            run_cancel = threading.Event()
+            self._run_cancel_event = run_cancel
             self._pause_event.clear()
             self._wake_event.clear()
             self._standalone_state = "running"
-            t = threading.Thread(target=self._standalone_worker, name="electron-auto-reply-loop", daemon=True)
+            t = threading.Thread(
+                target=self._standalone_worker,
+                args=(run_cancel,),
+                name="electron-auto-reply-loop",
+                daemon=True,
+            )
             self._thread = t
             t.start()
         self._log("info", "已启动独立自动回复托管：高频监听 BOSS「消息」未读红点与候选人新消息")
@@ -938,35 +1394,71 @@ class ElectronAutoReplyController:
     def stop_standalone(self, *, join_timeout: float = 2.0) -> dict[str, Any]:
         t: threading.Thread | None = None
         with self._state_lock:
-            was_active = self._standalone_state != "idle"
-            self._stop_event.set()
+            was_active = self._standalone_state != "idle" or (self._thread is not None and self._thread.is_alive())
+            if self._run_cancel_event is not None:
+                self._run_cancel_event.set()
             self._pause_event.clear()
             self._wake_event.set()
             self._standalone_state = "idle"
             t = self._thread
-            self._thread = None
         if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=max(0.1, float(join_timeout)))
+            t.join(timeout=max(0.05, float(join_timeout)))
+        with self._state_lock:
+            if self._thread is t and (t is None or not t.is_alive()):
+                self._thread = None
         if was_active:
             self._log("info", "独立自动回复托管已终止")
         self._emit_queue_event(pending_count=0, candidate_label=None)
         return self.status()
 
-    def _standalone_worker(self) -> None:
-        while not self._stop_event.is_set():
-            if self._pause_event.is_set():
-                self._wake_event.wait(timeout=0.4)
+    def _standalone_worker(self, run_cancel: threading.Event) -> None:
+        current = threading.current_thread()
+
+        def _check_cancel() -> str | None:
+            if run_cancel.is_set():
+                return "standalone_stopped"
+            with self._state_lock:
+                if self._thread is not current:
+                    return "standalone_superseded"
+                if self._pause_event.is_set() or self._standalone_state != "running":
+                    return "standalone_paused"
+            return None
+
+        try:
+            while not run_cancel.is_set():
+                with self._state_lock:
+                    if self._thread is not current:
+                        break
+                    is_paused = self._pause_event.is_set() or self._standalone_state == "paused"
+                if is_paused:
+                    self._wake_event.wait(timeout=0.4)
+                    self._wake_event.clear()
+                    continue
+                try:
+                    res = self.process_unread_round(
+                        trigger="standalone_poll",
+                        cancel_check_fn=_check_cancel,
+                    )
+                    if run_cancel.is_set():
+                        break
+                    if str(res.get("reason") or "").startswith("anomaly:"):
+                        with self._state_lock:
+                            if not run_cancel.is_set() and self._thread is current:
+                                self._pause_event.set()
+                                self._standalone_state = "paused"
+                        self._log("warning", f"自动回复检测到异常冻结，已自动暂停：{res.get('reason')}")
+                        self._emit_queue_event(pending_count=0, candidate_label=None)
+                except Exception as exc:
+                    if run_cancel.is_set():
+                        break
+                    self._log("warning", f"自动回复轮询异常：{type(exc).__name__}: {exc}")
+                if run_cancel.is_set():
+                    break
+                self._wake_event.wait(timeout=self.poll_interval_s)
                 self._wake_event.clear()
-                continue
-            try:
-                res = self.process_unread_round(trigger="standalone_poll")
-                if str(res.get("reason") or "").startswith("anomaly:"):
-                    with self._state_lock:
-                        self._pause_event.set()
-                        self._standalone_state = "paused"
-                    self._log("warning", f"自动回复检测到异常冻结，已自动暂停：{res.get('reason')}")
-                    self._emit_queue_event(pending_count=0, candidate_label=None)
-            except Exception as exc:
-                self._log("warning", f"自动回复轮询异常：{type(exc).__name__}: {exc}")
-            self._wake_event.wait(timeout=self.poll_interval_s)
-            self._wake_event.clear()
+        finally:
+            with self._state_lock:
+                if self._thread is current:
+                    self._thread = None
+                    if run_cancel.is_set():
+                        self._standalone_state = "idle"

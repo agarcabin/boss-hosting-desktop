@@ -462,6 +462,86 @@ def candidate_fingerprint(card: be.RecommendCard) -> str:
     return f"card-{digest}"
 
 
+_CARD_LEADING_NAME_SPLIT_RE = re.compile(r"[\s·|｜/、，,(\[（【]+")
+
+
+def _extract_card_primary_name(card: be.RecommendCard) -> str:
+    """Extract the primary candidate display name from a RecommendCard's leading text node (never substring)."""
+    for raw in card.texts or ():
+        s = " ".join(str(raw or "").split()).strip()
+        if not s or be._is_volatile_overlay_text(s):
+            continue
+        if (
+            re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", s)
+            or re.fullmatch(r"[\u4e00-\u9fa5](?:先生|女士|同学|师傅)", s)
+        ):
+            return s
+        head = _CARD_LEADING_NAME_SPLIT_RE.split(s, maxsplit=1)[0].strip()
+        if (
+            re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", head)
+            or re.fullmatch(r"[\u4e00-\u9fa5](?:先生|女士|同学|师傅)", head)
+        ):
+            return head
+    return ""
+
+
+def _build_overlay_cursor_anchor(
+    overlay: be.ResumeOverlay,
+    *,
+    pre_cards: list[be.RecommendCard] | None = None,
+) -> dict[str, Any]:
+    """Capture structured identity & optional exact pre-open card fingerprint for safe list cursor restore."""
+    cname = " ".join(str(getattr(overlay, "candidate_name", "") or "").split()).strip()
+    tokens, slots = overlay.stable_feature_tokens() if hasattr(overlay, "stable_feature_tokens") else ([], {})
+    anchor: dict[str, Any] = {
+        "name": cname,
+        "slots": slots,
+        "tokens": tokens,
+        "fingerprint": "",
+    }
+    if pre_cards and cname:
+        best_fp = ""
+        best_sc = 0
+        for c_it in pre_cards:
+            sc = _match_card_to_overlay_anchor(c_it, anchor)
+            if sc > best_sc:
+                best_sc = sc
+                best_fp = candidate_fingerprint(c_it)
+                if sc >= 100:
+                    break
+        if best_sc > 0 and len([c for c in pre_cards if _extract_card_primary_name(c) == cname]) == 1:
+            anchor["fingerprint"] = best_fp
+    return anchor
+
+
+def _match_card_to_overlay_anchor(card: be.RecommendCard, anchor: dict[str, Any]) -> int:
+    """Score whether ``card`` represents the exact candidate in ``anchor`` (0 = mismatch)."""
+    fp = str(anchor.get("fingerprint") or "").strip()
+    if fp and candidate_fingerprint(card) == fp:
+        return 200
+    ov_name = str(anchor.get("name") or "").strip()
+    if not ov_name:
+        return 0
+    card_name = _extract_card_primary_name(card)
+    if card_name != ov_name:
+        return 0
+    ov_slots: dict[str, str] = dict(anchor.get("slots") or {})
+    card_slots = be._extract_demographic_slots(list(card.texts or ()))
+    for k in ("age", "edu", "exp"):
+        if k in ov_slots and k in card_slots and ov_slots[k] != card_slots[k]:
+            return 0
+    score = 60
+    for k in ("age", "edu", "exp"):
+        if k in ov_slots and k in card_slots and ov_slots[k] == card_slots[k]:
+            score += 20
+    joined_card = " ".join(str(t or "") for t in (card.texts or ()))
+    for tok in anchor.get("tokens") or ():
+        s_tok = str(tok or "").strip()
+        if s_tok and not s_tok.startswith(("age:", "edu:", "exp:")) and len(s_tok) >= 2 and s_tok in joined_card:
+            score += 15
+    return score
+
+
 _SPLIT_DATE_LINE_RE = re.compile(
     r"^(?:\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}(?:月|[-/.])\d{1,2}日?|今天|昨天|前天)$"
 )
@@ -547,7 +627,11 @@ def parse_coworker_observation_from_overlay(
                 if not coworker_progress.is_coworker_chrome_or_non_record(ln)
             ]
             joined = " ".join(clean_lines)
-            stamps = coworker_progress.extract_greeting_timestamps(joined, reference_time=now_utc)
+            stamps, has_bad_date = coworker_progress.extract_greeting_timestamps_with_status(
+                joined, reference_time=now_utc
+            )
+            if has_bad_date:
+                unreadable_record_found = True
             if stamps:
                 for st in stamps:
                     parsed_records.append(
@@ -579,10 +663,12 @@ def parse_coworker_observation_from_overlay(
 
         n = len(candidate_lines)
         consumed: set[int] = set()
-        line_stamps: list[list[datetime]] = [
-            coworker_progress.extract_greeting_timestamps(ln, reference_time=now_utc)
+        line_parsed = [
+            coworker_progress.extract_greeting_timestamps_with_status(ln, reference_time=now_utc)
             for ln in candidate_lines
         ]
+        line_stamps: list[list[datetime]] = [pair[0] for pair in line_parsed]
+        line_bad_date: list[bool] = [pair[1] for pair in line_parsed]
         line_is_marker: list[bool] = [
             coworker_progress.is_coworker_record_marker(ln) for ln in candidate_lines
         ]
@@ -590,6 +676,8 @@ def parse_coworker_observation_from_overlay(
         for idx in range(n):
             if idx in consumed or not line_is_marker[idx]:
                 continue
+            if line_bad_date[idx]:
+                unreadable_record_found = True
             if line_stamps[idx]:
                 consumed.add(idx)
                 for st in line_stamps[idx]:
@@ -603,6 +691,7 @@ def parse_coworker_observation_from_overlay(
 
             # Look ahead (then behind, up to 2 sibling nodes without crossing another marker)
             paired_idx: int | None = None
+            saw_bad_neighbor = False
             for delta in (1, -1, 2, -2):
                 cand_idx = idx + delta
                 if cand_idx < 0 or cand_idx >= n or cand_idx in consumed or line_is_marker[cand_idx]:
@@ -612,11 +701,15 @@ def parse_coworker_observation_from_overlay(
                     mid_idx = idx + (1 if delta > 0 else -1)
                     if line_is_marker[mid_idx]:
                         continue
+                if line_bad_date[cand_idx]:
+                    saw_bad_neighbor = True
                 if line_stamps[cand_idx]:
                     paired_idx = cand_idx
                     break
 
             if paired_idx is not None:
+                if line_bad_date[paired_idx] or saw_bad_neighbor:
+                    unreadable_record_found = True
                 consumed.add(idx)
                 consumed.add(paired_idx)
                 for st in line_stamps[paired_idx]:
@@ -706,7 +799,8 @@ class ElectronGreetingLoop:
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         on_health_alert: Callable[[dict[str, Any]], None] | None = None,
         on_log: Callable[[dict[str, Any]], None] | None = None,
-        auto_reply_handler: Callable[[str], dict[str, Any]] | None = None,
+        auto_reply_handler: Callable[..., dict[str, Any]] | None = None,
+        ui_lock: threading.RLock | None = None,
         platform_reporter: Any | None = None,
         platform_client: Any | None = None,
         composition_visible_fn: Callable[[], bool] | None = None,
@@ -728,6 +822,7 @@ class ElectronGreetingLoop:
         self._on_health_alert = on_health_alert
         self._on_log = on_log
         self._auto_reply_handler = auto_reply_handler
+        self._ui_lock = ui_lock or threading.RLock()
         self._platform_reporter = platform_reporter
         self._platform_client = (
             platform_client
@@ -753,6 +848,7 @@ class ElectronGreetingLoop:
         self._run_id: str = str(config.run_id or "")
         self._emitted_alert_codes: set[str] = set()
         self._last_processed_overlay_sig: str = ""
+        self._last_processed_overlay: be.ResumeOverlay | None = None
         self._last_open_failure_reason: str = ""
         self._last_reply_check_mono: float = 0.0
 
@@ -1448,9 +1544,17 @@ class ElectronGreetingLoop:
 
     # ------------------------------------------------------------------ Overlay & Receipt Operations
 
-    def _wait_for_overlay_ready(self, *, reject_sig: str = "") -> be.ResumeOverlay | None:
+    def _wait_for_overlay_ready(
+        self,
+        *,
+        reject_sig: str = "",
+        reject_overlay: be.ResumeOverlay | None = None,
+    ) -> be.ResumeOverlay | None:
         deadline = self._monotonic() + max(0.2, float(self.config.open_overlay_timeout_s))
         last_overlay: be.ResumeOverlay | None = None
+        last_fresh_overlay: be.ResumeOverlay | None = None
+        last_fresh_sig: str = ""
+        transitioning = bool(reject_sig or reject_overlay is not None)
         while True:
             self._pre_action_gate()
             self.boss.detect_state(ax_timeout_s=0.3)
@@ -1462,11 +1566,22 @@ class ElectronGreetingLoop:
             ):
                 last_overlay = overlay
                 sig = overlay.identity_signature() if hasattr(overlay, "identity_signature") else ""
-                if not (reject_sig and sig and sig == reject_sig):
-                    return overlay
+                still_previous = bool(reject_sig and sig and sig == reject_sig) or (
+                    reject_overlay is not None and be.is_same_candidate_overlay(reject_overlay, overlay)
+                )
+                content_ready = overlay.is_content_ready() if hasattr(overlay, "is_content_ready") else True
+                if not still_previous and content_ready:
+                    is_live_uia_tree = hasattr(overlay.dialog_element, "CurrentControlType")
+                    if not transitioning or not is_live_uia_tree:
+                        return overlay
+                    # On live UIA transitions, confirm signature stabilizes across two consecutive polls
+                    if sig and sig == last_fresh_sig:
+                        return overlay
+                    last_fresh_overlay = overlay
+                    last_fresh_sig = sig
             remaining = deadline - self._monotonic()
             if remaining <= 0:
-                return last_overlay
+                return last_fresh_overlay if last_fresh_overlay is not None else last_overlay
             self._sleep(min(self.config.poll_interval_s, remaining))
 
     def _open_resume_overlay(self, card: be.RecommendCard) -> be.ResumeOverlay | None:
@@ -1508,13 +1623,20 @@ class ElectronGreetingLoop:
             walker=walker,
         )
         self.boss.dispatch_action(open_target)
-        overlay = self._wait_for_overlay_ready(reject_sig=self._last_processed_overlay_sig)
+        overlay = self._wait_for_overlay_ready(
+            reject_sig=self._last_processed_overlay_sig,
+            reject_overlay=self._last_processed_overlay,
+        )
 
         # Anti-stuck same-candidate guard: if the newly opened overlay matches the previous candidate's
-        # identity signature, close, scroll card into view, and retry once; if still identical, fail closed.
-        if overlay is not None and self._last_processed_overlay_sig:
+        # identity (including async-node-appended variants), close, scroll card into view, and retry once.
+        if overlay is not None and (self._last_processed_overlay_sig or self._last_processed_overlay is not None):
             sig = overlay.identity_signature() if hasattr(overlay, "identity_signature") else ""
-            if sig and sig == self._last_processed_overlay_sig:
+            stuck_same = bool(self._last_processed_overlay_sig and sig and sig == self._last_processed_overlay_sig) or (
+                self._last_processed_overlay is not None
+                and be.is_same_candidate_overlay(self._last_processed_overlay, overlay)
+            )
+            if stuck_same:
                 _, disp_zh = self._current_display_info()
                 self._emit_log(
                     "warning",
@@ -1527,9 +1649,19 @@ class ElectronGreetingLoop:
                 self._sleep(min(0.2, self.config.poll_interval_s))
                 self._pre_action_gate()
                 self.boss.dispatch_action(open_target)
-                overlay = self._wait_for_overlay_ready(reject_sig=self._last_processed_overlay_sig)
+                overlay = self._wait_for_overlay_ready(
+                    reject_sig=self._last_processed_overlay_sig,
+                    reject_overlay=self._last_processed_overlay,
+                )
                 sig_retry = overlay.identity_signature() if (overlay is not None and hasattr(overlay, "identity_signature")) else ""
-                if overlay is not None and sig_retry and sig_retry == self._last_processed_overlay_sig:
+                still_stuck = overlay is not None and (
+                    bool(self._last_processed_overlay_sig and sig_retry and sig_retry == self._last_processed_overlay_sig)
+                    or (
+                        self._last_processed_overlay is not None
+                        and be.is_same_candidate_overlay(self._last_processed_overlay, overlay)
+                    )
+                )
+                if still_stuck:
                     self._last_open_failure_reason = "overlay_stuck_same_candidate"
                     self._close_resume_overlay(overlay)
                     return None
@@ -1586,11 +1718,11 @@ class ElectronGreetingLoop:
             self.boss.dispatch_action(current_overlay.next_button)
         except Exception:
             return None
-        next_ov = self._wait_for_overlay_ready(reject_sig=prev_sig)
+        next_ov = self._wait_for_overlay_ready(reject_sig=prev_sig, reject_overlay=current_overlay)
         if next_ov is None or not next_ov.capture_bounds():
             return None
         next_sig = next_ov.identity_signature() if hasattr(next_ov, "identity_signature") else ""
-        if prev_sig and next_sig and next_sig == prev_sig:
+        if (prev_sig and next_sig and next_sig == prev_sig) or be.is_same_candidate_overlay(current_overlay, next_ov):
             return None
         return next_ov
 
@@ -1831,6 +1963,7 @@ class ElectronGreetingLoop:
     ) -> str:
         """Evaluate an already-open ``ResumeOverlay``, greet if eligible, record outcome, and optionally close."""
         summary.electronic_opened += 1
+        self._last_processed_overlay = overlay
         ov_sig = overlay.identity_signature() if hasattr(overlay, "identity_signature") else ""
         if ov_sig:
             self._last_processed_overlay_sig = ov_sig
@@ -2535,41 +2668,74 @@ class ElectronGreetingLoop:
 
     # ------------------------------------------------------------------ Combined Auto-Reply & Force-Current Entry
 
+    def _combined_cancel_reason(self) -> str | None:
+        if self._stop_event.is_set():
+            return "greeting_loop_stopped"
+        if self._pause_event.is_set():
+            return "greeting_loop_paused"
+        db_state = self._ledger_control_state()
+        if db_state in ("stopped", "paused", "login_required"):
+            return f"greeting_ledger_{db_state}"
+        return None
+
     def _maybe_interleave_auto_reply(
         self,
         summary: LoopSummary,
         *,
         trigger: str,
         force_scan: bool = False,
-    ) -> None:
-        """Interleave unread message auto-reply at safe candidate boundaries, then restore Recommend page."""
+    ) -> bool:
+        """Interleave unread message auto-reply at safe candidate boundaries, then restore Recommend page.
+
+        Returns ``True`` whenever BOSS navigated away from the Recommend page (so callers MUST discard
+        any cached Recommend UIA card elements and re-fetch fresh cards on the next iteration).
+        """
         if not self.config.auto_reply_enabled or self._auto_reply_handler is None or self.config.dry_run:
-            return
-        self._pre_action_gate()
-        unread = 0
-        badge_fn = getattr(self.boss, "read_unread_chat_badge", None)
-        if callable(badge_fn):
+            return False
+        with self._ui_lock:
+            self._pre_action_gate()
+            unread = 0
+            badge_fn = getattr(self.boss, "read_unread_chat_badge", None)
+            if callable(badge_fn):
+                try:
+                    unread = max(0, int(badge_fn() or 0))
+                except Exception:
+                    unread = 0
+            now_mono = self._monotonic()
+            backstop_s = float(self.config.reply_backstop_seconds)
+            backstop_due = backstop_s > 0 and (now_mono - self._last_reply_check_mono) >= backstop_s
+            if unread <= 0 and not force_scan and not backstop_due:
+                return False
+            self._last_reply_check_mono = now_mono
+            trig_label = f"{trigger}:unread_badge={unread}"
             try:
-                unread = max(0, int(badge_fn() or 0))
-            except Exception:
-                unread = 0
-        now_mono = self._monotonic()
-        backstop_s = float(self.config.reply_backstop_seconds)
-        backstop_due = backstop_s > 0 and (now_mono - self._last_reply_check_mono) >= backstop_s
-        if unread <= 0 and not force_scan and not backstop_due:
-            return
-        self._last_reply_check_mono = now_mono
-        reply_res = self._auto_reply_handler(f"{trigger}:unread_badge={unread}")
-        if isinstance(reply_res, dict):
-            replied_delta = max(0, int(reply_res.get("replied_count") or 0))
-            if replied_delta > 0:
-                summary.replied += replied_delta
-                self._emit_progress(summary, stage="auto_reply_interleaved", detail=f"replied={replied_delta}")
-            if reply_res.get("navigated_chat"):
-                self._pre_action_gate()
-                state_after = self.boss.detect_state(ax_timeout_s=0.4)
+                reply_res = self._auto_reply_handler(
+                    trig_label,
+                    cancel_check_fn=self._combined_cancel_reason,
+                )
+            except TypeError:
+                reply_res = self._auto_reply_handler(trig_label)
+
+            navigated_away = False
+            if isinstance(reply_res, dict):
+                replied_delta = max(0, int(reply_res.get("replied_count") or 0))
+                if replied_delta > 0:
+                    summary.replied += replied_delta
+                    self._emit_progress(summary, stage="auto_reply_interleaved", detail=f"replied={replied_delta}")
+                if reply_res.get("navigated_chat"):
+                    navigated_away = True
+
+            # Check safety/stop gate BEFORE and AFTER restoring Recommend page
+            self._pre_action_gate()
+            state_after = self.boss.detect_state(ax_timeout_s=0.4)
+            if self._infer_active_module(state_after) != "recommend":
+                navigated_away = True
+            if navigated_away:
+                # Navigating to Chat and back invalidates the Recommend iframe & resets the job dropdown!
+                self._recommend_job_synced = False
                 if state_after.get("state") == "workbench_ready":
-                    self._ensure_recommend_ready(state_after, force_job_sync=False)
+                    self._ensure_recommend_ready(state_after, force_job_sync=True)
+            return navigated_away
 
     def _run_force_current_resume_entry(
         self,
@@ -2581,128 +2747,181 @@ class ElectronGreetingLoop:
         rest_seconds: float,
     ) -> int:
         """Start directly from the currently open BOSS resume overlay (or current scroll position) without resetting."""
-        self._pre_action_gate()
-        state_info = self.boss.detect_state(ax_timeout_s=0.35)
-        if state_info.get("state") != "workbench_ready":
-            return consecutive_greetings
+        with self._ui_lock:
+            self._pre_action_gate()
+            state_info = self.boss.detect_state(ax_timeout_s=0.35)
+            if state_info.get("state") != "workbench_ready":
+                return consecutive_greetings
 
-        # Preserve current Recommend scroll offset & open overlay — do NOT force job dropdown switch on entry!
-        self._recommend_job_synced = True
-        _, disp_zh = self._current_display_info()
-        open_ov = self.boss.extract_resume_overlay()
+            _, disp_zh = self._current_display_info()
+            # Verify live BOSS Recommend selected job matches bound target job (never score Job B with Job A's rules!)
+            read_job_fn = getattr(self.boss, "read_current_recommend_job_title", None)
+            live_rec_job = read_job_fn().strip() if callable(read_job_fn) else ""
+            with self._config_lock:
+                expected_boss_job = str(self.boss_job_title or "").strip()
+            if live_rec_job and expected_boss_job and be.match_recommend_job_title(expected_boss_job, live_rec_job) <= 0:
+                self._emit_log(
+                    "warning",
+                    (
+                        f"[{disp_zh}] 强制从当前开始拦截：BOSS 当前推荐选中岗位「{live_rec_job}」"
+                        f"与已绑定托管岗位「{expected_boss_job}」不一致，已安全暂停防止串岗打招呼"
+                    ),
+                )
+                self._freeze_run_with_reason("recommend_job_mapping_mismatch")
+                raise _LoopHalt("recommend_job_mapping_mismatch", state="paused")
+
+            # Mark synced ONLY when live Recommend job was explicitly confirmed to match expected_boss_job
+            self._recommend_job_synced = bool(
+                not expected_boss_job
+                or (live_rec_job and be.match_recommend_job_title(expected_boss_job, live_rec_job) > 0)
+            )
+            open_ov = self.boss.extract_resume_overlay()
+            pre_cards: list[be.RecommendCard] = []
+            if open_ov is not None:
+                with contextlib.suppress(Exception):
+                    pre_cards = list(self.boss.extract_recommend_cards() or [])
 
         if open_ov is not None and open_ov.capture_bounds():
             cur_ov: be.ResumeOverlay | None = open_ov
-            processed_names: list[str] = []
+            processed_anchors: list[dict[str, Any]] = []
             step_idx = 0
             while (
                 cur_ov is not None
                 and summary.sent < self.config.target
                 and summary.viewed < self.config.max_views
             ):
-                self._pre_action_gate()
-                step_idx += 1
-                ov_sig = cur_ov.identity_signature() if hasattr(cur_ov, "identity_signature") else ""
-                cid = f"overlay-{ov_sig}" if ov_sig else f"current-resume-{step_idx}-{uuid.uuid4().hex[:8]}"
-                seen_candidates.add(cid)
-                alias = _extract_candidate_alias(None, cid, overlay=cur_ov)
-                if step_idx == 1:
-                    self._emit_log("info", f"[{disp_zh}] 强制从当前开始打招呼：已定位当前打开简历（{alias}），直接评估推进")
-                summary.viewed += 1
-                opened_at = self._monotonic()
-                card_txt = "\n".join(
-                    cur_ov.header_texts
-                    or ([cur_ov.candidate_name] if getattr(cur_ov, "candidate_name", "") else [])
-                )
-                if getattr(cur_ov, "candidate_name", "").strip():
-                    processed_names.append(cur_ov.candidate_name.strip())
+                should_rest = False
+                with self._ui_lock:
+                    self._pre_action_gate()
+                    step_idx += 1
+                    ov_sig = cur_ov.identity_signature() if hasattr(cur_ov, "identity_signature") else ""
+                    cid = f"overlay-{ov_sig}" if ov_sig else f"current-resume-{step_idx}-{uuid.uuid4().hex[:8]}"
+                    seen_candidates.add(cid)
+                    alias = _extract_candidate_alias(None, cid, overlay=cur_ov)
+                    if step_idx == 1:
+                        self._emit_log("info", f"[{disp_zh}] 强制从当前开始打招呼：已定位当前打开简历（{alias}），直接评估推进")
+                    summary.viewed += 1
+                    opened_at = self._monotonic()
+                    card_txt = "\n".join(
+                        cur_ov.header_texts
+                        or ([cur_ov.candidate_name] if getattr(cur_ov, "candidate_name", "") else [])
+                    )
+                    processed_anchors.append(
+                        _build_overlay_cursor_anchor(cur_ov, pre_cards=pre_cards if step_idx == 1 else None)
+                    )
 
-                outcome = self._evaluate_open_overlay(
-                    cur_ov,
-                    card=None,
-                    candidate_id=cid,
-                    summary=summary,
-                    opened_at=opened_at,
-                    stage_timings=[],
-                    card_text=card_txt,
-                    close_when_done=False,
-                )
-                self._emit_progress(summary, stage="candidate_processed", detail=outcome)
+                    outcome = self._evaluate_open_overlay(
+                        cur_ov,
+                        card=None,
+                        candidate_id=cid,
+                        summary=summary,
+                        opened_at=opened_at,
+                        stage_timings=[],
+                        card_text=card_txt,
+                        close_when_done=False,
+                    )
+                    self._emit_progress(summary, stage="candidate_processed", detail=outcome)
 
-                if outcome == "sent":
-                    consecutive_greetings += 1
-                    if summary.sent >= self.config.target:
-                        self._close_resume_overlay(cur_ov)
-                        summary.state = "completed"
-                        summary.stop_reason = "target_reached"
-                        return consecutive_greetings
-                    if rest_after > 0 and consecutive_greetings >= rest_after and rest_seconds > 0:
-                        consecutive_greetings = 0
-                        self._close_resume_overlay(cur_ov)
-                        self._maybe_interleave_auto_reply(summary, trigger="rest_interval", force_scan=True)
-                        self._emit_log("info", f"rest_after_greetings count={rest_after} seconds={rest_seconds}")
-                        self._emit_progress(summary, stage="resting", detail=f"{rest_seconds}s")
-                        self._interruptible_sleep(rest_seconds)
-                        break
+                    if outcome == "sent":
+                        consecutive_greetings += 1
+                        if summary.sent >= self.config.target:
+                            self._close_resume_overlay(cur_ov)
+                            summary.state = "completed"
+                            summary.stop_reason = "target_reached"
+                            return consecutive_greetings
+                        if rest_after > 0 and consecutive_greetings >= rest_after and rest_seconds > 0:
+                            consecutive_greetings = 0
+                            self._close_resume_overlay(cur_ov)
+                            self._maybe_interleave_auto_reply(summary, trigger="rest_interval", force_scan=True)
+                            self._emit_log("info", f"rest_after_greetings count={rest_after} seconds={rest_seconds}")
+                            self._emit_progress(summary, stage="resting", detail=f"{rest_seconds}s")
+                            should_rest = True
 
-                if summary.viewed >= self.config.max_views:
-                    self._close_resume_overlay(cur_ov)
-                    summary.state = "completed"
-                    summary.stop_reason = "max_views_reached"
-                    return consecutive_greetings
-
-                # Check if unread chat messages arrived — if so, close overlay so we can service unread messages immediately
-                badge_fn = getattr(self.boss, "read_unread_chat_badge", None)
-                unread_now = 0
-                if self.config.auto_reply_enabled and callable(badge_fn):
-                    with contextlib.suppress(Exception):
-                        unread_now = int(badge_fn() or 0)
-                if unread_now > 0:
-                    self._close_resume_overlay(cur_ov)
-                    self._maybe_interleave_auto_reply(summary, trigger="unread_badge", force_scan=True)
+                if should_rest:
+                    self._interruptible_sleep(rest_seconds)
                     break
 
-                # Step directly to next candidate via overlay 下一位 button when available
-                next_ov = self._advance_overlay_to_next_candidate(cur_ov)
-                if next_ov is not None:
-                    cur_ov = next_ov
-                    continue
-                self._close_resume_overlay(cur_ov)
-                break
+                with self._ui_lock:
+                    if summary.viewed >= self.config.max_views:
+                        self._close_resume_overlay(cur_ov)
+                        summary.state = "completed"
+                        summary.stop_reason = "max_views_reached"
+                        return consecutive_greetings
 
-            # Mark cards up to the last processed overlay candidate (or offscreen-above cards) as seen
-            # so card-list continuation advances downward from the very next candidate without restarting at card #1.
-            cards_after = self.boss.extract_recommend_cards()
-            if cards_after:
-                anchor_idx = -1
-                if processed_names:
-                    target_names = set(processed_names)
-                    for idx_c, c_item in enumerate(cards_after):
-                        if any(nm in " ".join(c_item.texts) for nm in target_names):
-                            anchor_idx = idx_c
-                if anchor_idx >= 0:
-                    for c_skip in cards_after[: anchor_idx + 1]:
-                        seen_candidates.add(candidate_fingerprint(c_skip))
-                else:
+                    # Check if unread chat messages arrived — if so, close overlay so we can service unread messages immediately
+                    badge_fn = getattr(self.boss, "read_unread_chat_badge", None)
+                    unread_now = 0
+                    if self.config.auto_reply_enabled and callable(badge_fn):
+                        with contextlib.suppress(Exception):
+                            unread_now = int(badge_fn() or 0)
+                    if unread_now > 0:
+                        self._close_resume_overlay(cur_ov)
+                        self._maybe_interleave_auto_reply(summary, trigger="unread_badge", force_scan=True)
+                        break
+
+                    # Step directly to next candidate via overlay 下一位 button when available
+                    next_ov = self._advance_overlay_to_next_candidate(cur_ov)
+                    if next_ov is not None:
+                        cur_ov = next_ov
+                        continue
+                    self._close_resume_overlay(cur_ov)
+                    break
+
+            # Restore card-list cursor safely using exact card fingerprints / primary-name + demographic match
+            # (always picking the nearest/first exact match forward, NEVER substring-scanning to the tail or
+            # marking unprocessed intermediate candidates as seen!).
+            with self._ui_lock:
+                cards_after = self.boss.extract_recommend_cards()
+                if cards_after:
                     first_vis = next((i for i, c_it in enumerate(cards_after) if not c_it.is_offscreen), 0)
                     for c_skip in cards_after[:first_vis]:
                         seen_candidates.add(candidate_fingerprint(c_skip))
+
+                    search_cursor = first_vis
+                    for anchor in processed_anchors:
+                        best_idx = -1
+                        best_score = 0
+                        # Prefer exact/nearest match starting from search_cursor without sweeping to tail duplicates
+                        for idx_c in range(search_cursor, len(cards_after)):
+                            sc = _match_card_to_overlay_anchor(cards_after[idx_c], anchor)
+                            if sc >= 80:
+                                best_idx = idx_c
+                                best_score = sc
+                                break
+                            if sc > best_score:
+                                best_score = sc
+                                best_idx = idx_c
+                                # Stop at the first exact primary-name match unless demographic facts exist to disambiguate
+                                if not anchor.get("slots") and not anchor.get("tokens"):
+                                    break
+                        if best_idx < 0 and search_cursor > 0:
+                            # Fallback check above first_vis in case the card just scrolled slightly above top edge
+                            for idx_c in range(0, search_cursor):
+                                sc = _match_card_to_overlay_anchor(cards_after[idx_c], anchor)
+                                if sc > 0:
+                                    best_idx = idx_c
+                                    break
+                        if best_idx >= 0:
+                            seen_candidates.add(candidate_fingerprint(cards_after[best_idx]))
+                            if best_idx >= search_cursor:
+                                search_cursor = best_idx + 1
             return consecutive_greetings
 
         # No open overlay: start from the currently visible on-screen card at current scroll position (skip offscreen-above)
-        if self._infer_active_module(state_info) == "recommend":
-            cards_now = self.boss.extract_recommend_cards()
-            if cards_now:
-                first_visible_idx = next((i for i, c_it in enumerate(cards_now) if not c_it.is_offscreen), 0)
-                if first_visible_idx > 0:
-                    for c_skip in cards_now[:first_visible_idx]:
-                        seen_candidates.add(candidate_fingerprint(c_skip))
-                    self._emit_log(
-                        "info",
-                        f"[{disp_zh}] 强制从当前浏览位置开始打招呼：保留当前滚动位置（跳过上方 {first_visible_idx} 张已滚过卡片）",
-                    )
-                else:
-                    self._emit_log("info", f"[{disp_zh}] 强制从当前推荐列表可见候选人开始打招呼")
+        with self._ui_lock:
+            if self._infer_active_module(state_info) == "recommend":
+                cards_now = self.boss.extract_recommend_cards()
+                if cards_now:
+                    first_visible_idx = next((i for i, c_it in enumerate(cards_now) if not c_it.is_offscreen), 0)
+                    if first_visible_idx > 0:
+                        for c_skip in cards_now[:first_visible_idx]:
+                            seen_candidates.add(candidate_fingerprint(c_skip))
+                        self._emit_log(
+                            "info",
+                            f"[{disp_zh}] 强制从当前浏览位置开始打招呼：保留当前滚动位置（跳过上方 {first_visible_idx} 张已滚过卡片）",
+                        )
+                    else:
+                        self._emit_log("info", f"[{disp_zh}] 强制从当前推荐列表可见候选人开始打招呼")
         return consecutive_greetings
 
     # ------------------------------------------------------------------ Main Loop
@@ -2776,49 +2995,53 @@ class ElectronGreetingLoop:
                 # Check unread messages before scanning next batch of recommend cards
                 self._maybe_interleave_auto_reply(summary, trigger="batch_boundary")
 
-                state_info = self.boss.detect_state(ax_timeout_s=0.3)
-                if state_info.get("state") != "workbench_ready":
-                    reason = f"boss_not_ready:{state_info.get('state')}"
-                    self._freeze_run_with_reason(reason)
-                    raise _LoopHalt(reason, state="paused")
+                with self._ui_lock:
+                    self._pre_action_gate()
+                    state_info = self.boss.detect_state(ax_timeout_s=0.3)
+                    if state_info.get("state") != "workbench_ready":
+                        reason = f"boss_not_ready:{state_info.get('state')}"
+                        self._freeze_run_with_reason(reason)
+                        raise _LoopHalt(reason, state="paused")
 
-                # Ensure BOSS is on「推荐」page and synced to the mapped BOSS job before reading cards
-                with self._config_lock:
-                    pending_switch = self._pending_job_switch
-                    needs_job_sync = bool(self.boss_job_title and not self._recommend_job_synced)
-                layers = getattr(self.boss, "bound_layers", None)
-                active_module = self._infer_active_module(state_info)
-                missing_rec_frame = layers is not None and layers.recommend_frame is None
-                if pending_switch or needs_job_sync or active_module != "recommend" or missing_rec_frame:
-                    self._ensure_recommend_ready(state_info, force_job_sync=pending_switch)
-                    if pending_switch:
-                        with self._config_lock:
-                            self._pending_job_switch = False
-                        seen_candidates.clear()
-                        empty_scroll_rounds = 0
+                    # Ensure BOSS is on「推荐」page and synced to the mapped BOSS job before reading cards
+                    with self._config_lock:
+                        pending_switch = self._pending_job_switch
+                        needs_job_sync = bool(self.boss_job_title and not self._recommend_job_synced)
+                    layers = getattr(self.boss, "bound_layers", None)
+                    active_module = self._infer_active_module(state_info)
+                    missing_rec_frame = layers is not None and layers.recommend_frame is None
+                    if pending_switch or needs_job_sync or active_module != "recommend" or missing_rec_frame:
+                        self._ensure_recommend_ready(state_info, force_job_sync=pending_switch or needs_job_sync)
+                        if pending_switch:
+                            with self._config_lock:
+                                self._pending_job_switch = False
+                            seen_candidates.clear()
+                            empty_scroll_rounds = 0
 
-                cards = self.boss.extract_recommend_cards()
+                    cards = self.boss.extract_recommend_cards()
+
                 if not cards and int(self.config.empty_cards_retry_rounds) > 0:
                     retry_wait_s = min(0.6, max(0.05, float(self.config.poll_interval_s) * 2.0))
                     for retry_idx in range(1, int(self.config.empty_cards_retry_rounds) + 1):
                         self._interruptible_sleep(retry_wait_s)
-                        self._pre_action_gate()
-                        state_info = self.boss.detect_state(ax_timeout_s=0.4)
-                        if state_info.get("state") != "workbench_ready":
-                            reason = f"boss_not_ready:{state_info.get('state')}"
-                            self._freeze_run_with_reason(reason)
-                            raise _LoopHalt(reason, state="paused")
-                        layers_retry = getattr(self.boss, "bound_layers", None)
-                        mod_retry = self._infer_active_module(state_info)
-                        if mod_retry != "recommend" or (layers_retry is not None and layers_retry.recommend_frame is None):
-                            self._ensure_recommend_ready(state_info)
-                        cards = self.boss.extract_recommend_cards()
-                        if cards:
-                            self._emit_log(
-                                "info",
-                                f"recommend_cards_loaded_after_retry attempt={retry_idx} cards={len(cards)}",
-                            )
-                            break
+                        with self._ui_lock:
+                            self._pre_action_gate()
+                            state_info = self.boss.detect_state(ax_timeout_s=0.4)
+                            if state_info.get("state") != "workbench_ready":
+                                reason = f"boss_not_ready:{state_info.get('state')}"
+                                self._freeze_run_with_reason(reason)
+                                raise _LoopHalt(reason, state="paused")
+                            layers_retry = getattr(self.boss, "bound_layers", None)
+                            mod_retry = self._infer_active_module(state_info)
+                            if mod_retry != "recommend" or (layers_retry is not None and layers_retry.recommend_frame is None):
+                                self._ensure_recommend_ready(state_info)
+                            cards = self.boss.extract_recommend_cards()
+                            if cards:
+                                self._emit_log(
+                                    "info",
+                                    f"recommend_cards_loaded_after_retry attempt={retry_idx} cards={len(cards)}",
+                                )
+                                break
 
                 unseen: list[tuple[be.RecommendCard, str]] = []
                 for card in cards:
@@ -2828,7 +3051,8 @@ class ElectronGreetingLoop:
 
                 if not unseen:
                     if not cards:
-                        self._emit_no_cards_diagnostic(state_info)
+                        with self._ui_lock:
+                            self._emit_no_cards_diagnostic(state_info)
                         summary.state = "completed"
                         summary.stop_reason = "no_recommend_cards"
                         break
@@ -2838,14 +3062,15 @@ class ElectronGreetingLoop:
                         summary.stop_reason = "cards_exhausted"
                         break
                     # Scroll tail card into view via Gate 0.5 ScrollItemPattern to trigger lazy-load
-                    self._pre_action_gate()
-                    tail = cards[-1]
-                    try:
-                        self.boss.scroll_into_view(tail.element)
-                    except be.BossElectronError:
-                        summary.state = "completed"
-                        summary.stop_reason = "scroll_unavailable"
-                        break
+                    with self._ui_lock:
+                        self._pre_action_gate()
+                        tail = cards[-1]
+                        try:
+                            self.boss.scroll_into_view(tail.element)
+                        except be.BossElectronError:
+                            summary.state = "completed"
+                            summary.stop_reason = "scroll_unavailable"
+                            break
                     self._interruptible_sleep(min(0.4, self.config.poll_interval_s * 2))
                     continue
 
@@ -2860,9 +3085,10 @@ class ElectronGreetingLoop:
                         summary.stop_reason = "max_views_reached"
                         break
 
-                    self._pre_action_gate()
-                    seen_candidates.add(cid)
-                    outcome = self._process_single_card(card, cid, summary)
+                    with self._ui_lock:
+                        self._pre_action_gate()
+                        seen_candidates.add(cid)
+                        outcome = self._process_single_card(card, cid, summary)
                     self._emit_progress(summary, stage="candidate_processed", detail=outcome)
                     candidates_since_reply_check += 1
 
@@ -2875,24 +3101,32 @@ class ElectronGreetingLoop:
                         if rest_after > 0 and consecutive_greetings >= rest_after and rest_seconds > 0:
                             consecutive_greetings = 0
                             candidates_since_reply_check = 0
-                            self._maybe_interleave_auto_reply(summary, trigger="rest_interval", force_scan=True)
+                            nav_rest = self._maybe_interleave_auto_reply(
+                                summary, trigger="rest_interval", force_scan=True
+                            )
                             self._emit_log(
                                 "info",
                                 f"rest_after_greetings count={rest_after} seconds={rest_seconds}",
                             )
                             self._emit_progress(summary, stage="resting", detail=f"{rest_seconds}s")
                             self._interruptible_sleep(rest_seconds)
+                            if nav_rest:
+                                # Recommend DOM was reloaded after visiting Chat: discard stale UIA cards immediately!
+                                break
                             continue
 
                     every_n = max(1, int(self.config.reply_check_every_n or 3))
                     force_reply_scan = candidates_since_reply_check >= every_n
                     if force_reply_scan:
                         candidates_since_reply_check = 0
-                    self._maybe_interleave_auto_reply(
+                    nav_after_cand = self._maybe_interleave_auto_reply(
                         summary,
                         trigger="every_n" if force_reply_scan else "after_candidate",
                         force_scan=force_reply_scan,
                     )
+                    if nav_after_cand:
+                        # Recommend DOM was reloaded after visiting Chat: break immediately to fetch fresh UIA cards!
+                        break
 
                 if summary.state == "completed":
                     break

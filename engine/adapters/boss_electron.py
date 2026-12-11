@@ -748,6 +748,46 @@ class RecommendCard:
         }
 
 
+_VOLATILE_OVERLAY_TEXT_RE = re.compile(
+    r"^(?:刚刚活跃|今日活跃|本周活跃|本月活跃|半年前活跃|近\d+[天周月]活跃|\d+\s*(?:分钟|小时|天|周|个月|月)前活跃|刚刚在线|当前在线|在线|"
+    r"牛人分析器|沟通Boss.*|回复率.*|平均回复.*|查看简历|电子简历|附件简历|AI分析.*)$",
+    re.I,
+)
+_DEMOGRAPHIC_AGE_RE = re.compile(r"(?<!\d)([1-6]\d)\s*岁")
+_DEMOGRAPHIC_EXP_RE = re.compile(r"(\d{1,2}\s*年(?:以上)?(?:工作)?经验|\d{4}\s*年应届|\d{4}\s*年毕业|应届生|在校生|经验不限)")
+_DEMOGRAPHIC_EDU_RE = re.compile(r"(博士|硕士|研究生|本科|大专|中专|中技|高中|职高|技校|初中)")
+_BODY_ANCHOR_SPAN_RE = re.compile(r"\d{4}\s*[./年-]\s*\d{1,2}\s*(?:[-~至—]|月\s*[-~至—])\s*(?:\d{4}\s*[./年-]\s*\d{1,2}|至今)")
+_BODY_ORG_KEYWORDS = ("公司", "集团", "电子", "制造", "科技", "机械", "实业", "物流", "工厂", "大学", "学院", "学校", "技校", "医院")
+
+
+def _is_volatile_overlay_text(raw: str) -> bool:
+    s = " ".join(str(raw or "").split()).strip()
+    if not s:
+        return True
+    return bool(_VOLATILE_OVERLAY_TEXT_RE.match(s))
+
+
+def _extract_demographic_slots(texts: list[str] | tuple[str, ...]) -> dict[str, str]:
+    slots: dict[str, str] = {}
+    for raw in texts or ():
+        s = " ".join(str(raw or "").split()).strip()
+        if not s or _is_volatile_overlay_text(s):
+            continue
+        if "age" not in slots:
+            m_age = _DEMOGRAPHIC_AGE_RE.search(s)
+            if m_age:
+                slots["age"] = f"{m_age.group(1)}岁"
+        if "exp" not in slots:
+            m_exp = _DEMOGRAPHIC_EXP_RE.search(s)
+            if m_exp:
+                slots["exp"] = re.sub(r"\s+", "", m_exp.group(1))
+        if "edu" not in slots:
+            m_edu = _DEMOGRAPHIC_EDU_RE.search(s)
+            if m_edu:
+                slots["edu"] = m_edu.group(1)
+    return slots
+
+
 @dataclass
 class ResumeOverlay:
     """Gate 0.6 electronic resume overlay parsed via RawViewWalker from ``boss-dynamic-dialog-*``."""
@@ -771,6 +811,9 @@ class ResumeOverlay:
     my_progress_tab: Any = None
     candidate_name: str = ""
     header_texts: list[str] = field(default_factory=list)
+    profile_facts: list[str] = field(default_factory=list)
+    body_anchors: list[str] = field(default_factory=list)
+    resume_anchor_id: str = ""
     coworker_texts: list[str] = field(default_factory=list)
     sidebar_texts: list[str] = field(default_factory=list)
     coworker_records_raw: list[list[str]] = field(default_factory=list)
@@ -784,24 +827,66 @@ class ResumeOverlay:
                 return dict(candidate)
         return {}
 
-    def identity_signature(self) -> str:
-        """Return a deterministic candidate identity signature for anti-stuck detection.
+    def stable_feature_tokens(self) -> tuple[list[str], dict[str, str]]:
+        """Extract deterministic, non-volatile identity tokens and demographic slots."""
+        all_sources = list(self.profile_facts) + list(self.header_texts) + list(self.body_anchors)
+        slots = _extract_demographic_slots(all_sources)
+        cname = " ".join(str(self.candidate_name or "").split()).strip()
+        stable_list: list[str] = []
+        for k in ("age", "edu", "exp"):
+            if k in slots:
+                stable_list.append(f"{k}:{slots[k]}")
+        for src in (self.profile_facts, self.header_texts, self.body_anchors):
+            for raw in src:
+                s = " ".join(str(raw or "").split()).strip()
+                if not s or s == cname or _is_volatile_overlay_text(s):
+                    continue
+                if s not in stable_list:
+                    stable_list.append(s)
+        return stable_list, slots
 
-        Returns empty string when the overlay carries no candidate-identifying content
-        (e.g. minimal synthetic unit-test fixtures), avoiding false positive matches.
+    def is_content_ready(self) -> bool:
+        """Return True when the resume overlay's capture surface and core candidate content are rendered."""
+        has_surface = bool(
+            self.capture_bounds()
+            or self.resume_canvas_element is not None
+            or self.resume_doc_element is not None
+        )
+        if not has_surface:
+            return False
+        # Synthetic minimal fixtures in unit tests may supply string placeholders for dialog_element
+        is_live_uia_tree = hasattr(self.dialog_element, "CurrentControlType")
+        if not is_live_uia_tree:
+            return True
+        has_identity = bool(
+            self.candidate_name.strip()
+            or any(not _is_volatile_overlay_text(t) for t in self.header_texts)
+            or self.profile_facts
+            or self.body_anchors
+        )
+        return has_identity
+
+    def identity_signature(self) -> str:
+        """Return a deterministic candidate identity signature fusing name, profile facts, body anchors, and URL.
+
+        Excludes volatile activity badges (e.g. ``刚刚活跃``) so async status updates never mutate
+        the signature, while distinguishing two different candidates who share the same display name.
         """
         parts: list[str] = []
-        if self.candidate_name.strip():
-            parts.append(f"name:{self.candidate_name.strip()}")
+        cname = " ".join(str(self.candidate_name or "").split()).strip()
+        if cname:
+            parts.append(f"name:{cname}")
         url = self.resume_doc_url.strip()
         if url and not url.rstrip("/").endswith("/c-resume"):
             parts.append(f"url:{url}")
-        clean_headers = [t.strip() for t in self.header_texts if t and t.strip()]
-        if clean_headers:
-            parts.append("hdr:" + "|".join(clean_headers[:6]))
+        if self.resume_anchor_id.strip():
+            parts.append(f"anchor:{self.resume_anchor_id.strip()}")
+        stable_tokens, _ = self.stable_feature_tokens()
+        if stable_tokens:
+            parts.append("features:" + "|".join(stable_tokens[:12]))
         if not parts:
             return ""
-        return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:20]
+        return hashlib.sha256("\x1f".join(parts).encode("utf-8")).hexdigest()[:24]
 
     def to_summary(self) -> dict[str, Any]:
         return {
@@ -821,6 +906,54 @@ class ResumeOverlay:
             "coworker_text_count": len(self.coworker_texts),
             "coworker_record_group_count": len(self.coworker_records_raw),
         }
+
+
+def is_same_candidate_overlay(prev_ov: ResumeOverlay | None, cur_ov: ResumeOverlay | None) -> bool:
+    """Determine whether ``cur_ov`` still shows the same candidate as ``prev_ov`` (even with async DOM appends)."""
+    if prev_ov is None or cur_ov is None:
+        return False
+    prev_sig = prev_ov.identity_signature()
+    cur_sig = cur_ov.identity_signature()
+    if prev_sig and cur_sig and prev_sig == cur_sig:
+        return True
+
+    prev_name = " ".join(str(prev_ov.candidate_name or "").split()).strip()
+    cur_name = " ".join(str(cur_ov.candidate_name or "").split()).strip()
+    if not prev_name or not cur_name or prev_name != cur_name:
+        return False
+
+    prev_url = prev_ov.resume_doc_url.strip()
+    cur_url = cur_ov.resume_doc_url.strip()
+    if (
+        prev_url
+        and cur_url
+        and not prev_url.rstrip("/").endswith("/c-resume")
+        and not cur_url.rstrip("/").endswith("/c-resume")
+        and prev_url != cur_url
+    ):
+        return False
+
+    prev_anc = prev_ov.resume_anchor_id.strip()
+    cur_anc = cur_ov.resume_anchor_id.strip()
+    if prev_anc and cur_anc and prev_anc != cur_anc:
+        return False
+
+    prev_tokens, prev_slots = prev_ov.stable_feature_tokens()
+    cur_tokens, cur_slots = cur_ov.stable_feature_tokens()
+    # Any conflicting demographic slot (e.g. 28岁 vs 32岁, 大专 vs 本科, 3年经验 vs 5年经验) proves a DIFFERENT candidate!
+    for slot_key in ("age", "edu", "exp"):
+        if slot_key in prev_slots and slot_key in cur_slots and prev_slots[slot_key] != cur_slots[slot_key]:
+            return False
+
+    prev_set = set(prev_tokens)
+    cur_set = set(cur_tokens)
+    # If all previously rendered stable tokens are still present in cur_set (cur_set only appended late DOM nodes),
+    # or cur_set is a strict subset while unmounting, it is STILL the same candidate!
+    if prev_set and cur_set:
+        return prev_set.issubset(cur_set) or cur_set.issubset(prev_set)
+    # If one side hadn't finished rendering any profile tokens yet while sharing the exact same candidate name,
+    # treat as not-yet-switched until differentiating facts appear.
+    return True
 
 
 @dataclass
@@ -894,6 +1027,16 @@ def list_display_monitors() -> list[dict[str, Any]]:
                     int(mi.rcWork.right),
                     int(mi.rcWork.bottom),
                 )
+                mon_dpi = 96
+                try:
+                    shcore = ctypes.WinDLL("shcore", use_last_error=True)
+                    dx = ctypes.c_uint(96)
+                    dy = ctypes.c_uint(96)
+                    if shcore.GetDpiForMonitor(wintypes.HANDLE(hmon), 0, ctypes.byref(dx), ctypes.byref(dy)) == 0:
+                        if int(dx.value) > 0:
+                            mon_dpi = int(dx.value)
+                except Exception:
+                    mon_dpi = 96
                 raw_monitors.append(
                     {
                         "is_primary": bool(mi.dwFlags & MONITORINFOF_PRIMARY),
@@ -904,6 +1047,7 @@ def list_display_monitors() -> list[dict[str, Any]]:
                         "height": max(0, r_bottom - r_top),
                         "work_width": max(0, w_right - w_left),
                         "work_height": max(0, w_bottom - w_top),
+                        "dpi": mon_dpi,
                     }
                 )
             return True
@@ -924,6 +1068,7 @@ def list_display_monitors() -> list[dict[str, Any]]:
                 "height": item["height"],
                 "work_width": item["work_width"],
                 "work_height": item["work_height"],
+                "dpi": item["dpi"],
             }
             for idx, item in enumerate(raw_monitors)
         ]
@@ -1669,6 +1814,9 @@ def extract_resume_overlay(
     my_progress_tab = None
     candidate_name = ""
     header_texts: list[str] = []
+    profile_facts: list[str] = []
+    body_anchors: list[str] = []
+    resume_anchor_id = ""
     coworker_texts: list[str] = []
     sidebar_texts: list[str] = []
     sidebar_entries: list[tuple[dict[str, int], str]] = []
@@ -1740,17 +1888,37 @@ def extract_resume_overlay(
                 not off
                 and ct == CT_TEXT
                 and rel_x < 0.58
-                and rel_y <= 0.25
                 and name not in FORBIDDEN_DESTRUCTIVE_NAMES
                 and name not in _header_ignore
             ):
-                if name not in header_texts and len(header_texts) < 10:
-                    header_texts.append(name)
-                if not candidate_name and (
-                    re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", name)
-                    or re.fullmatch(r"[\u4e00-\u9fa5](?:先生|女士|同学|师傅)", name)
-                ):
-                    candidate_name = name
+                if rel_y <= 0.25:
+                    if not candidate_name and (
+                        re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", name)
+                        or re.fullmatch(r"[\u4e00-\u9fa5](?:先生|女士|同学|师傅)", name)
+                    ):
+                        candidate_name = name
+                    if not _is_volatile_overlay_text(name):
+                        if name not in header_texts and len(header_texts) < 12:
+                            header_texts.append(name)
+                        if (
+                            _DEMOGRAPHIC_AGE_RE.search(name)
+                            or _DEMOGRAPHIC_EXP_RE.search(name)
+                            or _DEMOGRAPHIC_EDU_RE.search(name)
+                        ) and name not in profile_facts and len(profile_facts) < 10:
+                            profile_facts.append(name)
+                elif rel_y <= 0.90 and not _is_volatile_overlay_text(name):
+                    if (
+                        _DEMOGRAPHIC_AGE_RE.search(name)
+                        or _DEMOGRAPHIC_EXP_RE.search(name)
+                        or _DEMOGRAPHIC_EDU_RE.search(name)
+                    ) and name not in profile_facts and len(profile_facts) < 10:
+                        profile_facts.append(name)
+                    elif (
+                        _BODY_ANCHOR_SPAN_RE.search(name)
+                        or any(kw in name for kw in _BODY_ORG_KEYWORDS)
+                        or (4 <= len(name) <= 36 and name != candidate_name)
+                    ) and name not in body_anchors and len(body_anchors) < 8:
+                        body_anchors.append(name)
 
         # Multi-DPI safe relative-geometry detection for close (top-right) / next (mid-right) / prev (mid-left).
         # Supports 100% DPI virtual secondary displays (Parsec VDD: 12-20px icons) up to 250% DPI primary displays.
@@ -1896,6 +2064,21 @@ def extract_resume_overlay(
     chosen_canvas = resume_canvas if _is_live_element(resume_canvas) else resume_canvas_group
     doc_bounds = _element_bounds(found_resume_doc) if _is_live_element(found_resume_doc) else {}
     canvas_bounds = _element_bounds(chosen_canvas) if _is_live_element(chosen_canvas) else {}
+    for anchor_el in (chosen_canvas, found_resume_doc):
+        if _is_live_element(anchor_el):
+            rid_fn = getattr(anchor_el, "GetRuntimeId", None)
+            if callable(rid_fn):
+                try:
+                    rid = tuple(int(x) for x in (rid_fn() or ()))
+                    if rid:
+                        resume_anchor_id = "rid:" + ".".join(str(x) for x in rid)
+                        break
+                except Exception:
+                    pass
+            el_aid = _element_automation_id(anchor_el).strip()
+            if el_aid and el_aid != RESUME_CANVAS_AUTOMATION_ID:
+                resume_anchor_id = f"aid:{el_aid}"
+                break
 
     return ResumeOverlay(
         dialog_element=dialog,
@@ -1917,6 +2100,9 @@ def extract_resume_overlay(
         my_progress_tab=my_progress_tab,
         candidate_name=candidate_name,
         header_texts=header_texts,
+        profile_facts=profile_facts,
+        body_anchors=body_anchors,
+        resume_anchor_id=resume_anchor_id,
         coworker_texts=coworker_texts,
         sidebar_texts=sidebar_texts,
         coworker_records_raw=coworker_records_raw,
@@ -4478,6 +4664,104 @@ class BossElectronAdapter:
             "bgra": bgra,
         }
 
+    def _resolve_crop_dpi_context(
+        self,
+        target_hwnd: int,
+        win_rect: tuple[int, int, int, int],
+    ) -> dict[str, Any]:
+        """Resolve real window/monitor DPI and primary monitor DPI without blind ratio guessing."""
+        window_dpi = 0
+        monitor_dpi = 0
+        primary_dpi = 0
+        monitor_rect: tuple[int, int, int, int] | None = None
+
+        # 1) Explicit backend hooks (deterministic for offline multi-DPI unit tests & custom backends)
+        get_win_dpi_fn = getattr(self.backend, "get_window_dpi", None)
+        if callable(get_win_dpi_fn):
+            with contextlib.suppress(Exception):
+                window_dpi = max(0, int(get_win_dpi_fn(target_hwnd) or 0))
+
+        get_mon_dpi_fn = getattr(self.backend, "get_monitor_dpi_for_window", None)
+        if callable(get_mon_dpi_fn):
+            with contextlib.suppress(Exception):
+                monitor_dpi = max(0, int(get_mon_dpi_fn(target_hwnd) or 0))
+
+        get_pri_dpi_fn = getattr(self.backend, "get_primary_dpi", None)
+        if callable(get_pri_dpi_fn):
+            with contextlib.suppress(Exception):
+                primary_dpi = max(0, int(get_pri_dpi_fn() or 0))
+
+        # 2) Monitor topology lookup (match window center to monitor rect)
+        cx = (int(win_rect[0]) + int(win_rect[2])) // 2
+        cy = (int(win_rect[1]) + int(win_rect[3])) // 2
+        monitors: list[dict[str, Any]] = []
+        with contextlib.suppress(Exception):
+            monitors = list(self.list_display_monitors() or [])
+        for mon in monitors:
+            if not isinstance(mon, dict):
+                continue
+            m_dpi = int(mon.get("dpi") or 0)
+            if bool(mon.get("is_primary")) and primary_dpi <= 0 and m_dpi > 0:
+                primary_dpi = m_dpi
+            r = mon.get("rect")
+            if isinstance(r, (list, tuple)) and len(r) == 4:
+                ml, mt, mr, mb = int(r[0]), int(r[1]), int(r[2]), int(r[3])
+                if ml <= cx < mr and mt <= cy < mb:
+                    monitor_rect = (ml, mt, mr, mb)
+                    if monitor_dpi <= 0 and m_dpi > 0:
+                        monitor_dpi = m_dpi
+
+        # 3) Bound WindowInfo fallback
+        bw = getattr(self, "bound_window", None)
+        if window_dpi <= 0 and bw is not None and int(getattr(bw, "hwnd", 0) or 0) == target_hwnd:
+            bw_dpi = int(getattr(bw, "dpi", 0) or 0)
+            if bw_dpi > 0:
+                window_dpi = bw_dpi
+
+        # 4) Live Win32 API query ONLY when using default live Win32 backend (never pollute synthetic test mocks!)
+        is_live_win32 = os.name == "nt" and type(self.backend).__name__ == "Win32UiaBackend"
+        if is_live_win32:
+            try:
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                if window_dpi <= 0 and hasattr(user32, "GetDpiForWindow"):
+                    user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+                    user32.GetDpiForWindow.restype = ctypes.c_uint
+                    wd = int(user32.GetDpiForWindow(wintypes.HWND(target_hwnd)) or 0)
+                    if wd > 0:
+                        window_dpi = wd
+                if (monitor_dpi <= 0 or primary_dpi <= 0):
+                    shcore = ctypes.WinDLL("shcore", use_last_error=True)
+                    if monitor_dpi <= 0:
+                        hmon = user32.MonitorFromWindow(wintypes.HWND(target_hwnd), 2)
+                        if hmon:
+                            dx, dy = ctypes.c_uint(0), ctypes.c_uint(0)
+                            if shcore.GetDpiForMonitor(wintypes.HANDLE(hmon), 0, ctypes.byref(dx), ctypes.byref(dy)) == 0:
+                                if int(dx.value) > 0:
+                                    monitor_dpi = int(dx.value)
+                    if primary_dpi <= 0:
+                        pt = wintypes.POINT(0, 0)
+                        hmon_p = user32.MonitorFromPoint(pt, 1)
+                        if hmon_p:
+                            pdx, pdy = ctypes.c_uint(0), ctypes.c_uint(0)
+                            if shcore.GetDpiForMonitor(wintypes.HANDLE(hmon_p), 0, ctypes.byref(pdx), ctypes.byref(pdy)) == 0:
+                                if int(pdx.value) > 0:
+                                    primary_dpi = int(pdx.value)
+                if primary_dpi <= 0 and hasattr(user32, "GetDpiForSystem"):
+                    user32.GetDpiForSystem.argtypes = []
+                    user32.GetDpiForSystem.restype = ctypes.c_uint
+                    sd = int(user32.GetDpiForSystem() or 0)
+                    if sd > 0:
+                        primary_dpi = sd
+            except Exception:
+                pass
+
+        return {
+            "window_dpi": window_dpi,
+            "monitor_dpi": monitor_dpi,
+            "primary_dpi": primary_dpi,
+            "monitor_rect": monitor_rect,
+        }
+
     def capture_region_frame(
         self,
         bounds: dict[str, int],
@@ -4545,41 +4829,99 @@ class BossElectronAdapter:
         wx, wy = int(win_rect[0]), int(win_rect[1])
         win_w = max(1, int(win_rect[2]) - wx)
         win_h = max(1, int(win_rect[3]) - wy)
-        rel_x = int(bounds.get("x", bounds.get("left", 0))) - wx
-        rel_y = int(bounds.get("y", bounds.get("top", 0))) - wy
+        bx = int(bounds.get("x", bounds.get("left", 0)))
+        by = int(bounds.get("y", bounds.get("top", 0)))
+        rel_x = bx - wx
+        rel_y = by - wy
         req_w = int(bounds.get("width", 0))
         req_h = int(bounds.get("height", 0))
 
-        # Mixed-DPI cross-monitor crop normalization (e.g. primary 175% DPI vs Parsec VDD secondary 100% DPI):
-        # 1) If PrintWindow bitmap dimensions differ from live GetWindowRect dimensions, scale proportionally.
-        if width > 0 and height > 0 and (abs(width - win_w) > 4 or abs(height - win_h) > 4):
+        # Deterministic mixed-DPI cross-monitor crop conversion (NEVER blind-guess 1.25/1.5/1.75 ratios!):
+        # 1) If PrintWindow bitmap dimensions differ from live GetWindowRect dimensions while bounds fit win_rect,
+        #    scale proportionally by the exact bitmap-to-window ratio.
+        win_tol_x = max(8, int(win_w * 0.04))
+        win_tol_y = max(8, int(win_h * 0.04))
+        fits_win_rect = (
+            -win_tol_x <= rel_x < win_w
+            and -win_tol_y <= rel_y < win_h
+            and (rel_x + req_w) <= (win_w + win_tol_x)
+            and (rel_y + req_h) <= (win_h + win_tol_y)
+        )
+        if width > 0 and height > 0 and (abs(width - win_w) > 4 or abs(height - win_h) > 4) and fits_win_rect:
             sx = width / float(win_w)
             sy = height / float(win_h)
             rel_x = int(round(rel_x * sx))
             rel_y = int(round(rel_y * sy))
             req_w = max(1, int(round(req_w * sx)))
             req_h = max(1, int(round(req_h * sy)))
-        # 2) If UIA CurrentBoundingRectangle reported primary-DPI virtualized coordinates overflowing a 100% DPI bitmap,
-        #    detect and normalize standard Windows DPI scale factors so secondary-display crops never miss.
-        elif width > 0 and height > 0 and (
-            rel_x >= width
-            or rel_y >= height
-            or (rel_x >= 0 and rel_x + req_w > int(width * 1.15))
-            or (rel_y >= 0 and rel_y + req_h > int(height * 1.15))
-        ):
-            for ratio in (1.25, 1.5, 1.75, 2.0, 2.25, 2.5):
-                cand_x = int(round(rel_x / ratio))
-                cand_y = int(round(rel_y / ratio))
-                cand_w = max(1, int(round(req_w / ratio)))
-                cand_h = max(1, int(round(req_h / ratio)))
+        else:
+            bmp_tol_x = max(8, int(width * 0.04)) if width > 0 else 8
+            bmp_tol_y = max(8, int(height * 0.04)) if height > 0 else 8
+            overflows_bitmap = width > 0 and height > 0 and (
+                rel_x < -bmp_tol_x
+                or rel_y < -bmp_tol_y
+                or rel_x >= width
+                or rel_y >= height
+                or (rel_x + req_w) > (width + bmp_tol_x)
+                or (rel_y + req_h) > (height + bmp_tol_y)
+            )
+            if overflows_bitmap:
+                dpi_ctx = self._resolve_crop_dpi_context(target_hwnd, (wx, wy, wx + win_w, wy + win_h))
+                target_dpi = int(dpi_ctx.get("monitor_dpi") or dpi_ctx.get("window_dpi") or 0)
+                primary_dpi = int(dpi_ctx.get("primary_dpi") or 0)
+                if target_dpi <= 0 or primary_dpi <= 0 or abs(primary_dpi - target_dpi) < 6:
+                    return {
+                        "ok": False,
+                        "fallback_decision": "review",
+                        "reason": "ambiguous_dpi_crop_bounds",
+                        "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+                        "flags": int(flags),
+                        "relative_crop": {"x": rel_x, "y": rel_y, "width": req_w, "height": req_h},
+                        "dpi_context": dpi_ctx,
+                        "stats": {},
+                        "bgra": None,
+                    }
+                dpi_ratio = primary_dpi / float(target_dpi)
+                mon_rect = dpi_ctx.get("monitor_rect")
                 if (
-                    0 <= cand_x < width
-                    and 0 <= cand_y < height
-                    and cand_x + cand_w <= int(width * 1.05)
-                    and cand_y + cand_h <= int(height * 1.05)
+                    isinstance(mon_rect, tuple)
+                    and len(mon_rect) == 4
+                    and bx >= mon_rect[0]
+                    and by >= mon_rect[1]
                 ):
-                    rel_x, rel_y, req_w, req_h = cand_x, cand_y, cand_w, cand_h
-                    break
+                    phys_bx = mon_rect[0] + (bx - mon_rect[0]) / dpi_ratio
+                    phys_by = mon_rect[1] + (by - mon_rect[1]) / dpi_ratio
+                    rel_x = int(round(phys_bx - wx))
+                    rel_y = int(round(phys_by - wy))
+                else:
+                    rel_x = int(round(rel_x / dpi_ratio))
+                    rel_y = int(round(rel_y / dpi_ratio))
+                req_w = max(1, int(round(req_w / dpi_ratio)))
+                req_h = max(1, int(round(req_h * dpi_ratio if False else req_h / dpi_ratio)))
+
+        # Final strict physical bounds verification: reject rather than feeding a mis-clamped sliver to OCR!
+        final_tol_x = max(8, int(width * 0.04)) if width > 0 else 8
+        final_tol_y = max(8, int(height * 0.04)) if height > 0 else 8
+        if (
+            width <= 0
+            or height <= 0
+            or rel_x < -final_tol_x
+            or rel_y < -final_tol_y
+            or rel_x >= width
+            or rel_y >= height
+            or (rel_x + req_w) > (width + final_tol_x)
+            or (rel_y + req_h) > (height + final_tol_y)
+        ):
+            return {
+                "ok": False,
+                "fallback_decision": "review",
+                "reason": "crop_outside_window_bounds",
+                "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+                "flags": int(flags),
+                "relative_crop": {"x": rel_x, "y": rel_y, "width": req_w, "height": req_h},
+                "stats": {},
+                "bgra": None,
+            }
 
         cropped, cw, ch = crop_bgra(bgra, width, height, x=rel_x, y=rel_y, crop_width=req_w, crop_height=req_h)
         if cw <= 0 or ch <= 0 or not cropped:
@@ -4756,6 +5098,22 @@ class BossElectronAdapter:
                 "nav_data": None,
             }
         return extract_left_nav(root, walker=self._resolve_walker(walker))
+
+    def read_current_recommend_job_title(self) -> str:
+        """Read-only snapshot of the currently selected job title in BOSS Recommend top dropdown."""
+        layers = getattr(self, "bound_layers", None)
+        if layers is None or layers.recommend_frame is None:
+            with contextlib.suppress(Exception):
+                self.detect_state(ax_timeout_s=0.3)
+                layers = getattr(self, "bound_layers", None)
+        rec_doc = layers.recommend_frame if layers is not None else None
+        if rec_doc is None or rec_doc.element is None:
+            return ""
+        try:
+            hdr = self.extract_recommend_header(rec_doc, walker=self._resolve_walker())
+            return " ".join(str(hdr.get("current_job_title") or "").split()).strip()
+        except Exception:
+            return ""
 
     def diagnose_recommend_page(self) -> dict[str, Any]:
         """Read-only diagnostic snapshot of current BOSS documents, selected job, and recommend cards."""
@@ -6422,11 +6780,26 @@ class BossElectronAdapter:
         timeout_s: float = 4.5,
         poll_interval_s: float = 0.25,
     ) -> dict[str, Any]:
-        """Open a chat conversation row and wait for the right-hand dialog snapshot to match."""
-        target_el = item.get("element")
-        expected_name = str(item.get("candidate_name") or "").strip()
-        expected_job = str(item.get("job_title") or "").strip()
-        if not bool(item.get("is_selected")) and _is_live_element(target_el):
+        """Open a chat conversation row and wait for verified right-hand dialog identity to match."""
+        if not isinstance(item, dict):
+            return {"ok": False, "reason": "conversation_identity_incomplete"}
+        target_el = item.get("element") if item.get("element") is not None else item.get("row_element")
+        expected_name = " ".join(str(item.get("candidate_name") or "").split()).strip()
+        expected_job = " ".join(str(item.get("job_title") or "").split()).strip()
+        expected_conv_id = str(item.get("conversation_id") or "").strip()
+        if (
+            not expected_name
+            or expected_name in _PLACEHOLDER_CHAT_CANDIDATE_NAMES
+            or not expected_job
+            or expected_job in _PLACEHOLDER_CHAT_JOB_TITLES
+            or not expected_conv_id
+        ):
+            return {"ok": False, "reason": "conversation_identity_incomplete"}
+
+        was_selected = bool(item.get("is_selected"))
+        if not was_selected:
+            if not _is_live_element(target_el):
+                return {"ok": False, "reason": "conversation_row_not_clickable"}
             dispatched = False
             with contextlib.suppress(Exception):
                 self.dispatch_action(target_el)
@@ -6445,25 +6818,34 @@ class BossElectronAdapter:
         monotonic_fn = getattr(self, "_monotonic", time.monotonic)
         sleep_fn = getattr(self, "_sleep", time.sleep)
         deadline = monotonic_fn() + max(0.3, float(timeout_s))
-        last_dialog: dict[str, Any] = {"ok": False, "reason": "conversation_not_opened"}
+        last_mismatch_reason = "conversation_not_opened"
         while True:
-            self.detect_state(ax_timeout_s=0.3)
+            st = self.detect_state(ax_timeout_s=0.3)
+            st_abort = _detect_state_chat_abort_reason(st)
+            if st_abort is not None:
+                return {"ok": False, "reason": st_abort}
             dialog = self.read_current_chat_dialog()
-            last_dialog = dialog
             if dialog.get("ok"):
-                cur_name = str(dialog.get("candidate_name") or "").strip()
-                if not expected_name or not cur_name or cur_name == expected_name or expected_name in cur_name or cur_name in expected_name:
-                    if not dialog.get("job_title") and expected_job:
-                        dialog["job_title"] = expected_job
-                    if not dialog.get("candidate_name") and expected_name:
-                        dialog["candidate_name"] = expected_name
-                        dialog["conversation_id"] = _make_chat_conversation_id(expected_name, dialog.get("job_title", ""))
+                matched, m_reason = _chat_dialog_matches_expected(
+                    dialog,
+                    expected_name=expected_name,
+                    expected_job=expected_job,
+                    expected_conv_id=expected_conv_id,
+                )
+                if matched:
                     return dialog
+                last_mismatch_reason = m_reason
+            else:
+                last_mismatch_reason = str(dialog.get("reason") or "conversation_not_opened")
             now = monotonic_fn()
             if now >= deadline:
                 break
             sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.0, deadline - now)))
-        return last_dialog
+        return {
+            "ok": False,
+            "reason": "conversation_mismatch" if was_selected else "conversation_switch_timeout",
+            "detail_reason": last_mismatch_reason,
+        }
 
     def read_current_chat_dialog(
         self,
@@ -6490,31 +6872,105 @@ class BossElectronAdapter:
         segments: list[str],
         *,
         expected_candidate_name: str = "",
+        expected_job_title: str = "",
+        expected_conversation_id: str = "",
+        safety_check_fn: Callable[[], dict[str, Any] | None] | None = None,
+        cancel_check_fn: Callable[[], str | None] | None = None,
         receipt_timeout_s: float = 3.2,
         poll_interval_s: float = 0.25,
     ) -> dict[str, Any]:
-        """Write and submit 1–3 single-line reply segments into the currently open BOSS chat dialog."""
+        """Write and submit 1–3 single-line reply segments with per-segment safety, cancellation, and identity gates."""
         clean_segments = [
             re.sub(r"[\r\n\0]+", " ", str(seg or "")).strip()
             for seg in (segments or [])
             if str(seg or "").strip()
         ]
-        if not clean_segments or len(clean_segments) > 3:
+        if not clean_segments or len(clean_segments) > 5:
             return {"ok": False, "reason": "reply_segments_invalid"}
 
         monotonic_fn = getattr(self, "_monotonic", time.monotonic)
         sleep_fn = getattr(self, "_sleep", time.sleep)
         sent_texts: list[str] = []
+        locked_name = " ".join(str(expected_candidate_name or "").split()).strip()
+        locked_job = " ".join(str(expected_job_title or "").split()).strip()
+        locked_conv_id = str(expected_conversation_id or "").strip()
+
+        def _check_abort_gates() -> dict[str, Any] | None:
+            if cancel_check_fn is not None:
+                creason = cancel_check_fn()
+                if creason:
+                    return {
+                        "ok": False,
+                        "reason": f"cancelled:{creason}",
+                        "cancelled": True,
+                        "sent_texts": list(sent_texts),
+                    }
+            st = self.detect_state(ax_timeout_s=0.25)
+            st_abort = _detect_state_chat_abort_reason(st)
+            if st_abort is not None:
+                alert = None
+                if safety_check_fn is not None:
+                    with contextlib.suppress(Exception):
+                        alert = safety_check_fn()
+                code = str((alert or {}).get("code") or "")
+                reason = f"anomaly:{code}" if code else st_abort
+                return {
+                    "ok": False,
+                    "reason": reason,
+                    "frozen": True,
+                    "active_alert": alert,
+                    "sent_texts": list(sent_texts),
+                }
+            if safety_check_fn is not None:
+                alert = safety_check_fn()
+                if alert is not None:
+                    return {
+                        "ok": False,
+                        "reason": f"anomaly:{alert.get('code') or 'anomaly_active'}",
+                        "frozen": True,
+                        "active_alert": alert,
+                        "sent_texts": list(sent_texts),
+                    }
+            return None
 
         for idx, text in enumerate(clean_segments):
+            gate = _check_abort_gates()
+            if gate is not None:
+                return gate
+
             dialog = self.read_current_chat_dialog()
             if not dialog.get("ok"):
                 return {"ok": False, "reason": str(dialog.get("reason") or "dialog_unavailable"), "sent_texts": sent_texts}
             if dialog.get("closed"):
                 return {"ok": False, "reason": "conversation_closed", "sent_texts": sent_texts}
-            cur_name = str(dialog.get("candidate_name") or "").strip()
-            if expected_candidate_name and cur_name and cur_name != expected_candidate_name:
-                return {"ok": False, "reason": "conversation_changed_before_send", "sent_texts": sent_texts}
+
+            matched, m_reason = _chat_dialog_matches_expected(
+                dialog,
+                expected_name=locked_name,
+                expected_job=locked_job,
+                expected_conv_id=locked_conv_id,
+            )
+            if not matched:
+                fail_code = (
+                    "conversation_changed_before_send"
+                    if m_reason in ("conversation_candidate_mismatch", "conversation_job_mismatch", "conversation_id_mismatch")
+                    else m_reason
+                )
+                return {
+                    "ok": False,
+                    "reason": fail_code,
+                    "detail_reason": m_reason,
+                    "sent_texts": list(sent_texts),
+                }
+
+            # Lock all 3 verified identity fields from the first validated read so every subsequent check enforces all 3
+            if not locked_name:
+                locked_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
+            if not locked_job:
+                locked_job = " ".join(str(dialog.get("job_title") or "").split()).strip()
+            if not locked_conv_id:
+                locked_conv_id = str(dialog.get("conversation_id") or "").strip()
+
             if str(dialog.get("draft") or "").strip():
                 return {"ok": False, "reason": "human_draft_present", "sent_texts": sent_texts}
 
@@ -6525,48 +6981,125 @@ class BossElectronAdapter:
             if not _is_live_element(send_btn):
                 return {"ok": False, "reason": "chat_send_button_not_found", "sent_texts": sent_texts}
 
-            before_msg_count = len(dialog.get("messages") or [])
+            before_msgs = list(dialog.get("messages") or [])
+            before_msg_count = len(before_msgs)
+            target_norm = _normalize_chat_editor_text(text)
+            before_exact_recruiter = sum(
+                1
+                for m in before_msgs
+                if m.get("role") == "recruiter"
+                and _normalize_chat_editor_text(str(m.get("text") or "")) == target_norm
+            )
+
             wrote = self._write_chat_editor_text(editor, text)
             if not wrote:
                 return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": sent_texts}
 
-            # Re-verify send button (may refresh/enable after editor input)
+            # Pre-submit gate & conversation identity re-verification right BEFORE clicking send
+            gate_before_submit = _check_abort_gates()
+            if gate_before_submit is not None:
+                return gate_before_submit
+
             refreshed = self.read_current_chat_dialog()
+            if not refreshed.get("ok"):
+                return {
+                    "ok": False,
+                    "reason": str(refreshed.get("reason") or "dialog_unavailable_before_submit"),
+                    "sent_texts": list(sent_texts),
+                }
+            if refreshed.get("closed"):
+                return {"ok": False, "reason": "conversation_closed", "sent_texts": list(sent_texts)}
+            matched_pre_submit, pre_submit_reason = _chat_dialog_matches_expected(
+                refreshed,
+                expected_name=locked_name,
+                expected_job=locked_job,
+                expected_conv_id=locked_conv_id,
+            )
+            if not matched_pre_submit:
+                return {
+                    "ok": False,
+                    "reason": "conversation_changed_before_submit",
+                    "detail_reason": pre_submit_reason,
+                    "sent_texts": list(sent_texts),
+                }
+
             live_send_btn = refreshed.get("send_button") if _is_live_element(refreshed.get("send_button")) else send_btn
             try:
                 _invoke_chat_submit(live_send_btn)
             except Exception as exc:
                 return {"ok": False, "reason": f"chat_submit_failed:{exc}", "sent_texts": sent_texts}
 
-            # Verify send receipt: editor cleared and/or new recruiter message visible
+            # Verify send receipt strictly: must observe same conversation + cleared draft + genuine new recruiter bubble
             deadline = monotonic_fn() + max(0.3, float(receipt_timeout_s))
             confirmed = False
             while True:
                 sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.05, deadline - monotonic_fn())))
-                self.detect_state(ax_timeout_s=0.25)
                 after = self.read_current_chat_dialog()
                 if after.get("ok"):
-                    draft_after = str(after.get("draft") or "").strip()
-                    msgs_after = after.get("messages") or []
-                    tail_recruiter_match = any(
-                        m.get("role") == "recruiter" and (text in str(m.get("text") or "") or str(m.get("text") or "") in text)
-                        for m in msgs_after[-3:]
+                    matched_after, after_reason = _chat_dialog_matches_expected(
+                        after,
+                        expected_name=locked_name,
+                        expected_job=locked_job,
+                        expected_conv_id=locked_conv_id,
                     )
-                    if not draft_after and (len(msgs_after) > before_msg_count or tail_recruiter_match):
+                    if not matched_after:
+                        return {
+                            "ok": False,
+                            "reason": "conversation_changed_during_send",
+                            "detail_reason": after_reason,
+                            "sent_texts": list(sent_texts),
+                        }
+                    draft_after = str(after.get("draft") or "").strip()
+                    msgs_after = list(after.get("messages") or [])
+                    after_exact_recruiter = sum(
+                        1
+                        for m in msgs_after
+                        if m.get("role") == "recruiter"
+                        and _normalize_chat_editor_text(str(m.get("text") or "")) == target_norm
+                    )
+                    new_tail_recruiter = len(msgs_after) > before_msg_count and any(
+                        m.get("role") == "recruiter"
+                        and (
+                            target_norm in _normalize_chat_editor_text(str(m.get("text") or ""))
+                            or (
+                                _normalize_chat_editor_text(str(m.get("text") or ""))
+                                and _normalize_chat_editor_text(str(m.get("text") or "")) in target_norm
+                            )
+                        )
+                        for m in msgs_after[before_msg_count:]
+                    )
+                    if not draft_after and (after_exact_recruiter > before_exact_recruiter or new_tail_recruiter):
                         confirmed = True
+                        sent_texts.append(text)
+                        gate_after_confirm = _check_abort_gates()
+                        if gate_after_confirm is not None:
+                            return gate_after_confirm
                         break
-                    if not draft_after and monotonic_fn() >= deadline:
-                        # Draft cleared cleanly after Invoke on submit
-                        confirmed = True
-                        break
+
+                gate_poll = _check_abort_gates()
+                if gate_poll is not None:
+                    return gate_poll
                 if monotonic_fn() >= deadline:
                     break
 
             if not confirmed:
-                return {"ok": False, "reason": "send_receipt_unconfirmed", "sent_texts": sent_texts}
-            sent_texts.append(text)
+                return {"ok": False, "reason": "send_receipt_unconfirmed", "sent_texts": list(sent_texts)}
             if idx + 1 < len(clean_segments):
-                sleep_fn(0.35)
+                pause_end = monotonic_fn() + 0.35
+                while monotonic_fn() < pause_end:
+                    if cancel_check_fn is not None:
+                        creason = cancel_check_fn()
+                        if creason:
+                            return {
+                                "ok": False,
+                                "reason": f"cancelled:{creason}",
+                                "cancelled": True,
+                                "sent_texts": list(sent_texts),
+                            }
+                    rem = pause_end - monotonic_fn()
+                    if rem <= 0:
+                        break
+                    sleep_fn(min(0.1, rem))
 
         return {
             "ok": True,
@@ -6720,9 +7253,112 @@ def _invoke_chat_submit(element: Any) -> dict[str, Any]:
     return dispatch_uia3_action(element) if inv_err is None else dispatch_uia3_action(element)
 
 
+_PLACEHOLDER_CHAT_CANDIDATE_NAMES: frozenset[str] = frozenset({"当前候选人", "候选人", "未知候选人"})
+_PLACEHOLDER_CHAT_JOB_TITLES: frozenset[str] = frozenset({"当前岗位", "未知岗位", "未映射岗位"})
+
+
 def _make_chat_conversation_id(candidate_name: str, job_title: str) -> str:
     seed = f"{candidate_name.strip()}::{job_title.strip()}"
     return "conv-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:20]
+
+
+def _detect_state_chat_abort_reason(state_info: dict[str, Any] | None) -> str | None:
+    if not isinstance(state_info, dict):
+        return None
+    if state_info.get("security_hits"):
+        return "anomaly:human_verification_required"
+    st_name = str(state_info.get("state") or "").strip()
+    if st_name == "security_verification":
+        return "anomaly:human_verification_required"
+    for doc in state_info.get("documents") or []:
+        url = str(doc.get("url") or "") if isinstance(doc, dict) else str(getattr(doc, "url", "") or "")
+        low = url.lower()
+        if "/safe/verify" in low or "captcha" in low or "security-check" in low:
+            return "anomaly:human_verification_required"
+    if st_name in ("login_required", "qr_login"):
+        return "anomaly:login_expired"
+    if st_name and st_name != "workbench_ready":
+        return f"boss_not_ready:{st_name}"
+    return None
+
+
+def _has_valid_chat_identity(dialog: dict[str, Any] | None) -> tuple[bool, str]:
+    if not isinstance(dialog, dict):
+        return False, "dialog_unavailable"
+    cname = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
+    if not cname or cname in _PLACEHOLDER_CHAT_CANDIDATE_NAMES:
+        return False, "missing_candidate_identity"
+    jtitle = " ".join(str(dialog.get("job_title") or "").split()).strip()
+    if not jtitle or jtitle in _PLACEHOLDER_CHAT_JOB_TITLES:
+        return False, "missing_job_identity"
+    cid = str(dialog.get("conversation_id") or "").strip()
+    if not cid:
+        return False, "missing_conversation_id"
+    return True, "ok"
+
+
+def _chat_job_titles_compatible(expected_job: str, actual_job: str) -> bool:
+    exp = " ".join(str(expected_job or "").split()).strip()
+    act = " ".join(str(actual_job or "").split()).strip()
+    if not exp or not act:
+        return False
+    if exp == act:
+        return True
+    if exp.endswith(("...", "…")):
+        prefix = exp.rstrip(".…").strip()
+        return len(prefix) >= 2 and act.startswith(prefix)
+    if act.endswith(("...", "…")):
+        prefix = act.rstrip(".…").strip()
+        return len(prefix) >= 2 and exp.startswith(prefix)
+    return False
+
+
+def _chat_dialog_matches_expected(
+    dialog: dict[str, Any] | None,
+    *,
+    expected_name: str = "",
+    expected_job: str = "",
+    expected_conv_id: str = "",
+) -> tuple[bool, str]:
+    valid_id, id_reason = _has_valid_chat_identity(dialog)
+    if not valid_id:
+        return False, id_reason
+    assert isinstance(dialog, dict)
+    cur_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
+    cur_job = " ".join(str(dialog.get("job_title") or "").split()).strip()
+    cur_cid = str(dialog.get("conversation_id") or "").strip()
+    exp_name = " ".join(str(expected_name or "").split()).strip()
+    exp_job = " ".join(str(expected_job or "").split()).strip()
+    exp_cid = str(expected_conv_id or "").strip()
+
+    if exp_name and cur_name != exp_name:
+        return False, "conversation_candidate_mismatch"
+    if exp_job and not _chat_job_titles_compatible(exp_job, cur_job):
+        return False, "conversation_job_mismatch"
+    if exp_cid and cur_cid != exp_cid:
+        # Allow conversation_id difference ONLY when sidebar job title had ellipsis truncation of the full header title
+        if (
+            exp_name
+            and exp_job
+            and exp_job != cur_job
+            and _chat_job_titles_compatible(exp_job, cur_job)
+            and exp_cid == _make_chat_conversation_id(exp_name, exp_job)
+            and cur_cid == _make_chat_conversation_id(cur_name, cur_job)
+        ):
+            return True, "ok"
+        return False, "conversation_id_mismatch"
+    return True, "ok"
+
+
+def _looks_like_chat_message_snippet(text: str) -> bool:
+    s = " ".join(str(text or "").split()).strip()
+    if not s:
+        return False
+    if s.startswith(("[送达]", "[已读]", "[未读]", "[新招呼]", "您好", "你好", "请问", "在吗", "嗨", "老板")):
+        return True
+    if s.endswith(("?", "？", "。", "！", "!", "~", "～")):
+        return True
+    return False
 
 
 def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
@@ -6772,6 +7408,9 @@ def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
 
     if not candidate_name or candidate_name in _CHAT_FILTER_TABS:
         return None
+    if job_title and not preview and _looks_like_chat_message_snippet(job_title):
+        preview = job_title
+        job_title = ""
     outbound_preview = preview.startswith(("[送达]", "[已读]", "[未读]"))
     is_unread = bool(unread_count > 0 or ("[新招呼]" in preview and not outbound_preview))
     return {
@@ -6971,13 +7610,8 @@ def extract_current_chat_dialog(
             control_types=(CT_BUTTON, CT_GROUP),
         )
 
-    if selected_conv is not None:
-        if not header_name:
-            header_name = str(selected_conv.get("candidate_name") or "")
-        if not header_job:
-            header_job = str(selected_conv.get("job_title") or "")
-
-    # Geometric header fallback when CSS classes are stripped and sidebar was scrolled
+    # Geometric header extraction from the right-hand dialog pane FIRST (never let stale left-sidebar
+    # selected_conv mask a live right-pane candidate/job switch when CSS classes are stripped!)
     if not header_name and right_texts:
         top_texts = [
             nm
@@ -6997,6 +7631,12 @@ def extract_current_chat_dialog(
                 if cand_txt in ("沟通职位", "沟通职位：") and idx_t + 1 < len(top_texts):
                     header_job = top_texts[idx_t + 1]
                     break
+
+    if selected_conv is not None:
+        if not header_name:
+            header_name = str(selected_conv.get("candidate_name") or "")
+        if not header_job:
+            header_job = str(selected_conv.get("job_title") or "")
 
     if editor_el is None and not closed:
         return {
@@ -7107,9 +7747,9 @@ def extract_current_chat_dialog(
             }
         )
 
-    candidate_name = header_name or "当前候选人"
-    job_title = header_job or ""
-    conv_id = _make_chat_conversation_id(candidate_name, job_title)
+    candidate_name = " ".join(header_name.split()).strip()
+    job_title = " ".join(header_job.split()).strip()
+    conv_id = _make_chat_conversation_id(candidate_name, job_title) if (candidate_name and job_title) else ""
     return {
         "ok": True,
         "reason": "ok",

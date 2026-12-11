@@ -38,7 +38,7 @@ from zipfile import ZipFile
 
 import state_paths
 
-APP_VERSION = "0.0.1-beta.5"
+APP_VERSION = "0.0.1-beta.6"
 DEFAULT_RELEASE_CHANNEL = "stable"
 DEFAULT_GITHUB_REPO = "agarcabin/boss-hosting-desktop"
 DEFAULT_UPDATE_TIMEOUT_SECONDS = 8.0

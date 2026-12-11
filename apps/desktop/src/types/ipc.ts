@@ -349,6 +349,7 @@ export interface ReplyHostingStatus {
   ok: boolean;
   state: ReplyHostingPhase;
   standalone_state?: 'idle' | 'running' | 'paused';
+  stopping?: boolean;
   combined_active?: boolean;
   poll_interval_sec?: number;
   last_scan_at?: string;
@@ -419,6 +420,7 @@ export interface RunStatusResult {
   started_at?: string | null;
   start_mode?: 'normal' | 'force_current_resume';
   cleared_anomalies?: string[];
+  aligned_boss_job?: string;
   recent_outcomes?: GreetingRecordItem[];
   stats: TodayStats;
 }

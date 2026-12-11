@@ -520,11 +520,11 @@ class Cloud:
             or snapshot.get('conversation_id')
             or ''
         ).strip() or None
-        job_title = str(
-            snapshot.get('job_title')
-            or (client.active_mapping or {}).get('boss_published_title')
-            or ''
-        ).strip()
+        job_title = str(snapshot.get('job_title') or '').strip()
+        if not job_title and job_id is not None:
+            active_map = client.active_mapping or {}
+            if active_map.get('job_id') == job_id:
+                job_title = str(active_map.get('boss_published_title') or '').strip()
         outbound_msgs = []
         if str(question or '').strip():
             outbound_msgs.append({
@@ -584,6 +584,111 @@ class Cloud:
 
         self._spawn_platform_hook('platform-unanswered-report', _send)
 
+    def commit_deferred_side_effects(self, gen_result, *, sent_reply_text=None):
+        """Commit deferred chats/ingest(sent) and unanswered-question hooks ONLY after verified send receipt."""
+        if not isinstance(gen_result, dict):
+            return False
+        eff = gen_result.get('deferred_platform_effects')
+        if not isinstance(eff, dict):
+            return False
+        actual_text = str(
+            sent_reply_text if sent_reply_text is not None else (gen_result.get('text') or '')
+        ).strip()
+        question = str(eff.get('question') or '').strip()
+        snapshot = eff.get('snapshot') if isinstance(eff.get('snapshot'), dict) else {}
+        dialogue = eff.get('dialogue') if isinstance(eff.get('dialogue'), list) else []
+        job_id = eff.get('job_id')
+        company_id = eff.get('company_id')
+        if eff.get('report_unanswered'):
+            self._dispatch_unanswered_question(
+                question=question,
+                snapshot=snapshot,
+                dialogue=dialogue,
+                job_id=job_id,
+                company_id=company_id,
+                topic_category=eff.get('topic_category') or 'general',
+            )
+        if eff.get('ingest_chat', True) and (actual_text or question):
+            self._dispatch_chat_ingest(
+                snapshot=snapshot,
+                question=question,
+                reply_text=actual_text,
+                reply_source=str(eff.get('reply_source') or 'auto_rag'),
+                job_id=job_id,
+                company_id=company_id,
+            )
+        return True
+
+    def _resolve_atomic_platform_scope(self, request, snapshot):
+        """Resolve ``(company_id, job_id, has_scope)`` as an atomic pair without cross-mapping splicing."""
+        allow_active_fallback = bool(request.get('allow_active_mapping_fallback', True))
+
+        def _lookup_company_for_same_job(target_jid):
+            if target_jid is None or self.platform_client is None:
+                return None
+            try:
+                target_int = int(target_jid)
+            except (TypeError, ValueError):
+                return None
+            candidates = []
+            active_m = getattr(self.platform_client, 'active_mapping', None)
+            if isinstance(active_m, dict):
+                candidates.append(active_m)
+            daily_fn = getattr(self.platform_client, 'daily_mappings_list', None)
+            if callable(daily_fn):
+                try:
+                    candidates.extend(m for m in (daily_fn() or []) if isinstance(m, dict))
+                except Exception:
+                    pass
+            for m in candidates:
+                try:
+                    if m.get('job_id') is not None and int(m.get('job_id')) == target_int:
+                        if m.get('company_id') is not None:
+                            return int(m.get('company_id'))
+                except (TypeError, ValueError):
+                    continue
+            return None
+
+        req_has_pair = (
+            request.get('platform_job_id') is not None
+            or request.get('platform_company_id') is not None
+        )
+        snap_has_pair = (
+            snapshot.get('platform_job_id') is not None
+            or snapshot.get('platform_company_id') is not None
+        )
+        cfg_has_pair = (
+            self.cfg.get('platform_job_id') is not None
+            or self.cfg.get('platform_company_id') is not None
+        )
+
+        if req_has_pair:
+            job_id = request.get('platform_job_id')
+            company_id = request.get('platform_company_id')
+            if job_id is not None and company_id is None:
+                company_id = _lookup_company_for_same_job(job_id)
+            return company_id, job_id, True
+
+        if snap_has_pair:
+            job_id = snapshot.get('platform_job_id')
+            company_id = snapshot.get('platform_company_id')
+            if job_id is not None and company_id is None:
+                company_id = _lookup_company_for_same_job(job_id)
+            return company_id, job_id, True
+
+        if cfg_has_pair:
+            job_id = self.cfg.get('platform_job_id')
+            company_id = self.cfg.get('platform_company_id')
+            if job_id is not None and company_id is None:
+                company_id = _lookup_company_for_same_job(job_id)
+            return company_id, job_id, True
+
+        if allow_active_fallback:
+            mapping = (self.platform_client.active_mapping or {}) if self.platform_client is not None else {}
+            return mapping.get('company_id'), mapping.get('job_id'), True
+
+        return None, None, False
+
     def _generate_via_platform_knowledge(self, request):
         """Primary cloud auto-reply path: query Unified Platform SQL Knowledge Base
         (``POST /api/v1/knowledge/query``), asynchronously archive chat turns to
@@ -627,20 +732,24 @@ class Cloud:
         if len(question) > 2000:
             raise ValueError('candidate_question_too_long')
 
-        mapping = self.platform_client.active_mapping or {}
-        job_id = (
-            snapshot.get('platform_job_id')
-            or request.get('platform_job_id')
-            or mapping.get('job_id')
-            or self.cfg.get('platform_job_id')
-        )
-        company_id = (
-            snapshot.get('platform_company_id')
-            or request.get('platform_company_id')
-            or mapping.get('company_id')
-            or self.cfg.get('platform_company_id')
-        )
-        scope = 'job' if job_id is not None else ('company' if company_id is not None else 'global')
+        preview_only = bool(request.get('preview_only'))
+        defer_side_effects = bool(request.get('defer_side_effects') or preview_only)
+        company_id, job_id, has_valid_scope = self._resolve_atomic_platform_scope(request, snapshot)
+        if not has_valid_scope:
+            return {
+                'action': 'manual',
+                'reason': 'job_mapping_required',
+                'text': '会话岗位未匹配到明确云端映射，已转人工处理，避免串岗回复',
+                'sources': [],
+                'source_tracks': [],
+                'rag_channel': 'external',
+                'include_internal': False,
+                'knowledge_source': 'platform_sql_knowledge',
+                'needs_verification': False,
+            }
+        norm_job_id = int(job_id) if job_id is not None else None
+        norm_company_id = int(company_id) if company_id is not None else None
+        scope = 'job' if norm_job_id is not None else ('company' if norm_company_id is not None else 'global')
         identity_id = str(self.cfg.get('reply_identity') or 'hr-sim').strip() or 'hr-sim'
         conversation = [
             {'role': m['role'], 'text': m['text']}
@@ -650,8 +759,8 @@ class Cloud:
         started = time.perf_counter()
         resp = self.platform_client.query_knowledge(
             question,
-            job_id=int(job_id) if job_id is not None else None,
-            company_id=int(company_id) if company_id is not None else None,
+            job_id=norm_job_id,
+            company_id=norm_company_id,
             scope=scope,
             identity_id=identity_id,
             conversation=conversation,
@@ -732,22 +841,36 @@ class Cloud:
                 fallback_result['sources'] = sources
             if not request.get('_single') and fallback_result.get('action') == 'reply':
                 fallback_result = finalize_reply(snapshot, fallback_result)
-            self._dispatch_unanswered_question(
-                question=question,
-                snapshot=snapshot,
-                dialogue=dialogue,
-                job_id=int(job_id) if job_id is not None else None,
-                company_id=int(company_id) if company_id is not None else None,
-                topic_category=resp.get('topic_category') or 'general',
-            )
-            self._dispatch_chat_ingest(
-                snapshot=snapshot,
-                question=question,
-                reply_text=fallback_result.get('text', '') if fallback_result.get('action') == 'reply' else '',
-                reply_source='fallback',
-                job_id=int(job_id) if job_id is not None else None,
-                company_id=int(company_id) if company_id is not None else None,
-            )
+            if not preview_only:
+                if defer_side_effects:
+                    fallback_result['deferred_platform_effects'] = {
+                        'question': question,
+                        'snapshot': snapshot,
+                        'dialogue': dialogue,
+                        'job_id': norm_job_id,
+                        'company_id': norm_company_id,
+                        'reply_source': 'fallback',
+                        'report_unanswered': True,
+                        'ingest_chat': fallback_result.get('action') == 'reply',
+                        'topic_category': resp.get('topic_category') or 'general',
+                    }
+                else:
+                    self._dispatch_unanswered_question(
+                        question=question,
+                        snapshot=snapshot,
+                        dialogue=dialogue,
+                        job_id=norm_job_id,
+                        company_id=norm_company_id,
+                        topic_category=resp.get('topic_category') or 'general',
+                    )
+                    self._dispatch_chat_ingest(
+                        snapshot=snapshot,
+                        question=question,
+                        reply_text=fallback_result.get('text', '') if fallback_result.get('action') == 'reply' else '',
+                        reply_source='fallback',
+                        job_id=norm_job_id,
+                        company_id=norm_company_id,
+                    )
             return fallback_result
 
         segments = self._extract_platform_reply_segments(resp)
@@ -758,14 +881,28 @@ class Cloud:
             fallback_result['source_tracks'] = source_tracks
             fallback_result['rag_channel'] = 'external'
             fallback_result['include_internal'] = False
-            self._dispatch_unanswered_question(
-                question=question,
-                snapshot=snapshot,
-                dialogue=dialogue,
-                job_id=int(job_id) if job_id is not None else None,
-                company_id=int(company_id) if company_id is not None else None,
-                topic_category=resp.get('topic_category') or 'general',
-            )
+            if not preview_only:
+                if defer_side_effects:
+                    fallback_result['deferred_platform_effects'] = {
+                        'question': question,
+                        'snapshot': snapshot,
+                        'dialogue': dialogue,
+                        'job_id': norm_job_id,
+                        'company_id': norm_company_id,
+                        'reply_source': 'fallback',
+                        'report_unanswered': True,
+                        'ingest_chat': fallback_result.get('action') == 'reply',
+                        'topic_category': resp.get('topic_category') or 'general',
+                    }
+                else:
+                    self._dispatch_unanswered_question(
+                        question=question,
+                        snapshot=snapshot,
+                        dialogue=dialogue,
+                        job_id=norm_job_id,
+                        company_id=norm_company_id,
+                        topic_category=resp.get('topic_category') or 'general',
+                    )
             return fallback_result
 
         text = ' '.join(segments)
@@ -794,14 +931,28 @@ class Cloud:
         }
         if not request.get('_single'):
             result = add_reply_guidance(request, finalize_reply(snapshot, result))
-        self._dispatch_chat_ingest(
-            snapshot=snapshot,
-            question=question,
-            reply_text=result.get('text', ''),
-            reply_source='auto_rag',
-            job_id=int(job_id) if job_id is not None else None,
-            company_id=int(company_id) if company_id is not None else None,
-        )
+        if not preview_only:
+            if defer_side_effects:
+                result['deferred_platform_effects'] = {
+                    'question': question,
+                    'snapshot': snapshot,
+                    'dialogue': dialogue,
+                    'job_id': norm_job_id,
+                    'company_id': norm_company_id,
+                    'reply_source': 'auto_rag',
+                    'report_unanswered': False,
+                    'ingest_chat': True,
+                    'topic_category': resp.get('topic_category') or 'general',
+                }
+            else:
+                self._dispatch_chat_ingest(
+                    snapshot=snapshot,
+                    question=question,
+                    reply_text=result.get('text', ''),
+                    reply_source='auto_rag',
+                    job_id=norm_job_id,
+                    company_id=norm_company_id,
+                )
         return result
 
     def recruiting_reply(self, snapshot, message):

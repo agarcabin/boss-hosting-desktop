@@ -530,6 +530,8 @@ export function HostingTab({
       }
       const next = await ipc.runForceStartFromCurrentResume({
         job_id: jobId,
+        boss_published_title: activeMapping?.boss_published_title || undefined,
+        allow_auto_align_mapping: true,
         target_count: Math.max(1, targetCount),
         auto_reply_enabled: autoReplyEnabled,
       });
@@ -545,8 +547,11 @@ export function HostingTab({
         Array.isArray(next.cleared_anomalies) && next.cleared_anomalies.length > 0
           ? `（已清理残留异常：${next.cleared_anomalies.join(', ')}）`
           : '';
+      const alignedHint = next.aligned_boss_job
+        ? `（已自动对齐 BOSS 当前推荐岗位「${next.aligned_boss_job}」词库）`
+        : '';
       onNotify(
-        `已强制从当前候选人简历开始评估打招呼并顺着往下一位推进${clearedHint}`,
+        `已强制从当前候选人简历开始评估打招呼并顺着往下一位推进${alignedHint}${clearedHint}`,
         'info',
       );
     } catch (err) {
