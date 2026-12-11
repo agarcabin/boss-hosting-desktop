@@ -91,7 +91,7 @@ const DEFAULT_CONFIG: AppConfigResult = {
   llm: {
     provider_preset: 'deepseek',
     base_url: 'https://api.deepseek.com/v1',
-    model: 'deepseek-chat',
+    model: 'deepseek-flash',
     api_key_masked: '',
     api_key_set: false,
   },
@@ -878,9 +878,9 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
-  const appVersion = hostInfo?.app_version ?? '0.0.1';
+  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.1';
   const releaseChannel: 'stable' | 'beta' =
-    hostInfo?.release_channel === 'beta' ? 'beta' : 'stable';
+    hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
   if (autoLoggingIn) {
     return (
@@ -947,7 +947,9 @@ export function App(): React.JSX.Element {
             className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}
             title={`当前版本 v${appVersion}（${releaseChannel === 'beta' ? '测试版 beta' : '正式版 stable'}）`}
           >
-            {releaseChannel === 'beta' ? `v${appVersion}-beta` : `v${appVersion}`}
+            {releaseChannel === 'beta' && !appVersion.includes('-beta')
+              ? `v${appVersion}-beta`
+              : `v${appVersion}`}
           </span>
           <span
             className={`conn-capsule ${

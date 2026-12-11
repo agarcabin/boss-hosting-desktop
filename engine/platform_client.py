@@ -212,6 +212,19 @@ def _safe_json_loads(raw: str, default: Any = None) -> Any:
         return default
 
 
+_DEPRECATED_DEEPSEEK_MODEL_ALIASES: dict[str, str] = {
+    "deepseek-chat": "deepseek-flash",
+    "deepseek-reasoner": "deepseek-v4-pro",
+}
+
+
+def _normalize_platform_model_name(raw_model: Any, *, default: str = "deepseek-flash") -> str:
+    text = str(raw_model or "").strip()
+    if not text:
+        return default
+    return _DEPRECATED_DEEPSEEK_MODEL_ALIASES.get(text.lower(), text)
+
+
 def _normalize_ai_profile(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -219,7 +232,7 @@ def _normalize_ai_profile(raw: Any) -> dict[str, Any] | None:
     return {
         "configured": bool(raw.get("configured", False)),
         "provider": str(raw.get("provider") or "deepseek"),
-        "model": str(raw.get("model") or "deepseek-chat"),
+        "model": _normalize_platform_model_name(raw.get("model")),
         "base_url": str(raw.get("base_url") or ""),
         "key_masked": key_masked,
         "masked_key": key_masked,
@@ -1213,7 +1226,7 @@ class PlatformClient:
             ai_obj = {
                 "configured": False,
                 "provider": "deepseek",
-                "model": "deepseek-chat",
+                "model": "deepseek-flash",
                 "base_url": "",
                 "key_masked": "",
                 "masked_key": "",
@@ -1261,13 +1274,14 @@ class PlatformClient:
                 if role in ("system", "user", "assistant") and content:
                     outbound_messages.append({"role": role, "content": content})
 
+        resolved_model = _normalize_platform_model_name(model) if model else None
         body: dict[str, Any] = {
             "task_type": task_type,
             "prompt": str(prompt or ""),
             "system_prompt": system_prompt,
             "messages": outbound_messages,
             "context": dict(context or {}),
-            "model": model,
+            "model": resolved_model,
             "temperature": float(temperature),
             "max_tokens": max(16, min(int(max_tokens), 8192)),
         }
@@ -1283,7 +1297,7 @@ class PlatformClient:
             "ok": True,
             "task_type": str(resp.get("task_type") or task_type),
             "provider": str(resp.get("provider") or "deepseek"),
-            "model": str(resp.get("model") or model or "deepseek-chat"),
+            "model": _normalize_platform_model_name(resp.get("model") or resolved_model),
             "content": content,
             "usage": resp.get("usage") if isinstance(resp.get("usage"), dict) else {},
             "latency_ms": int(resp.get("latency_ms") or 0),

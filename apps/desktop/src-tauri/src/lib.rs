@@ -307,6 +307,11 @@ fn get_host_info(app: AppHandle, state: State<'_, AppState>) -> HostInfo {
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
 
+    let default_channel = if env!("CARGO_PKG_VERSION").contains('-') {
+        "beta"
+    } else {
+        "stable"
+    };
     let release_channel = std::env::var("BOSS_HOSTING_RELEASE_CHANNEL")
         .ok()
         .filter(|s| s.eq_ignore_ascii_case("beta") || s.eq_ignore_ascii_case("stable"))
@@ -315,7 +320,7 @@ fn get_host_info(app: AppHandle, state: State<'_, AppState>) -> HostInfo {
             option_env!("BOSS_HOSTING_RELEASE_CHANNEL")
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| s == "beta" || s == "stable")
-                .unwrap_or_else(|| "stable".to_string())
+                .unwrap_or_else(|| default_channel.to_string())
         });
 
     HostInfo {

@@ -32,7 +32,7 @@
 
 | 路径 | 职责 |
 | :--- | :--- |
-| `apps/desktop/package.json` | 前端依赖、版本（当前 `0.0.1`）与脚本（`typecheck`/`test`/`build`） |
+| `apps/desktop/package.json` | 前端依赖、版本（当前 `beta` 为 `0.0.1-beta.1`）与脚本（`typecheck`/`test`/`build`） |
 | `apps/desktop/src/App.tsx` | 主应用状态机、独立登录窗与侧栏切换、全局异常捕获、错误上报弹窗挂载 |
 | `apps/desktop/src/components/PlatformAuthGate.tsx` | 独立居中登录/白名单注册窗、版本通道角标、3 项 DPAPI 启动选项 |
 | `apps/desktop/src/components/HostingTab.tsx` | 一键自检（含 BOSS 岗位拉取、虚拟副屏验证与自动更新）、实时映射、启停托管 |
@@ -70,8 +70,10 @@
    - 合入前必须运行 `python scripts/privacy_gate.py --root .` 并确认 **0 findings**。
 2. **绝不绕过人机验证（CAPTCHA）**：
    - 检测到滑块/图形验证码/安全验证/登录失效时，系统必须**立即冻结操作、召回或提示人工介入**，严禁编写任何自动点击、识别、等待绕过或欺骗反爬的代码。
-3. **双分支发版与防回退红线**：
-   - `main` = 正式版稳定通道（`stable`），`beta` = 测试版通道（`beta`），版本号从 `0.0.1` 起步。
+3. **老板发版铁律与防回退红线（绝对红线，严禁触犯）**：
+   - **日常更新与修复一律只基于并合入 `beta` 分支，每次发布 `beta` 版本号递增 `+1`**（如 `0.0.1-beta.1` → `0.0.1-beta.2` → ...），同步更新 `apps/desktop/package.json`、`apps/desktop/src-tauri/tauri.conf.json`、`apps/desktop/src-tauri/Cargo.toml`、`apps/desktop/src-tauri/app.manifest`（4 段纯数字）、`engine/version.json` 与 `engine/updater.py` `APP_VERSION`；
+   - **绝对禁止擅自修改、合入或推送 `main` 主分支！** 只有老板明确手动下令发正式版时才允许动 `main` 分支；
+   - `main` = 正式版稳定通道（`stable`），`beta` = 测试版通道（`beta`），版本号从 `0.0.1` 起步；
    - 自动更新逻辑必须保持对历史预重置归档 `v0.1.0` 的防回退保护，绝不允许 `0.0.1+` 客户端误判旧 `v0.1.0` 为新版。
 4. **文档同步硬性规定（Mandatory）**：
    - **每次代码改动合入 `main` 或 `beta` 之前，必须同步更新 [docs/PROJECT-STATUS.md](docs/PROJECT-STATUS.md)**（刷新模块/能力清单、待办状态，并在顶部追加倒序变更记录）。任何缺少 `PROJECT-STATUS.md` 同步更新的改动视为未完成。
@@ -102,7 +104,8 @@ cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 ```
 
-### 发布分支约定
-- 常规实验与新特性先合入并验证 `beta` 分支（触发 `boss-hosting-desktop-windows-x64-beta` 构建）；
-- 验证稳定后合入 `main` 分支（触发 `boss-hosting-desktop-windows-x64` 正式版构建），并保持 `beta` 与 `main` 同步；
-- 打版本标签（如 `v0.0.2` 或 `v0.0.2-beta.1`）自动发布 GitHub Release，含 `-beta`/`-rc` 的标签自动标记为 Pre-release。
+### 发布分支铁律
+- **日常迭代与 Bug 修复一律仅基于并合入 `beta` 分支**（触发 `boss-hosting-desktop-windows-x64-beta` 构建），且每次发版将 `beta` 预发布号 `+1`（`0.0.1-beta.1`、`0.0.1-beta.2` …）；
+- **严禁触碰、修改或推送 `main` 分支**：仅在老板明确下达正式发版指令时，才将经验证的 `beta` 改动合入 `main` 分支（触发 `boss-hosting-desktop-windows-x64` 正式版构建）；
+- 推送前务必使用 `git status` 与 `git log main..beta` 核实 `main` 分支完全未变动；
+- 打版本标签（如 `v0.0.2` 或 `v0.0.1-beta.1`）自动发布 GitHub Release，含 `-beta`/`-rc` 的标签自动标记为 Pre-release。

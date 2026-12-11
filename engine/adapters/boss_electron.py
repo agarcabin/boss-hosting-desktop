@@ -1772,15 +1772,23 @@ def extract_recommend_cards(
             action_btn = None
             action_name = ""
             texts: list[str] = []
-            for desc in iter_raw_descendants(group, walker=walker, max_nodes=200):
+            for desc in iter_raw_descendants(group, walker=walker, max_nodes=300):
                 ct = _element_control_type(desc)
                 if ct == CT_IMAGE:
                     has_image = True
                 elif ct == CT_BUTTON:
                     name = _element_name(desc).strip()
-                    if name in allowed_names and action_btn is None:
+                    matched_name = ""
+                    if name in allowed_names:
+                        matched_name = name
+                    elif name:
+                        for g_name in greeting_names:
+                            if name.endswith(g_name) and len(name) <= len(g_name) + 3:
+                                matched_name = g_name
+                                break
+                    if matched_name and action_btn is None:
                         action_btn = desc
-                        action_name = name
+                        action_name = matched_name
                 elif ct == CT_TEXT:
                     txt = _element_name(desc).strip()
                     if txt:
@@ -1854,8 +1862,8 @@ def extract_recommend_header(
                     sub_tabs.append({"name": label, "element": item})
         elif ct == CT_GROUP:
             b = _element_bounds(desc)
-            action = _element_legacy_default_action(desc)
-            if action == "点击":
+            action = _element_legacy_default_action(desc).strip().lower()
+            if action in ("点击", "按", "click", "press"):
                 child_texts = [
                     _element_name(n).strip()
                     for n in iter_raw_descendants(desc, walker=walker, max_nodes=30)
@@ -1863,7 +1871,7 @@ def extract_recommend_header(
                 ]
                 if "筛选" in child_texts and filter_button is None:
                     filter_button = desc
-                if b["width"] > 300 and b["width"] > job_selector_width and child_texts:
+                if b["width"] > 180 and b["width"] > job_selector_width and child_texts:
                     job_selector = desc
                     job_selector_width = b["width"]
                     current_job_title = max(child_texts, key=len)
@@ -1878,12 +1886,177 @@ def extract_recommend_header(
     }
 
 
+_RECOMMEND_SUBTAB_NAMES = frozenset({"推荐", "精选", "精选牛人", "新牛人", "最新"})
+_RECOMMEND_EMPTY_HINTS = (
+    "暂无推荐牛人",
+    "暂无合适牛人",
+    "暂无更多推荐",
+    "暂无匹配牛人",
+    "没有找到符合条件的牛人",
+    "去发布职位",
+    "先发布职位",
+    "加载中",
+)
+
+
+def match_recommend_job_title(option_label: str, target_job_title: str) -> int:
+    """Return a match score (>0 when matched) between a BOSS recommend job label and target title.
+
+    BOSS Electron v1.7.5 formats recommend header/dropdown options as:
+    ``<job_title> _ <company> _ <city> <salary>``.
+    """
+    raw_target = " ".join(str(target_job_title or "").split()).strip()
+    raw_option = " ".join(str(option_label or "").split()).strip()
+    if not raw_target or not raw_option:
+        return 0
+
+    clean_target, _, _ = clean_boss_job_title(raw_target)
+    t_norm = (clean_target or raw_target).lower()
+    if not t_norm:
+        return 0
+
+    # Split "<job_title> _ <company> _ <city> <salary>" prefix when present
+    opt_prefix_raw = re.split(r"\s+_\s+|\s+_|_\s+", raw_option, maxsplit=1)[0].strip()
+    clean_opt_prefix, _, _ = clean_boss_job_title(opt_prefix_raw)
+    clean_opt_full, _, _ = clean_boss_job_title(raw_option)
+    p_norm = (clean_opt_prefix or opt_prefix_raw).lower()
+    f_norm = (clean_opt_full or raw_option).lower()
+
+    if p_norm == t_norm:
+        return 4
+    if f_norm == t_norm:
+        return 3
+    if len(t_norm) >= 4 and (p_norm.startswith(t_norm) or t_norm.startswith(p_norm)):
+        return 2
+    if len(t_norm) >= 4 and (t_norm in f_norm or (len(p_norm) >= 4 and p_norm in t_norm)):
+        return 1
+    return 0
+
+
+def extract_recommend_job_dropdown_options(
+    recommend_doc_element: Any,
+    *,
+    job_selector: Any = None,
+    walker: Any = None,
+) -> list[dict[str, Any]]:
+    """Extract clickable job options from an open recommend-page top job dropdown."""
+    if not _is_live_element(recommend_doc_element):
+        return []
+
+    sel_bounds = _element_bounds(job_selector) if _is_live_element(job_selector) else {"x": 0, "y": 0, "width": 0, "height": 0}
+    has_sel_bounds = sel_bounds["width"] > 0 and sel_bounds["height"] > 0
+
+    # Identify recommend-list container & its ListItems so candidate rows are never mistaken for job options
+    rec_list_container = find_element_by_automation_id(
+        recommend_doc_element,
+        "recommend-list",
+        walker=walker,
+        control_types=(CT_GROUP,),
+    )
+    rec_list_y_exclude: set[tuple[int, int, int, int]] = set()
+    rec_list_nodes: set[int] = set()
+    if _is_live_element(rec_list_container):
+        for n in iter_raw_descendants(rec_list_container, walker=walker, max_nodes=120):
+            if _element_control_type(n) == CT_LIST_ITEM:
+                rec_list_nodes.add(id(n))
+                nb = _element_bounds(n)
+                if nb["width"] > 0:
+                    rec_list_y_exclude.add((nb["x"], nb["y"], nb["width"], nb["height"]))
+
+    options: list[dict[str, Any]] = []
+    seen_labels: set[str] = set()
+
+    for desc in iter_raw_descendants(recommend_doc_element, walker=walker, max_nodes=800):
+        if _element_control_type(desc) != CT_LIST_ITEM:
+            continue
+        if id(desc) in rec_list_nodes:
+            continue
+        if _element_is_offscreen(desc):
+            continue
+
+        b = _element_bounds(desc)
+        has_bounds = b["width"] > 0 and b["height"] > 0
+        if has_bounds and (b["x"], b["y"], b["width"], b["height"]) in rec_list_y_exclude:
+            continue
+
+        action = _element_legacy_default_action(desc).strip().lower()
+        if action and action not in ("点击", "按", "click", "press", "选择", "select"):
+            continue
+
+        if has_sel_bounds and has_bounds:
+            # Dropdown items sit below the selector and align horizontally with it
+            if b["width"] < 180:
+                continue
+            if b["y"] < sel_bounds["y"] + max(10, sel_bounds["height"] // 2):
+                continue
+            sel_right = sel_bounds["x"] + sel_bounds["width"]
+            opt_right = b["x"] + b["width"]
+            horiz_overlap = min(sel_right, opt_right) - max(sel_bounds["x"], b["x"])
+            if horiz_overlap < 100:
+                continue
+
+        # Collect option texts (skip candidate card rows that contain greeting buttons)
+        has_greeting_btn = False
+        txts: list[str] = []
+        item_name = " ".join(_element_name(desc).split()).strip()
+        if item_name:
+            txts.append(item_name)
+        for child in iter_raw_descendants(desc, walker=walker, max_nodes=40):
+            cct = _element_control_type(child)
+            if cct == CT_BUTTON:
+                bname = _element_name(child).strip()
+                if bname in GREETING_BUTTON_NAMES:
+                    has_greeting_btn = True
+                    break
+            elif cct == CT_TEXT:
+                t = " ".join(_element_name(child).split()).strip()
+                if t and t not in txts:
+                    txts.append(t)
+        if has_greeting_btn or not txts:
+            continue
+
+        # Filter out sub-tabs ("推荐", "精选", "新牛人", "最新") and pure numeric badges
+        non_badge = [t for t in txts if len(t) > 1 and not t.isdigit() and t not in _RECOMMEND_SUBTAB_NAMES]
+        if not non_badge:
+            continue
+
+        main_label = max(non_badge, key=len)
+        if main_label in _RECOMMEND_SUBTAB_NAMES or len(main_label) < 2:
+            continue
+        if main_label in seen_labels:
+            continue
+        seen_labels.add(main_label)
+
+        badges = [t for t in txts if t != main_label]
+        is_pending = any(b_txt in ("待", "待开放", "审", "审核中") for b_txt in badges)
+        is_closed = is_closed_job_title(main_label) or any(
+            b_txt in ("关", "已关闭", "已下线", "停") for b_txt in badges
+        )
+        options.append(
+            {
+                "element": desc,
+                "label": main_label,
+                "badges": badges,
+                "is_pending": is_pending,
+                "is_closed": is_closed,
+                "bounds": b,
+            }
+        )
+
+    return options
+
+
 def extract_left_nav(
     client_host_doc_element: Any,
     *,
     walker: Any = None,
 ) -> dict[str, Any]:
-    """Locate verified Layer 1 left navigation controls (zero CSS ClassName)."""
+    """Locate verified Layer 1 left navigation controls (zero CSS ClassName).
+
+    Handles both expanded sidebar (text labels present) and narrow/icon-only sidebar
+    (e.g. BOSS docked at 1895px @ 175% DPI where ``nav_recommend`` has empty ``Name``
+    and empty ``Value``/href, sitting directly between ``nav_chat`` and ``menu-geeksearch``).
+    """
     nav: dict[str, Any] = {
         "nav_chat": None,
         "nav_recommend": None,
@@ -1899,17 +2072,25 @@ def extract_left_nav(
         "menu-geeksearch",
         walker=walker,
     )
+    search_bounds: dict[str, int] | None = None
     if _is_live_element(search_list):
+        search_bounds = _element_bounds(search_list)
         for desc in iter_raw_descendants(search_list, walker=walker, max_nodes=30):
             if _element_control_type(desc) == CT_HYPERLINK:
                 nav["nav_search"] = desc
+                sb = _element_bounds(desc)
+                if sb["width"] > 0:
+                    search_bounds = sb
                 break
 
-    for desc in iter_raw_descendants(client_host_doc_element, walker=walker, max_nodes=400):
+    all_links: list[dict[str, Any]] = []
+    for idx, desc in enumerate(iter_raw_descendants(client_host_doc_element, walker=walker, max_nodes=400)):
         if _element_control_type(desc) != CT_HYPERLINK:
             continue
         name = _element_name(desc).strip()
         href = _element_value(desc).strip()
+        b = _element_bounds(desc)
+        all_links.append({"idx": idx, "el": desc, "name": name, "href": href, "bounds": b})
         if nav["nav_chat"] is None and (BOSS_CHAT_URL_RE.match(href) or name in ("消息", "沟通")):
             nav["nav_chat"] = desc
         elif nav["nav_recommend"] is None and (
@@ -1926,6 +2107,92 @@ def extract_left_nav(
             nav["nav_data"] = desc
         elif nav["nav_search"] is None and name in ("搜索", "搜索牛人"):
             nav["nav_search"] = desc
+
+    # Structural fallback for collapsed icon-only left sidebar where ``推荐`` has empty Name and empty href
+    if nav["nav_recommend"] is None and all_links:
+        other_known_hrefs = (
+            "/web/client/index",
+            "/web/chat/index",
+            "/web/client/job/list",
+            "/web/client/interaction",
+            "/web/client/business/mall",
+            "/web/client/data-recruit",
+            "/web/client/report/interview",
+        )
+        known_anchors = [
+            _element_bounds(el)
+            for el in (nav["nav_chat"], nav["nav_search"], nav["nav_jobs"], nav["nav_data"])
+            if _is_live_element(el)
+        ]
+        valid_anchor_xs = [ab["x"] for ab in known_anchors if ab["width"] > 0]
+        nav_col_x = min(valid_anchor_xs) if valid_anchor_xs else None
+
+        chat_bounds = _element_bounds(nav["nav_chat"]) if _is_live_element(nav["nav_chat"]) else None
+        jobs_bounds = _element_bounds(nav["nav_jobs"]) if _is_live_element(nav["nav_jobs"]) else None
+        if search_bounds is None and _is_live_element(nav["nav_search"]):
+            sb = _element_bounds(nav["nav_search"])
+            if sb["width"] > 0:
+                search_bounds = sb
+
+        # Build left-column link list (filter by x column when bounds are present)
+        col_links = []
+        for item in all_links:
+            b = item["bounds"]
+            if nav_col_x is not None and b["width"] > 0:
+                if abs(b["x"] - nav_col_x) > 40 or b["width"] > 360:
+                    continue
+            col_links.append(item)
+
+        def _is_unassigned_recommend_candidate(item: dict[str, Any]) -> bool:
+            el = item["el"]
+            if el is nav["nav_chat"] or el is nav["nav_search"] or el is nav["nav_jobs"] or el is nav["nav_data"]:
+                return False
+            href_l = item["href"].lower()
+            if any(k in href_l for k in other_known_hrefs):
+                return False
+            # Also avoid matching nav_search by identical bounds when comtypes returns distinct wrapper objects
+            if search_bounds and search_bounds["width"] > 0 and item["bounds"]["width"] > 0:
+                if abs(item["bounds"]["y"] - search_bounds["y"]) <= 4 and abs(item["bounds"]["x"] - search_bounds["x"]) <= 4:
+                    return False
+            if chat_bounds and chat_bounds["width"] > 0 and item["bounds"]["width"] > 0:
+                if abs(item["bounds"]["y"] - chat_bounds["y"]) <= 4 and abs(item["bounds"]["x"] - chat_bounds["x"]) <= 4:
+                    return False
+            return True
+
+        # Strategy 1: Geometrically strictly between nav_chat and nav_search (or nav_jobs)
+        if chat_bounds and chat_bounds["width"] > 0:
+            upper_y = chat_bounds["y"]
+            lower_y = None
+            if search_bounds and search_bounds["width"] > 0 and search_bounds["y"] > upper_y:
+                lower_y = search_bounds["y"]
+            elif jobs_bounds and jobs_bounds["width"] > 0 and jobs_bounds["y"] > upper_y:
+                lower_y = jobs_bounds["y"]
+
+            geo_candidates = [
+                item
+                for item in col_links
+                if _is_unassigned_recommend_candidate(item)
+                and item["bounds"]["width"] > 0
+                and item["bounds"]["y"] > upper_y + 4
+                and (lower_y is None or item["bounds"]["y"] < lower_y - 4)
+            ]
+            if geo_candidates:
+                geo_candidates.sort(key=lambda it: it["bounds"]["y"])
+                nav["nav_recommend"] = geo_candidates[0]["el"]
+
+        # Strategy 2: DOM-order fallback between nav_chat and nav_search (handles zero-bound unit test mocks)
+        if nav["nav_recommend"] is None:
+            chat_pos = next((i for i, it in enumerate(col_links) if it["el"] is nav["nav_chat"]), None)
+            search_pos = next((i for i, it in enumerate(col_links) if it["el"] is nav["nav_search"]), None)
+            jobs_pos = next((i for i, it in enumerate(col_links) if it["el"] is nav["nav_jobs"]), None)
+            if chat_pos is not None:
+                end_pos = search_pos if (search_pos is not None and search_pos > chat_pos) else (
+                    jobs_pos if (jobs_pos is not None and jobs_pos > chat_pos) else min(len(col_links), chat_pos + 2)
+                )
+                for it in col_links[chat_pos + 1 : end_pos]:
+                    if _is_unassigned_recommend_candidate(it):
+                        nav["nav_recommend"] = it["el"]
+                        break
 
     return nav
 
@@ -4175,6 +4442,400 @@ class BossElectronAdapter:
                 "nav_data": None,
             }
         return extract_left_nav(root, walker=self._resolve_walker(walker))
+
+    def diagnose_recommend_page(self) -> dict[str, Any]:
+        """Read-only diagnostic snapshot of current BOSS documents, selected job, and recommend cards."""
+        layers = getattr(self, "bound_layers", None)
+        docs = list(getattr(self, "bound_documents", None) or [])
+        walker = self._resolve_walker()
+        rec_doc = layers.recommend_frame if layers is not None else None
+        active_module = layers.active_module if layers is not None else "unknown"
+        doc_urls = [d.sanitized_url() for d in docs]
+
+        header_found = False
+        current_job_title = ""
+        recommend_list_found = False
+        list_row_count = 0
+        button_count = 0
+        greeting_button_count = 0
+        cards_count = 0
+        empty_hint = ""
+
+        if rec_doc is not None and rec_doc.element is not None:
+            hdr = self.extract_recommend_header(rec_doc, walker=walker)
+            header_found = bool(hdr.get("found"))
+            current_job_title = str(hdr.get("current_job_title") or "")
+            rec_list = find_element_by_automation_id(
+                rec_doc.element,
+                "recommend-list",
+                walker=walker,
+                control_types=(CT_GROUP,),
+            )
+            if _is_live_element(rec_list):
+                recommend_list_found = True
+                for child in iter_raw_children(rec_list, walker):
+                    if _element_control_type(child) == CT_LIST:
+                        list_row_count = sum(
+                            1 for r in iter_raw_children(child, walker) if _element_control_type(r) == CT_LIST_ITEM
+                        )
+                        break
+
+            for desc in iter_raw_descendants(rec_doc.element, walker=walker, max_nodes=800):
+                ct = _element_control_type(desc)
+                if ct == CT_BUTTON:
+                    button_count += 1
+                    bname = _element_name(desc).strip()
+                    if bname in GREETING_BUTTON_NAMES or any(
+                        bname.endswith(g) and len(bname) <= len(g) + 3 for g in GREETING_BUTTON_NAMES
+                    ):
+                        greeting_button_count += 1
+                elif ct == CT_TEXT and not empty_hint:
+                    txt = _element_name(desc).strip()
+                    for hint in _RECOMMEND_EMPTY_HINTS:
+                        if hint in txt:
+                            empty_hint = hint
+                            break
+
+            try:
+                cards_count = len(self.extract_recommend_cards(rec_doc, walker=walker))
+            except Exception:
+                cards_count = 0
+
+        return {
+            "active_module": active_module,
+            "document_count": len(docs),
+            "doc_urls": doc_urls,
+            "recommend_frame_found": rec_doc is not None,
+            "header_found": header_found,
+            "current_job_title": current_job_title,
+            "recommend_list_found": recommend_list_found,
+            "list_row_count": list_row_count,
+            "button_count": button_count,
+            "greeting_button_count": greeting_button_count,
+            "cards_count": cards_count,
+            "empty_hint": empty_hint,
+        }
+
+    def ensure_recommend_page(
+        self,
+        *,
+        timeout_s: float = 8.0,
+        poll_interval_s: float = 0.35,
+        wait_for_cards: bool = True,
+        cards_wait_timeout_s: float = 4.0,
+    ) -> dict[str, Any]:
+        """Ensure BOSS Electron is on「推荐」page with ``recommend_frame`` and cards rendered.
+
+        When BOSS is currently on「职位」「数据」「消息」etc., automatically clicks the
+        left navigation「推荐」entry (including narrow/icon-only sidebar fallback) and waits
+        for the nested ``/web/frame/recommend/`` iframe, ``headerWrap``, and candidate cards
+        to finish rendering.
+        """
+        monotonic_fn = getattr(self, "_monotonic", time.monotonic)
+        sleep_fn = getattr(self, "_sleep", time.sleep)
+        started = monotonic_fn()
+        state_info = self.detect_state(ax_timeout_s=0.5)
+        state_name = str(state_info.get("state") or "not_running")
+        if state_name != "workbench_ready":
+            return {
+                "ok": False,
+                "state": state_name,
+                "reason": f"boss_not_ready:{state_name}",
+                "navigated": False,
+                "previous_module": str(state_info.get("active_module") or "unknown"),
+                "active_module": str(state_info.get("active_module") or "unknown"),
+                "recommend_frame_found": False,
+                "header_found": False,
+                "current_job_title": "",
+                "cards_count": 0,
+                "elapsed_s": round(monotonic_fn() - started, 3),
+            }
+
+        layers = getattr(self, "bound_layers", None)
+        previous_module = str(state_info.get("active_module") or (layers.active_module if layers else "unknown"))
+        navigated = False
+
+        if layers is None or layers.recommend_frame is None or previous_module != "recommend":
+            walker = self._resolve_walker()
+            left_nav = self.extract_left_nav(layers.client_host if layers else None, walker=walker)
+            nav_recommend = left_nav.get("nav_recommend")
+            if not _is_live_element(nav_recommend):
+                diag = self.diagnose_recommend_page()
+                return {
+                    "ok": False,
+                    "state": state_name,
+                    "reason": "nav_recommend_not_found",
+                    "navigated": False,
+                    "previous_module": previous_module,
+                    **diag,
+                    "elapsed_s": round(monotonic_fn() - started, 3),
+                }
+            try:
+                self.dispatch_action(nav_recommend)
+                navigated = True
+            except Exception as exc:
+                diag = self.diagnose_recommend_page()
+                return {
+                    "ok": False,
+                    "state": state_name,
+                    "reason": f"nav_recommend_click_failed:{exc}",
+                    "navigated": False,
+                    "previous_module": previous_module,
+                    **diag,
+                    "elapsed_s": round(monotonic_fn() - started, 3),
+                }
+
+        # Poll until recommend_frame mounts and headerWrap (and optionally initial cards) finish rendering
+        nav_deadline = started + max(0.5, float(timeout_s))
+        cards_deadline: float | None = None
+        header_found = False
+        current_job_title = ""
+        cards_count = 0
+
+        while True:
+            state_info = self.detect_state(ax_timeout_s=0.4)
+            if state_info.get("state") != "workbench_ready":
+                return {
+                    "ok": False,
+                    "state": str(state_info.get("state") or "unknown"),
+                    "reason": f"boss_not_ready:{state_info.get('state')}",
+                    "navigated": navigated,
+                    "previous_module": previous_module,
+                    "active_module": str(state_info.get("active_module") or "unknown"),
+                    "recommend_frame_found": False,
+                    "header_found": False,
+                    "current_job_title": "",
+                    "cards_count": 0,
+                    "elapsed_s": round(monotonic_fn() - started, 3),
+                }
+
+            layers = getattr(self, "bound_layers", None)
+            rec_doc = layers.recommend_frame if layers is not None else None
+            if rec_doc is not None and rec_doc.element is not None:
+                if cards_deadline is None:
+                    cards_deadline = min(
+                        nav_deadline,
+                        monotonic_fn() + max(0.5, float(cards_wait_timeout_s)),
+                    )
+                hdr = self.extract_recommend_header(rec_doc)
+                header_found = bool(hdr.get("found"))
+                current_job_title = str(hdr.get("current_job_title") or "")
+                cards = self.extract_recommend_cards(rec_doc)
+                cards_count = len(cards)
+                if cards_count > 0:
+                    break
+                if not wait_for_cards and header_found:
+                    break
+                if cards_deadline is not None and monotonic_fn() >= cards_deadline:
+                    break
+
+            now = monotonic_fn()
+            if now >= nav_deadline:
+                break
+            sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.0, nav_deadline - now)))
+
+        layers = getattr(self, "bound_layers", None)
+        rec_found = bool(layers is not None and layers.recommend_frame is not None)
+        return {
+            "ok": rec_found,
+            "state": "workbench_ready",
+            "reason": "ready" if rec_found else "recommend_frame_timeout",
+            "navigated": navigated,
+            "previous_module": previous_module,
+            "active_module": str(layers.active_module if layers is not None else "unknown"),
+            "recommend_frame_found": rec_found,
+            "header_found": header_found,
+            "current_job_title": current_job_title,
+            "cards_count": cards_count,
+            "doc_urls": [d.sanitized_url() for d in (getattr(self, "bound_documents", None) or [])],
+            "elapsed_s": round(monotonic_fn() - started, 3),
+        }
+
+    def select_recommend_job(
+        self,
+        target_job_title: str,
+        *,
+        wait_cards_timeout_s: float = 5.0,
+        poll_interval_s: float = 0.35,
+    ) -> dict[str, Any]:
+        """Switch the BOSS「推荐」page top job selector to match ``target_job_title``."""
+        target = " ".join(str(target_job_title or "").split()).strip()
+        if not target:
+            return {
+                "ok": True,
+                "switched": False,
+                "already_selected": True,
+                "reason": "no_target_job_specified",
+                "current_job_title": "",
+                "cards_count": 0,
+            }
+
+        layers = getattr(self, "bound_layers", None)
+        rec_doc = layers.recommend_frame if layers is not None else None
+        if rec_doc is None or rec_doc.element is None:
+            return {
+                "ok": False,
+                "switched": False,
+                "already_selected": False,
+                "reason": "recommend_frame_missing",
+                "current_job_title": "",
+                "cards_count": 0,
+            }
+
+        walker = self._resolve_walker()
+        hdr = self.extract_recommend_header(rec_doc, walker=walker)
+        current_title = str(hdr.get("current_job_title") or "")
+        if current_title and match_recommend_job_title(current_title, target) > 0:
+            cards = self.extract_recommend_cards(rec_doc, walker=walker)
+            return {
+                "ok": True,
+                "switched": False,
+                "already_selected": True,
+                "reason": "already_selected",
+                "current_job_title": current_title,
+                "cards_count": len(cards),
+            }
+
+        selector_el = hdr.get("job_selector")
+        if not _is_live_element(selector_el):
+            return {
+                "ok": False,
+                "switched": False,
+                "already_selected": False,
+                "reason": "job_selector_not_found",
+                "current_job_title": current_title,
+                "cards_count": 0,
+            }
+
+        # Open top job selector dropdown
+        try:
+            self.dispatch_action(selector_el)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "switched": False,
+                "already_selected": False,
+                "reason": f"job_selector_open_failed:{exc}",
+                "current_job_title": current_title,
+                "cards_count": 0,
+            }
+
+        monotonic_fn = getattr(self, "_monotonic", time.monotonic)
+        sleep_fn = getattr(self, "_sleep", time.sleep)
+        # Wait briefly for dropdown options to render
+        options: list[dict[str, Any]] = []
+        open_deadline = monotonic_fn() + 1.5
+        while True:
+            sleep_fn(min(0.25, max(0.05, poll_interval_s)))
+            cur_doc = rec_doc
+            options = extract_recommend_job_dropdown_options(
+                cur_doc.element,
+                job_selector=selector_el,
+                walker=walker,
+            )
+            if not options:
+                try:
+                    self.detect_state(ax_timeout_s=0.3)
+                    refreshed_layers = getattr(self, "bound_layers", None)
+                    if refreshed_layers is not None and refreshed_layers.recommend_frame is not None:
+                        cur_doc = refreshed_layers.recommend_frame
+                        rec_doc = cur_doc
+                        options = extract_recommend_job_dropdown_options(
+                            cur_doc.element,
+                            job_selector=selector_el,
+                            walker=walker,
+                        )
+                except Exception:
+                    pass
+            if options or monotonic_fn() >= open_deadline:
+                break
+
+        best_opt: dict[str, Any] | None = None
+        best_rank: tuple[int, int, int] = (0, 0, 0)
+        for opt in options:
+            score = match_recommend_job_title(opt["label"], target)
+            if score <= 0:
+                continue
+            # Prefer higher title match score, open over closed, active over pending
+            rank = (score, 0 if opt.get("is_closed") else 1, 0 if opt.get("is_pending") else 1)
+            if rank > best_rank:
+                best_rank = rank
+                best_opt = opt
+
+        if best_opt is None:
+            # Close dropdown cleanly before returning
+            try:
+                self.dispatch_action(selector_el)
+            except Exception:
+                pass
+            return {
+                "ok": False,
+                "switched": False,
+                "already_selected": False,
+                "reason": "target_job_not_in_dropdown",
+                "target_job_title": target,
+                "current_job_title": current_title,
+                "options_count": len(options),
+                "cards_count": 0,
+            }
+
+        prev_cards = self.extract_recommend_cards(rec_doc, walker=walker)
+        prev_first_texts = tuple(prev_cards[0].texts[:4]) if prev_cards else ()
+
+        try:
+            self.dispatch_action(best_opt["element"])
+        except Exception as exc:
+            return {
+                "ok": False,
+                "switched": False,
+                "already_selected": False,
+                "reason": f"job_option_click_failed:{exc}",
+                "target_job_title": target,
+                "current_job_title": current_title,
+                "options_count": len(options),
+                "cards_count": 0,
+            }
+
+        # Wait for header confirmation and refreshed candidate cards to render
+        switch_started = monotonic_fn()
+        switch_deadline = switch_started + max(0.8, float(wait_cards_timeout_s))
+        min_refresh_settle_s = min(1.0, max(0.35, float(wait_cards_timeout_s) * 0.25))
+        new_title = current_title
+        cards_count = 0
+
+        while True:
+            sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.05, switch_deadline - monotonic_fn())))
+            self.detect_state(ax_timeout_s=0.35)
+            layers = getattr(self, "bound_layers", None)
+            rec_doc = layers.recommend_frame if layers is not None else rec_doc
+            if rec_doc is not None and rec_doc.element is not None:
+                hdr2 = self.extract_recommend_header(rec_doc, walker=walker)
+                new_title = str(hdr2.get("current_job_title") or "")
+                cards2 = self.extract_recommend_cards(rec_doc, walker=walker)
+                cards_count = len(cards2)
+                header_matched = bool(new_title and match_recommend_job_title(new_title, target) > 0)
+                first_changed = (
+                    bool(cards2)
+                    and (not prev_first_texts or tuple(cards2[0].texts[:4]) != prev_first_texts)
+                )
+                elapsed = monotonic_fn() - switch_started
+                if header_matched and cards_count > 0 and (first_changed or elapsed >= min_refresh_settle_s):
+                    break
+            if monotonic_fn() >= switch_deadline:
+                break
+
+        return {
+            "ok": True,
+            "switched": True,
+            "already_selected": False,
+            "reason": "switched",
+            "previous_job_title": current_title,
+            "current_job_title": new_title,
+            "selected_option": str(best_opt["label"]),
+            "options_count": len(options),
+            "cards_count": cards_count,
+            "elapsed_s": round(monotonic_fn() - switch_started, 3),
+        }
 
     def list_display_monitors(self) -> list[dict[str, Any]]:
         """Enumerate attached display monitors via backend or Win32 helper."""

@@ -110,6 +110,9 @@ class LoopConfig:
     rest_seconds_override: float | None = None
     wait_on_pause: bool = False
     pause_poll_interval_s: float = 0.2
+    boss_job_title: str = ""
+    recommend_ready_timeout_s: float = 8.0
+    empty_cards_retry_rounds: int = 3
 
 
 @dataclass
@@ -469,6 +472,9 @@ class ElectronGreetingLoop:
         self._config_lock = threading.RLock()
         self._active_mapping_context: dict[str, Any] | None = None
         self._active_wordbook_meta: dict[str, Any] | None = None
+        self.boss_job_title: str = str(config.boss_job_title or "").strip()
+        self._recommend_job_synced: bool = False
+        self._pending_job_switch: bool = False
         self._run_id: str = str(config.run_id or "")
         self._emitted_alert_codes: set[str] = set()
 
@@ -538,6 +544,12 @@ class ElectronGreetingLoop:
             self.namespace = new_namespace
             if mapping is not None:
                 self._active_mapping_context = dict(mapping)
+                mapped_boss_title = str(mapping.get("boss_published_title") or "").strip()
+                if mapped_boss_title and mapped_boss_title != self.boss_job_title:
+                    self.boss_job_title = mapped_boss_title
+                    self.config.boss_job_title = mapped_boss_title
+                    self._recommend_job_synced = False
+                    self._pending_job_switch = True
             if wordbook_meta is not None:
                 self._active_wordbook_meta = dict(wordbook_meta)
         self._emit_log(
@@ -1697,6 +1709,118 @@ class ElectronGreetingLoop:
         self._close_resume_overlay(overlay)
         return final_status
 
+    def _infer_active_module(self, state_info: dict[str, Any]) -> str:
+        layers = getattr(self.boss, "bound_layers", None)
+        explicit = str(state_info.get("active_module") or "").strip()
+        if explicit and explicit != "unknown":
+            return explicit
+        if layers is not None and getattr(layers, "active_module", None) and layers.active_module != "unknown":
+            return str(layers.active_module)
+        for doc in state_info.get("documents") or []:
+            url = str(doc.get("url") or "") if isinstance(doc, dict) else str(getattr(doc, "url", "") or "")
+            if "/recommend" in url:
+                return "recommend"
+            if "/job/list" in url:
+                return "jobs"
+            if "/data-recruit" in url:
+                return "data"
+            if "/client/index" in url or "/chat/index" in url:
+                return "chat"
+        return "unknown"
+
+    def _ensure_recommend_ready(
+        self,
+        state_info: dict[str, Any],
+        *,
+        force_job_sync: bool = False,
+    ) -> dict[str, Any]:
+        """Ensure BOSS is on「推荐」page and switched to the mapped BOSS job before scanning cards."""
+        layers = getattr(self.boss, "bound_layers", None)
+        active_module = self._infer_active_module(state_info)
+        has_rec_frame = bool(layers is not None and layers.recommend_frame is not None)
+        needs_nav = (active_module != "recommend") or (layers is not None and not has_rec_frame)
+
+        nav_result: dict[str, Any] = {
+            "ok": True,
+            "navigated": False,
+            "active_module": active_module,
+        }
+        if needs_nav and callable(getattr(self.boss, "ensure_recommend_page", None)):
+            self._emit_log(
+                "info",
+                f"navigating_to_recommend_page from_module={active_module} has_recommend_frame={has_rec_frame}",
+            )
+            nav_result = self.boss.ensure_recommend_page(
+                timeout_s=float(self.config.recommend_ready_timeout_s),
+                poll_interval_s=max(0.1, min(0.4, float(self.config.poll_interval_s))),
+                wait_for_cards=True,
+                cards_wait_timeout_s=min(4.5, float(self.config.recommend_ready_timeout_s)),
+            )
+            self._emit_log(
+                "info" if nav_result.get("ok") else "warning",
+                (
+                    f"recommend_page_ready ok={nav_result.get('ok')} navigated={nav_result.get('navigated')} "
+                    f"module={nav_result.get('active_module')} header_found={nav_result.get('header_found')} "
+                    f"cards={nav_result.get('cards_count')} elapsed={nav_result.get('elapsed_s')}s "
+                    f"reason={nav_result.get('reason')}"
+                ),
+            )
+
+        with self._config_lock:
+            target_boss_job = self.boss_job_title
+        if (
+            target_boss_job
+            and (force_job_sync or not self._recommend_job_synced)
+            and callable(getattr(self.boss, "select_recommend_job", None))
+        ):
+            sw_res = self.boss.select_recommend_job(
+                target_boss_job,
+                wait_cards_timeout_s=min(6.0, float(self.config.recommend_ready_timeout_s)),
+                poll_interval_s=max(0.1, min(0.4, float(self.config.poll_interval_s))),
+            )
+            if sw_res.get("ok"):
+                self._recommend_job_synced = True
+            self._emit_log(
+                "info" if sw_res.get("ok") else "warning",
+                (
+                    f"recommend_job_sync ok={sw_res.get('ok')} switched={sw_res.get('switched')} "
+                    f"already={sw_res.get('already_selected')} target={target_boss_job!r} "
+                    f"current={sw_res.get('current_job_title')!r} cards={sw_res.get('cards_count')} "
+                    f"reason={sw_res.get('reason')}"
+                ),
+            )
+            nav_result["job_switch"] = sw_res
+        return nav_result
+
+    def _emit_no_cards_diagnostic(self, state_info: dict[str, Any]) -> None:
+        """Emit rich read-only diagnostics whenever recommend cards are genuinely empty."""
+        diag_fn = getattr(self.boss, "diagnose_recommend_page", None)
+        if callable(diag_fn):
+            try:
+                diag = diag_fn()
+                self._emit_log(
+                    "warning",
+                    (
+                        f"no_recommend_cards_diagnostic active_module={diag.get('active_module')} "
+                        f"selected_job={diag.get('current_job_title')!r} target_boss_job={self.boss_job_title!r} "
+                        f"docs={diag.get('document_count')} recommend_frame={diag.get('recommend_frame_found')} "
+                        f"header_found={diag.get('header_found')} recommend_list={diag.get('recommend_list_found')} "
+                        f"list_rows={diag.get('list_row_count')} buttons={diag.get('button_count')} "
+                        f"greeting_buttons={diag.get('greeting_button_count')} empty_hint={diag.get('empty_hint')!r} "
+                        f"doc_urls={diag.get('doc_urls')}"
+                    ),
+                )
+                return
+            except Exception:
+                pass
+        self._emit_log(
+            "warning",
+            (
+                f"no_recommend_cards_diagnostic active_module={state_info.get('active_module')} "
+                f"target_boss_job={self.boss_job_title!r} docs={len(state_info.get('documents') or [])}"
+            ),
+        )
+
     # ------------------------------------------------------------------ Main Loop
 
     def run(self) -> LoopSummary:
@@ -1752,7 +1876,44 @@ class ElectronGreetingLoop:
                     self._freeze_run_with_reason(reason)
                     raise _LoopHalt(reason, state="paused")
 
+                # Ensure BOSS is on「推荐」page and synced to the mapped BOSS job before reading cards
+                with self._config_lock:
+                    pending_switch = self._pending_job_switch
+                    needs_job_sync = bool(self.boss_job_title and not self._recommend_job_synced)
+                layers = getattr(self.boss, "bound_layers", None)
+                active_module = self._infer_active_module(state_info)
+                missing_rec_frame = layers is not None and layers.recommend_frame is None
+                if pending_switch or needs_job_sync or active_module != "recommend" or missing_rec_frame:
+                    self._ensure_recommend_ready(state_info, force_job_sync=pending_switch)
+                    if pending_switch:
+                        with self._config_lock:
+                            self._pending_job_switch = False
+                        seen_candidates.clear()
+                        empty_scroll_rounds = 0
+
                 cards = self.boss.extract_recommend_cards()
+                if not cards and int(self.config.empty_cards_retry_rounds) > 0:
+                    retry_wait_s = min(0.6, max(0.05, float(self.config.poll_interval_s) * 2.0))
+                    for retry_idx in range(1, int(self.config.empty_cards_retry_rounds) + 1):
+                        self._interruptible_sleep(retry_wait_s)
+                        self._pre_action_gate()
+                        state_info = self.boss.detect_state(ax_timeout_s=0.4)
+                        if state_info.get("state") != "workbench_ready":
+                            reason = f"boss_not_ready:{state_info.get('state')}"
+                            self._freeze_run_with_reason(reason)
+                            raise _LoopHalt(reason, state="paused")
+                        layers_retry = getattr(self.boss, "bound_layers", None)
+                        mod_retry = self._infer_active_module(state_info)
+                        if mod_retry != "recommend" or (layers_retry is not None and layers_retry.recommend_frame is None):
+                            self._ensure_recommend_ready(state_info)
+                        cards = self.boss.extract_recommend_cards()
+                        if cards:
+                            self._emit_log(
+                                "info",
+                                f"recommend_cards_loaded_after_retry attempt={retry_idx} cards={len(cards)}",
+                            )
+                            break
+
                 unseen: list[tuple[be.RecommendCard, str]] = []
                 for card in cards:
                     cid = candidate_fingerprint(card)
@@ -1761,6 +1922,7 @@ class ElectronGreetingLoop:
 
                 if not unseen:
                     if not cards:
+                        self._emit_no_cards_diagnostic(state_info)
                         summary.state = "completed"
                         summary.stop_reason = "no_recommend_cards"
                         break

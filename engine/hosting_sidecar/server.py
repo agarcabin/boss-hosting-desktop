@@ -2776,6 +2776,19 @@ class SidecarServer:
             self.log("info", "run", f"run_started run_id={run_id}")
 
             if self._should_run_loop:
+                boss_published_title = str(params.get("boss_published_title") or "").strip()
+                if not boss_published_title and use_cloud_mapping:
+                    active_map = self.platform_client.active_mapping or {}
+                    if active_map and (
+                        cloud_ref_job_id is None or active_map.get("job_id") == cloud_ref_job_id
+                    ):
+                        boss_published_title = str(active_map.get("boss_published_title") or "").strip()
+                    if not boss_published_title and cloud_ref_job_id is not None:
+                        for m_item in self.platform_client.daily_mappings_list():
+                            if isinstance(m_item, dict) and m_item.get("job_id") == cloud_ref_job_id:
+                                boss_published_title = str(m_item.get("boss_published_title") or "").strip()
+                                if boss_published_title:
+                                    break
                 loop_config = electron_greeting_loop.LoopConfig(
                     profile_path=Path(job["profile"]),
                     target=target,
@@ -2785,6 +2798,7 @@ class SidecarServer:
                     db_path=self.db_path,
                     run_id=run_id,
                     wait_on_pause=True,
+                    boss_job_title=boss_published_title,
                 )
                 try:
                     self._start_loop_thread(run_id, loop_config)
@@ -3361,7 +3375,7 @@ class SidecarServer:
             ai_profile = self.platform_client.ai_profile or {
                 "configured": False,
                 "provider": "deepseek",
-                "model": "deepseek-chat",
+                "model": "deepseek-flash",
                 "base_url": "",
                 "key_masked": "",
                 "masked_key": "",

@@ -2,8 +2,8 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **当前版本**：`v0.0.1`（纪元 `epoch: 2`，重新归零起步）
-- **发布分支**：`main`（正式版通道 `stable`） / `beta`（测试版通道 `beta`）
+- **当前版本**：`v0.0.1-beta.1`（`beta` 测试版通道；`main` 正式版保持 `v0.0.1`，纪元 `epoch: 2`）
+- **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **更新日期**：`2026-12-11`
 
 ---
@@ -138,6 +138,20 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1-beta.1` — `2026-12-11`（根治「开始托管打招呼」秒退 `no_recommend_cards` + 同步 DeepSeek 官方现役模型名 + 确立 `beta` 专属发版铁律）
+- **根治 `electron_greeting_loop` 2~4 秒秒退 `reason=no_recommend_cards`（`engine/adapters/boss_electron.py` / `engine/electron_greeting_loop.py` / `engine/hosting_sidecar/server.py`）**：
+  - **实机 UIA 探针定位根因**：在 BOSS Electron v1.7.5（外挂并列 1895px @ 175% DPI 窄侧栏模式）下，左侧导航栏折叠为图标模式，其中「推荐」`Hyperlink` 的 `Name` 与 `Value(href)` 均为空字符串，导致旧 `extract_left_nav()` 返回 `nav_recommend=None`、`fetch_published_jobs()` 无法自动切回「推荐」页；同时 `ElectronGreetingLoop.run()` 启动前未强制导航至「推荐」页、未在顶部职位下拉切换映射岗位、也未等待 `recommend-list` 异步加载完成（实测切页后需 ~2.0s 才渲染 15 张牛人卡片），从而 2~4 秒即返回 0 张卡片秒退；
+  - **修复窄侧栏 `extract_left_nav()` 结构定位**：保留文本/URL 精确匹配，并新增几何位置与 DOM 顺序结构兜底——精确定位位于 `nav_chat`（`/web/client/index`）与 `menu-geeksearch`（搜索）之间的「推荐」导航节点；
+  - **新增 `ensure_recommend_page()` 强制导流与加载等待**：启动打招呼前（以及运行期发生页面偏离时）自动检查并点击左侧「推荐」，轮询等待 `/web/frame/recommend/`、`headerWrap` 与候选人卡片完成渲染；
+  - **新增 `select_recommend_job()` 顶部映射岗位自动切换**：`run.start` 与 `hot_swap_profile` 将当前映射的 `boss_published_title` 传入 `LoopConfig.boss_job_title`，在「推荐」页顶部 `headerWrap` 下拉中自动比对并切换至对应在招岗位（兼容 `岗位名 _ 企业 _ 城市 薪资` 格式与已选中快速跳过），并等待牛人列表刷新；
+  - **新增空卡片重试与清晰只读诊断日志**：首次 0 卡时执行可中断重试，仍无卡片时通过 `diagnose_recommend_page()` 输出当前模块、选中职位、文档数、按钮/招呼按钮数与空态提示，杜绝含糊 `no_recommend_cards`。
+- **同步 DeepSeek 官方现役模型名（`engine/llm_client.py` / `engine/config_provider.py` / `engine/platform_client.py` / `engine/hosting_sidecar/server.py` / 前端 `App.tsx`、`SettingsTab.tsx`、`ipc.ts`）**：
+  - 全仓库默认模型统一升级为 `deepseek-flash`（原 `deepseek-chat`），高级推理模型同步为 `deepseek-v4-pro`（原 `deepseek-reasoner`），并在加载/配置/请求链路内置向后兼容别名映射，老旧配置文件无需手动迁移即可自动平滑升级。
+- **确立 `beta` 专属发版铁律并升版至 `0.0.1-beta.1`**：
+  - 将「日常修复与更新仅发 `beta` 分支并每次递增 `beta` 号，严禁擅自动 `main` 主线」写入 `AGENTS.md` 强制红线；
+  - 同步升级 `package.json`、`tauri.conf.json`、`Cargo.toml`、`app.manifest`（`0.0.1.1`）、`engine/version.json`、`engine/updater.py` `APP_VERSION` 为 `0.0.1-beta.1`，修复版本徽章重复拼接 `-beta` 问题并增强 Rust `updater.rs` 预发布号比较逻辑；
+  - 新增 `tests/test_recommend_navigation_and_models.py` 覆盖窄侧栏导航、非推荐页切推荐页、延迟渲染等待、映射职位切换、诊断日志与 DeepSeek 模型兼容测试。
 
 ### `v0.0.1` — `2026-12-11`（实机四项极简化改版与副屏/窗口失联根治：极简登录窗 + 窗口失联自愈 + 托盘主副屏切换 + 副屏只检不切与退出自动关闭虚拟副屏）
 - **极简独立登录窗与网页端注册超链接（`PlatformAuthGate.tsx` / `authLinks.ts` / `index.html` / `tauri.conf.json` / `lib.rs` / `app.css` / `dock_geometry.rs`）**：

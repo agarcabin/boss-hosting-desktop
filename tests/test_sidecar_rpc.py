@@ -89,6 +89,9 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         self.configs = self.root / "Desktop" / "自动招呼" / "02 招呼配置"
         self.configs.mkdir(parents=True)
         self.state = self.root / "state"
+        self._prev_state_dir = os.environ.get("BOSS_HOSTING_DESKTOP_STATE_DIR")
+        os.environ["BOSS_HOSTING_DESKTOP_STATE_DIR"] = str(self.state)
+        self.addCleanup(self._restore_state_dir_env)
         self.token = protocol.generate_bearer_token()
 
         job_dir = self.configs / "01 示例企业"
@@ -128,6 +131,12 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
             rag_tester=lambda sec: {"ok": bool(sec.get("rag_api_key")), "latency_ms": 12.5},
             display_switcher=lambda db, run_id: {"state": "moved", "display": "副屏", "device": r"\\.\DISPLAY2"},
         )
+
+    def _restore_state_dir_env(self):
+        if self._prev_state_dir is None:
+            os.environ.pop("BOSS_HOSTING_DESKTOP_STATE_DIR", None)
+        else:
+            os.environ["BOSS_HOSTING_DESKTOP_STATE_DIR"] = self._prev_state_dir
 
     def _connect_pair(self):
         srv_conn, cli_conn = protocol.make_in_memory_pair()

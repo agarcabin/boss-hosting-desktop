@@ -151,6 +151,31 @@ pub fn is_legacy_pre_reset_release(
     matches!(parse_semver_triple(candidate_version), Some((0, 1, 0)))
 }
 
+/// Compare two prerelease strings (e.g. `beta.1` < `beta.2` < `beta.10`).
+fn compare_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let mut parts_a = a.split('.');
+    let mut parts_b = b.split('.');
+    loop {
+        match (parts_a.next(), parts_b.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(pa), Some(pb)) => {
+                let ord = match (pa.parse::<u64>(), pb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => pa.to_ascii_lowercase().cmp(&pb.to_ascii_lowercase()),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
 /// Returns true if `candidate` is strictly newer than `current`.
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     match (parse_semver_triple(current), parse_semver_triple(candidate)) {
@@ -158,9 +183,13 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
             if cand != cur {
                 return cand > cur;
             }
-            let cur_pre = current.trim().contains('-');
-            let cand_pre = candidate.trim().contains('-');
-            cur_pre && !cand_pre
+            let cur_pre = current.trim().split_once('-').map(|(_, p)| p);
+            let cand_pre = candidate.trim().split_once('-').map(|(_, p)| p);
+            match (cur_pre, cand_pre) {
+                (Some(_), None) => true,
+                (None, Some(_)) | (None, None) => false,
+                (Some(a), Some(b)) => compare_prerelease(a, b) == std::cmp::Ordering::Less,
+            }
         }
         _ => false,
     }
@@ -242,6 +271,9 @@ mod tests {
     fn test_is_newer_version() {
         assert!(is_newer_version("0.0.1", "0.0.2"));
         assert!(is_newer_version("0.0.1", "v0.0.2"));
+        assert!(is_newer_version("0.0.1-beta.1", "0.0.1-beta.2"));
+        assert!(is_newer_version("0.0.1-beta.2", "0.0.1-beta.10"));
+        assert!(!is_newer_version("0.0.1-beta.2", "0.0.1-beta.1"));
         assert!(is_newer_version("0.0.2-beta.1", "0.0.2"));
         assert!(is_newer_version("0.9.9", "1.0.0"));
         assert!(!is_newer_version("0.0.1", "0.0.1"));
