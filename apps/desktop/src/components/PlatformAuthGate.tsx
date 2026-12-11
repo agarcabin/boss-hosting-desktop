@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   Cloud,
@@ -46,6 +46,12 @@ export function PlatformAuthGate({
   const [password, setPassword] = useState<string>('');
   const [busy, setBusy] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (status.base_url) {
+      setBaseUrl(status.base_url);
+    }
+  }, [status.base_url]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -127,7 +133,7 @@ export function PlatformAuthGate({
         <div>
           <h2 className="platform-gate__title">连接招聘一体化平台</h2>
           <p className="platform-gate__sub">
-            登录后自动匹配白名单专属 DeepSeek 引擎，并同步统一岗位、词库与运行记录。
+            登录后自动就绪云端 RAG 知识库与专属 DeepSeek 引擎，并同步统一岗位、词库与运行记录。
           </p>
         </div>
       </div>

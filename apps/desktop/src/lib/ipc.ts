@@ -309,6 +309,8 @@ const previewState: {
     user: null,
     ai_profile: null,
     cloud_ai_ready: false,
+    rag_profile: null,
+    cloud_rag_ready: false,
     active_mapping: null,
     pending_queue_size: 0,
   },
@@ -507,14 +509,42 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           {
             key: 'config',
             label: 'AI 复盘与云端 RAG 配置',
-            status: previewState.config.configured ? 'pass' : 'warn',
-            detail: previewState.config.configured ? '已完成配置' : '待首次配置',
+            status:
+              previewState.config.configured ||
+              previewState.platformStatus.cloud_ai_ready ||
+              previewState.platformStatus.cloud_rag_ready
+                ? 'pass'
+                : 'warn',
+            detail:
+              previewState.platformStatus.cloud_ai_ready &&
+              previewState.platformStatus.cloud_rag_ready
+                ? '已登录云端平台，默认云端 RAG 与 DeepSeek 引擎已就绪'
+                : previewState.config.configured
+                  ? '已完成本机加密配置'
+                  : '待登录云端平台或高级设置配置',
           },
         ],
       } satisfies SelfCheckResult as T;
 
-    case 'config.get':
-      return structuredClone(previewState.config) as T;
+    case 'config.get': {
+      const cloudAiReady = Boolean(previewState.platformStatus.cloud_ai_ready);
+      const cloudRagReady = Boolean(previewState.platformStatus.cloud_rag_ready);
+      const out = structuredClone(previewState.config);
+      out.platform_managed_ready = cloudAiReady || cloudRagReady;
+      out.llm.using_platform_default = cloudAiReady;
+      out.llm.source = cloudAiReady
+        ? 'cloud_platform'
+        : out.llm.api_key_set
+          ? 'local_dpapi'
+          : 'unconfigured';
+      out.rag.using_platform_default = cloudRagReady;
+      out.rag.source = cloudRagReady
+        ? 'cloud_platform'
+        : out.rag.api_key_set
+          ? 'local_dpapi'
+          : 'unconfigured';
+      return out as T;
+    }
 
     case 'config.save': {
       const payload = params as AppConfigSavePayload;
@@ -564,23 +594,46 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       } as T;
 
     case 'config.test_llm':
+      if (previewState.platformStatus.cloud_ai_ready) {
+        return {
+          ok: true,
+          latency_ms: 96,
+          engine_source: 'cloud_platform',
+          message: '预览模式：AI 复盘模型连通正常（平台默认 DeepSeek 引擎）',
+        } satisfies ConnectivityTestResult as T;
+      }
       return {
         ok: previewState.config.llm.api_key_set,
         latency_ms: 142,
+        engine_source: previewState.config.llm.api_key_set ? 'local_dpapi' : 'none',
         message: previewState.config.llm.api_key_set
           ? '预览模式：模型接口格式校验通过'
-          : '请先填写并保存复盘模型 API Key',
+          : '请先登录云端平台或在「高级设置」填写复盘模型 API Key',
       } satisfies ConnectivityTestResult as T;
 
-    case 'config.test_rag':
+    case 'config.test_rag': {
+      const preferLocal = Boolean(params.prefer_local);
+      if (!preferLocal && previewState.platformStatus.cloud_rag_ready) {
+        return {
+          ok: true,
+          latency_ms: 84,
+          engine_source: 'cloud_platform',
+          message: '预览模式：云端 RAG 知识库连通正常（平台默认托管）',
+        } satisfies ConnectivityTestResult as T;
+      }
       return {
         ok: Boolean(previewState.config.rag.base_url && previewState.config.rag.api_key_set),
         latency_ms: 118,
+        engine_source:
+          previewState.config.rag.base_url && previewState.config.rag.api_key_set
+            ? 'local_dpapi'
+            : 'none',
         message:
           previewState.config.rag.base_url && previewState.config.rag.api_key_set
             ? '预览模式：云端 RAG 凭据格式校验通过'
-            : '请先填写云端 RAG 地址与密钥',
+            : '请先登录云端一体化平台，或在「高级设置」中填写云端 RAG 地址与密钥',
       } satisfies ConnectivityTestResult as T;
+    }
 
     case 'jobs.list':
       return structuredClone(previewState.jobs) as T;
@@ -689,8 +742,33 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         previewState.platformStatus.offline_mode = params.set_offline_mode;
       }
       if (typeof params.base_url === 'string' && params.base_url.trim()) {
-        previewState.platformStatus.base_url = params.base_url.trim();
+        const trimmed = params.base_url.trim();
+        const rebind = Boolean(params.rebind);
+        if (!previewState.platformStatus.authenticated) {
+          previewState.platformStatus.base_url = trimmed;
+          previewState.platformStatus.base_url_masked = trimmed;
+        } else if (rebind && trimmed !== previewState.platformStatus.base_url) {
+          previewState.platformStatus.authenticated = false;
+          previewState.platformStatus.token_masked = '';
+          previewState.platformStatus.user = null;
+          previewState.platformStatus.ai_profile = null;
+          previewState.platformStatus.rag_profile = null;
+          previewState.platformStatus.active_mapping = null;
+          previewState.platformStatus.base_url = trimmed;
+          previewState.platformStatus.base_url_masked = trimmed;
+        }
       }
+      const online =
+        previewState.platformStatus.authenticated && !previewState.platformStatus.offline_mode;
+      previewState.platformStatus.cloud_ai_ready = Boolean(
+        online && previewState.platformStatus.ai_profile?.configured,
+      );
+      previewState.platformStatus.cloud_rag_ready = Boolean(
+        online &&
+          (previewState.platformStatus.rag_profile
+            ? previewState.platformStatus.rag_profile.configured
+            : true),
+      );
       return structuredClone(previewState.platformStatus) as T;
     }
 
@@ -705,6 +783,14 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         key_masked: 'ds****mock',
         masked_key: 'ds****mock',
         source: 'vault',
+      };
+      const ragProfile = {
+        configured: true,
+        managed_by_platform: true,
+        base_url_masked: baseUrl,
+        username_masked: `${username.slice(0, 2)}****`,
+        key_masked: 'rag_****mock',
+        source: 'platform_default',
       };
       previewState.platformStatus = {
         ...previewState.platformStatus,
@@ -725,7 +811,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         },
         ai_profile: aiProfile,
         cloud_ai_ready: true,
-        message: '登录成功，已自动匹配云端 DeepSeek 引擎（ds****mock）',
+        rag_profile: ragProfile,
+        cloud_rag_ready: true,
+        message: '登录成功，已自动就绪云端 RAG 知识库与 DeepSeek 引擎（ds****mock）',
       };
       return structuredClone(previewState.platformStatus) as T;
     }
@@ -749,6 +837,14 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         masked_key: 'ds****mock',
         source: 'whitelist',
       };
+      const ragProfile = {
+        configured: true,
+        managed_by_platform: true,
+        base_url_masked: baseUrl,
+        username_masked: `${(username || 'new_recruiter').slice(0, 2)}****`,
+        key_masked: 'rag_****mock',
+        source: 'platform_default',
+      };
       previewState.platformStatus = {
         ...previewState.platformStatus,
         ok: true,
@@ -769,7 +865,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ai_profile: aiProfile,
         matched_ai_engine: aiProfile,
         cloud_ai_ready: true,
-        message: '注册成功，已自动匹配专属 DeepSeek AI 凭据（ds****mock）',
+        rag_profile: ragProfile,
+        cloud_rag_ready: true,
+        message: '注册成功，已自动就绪云端 RAG 知识库与专属 DeepSeek 引擎（ds****mock）',
       };
       return structuredClone(previewState.platformStatus) as T;
     }
@@ -783,6 +881,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         user: null,
         ai_profile: null,
         cloud_ai_ready: false,
+        rag_profile: null,
+        cloud_rag_ready: false,
         active_mapping: null,
       };
       return structuredClone(previewState.platformStatus) as T;
@@ -881,7 +981,11 @@ export const ipc = {
       ...(jsonContent ? { json_content: jsonContent } : {}),
     }),
   configTestLlm: () => rpcCall<ConnectivityTestResult>('config.test_llm'),
-  configTestRag: () => rpcCall<ConnectivityTestResult>('config.test_rag'),
+  configTestRag: (options?: { prefer_local?: boolean }) =>
+    rpcCall<ConnectivityTestResult>(
+      'config.test_rag',
+      options?.prefer_local !== undefined ? { prefer_local: options.prefer_local } : {},
+    ),
 
   // --- Jobs ---
   jobsList: () => rpcCall<JobSummary[]>('jobs.list'),
@@ -909,13 +1013,19 @@ export const ipc = {
   diagnosticsExport: () => rpcCall<DiagnosticsExportResult>('diagnostics.export'),
 
   // --- Unified Recruiting Platform Sync ---
-  platformStatus: (options?: { refresh?: boolean; set_offline_mode?: boolean; base_url?: string }) =>
+  platformStatus: (options?: {
+    refresh?: boolean;
+    set_offline_mode?: boolean;
+    base_url?: string;
+    rebind?: boolean;
+  }) =>
     rpcCall<PlatformStatusResult>('platform.status', {
       ...(options?.refresh !== undefined ? { refresh: options.refresh } : {}),
       ...(options?.set_offline_mode !== undefined
         ? { set_offline_mode: options.set_offline_mode }
         : {}),
       ...(options?.base_url ? { base_url: options.base_url } : {}),
+      ...(options?.rebind !== undefined ? { rebind: options.rebind } : {}),
     }),
   platformLogin: (payload: PlatformLoginPayload) =>
     rpcCall<PlatformStatusResult>(

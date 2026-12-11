@@ -81,6 +81,7 @@ class MockPlatformState:
         self.ai_fail_status: int | None = None
         self.telemetry_fail_status: int | None = None
         self.effective_wordbooks_forbidden: bool = False
+        self.rag_config_override: dict[str, Any] | None = None
         self.mappings: list[dict[str, Any]] = []
         self.sessions: list[dict[str, Any]] = []
         self.events: list[dict[str, Any]] = []
@@ -318,15 +319,15 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
                     tok = f"tok-mock-{uname}-{state.next_id()}"
                     state.tokens[tok] = uname
                     ai_profile = state.ai_profile_for(user)
-                    self._send_json(
-                        200,
-                        {
-                            "token": tok,
-                            "access_token": tok,
-                            "user": state.serialize_user(user),
-                            "ai_profile": ai_profile,
-                        },
-                    )
+                    payload: dict[str, Any] = {
+                        "token": tok,
+                        "access_token": tok,
+                        "user": state.serialize_user(user),
+                        "ai_profile": ai_profile,
+                    }
+                    if state.rag_config_override is not None:
+                        payload["rag_config"] = dict(state.rag_config_override)
+                    self._send_json(200, payload)
                 return
 
             if path == "/api/v1/auth/register":
@@ -1143,10 +1144,21 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 self.assertTrue(rt_ai["cloud_ai_ready"])
                 self.assertEqual(rt_ai["key_masked"], "ds****7766")
 
-                # config.test_llm automatically uses cloud DeepSeek without local key!
+                # config.test_llm & config.test_rag automatically use cloud platform defaults!
                 test_llm = rpc(6, "config.test_llm")["result"]
                 self.assertTrue(test_llm["ok"])
                 self.assertEqual(test_llm["engine_source"], "cloud_platform")
+
+                cfg_online = rpc(601, "config.get")["result"]
+                self.assertTrue(cfg_online["platform_managed_ready"])
+                self.assertTrue(cfg_online["llm"]["using_platform_default"])
+                self.assertEqual(cfg_online["llm"]["source"], "cloud_platform")
+                self.assertTrue(cfg_online["rag"]["using_platform_default"])
+                self.assertEqual(cfg_online["rag"]["source"], "cloud_platform")
+
+                test_rag_cloud = rpc(602, "config.test_rag")["result"]
+                self.assertTrue(test_rag_cloud["ok"])
+                self.assertEqual(test_rag_cloud["engine_source"], "cloud_platform")
 
                 # Selector catalog & daily mapping & wordbook sync via RPC
                 cat = rpc(7, "platform.selector_catalog")["result"]
@@ -1193,6 +1205,143 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 self.assertNotIn("demo-password-456", joined_logs)
                 self.assertNotIn("tok-mock-", joined_logs)
                 self.assertNotIn("tok-reg-", joined_logs)
+            finally:
+                client_conn.close()
+                t.join(timeout=3.0)
+                srv.shutdown()
+
+    def test_platform_default_rag_priority_over_local_and_rebind(self) -> None:
+        token = protocol.generate_bearer_token()
+        platform_rag_key = "rag" + "_platform_default_9876543210abcd"
+        local_rag_key = "rag" + "_local_override_1122334455667788"
+        self.state.rag_config_override = {
+            "base_url": "https://kb-platform.example.test/rag",
+            "username": "platform_rag_user",
+            "api_key": platform_rag_key,
+            "source": "platform_default",
+        }
+        seen_tester_inputs: list[dict[str, str]] = []
+
+        def fake_rag_tester(secrets_map: dict[str, str]) -> dict[str, Any]:
+            seen_tester_inputs.append(dict(secrets_map))
+            return {"ok": True, "latency_ms": 12.5}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cipher = secrets_dpapi.WindowsDpapiCipher() if os.name == "nt" else secrets_dpapi.InMemoryMockCipher()
+            local_store = secrets_dpapi.SecretsStore(root / "secrets.dpapi", cipher=cipher)
+            local_store.save(
+                {
+                    "rag_base_url": "https://kb-local.example.test/rag",
+                    "rag_username": "local_user",
+                    "rag_api_key": local_rag_key,
+                }
+            )
+            provider = config_provider.LocalDesktopConfigProvider(
+                configs_root=root / "configs",
+                settings_file=root / "settings.json",
+                secrets_store=local_store,
+            )
+            p_client = pc.PlatformClient(
+                session_path=root / "platform_session.dpapi",
+                cipher=cipher,
+            )
+            srv = sidecar_server.SidecarServer(
+                bearer_token=token,
+                provider=provider,
+                boss_adapter=_MockBossForTelemetry(),
+                db_path=root / "ledger.sqlite3",
+                reply_db_path=root / "reply.sqlite3",
+                rag_tester=fake_rag_tester,
+                platform_client=p_client,
+            )
+
+            client_conn, server_conn = protocol.make_in_memory_pair()
+            t = threading.Thread(target=srv.serve_connection, args=(server_conn,), daemon=True)
+            t.start()
+
+            def rpc(req_id: int, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+                client_conn.write_line(
+                    protocol.encode_message(protocol.make_request(method, params or {}, req_id=req_id))
+                )
+                while True:
+                    raw = client_conn.read_line()
+                    self.assertIsNotNone(raw)
+                    msg = protocol.decode_message(raw)
+                    if msg.get("id") == req_id:
+                        return msg
+
+            try:
+                rpc(1, "auth.hello", {"token": token, "client": "boss-hosting-desktop", "protocol": "2.0"})
+
+                # Logged in -> platform RAG config takes priority over local DPAPI override
+                logged = rpc(
+                    2,
+                    "platform.login",
+                    {
+                        "base_url": self.base_url,
+                        "username": "demo_lead",
+                        "password": "demo-password-123",
+                    },
+                )["result"]
+                self.assertTrue(logged["authenticated"])
+                self.assertTrue(logged["cloud_rag_ready"])
+                self.assertIsInstance(logged["rag_profile"], dict)
+                self.assertNotIn(platform_rag_key, json.dumps(logged))
+
+                rag_res = rpc(3, "config.test_rag")["result"]
+                self.assertTrue(rag_res["ok"])
+                self.assertEqual(rag_res["engine_source"], "cloud_platform")
+                self.assertEqual(seen_tester_inputs[-1]["rag_api_key"], platform_rag_key)
+                self.assertEqual(seen_tester_inputs[-1]["rag_base_url"], "https://kb-platform.example.test/rag/")
+                self.assertEqual(seen_tester_inputs[-1]["rag_username"], "platform_rag_user")
+
+                # Combined-reply credentials module also prioritizes platform runtime RAG when online
+                scripts_dir = str(ROOT / "engine" / "combined_reply" / "backend" / "scripts")
+                if scripts_dir not in sys.path:
+                    sys.path.insert(0, scripts_dir)
+                import credentials  # noqa: E402
+
+                old_state_env = os.environ.get("BOSS_HOSTING_DESKTOP_STATE_DIR")
+                old_kb_key = os.environ.pop("BOSS_KB_API_KEY", None)
+                os.environ["BOSS_HOSTING_DESKTOP_STATE_DIR"] = str(root)
+                try:
+                    if os.name == "nt":
+                        self.assertEqual(credentials.load_key({}), platform_rag_key)
+                        self.assertEqual(
+                            credentials.load_bundled_setting("cloud_url"),
+                            "https://kb-platform.example.test/rag/",
+                        )
+                        self.assertEqual(credentials.load_bundled_setting("cloud_username"), "platform_rag_user")
+                finally:
+                    if old_state_env is None:
+                        os.environ.pop("BOSS_HOSTING_DESKTOP_STATE_DIR", None)
+                    else:
+                        os.environ["BOSS_HOSTING_DESKTOP_STATE_DIR"] = old_state_env
+                    if old_kb_key is not None:
+                        os.environ["BOSS_KB_API_KEY"] = old_kb_key
+
+                # Offline mode -> falls back to local DPAPI RAG override
+                off = rpc(4, "platform.status", {"set_offline_mode": True})["result"]
+                self.assertFalse(off["cloud_rag_ready"])
+                rag_local = rpc(5, "config.test_rag")["result"]
+                self.assertTrue(rag_local["ok"])
+                self.assertEqual(rag_local["engine_source"], "local_dpapi")
+                self.assertEqual(seen_tester_inputs[-1]["rag_api_key"], local_rag_key)
+
+                # Explicit rebind updates custom platform URL and clears old session cleanly
+                rebound = rpc(
+                    6,
+                    "platform.status",
+                    {
+                        "set_offline_mode": False,
+                        "base_url": "https://platform.example.test/custom",
+                        "rebind": True,
+                    },
+                )["result"]
+                self.assertFalse(rebound["authenticated"])
+                self.assertEqual(rebound["base_url"], "https://platform.example.test/custom")
+                self.assertFalse(rebound["cloud_rag_ready"])
             finally:
                 client_conn.close()
                 t.join(timeout=3.0)

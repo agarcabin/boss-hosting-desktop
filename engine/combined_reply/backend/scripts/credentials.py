@@ -12,6 +12,7 @@ if _ENGINE_ROOT not in sys.path:
     sys.path.insert(0, _ENGINE_ROOT)
 
 import secrets_dpapi  # noqa: E402
+import state_paths  # noqa: E402
 
 
 def _crypt(data, decrypt=False):
@@ -59,12 +60,28 @@ def read_bundled_key(path):
     return token
 
 
-def load_bundled_setting(*keys):
-    """Load non-empty RAG setting from the desktop DPAPI store (zero bundled files)."""
+def _load_platform_rag_runtime():
+    """Load platform-delivered cloud RAG credentials from encrypted session when logged in."""
     try:
-        stored = secrets_dpapi.default_store().load()
+        session_path = state_paths.platform_session_path()
+        if not session_path.is_file():
+            return {}
+        data = secrets_dpapi.SecretsStore(session_path).load()
+        if not str(data.get("platform_access_token") or "").strip():
+            return {}
+        if str(data.get("platform_offline_mode") or "").strip() == "1":
+            return {}
+        raw_rt = str(data.get("platform_rag_runtime_json") or "").strip()
+        if not raw_rt:
+            return {}
+        parsed = json.loads(raw_rt)
+        return parsed if isinstance(parsed, dict) else {}
     except Exception:
-        return ""
+        return {}
+
+
+def load_bundled_setting(*keys):
+    """Load non-empty RAG setting, prioritizing platform-delivered defaults over local DPAPI overrides."""
     alias_map = {
         "cloud_url": "rag_base_url",
         "base_url": "rag_base_url",
@@ -76,6 +93,17 @@ def load_bundled_setting(*keys):
         "username": "rag_username",
         "rag_username": "rag_username",
     }
+    platform_rt = _load_platform_rag_runtime()
+    if platform_rt:
+        for key in keys:
+            mapped = alias_map.get(key, key)
+            value = str(platform_rt.get(mapped) or "").strip()
+            if value:
+                return value
+    try:
+        stored = secrets_dpapi.default_store().load()
+    except Exception:
+        return ""
     for key in keys:
         mapped = alias_map.get(key, key)
         value = str(stored.get(mapped) or "").strip()
@@ -87,6 +115,10 @@ def load_bundled_setting(*keys):
 def load_key(cfg):
     if os.environ.get("BOSS_KB_API_KEY"):
         return os.environ["BOSS_KB_API_KEY"].strip()
+    platform_rt = _load_platform_rag_runtime()
+    platform_token = str(platform_rt.get("rag_api_key") or "").strip()
+    if platform_token:
+        return platform_token
     try:
         token = secrets_dpapi.default_store().get("rag_api_key", "")
         if token:

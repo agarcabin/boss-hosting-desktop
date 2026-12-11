@@ -89,6 +89,8 @@ _SESSION_DPAPI_FIELDS = (
     "platform_access_token",
     "platform_user_json",
     "platform_ai_profile_json",
+    "platform_rag_profile_json",
+    "platform_rag_runtime_json",
     "platform_offline_mode",
 )
 
@@ -178,6 +180,104 @@ def _normalize_ai_profile(raw: Any) -> dict[str, Any] | None:
         "masked_key": key_masked,
         "source": str(raw.get("source") or "none"),
     }
+
+
+def _extract_raw_rag_payload(resp: Any) -> dict[str, Any] | None:
+    if not isinstance(resp, dict):
+        return None
+    user_obj = resp.get("user") if isinstance(resp.get("user"), dict) else {}
+    for candidate in (
+        resp.get("rag_profile"),
+        resp.get("rag_config"),
+        resp.get("cloud_rag"),
+        resp.get("knowledge_base"),
+        user_obj.get("rag_profile"),
+        user_obj.get("rag_config"),
+        user_obj.get("cloud_rag"),
+    ):
+        if isinstance(candidate, dict):
+            return candidate
+    return None
+
+
+def _normalize_rag_profile(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    raw_url = str(
+        raw.get("base_url") or raw.get("rag_base_url") or raw.get("cloud_url") or ""
+    ).strip()
+    raw_user = str(
+        raw.get("username") or raw.get("rag_username") or raw.get("cloud_username") or ""
+    ).strip()
+    raw_key = str(
+        raw.get("api_key") or raw.get("rag_api_key") or raw.get("token") or ""
+    ).strip()
+    base_url_masked = (
+        str(raw.get("base_url_masked") or "").strip()
+        or (secrets_dpapi.mask_url(raw_url) if raw_url else "")
+    )
+    username_masked = (
+        str(raw.get("username_masked") or "").strip()
+        or (secrets_dpapi.mask_secret(raw_user) if raw_user else "")
+    )
+    key_masked = (
+        str(raw.get("key_masked") or raw.get("masked_key") or "").strip()
+        or (secrets_dpapi.mask_secret(raw_key) if raw_key else "")
+    )
+    managed = bool(raw.get("managed_by_platform", True))
+    if "configured" in raw:
+        configured = bool(raw.get("configured"))
+    else:
+        configured = bool(raw_url or raw_key or base_url_masked or key_masked or managed)
+    return {
+        "configured": configured,
+        "managed_by_platform": managed,
+        "base_url_masked": base_url_masked,
+        "username_masked": username_masked,
+        "key_masked": key_masked,
+        "source": str(raw.get("source") or "platform_default"),
+    }
+
+
+def _extract_rag_runtime(raw: Any) -> dict[str, str] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, str] = {}
+    raw_url = str(
+        raw.get("base_url") or raw.get("rag_base_url") or raw.get("cloud_url") or ""
+    ).strip()
+    raw_console = str(
+        raw.get("console_url") or raw.get("rag_console_url") or raw.get("cloud_console_url") or ""
+    ).strip()
+    raw_user = str(
+        raw.get("username") or raw.get("rag_username") or raw.get("cloud_username") or ""
+    ).strip()
+    raw_key = str(
+        raw.get("api_key") or raw.get("rag_api_key") or raw.get("token") or ""
+    ).strip()
+    if raw_url:
+        try:
+            out["rag_base_url"] = (
+                secrets_dpapi.validate_https_url(raw_url)
+                if raw_url.startswith("https://")
+                else normalize_base_url(raw_url)
+            )
+        except ValueError:
+            pass
+    if raw_console:
+        try:
+            out["rag_console_url"] = (
+                secrets_dpapi.validate_https_url(raw_console)
+                if raw_console.startswith("https://")
+                else normalize_base_url(raw_console)
+            )
+        except ValueError:
+            pass
+    if raw_user:
+        out["rag_username"] = raw_user
+    if raw_key:
+        out["rag_api_key"] = raw_key
+    return out or None
 
 
 def _normalize_user(raw: Any) -> dict[str, Any] | None:
@@ -276,6 +376,8 @@ class PlatformClient:
         self._access_token: str = ""
         self._user: dict[str, Any] | None = None
         self._ai_profile: dict[str, Any] | None = None
+        self._rag_profile: dict[str, Any] | None = None
+        self._rag_runtime: dict[str, str] | None = None
         self._offline_mode: bool = False
         self._active_mapping: dict[str, Any] | None = None
         self._retry_queue: deque[_RetryTask] = deque(maxlen=max(10, int(max_retry_queue)))
@@ -300,6 +402,13 @@ class PlatformClient:
         self._access_token = str(data.get("platform_access_token") or "").strip()
         self._user = _normalize_user(_safe_json_loads(data.get("platform_user_json", "")))
         self._ai_profile = _normalize_ai_profile(_safe_json_loads(data.get("platform_ai_profile_json", "")))
+        self._rag_profile = _normalize_rag_profile(_safe_json_loads(data.get("platform_rag_profile_json", "")))
+        raw_runtime = _safe_json_loads(data.get("platform_rag_runtime_json", ""))
+        self._rag_runtime = (
+            {str(k): str(v) for k, v in raw_runtime.items() if isinstance(k, str) and v}
+            if isinstance(raw_runtime, dict)
+            else None
+        )
         self._offline_mode = str(data.get("platform_offline_mode") or "").strip() == "1"
 
     def _persist_session(self) -> None:
@@ -308,6 +417,8 @@ class PlatformClient:
             "platform_access_token": self._access_token,
             "platform_user_json": json.dumps(self._user, ensure_ascii=False) if self._user else "",
             "platform_ai_profile_json": json.dumps(self._ai_profile, ensure_ascii=False) if self._ai_profile else "",
+            "platform_rag_profile_json": json.dumps(self._rag_profile, ensure_ascii=False) if self._rag_profile else "",
+            "platform_rag_runtime_json": json.dumps(self._rag_runtime, ensure_ascii=False) if self._rag_runtime else "",
             "platform_offline_mode": "1" if self._offline_mode else "",
         }
         self._store.update(patch)
@@ -360,6 +471,50 @@ class PlatformClient:
                 and self._ai_profile.get("configured")
             )
 
+    def can_use_cloud_rag(self) -> bool:
+        """Return True iff logged into platform and platform-managed cloud RAG is available."""
+        with self._lock:
+            if not (self._base_url and self._access_token and self._user and not self._offline_mode):
+                return False
+            if isinstance(self._rag_profile, dict):
+                return bool(self._rag_profile.get("configured", True))
+            return True
+
+    def effective_rag_profile(self) -> dict[str, Any] | None:
+        """Return strictly sanitized cloud RAG status (never exposes plaintext credentials)."""
+        with self._lock:
+            if isinstance(self._rag_profile, dict):
+                return dict(self._rag_profile)
+            if self.can_use_cloud_rag():
+                username = str((self._user or {}).get("username") or "").strip()
+                return {
+                    "configured": True,
+                    "managed_by_platform": True,
+                    "base_url_masked": secrets_dpapi.mask_url(self._base_url) if self._base_url else "",
+                    "username_masked": secrets_dpapi.mask_secret(username) if username else "",
+                    "key_masked": "",
+                    "source": "platform_default",
+                }
+            return None
+
+    def get_runtime_rag_config(self) -> dict[str, str]:
+        """Return in-process runtime cloud RAG configuration when platform-managed RAG is active."""
+        with self._lock:
+            if not self.can_use_cloud_rag():
+                return {}
+            if isinstance(self._rag_runtime, dict) and self._rag_runtime:
+                out = dict(self._rag_runtime)
+                out["source"] = "platform_default"
+                return out
+            return {
+                "platform_base_url": self._base_url,
+                "source": "platform_gateway",
+            }
+
+    @property
+    def rag_profile(self) -> dict[str, Any] | None:
+        return self.effective_rag_profile()
+
     def set_offline_mode(self, enabled: bool) -> dict[str, Any]:
         with self._lock:
             self._offline_mode = bool(enabled)
@@ -385,6 +540,8 @@ class PlatformClient:
                 "user": dict(self._user) if self._user else None,
                 "ai_profile": dict(self._ai_profile) if self._ai_profile else None,
                 "cloud_ai_ready": self.can_use_cloud_ai(),
+                "rag_profile": self.effective_rag_profile(),
+                "cloud_rag_ready": self.can_use_cloud_rag(),
                 "active_mapping": dict(self._active_mapping) if self._active_mapping else None,
                 "pending_queue_size": len(self._retry_queue),
             }
@@ -620,11 +777,16 @@ class PlatformClient:
             or resp.get("matched_ai_engine")
             or (resp.get("user") or {}).get("ai_engine")
         )
+        raw_rag = _extract_raw_rag_payload(resp)
+        rag_obj = _normalize_rag_profile(raw_rag)
+        rag_rt = _extract_rag_runtime(raw_rag)
         with self._lock:
             self._base_url = target_base
             self._access_token = token
             self._user = user_obj
             self._ai_profile = ai_obj
+            self._rag_profile = rag_obj
+            self._rag_runtime = rag_rt
             self._offline_mode = False
             self._persist_session()
             out = self.status()
@@ -689,11 +851,16 @@ class PlatformClient:
             or resp.get("ai_profile")
             or (resp.get("user") or {}).get("ai_engine")
         )
+        raw_rag = _extract_raw_rag_payload(resp)
+        rag_obj = _normalize_rag_profile(raw_rag)
+        rag_rt = _extract_rag_runtime(raw_rag)
         with self._lock:
             self._base_url = target_base
             self._access_token = token
             self._user = user_obj
             self._ai_profile = ai_obj
+            self._rag_profile = rag_obj
+            self._rag_runtime = rag_rt
             self._offline_mode = False
             self._persist_session()
             out = self.status()
@@ -708,11 +875,18 @@ class PlatformClient:
         ai_obj = _normalize_ai_profile(
             resp.get("ai_profile") or (resp.get("user") or {}).get("ai_engine")
         )
+        raw_rag = _extract_raw_rag_payload(resp)
+        rag_obj = _normalize_rag_profile(raw_rag)
+        rag_rt = _extract_rag_runtime(raw_rag)
         with self._lock:
             if user_obj is not None:
                 self._user = user_obj
             if ai_obj is not None:
                 self._ai_profile = ai_obj
+            if rag_obj is not None:
+                self._rag_profile = rag_obj
+            if rag_rt is not None:
+                self._rag_runtime = rag_rt
             self._persist_session()
             return self.status()
 
@@ -726,6 +900,8 @@ class PlatformClient:
             self._access_token = ""
             self._user = None
             self._ai_profile = None
+            self._rag_profile = None
+            self._rag_runtime = None
             self._active_mapping = None
             self._persist_session()
             out = self.status()
@@ -745,8 +921,15 @@ class PlatformClient:
                 "masked_key": "",
                 "source": "none",
             }
+        raw_rag = _extract_raw_rag_payload(resp)
+        rag_obj = _normalize_rag_profile(raw_rag)
+        rag_rt = _extract_rag_runtime(raw_rag)
         with self._lock:
             self._ai_profile = ai_obj
+            if rag_obj is not None:
+                self._rag_profile = rag_obj
+            if rag_rt is not None:
+                self._rag_runtime = rag_rt
             self._persist_session()
         return ai_obj
 

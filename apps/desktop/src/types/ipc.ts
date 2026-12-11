@@ -72,6 +72,8 @@ export interface LlmConfig {
   model: string;
   api_key_masked: string;
   api_key_set: boolean;
+  source?: 'cloud_platform' | 'local_dpapi' | 'unconfigured';
+  using_platform_default?: boolean;
 }
 
 export interface RagConfig {
@@ -79,6 +81,8 @@ export interface RagConfig {
   username: string;
   api_key_masked: string;
   api_key_set: boolean;
+  source?: 'cloud_platform' | 'local_dpapi' | 'unconfigured';
+  using_platform_default?: boolean;
 }
 
 export interface BehaviorConfig {
@@ -89,6 +93,7 @@ export interface BehaviorConfig {
 
 export interface AppConfigResult {
   configured: boolean;
+  platform_managed_ready?: boolean;
   llm: LlmConfig;
   rag: RagConfig;
   behavior: BehaviorConfig;
@@ -113,6 +118,7 @@ export interface ConnectivityTestResult {
   ok: boolean;
   latency_ms: number;
   message: string;
+  engine_source?: string;
 }
 
 export interface JobSwitches {
@@ -288,6 +294,15 @@ export interface PlatformAiProfile {
   source: string;
 }
 
+export interface PlatformRagProfile {
+  configured: boolean;
+  managed_by_platform: boolean;
+  base_url_masked: string;
+  username_masked: string;
+  key_masked: string;
+  source: string;
+}
+
 export interface DailyMappingResult {
   id: number;
   mapping_date: string;
@@ -312,6 +327,8 @@ export interface PlatformStatusResult {
   user: PlatformUser | null;
   ai_profile: PlatformAiProfile | null;
   cloud_ai_ready: boolean;
+  rag_profile?: PlatformRagProfile | null;
+  cloud_rag_ready?: boolean;
   active_mapping: DailyMappingResult | null;
   pending_queue_size: number;
   message?: string;

@@ -589,23 +589,33 @@ class SidecarServer:
                     "detail": "窗口渲染帧正常" if shot.get("ok") else f"捕获异常：{shot.get('reason', 'unknown')}",
                 }
             )
-        cfg_view = self._format_config_response(self.provider.get_settings())
+        cfg_view = self._format_config_response(
+            self.provider.get_settings(),
+            platform_client=self.platform_client,
+        )
         cloud_ai_ready = self.platform_client.can_use_cloud_ai()
-        ai_ok = bool(cfg_view["configured"] or cloud_ai_ready)
+        cloud_rag_ready = self.platform_client.can_use_cloud_rag()
+        ai_ok = bool(cfg_view["configured"] or cloud_ai_ready or cloud_rag_ready)
+        if cloud_ai_ready and cloud_rag_ready:
+            config_detail = "已登录云端平台，默认云端 RAG 知识库与 DeepSeek 引擎已就绪"
+        elif cloud_ai_ready:
+            config_detail = "已登录云端平台，自动匹配 DeepSeek AI 引擎"
+        elif cloud_rag_ready:
+            config_detail = (
+                f"已登录云端平台（云端 RAG 已就绪，本机模型 {cfg_view['llm']['model'] or '已配置'}）"
+                if cfg_view["llm"]["api_key_set"]
+                else "已登录云端平台，默认云端 RAG 已就绪（DeepSeek 密钥待绑定）"
+            )
+        elif cfg_view["configured"]:
+            config_detail = f"已通过 DPAPI 加密配置（模型 {cfg_view['llm']['model'] or '未命名'}）"
+        else:
+            config_detail = "尚未配置 API Key，请登录云端平台或在「设置 → 高级设置」填写"
         items.append(
             {
                 "key": "config",
                 "label": "AI 复盘与云端 RAG 凭据",
                 "status": "pass" if ai_ok else "warn",
-                "detail": (
-                    "已登录云端平台，自动匹配 DeepSeek AI 引擎"
-                    if cloud_ai_ready
-                    else (
-                        f"已通过 DPAPI 加密配置（模型 {cfg_view['llm']['model'] or '未命名'}）"
-                        if cfg_view["configured"]
-                        else "尚未配置 API Key，请登录云端平台或前往「设置」页填写"
-                    )
-                ),
+                "detail": config_detail,
             }
         )
         active_alert = report.get("active_alert")
@@ -668,7 +678,11 @@ class SidecarServer:
     # ------------------------------------------------------------------ RPC: config.*
 
     @staticmethod
-    def _format_config_response(raw: dict[str, Any]) -> dict[str, Any]:
+    def _format_config_response(
+        raw: dict[str, Any],
+        *,
+        platform_client: platform_mod.PlatformClient | None = None,
+    ) -> dict[str, Any]:
         """Return unified config payload containing both legacy fields and React `AppConfigResult`."""
         st = dict(raw.get("settings") or {})
         sec = dict(raw.get("secrets") or {})
@@ -677,20 +691,27 @@ class SidecarServer:
             preset = "custom"
         llm_set = bool(sec.get("llm_api_key_configured"))
         rag_set = bool(sec.get("rag_api_key_configured"))
+        cloud_ai_ready = bool(platform_client and platform_client.can_use_cloud_ai())
+        cloud_rag_ready = bool(platform_client and platform_client.can_use_cloud_rag())
         result = dict(raw)
         result["configured"] = bool(llm_set or rag_set)
+        result["platform_managed_ready"] = bool(cloud_ai_ready or cloud_rag_ready)
         result["llm"] = {
             "provider_preset": preset,
             "base_url": str(st.get("llm_base_url") or ""),
             "model": str(st.get("llm_model") or ""),
             "api_key_masked": str(sec.get("llm_api_key_masked") or ""),
             "api_key_set": llm_set,
+            "source": "cloud_platform" if cloud_ai_ready else ("local_dpapi" if llm_set else "unconfigured"),
+            "using_platform_default": cloud_ai_ready,
         }
         result["rag"] = {
             "base_url": str(sec.get("rag_base_url_masked") or ""),
             "username": str(sec.get("rag_username_masked") or ""),
             "api_key_masked": str(sec.get("rag_api_key_masked") or ""),
             "api_key_set": rag_set,
+            "source": "cloud_platform" if cloud_rag_ready else ("local_dpapi" if rag_set else "unconfigured"),
+            "using_platform_default": cloud_rag_ready,
         }
         result["behavior"] = {
             "human_mouse_trajectory": bool(st.get("mouse_trajectory_enabled", False)),
@@ -700,7 +721,10 @@ class SidecarServer:
         return result
 
     def _rpc_config_get(self, _params: dict[str, Any]) -> dict[str, Any]:
-        return self._format_config_response(self.provider.get_settings())
+        return self._format_config_response(
+            self.provider.get_settings(),
+            platform_client=self.platform_client,
+        )
 
     def _rpc_config_save(self, params: dict[str, Any]) -> dict[str, Any]:
         has_nested_ui = any(k in params for k in ("llm", "rag", "behavior"))
@@ -757,7 +781,7 @@ class SidecarServer:
                 settings_patch = params
         updated = self.provider.save_settings(settings_patch=settings_patch, secrets_patch=secrets_patch)
         self.log("info", "config", "settings_saved")
-        return self._format_config_response(updated)
+        return self._format_config_response(updated, platform_client=self.platform_client)
 
     def _import_rag_json_content(self, json_content: str) -> dict[str, Any]:
         record = json.loads(json_content)
@@ -808,7 +832,10 @@ class SidecarServer:
             result = dict(self.provider.import_rag_file(path, delete_source=delete_source))
         else:
             raise ValueError("path_required")
-        cfg = self._format_config_response(self.provider.get_settings())
+        cfg = self._format_config_response(
+            self.provider.get_settings(),
+            platform_client=self.platform_client,
+        )
         result["ok"] = True
         result["message"] = f"已导入 {len(result['imported_fields'])} 项云端 RAG 凭据并经 DPAPI 加密保存"
         result["config"] = cfg
@@ -830,42 +857,29 @@ class SidecarServer:
         result.setdefault("latency_ms", 0.0)
         if not result.get("message"):
             if result.get("ok"):
-                result["message"] = f"复盘模型连通正常（{result.get('model') or 'LLM'}）"
+                if result.get("engine_source") == "cloud_platform":
+                    result["message"] = "AI 复盘模型连通正常（平台默认 DeepSeek 引擎）"
+                else:
+                    result["message"] = f"复盘模型连通正常（{result.get('model') or 'LLM'}）"
             else:
                 err = str(result.get("error") or "unknown_error")
                 result["message"] = (
-                    "请先填写并保存复盘模型 API Key"
+                    "请先登录云端平台或在「高级设置」填写复盘模型 API Key"
                     if err == "llm_api_key_missing"
                     else f"复盘模型连通失败：{err}"
                 )
         self.log("info" if result.get("ok") else "warning", "llm", f"test_llm ok={result.get('ok')}")
         return result
 
-    def _rpc_config_test_rag(self, _params: dict[str, Any]) -> dict[str, Any]:
-        secrets_map = self.provider.get_runtime_secrets()
-        if self._rag_tester is not None:
-            result = dict(self._rag_tester(secrets_map))
-            result.setdefault("latency_ms", 0.0)
-            result.setdefault(
-                "message",
-                "云端 RAG 知识库连通正常" if result.get("ok") else f"云端 RAG 连通失败：{result.get('error', '未配置')}",
-            )
-            return result
-        base_url = secrets_map.get("rag_base_url", "")
-        api_key = secrets_map.get("rag_api_key", "")
-        username = secrets_map.get("rag_username", "")
-        if not base_url or not api_key or not username:
-            return {
-                "ok": False,
-                "error": "rag_credentials_incomplete",
-                "latency_ms": 0.0,
-                "message": "请先完整配置云端 RAG 服务地址、账号标识与访问密钥",
-                "configured": {
-                    "rag_base_url": bool(base_url),
-                    "rag_api_key": bool(api_key),
-                    "rag_username": bool(username),
-                },
-            }
+    @staticmethod
+    def _probe_cloud_rag(
+        *,
+        base_url: str,
+        api_key: str,
+        username: str,
+        engine_source: str,
+        success_message: str,
+    ) -> dict[str, Any]:
         import cloud
 
         started = time.perf_counter()
@@ -883,17 +897,117 @@ class SidecarServer:
                     os.environ["BOSS_KB_API_KEY"] = old_key
             return {
                 "ok": True,
+                "engine_source": engine_source,
                 "latency_ms": round((time.perf_counter() - started) * 1000, 1),
-                "message": "云端 RAG 知识库连通正常",
+                "message": success_message,
                 "health": health,
             }
         except Exception as exc:
             return {
                 "ok": False,
+                "engine_source": engine_source,
                 "error": str(exc),
                 "latency_ms": round((time.perf_counter() - started) * 1000, 1),
                 "message": f"云端 RAG 连通失败：{exc}",
             }
+
+    def _rpc_config_test_rag(self, params: dict[str, Any]) -> dict[str, Any]:
+        prefer_local = bool((params or {}).get("prefer_local", False))
+        secrets_map = self.provider.get_runtime_secrets()
+
+        # When logged into the unified recruiting platform, automatically prioritize
+        # platform-delivered default cloud RAG configuration before local DPAPI overrides.
+        if not prefer_local and self.platform_client.can_use_cloud_rag():
+            platform_rag = self.platform_client.get_runtime_rag_config()
+            if (
+                platform_rag.get("rag_base_url")
+                and platform_rag.get("rag_api_key")
+                and platform_rag.get("rag_username")
+            ):
+                merged = dict(secrets_map)
+                merged.update(platform_rag)
+                if self._rag_tester is not None:
+                    result = dict(self._rag_tester(merged))
+                    result.setdefault("latency_ms", 0.0)
+                    result.setdefault("engine_source", "cloud_platform")
+                    result.setdefault(
+                        "message",
+                        "云端 RAG 知识库连通正常（平台默认配置）"
+                        if result.get("ok")
+                        else f"平台默认云端 RAG 连通失败：{result.get('error', '未配置')}",
+                    )
+                    return result
+                return self._probe_cloud_rag(
+                    base_url=platform_rag["rag_base_url"],
+                    api_key=platform_rag["rag_api_key"],
+                    username=platform_rag["rag_username"],
+                    engine_source="cloud_platform",
+                    success_message="云端 RAG 知识库连通正常（平台默认配置）",
+                )
+
+            started = time.perf_counter()
+            try:
+                health = self.platform_client.health()
+                if health.get("ok"):
+                    return {
+                        "ok": True,
+                        "engine_source": "cloud_platform",
+                        "latency_ms": float(
+                            health.get("latency_ms") or round((time.perf_counter() - started) * 1000, 1)
+                        ),
+                        "message": "云端 RAG 知识库连通正常（平台默认托管）",
+                        "health": health,
+                    }
+                platform_err = str(health.get("detail") or health.get("status") or "platform_unhealthy")
+            except Exception as exc:
+                platform_err = str(exc)
+
+            # Fall back to local DPAPI RAG only when local credentials are configured
+            if not (
+                secrets_map.get("rag_base_url")
+                and secrets_map.get("rag_api_key")
+                and secrets_map.get("rag_username")
+            ):
+                return {
+                    "ok": False,
+                    "engine_source": "cloud_platform",
+                    "error": platform_err,
+                    "latency_ms": round((time.perf_counter() - started) * 1000, 1),
+                    "message": f"平台云端 RAG 连通失败：{platform_err}",
+                }
+
+        if self._rag_tester is not None:
+            result = dict(self._rag_tester(secrets_map))
+            result.setdefault("latency_ms", 0.0)
+            result.setdefault("engine_source", "local_dpapi")
+            result.setdefault(
+                "message",
+                "云端 RAG 知识库连通正常" if result.get("ok") else f"云端 RAG 连通失败：{result.get('error', '未配置')}",
+            )
+            return result
+        base_url = secrets_map.get("rag_base_url", "")
+        api_key = secrets_map.get("rag_api_key", "")
+        username = secrets_map.get("rag_username", "")
+        if not base_url or not api_key or not username:
+            return {
+                "ok": False,
+                "engine_source": "none",
+                "error": "rag_credentials_incomplete",
+                "latency_ms": 0.0,
+                "message": "请先登录云端一体化平台，或在「高级设置」中配置云端 RAG 服务地址、账号标识与访问密钥",
+                "configured": {
+                    "rag_base_url": bool(base_url),
+                    "rag_api_key": bool(api_key),
+                    "rag_username": bool(username),
+                },
+            }
+        return self._probe_cloud_rag(
+            base_url=base_url,
+            api_key=api_key,
+            username=username,
+            engine_source="local_dpapi",
+            success_message="云端 RAG 知识库连通正常",
+        )
 
     # ------------------------------------------------------------------ RPC: jobs.*
 
@@ -1990,8 +2104,15 @@ class SidecarServer:
         if "set_offline_mode" in params:
             self.platform_client.set_offline_mode(bool(params["set_offline_mode"]))
         raw_base = str(params.get("base_url") or "").strip()
-        if raw_base and not self.platform_client.is_authenticated:
-            self.platform_client.set_base_url(raw_base)
+        if raw_base:
+            rebind = bool(params.get("rebind", False))
+            if not self.platform_client.is_authenticated:
+                self.platform_client.set_base_url(raw_base)
+            elif rebind:
+                normalized = platform_mod.normalize_base_url(raw_base)
+                if normalized != self.platform_client.base_url:
+                    self.platform_client.logout(revoke_remote=False)
+                    self.platform_client.set_base_url(normalized)
         refresh_error = ""
         if bool(params.get("refresh", False)) and self.platform_client.is_authenticated and not self.platform_client.offline_mode:
             try:

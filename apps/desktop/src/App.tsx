@@ -107,6 +107,8 @@ const DEFAULT_PLATFORM_STATUS: PlatformStatusResult = {
   user: null,
   ai_profile: null,
   cloud_ai_ready: false,
+  rag_profile: null,
+  cloud_rag_ready: false,
   active_mapping: null,
   pending_queue_size: 0,
 };
@@ -395,10 +397,20 @@ export function App(): React.JSX.Element {
     setSelectorCatalog(cat);
   }, []);
 
+  const refreshConfigSnapshot = useCallback(() => {
+    void ipc
+      .configGet()
+      .then((nextCfg) => setConfig(nextCfg))
+      .catch(() => {
+        // Keep current config snapshot if refresh fails transiently.
+      });
+  }, []);
+
   const handlePlatformAuthenticated = useCallback(
     (next: PlatformStatusResult) => {
       setPlatformStatus(next);
       setShowAuthGateOverride(false);
+      refreshConfigSnapshot();
       void ipc
         .platformSelectorCatalog()
         .then((cat) => setSelectorCatalog(cat))
@@ -406,13 +418,25 @@ export function App(): React.JSX.Element {
           // User can retry from selector card.
         });
     },
-    [],
+    [refreshConfigSnapshot],
   );
 
-  const handlePlatformOffline = useCallback((next: PlatformStatusResult) => {
-    setPlatformStatus(next);
-    setShowAuthGateOverride(false);
-  }, []);
+  const handlePlatformOffline = useCallback(
+    (next: PlatformStatusResult) => {
+      setPlatformStatus(next);
+      setShowAuthGateOverride(false);
+      refreshConfigSnapshot();
+    },
+    [refreshConfigSnapshot],
+  );
+
+  const handlePlatformStatusUpdated = useCallback(
+    (next: PlatformStatusResult) => {
+      setPlatformStatus(next);
+      refreshConfigSnapshot();
+    },
+    [refreshConfigSnapshot],
+  );
 
   const handlePlatformLogout = useCallback(async () => {
     try {
@@ -420,11 +444,12 @@ export function App(): React.JSX.Element {
       setPlatformStatus(next);
       setSelectorCatalog(null);
       setShowAuthGateOverride(false);
+      refreshConfigSnapshot();
       notify('已退出云端平台登录', 'info');
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
     }
-  }, [notify]);
+  }, [notify, refreshConfigSnapshot]);
 
   const handleMappingConfirmed = useCallback((mapping: DailyMappingResult) => {
     setPlatformStatus((prev) => ({
@@ -433,7 +458,10 @@ export function App(): React.JSX.Element {
     }));
   }, []);
 
-  const effectiveConfigured = config.configured || platformStatus.cloud_ai_ready;
+  const effectiveConfigured =
+    config.configured ||
+    platformStatus.cloud_ai_ready ||
+    Boolean(platformStatus.cloud_rag_ready);
   const shouldShowAuthGate =
     platformHydrated &&
     ((!platformStatus.authenticated && !platformStatus.offline_mode) || showAuthGateOverride);
@@ -635,8 +663,11 @@ export function App(): React.JSX.Element {
             {activeTab === 'settings' && (
               <SettingsTab
                 config={config}
+                platformStatus={platformStatus}
                 hostInfo={hostInfo}
                 onConfigUpdated={setConfig}
+                onPlatformStatusUpdated={handlePlatformStatusUpdated}
+                onOpenAuthGate={() => setShowAuthGateOverride(true)}
                 onNotify={notify}
               />
             )}

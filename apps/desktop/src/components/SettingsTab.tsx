@@ -1,21 +1,30 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
+  Cloud,
+  Database,
   Download,
   FileUp,
+  LogIn,
+  RefreshCw,
   Save,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Wifi,
 } from 'lucide-react';
-import type { AppConfigResult, HostInfo } from '../types/ipc';
+import type { AppConfigResult, HostInfo, PlatformStatusResult } from '../types/ipc';
 import { ipc } from '../lib/ipc';
 import { FocusSafeInput } from './FocusSafeField';
 
 interface SettingsTabProps {
   config: AppConfigResult;
+  platformStatus: PlatformStatusResult;
   hostInfo: HostInfo | null;
   onConfigUpdated: (next: AppConfigResult) => void;
+  onPlatformStatusUpdated: (next: PlatformStatusResult) => void;
+  onOpenAuthGate: () => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
@@ -24,10 +33,18 @@ const DEEPSEEK_MODEL = 'deepseek-chat';
 
 export function SettingsTab({
   config,
+  platformStatus,
   hostInfo,
   onConfigUpdated,
+  onPlatformStatusUpdated,
+  onOpenAuthGate,
   onNotify,
 }: SettingsTabProps): React.JSX.Element {
+  // Advanced technical parameters remain collapsed by default for regular recruiters.
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(false);
+
+  const [platformBaseUrl, setPlatformBaseUrl] = useState<string>(platformStatus.base_url || '');
+
   const [preset, setPreset] = useState<'deepseek' | 'openai' | 'custom'>(
     config.llm.provider_preset,
   );
@@ -57,14 +74,79 @@ export function SettingsTab({
     setAutoStartTray(config.behavior.auto_start_tray);
   }, [config]);
 
+  useEffect(() => {
+    setPlatformBaseUrl(platformStatus.base_url || '');
+  }, [platformStatus.base_url]);
+
+  const isPlatformOnline = Boolean(platformStatus.authenticated && !platformStatus.offline_mode);
+  const cloudRagReady = Boolean(
+    isPlatformOnline &&
+      (platformStatus.cloud_rag_ready ??
+        (platformStatus.rag_profile ? platformStatus.rag_profile.configured : true)),
+  );
+  const cloudAiReady = Boolean(isPlatformOnline && platformStatus.cloud_ai_ready);
+  const bothCloudReady = cloudRagReady && cloudAiReady;
+  const aiKeyMasked =
+    platformStatus.ai_profile?.key_masked || platformStatus.ai_profile?.masked_key || '';
+  const platformUrlChanged =
+    platformBaseUrl.trim() !== '' &&
+    platformBaseUrl.trim().replace(/\/+$/, '') !==
+      (platformStatus.base_url || '').trim().replace(/\/+$/, '');
+
   const applyDeepSeekPreset = () => {
     setPreset('deepseek');
     setLlmBaseUrl(DEEPSEEK_BASE_URL);
     setLlmModel(DEEPSEEK_MODEL);
   };
 
-  const handleSaveAll = async () => {
-    setBusy('save');
+  const handleSaveBehavior = async () => {
+    setBusy('save_behavior');
+    try {
+      const saved = await ipc.configSave({
+        behavior: {
+          human_mouse_trajectory: humanMouse,
+          user_input_avoidance: inputAvoid,
+          auto_start_tray: autoStartTray,
+        },
+      });
+      onConfigUpdated(saved);
+      onNotify('常规设置已保存', 'info');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSavePlatformUrl = async () => {
+    const trimmed = platformBaseUrl.trim();
+    if (!trimmed) {
+      onNotify('请先填写有效的云端一体化平台地址', 'warn');
+      return;
+    }
+    setBusy('save_platform');
+    try {
+      const needsRebind = Boolean(platformStatus.authenticated && platformUrlChanged);
+      const next = await ipc.platformStatus({
+        base_url: trimmed,
+        ...(needsRebind ? { rebind: true } : {}),
+      });
+      onPlatformStatusUpdated(next);
+      if (needsRebind) {
+        onNotify('自定义平台地址已更新，请重新登录以同步新平台的默认 RAG 与 AI 配置', 'info');
+        onOpenAuthGate();
+      } else {
+        onNotify('自定义平台地址已加密保存', 'info');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleSaveAdvanced = async () => {
+    setBusy('save_advanced');
     try {
       const saved = await ipc.configSave({
         llm: {
@@ -87,7 +169,61 @@ export function SettingsTab({
       onConfigUpdated(saved);
       setLlmApiKeyInput('');
       setRagApiKeyInput('');
-      onNotify('设置已加密保存至本机 Windows DPAPI', 'info');
+
+      const trimmedPlatform = platformBaseUrl.trim();
+      if (trimmedPlatform && !platformStatus.authenticated && platformUrlChanged) {
+        const nextPlatform = await ipc.platformStatus({ base_url: trimmedPlatform });
+        onPlatformStatusUpdated(nextPlatform);
+      }
+
+      onNotify(
+        isPlatformOnline
+          ? '高级配置已加密保存至本机 DPAPI（在线期间仍优先使用平台默认配置）'
+          : '高级设置已加密保存至本机 Windows DPAPI',
+        'info',
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRefreshPlatformDefaults = async () => {
+    setBusy('refresh_platform');
+    try {
+      const next = await ipc.platformStatus({ refresh: true });
+      onPlatformStatusUpdated(next);
+      const refreshedCfg = await ipc.configGet();
+      onConfigUpdated(refreshedCfg);
+      if (next.refresh_error) {
+        onNotify(`平台状态刷新告警：${next.refresh_error}`, 'warn');
+      } else {
+        onNotify('已同步云端平台默认 RAG 与 DeepSeek 状态', 'info');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleQuickCloudCheck = async () => {
+    setBusy('quick_check');
+    try {
+      const [ragRes, llmRes] = await Promise.all([ipc.configTestRag(), ipc.configTestLlm()]);
+      if (ragRes.ok && llmRes.ok) {
+        onNotify(
+          `平台默认云端 RAG 与 DeepSeek 连通正常（RAG ${ragRes.latency_ms}ms · AI ${llmRes.latency_ms}ms）`,
+          'info',
+        );
+      } else if (ragRes.ok && !llmRes.ok) {
+        onNotify(`云端 RAG 正常，AI 引擎异常：${llmRes.message}`, 'warn');
+      } else if (!ragRes.ok && llmRes.ok) {
+        onNotify(`AI 引擎正常，云端 RAG 异常：${ragRes.message}`, 'warn');
+      } else {
+        onNotify(`连通检测未通过：${ragRes.message}；${llmRes.message}`, 'warn');
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -99,10 +235,7 @@ export function SettingsTab({
     setBusy('test_llm');
     try {
       const res = await ipc.configTestLlm();
-      onNotify(
-        `${res.message}（${res.latency_ms}ms）`,
-        res.ok ? 'info' : 'warn',
-      );
+      onNotify(`${res.message}（${res.latency_ms}ms）`, res.ok ? 'info' : 'warn');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -114,10 +247,7 @@ export function SettingsTab({
     setBusy('test_rag');
     try {
       const res = await ipc.configTestRag();
-      onNotify(
-        `${res.message}（${res.latency_ms}ms）`,
-        res.ok ? 'info' : 'warn',
-      );
+      onNotify(`${res.message}（${res.latency_ms}ms）`, res.ok ? 'info' : 'warn');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -172,182 +302,119 @@ export function SettingsTab({
 
   return (
     <div className="tab-stack">
-      {/* OpenAI-Compatible Review LLM Config */}
-      <section className="card">
-        <div className="card-row">
-          <div className="card-header-mini">AI 复盘模型（OpenAI 兼容）</div>
-          <div className="btn-inline">
-            <button
-              type="button"
-              className="btn btn-secondary btn-xs"
-              onClick={applyDeepSeekPreset}
-            >
-              <Sparkles size={11} />
-              DeepSeek 预设
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary btn-xs"
-              disabled={busy !== null}
-              onClick={handleTestLlm}
-            >
-              <Wifi size={11} />
-              连通测试
-            </button>
+      {/* Top-Level Platform Default Cloud RAG & AI Engine Readiness Card */}
+      <section
+        className={`card settings-cloud-card ${
+          bothCloudReady
+            ? 'settings-cloud-card--ready'
+            : cloudRagReady || config.configured
+              ? 'settings-cloud-card--partial'
+              : 'settings-cloud-card--pending'
+        }`}
+        aria-label="云端 RAG 知识库与 AI 引擎默认状态"
+      >
+        <div className="settings-cloud-card__head">
+          <div className="settings-cloud-card__icon">
+            {isPlatformOnline ? <Cloud size={16} /> : <Database size={16} />}
+          </div>
+          <div className="settings-cloud-card__heading">
+            <div className="settings-cloud-card__title">
+              {isPlatformOnline
+                ? '云端 RAG 知识库与 AI 引擎已由平台默认就绪（一般无需手动修改）'
+                : '云端 RAG 知识库与 AI 引擎由平台默认配置（一般无需手动修改）'}
+            </div>
+            <p className="settings-cloud-card__desc">
+              {bothCloudReady
+                ? '已登录云端一体化平台，自动优先使用平台下发的默认云端 RAG 与 DeepSeek 引擎，无需手动维护底层地址或密钥。'
+                : isPlatformOnline
+                  ? '云端 RAG 知识库已由平台默认就绪；DeepSeek 密钥待平台绑定，可在下方「高级设置」补充本机备用密钥。'
+                  : config.configured
+                    ? '当前为本机离线模式，正在使用本机加密配置；登录云端一体化平台后将自动优先切换为平台默认配置。'
+                    : '登录云端一体化平台后即自动就绪默认云端 RAG 与 DeepSeek 引擎，普通招聘专员无需手动配置复杂参数。'}
+            </p>
           </div>
         </div>
 
-        <div className="field-group">
-          <label className="field-label" htmlFor="llm-base-url">
-            Base URL
-          </label>
-          <FocusSafeInput
-            id="llm-base-url"
-            type="url"
-            className="text-input"
-            placeholder="https://api.deepseek.com/v1"
-            value={llmBaseUrl}
-            onChange={(e) => {
-              setLlmBaseUrl(e.target.value);
-              if (e.target.value !== DEEPSEEK_BASE_URL) {
-                setPreset('custom');
-              }
-            }}
-          />
-        </div>
-
-        <div className="field-row">
-          <div className="field-group flex-1">
-            <label className="field-label" htmlFor="llm-model">
-              Model 名称
-            </label>
-            <FocusSafeInput
-              id="llm-model"
-              type="text"
-              className="text-input"
-              placeholder="deepseek-chat"
-              value={llmModel}
-              onChange={(e) => setLlmModel(e.target.value)}
-            />
-          </div>
-        </div>
-
-        <div className="field-group">
-          <label className="field-label" htmlFor="llm-api-key">
-            API Key（DPAPI 加密）
-            {config.llm.api_key_set && (
-              <span className="masked-pill">
+        <div className="settings-status-list">
+          <div className="settings-status-row">
+            <span className="settings-status-row__label">
+              <Database size={12} />
+              云端 RAG 知识库
+            </span>
+            {cloudRagReady ? (
+              <span className="cloud-pill cloud-pill--ok">
                 <CheckCircle2 size={11} />
-                {config.llm.api_key_masked || '已配置'}
+                平台默认就绪
+              </span>
+            ) : config.rag.api_key_set ? (
+              <span className="cloud-pill cloud-pill--brand">本机配置已就绪</span>
+            ) : (
+              <span className="cloud-pill cloud-pill--muted">登录后自动就绪</span>
+            )}
+          </div>
+
+          <div className="settings-status-row">
+            <span className="settings-status-row__label">
+              <Sparkles size={12} />
+              AI 复盘引擎（DeepSeek）
+            </span>
+            {cloudAiReady ? (
+              <span
+                className="cloud-pill cloud-pill--ok"
+                title={aiKeyMasked ? `平台已自动匹配：${aiKeyMasked}` : '平台默认 DeepSeek 引擎已就绪'}
+              >
+                <CheckCircle2 size={11} />
+                平台默认就绪{aiKeyMasked ? ` (${aiKeyMasked})` : ''}
+              </span>
+            ) : config.llm.api_key_set ? (
+              <span className="cloud-pill cloud-pill--brand">
+                本机备用 ({config.llm.api_key_masked || '已配置'})
+              </span>
+            ) : (
+              <span className="cloud-pill cloud-pill--muted">
+                {isPlatformOnline ? '待平台绑定' : '登录后自动匹配'}
               </span>
             )}
-          </label>
-          <FocusSafeInput
-            id="llm-api-key"
-            type="password"
-            autoComplete="off"
-            className="text-input"
-            placeholder={
-              config.llm.api_key_set
-                ? '留空保持已加密密钥，输入新值可覆盖'
-                : '请输入模型 API Key'
-            }
-            value={llmApiKeyInput}
-            onChange={(e) => setLlmApiKeyInput(e.target.value)}
-          />
+          </div>
+        </div>
+
+        <div className="settings-cloud-card__actions">
+          {isPlatformOnline ? (
+            <>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={busy !== null}
+                onClick={() => void handleRefreshPlatformDefaults()}
+              >
+                <RefreshCw size={11} className={busy === 'refresh_platform' ? 'spin' : ''} />
+                刷新平台配置
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={busy !== null}
+                onClick={() => void handleQuickCloudCheck()}
+              >
+                <Wifi size={11} />
+                {busy === 'quick_check' ? '检测中...' : '一键连通检测'}
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm full-width"
+              disabled={busy !== null}
+              onClick={onOpenAuthGate}
+            >
+              <LogIn size={13} />
+              登录云端一体化平台（自动启用默认 RAG 与 AI）
+            </button>
+          )}
         </div>
       </section>
 
-      {/* Cloud RAG Config */}
-      <section className="card">
-        <div className="card-row">
-          <div className="card-header-mini">云端岗位知识库 RAG</div>
-          <div className="btn-inline">
-            <button
-              type="button"
-              className="btn btn-secondary btn-xs"
-              disabled={busy !== null}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <FileUp size={11} />
-              导入 JSON
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary btn-xs"
-              disabled={busy !== null}
-              onClick={handleTestRag}
-            >
-              <Wifi size={11} />
-              连通测试
-            </button>
-          </div>
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".json,application/json"
-            style={{ display: 'none' }}
-            onChange={handleImportRagJson}
-          />
-        </div>
-
-        <div className="field-group">
-          <label className="field-label" htmlFor="rag-url">
-            服务地址
-          </label>
-          <FocusSafeInput
-            id="rag-url"
-            type="url"
-            className="text-input"
-            placeholder="https://rag.example.com"
-            value={ragBaseUrl}
-            onChange={(e) => setRagBaseUrl(e.target.value)}
-          />
-        </div>
-
-        <div className="field-row">
-          <div className="field-group flex-1">
-            <label className="field-label" htmlFor="rag-user">
-              账号标识
-            </label>
-            <FocusSafeInput
-              id="rag-user"
-              type="text"
-              className="text-input"
-              placeholder="输入团队账号标识"
-              value={ragUsername}
-              onChange={(e) => setRagUsername(e.target.value)}
-            />
-          </div>
-        </div>
-
-        <div className="field-group">
-          <label className="field-label" htmlFor="rag-key">
-            访问密钥（DPAPI 加密）
-            {config.rag.api_key_set && (
-              <span className="masked-pill">
-                <CheckCircle2 size={11} />
-                {config.rag.api_key_masked || '已配置'}
-              </span>
-            )}
-          </label>
-          <FocusSafeInput
-            id="rag-key"
-            type="password"
-            autoComplete="off"
-            className="text-input"
-            placeholder={
-              config.rag.api_key_set
-                ? '留空保持已加密密钥，输入新值可覆盖'
-                : '请输入云端 RAG 密钥'
-            }
-            value={ragApiKeyInput}
-            onChange={(e) => setRagApiKeyInput(e.target.value)}
-          />
-        </div>
-      </section>
-
-      {/* Safety & Interaction Toggles */}
+      {/* Safety & Interaction Toggles (Daily Recruiter Settings) */}
       <section className="card">
         <div className="card-header-mini">操作安全与输入避让</div>
         <div className="switch-grid">
@@ -381,11 +448,285 @@ export function SettingsTab({
           type="button"
           className="btn btn-primary full-width"
           disabled={busy !== null}
-          onClick={handleSaveAll}
+          onClick={() => void handleSaveBehavior()}
         >
           <Save size={14} />
-          {busy === 'save' ? '正在加密保存...' : '保存全部设置'}
+          {busy === 'save_behavior' ? '正在保存...' : '保存常规设置'}
         </button>
+      </section>
+
+      {/* Collapsed-by-Default Advanced Settings Accordion */}
+      <section className={`card advanced-card ${advancedOpen ? 'is-open' : ''}`}>
+        <button
+          type="button"
+          className="advanced-toggle"
+          aria-expanded={advancedOpen}
+          aria-controls="settings-advanced-panel"
+          onClick={() => setAdvancedOpen((prev) => !prev)}
+        >
+          <div className="advanced-toggle__left">
+            <SlidersHorizontal size={14} className="advanced-toggle__icon" />
+            <div className="advanced-toggle__text">
+              <div className="advanced-toggle__title">高级设置（一般无需修改）</div>
+              <div className="advanced-toggle__sub">
+                云端 RAG 地址与鉴权导入、自定义 DeepSeek Key、自定义平台地址
+              </div>
+            </div>
+          </div>
+          <ChevronDown
+            size={15}
+            className={`advanced-toggle__chevron ${advancedOpen ? 'is-open' : ''}`}
+          />
+        </button>
+
+        {advancedOpen && (
+          <div id="settings-advanced-panel" className="advanced-body">
+            {isPlatformOnline && (
+              <div className="advanced-priority-note">
+                <ShieldCheck size={13} />
+                <span>
+                  当前已登录云端一体化平台，运行时将自动优先使用平台下发的默认云端 RAG 与
+                  DeepSeek 配置；以下本机参数仅用于离线模式或自定义回退。
+                </span>
+              </div>
+            )}
+
+            {/* Custom Platform Base URL */}
+            <div className="advanced-section">
+              <div className="card-row">
+                <div className="card-header-mini">自定义平台地址</div>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  disabled={busy !== null || !platformBaseUrl.trim()}
+                  onClick={() => void handleSavePlatformUrl()}
+                >
+                  <Save size={11} />
+                  {platformStatus.authenticated && platformUrlChanged
+                    ? '切换并重登'
+                    : '保存地址'}
+                </button>
+              </div>
+              <div className="field-group">
+                <label className="field-label" htmlFor="platform-custom-url">
+                  一体化平台服务器地址
+                  {platformStatus.authenticated && (
+                    <span className="masked-pill">
+                      <CheckCircle2 size={11} />
+                      已连接
+                    </span>
+                  )}
+                </label>
+                <FocusSafeInput
+                  id="platform-custom-url"
+                  type="url"
+                  className="text-input"
+                  placeholder="例如 https://platform.example.com 或 http://127.0.0.1:8095"
+                  value={platformBaseUrl}
+                  onChange={(e) => setPlatformBaseUrl(e.target.value)}
+                />
+                <span className="advanced-field-hint">
+                  仅在切换私有部署环境时修改；更改已登录地址后需重新登录。
+                </span>
+              </div>
+            </div>
+
+            {/* Cloud RAG Override & Credential JSON Import */}
+            <div className="advanced-section">
+              <div className="card-row">
+                <div className="card-header-mini">
+                  云端岗位知识库 RAG
+                  {cloudRagReady && (
+                    <span className="advanced-inline-tag">平台优先</span>
+                  )}
+                </div>
+                <div className="btn-inline">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    disabled={busy !== null}
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    <FileUp size={11} />
+                    导入 JSON
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    disabled={busy !== null}
+                    onClick={() => void handleTestRag()}
+                  >
+                    <Wifi size={11} />
+                    连通测试
+                  </button>
+                </div>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  style={{ display: 'none' }}
+                  onChange={(e) => void handleImportRagJson(e)}
+                />
+              </div>
+
+              <div className="field-group">
+                <label className="field-label" htmlFor="rag-url">
+                  服务地址
+                </label>
+                <FocusSafeInput
+                  id="rag-url"
+                  type="url"
+                  className="text-input"
+                  placeholder="https://rag.example.com"
+                  value={ragBaseUrl}
+                  onChange={(e) => setRagBaseUrl(e.target.value)}
+                />
+              </div>
+
+              <div className="field-row">
+                <div className="field-group flex-1">
+                  <label className="field-label" htmlFor="rag-user">
+                    账号标识
+                  </label>
+                  <FocusSafeInput
+                    id="rag-user"
+                    type="text"
+                    className="text-input"
+                    placeholder="输入团队账号标识"
+                    value={ragUsername}
+                    onChange={(e) => setRagUsername(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="field-group">
+                <label className="field-label" htmlFor="rag-key">
+                  访问密钥（DPAPI 加密）
+                  {config.rag.api_key_set && (
+                    <span className="masked-pill">
+                      <CheckCircle2 size={11} />
+                      {config.rag.api_key_masked || '已配置'}
+                    </span>
+                  )}
+                </label>
+                <FocusSafeInput
+                  id="rag-key"
+                  type="password"
+                  autoComplete="off"
+                  className="text-input"
+                  placeholder={
+                    config.rag.api_key_set
+                      ? '留空保持已加密密钥，输入新值可覆盖'
+                      : '请输入云端 RAG 密钥'
+                  }
+                  value={ragApiKeyInput}
+                  onChange={(e) => setRagApiKeyInput(e.target.value)}
+                />
+              </div>
+            </div>
+
+            {/* Custom DeepSeek / OpenAI-Compatible Review LLM Config */}
+            <div className="advanced-section">
+              <div className="card-row">
+                <div className="card-header-mini">
+                  AI 复盘模型（自定义 DeepSeek）
+                  {cloudAiReady && (
+                    <span className="advanced-inline-tag">平台优先</span>
+                  )}
+                </div>
+                <div className="btn-inline">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    onClick={applyDeepSeekPreset}
+                  >
+                    <Sparkles size={11} />
+                    DeepSeek 预设
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    disabled={busy !== null}
+                    onClick={() => void handleTestLlm()}
+                  >
+                    <Wifi size={11} />
+                    连通测试
+                  </button>
+                </div>
+              </div>
+
+              <div className="field-group">
+                <label className="field-label" htmlFor="llm-base-url">
+                  Base URL
+                </label>
+                <FocusSafeInput
+                  id="llm-base-url"
+                  type="url"
+                  className="text-input"
+                  placeholder="https://api.deepseek.com/v1"
+                  value={llmBaseUrl}
+                  onChange={(e) => {
+                    setLlmBaseUrl(e.target.value);
+                    if (e.target.value !== DEEPSEEK_BASE_URL) {
+                      setPreset('custom');
+                    }
+                  }}
+                />
+              </div>
+
+              <div className="field-row">
+                <div className="field-group flex-1">
+                  <label className="field-label" htmlFor="llm-model">
+                    Model 名称
+                  </label>
+                  <FocusSafeInput
+                    id="llm-model"
+                    type="text"
+                    className="text-input"
+                    placeholder="deepseek-chat"
+                    value={llmModel}
+                    onChange={(e) => setLlmModel(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="field-group">
+                <label className="field-label" htmlFor="llm-api-key">
+                  自定义 API Key（DPAPI 加密）
+                  {config.llm.api_key_set && (
+                    <span className="masked-pill">
+                      <CheckCircle2 size={11} />
+                      {config.llm.api_key_masked || '已配置'}
+                    </span>
+                  )}
+                </label>
+                <FocusSafeInput
+                  id="llm-api-key"
+                  type="password"
+                  autoComplete="off"
+                  className="text-input"
+                  placeholder={
+                    config.llm.api_key_set
+                      ? '留空保持已加密密钥，输入新值可覆盖'
+                      : '请输入自定义 DeepSeek / OpenAI API Key'
+                  }
+                  value={llmApiKeyInput}
+                  onChange={(e) => setLlmApiKeyInput(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-primary full-width"
+              disabled={busy !== null}
+              onClick={() => void handleSaveAdvanced()}
+            >
+              <Save size={14} />
+              {busy === 'save_advanced' ? '正在加密保存...' : '保存高级设置'}
+            </button>
+          </div>
+        )}
       </section>
 
       {/* Diagnostics & Ed25519 Self-Updater */}
@@ -396,7 +737,7 @@ export function SettingsTab({
             type="button"
             className="btn btn-secondary"
             disabled={busy !== null}
-            onClick={handleExportDiagnostics}
+            onClick={() => void handleExportDiagnostics()}
           >
             <Download size={13} />
             导出脱敏诊断包
