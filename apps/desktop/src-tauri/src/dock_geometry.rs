@@ -506,6 +506,9 @@ pub struct DockStateMachine {
     windowed_pinned: bool,
     /// True when BOSS entered maximized/fullscreen and is coordinated in joint pseudo-fullscreen.
     pseudo_fullscreen_active: bool,
+    /// Tracks whether the sidebar is collapsed to the 10px edge strip during joint pseudo-fullscreen
+    /// (preserved across BOSS minimize/restore cycles).
+    pseudo_fullscreen_collapsed: bool,
     /// Tracks explicit user unpin during a joint pseudo-fullscreen session.
     fullscreen_user_unpinned: bool,
 }
@@ -598,6 +601,7 @@ impl DockStateMachine {
         if hwnd_switched && self.pseudo_fullscreen_active {
             if !is_boss_fullscreen_or_maximized(snapshot) {
                 self.pseudo_fullscreen_active = false;
+                self.pseudo_fullscreen_collapsed = false;
                 self.fullscreen_user_unpinned = false;
                 self.saved_restore = None;
             } else {
@@ -613,6 +617,7 @@ impl DockStateMachine {
         let is_full = is_boss_fullscreen_or_maximized(snapshot);
         if is_full && !self.pseudo_fullscreen_active {
             self.pseudo_fullscreen_active = true;
+            self.pseudo_fullscreen_collapsed = false;
             self.fullscreen_user_unpinned = false;
             self.saved_restore = Some(SavedBossRestore {
                 hwnd: snapshot.hwnd,
@@ -627,8 +632,7 @@ impl DockStateMachine {
         // exit smoothly if the user manually drags BOSS away or resizes it to a small window.
         if self.pseudo_fullscreen_active {
             if matches_pseudo_fullscreen_geometry(snapshot) {
-                let collapsed = self.mode == DockMode::DockedStrip;
-                let expanded = !collapsed;
+                let expanded = !self.pseudo_fullscreen_collapsed;
                 let pinned = expanded && !self.fullscreen_user_unpinned;
                 let placement = compute_pseudo_fullscreen_placement(snapshot, expanded, pinned);
                 self.mode = placement.mode;
@@ -637,6 +641,7 @@ impl DockStateMachine {
 
             // User manually dragged/resized BOSS out of joint pseudo-fullscreen -> windowed mode.
             self.pseudo_fullscreen_active = false;
+            self.pseudo_fullscreen_collapsed = false;
             self.fullscreen_user_unpinned = false;
             self.saved_restore = None;
             self.mode = if self.windowed_pinned {
@@ -702,6 +707,7 @@ impl DockStateMachine {
                 }
             }
             self.pseudo_fullscreen_active = true;
+            self.pseudo_fullscreen_collapsed = false;
             self.fullscreen_user_unpinned = !pinned;
             if boss.is_some() {
                 self.mode = if pinned {
@@ -731,6 +737,7 @@ impl DockStateMachine {
             return None;
         }
         if self.pseudo_fullscreen_active {
+            self.pseudo_fullscreen_collapsed = false;
             self.mode = if self.fullscreen_user_unpinned {
                 DockMode::DockedDrawer
             } else {
@@ -753,7 +760,9 @@ impl DockStateMachine {
             return None;
         }
         self.mode = DockMode::DockedStrip;
-        if !self.pseudo_fullscreen_active {
+        if self.pseudo_fullscreen_active {
+            self.pseudo_fullscreen_collapsed = true;
+        } else {
             self.desired_attached_mode = Some(DockMode::DockedStrip);
         }
         Some(self.reconcile(boss))
@@ -765,6 +774,7 @@ impl DockStateMachine {
         boss: Option<&BossWindowSnapshot>,
     ) -> (DockPlacement, Option<SavedBossRestore>) {
         if self.pseudo_fullscreen_active {
+            self.pseudo_fullscreen_collapsed = false;
             if boss.is_some() {
                 self.mode = if self.fullscreen_user_unpinned {
                     DockMode::DockedDrawer
@@ -790,6 +800,7 @@ impl DockStateMachine {
     ) -> (DockPlacement, Option<SavedBossRestore>) {
         if self.pseudo_fullscreen_active {
             self.fullscreen_user_unpinned = true;
+            self.pseudo_fullscreen_collapsed = true;
             if boss.is_some() {
                 self.mode = DockMode::DockedStrip;
             }
@@ -821,6 +832,7 @@ impl DockStateMachine {
                 }
                 self.last_boss_hwnd = Some(boss.hwnd);
                 self.pseudo_fullscreen_active = true;
+                self.pseudo_fullscreen_collapsed = false;
                 self.fullscreen_user_unpinned = false;
                 self.mode = DockMode::PinnedSplit;
                 placement
@@ -839,6 +851,7 @@ impl DockStateMachine {
     pub fn unpin(&mut self) -> Option<SavedBossRestore> {
         self.windowed_pinned = false;
         self.pseudo_fullscreen_active = false;
+        self.pseudo_fullscreen_collapsed = false;
         self.fullscreen_user_unpinned = false;
         if self.mode == DockMode::PinnedSplit {
             self.mode = DockMode::DockedDrawer;
@@ -851,6 +864,7 @@ impl DockStateMachine {
     pub fn take_restore_on_exit(&mut self) -> Option<SavedBossRestore> {
         self.mode = DockMode::DetachedHidden;
         self.pseudo_fullscreen_active = false;
+        self.pseudo_fullscreen_collapsed = false;
         self.saved_restore.take()
     }
 }
