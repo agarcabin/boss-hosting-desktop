@@ -148,6 +148,9 @@ boss-hosting-desktop/
 - **岗位检查与昨日业绩严格仅检查「开放中」岗位（`boss_electron.py` / `server.py` / `test_boss_scraper_and_performance.py`）**：
   - 新增 `is_closed_job_title()` 与 `is_open_boss_job()` 统一过滤规则，彻底跳过标题含 `(关闭)`、`（关闭）`、`[关闭]`、`【关闭】`、`已关闭`、`已下线` 或以 `关闭` 结尾的所有已关闭岗位，以及 `待开放`、`已关闭`、`审核未通过`、`审核中` 等非开放状态岗位；
   - 在 BOSS「职位」页抓取时优先点击状态筛选栏中的「开放中」页签；在「数据」页「全部职位」下拉及昨日单岗业绩采集时直接跳过所有关闭岗位，不再浪费时间逐岗点击，显著加快自检速度；补充专项单测覆盖真实关闭标题与混合状态筛选场景。
+- **实机 175% DPI `orca computer` QA 闭环修复（`lib.rs` / `dock_manager.rs` / `dock_geometry.rs` / `alerts.rs` / `sidecar.rs` / `tray.rs` / `ipc.ts`）**：
+  - 修复 Tauri 2 事件名规范问题：Tauri 2 拒绝事件名中包含 `.`（点号），导致 `event.boss_window` / `event.run_state` / `event.health_alert` 等后端推送被静默丢弃；统一通过 `tauri_event_name()` 映射为合法冒号格式 `event:boss_window` / `event:run_state` / `event:reply_queue` / `event:log` / `event:health_alert` / `event:update_status`，确保外部移动/缩放/还原 BOSS 窗口时前端实时同步渲染状态；
+  - 修复退出联合伪全屏退回小窗时状态机未保留当前展开/收起态的问题，补充 Rust 单测锁定闭环。
 
 ### `v0.0.1` — `2026-12-11`（175% DPI 实机四项深度修复：收起态最大化无黑边、精准岗位卡片与指标抓取、昨日业绩自动采集上报与极简托管页）
 - **修复收起态最大化 BOSS 右侧大黑边（`tauri.conf.json` / `lib.rs` / `dock_geometry.rs` / `dock_manager.rs` / `app.css`）**：

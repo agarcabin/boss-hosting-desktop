@@ -21,6 +21,15 @@ use crate::sidecar::SidecarManager;
 use crate::single_instance::{detect_legacy_conflicts, SingleInstanceGuard};
 use crate::updater::{verify_release_artifact, UpdateManifest};
 
+pub const TAURI_EVENT_BOSS_WINDOW: &str = "event:boss_window";
+pub const TAURI_EVENT_HEALTH_ALERT: &str = "event:health_alert";
+
+/// Convert a JSON-RPC push method name (e.g. `event.boss_window`) into a valid Tauri 2 event name
+/// (`event:boss_window`). Tauri 2 rejects dots `.` and only allows `[A-Za-z0-9\-/:_]`.
+pub fn tauri_event_name(rpc_method: &str) -> String {
+    rpc_method.replace('.', ":")
+}
+
 pub struct AppState {
     pub dock: DockManager,
     pub sidecar: SidecarManager,
@@ -165,7 +174,7 @@ fn set_standalone_auth_mode(
     }
     let ev = state.dock.set_standalone_auth_mode(enabled)?;
     sync_window_taskbar_visibility(&app, enabled);
-    let _ = app.emit("event.boss_window", &ev);
+    let _ = app.emit(TAURI_EVENT_BOSS_WINDOW, &ev);
     Ok(ev)
 }
 
@@ -415,7 +424,7 @@ pub fn run() {
 
             if !initial_conflicts.is_empty() {
                 let _ = handle.emit(
-                    "event.health_alert",
+                    TAURI_EVENT_HEALTH_ALERT,
                     json!({
                         "level": "warning",
                         "code": "legacy_instance_conflict",

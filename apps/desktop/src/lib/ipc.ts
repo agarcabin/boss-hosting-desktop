@@ -2163,32 +2163,32 @@ export const ipc = {
     const unlisteners: UnlistenFn[] = [];
     if (handlers.onRunState) {
       unlisteners.push(
-        await listen<RunStatusResult>('event.run_state', (e) => handlers.onRunState?.(e.payload)),
+        await listen<RunStatusResult>('event:run_state', (e) => handlers.onRunState?.(e.payload)),
       );
     }
     if (handlers.onReplyQueue) {
       unlisteners.push(
-        await listen<ReplyQueueEvent>('event.reply_queue', (e) => handlers.onReplyQueue?.(e.payload)),
+        await listen<ReplyQueueEvent>('event:reply_queue', (e) => handlers.onReplyQueue?.(e.payload)),
       );
     }
     if (handlers.onBossWindow) {
       unlisteners.push(
-        await listen<BossWindowEvent>('event.boss_window', (e) => handlers.onBossWindow?.(e.payload)),
+        await listen<BossWindowEvent>('event:boss_window', (e) => handlers.onBossWindow?.(e.payload)),
       );
     }
     if (handlers.onLog) {
-      unlisteners.push(await listen<LogEntry>('event.log', (e) => handlers.onLog?.(e.payload)));
+      unlisteners.push(await listen<LogEntry>('event:log', (e) => handlers.onLog?.(e.payload)));
     }
     if (handlers.onHealthAlert) {
       unlisteners.push(
-        await listen<HealthAlertEvent>('event.health_alert', (e) =>
+        await listen<HealthAlertEvent>('event:health_alert', (e) =>
           handlers.onHealthAlert?.(e.payload),
         ),
       );
     }
     if (handlers.onUpdateStatus) {
       unlisteners.push(
-        await listen<UpdateCheckResult>('event.update_status', (e) =>
+        await listen<UpdateCheckResult>('event:update_status', (e) =>
           handlers.onUpdateStatus?.(e.payload),
         ),
       );

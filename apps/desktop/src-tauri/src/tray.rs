@@ -59,7 +59,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                     if state.dock.is_standalone_auth() {
                         if let Ok(ev) = state.dock.set_standalone_auth_mode(true) {
                             crate::sync_window_taskbar_visibility(app, true);
-                            let _ = app.emit("event.boss_window", &ev);
+                            let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
                         }
                         return;
                     }
@@ -69,7 +69,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                         _ => DockMode::DockedDrawer,
                     };
                     if let Ok(ev) = state.dock.set_mode(next) {
-                        let _ = app.emit("event.boss_window", &ev);
+                        let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
                     }
                 }
                 MENU_PAUSE_HOSTING => {
@@ -79,7 +79,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                         let res = sidecar.call_rpc("run.pause", serde_json::json!({}));
                         if let Err(err) = res {
                             let _ = app_handle.emit(
-                                "event.health_alert",
+                                crate::TAURI_EVENT_HEALTH_ALERT,
                                 serde_json::json!({
                                     "level": "warning",
                                     "code": "tray_pause_failed",
@@ -110,7 +110,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                 if state.dock.is_standalone_auth() {
                     if let Ok(ev) = state.dock.set_standalone_auth_mode(true) {
                         crate::sync_window_taskbar_visibility(app, true);
-                        let _ = app.emit("event.boss_window", &ev);
+                        let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
                     }
                     return;
                 }
@@ -121,7 +121,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                     DockMode::DockedDrawer
                 };
                 if let Ok(ev) = state.dock.set_mode(next) {
-                    let _ = app.emit("event.boss_window", &ev);
+                    let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
                 }
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.show();

@@ -312,7 +312,7 @@ fn fail_all_pending(shared: &SidecarShared, reason: &str) {
 
 fn emit_health_alert<R: Runtime>(app: &AppHandle<R>, level: &str, code: &str, message: &str) {
     let _ = app.emit(
-        "event.health_alert",
+        crate::TAURI_EVENT_HEALTH_ALERT,
         json!({
             "level": level,
             "code": code,
@@ -819,7 +819,8 @@ mod win_pipe {
                             use tauri::Manager;
                             app.state::<crate::AppState>().dock.signal_reconcile();
                         } else {
-                            let _ = app.emit(&method, &params);
+                            let tauri_ev = crate::tauri_event_name(&method);
+                            let _ = app.emit(&tauri_ev, &params);
                             if method == "event.health_alert" {
                                 let _ = crate::alerts::handle_incoming_health_alert(app, &params);
                             }
@@ -930,6 +931,30 @@ mod tests {
                 rpc_timeout_for_method(fast_method),
                 Duration::from_secs(30),
                 "expected 30s timeout for {fast_method}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_tauri_event_names_contain_only_tauri2_allowed_characters() {
+        for rpc_ev in [
+            "event.boss_window",
+            "event.run_state",
+            "event.reply_queue",
+            "event.log",
+            "event.health_alert",
+            "event.update_status",
+        ] {
+            let mapped = crate::tauri_event_name(rpc_ev);
+            assert!(
+                !mapped.contains('.'),
+                "Tauri 2 rejects dots in event names: {mapped}"
+            );
+            assert!(
+                mapped
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '/' | ':' | '_')),
+                "invalid Tauri 2 event name: {mapped}"
             );
         }
     }

@@ -811,7 +811,7 @@ mod win_imp {
         }
 
         if let Some(ev) = event_to_emit {
-            let _ = app.emit("event.boss_window", &ev);
+            let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
         }
     }
 

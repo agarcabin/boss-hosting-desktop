@@ -239,7 +239,7 @@ pub fn handle_incoming_health_alert<R: Runtime>(
     if action.auto_expand_drawer {
         if let Some(state) = app.try_state::<crate::AppState>() {
             if let Ok(Some(ev)) = state.dock.expand_from_strip_if_collapsed() {
-                let _ = app.emit("event.boss_window", &ev);
+                let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
             }
         }
     }
