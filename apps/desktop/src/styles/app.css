@@ -2198,17 +2198,22 @@ pre,
 
 .platform-gate--standalone {
   flex: 0 1 auto;
-  overflow-y: auto;
+  overflow-y: hidden;
   border: none;
   border-radius: 0;
   box-shadow: none;
-  padding: 18px 22px 14px;
+  padding: 18px 22px 16px;
   gap: 0;
+}
+
+.platform-gate--standalone.platform-gate--scrollable {
+  overflow-y: auto;
 }
 
 .platform-gate__content {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 12px;
   width: 100%;
 }
@@ -2699,6 +2704,19 @@ pre,
 /* =====================================================================
    Upgraded Structured Self-Check Rows & Inline Actions
    ===================================================================== */
+.selfcheck-progress-hint {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-border);
+  color: var(--brand-hover);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
 .selfcheck-list {
   display: flex;
   flex-direction: column;

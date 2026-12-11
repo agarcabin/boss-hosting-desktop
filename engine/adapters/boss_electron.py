@@ -254,9 +254,21 @@ _BOSS_JOB_STATUS_LABELS: dict[str, tuple[str, str]] = {
     "招聘中": ("active", "开放中"),
     "待开放": ("pending", "待开放"),
     "审核中": ("pending", "审核中"),
+    "审核未通过": ("rejected", "审核未通过"),
+    "审核失败": ("rejected", "审核未通过"),
+    "未通过": ("rejected", "审核未通过"),
     "已关闭": ("inactive", "已关闭"),
     "已下线": ("inactive", "已关闭"),
+    "已暂停": ("inactive", "已关闭"),
 }
+_CLOSED_JOB_TITLE_RE = re.compile(
+    r"(?:[（(\[【]\s*(?:已?关闭|已下线)\s*[）)\]】]|已关闭|已下线|关闭\s*$)"
+)
+_NON_OPEN_JOB_TITLE_TAG_RE = re.compile(
+    r"[（(\[【]\s*(?:待开放|审核中|审核未通过|审核失败)\s*[）)\]】]"
+)
+_OPEN_JOB_FILTER_TAB_RE = re.compile(r"^开放中(?:\s*[（(]?\s*\d+\s*[)）]?)?$")
+_OTHER_JOB_FILTER_TABS = ("待开放", "已关闭", "审核未通过", "审核失败", "全部状态", "全部")
 PERFORMANCE_METRIC_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("viewed_by_me", ("我看过", "我看过的")),
     ("viewed_me", ("看过我", "看过我的")),
@@ -1953,6 +1965,37 @@ def is_boss_job_promo_or_chrome(text: str) -> bool:
     return False
 
 
+def is_closed_job_title(raw_title: str) -> bool:
+    """Return True when a BOSS job title carries any closed marker.
+
+    Matches ``(关闭)``, ``（关闭）``, ``[关闭]``, ``【关闭】``, ``已关闭``, ``已下线``,
+    or titles ending with ``关闭`` (e.g. ``望春操作普工+8K+不挑人(关闭)``).
+    """
+    s = " ".join(str(raw_title or "").split()).strip()
+    if not s:
+        return False
+    return bool(_CLOSED_JOB_TITLE_RE.search(s))
+
+
+def is_open_boss_job(job: dict[str, Any] | None) -> bool:
+    """Return True strictly for open (``开放中``) BOSS jobs, rejecting closed/pending/rejected items."""
+    if not isinstance(job, dict):
+        return False
+    title = str(job.get("title") or "").strip()
+    raw_title = str(job.get("raw_title") or "").strip()
+    if not title:
+        return False
+    if is_closed_job_title(raw_title) or is_closed_job_title(title):
+        return False
+    status = str(job.get("status") or "").strip().lower()
+    status_label = str(job.get("status_label") or "").strip()
+    if status != "active":
+        return False
+    if status_label in ("待开放", "已关闭", "已下线", "审核未通过", "审核失败", "审核中", "已暂停"):
+        return False
+    return True
+
+
 def clean_boss_job_title(raw_title: str) -> tuple[str, bool, bool]:
     """Normalize a BOSS published job title and strip trailing ``集``/``竞``/status markers."""
     s = " ".join(str(raw_title or "").split()).strip()
@@ -1961,7 +2004,11 @@ def clean_boss_job_title(raw_title: str) -> tuple[str, bool, bool]:
     if not s:
         return "", False, False
 
-    s = re.sub(r"\s*[（(](?:关闭|已关闭|开放中|招聘中|待开放|审核中)[)）]\s*$", "", s).strip()
+    s = re.sub(
+        r"\s*[（(\[【]\s*(?:关闭|已关闭|已下线|开放中|招聘中|待开放|审核中|审核未通过|审核失败)\s*[)）\]】]\s*$",
+        "",
+        s,
+    ).strip()
 
     # Strip trailing badge markers such as "标题 集", "标题 竞", "标题 集 竞", "标题(集)", "标题...集", "标题/7-8K竞".
     badge_tail_re = re.compile(
@@ -2167,12 +2214,14 @@ def parse_boss_published_job_card(
     if not clean_title or is_boss_job_promo_or_chrome(clean_title):
         return None
 
-    if status == "unknown":
-        if re.search(r"[（(](?:开放中|招聘中)[)）]", raw_title):
+    if is_closed_job_title(raw_title):
+        status, status_label = "inactive", "已关闭"
+    elif status == "unknown":
+        if re.search(r"[（(\[【]\s*(?:开放中|招聘中)\s*[)）\]】]", raw_title):
             status, status_label = "active", "开放中"
-        elif re.search(r"[（(](?:关闭|已关闭)[)）]", raw_title):
-            status, status_label = "inactive", "已关闭"
-        elif re.search(r"[（(](?:待开放|审核中)[)）]", raw_title):
+        elif re.search(r"[（(\[【]\s*(?:审核未通过|审核失败)\s*[)）\]】]", raw_title):
+            status, status_label = "rejected", "审核未通过"
+        elif re.search(r"[（(\[【]\s*(?:待开放|审核中)\s*[)）\]】]", raw_title):
             status, status_label = "pending", "待开放"
 
     # Must have a genuine card-level signal (status, metrics, or card action button) so an inner
@@ -2274,8 +2323,13 @@ def parse_boss_job_dropdown_option(
     trailing_texts: list[str] | None = None,
     *,
     source: str = "recommend_dropdown",
+    include_closed: bool = False,
 ) -> dict[str, Any] | None:
-    """Parse a job option from BOSS Data-Recruit「全部职位」or Recommend job selector dropdown."""
+    """Parse a job option from BOSS Data-Recruit「全部职位」or Recommend job selector dropdown.
+
+    Immediately skips titles matching :func:`is_closed_job_title` (or non-open status tags)
+    unless ``include_closed=True``.
+    """
     recovered = recover_boss_job_title(text, trailing_texts)
     if not recovered:
         return None
@@ -2285,9 +2339,22 @@ def parse_boss_job_dropdown_option(
     if is_boss_job_promo_or_chrome(normalized):
         return None
 
-    closed = bool(re.search(r"[（(](?:关闭|已关闭)[)）]", normalized))
-    status = "inactive" if closed else "active"
-    status_label = "已关闭" if closed else "开放中"
+    closed = is_closed_job_title(normalized)
+    non_open_match = _NON_OPEN_JOB_TITLE_TAG_RE.search(normalized)
+    if (closed or non_open_match) and not include_closed:
+        return None
+    if closed:
+        status, status_label = "inactive", "已关闭"
+    elif non_open_match:
+        tag = non_open_match.group(0)
+        if "未通过" in tag or "失败" in tag:
+            status, status_label = "rejected", "审核未通过"
+        elif "审核中" in tag:
+            status, status_label = "pending", "审核中"
+        else:
+            status, status_label = "pending", "待开放"
+    else:
+        status, status_label = "active", "开放中"
 
     salary = ""
     m_sal = _BOSS_SALARY_RE.search(normalized)
@@ -2300,7 +2367,11 @@ def parse_boss_job_dropdown_option(
         title, is_collective, is_competitive = clean_boss_job_title(normalized)
     else:
         # Recommend dropdown commonly appends space-separated "<city> <salary>" (e.g. "SMT质检员 无锡 6-8K")
-        without_status = re.sub(r"\s*[（(](?:关闭|已关闭|开放中|招聘中|待开放)[)）]\s*$", "", normalized).strip()
+        without_status = re.sub(
+            r"\s*[（(\[【]\s*(?:关闭|已关闭|已下线|开放中|招聘中|待开放|审核中|审核未通过|审核失败)\s*[)）\]】]\s*$",
+            "",
+            normalized,
+        ).strip()
         without_sal = re.sub(
             r"\s+(?:" + _BOSS_SALARY_RE.pattern + r")\s*$",
             "",
@@ -2774,8 +2845,13 @@ def _extract_data_recruit_dropdown_elements(
     doc_element: Any,
     *,
     walker: Any = None,
+    include_closed: bool = False,
 ) -> list[tuple[dict[str, Any], Any]]:
-    """Return ``[(parsed_job, option_element), ...]`` from an open BOSS Data-Recruit「全部职位」menu."""
+    """Return ``[(parsed_job, option_element), ...]`` from an open BOSS Data-Recruit「全部职位」menu.
+
+    Strictly skips titles matching :func:`is_closed_job_title` unless ``include_closed=True`` so
+    closed jobs are never mapped or clicked during yesterday performance collection.
+    """
     if not _is_live_element(doc_element):
         return []
     out: list[tuple[dict[str, Any], Any]] = []
@@ -2792,12 +2868,19 @@ def _extract_data_recruit_dropdown_elements(
         cand = name or " ".join(child_texts)
         if not cand or cand in ("全部职位", "全部", "今日数据", "昨日数据") or cand.startswith("回查"):
             continue
+        if not include_closed and is_closed_job_title(cand):
+            continue
         parsed = parse_boss_job_dropdown_option(
             cand,
             child_texts if name else None,
             source="data_recruit_dropdown",
+            include_closed=include_closed,
         )
-        if parsed and parsed["title"] not in seen:
+        if not parsed:
+            continue
+        if not include_closed and not is_open_boss_job(parsed):
+            continue
+        if parsed["title"] not in seen:
             seen.add(parsed["title"])
             out.append((parsed, desc))
     return out
@@ -4141,17 +4224,79 @@ class BossElectronAdapter:
                 return doc
         return None
 
+    def _try_select_open_jobs_filter(
+        self,
+        job_doc_element: Any,
+        *,
+        walker: Any = None,
+    ) -> bool:
+        """Click the「开放中」status filter tab on BOSS「职位」page when present.
+
+        Locates a container whose direct/near children contain both an「开放中」tab and at least
+        one sibling status tab (``待开放`` / ``已关闭`` / ``审核未通过`` / ``全部``) so we never
+        misclick a job card's own status text.
+        """
+        if not _is_live_element(job_doc_element):
+            return False
+
+        def _node_label(node: Any) -> str:
+            nm = " ".join(_element_name(node).split()).strip()
+            if nm:
+                return nm
+            txts = [
+                " ".join(_element_name(n).split()).strip()
+                for n in iter_raw_descendants(node, walker=walker, max_nodes=8)
+                if _element_control_type(n) in (CT_TEXT, CT_HYPERLINK) and _element_name(n).strip()
+            ]
+            return " ".join(txts).strip()
+
+        for desc in iter_raw_descendants(job_doc_element, walker=walker, max_nodes=450):
+            if _element_is_offscreen(desc):
+                continue
+            children = iter_raw_children(desc, walker)
+            if len(children) < 2 or len(children) > 12:
+                continue
+            open_tab: Any = None
+            has_sibling_status = False
+            for child in children:
+                if _element_is_offscreen(child):
+                    continue
+                lbl = _node_label(child)
+                if not lbl or len(lbl) > 20:
+                    continue
+                if _OPEN_JOB_FILTER_TAB_RE.match(lbl) and open_tab is None:
+                    open_tab = child
+                elif any(
+                    lbl == other or lbl.startswith(other)
+                    for other in _OTHER_JOB_FILTER_TABS
+                ):
+                    has_sibling_status = True
+            if open_tab is not None and has_sibling_status:
+                action = _element_legacy_default_action(open_tab).strip().lower()
+                ct = _element_control_type(open_tab)
+                if action in CLICKABLE_CARD_OPEN_ACTIONS or ct in (CT_BUTTON, CT_HYPERLINK, CT_LIST_ITEM, CT_GROUP, CT_TEXT):
+                    try:
+                        self.dispatch_action(open_tab)
+                        self._sleep(0.25)
+                        return True
+                    except Exception:
+                        return False
+        return False
+
     def _read_data_recruit_dropdown_jobs(
         self,
         data_doc: DocumentInfo,
         *,
         walker: Any = None,
+        include_closed: bool = False,
     ) -> list[dict[str, Any]]:
         """Read in-use job titles from BOSS「数据」page top-right「全部职位」dropdown."""
         if data_doc.element is None:
             return []
         # First check if dropdown items are already visible in the DOM
-        open_items = _extract_data_recruit_dropdown_elements(data_doc.element, walker=walker)
+        open_items = _extract_data_recruit_dropdown_elements(
+            data_doc.element, walker=walker, include_closed=include_closed
+        )
         if open_items:
             return [job for job, _el in open_items]
 
@@ -4167,7 +4312,9 @@ class BossElectronAdapter:
         try:
             self.dispatch_action(trigger)
             self._sleep(0.25)
-            open_items = _extract_data_recruit_dropdown_elements(data_doc.element, walker=walker)
+            open_items = _extract_data_recruit_dropdown_elements(
+                data_doc.element, walker=walker, include_closed=include_closed
+            )
             jobs = [job for job, _el in open_items]
         except Exception:
             jobs = []
@@ -4276,6 +4423,8 @@ class BossElectronAdapter:
                 lambda d: bool(BOSS_JOB_LIST_URL_RE.match(d.url) or "/job/list" in (d.url or "").lower()),
             )
             if open_job_doc is not None:
+                if not include_closed:
+                    self._try_select_open_jobs_filter(open_job_doc.element, walker=walker)
                 found = extract_published_jobs_from_document(
                     open_job_doc.element, walker=walker, doc_url=open_job_doc.url
                 )
@@ -4300,6 +4449,8 @@ class BossElectronAdapter:
                                 ),
                             )
                             if jdoc is not None:
+                                if not include_closed:
+                                    self._try_select_open_jobs_filter(jdoc.element, walker=walker)
                                 found = extract_published_jobs_from_document(
                                     jdoc.element, walker=walker, doc_url=jdoc.url
                                 )
@@ -4319,7 +4470,9 @@ class BossElectronAdapter:
                     ),
                 )
                 if open_data_doc is not None:
-                    dd_jobs = self._read_data_recruit_dropdown_jobs(open_data_doc, walker=walker)
+                    dd_jobs = self._read_data_recruit_dropdown_jobs(
+                        open_data_doc, walker=walker, include_closed=include_closed
+                    )
                     if dd_jobs:
                         data_dropdown_items = dd_jobs
                         sources_used.append("data_recruit_dropdown")
@@ -4341,7 +4494,9 @@ class BossElectronAdapter:
                                     ),
                                 )
                                 if ddoc is not None:
-                                    dd_jobs = self._read_data_recruit_dropdown_jobs(ddoc, walker=walker)
+                                    dd_jobs = self._read_data_recruit_dropdown_jobs(
+                                        ddoc, walker=walker, include_closed=include_closed
+                                    )
                                     if dd_jobs:
                                         data_dropdown_items = dd_jobs
                                         sources_used.append("data_recruit_dropdown")
@@ -4393,8 +4548,8 @@ class BossElectronAdapter:
                         except Exception:
                             pass
 
-        active_jobs = [j for j in extracted if j.get("status") != "inactive"]
-        closed_jobs = [j for j in extracted if j.get("status") == "inactive"]
+        active_jobs = [j for j in extracted if is_open_boss_job(j)]
+        closed_jobs = [j for j in extracted if not is_open_boss_job(j)]
         returned_jobs = extracted if include_closed else active_jobs
 
         return {
@@ -4596,9 +4751,14 @@ class BossElectronAdapter:
                     try:
                         self.dispatch_action(job_trigger)
                         self._sleep(0.25)
-                        dropdown_pairs = _extract_data_recruit_dropdown_elements(
-                            data_doc.element, walker=walker
-                        )
+                        dropdown_pairs = [
+                            (job_info, opt_el)
+                            for job_info, opt_el in _extract_data_recruit_dropdown_elements(
+                                data_doc.element, walker=walker, include_closed=False
+                            )
+                            if is_open_boss_job(job_info)
+                            and not is_closed_job_title(str(job_info.get("raw_title") or job_info.get("title") or ""))
+                        ]
                         discovered_titles = [j["title"] for j, _ in dropdown_pairs]
                         # Close dropdown if we aren't selecting anything yet
                         if not dropdown_pairs:
@@ -4609,7 +4769,7 @@ class BossElectronAdapter:
                         else:
                             for idx, (job_info, opt_el) in enumerate(dropdown_pairs[: max(0, int(max_jobs))]):
                                 job_title = str(job_info.get("title") or "").strip()
-                                if not job_title:
+                                if not job_title or is_closed_job_title(job_title):
                                     continue
                                 job_started = self._monotonic()
                                 try:
@@ -4625,7 +4785,7 @@ class BossElectronAdapter:
                                         self.dispatch_action(cur_trigger)
                                         self._sleep(0.2)
                                         refreshed = _extract_data_recruit_dropdown_elements(
-                                            data_doc.element, walker=walker
+                                            data_doc.element, walker=walker, include_closed=False
                                         )
                                         opt_el = next(
                                             (el for j, el in refreshed if j["title"] == job_title),

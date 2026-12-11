@@ -91,7 +91,9 @@ export function PlatformAuthGate({
 
   const [busy, setBusy] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [needsScroll, setNeedsScroll] = useState<boolean>(false);
 
+  const windowRef = useRef<HTMLDivElement | null>(null);
   const titlebarRef = useRef<HTMLElement | null>(null);
   const gateRef = useRef<HTMLElement | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -141,7 +143,8 @@ export function PlatformAuthGate({
       username.trim() === (prefs?.saved_username || ''),
   );
 
-  // Dynamically sync standalone login window height tightly to rendered content.
+  // Dynamically sync standalone login window height tightly to rendered content,
+  // with +22px DPI/font safety buffer and overflow-y: hidden unless constrained by work_area.height - 48.
   useEffect(() => {
     if (!standalone) return;
     let rafId = 0;
@@ -151,15 +154,43 @@ export function PlatformAuthGate({
       const gateEl = gateRef.current;
       if (!contentEl || !gateEl) return;
 
-      const titleH = titlebarRef.current?.getBoundingClientRect().height ?? 38;
+      const titlebarEl = titlebarRef.current;
+      const titleH = Math.max(
+        titlebarEl?.getBoundingClientRect().height ?? 38,
+        titlebarEl?.scrollHeight ?? 38,
+        38,
+      );
       const gateStyle = window.getComputedStyle(gateEl);
       const padTop = parseFloat(gateStyle.paddingTop) || 0;
       const padBottom = parseFloat(gateStyle.paddingBottom) || 0;
-      const innerH = contentEl.getBoundingClientRect().height;
-      // +2px accounts for top & bottom 1px border of .auth-window
-      const desired = Math.ceil(titleH + padTop + padBottom + innerH + 2);
-      if (!Number.isFinite(desired) || desired < 200) return;
-      if (Math.abs(desired - lastHeightRef.current) <= 1) return;
+      const contentNaturalH = Math.max(
+        contentEl.scrollHeight,
+        contentEl.getBoundingClientRect().height,
+      );
+      const gateNaturalH = Math.max(
+        padTop + padBottom + contentNaturalH,
+        gateEl.scrollHeight,
+      );
+      const winStyle = windowRef.current ? window.getComputedStyle(windowRef.current) : null;
+      const borderY =
+        (parseFloat(winStyle?.borderTopWidth || '1') || 0) +
+        (parseFloat(winStyle?.borderBottomWidth || '1') || 0);
+      // +22px safety buffer guarantees footer never clips and scrollbar never appears across 100%~200% DPI.
+      const rawDesired = Math.ceil(titleH + gateNaturalH + borderY + 22);
+      if (!Number.isFinite(rawDesired) || rawDesired < 200) return;
+
+      const screenAvailH =
+        typeof window.screen?.availHeight === 'number' && window.screen.availHeight > 200
+          ? window.screen.availHeight
+          : 900;
+      const maxWorkAreaLogicalH = Math.max(360, Math.floor(screenAvailH - 48));
+      const shouldScroll = rawDesired > maxWorkAreaLogicalH;
+      setNeedsScroll((prev) => (prev === shouldScroll ? prev : shouldScroll));
+
+      const desired = Math.min(rawDesired, maxWorkAreaLogicalH);
+      const viewportMatches =
+        window.innerHeight >= desired - 2 && window.innerHeight <= desired + 6;
+      if (Math.abs(desired - lastHeightRef.current) <= 1 && viewportMatches) return;
 
       lastHeightRef.current = desired;
       const recenter = !didInitialCenterRef.current;
@@ -175,17 +206,28 @@ export function PlatformAuthGate({
     };
 
     scheduleSync();
-    const settleTimer = window.setTimeout(scheduleSync, 80);
+    const settleTimer1 = window.setTimeout(scheduleSync, 60);
+    const settleTimer2 = window.setTimeout(scheduleSync, 220);
 
     let observer: ResizeObserver | null = null;
-    if (typeof ResizeObserver !== 'undefined' && contentRef.current) {
+    if (typeof ResizeObserver !== 'undefined') {
       observer = new ResizeObserver(scheduleSync);
-      observer.observe(contentRef.current);
+      if (contentRef.current) observer.observe(contentRef.current);
+      if (titlebarRef.current) observer.observe(titlebarRef.current);
+      if (windowRef.current) observer.observe(windowRef.current);
+    }
+
+    const onWindowResize = () => scheduleSync();
+    window.addEventListener('resize', onWindowResize);
+    if (document.fonts && document.fonts.ready) {
+      void document.fonts.ready.then(scheduleSync).catch(() => {});
     }
 
     return () => {
       window.cancelAnimationFrame(rafId);
-      window.clearTimeout(settleTimer);
+      window.clearTimeout(settleTimer1);
+      window.clearTimeout(settleTimer2);
+      window.removeEventListener('resize', onWindowResize);
       observer?.disconnect();
     };
   }, [
@@ -195,6 +237,7 @@ export function PlatformAuthGate({
     errorMsg,
     isGuestLocked,
     savedCredReadyForCurrentUser,
+    busy,
   ]);
 
   const handleToggleRemember = (checked: boolean) => {
@@ -374,11 +417,15 @@ export function PlatformAuthGate({
 
   if (isGuestLocked) {
     return (
-      <div className={standalone ? 'auth-window' : 'auth-embedded'}>
+      <div ref={windowRef} className={standalone ? 'auth-window' : 'auth-embedded'}>
         {renderTitlebar()}
         <section
           ref={gateRef}
-          className={`platform-gate guest-gate-card ${standalone ? 'platform-gate--standalone' : ''}`}
+          className={`platform-gate guest-gate-card ${
+            standalone
+              ? `platform-gate--standalone ${needsScroll ? 'platform-gate--scrollable' : ''}`
+              : ''
+          }`}
           aria-label="游客身份权限限制提示"
         >
           <div ref={contentRef} className="platform-gate__content">
@@ -448,11 +495,15 @@ export function PlatformAuthGate({
   }
 
   return (
-    <div className={standalone ? 'auth-window' : 'auth-embedded'}>
+    <div ref={windowRef} className={standalone ? 'auth-window' : 'auth-embedded'}>
       {renderTitlebar()}
       <section
         ref={gateRef}
-        className={`platform-gate ${standalone ? 'platform-gate--standalone' : ''}`}
+        className={`platform-gate ${
+          standalone
+            ? `platform-gate--standalone ${needsScroll ? 'platform-gate--scrollable' : ''}`
+            : ''
+        }`}
         aria-label="云端招聘平台登录与账号注册"
       >
         <div ref={contentRef} className="platform-gate__content">

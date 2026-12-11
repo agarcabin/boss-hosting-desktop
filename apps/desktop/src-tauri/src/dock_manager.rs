@@ -577,16 +577,16 @@ mod win_imp {
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EnumWindows, GetClassNameW, GetForegroundWindow, GetMessageW,
-        GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-        IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostThreadMessageW, SetForegroundWindow,
-        SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, CHILDID_SELF,
-        EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
-        EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
-        GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, MSG, OBJID_WINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-        SW_MAXIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
-        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        DispatchMessageW, EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow,
+        GetMessageW, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostThreadMessageW,
+        SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
+        CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
+        EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+        EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, MSG, OBJID_WINDOW,
+        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
     use crate::dock_geometry::{
@@ -852,6 +852,59 @@ mod win_imp {
         }
     }
 
+    fn standalone_non_client_extra(hwnd: HWND) -> (i32, i32) {
+        unsafe {
+            let mut win_rect = RECT::default();
+            let mut client_rect = RECT::default();
+            if GetWindowRect(hwnd, &mut win_rect).is_ok()
+                && GetClientRect(hwnd, &mut client_rect).is_ok()
+            {
+                let win_w = win_rect.right - win_rect.left;
+                let win_h = win_rect.bottom - win_rect.top;
+                let cli_w = client_rect.right - client_rect.left;
+                let cli_h = client_rect.bottom - client_rect.top;
+                if win_w > 0 && win_h > 0 && cli_w > 0 && cli_h > 0 {
+                    return ((win_w - cli_w).clamp(0, 64), (win_h - cli_h).clamp(0, 96));
+                }
+            }
+            (0, 0)
+        }
+    }
+
+    fn expand_rect_for_non_client(
+        rect: Rect,
+        mon: MonitorWorkArea,
+        extra_w: i32,
+        extra_h: i32,
+        recenter: bool,
+    ) -> Rect {
+        if extra_w <= 0 && extra_h <= 0 {
+            return rect;
+        }
+        let work = mon.work_rect;
+        let w = (rect.width() + extra_w).min(work.width().max(1));
+        let h = (rect.height() + extra_h).min(work.height().max(1));
+        if recenter {
+            let left = work.left + (work.width() - w) / 2;
+            let top = work.top + (work.height() - h) / 2;
+            return Rect::new(left, top, left + w, top + h);
+        }
+        let left = rect.left.clamp(work.left, (work.right - w).max(work.left));
+        let top = rect.top.clamp(work.top, (work.bottom - h).max(work.top));
+        Rect::new(left, top, left + w, top + h)
+    }
+
+    fn sync_monitor_dpi_with_window(mut mon: MonitorWorkArea, hwnd: HWND) -> MonitorWorkArea {
+        unsafe {
+            let win_dpi = GetDpiForWindow(hwnd);
+            if win_dpi >= 96 {
+                mon.dpi_x = win_dpi;
+                mon.dpi_y = win_dpi;
+            }
+        }
+        mon
+    }
+
     pub fn apply_standalone_auth_window(
         sidebar_hwnd_raw: isize,
         recenter: bool,
@@ -883,8 +936,10 @@ mod win_imp {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
             if recenter || !was_visible {
-                let mon = read_primary_monitor_work_area();
-                let rect = compute_standalone_auth_rect_for_height(mon, logical_height);
+                let mon = sync_monitor_dpi_with_window(read_primary_monitor_work_area(), hwnd);
+                let (extra_w, extra_h) = standalone_non_client_extra(hwnd);
+                let base_rect = compute_standalone_auth_rect_for_height(mon, logical_height);
+                let rect = expand_rect_for_non_client(base_rect, mon, extra_w, extra_h, true);
                 let _ = SetWindowPos(
                     hwnd,
                     HWND_TOP,
@@ -933,12 +988,17 @@ mod win_imp {
             } else {
                 None
             };
-            let mon = if cur_rect.is_some() {
+            let base_mon = if cur_rect.is_some() {
                 read_monitor_work_area(hwnd)
             } else {
                 read_primary_monitor_work_area()
             };
-            let target = compute_standalone_auth_rect_anchored(mon, cur_rect, logical_height, recenter);
+            let mon = sync_monitor_dpi_with_window(base_mon, hwnd);
+            let (extra_w, extra_h) = standalone_non_client_extra(hwnd);
+            let base_target =
+                compute_standalone_auth_rect_anchored(mon, cur_rect, logical_height, recenter);
+            let target =
+                expand_rect_for_non_client(base_target, mon, extra_w, extra_h, recenter);
             if cur_rect != Some(target) {
                 let _ = SetWindowPos(
                     hwnd,

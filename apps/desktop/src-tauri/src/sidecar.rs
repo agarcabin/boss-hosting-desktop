@@ -22,6 +22,24 @@ use tauri::{AppHandle, Emitter, Runtime};
 
 pub const MAX_RESTART_ATTEMPTS: u32 = 3;
 pub const RPC_TIMEOUT_SECS: u64 = 30;
+pub const LONG_RPC_TIMEOUT_SECS: u64 = 120;
+
+/// Resolve the RPC timeout for a given JSON-RPC method.
+/// UIA scraping, full self-check, virtual display setup, and update downloads
+/// receive a 120s (2-minute) budget while lightweight control RPCs stay at 30s.
+pub fn rpc_timeout_for_method(method: &str) -> Duration {
+    match method {
+        "system.self_check"
+        | "boss.fetch_published_jobs"
+        | "boss.fetch_daily_performance"
+        | "boss.sync_yesterday_performance"
+        | "display.install_virtual_display"
+        | "display.verify_switch"
+        | "updater.download"
+        | "updater.check" => Duration::from_secs(LONG_RPC_TIMEOUT_SECS),
+        _ => Duration::from_secs(RPC_TIMEOUT_SECS),
+    }
+}
 
 /// Generate a 32-byte (64 lowercase hex char) CSPRNG session token.
 pub fn generate_session_token() -> String {
@@ -251,13 +269,17 @@ impl SidecarManager {
             return Err("sidecar transport channel closed".to_string());
         }
 
-        match resp_rx.recv_timeout(Duration::from_secs(RPC_TIMEOUT_SECS)) {
+        let timeout = rpc_timeout_for_method(method);
+        match resp_rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(_) => {
                 if let Ok(mut pending) = self.inner.pending.lock() {
                     pending.remove(&id);
                 }
-                Err(format!("RPC `{method}` timed out after {RPC_TIMEOUT_SECS}s"))
+                Err(format!(
+                    "RPC `{method}` timed out after {}s",
+                    timeout.as_secs()
+                ))
             }
         }
     }
@@ -883,5 +905,32 @@ mod tests {
                 params: json!({"state": "running"})
             }
         );
+    }
+
+    #[test]
+    fn test_rpc_timeout_for_method_grants_two_minutes_to_long_running_rpcs() {
+        for long_method in [
+            "system.self_check",
+            "boss.fetch_published_jobs",
+            "boss.fetch_daily_performance",
+            "boss.sync_yesterday_performance",
+            "display.install_virtual_display",
+            "display.verify_switch",
+            "updater.download",
+            "updater.check",
+        ] {
+            assert_eq!(
+                rpc_timeout_for_method(long_method),
+                Duration::from_secs(120),
+                "expected 120s timeout for {long_method}"
+            );
+        }
+        for fast_method in ["system.health", "config.get", "run.status", "run.pause"] {
+            assert_eq!(
+                rpc_timeout_for_method(fast_method),
+                Duration::from_secs(30),
+                "expected 30s timeout for {fast_method}"
+            );
+        }
     }
 }

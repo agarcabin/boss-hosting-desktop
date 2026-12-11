@@ -54,6 +54,24 @@ import type {
 
 export const DEFAULT_PLATFORM_BASE_URL = 'https://new.jiebo.vip/platform';
 
+export const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+export const LONG_RPC_TIMEOUT_MS = 120_000;
+
+const LONG_RUNNING_RPC_METHODS = new Set<string>([
+  'system.self_check',
+  'boss.fetch_published_jobs',
+  'boss.fetch_daily_performance',
+  'boss.sync_yesterday_performance',
+  'display.install_virtual_display',
+  'display.verify_switch',
+  'updater.download',
+  'updater.check',
+]);
+
+export function getRpcTimeoutMs(method: string): number {
+  return LONG_RUNNING_RPC_METHODS.has(method) ? LONG_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS;
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }

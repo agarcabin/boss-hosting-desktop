@@ -137,6 +137,18 @@ boss-hosting-desktop/
 
 ## 四、变更记录（倒序）
 
+### `v0.0.1` — `2026-12-11`（实机反馈三项精准修复：独立登录窗零裁切无滚动条、耗时 RPC 超时升至 120s、岗位与业绩严格仅检开放中岗位）
+- **修复独立登录窗 175% DPI 底部裁切与竖向滚动条（`PlatformAuthGate.tsx` / `app.css` / `dock_geometry.rs` / `dock_manager.rs`）**：
+  - 精确测量独立登录壳体完整渲染高度（自定义标题栏 + `flex-shrink: 0` 表单主体 `scrollHeight` + padding + 边框）并增加 `+22px` 安全余量；在未超出工作区 `work_area.height - 48` 前强制 `overflow-y: hidden`，仅受限于极矮屏幕时才启用 `.platform-gate--scrollable`；
+  - 修复挂载时 `lastHeightRef` 竞态去重导致实际视口仍偏矮的问题，同步监听 `ResizeObserver`、`window.resize` 与 `document.fonts.ready`；
+  - Rust 侧使用 `GetDpiForWindow` 校准当前窗口 DPI、对高 DPI 物理像素高度采用 `ceil` 向上取整并补偿 Win32 非客户区差值，确保 100%~200% DPI 下「账号登录 / 账号注册 / 展开高级服务器 / 错误提示」底部 footer 完整显示且绝不出现竖向滚动条。
+- **放宽耗时 UIA 与环境自检 RPC 超时至 120s（`sidecar.rs` / `ipc.ts` / `HostingTab.tsx` / `server.py`）**：
+  - 在 Rust `sidecar.rs` 中新增 `rpc_timeout_for_method()`，将 `system.self_check`、`boss.fetch_published_jobs`、`boss.fetch_daily_performance`、`boss.sync_yesterday_performance`、`display.install_virtual_display`、`display.verify_switch`、`updater.download`、`updater.check` 超时由 30s 提升至 **120s（2 分钟）**，其余轻量控制 RPC 维持 30s 灵敏响应；
+  - 在托管页自检/拉取/业绩同步/副屏安装加载态增加清晰内联进度提示条（「正在自检与同步岗位（最多 2 分钟）...」），并补充 Rust 单元测试。
+- **岗位检查与昨日业绩严格仅检查「开放中」岗位（`boss_electron.py` / `server.py` / `test_boss_scraper_and_performance.py`）**：
+  - 新增 `is_closed_job_title()` 与 `is_open_boss_job()` 统一过滤规则，彻底跳过标题含 `(关闭)`、`（关闭）`、`[关闭]`、`【关闭】`、`已关闭`、`已下线` 或以 `关闭` 结尾的所有已关闭岗位，以及 `待开放`、`已关闭`、`审核未通过`、`审核中` 等非开放状态岗位；
+  - 在 BOSS「职位」页抓取时优先点击状态筛选栏中的「开放中」页签；在「数据」页「全部职位」下拉及昨日单岗业绩采集时直接跳过所有关闭岗位，不再浪费时间逐岗点击，显著加快自检速度；补充专项单测覆盖真实关闭标题与混合状态筛选场景。
+
 ### `v0.0.1` — `2026-12-11`（175% DPI 实机四项深度修复：收起态最大化无黑边、精准岗位卡片与指标抓取、昨日业绩自动采集上报与极简托管页）
 - **修复收起态最大化 BOSS 右侧大黑边（`tauri.conf.json` / `lib.rs` / `dock_geometry.rs` / `dock_manager.rs` / `app.css`）**：
   - 将 `tauri.conf.json` 最小窗口尺寸放宽至 `minWidth: 8 / minHeight: 80`，并在启动、退出独立登录窗、进入收起态前显式调用 `set_min_size(PhysicalSize(8, 80))`，避免 Windows `WM_GETMINMAXINFO` 截断窄条宽度；

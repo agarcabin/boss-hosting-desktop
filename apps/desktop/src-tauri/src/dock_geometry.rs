@@ -26,14 +26,16 @@ pub const AUTO_COLLAPSE_LEAVE_DELAY_MS: u64 = 350;
 /// Logical width (in 96-DPI DIPs) of the centered standalone login/registration window.
 pub const STANDALONE_AUTH_LOGICAL_WIDTH: u32 = 436;
 /// Default compact logical height (in 96-DPI DIPs) of the standalone login window.
-pub const STANDALONE_AUTH_LOGICAL_HEIGHT: u32 = 492;
+pub const STANDALONE_AUTH_LOGICAL_HEIGHT: u32 = 560;
 /// Minimum dynamic logical height (in 96-DPI DIPs) of the standalone login/guest window.
 pub const STANDALONE_AUTH_MIN_LOGICAL_HEIGHT: u32 = 260;
 /// Maximum dynamic logical height (in 96-DPI DIPs) of the standalone login/registration window.
-pub const STANDALONE_AUTH_MAX_LOGICAL_HEIGHT: u32 = 820;
+pub const STANDALONE_AUTH_MAX_LOGICAL_HEIGHT: u32 = 960;
 
 /// Compute a centered, DPI-aware physical-pixel rectangle inside `monitor.work_rect`
 /// for the standalone authentication window at a requested logical height.
+/// Uses ceiling DPI rounding so high-DPI (125%~200%) viewports never under-allocate
+/// and clip the bottom footer or trigger vertical scrollbars.
 pub fn compute_standalone_auth_rect_for_height(
     monitor: MonitorWorkArea,
     logical_height: u32,
@@ -41,13 +43,15 @@ pub fn compute_standalone_auth_rect_for_height(
     let work = monitor.work_rect;
     let clamped_logical_h = logical_height
         .clamp(STANDALONE_AUTH_MIN_LOGICAL_HEIGHT, STANDALONE_AUTH_MAX_LOGICAL_HEIGHT);
-    let max_w = (work.width() - 32).max(320).min(work.width().max(1));
-    let max_h = (work.height() - 32).max(260).min(work.height().max(1));
+    let margin_w = monitor.logical_to_physical_ceil(32);
+    let margin_h = monitor.logical_height_to_physical_ceil(48);
+    let max_w = (work.width() - margin_w).max(320).min(work.width().max(1));
+    let max_h = (work.height() - margin_h).max(260).min(work.height().max(1));
     let w = monitor
-        .logical_to_physical(STANDALONE_AUTH_LOGICAL_WIDTH)
+        .logical_to_physical_ceil(STANDALONE_AUTH_LOGICAL_WIDTH)
         .min(max_w);
     let h = monitor
-        .logical_to_physical(clamped_logical_h)
+        .logical_height_to_physical_ceil(clamped_logical_h)
         .min(max_h);
     let left = work.left + (work.width() - w) / 2;
     let top = work.top + (work.height() - h) / 2;
@@ -185,6 +189,16 @@ impl MonitorWorkArea {
     pub fn logical_to_physical(&self, logical_px: u32) -> i32 {
         let dpi = self.dpi_x.max(96) as f64;
         ((logical_px as f64) * dpi / 96.0).round() as i32
+    }
+
+    pub fn logical_to_physical_ceil(&self, logical_px: u32) -> i32 {
+        let dpi = self.dpi_x.max(96) as f64;
+        ((logical_px as f64) * dpi / 96.0).ceil() as i32
+    }
+
+    pub fn logical_height_to_physical_ceil(&self, logical_px: u32) -> i32 {
+        let dpi = self.dpi_y.max(96) as f64;
+        ((logical_px as f64) * dpi / 96.0).ceil() as i32
     }
 }
 
@@ -1419,14 +1433,24 @@ mod tests {
             dpi_y: 168,
         };
         let r175 = compute_standalone_auth_rect(mon_175);
-        assert_eq!(r175.width(), mon_175.logical_to_physical(STANDALONE_AUTH_LOGICAL_WIDTH));
-        assert_eq!(r175.height(), mon_175.logical_to_physical(STANDALONE_AUTH_LOGICAL_HEIGHT));
+        assert_eq!(
+            r175.width(),
+            mon_175.logical_to_physical_ceil(STANDALONE_AUTH_LOGICAL_WIDTH)
+        );
+        assert_eq!(
+            r175.height(),
+            mon_175.logical_height_to_physical_ceil(STANDALONE_AUTH_LOGICAL_HEIGHT)
+        );
         assert!(r175.left > mon_175.work_rect.left);
         assert!(r175.right < mon_175.work_rect.right);
         assert!(r175.top > mon_175.work_rect.top);
         assert!(r175.bottom < mon_175.work_rect.bottom);
 
-        // Compact 1366x728 work area clamps cleanly within margin.
+        // Fractional DPI (175%) with odd logical height must ceiling-round so footer never clips.
+        let r175_odd = compute_standalone_auth_rect_for_height(mon_175, 577);
+        assert_eq!(r175_odd.height(), 1010); // ceil(577 * 1.75) = ceil(1009.75) = 1010
+
+        // Compact 1366x728 work area clamps cleanly within work_area.height - 48*scale margin.
         let mon_compact = MonitorWorkArea {
             work_rect: Rect::new(0, 0, 1366, 728),
             monitor_rect: Rect::new(0, 0, 1366, 768),
@@ -1434,7 +1458,7 @@ mod tests {
             dpi_y: 144,
         };
         let rc = compute_standalone_auth_rect(mon_compact);
-        assert!(rc.height() <= mon_compact.work_rect.height() - 32);
+        assert!(rc.height() <= mon_compact.work_rect.height() - mon_compact.logical_height_to_physical_ceil(48));
         assert!(rc.top >= mon_compact.work_rect.top);
         assert!(rc.bottom <= mon_compact.work_rect.bottom);
     }

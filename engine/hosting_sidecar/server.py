@@ -41,6 +41,7 @@ if _REPLY_BACKEND not in sys.path:
 
 from adapters.boss_electron import (  # noqa: E402
     BossElectronAdapter,
+    is_closed_job_title,
     yesterday_china_iso,
 )
 import anomaly_monitor as anomaly_mod  # noqa: E402
@@ -200,6 +201,7 @@ class SidecarServer:
             "system.recall_boss": self._rpc_system_recall_boss,
             "boss.fetch_published_jobs": self._rpc_boss_fetch_published_jobs,
             "boss.sync_yesterday_performance": self._rpc_boss_sync_yesterday_performance,
+            "boss.fetch_daily_performance": self._rpc_boss_sync_yesterday_performance,
             "boss.performance_sync_status": self._rpc_boss_performance_sync_status,
             "display.install_virtual_display": self._rpc_display_install_virtual_display,
             "display.verify_switch": self._rpc_display_verify_switch,
@@ -1043,6 +1045,26 @@ class SidecarServer:
                 "closed_count": 0,
                 "fetched_at": time.strftime("%H:%M:%S"),
             }
+        if not include_closed and isinstance(result.get("jobs"), list):
+            raw_jobs = list(result.get("jobs") or [])
+            filtered_jobs = [
+                j for j in raw_jobs
+                if isinstance(j, dict)
+                and not is_closed_job_title(
+                    str(j.get("raw_title") or j.get("title") or "")
+                )
+                and (str(j.get("status") or "active").strip().lower() == "active")
+                and str(j.get("status_label") or "开放中").strip()
+                not in ("待开放", "已关闭", "已下线", "审核未通过", "审核失败", "审核中", "已暂停")
+            ]
+            if len(filtered_jobs) != len(raw_jobs):
+                result["jobs"] = filtered_jobs
+                result["total_count"] = len(filtered_jobs)
+                result["active_count"] = len(filtered_jobs)
+                result["closed_count"] = max(
+                    int(result.get("closed_count") or 0),
+                    len(raw_jobs) - len(filtered_jobs),
+                )
         with self._lock:
             self._published_jobs = list(result.get("jobs") or [])
             self._published_jobs_meta = {k: v for k, v in result.items() if k != "jobs"}

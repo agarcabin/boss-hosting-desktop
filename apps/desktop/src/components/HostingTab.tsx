@@ -618,13 +618,32 @@ export function HostingTab({
               type="button"
               className="btn btn-primary btn-xs"
               disabled={busyAction !== null}
+              title={busyAction === 'check' ? '正在自检与同步岗位（最多 2 分钟）...' : '执行一键环境自检与开放中岗位同步'}
               onClick={() => void handleSelfCheck()}
             >
               <RefreshCw size={12} className={busyAction === 'check' ? 'spin' : ''} />
-              {busyAction === 'check' ? '自检中...' : '一键自检'}
+              {busyAction === 'check' ? '自检与同步中...' : '一键自检'}
             </button>
           </div>
         </div>
+
+        {(busyAction === 'check' ||
+          busyAction === 'fetch_jobs' ||
+          busyAction === 'perf_sync' ||
+          busyAction === 'vdd_install') && (
+          <div className="selfcheck-progress-hint" role="status" aria-live="polite">
+            <RefreshCw size={12} className="spin" />
+            <span>
+              {busyAction === 'check'
+                ? '正在自检与同步岗位（最多 2 分钟）...'
+                : busyAction === 'fetch_jobs'
+                  ? '正在拉取 BOSS 开放中岗位（最多 2 分钟）...'
+                  : busyAction === 'perf_sync'
+                    ? '正在采集昨日业绩（最多 2 分钟）...'
+                    : '正在安装并验证虚拟副屏（最多 2 分钟）...'}
+            </span>
+          </div>
+        )}
 
         {selfCheck && (
           <div className="selfcheck-list" aria-label="一键自检明细">

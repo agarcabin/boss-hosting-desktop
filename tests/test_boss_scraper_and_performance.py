@@ -824,5 +824,193 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
             self.assertEqual(b_item["interested_count"], 4)
 
 
+class OpenJobsStrictFilteringTests(unittest.TestCase):
+    def test_is_closed_job_title_and_dropdown_skip_closed_jobs(self) -> None:
+        closed_samples = [
+            "望春操作普工+8K+不挑人(关闭)",
+            "仓库6.5—7.5K+缴纳社保(关闭)",
+            "夜班操作工（关闭）",
+            "质检员[关闭]",
+            "组装工【关闭】",
+            "已关闭-产线主管",
+            "机加工操作工 关闭",
+            "装配普工关闭",
+            "仓管员(已关闭)",
+        ]
+        for title in closed_samples:
+            self.assertTrue(be.is_closed_job_title(title), f"expected closed: {title}")
+            self.assertIsNone(
+                be.parse_boss_job_dropdown_option(title, source="data_recruit_dropdown"),
+                f"dropdown must skip closed job: {title}",
+            )
+            parsed_inc = be.parse_boss_job_dropdown_option(
+                title, source="data_recruit_dropdown", include_closed=True
+            )
+            self.assertIsNotNone(parsed_inc)
+            assert parsed_inc is not None
+            self.assertEqual(parsed_inc["status"], "inactive")
+            self.assertFalse(be.is_open_boss_job(parsed_inc))
+
+        open_samples = [
+            "望春操作普工+8K+不挑人",
+            "仓库6.5—7.5K+缴纳社保",
+            "短期工+年底结清/7-8K",
+        ]
+        for title in open_samples:
+            self.assertFalse(be.is_closed_job_title(title), f"expected open: {title}")
+            parsed = be.parse_boss_job_dropdown_option(title, source="data_recruit_dropdown")
+            self.assertIsNotNone(parsed)
+            assert parsed is not None
+            self.assertEqual(parsed["status"], "active")
+            self.assertTrue(be.is_open_boss_job(parsed))
+
+    def test_fetch_published_jobs_selects_open_tab_and_filters_pending_closed_rejected(self) -> None:
+        clock = _FakeClock()
+        backend = _FakeBackend()
+        clicked_state = {"open_tab_clicked": False, "closed_dropdown_clicked": False}
+
+        # Job Management doc with status filter tabs (全部 / 开放中 / 待开放 / 已关闭 / 审核未通过)
+        # and mixed-status job cards.
+        filter_bar = _Node(
+            be.CT_GROUP,
+            children=[
+                _Node(be.CT_TEXT, name="全部", legacy_action="点击"),
+                _Node(
+                    be.CT_TEXT,
+                    name="开放中",
+                    legacy_action="点击",
+                    on_invoke=lambda: clicked_state.__setitem__("open_tab_clicked", True),
+                ),
+                _Node(be.CT_TEXT, name="待开放", legacy_action="点击"),
+                _Node(be.CT_TEXT, name="已关闭", legacy_action="点击"),
+                _Node(be.CT_TEXT, name="审核未通过", legacy_action="点击"),
+            ],
+        )
+        open_card = _Node(
+            be.CT_LIST_ITEM,
+            children=[
+                _Node(be.CT_HYPERLINK, name="望春操作普工+8K+不挑人"),
+                _Node(be.CT_TEXT, name="示例制造A · 宁波 · 7-8K"),
+                _Node(be.CT_TEXT, name="开放中"),
+            ],
+        )
+        pending_card = _Node(
+            be.CT_LIST_ITEM,
+            children=[
+                _Node(be.CT_HYPERLINK, name="待开测试岗位/7K"),
+                _Node(be.CT_TEXT, name="示例制造A · 宁波 · 7K"),
+                _Node(be.CT_TEXT, name="待开放"),
+            ],
+        )
+        closed_card = _Node(
+            be.CT_LIST_ITEM,
+            children=[
+                _Node(be.CT_HYPERLINK, name="仓库6.5—7.5K+缴纳社保(关闭)"),
+                _Node(be.CT_TEXT, name="示例制造A · 宁波 · 6.5-7.5K"),
+                _Node(be.CT_TEXT, name="已关闭"),
+            ],
+        )
+        rejected_card = _Node(
+            be.CT_LIST_ITEM,
+            children=[
+                _Node(be.CT_HYPERLINK, name="审核失败测试岗位"),
+                _Node(be.CT_TEXT, name="示例制造A · 宁波 · 6-7K"),
+                _Node(be.CT_TEXT, name="审核未通过"),
+            ],
+        )
+        job_doc = _Node(
+            be.CT_DOCUMENT,
+            children=[
+                filter_bar,
+                _Node(be.CT_LIST, children=[open_card, pending_card, closed_card, rejected_card]),
+            ],
+        )
+
+        # Data-Recruit doc with closed jobs in the「全部职位」dropdown
+        data_doc = _Node(
+            be.CT_DOCUMENT,
+            children=[
+                _Node(be.CT_TEXT, name="数据概览"),
+                _Node(be.CT_TEXT, name="回查2026-12-10"),
+                _Node(be.CT_TEXT, name="我看过"),
+                _Node(be.CT_TEXT, name="88"),
+                _Node(be.CT_TEXT, name="看过我"),
+                _Node(be.CT_TEXT, name="21"),
+                _Node(be.CT_BUTTON, name="全部职位", legacy_action="点击"),
+                _Node(
+                    be.CT_LIST_ITEM,
+                    name="望春操作普工+8K+不挑人(关闭)",
+                    legacy_action="点击",
+                    on_invoke=lambda: clicked_state.__setitem__("closed_dropdown_clicked", True),
+                ),
+                _Node(
+                    be.CT_LIST_ITEM,
+                    name="仓库6.5—7.5K+缴纳社保(关闭)",
+                    legacy_action="点击",
+                    on_invoke=lambda: clicked_state.__setitem__("closed_dropdown_clicked", True),
+                ),
+                _Node(
+                    be.CT_LIST_ITEM,
+                    name="望春操作普工+8K+不挑人",
+                    legacy_action="点击",
+                ),
+            ],
+        )
+
+        w_job = _TreeWalker(job_doc)
+        w_data = _TreeWalker(data_doc)
+
+        class _CombWalker:
+            def GetFirstChildElement(self, el):
+                return w_job.GetFirstChildElement(el) or w_data.GetFirstChildElement(el)
+
+            def GetNextSiblingElement(self, el):
+                return w_job.GetNextSiblingElement(el) or w_data.GetNextSiblingElement(el)
+
+        backend.walker = _CombWalker()
+        backend.docs_by_hwnd[0x6100] = [
+            be.DocumentInfo(
+                runtime_id=(88, 1),
+                url="https://www.zhipin.com/web/client/job/list",
+                source_hwnd=0x6100,
+                element=job_doc,
+            ),
+            be.DocumentInfo(
+                runtime_id=(88, 2),
+                url="https://www.zhipin.com/web/client/data-recruit",
+                source_hwnd=0x6100,
+                element=data_doc,
+            ),
+        ]
+
+        adapter = be.BossElectronAdapter(
+            backend=backend,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+        )
+
+        # 1) fetch_published_jobs(include_closed=False) clicks 开放中 tab and returns ONLY open jobs
+        res = adapter.fetch_published_jobs(allow_navigation=False, include_closed=False)
+        self.assertTrue(res["ok"])
+        self.assertTrue(clicked_state["open_tab_clicked"])
+        self.assertEqual([j["title"] for j in res["jobs"]], ["望春操作普工+8K+不挑人"])
+        self.assertEqual(res["active_count"], 1)
+        self.assertEqual(res["closed_count"], 3)
+
+        # 2) collect_daily_performance strictly skips closed dropdown items without clicking them
+        perf = adapter.collect_daily_performance(
+            stat_date="2026-12-10",
+            collect_per_job=True,
+            allow_navigation=False,
+        )
+        self.assertTrue(perf["ok"])
+        self.assertFalse(clicked_state["closed_dropdown_clicked"])
+        self.assertEqual(perf["discovered_job_titles"], ["望春操作普工+8K+不挑人"])
+        per_job_titles = [
+            r["boss_job_title"] for r in perf["records"] if r.get("scope_type") == "per_job"
+        ]
+        self.assertEqual(per_job_titles, ["望春操作普工+8K+不挑人"])
+
+
 if __name__ == "__main__":
     unittest.main()
