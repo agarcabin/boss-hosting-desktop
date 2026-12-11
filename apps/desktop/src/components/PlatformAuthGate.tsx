@@ -24,6 +24,7 @@ import {
   buildPlatformRegisterUrl,
   STANDALONE_LOGIN_WINDOW_TITLE,
 } from '../lib/authLinks';
+import { BrandCloudIcon } from './BrandCloudIcon';
 import { FocusSafeInput } from './FocusSafeField';
 
 const ROLE_LABELS: Record<PlatformRole, string> = {
@@ -58,7 +59,7 @@ interface PlatformAuthGateProps {
 export function PlatformAuthGate({
   status,
   standalone = false,
-  appVersion = '0.0.1-beta.3',
+  appVersion = '0.0.1-beta.4',
   releaseChannel = 'beta',
   onAuthenticated,
   onEnterOffline,
@@ -368,9 +369,7 @@ export function PlatformAuthGate({
         onMouseDown={handleTitlebarMouseDown}
       >
         <div className="auth-titlebar__brand">
-          <span className="auth-titlebar__mark" aria-hidden="true">
-            <Cloud size={13} />
-          </span>
+          <BrandCloudIcon size={20} className="auth-titlebar__mark-svg" />
           <span className="auth-titlebar__name">{STANDALONE_LOGIN_WINDOW_TITLE}</span>
           <span
             className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}

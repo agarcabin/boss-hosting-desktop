@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **当前版本**：`v0.0.1-beta.3`（`beta` 测试版通道；`main` 正式版保持 `v0.0.1`，纪元 `epoch: 2`）
+- **当前版本**：`v0.0.1-beta.4`（`beta` 测试版通道；`main` 正式版保持 `v0.0.1`，纪元 `epoch: 2`）
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **更新日期**：`2026-12-11`
 
@@ -19,14 +19,15 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.3）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.4）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
 │       │   ├── components/
 │       │   │   ├── PlatformAuthGate.tsx    # 极简独立居中登录窗（标题「招呼托管平台桌面端」、外部网页注册链接、折叠高级设置）
-│       │   │   ├── HostingTab.tsx          # 一键自检、BOSS 在招岗位映射、丰富 7 维托管看板、最近 3 条判断摘要与悬浮条开关
-│       │   │   ├── GreetingTab.tsx         # 「招呼」主标签（招呼设置：云端词库/离线模式；招呼记录：台账筛选与中文转人工原因）
+│       │   │   ├── HostingTab.tsx          # 一键自检、BOSS 在招岗位映射、丰富 7 维托管看板、实时日志一键复制/导出与悬浮条开关
+│       │   │   ├── GreetingTab.tsx         # 「招呼」主标签（招呼设置：云端词库/离线模式；招呼记录：本次/今日与全部历史切换、复制摘要与中文原因）
+│       │   │   ├── BrandCloudIcon.tsx      # 统一绿底白云彩品牌矢量徽标组件（与图标套件、托盘与 favicon 一致）
 │       │   │   ├── HudBarApp.tsx           # 主屏顶部悬浮看板条（置顶无边框胶囊，实时统计、异常红警、一键暂停/切回主屏）
 │       │   │   ├── BossJobMappingPanel.tsx # 托管页核心：BOSS 在招岗位 + 实时指标 ⇄ 云端企业/岗位映射、目标切换与昨日业绩状态条
 │       │   │   ├── CloudJobSelectorCard.tsx# 词库页云端企业/岗位快捷选择与实时词库状态
@@ -44,7 +45,8 @@ boss-hosting-desktop/
 │       │   ├── lib/
 │       │   │   ├── authLinks.ts            # 外部网页端注册链接构造（`/?tab=register`）与登录窗标题常量
 │       │   │   ├── wordbookNotice.ts       # 词库版本升级提醒判定与安全网页端词库链接构造
-│       │   │   ├── ipc.ts                  # Tauri invoke / Sidecar RPC 桥接 + 浏览器预览 Mock
+│       │   │   ├── ipc.ts                  # Tauri invoke / Sidecar RPC 桥接 + 浏览器预览 Mock（含日志复制/导出与记录范围筛选）
+│       │   │   ├── logTools.ts             # 前端运行日志/招呼明细脱敏格式化与剪贴板工具
 │       │   │   ├── pinyin.ts               # 离线拼音全拼/首字母索引与匹配算法
 │       │   │   └── pinyinData.ts           # 内置离线汉字拼音字典
 │       │   ├── types/ipc.ts                # 前后端 IPC/RPC 完整 TypeScript 类型契约
@@ -53,11 +55,12 @@ boss-hosting-desktop/
 │       │   ├── auth_gate.test.ts           # 极简登录窗文案与外部注册 URL 单元测试
 │       │   ├── wordbook_notice.test.ts     # 云端词库版本变更提醒与安全链接前端单元测试
 │       │   ├── tabs_and_hud.test.ts        # 4 页签顺序、分段记录视图与顶部悬浮看板条配置单测
+│       │   ├── log_tools.test.ts           # 日志脱敏复制/导出格式化、明细摘要与全端图标统一单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.3）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.3）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.3）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.4）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.4）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.4）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -68,7 +71,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.0.1-beta.3、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.0.1-beta.4、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报与业务调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -145,6 +148,21 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1-beta.4` — `2026-12-11`（根治全员命中「同事沟通时间格式无法解析，保守转人工」+ 新增日志一键复制/导出与明细筛选 + 全端统一绿底白云彩图标套件）
+- **P0 根治「同事沟通时间格式无法解析，保守转人工（`coworker_time_unreadable`）」（`engine/adapters/boss_electron.py` / `engine/coworker_progress.py` / `engine/electron_greeting_loop.py`）**：
+  - **实机根因定位**：排查本地台账 `run_id=f5e8c4610cec437e8ddc21f2a6613f43` 及只读探测运行中的 BOSS Electron 电子简历浮层 UIA 树，确认每条同事沟通记录在 BOSS 右侧栏 `List -> ListItem` 中拆分为两个独立兄弟 `Text` 节点（节点 1 含 `向Ta发起沟通`，节点 2 仅为纯时间戳如 `2026-12-10 10:58`）；旧 `boss_electron.py` 按关键词过滤直接丢弃了纯时间戳节点，且 `electron_greeting_loop.py` 逐行匹配并将宽泛词「沟通过」判为不可读，导致 100% 命中 `coworker_time_unreadable`；
+  - **结构化提取与兄弟节点配对**：`ResumeOverlay` 新增 `coworker_records_raw` / `coworker_list_scrollable` / `coworker_offscreen_records`，按 `List -> ListItem` 完整配对每条同事记录及其独立时间节点，并严格按 `同事沟通进度` 纵坐标范围提取右侧同事面板全部文本（含纯时间节点），排除「我的沟通进度」、栏目标题与牛人分析器等非同事文案；
+  - **全格式与 WinRT OCR 时间解析**：`coworker_progress.py` 新增 `normalize_time_text()`、`extract_greeting_timestamps()`、`is_coworker_empty_text()` 与 `is_coworker_record_marker()`，完整覆盖 `刚刚`、`X分钟前`、`X小时前`、`今天/昨天/前天 [HH:MM]`、`X天前`、`X周前`、`X个月前`、`MM-DD`、`MM月DD日`、`YYYY-MM-DD`、`YYYY.MM.DD`、`YYYY/MM/DD`、`YYYY年MM月DD日` 以及带空格的 WinRT OCR 文本（如 `2 0 2 6 - 1 2 - 1 0 1 0 : 5 8`、`3 天 前`、`昨 天`），同时严格忽略薪资/年限区间（如 `5-8K`、`3-5年`）并在真正无法识别时保持保守转人工。
+- **新增「日志一键复制」与「日志一键导出」及「招呼决策明细」范围切换与复制摘要（`error_reporter.py` / `server.py` / `logTools.ts` / `HostingTab.tsx` / `SettingsTab.tsx` / `GreetingTab.tsx` / `ipc.ts`）**：
+  - Sidecar 新增 `logs.copy_text` 与 `logs.export` RPC，复用 `error_reporter.sanitize_text` 严格剥离 Token、密码、API Key、手机号、身份证、邮箱与非回环 IP，格式化为 `[时间] [模块] 内容` 并支持原子导出 UTF-8 `.log`（`boss-hosting-log-YYYYMMDD-HHMMSS.log`，优先写入桌面，不可写时回退日志目录）；
+  - 在 `HostingTab`「实时阶段日志」头部与 `SettingsTab`「诊断与更新」区新增紧凑清晰的「复制日志」（含「已复制」2s 反馈）与「导出日志」（展示明确保存路径反馈）按钮；
+  - 在 `GreetingTab`「自动招呼决策明细」顶部新增「仅看本次/今日 | 全部历史」轻量分段切换（默认优先展示本次/今日记录，由 `run.greeting_records(scope=...)` 支撑）与「复制摘要」一键复制按钮。
+- **全端统一绿底白云彩图标套件（`apps/desktop/src-tauri/icons/` / `tray.rs` / `index.html` / `public/brand-cloud.svg` / `BrandCloudIcon.tsx` / `PlatformAuthGate.tsx` / `App.tsx`）**：
+  - 依据登录窗品牌翡翠绿圆角底（`#0F9B82` → `#0D9488` → `#0F766E`）+ 居中白色线条云彩重新矢量光栅化生成抗锯齿高清套件：多分辨率 `icon.ico`（完整内嵌 `16/24/32/48/64/128/256px` 并针对 16/24/32px 托盘与任务栏加粗描边防发糊）、`32x32.png`、`128x128.png`、`128x128@2x.png`、`icon.png` 及前端 `public/brand-cloud.svg`；
+  - `tray.rs` 显式挂载 `icons/32x32.png` 托盘图标，`index.html` favicon、登录窗标题栏与侧栏顶栏统一使用 `BrandCloudIcon`。
+- **发版升至 `0.0.1-beta.4`（仅推送 `beta`，`main` 零改动）**：
+  - 全端统一升级版本为 **`0.0.1-beta.4`**（`app.manifest: 0.0.1.4`，`channel: "beta"`，`epoch: 2`），新增 `tests/test_beta4_coworker_and_log_export.py` 与 `apps/desktop/tests/log_tools.test.ts`。
 
 ### `v0.0.1-beta.3` — `2026-12-11`（根治 9 人全落「转人工」与云端词库空表/污染、更新误报、主屏切屏边界、孤儿 Sidecar/PowerShell 通知署名，并重构 4 页签 + 主屏顶部悬浮看板条）
 - **根治「实机托管 9/9 全落转人工（`viewed=9, sent=0, skipped=0, review=9`）」全链路缺陷（`powershell_host.py` / `windows_ocr.ps1` / `electron_greeting_loop.py` / `platform_client.py` / `overall_review.py`）**：

@@ -31,6 +31,8 @@ import type {
   JobSummary,
   JobSwitches,
   LogEntry,
+  LogsCopyTextResult,
+  LogsExportResult,
   PerformanceSyncStatus,
   PlatformAutoLoginResult,
   PlatformDailyMappingsResult,
@@ -607,9 +609,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '0.0.1-beta.3',
+        app_version: '0.0.1-beta.4',
         release_channel: 'beta',
-        sidecar_version: '0.0.1-beta.3-preview',
+        sidecar_version: '0.0.1-beta.4-preview',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -1132,6 +1134,27 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'logs.recent':
       return structuredClone(previewState.logs) as T;
 
+    case 'logs.copy_text': {
+      const lines = previewState.logs.map((e) => `[${e.timestamp}] [${e.stage}] ${e.message}`);
+      return {
+        ok: true,
+        text: lines.join('\n'),
+        count: lines.length,
+        sanitized: true,
+      } satisfies LogsCopyTextResult as T;
+    }
+
+    case 'logs.export':
+      return {
+        ok: true,
+        path: '%USERPROFILE%\\Desktop\\boss-hosting-log-preview.log',
+        output_path: '%USERPROFILE%\\Desktop\\boss-hosting-log-preview.log',
+        filename: 'boss-hosting-log-preview.log',
+        line_count: previewState.logs.length,
+        bytes: 256,
+        sanitized: true,
+      } satisfies LogsExportResult as T;
+
     case 'diagnostics.export':
       return {
         ok: true,
@@ -1548,7 +1571,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '0.0.1-beta.3',
+        current_version: '0.0.1-beta.4',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -1572,18 +1595,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '0.0.1-beta.3',
+        current_version: '0.0.1-beta.4',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '0.0.1-beta.3',
+        latest_version: '0.0.1-beta.4',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v0.0.1-beta.3（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v0.0.1-beta.4（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -1591,12 +1614,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '0.0.1-beta.3',
+        current_version: '0.0.1-beta.4',
         current_channel: 'beta',
         requested_channel: 'beta',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '0.0.1-beta.3',
+        latest_version: '0.0.1-beta.4',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -1606,7 +1629,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '0.0.1-beta.3',
+        version: '0.0.1-beta.4',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -1624,7 +1647,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '0.0.1-beta.3',
+        app_version: '0.0.1-beta.4',
         release_channel: 'beta',
         pending_count: 0,
         online_ready: true,
@@ -1665,12 +1688,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           ai_decision: '',
         },
       ];
+      const scope = String(params.scope || 'all');
       const filtered = dec === 'all' ? sample : sample.filter((x) => x.decision === dec);
       return {
         ok: true,
         items: filtered,
         counts: { all: sample.length, sent: 1, skipped: 1, review: 0, unknown: 0 },
         filter: dec,
+        scope: scope === 'recent' || scope === 'today' ? scope : 'all',
+        effective_scope: scope === 'recent' || scope === 'today' ? 'today' : 'all',
+        scope_label: scope === 'recent' || scope === 'today' ? '本次/今日' : '全部历史',
+        latest_run_id: 'preview-run',
+        total_history: sample.length,
       } satisfies GreetingRecordsResult as T;
     }
 
@@ -1840,10 +1869,16 @@ export const ipc = {
   runStop: () => rpcCall<RunStatusResult>('run.stop'),
   runSwitchDisplay: (target?: 'primary' | 'secondary') =>
     rpcCall<RunStatusResult>('run.switch_display', target ? { target } : {}),
-  runGreetingRecords: (options?: { run_id?: string; decision?: string; limit?: number }) =>
+  runGreetingRecords: (options?: {
+    run_id?: string;
+    decision?: string;
+    scope?: 'recent' | 'today' | 'all';
+    limit?: number;
+  }) =>
     rpcCall<GreetingRecordsResult>('run.greeting_records', {
       ...(options?.run_id ? { run_id: options.run_id } : {}),
       ...(options?.decision ? { decision: options.decision } : {}),
+      ...(options?.scope ? { scope: options.scope } : {}),
       ...(options?.limit !== undefined ? { limit: options.limit } : {}),
     }),
 
@@ -1860,6 +1895,13 @@ export const ipc = {
 
   // --- Logs, diagnostics, auto-updater & error reports ---
   logsRecent: (limit = 80) => rpcCall<LogEntry[]>('logs.recent', { limit }),
+  logsCopyText: (limit = 500) => rpcCall<LogsCopyTextResult>('logs.copy_text', { limit }),
+  logsExport: (options?: { limit?: number; output_path?: string; prefer_desktop?: boolean }) =>
+    rpcCall<LogsExportResult>('logs.export', {
+      ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+      ...(options?.output_path ? { output_path: options.output_path } : {}),
+      ...(options?.prefer_desktop !== undefined ? { prefer_desktop: options.prefer_desktop } : {}),
+    }),
   diagnosticsExport: () => rpcCall<DiagnosticsExportResult>('diagnostics.export'),
   updaterStatus: () => rpcCall<UpdaterStatusResult>('updater.status'),
   updaterCheck: (options?: { check_beta_updates?: boolean; auto_download?: boolean }) =>
@@ -2208,7 +2250,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '0.0.1-beta.3',
+      app_version: '0.0.1-beta.4',
       release_channel: 'beta',
       sidecar_connected: true,
       legacy_conflicts: [],

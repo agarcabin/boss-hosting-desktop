@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BookOpen,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   Filter,
   FolderOpen,
   RefreshCw,
@@ -23,11 +25,13 @@ import type {
   SelectorCatalogResult,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
+import { copyTextToClipboard, formatGreetingRecordsSummary } from '../lib/logTools';
 import { JobsTab } from './JobsTab';
 import { WordbookVersionNotice } from './WordbookVersionNotice';
 
 export type GreetingSubTab = 'settings' | 'records';
 type DecisionFilter = 'all' | 'sent' | 'skipped' | 'review';
+type RecordsScope = 'recent' | 'all';
 
 interface GreetingTabProps {
   initialSubTab?: GreetingSubTab;
@@ -87,8 +91,10 @@ export function GreetingTab({
 }: GreetingTabProps): React.JSX.Element {
   const [subTab, setSubTab] = useState<GreetingSubTab>(initialSubTab);
   const [filter, setFilter] = useState<DecisionFilter>('all');
+  const [scope, setScope] = useState<RecordsScope>('recent');
   const [recordsData, setRecordsData] = useState<GreetingRecordsResult | null>(null);
   const [loadingRecords, setLoadingRecords] = useState<boolean>(false);
+  const [summaryCopied, setSummaryCopied] = useState<boolean>(false);
   const [refreshingWb, setRefreshingWb] = useState<boolean>(false);
   const [offlineSectionOpen, setOfflineSectionOpen] = useState<boolean>(
     Boolean(platformStatus.offline_mode),
@@ -106,10 +112,14 @@ export function GreetingTab({
     null;
 
   const loadRecords = useCallback(
-    async (dec: DecisionFilter = filter) => {
+    async (dec: DecisionFilter = filter, targetScope: RecordsScope = scope) => {
       setLoadingRecords(true);
       try {
-        const res = await ipc.runGreetingRecords({ decision: dec, limit: 120 });
+        const res = await ipc.runGreetingRecords({
+          decision: dec,
+          scope: targetScope,
+          limit: 120,
+        });
         setRecordsData(res);
       } catch (err) {
         onNotify(
@@ -120,12 +130,29 @@ export function GreetingTab({
         setLoadingRecords(false);
       }
     },
-    [filter, onNotify],
+    [filter, scope, onNotify],
   );
 
   useEffect(() => {
-    void loadRecords(filter);
-  }, [filter, loadRecords, runStatus.stats.viewed, runStatus.stats.greeted, runStatus.stats.review]);
+    void loadRecords(filter, scope);
+  }, [filter, scope, loadRecords, runStatus.stats.viewed, runStatus.stats.greeted, runStatus.stats.review]);
+
+  const handleCopySummary = async () => {
+    if (items.length === 0) {
+      onNotify('当前筛选条件下暂无可复制的决策明细', 'warn');
+      return;
+    }
+    const label = recordsData?.scope_label || (scope === 'recent' ? '本次/今日' : '全部历史');
+    const summary = formatGreetingRecordsSummary(items, label);
+    const ok = await copyTextToClipboard(summary);
+    if (!ok) {
+      onNotify('写入系统剪贴板失败', 'warn');
+      return;
+    }
+    setSummaryCopied(true);
+    window.setTimeout(() => setSummaryCopied(false), 2000);
+    onNotify(`已复制 ${items.length} 条招呼决策摘要到剪贴板`, 'info');
+  };
 
   const handleRefreshWordbook = async () => {
     if (!onRefreshEffectiveWordbook) return;
@@ -316,17 +343,55 @@ export function GreetingTab({
       ) : (
         /* 招呼记录 detailed ledger table */
         <section className="card card-grow">
-          <div className="card-row">
+          <div className="card-row log-panel-header">
             <div className="card-header-mini">自动招呼决策明细</div>
-            <button
-              type="button"
-              className="btn btn-secondary btn-xs"
-              disabled={loadingRecords}
-              onClick={() => void loadRecords(filter)}
-            >
-              <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
-              刷新
-            </button>
+            <div className="log-actions">
+              <button
+                type="button"
+                className={`btn btn-secondary btn-xs ${summaryCopied ? 'btn-copied' : ''}`}
+                disabled={items.length === 0 && !summaryCopied}
+                title="复制当前展示的脱敏决策明细摘要"
+                onClick={() => void handleCopySummary()}
+              >
+                {summaryCopied ? <Check size={11} /> : <Copy size={11} />}
+                {summaryCopied ? '已复制' : '复制摘要'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={loadingRecords}
+                onClick={() => void loadRecords(filter, scope)}
+              >
+                <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
+                刷新
+              </button>
+            </div>
+          </div>
+
+          {/* Scope Toggle: 仅看本次/今日 | 全部历史 */}
+          <div className="scope-toggle-row" role="group" aria-label="记录时间范围切换">
+            <div className="scope-segmented">
+              <button
+                type="button"
+                className={`scope-btn ${scope === 'recent' ? 'is-active' : ''}`}
+                onClick={() => setScope('recent')}
+              >
+                仅看本次/今日
+              </button>
+              <button
+                type="button"
+                className={`scope-btn ${scope === 'all' ? 'is-active' : ''}`}
+                onClick={() => setScope('all')}
+              >
+                全部历史
+                {typeof recordsData?.total_history === 'number' && recordsData.total_history > 0
+                  ? ` (${recordsData.total_history})`
+                  : ''}
+              </button>
+            </div>
+            {recordsData?.scope_label && scope === 'recent' && (
+              <span className="scope-hint-tag">{recordsData.scope_label}</span>
+            )}
           </div>
 
           {/* Filter Pills */}

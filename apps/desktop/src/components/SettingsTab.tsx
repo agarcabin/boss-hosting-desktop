@@ -2,9 +2,11 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
   Bug,
+  Check,
   CheckCircle2,
   ChevronDown,
   Cloud,
+  Copy,
   Database,
   Download,
   FileUp,
@@ -26,6 +28,7 @@ import type {
   UpdateCheckResult,
 } from '../types/ipc';
 import { DEFAULT_PLATFORM_BASE_URL, ipc } from '../lib/ipc';
+import { copyTextToClipboard } from '../lib/logTools';
 import { FocusSafeInput } from './FocusSafeField';
 
 interface SettingsTabProps {
@@ -91,7 +94,7 @@ export function SettingsTab({
   const [busy, setBusy] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.3';
+  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.4';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -309,6 +312,46 @@ export function SettingsTab({
     } finally {
       setBusy(null);
       e.target.value = '';
+    }
+  };
+
+  const [logsCopied, setLogsCopied] = useState<boolean>(false);
+  const [lastLogExportPath, setLastLogExportPath] = useState<string>('');
+
+  const handleCopyLogs = async () => {
+    setBusy('copy_logs');
+    try {
+      const res = await ipc.logsCopyText(500);
+      if (!res.text) {
+        onNotify('当前暂无可复制的运行日志', 'warn');
+        return;
+      }
+      const ok = await copyTextToClipboard(res.text);
+      if (!ok) {
+        onNotify('写入系统剪贴板失败，请改用「导出日志」', 'warn');
+        return;
+      }
+      setLogsCopied(true);
+      window.setTimeout(() => setLogsCopied(false), 2000);
+      onNotify(`已复制 ${res.count} 条脱敏运行日志到剪贴板`, 'info');
+    } catch (err) {
+      onNotify(`复制日志失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleExportLogs = async () => {
+    setBusy('export_logs');
+    try {
+      const res = await ipc.logsExport({ limit: 500, prefer_desktop: true });
+      const savedPath = res.output_path || res.path;
+      setLastLogExportPath(savedPath);
+      onNotify(`已导出 ${res.line_count} 条脱敏日志：${savedPath}`, 'info');
+    } catch (err) {
+      onNotify(`导出日志失败：${err instanceof Error ? err.message : String(err)}`, 'error');
+    } finally {
+      setBusy(null);
     }
   };
 
@@ -1017,6 +1060,33 @@ export function SettingsTab({
             提交错误报告
           </button>
         </div>
+
+        <div className="btn-split">
+          <button
+            type="button"
+            className={`btn btn-secondary ${logsCopied ? 'btn-copied' : ''}`}
+            disabled={busy !== null}
+            onClick={() => void handleCopyLogs()}
+          >
+            {logsCopied ? <Check size={13} /> : <Copy size={13} />}
+            {logsCopied ? '已复制' : '复制日志'}
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busy !== null}
+            onClick={() => void handleExportLogs()}
+          >
+            <Download size={13} />
+            {busy === 'export_logs' ? '导出中...' : '导出日志'}
+          </button>
+        </div>
+
+        {lastLogExportPath && (
+          <div className="log-export-banner" title={lastLogExportPath}>
+            <span>最近导出：{lastLogExportPath}</span>
+          </div>
+        )}
 
         <div className="btn-split">
           <button

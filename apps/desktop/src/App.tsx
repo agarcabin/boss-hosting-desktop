@@ -46,6 +46,7 @@ import { GreetingTab, type GreetingSubTab } from './components/GreetingTab';
 import { ReplyTab } from './components/ReplyTab';
 import { SettingsTab } from './components/SettingsTab';
 import { ErrorReportModal, type ErrorReportPrefill } from './components/ErrorReportModal';
+import { BrandCloudIcon } from './components/BrandCloudIcon';
 
 type TabKey = 'hosting' | 'greeting' | 'reply' | 'settings';
 
@@ -904,7 +905,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
-  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.3';
+  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.4';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -967,6 +968,7 @@ export function App(): React.JSX.Element {
       {/* Top Bar */}
       <header className="drawer-header">
         <div className="brand-block">
+          <BrandCloudIcon size={18} />
           <span className={`brand-dot brand-dot--${healthLevel}`} />
           <h1 className="brand-title">招呼托管</h1>
           <span

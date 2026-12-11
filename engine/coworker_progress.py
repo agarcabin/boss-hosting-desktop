@@ -14,6 +14,260 @@ from pathlib import Path
 CN_TZ = timezone(timedelta(hours=8))
 LOCAL_EXCEL_DEDUP_ENABLED = False
 
+COWORKER_TAB_TITLES: frozenset[str] = frozenset({
+    "同事沟通进度",
+    "同事沟通记录",
+    "我的沟通进度",
+    "沟通进度",
+    "沟通记录",
+    "同事沟通",
+    "同事联系记录",
+    "协作",
+})
+
+COWORKER_EMPTY_PHRASES: tuple[str, ...] = (
+    "暂无同事沟通记录",
+    "暂无同事沟通进度",
+    "暂无沟通记录",
+    "暂无沟通进度",
+    "暂无记录",
+    "暂无数据",
+    "还没有同事",
+    "暂无与ta沟通",
+    "暂无与Ta沟通",
+    "没有同事沟通",
+    "无同事沟通",
+    "未找到同事",
+    "暂未有同事",
+)
+
+_NON_RECORD_HINTS: tuple[str, ...] = (
+    "牛人分析器",
+    "沟通boss",
+    "求职意愿",
+    "偏好地点",
+    "偏好工作地点",
+    "查看你和同事",
+    "查看全部",
+    "暂未沟通",
+    "未沟通过",
+)
+
+_RECORD_ACTION_RE = re.compile(
+    r"(?:向\s*(?:Ta|ta|TA|他|她)\s*发起沟通|发起沟通|已向\s*(?:Ta|ta|TA|他|她)\s*打招呼|联系了\s*(?:Ta|ta|TA|他|她)|与\s*(?:Ta|ta|TA|他|她)\s*沟通)",
+    re.I,
+)
+
+_OCR_CJK_GAP_RE = re.compile(r"(?<=[\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])")
+_OCR_CJK_NUM_GAP_RE = re.compile(r"(?<=[\u4e00-\u9fff])[ \t]+(?=\d)|(?<=\d)[ \t]+(?=[\u4e00-\u9fff])")
+_OCR_SPACED_YEAR_RE = re.compile(r"(?<!\d)(\d)[ \t]+(\d)[ \t]+(\d)[ \t]+(\d)(?=[ \t]*[-/.年])")
+_OCR_SPACED_TIME_RE = re.compile(
+    r"(?<!\d)(\d)[ \t]*(\d)?[ \t]*:[ \t]*(\d)[ \t]*(\d)(?:[ \t]*:[ \t]*(\d)[ \t]*(\d))?(?!\d)"
+)
+_OCR_SPACED_2DIG_RE = re.compile(r"(?<=[-/.年月])[ \t]*(\d)[ \t]+(\d)(?!\d)")
+_OCR_PUNCT_GAP_RE = re.compile(r"(?<=\d)[ \t]+([-/.])|([-/.])[ \t]+(?=\d)")
+_OCR_REL_2DIG_RE = re.compile(r"(?<!\d)(\d)[ \t]+(\d)(?=(?:分钟|小时|天|周|个月|月)前)")
+
+_FLEX_EXACT_DT_RE = re.compile(
+    r"(?<!\d)(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?[ T]+(\d{1,2}):(\d{2})(?::(\d{2}))?(?!\d)"
+)
+_FLEX_DAY_WORD_RE = re.compile(
+    r"(今天|昨天|前天)(?:\s*(\d{1,2}):(\d{2})(?::(\d{2}))?)?"
+)
+_FLEX_RELATIVE_RE = re.compile(
+    r"刚刚|(?<!\d)(\d{1,4})\s*(分钟|小时|天|周|个月|月)前"
+)
+_FLEX_DATE_ONLY_RE = re.compile(
+    r"(?<!\d)(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)"
+)
+_FLEX_CN_MD_RE = re.compile(
+    r"(?<!\d)(\d{1,2})月(\d{1,2})日?(?:\s*(\d{1,2}):(\d{2})(?::(\d{2}))?)?(?!\d)"
+)
+_FLEX_NUM_MD_RE = re.compile(
+    r"(?<!\d)(?<!\d[-/.])(\d{1,2})[-/.](\d{1,2})(?![-/.]\d)(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?(?![\dkKwW万千百十岁年%％元薪天人])"
+)
+
+
+def normalize_time_text(raw: str) -> str:
+    """Collapse spurious WinRT OCR spacing in Chinese/numeric coworker timestamps without merging date+time."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    s = _OCR_CJK_GAP_RE.sub("", s)
+    s = _OCR_CJK_NUM_GAP_RE.sub("", s)
+    s = _OCR_SPACED_YEAR_RE.sub(r"\1\2\3\4", s)
+
+    def _join_time(m: re.Match[str]) -> str:
+        hh = m.group(1) + (m.group(2) or "")
+        mm = m.group(3) + m.group(4)
+        if m.group(5) and m.group(6):
+            return f"{hh}:{mm}:{m.group(5)}{m.group(6)}"
+        return f"{hh}:{mm}"
+
+    s = _OCR_SPACED_TIME_RE.sub(_join_time, s)
+    s = _OCR_PUNCT_GAP_RE.sub(lambda m: m.group(1) or m.group(2) or "", s)
+    s = _OCR_SPACED_2DIG_RE.sub(r"\1\2", s)
+    s = re.sub(r"(?<!\d)(\d)[ \t]+(\d)(?=[月日])", r"\1\2", s)
+    s = _OCR_REL_2DIG_RE.sub(r"\1\2", s)
+    s = _OCR_CJK_NUM_GAP_RE.sub("", s)
+    return s
+
+
+def format_cn_timestamp(dt_val: datetime) -> str:
+    """Format a timezone-aware datetime as ISO-8601 +08:00 accepted by ``parse_greeting_time``."""
+    cn_dt = dt_val.astimezone(CN_TZ)
+    s = cn_dt.strftime("%Y-%m-%d %H:%M:%S%z")
+    return s[:-2] + ":" + s[-2:] if len(s) >= 5 else s
+
+
+def is_coworker_empty_text(raw: str) -> bool:
+    """Return True when text explicitly states there are no coworker contact records."""
+    norm = normalize_time_text(raw).lower()
+    if not norm:
+        return False
+    return any(phrase.lower() in norm for phrase in COWORKER_EMPTY_PHRASES)
+
+
+def is_coworker_chrome_or_non_record(raw: str) -> bool:
+    """Return True for tab labels, intro headers, or non-coworker sidebar widgets."""
+    norm = normalize_time_text(raw).strip()
+    if not norm:
+        return True
+    if norm in COWORKER_TAB_TITLES:
+        return True
+    low = norm.lower()
+    if any(hint in low for hint in _NON_RECORD_HINTS):
+        return True
+    if ("同事" in norm or "我的" in norm) and "沟通进度" in norm and not _RECORD_ACTION_RE.search(norm):
+        return True
+    return False
+
+
+def is_coworker_record_marker(raw: str) -> bool:
+    """Return True only when text represents an actual coworker contact event (not tab title/tips/analyzer)."""
+    norm = normalize_time_text(raw).strip()
+    if not norm or is_coworker_empty_text(norm) or is_coworker_chrome_or_non_record(norm):
+        return False
+    return bool(_RECORD_ACTION_RE.search(norm))
+
+
+def has_coworker_timestamp_candidate(raw: str) -> bool:
+    """Quick predicate used by UIA sidebar extractor so standalone timestamp nodes are never dropped."""
+    norm = normalize_time_text(raw)
+    if not norm:
+        return False
+    return bool(
+        _FLEX_EXACT_DT_RE.search(norm)
+        or _FLEX_DAY_WORD_RE.search(norm)
+        or _FLEX_RELATIVE_RE.search(norm)
+        or _FLEX_DATE_ONLY_RE.search(norm)
+        or _FLEX_CN_MD_RE.search(norm)
+        or _FLEX_NUM_MD_RE.search(norm)
+    )
+
+
+def extract_greeting_timestamps(raw: str, *, reference_time: datetime) -> list[datetime]:
+    """Extract all valid BOSS coworker timestamps from normalized/mixed/OCR text.
+
+    Supports ``YYYY-MM-DD HH:MM(:SS)``, ``YYYY.MM.DD``, ``YYYY/MM/DD``, ``YYYY年MM月DD日``,
+    ``今天/昨天/前天 [HH:MM]``, ``刚刚``, ``X分钟前/X小时前/X天前/X周前/X个月前``,
+    ``MM-DD [HH:MM]``, ``MM月DD日 [HH:MM]``, and WinRT OCR spaced variants.
+    """
+    if reference_time.tzinfo is None:
+        raise ValueError("reference_time must include timezone")
+    norm = normalize_time_text(raw)
+    if not norm or is_coworker_chrome_or_non_record(norm):
+        return []
+
+    now_cn = reference_time.astimezone(CN_TZ)
+    results: list[datetime] = []
+    remaining = norm
+
+    def _consume(pattern: re.Pattern[str], handler) -> None:
+        nonlocal remaining
+
+        def _repl(match: re.Match[str]) -> str:
+            parsed = handler(match)
+            if parsed is not None:
+                results.append(parsed)
+                return " "
+            return match.group(0)
+
+        remaining = pattern.sub(_repl, remaining)
+
+    def _handle_exact_dt(m: re.Match[str]) -> datetime | None:
+        try:
+            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            hh, mm, ss = int(m.group(4)), int(m.group(5)), int(m.group(6) or 0)
+            return datetime(y, mo, d, hh, mm, ss, tzinfo=CN_TZ)
+        except ValueError:
+            return None
+
+    def _handle_day_word(m: re.Match[str]) -> datetime | None:
+        offset = {"今天": 0, "昨天": 1, "前天": 2}[m.group(1)]
+        base_day = (now_cn - timedelta(days=offset)).replace(hour=0, minute=0, second=0, microsecond=0)
+        if m.group(2) and m.group(3):
+            try:
+                return base_day.replace(
+                    hour=int(m.group(2)),
+                    minute=int(m.group(3)),
+                    second=int(m.group(4) or 0),
+                )
+            except ValueError:
+                return min(now_cn, base_day.replace(hour=23, minute=59, second=59))
+        return min(now_cn, base_day.replace(hour=23, minute=59, second=59))
+
+    def _handle_relative(m: re.Match[str]) -> datetime | None:
+        if m.group(0) == "刚刚":
+            return now_cn
+        qty = int(m.group(1))
+        unit = m.group(2)
+        if unit == "分钟":
+            delta = timedelta(minutes=qty)
+        elif unit == "小时":
+            delta = timedelta(hours=qty)
+        elif unit == "天":
+            delta = timedelta(days=qty)
+        elif unit == "周":
+            delta = timedelta(days=qty * 7)
+        else:
+            # 个月 / 月: conservatively use 30 days per month (1个月前 > 7天)
+            delta = timedelta(days=qty * 30)
+        return (reference_time - delta).astimezone(CN_TZ)
+
+    def _handle_date_only(m: re.Match[str]) -> datetime | None:
+        try:
+            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if not (2000 <= y <= 2100):
+                return None
+            return min(now_cn, datetime(y, mo, d, 23, 59, 59, tzinfo=CN_TZ))
+        except ValueError:
+            return None
+
+    def _handle_month_day(m: re.Match[str]) -> datetime | None:
+        try:
+            mo, d = int(m.group(1)), int(m.group(2))
+            if not (1 <= mo <= 12 and 1 <= d <= 31):
+                return None
+            hh = int(m.group(3)) if m.group(3) else 23
+            mm = int(m.group(4)) if m.group(4) else 59
+            ss = int(m.group(5)) if m.group(5) else (0 if m.group(3) else 59)
+            y = now_cn.year
+            cand = datetime(y, mo, d, hh, mm, ss, tzinfo=CN_TZ)
+            if cand > now_cn + timedelta(days=1):
+                cand = datetime(y - 1, mo, d, hh, mm, ss, tzinfo=CN_TZ)
+            return min(now_cn, cand)
+        except ValueError:
+            return None
+
+    _consume(_FLEX_EXACT_DT_RE, _handle_exact_dt)
+    _consume(_FLEX_DAY_WORD_RE, _handle_day_word)
+    _consume(_FLEX_RELATIVE_RE, _handle_relative)
+    _consume(_FLEX_DATE_ONLY_RE, _handle_date_only)
+    _consume(_FLEX_CN_MD_RE, _handle_month_day)
+    _consume(_FLEX_NUM_MD_RE, _handle_month_day)
+    return results
+
 
 def parse_greeting_time(value: str) -> datetime:
     value = value.strip()

@@ -312,9 +312,16 @@ COWORKER_TAB_NAMES: tuple[str, ...] = (
 )
 COWORKER_EMPTY_HINTS: tuple[str, ...] = (
     "暂无同事沟通记录",
+    "暂无同事沟通进度",
     "暂无沟通记录",
+    "暂无沟通进度",
     "暂无记录",
+    "暂无数据",
     "还没有同事",
+    "暂无与Ta沟通",
+    "没有同事沟通",
+    "无同事沟通",
+    "未找到同事",
 )
 
 # Gate 0.5 + Gate 0.6 verified post-login semantic selector registry (zero CurrentClassName dependency)
@@ -753,6 +760,9 @@ class ResumeOverlay:
     coworker_tab_name: str = ""
     coworker_texts: list[str] = field(default_factory=list)
     sidebar_texts: list[str] = field(default_factory=list)
+    coworker_records_raw: list[list[str]] = field(default_factory=list)
+    coworker_list_scrollable: bool = False
+    coworker_offscreen_records: bool = False
 
     def capture_bounds(self) -> dict[str, int]:
         """Return preferred screen bounds for PrintWindow cropping (AutomationId='resume' first)."""
@@ -777,6 +787,7 @@ class ResumeOverlay:
             "has_coworker_tab": self.coworker_tab is not None,
             "coworker_tab_name": self.coworker_tab_name,
             "coworker_text_count": len(self.coworker_texts),
+            "coworker_record_group_count": len(self.coworker_records_raw),
         }
 
 
@@ -1611,8 +1622,14 @@ def extract_resume_overlay(
     prev_geom_candidate = None
     coworker_tab = None
     coworker_tab_name = ""
+    coworker_tab_bounds: dict[str, int] = {}
     coworker_texts: list[str] = []
     sidebar_texts: list[str] = []
+    sidebar_entries: list[tuple[dict[str, int], str]] = []
+    sidebar_lists: list[tuple[dict[str, int], Any]] = []
+    coworker_records_raw: list[list[str]] = []
+    coworker_list_scrollable = False
+    coworker_offscreen_records = False
 
     def _is_within_dialog(b: dict[str, int]) -> bool:
         return b["width"] > 0 and b["height"] > 0
@@ -1648,19 +1665,22 @@ def extract_resume_overlay(
             elif name == "上一位" and prev_btn is None:
                 prev_btn = desc
 
+        # Track right-sidebar List containers for structured coworker record extraction
+        if ct == CT_LIST and not off and _is_within_dialog(b):
+            rel_x = (b["x"] - dx) / dw
+            if rel_x >= 0.55:
+                sidebar_lists.append((b, desc))
+
         # Coworker tab / sidebar texts (strictly excluding destructive button labels)
         if name and ct in (CT_TAB_ITEM, CT_TEXT, CT_BUTTON, CT_LIST_ITEM, CT_GROUP):
             if name in coworker_tab_set and coworker_tab is None:
                 coworker_tab = desc
                 coworker_tab_name = name
+                coworker_tab_bounds = dict(b)
             rel_x = (b["x"] - dx) / dw if _is_within_dialog(b) else 0.0
             if rel_x >= 0.58 and not off and ct == CT_TEXT and name not in FORBIDDEN_DESTRUCTIVE_NAMES:
                 sidebar_texts.append(name)
-                if any(
-                    k in name
-                    for k in ("同事", "沟通", "向Ta发起沟通", "向 Ta 发起沟通", "暂无", "天前", "小时前", "昨天", "今天")
-                ):
-                    coworker_texts.append(name)
+                sidebar_entries.append((b, name))
 
         # Gate 0.6 unnamed RawView Group relative-geometry detection for close / next / prev
         if ct == CT_GROUP and not off and not name and _is_within_dialog(b):
@@ -1678,6 +1698,94 @@ def extract_resume_overlay(
                 elif 24 <= bw <= 96 and 24 <= bh <= 96 and rel_x <= 0.08 and 0.35 <= rel_y <= 0.65:
                     if prev_geom_candidate is None:
                         prev_geom_candidate = desc
+
+    # Structured coworker record extraction from right-sidebar List -> ListItem groups
+    # Preserves pairing between "向Ta发起沟通" text and its sibling timestamp Text node (e.g. "2026-12-10 10:58").
+    tab_has_bounds = (
+        coworker_tab is not None
+        and int(coworker_tab_bounds.get("height", 0)) > 0
+        and int(coworker_tab_bounds.get("y", 0)) > 0
+    )
+    tab_top_y = int(coworker_tab_bounds.get("y", 0)) if tab_has_bounds else 0
+
+    for list_bounds, list_elem in sidebar_lists:
+        if tab_has_bounds and list_bounds["y"] < tab_top_y - 16:
+            continue
+        # Check ScrollPattern (10004) without failing if unsupported
+        try:
+            sp = list_elem.GetCurrentPattern(10004)
+            if sp is not None and bool(getattr(sp, "CurrentVerticallyScrollable", False)):
+                view_size = float(getattr(sp, "CurrentVerticalViewSize", 0.0) or 0.0)
+                if view_size <= 0.0 or view_size < 99.0:
+                    coworker_list_scrollable = True
+        except Exception:
+            pass
+        for child in iter_raw_descendants(list_elem, walker=walker, max_nodes=120):
+            if _element_control_type(child) != CT_LIST_ITEM:
+                continue
+            item_off = _element_is_offscreen(child)
+            item_lines: list[str] = []
+            own_name = _element_name(child).strip()
+            if own_name and own_name not in FORBIDDEN_DESTRUCTIVE_NAMES:
+                item_lines.append(own_name)
+            for sub in iter_raw_descendants(child, walker=walker, max_nodes=30):
+                if _element_control_type(sub) == CT_TEXT:
+                    sub_name = _element_name(sub).strip()
+                    if not sub_name or sub_name in FORBIDDEN_DESTRUCTIVE_NAMES:
+                        continue
+                    if _element_is_offscreen(sub) or item_off:
+                        if any(m in sub_name for m in ("向Ta发起沟通", "向 Ta 发起沟通", "发起沟通")):
+                            coworker_offscreen_records = True
+                        continue
+                    if sub_name not in item_lines:
+                        item_lines.append(sub_name)
+            if item_off:
+                if any(m in own_name for m in ("向Ta发起沟通", "向 Ta 发起沟通", "发起沟通")):
+                    coworker_offscreen_records = True
+                continue
+            if item_lines:
+                coworker_records_raw.append(item_lines)
+
+    # Build coworker_texts: include ALL texts in the coworker panel (including standalone timestamp nodes!)
+    _cw_chrome_skip = frozenset({"收藏", "转发", "举报", "不合适", "打招呼", "继续沟通", "继续打招呼", "立即沟通"})
+    _cw_kw_hints = (
+        "同事",
+        "沟通",
+        "向Ta发起沟通",
+        "向 Ta 发起沟通",
+        "暂无",
+        "天前",
+        "小时前",
+        "分钟前",
+        "周前",
+        "个月前",
+        "刚刚",
+        "昨天",
+        "今天",
+        "前天",
+    )
+    _cw_ts_re = re.compile(
+        r"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}|\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}:\d{2}"
+    )
+
+    def _append_cw_text(val: str) -> None:
+        if val and val not in coworker_texts:
+            coworker_texts.append(val)
+
+    for grp in coworker_records_raw:
+        for line in grp:
+            _append_cw_text(line)
+
+    for b, name in sidebar_entries:
+        if name in _cw_chrome_skip:
+            continue
+        if tab_has_bounds:
+            # Scope strictly to coworker panel at/below the coworker tab header
+            if b["y"] >= tab_top_y - 4:
+                _append_cw_text(name)
+        else:
+            if any(k in name for k in _cw_kw_hints) or _cw_ts_re.search(name):
+                _append_cw_text(name)
 
     # If resume_doc_element was passed separately and canvas wasn't inside dialog walk, search it directly
     if resume_canvas is None and _is_live_element(found_resume_doc):
@@ -1722,6 +1830,9 @@ def extract_resume_overlay(
         coworker_tab_name=coworker_tab_name,
         coworker_texts=coworker_texts,
         sidebar_texts=sidebar_texts,
+        coworker_records_raw=coworker_records_raw,
+        coworker_list_scrollable=coworker_list_scrollable,
+        coworker_offscreen_records=coworker_offscreen_records,
     )
 
 

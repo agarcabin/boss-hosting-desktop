@@ -208,6 +208,32 @@ def format_sanitized_logs(entries: list[dict[str, Any]], *, max_entries: int = 6
     return sanitize_text(joined, max_length=max_chars)
 
 
+def format_sanitized_log_lines(
+    entries: list[dict[str, Any]],
+    *,
+    max_entries: int = 500,
+    max_chars: int = 200000,
+) -> tuple[str, int]:
+    """Format full Sidecar log entries as strictly sanitized ``[时间] [模块] 内容`` lines for copy/export."""
+    lines: list[str] = []
+    for entry in (entries or [])[-max(1, int(max_entries)) :]:
+        if not isinstance(entry, dict):
+            continue
+        ts = str(entry.get("timestamp") or "").strip()
+        if not ts and isinstance(entry.get("at"), (int, float)):
+            ts = time.strftime("%H:%M:%S", time.localtime(float(entry["at"])))
+        stage = sanitize_text(entry.get("stage") or entry.get("component") or "sidecar", max_length=64)
+        lvl = str(entry.get("level") or "info").strip().lower()
+        msg = sanitize_text(entry.get("message") or "", max_length=1000).replace("\r\n", " ").replace("\n", " ")
+        prefix = f"[{ts or '--:--:--'}] [{stage}]"
+        if lvl in ("warn", "warning", "error", "critical"):
+            lines.append(f"{prefix} [{lvl.upper()}] {msg}")
+        else:
+            lines.append(f"{prefix} {msg}")
+    joined = "\n".join(lines)
+    return sanitize_text(joined, max_length=max_chars), len(lines)
+
+
 def infer_stage_from_rpc_method(method: str) -> str:
     m = str(method or "").strip().lower()
     if m.startswith("platform.login") or m.startswith("platform.register") or m.startswith("platform.auto_login"):

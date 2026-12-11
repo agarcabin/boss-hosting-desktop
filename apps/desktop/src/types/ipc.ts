@@ -317,6 +317,11 @@ export interface GreetingRecordsResult {
     unknown: number;
   };
   filter: string;
+  scope?: 'recent' | 'today' | 'all';
+  effective_scope?: string;
+  scope_label?: string;
+  latest_run_id?: string | null;
+  total_history?: number;
 }
 
 export interface SentReplyRecordItem {
@@ -477,6 +482,23 @@ export interface DiagnosticsExportResult {
   ok: boolean;
   output_path: string;
   redacted_items: number;
+}
+
+export interface LogsCopyTextResult {
+  ok: boolean;
+  text: string;
+  count: number;
+  sanitized: boolean;
+}
+
+export interface LogsExportResult {
+  ok: boolean;
+  path: string;
+  output_path: string;
+  filename: string;
+  line_count: number;
+  bytes: number;
+  sanitized: boolean;
 }
 
 export type PlatformRole =

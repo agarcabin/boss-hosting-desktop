@@ -20,12 +20,14 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import contextlib
+from datetime import datetime, timedelta, timezone
 import inspect
 import io
 import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -241,6 +243,8 @@ class SidecarServer:
             "reply.takeovers.list": self._rpc_reply_takeovers_list,
             "reply.records.list": self._rpc_reply_records_list,
             "logs.recent": self._rpc_logs_recent,
+            "logs.copy_text": self._rpc_logs_copy_text,
+            "logs.export": self._rpc_logs_export,
             "diagnostics.export": self._rpc_diagnostics_export,
             "platform.status": self._rpc_platform_status,
             "platform.login": self._rpc_platform_login,
@@ -3250,23 +3254,88 @@ class SidecarServer:
         except Exception:
             return []
 
+    @staticmethod
+    def _timestamp_to_cn_date(raw: str) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            cn_tz = timezone(timedelta(hours=8))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=cn_tz)
+            return dt.astimezone(cn_tz).strftime("%Y-%m-%d")
+        except ValueError:
+            return text[:10] if len(text) >= 10 and text[4] == "-" and text[7] == "-" else ""
+
     def _rpc_run_greeting_records(self, params: dict[str, Any]) -> dict[str, Any]:
         run_id = str(params.get("run_id") or "").strip() or None
         decision = str(params.get("decision") or "all").strip().lower()
-        limit = int(params.get("limit") or 100)
+        scope = str(params.get("scope") or "all").strip().lower()
+        if scope not in ("all", "recent", "today"):
+            scope = "all"
+        limit = max(1, min(300, int(params.get("limit") or 100)))
         with contextlib.closing(self._open_ledger()) as db:
-            items = self._query_greeting_records(db, run_id=run_id, decision=decision, limit=limit)
-            all_items = items if decision in ("", "all") else self._query_greeting_records(db, run_id=run_id, decision="all", limit=300)
-        counts = {"all": len(all_items), "sent": 0, "skipped": 0, "review": 0, "unknown": 0}
-        for it in all_items:
+            all_unscoped = self._query_greeting_records(db, run_id=run_id, decision="all", limit=300)
+
+        latest_run_id: str | None = None
+        active_run_id = str(getattr(self, "_active_run_id", "") or "").strip() or None
+        if active_run_id:
+            latest_run_id = active_run_id
+        elif all_unscoped:
+            latest_run_id = str(all_unscoped[0].get("run_id") or "").strip() or None
+
+        today_cn = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+        effective_scope = scope
+        scope_label = "全部历史"
+
+        if run_id:
+            scoped_all = all_unscoped
+            effective_scope = "run"
+            scope_label = "指定运行"
+        elif scope in ("recent", "today"):
+            today_items = [
+                it
+                for it in all_unscoped
+                if (active_run_id and it.get("run_id") == active_run_id)
+                or self._timestamp_to_cn_date(str(it.get("timestamp") or "")) == today_cn
+            ]
+            if today_items or scope == "today":
+                scoped_all = today_items
+                effective_scope = "today"
+                scope_label = "本次/今日"
+            elif latest_run_id:
+                scoped_all = [it for it in all_unscoped if it.get("run_id") == latest_run_id]
+                effective_scope = "latest_run"
+                scope_label = "最近一次运行"
+            else:
+                scoped_all = []
+                effective_scope = "today"
+                scope_label = "本次/今日"
+        else:
+            scoped_all = all_unscoped
+
+        counts = {"all": len(scoped_all), "sent": 0, "skipped": 0, "review": 0, "unknown": 0}
+        for it in scoped_all:
             d = str(it.get("decision") or "")
             if d in counts:
                 counts[d] += 1
+
+        if decision in ("", "all"):
+            filtered = scoped_all[:limit]
+        else:
+            filtered = [it for it in scoped_all if str(it.get("decision") or "") == decision][:limit]
+
         return {
             "ok": True,
-            "items": items,
+            "items": filtered,
             "counts": counts,
             "filter": decision,
+            "scope": scope,
+            "effective_scope": effective_scope,
+            "scope_label": scope_label,
+            "latest_run_id": latest_run_id,
+            "total_history": len(all_unscoped),
         }
 
     def _rpc_reply_records_list(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -3510,6 +3579,81 @@ class SidecarServer:
         if level_filter:
             items = [e for e in items if e.get("level") == level_filter]
         return {"items": items[-limit:], "total": len(items)}
+
+    def _rpc_logs_copy_text(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Return strictly sanitized full running logs formatted as ``[时间] [模块] 内容`` for clipboard copy."""
+        limit = max(1, min(int(params.get("limit") or 500), 1000))
+        with self._lock:
+            items = list(self._logs)
+        text, count = error_reporter_mod.format_sanitized_log_lines(items, max_entries=limit)
+        return {
+            "ok": True,
+            "text": text,
+            "count": count,
+            "sanitized": True,
+        }
+
+    def _default_log_export_dir(self, *, prefer_desktop: bool = True) -> Path:
+        if prefer_desktop:
+            desktop = Path.home() / "Desktop"
+            if desktop.is_dir():
+                try:
+                    probe = desktop / f".boss-log-probe-{os.getpid()}.tmp"
+                    probe.write_text("", encoding="utf-8")
+                    probe.unlink(missing_ok=True)
+                    return desktop
+                except OSError:
+                    pass
+        logs_dir = state_paths.logs_dir()
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        return logs_dir
+
+    def _rpc_logs_export(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Export strictly sanitized running logs as a UTF-8 ``.log`` file (Desktop preferred, fallback logs dir)."""
+        limit = max(1, min(int(params.get("limit") or 500), 1000))
+        prefer_desktop = bool(params.get("prefer_desktop", True))
+        dest_raw = params.get("output_path")
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+        if dest_raw:
+            dest = Path(str(dest_raw)).expanduser().resolve()
+        else:
+            dest = self._default_log_export_dir(prefer_desktop=prefer_desktop) / f"boss-hosting-log-{stamp}.log"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+
+        with self._lock:
+            items = list(self._logs)
+        body, count = error_reporter_mod.format_sanitized_log_lines(items, max_entries=limit)
+        ver_info = _load_version()
+        header = (
+            f"# Boss Hosting Desktop 运行日志（已严格脱敏）\n"
+            f"# 版本: v{ver_info['version']} ({ver_info['channel']}) | 导出时间: {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime())} | 共 {count} 条\n"
+        )
+        content = header + (body + "\n" if body else "# 暂无运行日志\n")
+
+        fd, tmp_name = tempfile.mkstemp(prefix=".bosslog-", suffix=".tmp", dir=dest.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, dest)
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+
+        self.log("info", "logs", f"exported_log file={dest.name} lines={count}")
+        return {
+            "ok": True,
+            "path": str(dest),
+            "output_path": str(dest),
+            "filename": dest.name,
+            "line_count": count,
+            "bytes": len(content.encode("utf-8")),
+            "sanitized": True,
+        }
 
     def _rpc_diagnostics_export(self, params: dict[str, Any]) -> dict[str, Any]:
         """Export a strictly sanitized diagnostics ZIP (zero secrets, zero .dpapi/.sqlite3, zero PII)."""

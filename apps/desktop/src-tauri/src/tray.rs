@@ -265,9 +265,8 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
-        builder = builder.icon(icon);
-    }
+    let tray_icon = tauri::include_image!("icons/32x32.png");
+    builder = builder.icon(tray_icon);
 
     let _tray = builder.build(app)?;
     Ok(())

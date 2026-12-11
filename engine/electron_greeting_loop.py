@@ -70,17 +70,6 @@ GREETED_CONFIRM_NAMES = frozenset({"继续沟通", "继续打招呼", "立即沟
 SUCCESS_RECEIPT_HINTS = ("打招呼成功", "已打招呼", "已发送招呼", "已发送")
 COWORKER_MORE_HINTS = ("加载更多", "查看更多", "展开更多")
 
-_EXACT_DATE_RE = re.compile(
-    r"(?<!\d)(\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}(?::\d{2})?)?|(?:今天|昨天)(?:\s*\d{1,2}:\d{2})?)(?!\d)"
-)
-_EXACT_DATE_RE = re.compile(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T]\d{1,2}:\d{2}(?::\d{2})?")
-_DATE_ONLY_RE = re.compile(r"(?<!\d)(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)")
-_MONTH_DAY_RE = re.compile(
-    r"(?<!\d)(\d{1,2})[-/月](\d{1,2})日?(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?(?!\d)"
-)
-_DAY_WORD_RE = re.compile(r"(今天|昨天|前天)(?:\s*(\d{1,2}):(\d{2})(?::(\d{2}))?)?")
-_RELATIVE_TIME_RE = re.compile(r"(\d{1,4})\s*(天|小时|分钟)前|刚刚")
-
 
 def format_decision_reason_zh(reason: str, status: str = "") -> str:
     """Translate internal greeting loop reason codes into clear Chinese explanations for UI logs."""
@@ -412,15 +401,34 @@ def parse_coworker_observation_from_overlay(
     now_utc: datetime,
     strict_require_tab: bool = False,
 ) -> dict[str, Any]:
-    """Build a directed coworker-progress observation from Gate 0.6 ``ResumeOverlay`` without fabricating empty."""
+    """Build a directed coworker-progress observation from Gate 0.6 ``ResumeOverlay`` without fabricating empty.
+
+    Handles both:
+    - Structured ``overlay.coworker_records_raw`` (each ``ListItem`` groups its description text
+      such as ``向Ta发起沟通`` together with its sibling timestamp node ``2026-12-10 10:58``), and
+    - Flat ``overlay.coworker_texts`` / ``overlay.sidebar_texts`` (pairing adjacent record-marker
+      and standalone timestamp lines so sibling nodes never trigger false ``coworker_time_unreadable``).
+    """
     observed_iso = now_utc.isoformat()
+    raw_groups = [
+        [str(line or "").strip() for line in grp if str(line or "").strip()]
+        for grp in (getattr(overlay, "coworker_records_raw", None) or [])
+        if isinstance(grp, (list, tuple))
+    ]
+    raw_groups = [grp for grp in raw_groups if grp]
     texts = [str(t or "").strip() for t in (overlay.coworker_texts or []) if str(t or "").strip()]
     sidebar_texts = [str(t or "").strip() for t in (overlay.sidebar_texts or []) if str(t or "").strip()]
-    all_texts = texts or sidebar_texts
+    all_texts = list(texts)
+    for grp in raw_groups:
+        for line in grp:
+            if line not in all_texts:
+                all_texts.append(line)
+    if not all_texts:
+        all_texts = list(sidebar_texts)
 
-    # Explicit empty markers inside coworker section
-    for txt in texts:
-        if any(hint in txt for hint in be.COWORKER_EMPTY_HINTS):
+    # Check explicit empty markers inside coworker section first
+    for txt in all_texts:
+        if coworker_progress.is_coworker_empty_text(txt) or any(hint in txt for hint in be.COWORKER_EMPTY_HINTS):
             return {
                 "state": "empty",
                 "first_greeting_at": "",
@@ -431,106 +439,108 @@ def parse_coworker_observation_from_overlay(
                 "observed_at": observed_iso,
             }
 
-    # Parse timestamps from coworker text lines
     parsed_records: list[dict[str, str]] = []
     unreadable_record_found = False
-    has_load_more = any(any(m in txt for m in COWORKER_MORE_HINTS) for txt in all_texts)
-    now_cn = now_utc.astimezone(coworker_progress.CN_TZ)
+    has_load_more = any(any(m in txt for m in COWORKER_MORE_HINTS) for txt in (all_texts + sidebar_texts))
+    has_hidden_records = bool(
+        getattr(overlay, "coworker_list_scrollable", False)
+        or getattr(overlay, "coworker_offscreen_records", False)
+    )
 
-    def _fmt_cn_stamp(dt_val: datetime) -> str:
-        s = dt_val.strftime("%Y-%m-%d %H:%M:%S%z")
-        return s[:-2] + ":" + s[-2:] if len(s) >= 5 else s
-
-    for txt in texts:
-        exact_matches = _EXACT_DATE_RE.findall(txt)
-        if exact_matches:
-            for m in exact_matches:
-                norm = m.strip().replace("/", "-")
-                parts = re.split(r"[- T:]", norm)
-                if len(parts) >= 5:
-                    y, mo, d, hh, mm = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
-                    ss = int(parts[5]) if len(parts) >= 6 else 0
-                    try:
-                        stamp = datetime(y, mo, d, hh, mm, ss, tzinfo=coworker_progress.CN_TZ)
-                        parsed_records.append({"greeting_at": _fmt_cn_stamp(stamp), "evidence": "UIA:同事沟通时间记录"})
-                    except ValueError:
-                        unreadable_record_found = True
-            continue
-
-        day_word = _DAY_WORD_RE.search(txt)
-        if day_word:
-            offset_days = {"今天": 0, "昨天": 1, "前天": 2}[day_word.group(1)]
-            base_day = (now_cn - timedelta(days=offset_days)).replace(hour=0, minute=0, second=0, microsecond=0)
-            if day_word.group(2) and day_word.group(3):
-                try:
-                    stamp = base_day.replace(
-                        hour=int(day_word.group(2)),
-                        minute=int(day_word.group(3)),
-                        second=int(day_word.group(4) or 0),
+    if raw_groups:
+        # Tier 1: Structured ListItem groups (real BOSS Electron layout: description + sibling timestamp)
+        for grp in raw_groups:
+            joined = " ".join(grp)
+            stamps = coworker_progress.extract_greeting_timestamps(joined, reference_time=now_utc)
+            if stamps:
+                for st in stamps:
+                    parsed_records.append(
+                        {
+                            "greeting_at": coworker_progress.format_cn_timestamp(st),
+                            "evidence": "UIA:同事沟通列表项时间记录",
+                        }
                     )
-                except ValueError:
-                    stamp = min(now_cn, base_day.replace(hour=23, minute=59, second=59))
-            else:
-                # Conservative latest moment of that day (clamped to now_cn) so recent contacts are never missed
-                stamp = min(now_cn, base_day.replace(hour=23, minute=59, second=59))
-            parsed_records.append({"greeting_at": _fmt_cn_stamp(stamp), "evidence": "UIA:同事相对日期记录"})
-            continue
-
-        rel_match = _RELATIVE_TIME_RE.search(txt)
-        if rel_match:
-            if rel_match.group(0) == "刚刚":
-                stamp = now_cn
-            else:
-                qty = int(rel_match.group(1))
-                unit = rel_match.group(2)
-                delta = (
-                    timedelta(days=qty)
-                    if unit == "天"
-                    else timedelta(hours=qty)
-                    if unit == "小时"
-                    else timedelta(minutes=qty)
-                )
-                stamp = (now_utc - delta).astimezone(coworker_progress.CN_TZ)
-            parsed_records.append(
-                {
-                    "greeting_at": _fmt_cn_stamp(stamp),
-                    "evidence": "UIA:同事相对沟通时间",
-                }
+            elif any(coworker_progress.is_coworker_record_marker(line) for line in grp):
+                unreadable_record_found = True
+    else:
+        # Tier 2: Flat text lines — filter out pure tab headers/chrome/non-record widgets,
+        # and pair adjacent record-marker + standalone-timestamp lines (sibling UIA nodes).
+        candidate_lines: list[str] = [
+            txt for txt in texts if not coworker_progress.is_coworker_chrome_or_non_record(txt)
+        ]
+        # If texts had record markers without timestamps (legacy/partial extractor), check sidebar_texts
+        # for standalone timestamp lines that may have been omitted from coworker_texts.
+        if (
+            candidate_lines
+            and any(coworker_progress.is_coworker_record_marker(ln) for ln in candidate_lines)
+            and not any(
+                coworker_progress.extract_greeting_timestamps(ln, reference_time=now_utc)
+                for ln in candidate_lines
             )
-            continue
+            and sidebar_texts
+        ):
+            candidate_lines = [
+                txt for txt in sidebar_texts if not coworker_progress.is_coworker_chrome_or_non_record(txt)
+            ]
 
-        date_only = _DATE_ONLY_RE.search(txt)
-        if date_only:
-            try:
-                y, mo, d = int(date_only.group(1)), int(date_only.group(2)), int(date_only.group(3))
-                stamp = min(now_cn, datetime(y, mo, d, 23, 59, 59, tzinfo=coworker_progress.CN_TZ))
-                parsed_records.append({"greeting_at": _fmt_cn_stamp(stamp), "evidence": "UIA:同事沟通日期记录"})
+        n = len(candidate_lines)
+        consumed: set[int] = set()
+        line_stamps: list[list[datetime]] = [
+            coworker_progress.extract_greeting_timestamps(ln, reference_time=now_utc)
+            for ln in candidate_lines
+        ]
+        line_is_marker: list[bool] = [
+            coworker_progress.is_coworker_record_marker(ln) for ln in candidate_lines
+        ]
+
+        for idx in range(n):
+            if idx in consumed:
                 continue
-            except ValueError:
-                pass
-
-        md_match = _MONTH_DAY_RE.search(txt)
-        if md_match:
-            try:
-                mo, d = int(md_match.group(1)), int(md_match.group(2))
-                hh = int(md_match.group(3)) if md_match.group(3) else 23
-                mm = int(md_match.group(4)) if md_match.group(4) else 59
-                ss = int(md_match.group(5)) if md_match.group(5) else (0 if md_match.group(3) else 59)
-                y = now_cn.year
-                cand_dt = datetime(y, mo, d, hh, mm, ss, tzinfo=coworker_progress.CN_TZ)
-                if cand_dt > now_cn + timedelta(days=1):
-                    cand_dt = datetime(y - 1, mo, d, hh, mm, ss, tzinfo=coworker_progress.CN_TZ)
-                stamp = min(now_cn, cand_dt)
-                parsed_records.append({"greeting_at": _fmt_cn_stamp(stamp), "evidence": "UIA:同事月日沟通记录"})
+            stamps = line_stamps[idx]
+            if stamps:
+                consumed.add(idx)
+                for st in stamps:
+                    parsed_records.append(
+                        {
+                            "greeting_at": coworker_progress.format_cn_timestamp(st),
+                            "evidence": "UIA:同事沟通时间记录",
+                        }
+                    )
                 continue
-            except ValueError:
-                pass
 
-        if any(marker in txt for marker in ("向Ta发起沟通", "向 Ta 发起沟通", "发起沟通", "沟通过")):
-            unreadable_record_found = True
+            if line_is_marker[idx]:
+                # Look ahead (then behind) for an unclaimed sibling timestamp-only line
+                paired_idx: int | None = None
+                if (
+                    idx + 1 < n
+                    and (idx + 1) not in consumed
+                    and line_stamps[idx + 1]
+                    and not line_is_marker[idx + 1]
+                ):
+                    paired_idx = idx + 1
+                elif (
+                    idx - 1 >= 0
+                    and (idx - 1) not in consumed
+                    and line_stamps[idx - 1]
+                    and not line_is_marker[idx - 1]
+                ):
+                    paired_idx = idx - 1
+
+                if paired_idx is not None:
+                    consumed.add(idx)
+                    consumed.add(paired_idx)
+                    for st in line_stamps[paired_idx]:
+                        parsed_records.append(
+                            {
+                                "greeting_at": coworker_progress.format_cn_timestamp(st),
+                                "evidence": "UIA:同事沟通相邻节点时间记录",
+                            }
+                        )
+                else:
+                    unreadable_record_found = True
 
     if parsed_records:
-        complete = (not unreadable_record_found) and (not has_load_more)
+        complete = (not unreadable_record_found) and (not has_load_more) and (not has_hidden_records)
         return {
             "state": "records",
             "first_greeting_at": parsed_records[0]["greeting_at"],
