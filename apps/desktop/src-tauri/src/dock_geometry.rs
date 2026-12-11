@@ -674,19 +674,21 @@ impl DockStateMachine {
             }
 
             // User manually dragged/resized BOSS out of joint pseudo-fullscreen -> windowed mode.
-            // Preserve the current expanded/collapsed state rather than snapping back to a stale
-            // pre-fullscreen `desired_attached_mode`.
-            let was_collapsed = self.pseudo_fullscreen_collapsed;
+            // If the user currently has the drawer expanded, keep it expanded in windowed mode;
+            // if collapsed, honor their pre-fullscreen windowed preference (`desired_attached_mode`).
+            let was_expanded = !self.pseudo_fullscreen_collapsed;
             self.pseudo_fullscreen_active = false;
             self.pseudo_fullscreen_collapsed = false;
             self.fullscreen_user_unpinned = false;
             self.saved_restore = None;
-            self.mode = if was_collapsed && !self.windowed_pinned {
-                DockMode::DockedStrip
-            } else {
+            self.mode = if was_expanded || self.windowed_pinned {
                 DockMode::DockedDrawer
+            } else {
+                match self.desired_attached_mode {
+                    Some(DockMode::DockedStrip) => DockMode::DockedStrip,
+                    _ => DockMode::DockedDrawer,
+                }
             };
-            self.desired_attached_mode = Some(self.mode);
         }
 
         let target_mode = match self.mode {
@@ -773,7 +775,6 @@ impl DockStateMachine {
         }
         if self.pseudo_fullscreen_active {
             self.pseudo_fullscreen_collapsed = false;
-            self.desired_attached_mode = Some(DockMode::DockedDrawer);
             self.mode = if self.fullscreen_user_unpinned {
                 DockMode::DockedDrawer
             } else {
@@ -796,9 +797,10 @@ impl DockStateMachine {
             return None;
         }
         self.mode = DockMode::DockedStrip;
-        self.desired_attached_mode = Some(DockMode::DockedStrip);
         if self.pseudo_fullscreen_active {
             self.pseudo_fullscreen_collapsed = true;
+        } else {
+            self.desired_attached_mode = Some(DockMode::DockedStrip);
         }
         Some(self.reconcile(boss))
     }
@@ -810,7 +812,6 @@ impl DockStateMachine {
     ) -> (DockPlacement, Option<SavedBossRestore>) {
         if self.pseudo_fullscreen_active {
             self.pseudo_fullscreen_collapsed = false;
-            self.desired_attached_mode = Some(DockMode::DockedDrawer);
             if boss.is_some() {
                 self.mode = if self.fullscreen_user_unpinned {
                     DockMode::DockedDrawer
@@ -837,7 +838,6 @@ impl DockStateMachine {
         if self.pseudo_fullscreen_active {
             self.fullscreen_user_unpinned = true;
             self.pseudo_fullscreen_collapsed = true;
-            self.desired_attached_mode = Some(DockMode::DockedStrip);
             if boss.is_some() {
                 self.mode = DockMode::DockedStrip;
             }
