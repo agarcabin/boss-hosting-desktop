@@ -586,27 +586,29 @@ mod tests {
 
     #[test]
     fn test_execute_exit_sequence_runs_in_strict_order_and_is_idempotent() {
+        use std::cell::RefCell;
+
         let flag = AtomicBool::new(false);
-        let mut steps: Vec<&'static str> = Vec::new();
+        let steps: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
         let ran1 = execute_exit_sequence(
             &flag,
-            || steps.push("move_to_primary"),
-            || steps.push("close_virtual_display"),
-            || steps.push("shutdown_sidecar"),
+            || steps.borrow_mut().push("move_to_primary"),
+            || steps.borrow_mut().push("close_virtual_display"),
+            || steps.borrow_mut().push("shutdown_sidecar"),
         );
         assert!(ran1);
         assert_eq!(
-            steps,
+            *steps.borrow(),
             vec!["move_to_primary", "close_virtual_display", "shutdown_sidecar"]
         );
 
         let ran2 = execute_exit_sequence(
             &flag,
-            || steps.push("duplicate_1"),
-            || steps.push("duplicate_2"),
-            || steps.push("duplicate_3"),
+            || steps.borrow_mut().push("duplicate_1"),
+            || steps.borrow_mut().push("duplicate_2"),
+            || steps.borrow_mut().push("duplicate_3"),
         );
         assert!(!ran2);
-        assert_eq!(steps.len(), 3);
+        assert_eq!(steps.borrow().len(), 3);
     }
 }
