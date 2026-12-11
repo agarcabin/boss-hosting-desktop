@@ -28,6 +28,7 @@ import type {
   JobSummary,
   JobSwitches,
   LogEntry,
+  PerformanceSyncStatus,
   PlatformAutoLoginResult,
   PlatformDailyMappingsResult,
   PlatformLoginPayload,
@@ -323,7 +324,11 @@ const previewState: {
       salary: '7-9K',
       status: 'active',
       status_label: '开放中',
-      summary: '苏州 · 7-9K · 开放中',
+      viewed_me_count: 41,
+      chatted_count: 13,
+      interested_count: 2,
+      metrics_available: true,
+      summary: '苏州 · 7-9K · 示例智造科技 · 开放中',
       source: 'job_management',
     },
     {
@@ -334,7 +339,11 @@ const previewState: {
       salary: '6-8K',
       status: 'active',
       status_label: '开放中',
-      summary: '无锡 · 6-8K · 开放中',
+      viewed_me_count: 26,
+      chatted_count: 9,
+      interested_count: 1,
+      metrics_available: true,
+      summary: '无锡 · 6-8K · 测试秋水半导体 · 开放中',
       source: 'job_management',
     },
   ],
@@ -632,7 +641,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       } satisfies AnomalyAcknowledgeResult as T;
     }
 
-    case 'boss.fetch_published_jobs':
+    case 'boss.fetch_published_jobs': {
+      const yesterday = new Date(Date.now() - 86400_000).toISOString().slice(0, 10);
       return {
         ok: true,
         code: 'ok',
@@ -643,8 +653,60 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         total_count: previewState.publishedJobs.length,
         active_count: previewState.publishedJobs.length,
         closed_count: 0,
+        ...(params.sync_performance
+          ? {
+              performance_sync: {
+                ok: true,
+                synced: true,
+                uploaded: true,
+                skipped_cached: false,
+                stat_date: yesterday,
+                synced_at: new Date().toLocaleTimeString(),
+                records_count: 3,
+                per_job_count: 2,
+                all_jobs_metrics: {
+                  viewed_by_me: 96,
+                  viewed_me: 41,
+                  greeted_by_me: 52,
+                  candidate_new_greetings: 11,
+                  chatted_by_me: 18,
+                  resumes_received: 5,
+                  exchanged_contact: 3,
+                  interview_accepted: 1,
+                },
+                message: `昨日业绩(${yesterday})已同步`,
+              },
+            }
+          : {}),
         fetched_at: new Date().toLocaleTimeString(),
       } satisfies BossPublishedJobsResult as T;
+    }
+
+    case 'boss.performance_sync_status':
+    case 'boss.sync_yesterday_performance': {
+      const yesterday = new Date(Date.now() - 86400_000).toISOString().slice(0, 10);
+      return {
+        ok: true,
+        synced: true,
+        uploaded: true,
+        skipped_cached: method === 'boss.performance_sync_status',
+        stat_date: yesterday,
+        synced_at: new Date().toLocaleTimeString(),
+        records_count: 3,
+        per_job_count: 2,
+        all_jobs_metrics: {
+          viewed_by_me: 96,
+          viewed_me: 41,
+          greeted_by_me: 52,
+          candidate_new_greetings: 11,
+          chatted_by_me: 18,
+          resumes_received: 5,
+          exchanged_contact: 3,
+          interview_accepted: 1,
+        },
+        message: `昨日业绩(${yesterday})已同步`,
+      } satisfies PerformanceSyncStatus as T;
+    }
 
     case 'display.install_virtual_display': {
       previewState.previewHasSecondaryDisplay = true;
@@ -1536,6 +1598,7 @@ export const ipc = {
   systemSelfCheck: (options?: {
     include_screenshot?: boolean;
     fetch_jobs?: boolean;
+    sync_performance?: boolean;
     verify_display_switch?: boolean;
     check_updates?: boolean;
     auto_download_update?: boolean;
@@ -1545,6 +1608,9 @@ export const ipc = {
         ? { include_screenshot: options.include_screenshot }
         : {}),
       ...(options?.fetch_jobs !== undefined ? { fetch_jobs: options.fetch_jobs } : {}),
+      ...(options?.sync_performance !== undefined
+        ? { sync_performance: options.sync_performance }
+        : {}),
       ...(options?.verify_display_switch !== undefined
         ? { verify_display_switch: options.verify_display_switch }
         : {}),
@@ -1553,10 +1619,39 @@ export const ipc = {
         ? { auto_download_update: options.auto_download_update }
         : {}),
     }),
-  bossFetchPublishedJobs: (options?: { allow_navigation?: boolean; include_closed?: boolean }) =>
+  bossFetchPublishedJobs: (options?: {
+    allow_navigation?: boolean;
+    include_closed?: boolean;
+    sync_performance?: boolean;
+    force_performance?: boolean;
+  }) =>
     rpcCall<BossPublishedJobsResult>('boss.fetch_published_jobs', {
       allow_navigation: options?.allow_navigation ?? true,
       include_closed: options?.include_closed ?? false,
+      ...(options?.sync_performance !== undefined
+        ? { sync_performance: options.sync_performance }
+        : {}),
+      ...(options?.force_performance !== undefined
+        ? { force_performance: options.force_performance }
+        : {}),
+    }),
+  bossPerformanceSyncStatus: () =>
+    rpcCall<PerformanceSyncStatus>('boss.performance_sync_status'),
+  bossSyncYesterdayPerformance: (options?: {
+    force?: boolean;
+    stat_date?: string;
+    collect_per_job?: boolean;
+    allow_navigation?: boolean;
+  }) =>
+    rpcCall<PerformanceSyncStatus>('boss.sync_yesterday_performance', {
+      force: options?.force ?? true,
+      ...(options?.stat_date ? { stat_date: options.stat_date } : {}),
+      ...(options?.collect_per_job !== undefined
+        ? { collect_per_job: options.collect_per_job }
+        : {}),
+      ...(options?.allow_navigation !== undefined
+        ? { allow_navigation: options.allow_navigation }
+        : {}),
     }),
   displayInstallVirtualDisplay: (options?: { verify_after?: boolean }) =>
     rpcCall<VirtualDisplayInstallResult>('display.install_virtual_display', {

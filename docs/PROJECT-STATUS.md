@@ -25,9 +25,9 @@ boss-hosting-desktop/
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、全局错误拦截与上报弹窗
 │       │   ├── components/
 │       │   │   ├── PlatformAuthGate.tsx    # 独立居中登录/注册窗 + 版本通道角标 + DPAPI 启动偏好
-│       │   │   ├── HostingTab.tsx          # 一键自检（含岗位拉取、副屏验证、自动更新）、托管启停与统计
-│       │   │   ├── BossJobMappingPanel.tsx # BOSS 在招岗位 ⇄ 云端企业/岗位实时映射与热切换
-│       │   │   ├── CloudJobSelectorCard.tsx# 云端企业/岗位快捷选择与实时词库状态
+│       │   │   ├── HostingTab.tsx          # 一键自检（含岗位拉取、昨日业绩采集、副屏验证与自动更新）、托管启停与统计
+│       │   │   ├── BossJobMappingPanel.tsx # 托管页唯一核心：BOSS 在招岗位 + 实时指标 ⇄ 云端企业/岗位映射、目标切换与昨日业绩状态条
+│       │   │   ├── CloudJobSelectorCard.tsx# 岗位页云端企业/岗位快捷选择与实时词库状态（已从托管页移除冗余卡片）
 │       │   │   ├── SearchableSelect.tsx    # 离线支持汉字/全拼/拼音首字母搜索的下拉框
 │       │   │   ├── ReplyTab.tsx            # 自动回复映射、静默队列与人工接管列表
 │       │   │   ├── JobsTab.tsx             # 云端岗位词库同步、本地离线岗位开关配置
@@ -136,6 +136,22 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1` — `2026-12-11`（175% DPI 实机四项深度修复：收起态最大化无黑边、精准岗位卡片与指标抓取、昨日业绩自动采集上报与极简托管页）
+- **修复收起态最大化 BOSS 右侧大黑边（`tauri.conf.json` / `lib.rs` / `dock_geometry.rs` / `dock_manager.rs` / `app.css`）**：
+  - 将 `tauri.conf.json` 最小窗口尺寸放宽至 `minWidth: 8 / minHeight: 80`，并在启动、退出独立登录窗、进入收起态前显式调用 `set_min_size(PhysicalSize(8, 80))`，避免 Windows `WM_GETMINMAXINFO` 截断窄条宽度；
+  - 在 `dock_geometry.rs` 中修复「收起态（`DockedStrip`）下最大化 BOSS」切入联合伪全屏的状态流转：保留收起态（`pseudo_fullscreen_collapsed = true`），BOSS 分配 `[work.left, work.top, work.right - 10*scale, work.bottom]`（175% DPI 下占 2542px / 99.3% 屏宽），侧栏精准停靠 `[work.right - 10*scale, work.top, work.right, work.bottom]`（18px 窄条）；
+  - 在 `dock_manager.rs` `apply_placement` 中新增 `SetWindowPos` 后实测宽度核查，若系统 `SM_CXMINTRACK` 仍夹宽则以 `SWP_NOSENDCHANGING` 强刷目标窄条尺寸，同时约束 `.edge-strip` 最大宽度防止瞬时铺满深色背景；补充 175% DPI 收起态最大化、展开态最大化后再收起及 `minWidth` 校验 Rust 单测。
+- **重构 BOSS 岗位抓取与实时指标上报（`boss_electron.py` / `platform_client.py` / `server.py`）**：
+  - 修复原抓取遗漏 `CT_HYPERLINK` 标题并误抓外层推广横幅（「想要更多优先曝光机会吗？」「去加曝光」「+ 发布职位」「搜索职位名称」「全部职位类型」）及第二行企业副标题的问题；
+  - 优先结构化解析「职位」页最内层职位卡片：精准提取第一行岗位标题（去除末尾「集」「竞」角标）、第二行企业/城市/薪资副标题、状态（`开放中` / `待开放` / `已关闭`）与三项实时指标（`看过我` `viewed_me_count`、`沟通过` `chatted_count`、`感兴趣` `interested_count`），并支持切换「数据」页读取右上角「全部职位」下拉做补全与去重融合；
+  - 在 `platform.confirm_mapping`（`POST /api/v1/mappings/daily` / `/mappings`）与批量同步（`POST /api/v1/mappings/batch`）中一并实时上报 `boss_job_status`、`boss_city`、`boss_salary`、`viewed_me_count`、`chatted_count`、`interested_count`。
+- **新增 BOSS「数据」页昨日业绩自动采集与云端上报闭环（`boss_electron.py` / `platform_client.py` / `server.py` / `state_paths.py`）**：
+  - 支持自动进入左侧「数据」页 →「数据概览」日期下拉选择前一天（`回查YYYY-MM-DD`），采集「全部职位」汇总 8 项指标（`我看过`、`看过我`、`我打招呼`、`牛人新招呼`、`我沟通`、`收获简历`、`交换电话微信`、`接受面试`）并容错遍历右上角「全部职位」下拉采集单岗位维度（慢/异常岗位跳过不阻塞全局汇总）；
+  - 新增 `POST /api/v1/performance/daily/ingest` 幂等上报与离线重试队列、`boss.sync_yesterday_performance` / `boss.performance_sync_status` RPC 及本地按日去重缓存，在「一键自检」与「拉取岗位」时自动执行并提供「重采昨日业绩」手动刷新按钮。
+- **精简托管页：移除冗余「云端岗位快速切换」卡片并打磨映射控制中心（`HostingTab.tsx` / `BossJobMappingPanel.tsx` / `App.tsx` / `ipc.ts` / `types/ipc.ts` / `app.css`）**：
+  - 彻底从托管页移除冗余的 `CloudJobSelectorCard`；
+  - 升级 `BossJobMappingPanel` 为托管页唯一岗位映射与目标控制中心：每条卡片清晰展示岗位标题 + 状态标签（`开放中`/`待开放`）+ 实时数据小标（`看过我 · 沟通过 · 感兴趣`）+ 拼音首字母搜索企业/岗位下拉 + `词库 vN · RAG 就绪` 标签 + 「设为当前打招呼目标」单选高亮 + 「自动回复」开关，并在底部提供极简一行「昨日业绩同步状态条 + 重采按钮」。
 
 ### `v0.0.1` — `2026-12-11`（实机反馈全量修复：登录窗动态高度与任务栏可见、175% DPI 联合伪全屏、BOSS 岗位拉取签名修复与顶栏细节）
 - **175% 高 DPI 外挂对齐与原生 Win32 联合伪全屏（`dock_geometry.rs` / `dock_manager.rs` / `App.tsx` / `app.css`）**：

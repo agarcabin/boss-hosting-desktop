@@ -33,6 +33,7 @@ import copy
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 import os
 from pathlib import Path
 import re
@@ -162,19 +163,111 @@ _BOSS_JOB_DROPDOWN_IGNORE = frozenset({
     "全部",
     "不限",
     "全部岗位",
+    "全部职位类型",
+    "职位类型",
     "发布职位",
+    "+ 发布职位",
+    "+发布职位",
     "发布新职位",
     "职位管理",
     "招聘中",
     "开放中",
     "已关闭",
+    "已下线",
     "待开放",
     "审核中",
+    "审核失败",
     "全部状态",
     "全部城市",
+    "搜索职位名称",
+    "搜索职位",
     "筛选",
     "重置",
+    "想要更多优先曝光机会吗？",
+    "想要更多优先曝光机会吗",
+    "去加曝光",
+    "立即曝光",
+    "优先曝光",
+    "提升曝光",
+    "职位曝光",
+    "批量管理",
+    "批量操作",
+    "操作",
+    "状态",
+    "职位名称",
+    "看过我",
+    "沟通过",
+    "感兴趣",
+    "编辑",
+    "关闭",
+    "刷新",
+    "分享",
+    "置顶",
+    "查看牛人",
+    "沟通",
+    "更多",
+    "数据概览",
+    "今日数据",
+    "昨日数据",
+    "招聘数据",
+    "招人数据",
 })
+_BOSS_JOB_PROMO_SUBSTRINGS = (
+    "优先曝光",
+    "曝光机会",
+    "去加曝光",
+    "发布职位",
+    "搜索职位",
+    "全部职位类型",
+    "想要更多",
+    "立即开通",
+    "去开通",
+    "立即升级",
+    "提升曝光",
+    "批量管理",
+)
+_BOSS_JOB_ACTION_TOKENS = frozenset({
+    "编辑",
+    "关闭",
+    "刷新",
+    "分享",
+    "置顶",
+    "查看牛人",
+    "沟通",
+    "更多",
+    "去加曝光",
+    "立即曝光",
+    "重新开放",
+    "开放",
+    "删除",
+    "复制",
+    "预览",
+})
+_BOSS_JOB_BADGE_TOKENS = frozenset({"集", "竞", "急", "新", "荐", "顶"})
+_BOSS_JOB_CARD_METRIC_LABELS: dict[str, str] = {
+    "看过我": "viewed_me_count",
+    "沟通过": "chatted_count",
+    "感兴趣": "interested_count",
+}
+_BOSS_JOB_STATUS_LABELS: dict[str, tuple[str, str]] = {
+    "开放中": ("active", "开放中"),
+    "招聘中": ("active", "开放中"),
+    "待开放": ("pending", "待开放"),
+    "审核中": ("pending", "审核中"),
+    "已关闭": ("inactive", "已关闭"),
+    "已下线": ("inactive", "已关闭"),
+}
+PERFORMANCE_METRIC_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("viewed_by_me", ("我看过", "我看过的")),
+    ("viewed_me", ("看过我", "看过我的")),
+    ("greeted_by_me", ("我打招呼", "我发起招呼", "主动打招呼")),
+    ("candidate_new_greetings", ("牛人新招呼", "新招呼", "牛人招呼")),
+    ("chatted_by_me", ("我沟通", "沟通过", "沟通人数")),
+    ("resumes_received", ("收获简历", "收到简历", "获取简历")),
+    ("exchanged_contact", ("交换电话微信", "交换微信/电话", "交换电话/微信", "换电话微信")),
+    ("interview_accepted", ("接受面试", "约面成功", "接受约面")),
+)
+_PERFORMANCE_METRIC_KEYS: tuple[str, ...] = tuple(k for k, _ in PERFORMANCE_METRIC_ALIASES)
 BOSS_CHAT_URL_RE = re.compile(
     r"^https://www\.zhipin\.com/web/(?:client|chat)/index(?:[/?#]|$)", re.I
 )
@@ -264,6 +357,13 @@ ELECTRON_SELECTORS: dict[str, Any] = {
             "control_types": ["Hyperlink"],
             "names": ["职位", "职位管理"],
             "url_pattern": r"^https://www\.zhipin\.com/web/client/job/list(?:[/?#]|$)",
+            "class_names": [],
+        },
+        "nav_data": {
+            "layer": "client_host",
+            "control_types": ["Hyperlink"],
+            "names": ["数据", "招人数据", "招聘数据", "数据概览"],
+            "url_pattern": r"^https://www\.zhipin\.com/web/client/data-recruit(?:[/?#]|$)",
             "class_names": [],
         },
         "recommend_header": {
@@ -1777,6 +1877,7 @@ def extract_left_nav(
         "nav_recommend": None,
         "nav_search": None,
         "nav_jobs": None,
+        "nav_data": None,
     }
     if not _is_live_element(client_host_doc_element):
         return nav
@@ -1807,10 +1908,151 @@ def extract_left_nav(
             "/web/client/job/list" in href.lower() or name in ("职位", "职位管理")
         ):
             nav["nav_jobs"] = desc
+        elif nav["nav_data"] is None and (
+            "/data-recruit" in href.lower() or name in ("数据", "招人数据", "招聘数据")
+        ):
+            nav["nav_data"] = desc
         elif nav["nav_search"] is None and name in ("搜索", "搜索牛人"):
             nav["nav_search"] = desc
 
     return nav
+
+
+def yesterday_china_iso(now_dt: datetime | None = None) -> str:
+    """Return yesterday's ISO date (YYYY-MM-DD) in China Standard Time (UTC+8)."""
+    tz_cn = timezone(timedelta(hours=8))
+    ref = now_dt.astimezone(tz_cn) if now_dt is not None else datetime.now(tz_cn)
+    return (ref.date() - timedelta(days=1)).isoformat()
+
+
+def format_boss_backcheck_date_label(stat_date: str) -> str:
+    """Return BOSS Data page backcheck date label (e.g. ``回查2026-12-10``)."""
+    clean = str(stat_date or "").strip() or yesterday_china_iso()
+    return f"回查{clean}"
+
+
+def is_boss_job_promo_or_chrome(text: str) -> bool:
+    """Return True when ``text`` is BOSS UI chrome, promo banner, action button, or non-title noise."""
+    s = " ".join(str(text or "").split()).strip()
+    if not s or len(s) < 2:
+        return True
+    if s in _BOSS_JOB_DROPDOWN_IGNORE or s in _BOSS_JOB_ACTION_TOKENS or s in _BOSS_JOB_BADGE_TOKENS:
+        return True
+    if s.startswith(("+", "＋")) or s.endswith(("?", "？")):
+        return True
+    if any(sub in s for sub in _BOSS_JOB_PROMO_SUBSTRINGS):
+        return True
+    if re.fullmatch(r"[\d,.\-+%]+(?:人|次|万)?", s):
+        return True
+    if re.fullmatch(r"\d{4}[-/]\d{2}[-/]\d{2}", s):
+        return True
+    if _BOSS_SALARY_RE.fullmatch(s):
+        return True
+    if _BOSS_EXPERIENCE_RE.fullmatch(s):
+        return True
+    return False
+
+
+def clean_boss_job_title(raw_title: str) -> tuple[str, bool, bool]:
+    """Normalize a BOSS published job title and strip trailing ``集``/``竞``/status markers."""
+    s = " ".join(str(raw_title or "").split()).strip()
+    is_collective = False
+    is_competitive = False
+    if not s:
+        return "", False, False
+
+    s = re.sub(r"\s*[（(](?:关闭|已关闭|开放中|招聘中|待开放|审核中)[)）]\s*$", "", s).strip()
+
+    # Strip trailing badge markers such as "标题 集", "标题 竞", "标题 集 竞", "标题(集)", "标题...集", "标题/7-8K竞".
+    badge_tail_re = re.compile(
+        r"(?:\s+[集竞]|\s*[（(\[【]\s*[集竞]\s*[）)\]】]|(?<=[….\dKk/\-+)])[集竞])+$"
+    )
+    while True:
+        m = badge_tail_re.search(s)
+        if not m:
+            break
+        tail = m.group(0)
+        if "集" in tail:
+            is_collective = True
+        if "竞" in tail:
+            is_competitive = True
+        s = s[: m.start()].strip()
+
+    return s, is_collective, is_competitive
+
+
+def _parse_boss_metric_int(raw: str) -> int | None:
+    """Parse an integer KPI count from BOSS UI text (rejecting percentages, dates, and salary ranges)."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s in ("-", "--", "—", "暂无"):
+        return 0
+    if any(ch in s for ch in ("%", "较", "年", "月", "日", "/", "~", "—", "至")):
+        return None
+    if re.search(r"\d\s*-\s*\d", s) or _BOSS_SALARY_RE.search(s):
+        return None
+    m_wan = re.fullmatch(r"(\d+(?:\.\d+)?)\s*万(?:人|次)?", s)
+    if m_wan:
+        return int(round(float(m_wan.group(1)) * 10000))
+    m_int = re.fullmatch(r"(\d{1,3}(?:,\d{3})*|\d+)(?:\s*[人次])?", s)
+    if m_int:
+        return int(m_int.group(1).replace(",", ""))
+    return None
+
+
+def _extract_job_card_metrics(values: list[str]) -> tuple[dict[str, int], bool, set[int]]:
+    """Extract ``看过我`` / ``沟通过`` / ``感兴趣`` integer metrics and consumed token indices."""
+    metrics: dict[str, int] = {
+        "viewed_me_count": 0,
+        "chatted_count": 0,
+        "interested_count": 0,
+    }
+    consumed: set[int] = set()
+    found_any = False
+
+    for idx, tok in enumerate(values):
+        # Pattern A: inline token like "看过我 41", "41 看过我", "沟通过：13", "感兴趣:0"
+        inline_matched = False
+        for label, field_name in _BOSS_JOB_CARD_METRIC_LABELS.items():
+            if label in tok and tok != label:
+                rest = tok.replace(label, " ").replace(":", " ").replace("：", " ").strip()
+                parsed = _parse_boss_metric_int(rest)
+                if parsed is not None:
+                    metrics[field_name] = parsed
+                    consumed.add(idx)
+                    found_any = True
+                    inline_matched = True
+                    break
+        if inline_matched:
+            continue
+
+        # Pattern B: exact label token paired with immediately preceding or following numeric token
+        field_name = _BOSS_JOB_CARD_METRIC_LABELS.get(tok)
+        if not field_name:
+            continue
+        consumed.add(idx)
+        found_any = True
+        prev_val = (
+            _parse_boss_metric_int(values[idx - 1])
+            if idx > 0 and (idx - 1) not in consumed
+            else None
+        )
+        next_val = (
+            _parse_boss_metric_int(values[idx + 1])
+            if idx + 1 < len(values) and (idx + 1) not in consumed
+            else None
+        )
+        # BOSS job-list cards render count ABOVE label ("41", "看过我"), so prefer preceding number
+        # unless next number exists and prev does not.
+        if prev_val is not None:
+            metrics[field_name] = prev_val
+            consumed.add(idx - 1)
+        elif next_val is not None:
+            metrics[field_name] = next_val
+            consumed.add(idx + 1)
+
+    return metrics, found_any, consumed
 
 
 def recover_boss_job_title(
@@ -1850,53 +2092,141 @@ def _build_published_job_summary(
     return " · ".join(parts)
 
 
-def parse_boss_published_job_card(texts: list[str]) -> dict[str, Any] | None:
-    """Parse one BOSS Job Management card exposed as ordered UIA3 accessibility texts."""
-    values = [str(v).strip() for v in (texts or []) if str(v).strip()]
+def parse_boss_published_job_card(
+    texts: list[str],
+    *,
+    title_candidates: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Parse one BOSS Job Management card exposed as ordered UIA3 accessibility texts.
+
+    Strictly rejects promo banners (e.g. ``想要更多优先曝光机会吗？`` / ``+ 发布职位``),
+    multi-card outer containers, and standalone subtitle-only groups so company names are
+    never mistaken for job titles. Extracts Row-1 job title (stripping ``集``/``竞`` badges),
+    Row-2 subtitle metadata (company/city/experience/salary), status (``开放中``/``待开放``/``已关闭``),
+    and real-time counts (``看过我`` / ``沟通过`` / ``感兴趣``).
+    """
+    values = [" ".join(str(v).split()).strip() for v in (texts or []) if str(v).strip()]
     if len(values) < 2:
         return None
-    title = values[0]
-    if not title or title in _BOSS_JOB_DROPDOWN_IGNORE:
+
+    # Reject outer page wrappers containing promo banners or multiple job cards concatenated.
+    if any(
+        any(sub in v for sub in ("优先曝光", "曝光机会", "发布职位", "搜索职位名称", "全部职位类型"))
+        for v in values
+    ):
+        return None
+    status_hits = sum(1 for v in values if v in _BOSS_JOB_STATUS_LABELS)
+    viewed_hits = sum(1 for v in values if v == "看过我" or v.startswith("看过我"))
+    if status_hits >= 2 or viewed_hits >= 2:
         return None
 
-    offset = 1
-    is_collective = False
-    if offset < len(values) and values[offset] == "集":
-        is_collective = True
-        offset += 1
+    metrics, metrics_available, metric_indices = _extract_job_card_metrics(values)
 
     status = "unknown"
     status_label = "在招"
-    if any(v in ("开放中", "招聘中") for v in values) or re.search(r"[（(](?:开放中|招聘中)[)）]", title):
-        status = "active"
-        status_label = "开放中"
-    elif any(v in ("已关闭", "已下线") for v in values) or re.search(r"[（(](?:关闭|已关闭)[)）]", title):
-        status = "inactive"
-        status_label = "已关闭"
-    elif any(v in ("审核中", "待开放") for v in values):
-        status = "unknown"
-        status_label = next(v for v in values if v in ("审核中", "待开放"))
+    status_indices: set[int] = set()
+    for idx, v in enumerate(values):
+        if v in _BOSS_JOB_STATUS_LABELS:
+            status_indices.add(idx)
+            if status == "unknown":
+                status, status_label = _BOSS_JOB_STATUS_LABELS[v]
+
+    has_card_action = any(v in _BOSS_JOB_ACTION_TOKENS for v in values)
+
+    # Identify Row-1 title candidate: prefer explicit Hyperlink / top-row title candidate if valid.
+    raw_title = ""
+    title_idx: int | None = None
+    if title_candidates:
+        for cand in title_candidates:
+            cand_norm = " ".join(str(cand).split()).strip()
+            cand_clean, _, _ = clean_boss_job_title(cand_norm)
+            if cand_clean and not is_boss_job_promo_or_chrome(cand_clean):
+                raw_title = cand_norm
+                for idx, v in enumerate(values):
+                    if idx not in metric_indices and idx not in status_indices and (v == cand_norm or v == cand_clean):
+                        title_idx = idx
+                        break
+                break
+
+    if not raw_title:
+        for idx, v in enumerate(values):
+            if idx in metric_indices or idx in status_indices:
+                continue
+            if v in _BOSS_JOB_ACTION_TOKENS or v in _BOSS_JOB_BADGE_TOKENS:
+                continue
+            cand_clean, _, _ = clean_boss_job_title(v)
+            if cand_clean and not is_boss_job_promo_or_chrome(cand_clean):
+                raw_title = v
+                title_idx = idx
+                break
+
+    if not raw_title:
+        return None
+
+    clean_title, is_collective, is_competitive = clean_boss_job_title(raw_title)
+    if not clean_title or is_boss_job_promo_or_chrome(clean_title):
+        return None
+
+    if status == "unknown":
+        if re.search(r"[（(](?:开放中|招聘中)[)）]", raw_title):
+            status, status_label = "active", "开放中"
+        elif re.search(r"[（(](?:关闭|已关闭)[)）]", raw_title):
+            status, status_label = "inactive", "已关闭"
+        elif re.search(r"[（(](?:待开放|审核中)[)）]", raw_title):
+            status, status_label = "pending", "待开放"
+
+    # Must have a genuine card-level signal (status, metrics, or card action button) so an inner
+    # subtitle Group (e.g. ["示例企业", "宁波", "经验不限", "7-8K"]) is NEVER mistaken for a card.
+    if status == "unknown" and not metrics_available and not has_card_action:
+        return None
+
+    # Consume standalone '集' / '竞' badge nodes and split compound subtitle tokens (e.g. "企业 · 宁波 · 7-8K").
+    subtitle_tokens: list[str] = []
+    for idx, v in enumerate(values):
+        if idx == title_idx or idx in metric_indices or idx in status_indices:
+            continue
+        if v == "集":
+            is_collective = True
+            continue
+        if v == "竞":
+            is_competitive = True
+            continue
+        if v in _BOSS_JOB_BADGE_TOKENS or v in _BOSS_JOB_ACTION_TOKENS:
+            continue
+        if v == raw_title or v == clean_title:
+            continue
+        if re.fullmatch(r"\d+", v):
+            continue
+        # Expand separator-joined subtitle lines such as "示例企业 · 宁波 · 经验不限 · 学历不限 · 7-8K"
+        parts = [p.strip() for p in re.split(r"[·|｜•]", v) if p.strip()]
+        subtitle_tokens.extend(parts)
 
     salary = ""
     experience = ""
-    for val in values[offset:]:
-        if not salary:
-            m_sal = _BOSS_SALARY_RE.search(val)
-            if m_sal:
+    meta_tokens: list[str] = []
+    for val in subtitle_tokens:
+        if val in _BOSS_JOB_STATUS_LABELS or val in _BOSS_JOB_ACTION_TOKENS or val in _BOSS_JOB_BADGE_TOKENS:
+            continue
+        m_sal = _BOSS_SALARY_RE.search(val)
+        if m_sal and _BOSS_SALARY_RE.fullmatch(val):
+            if not salary:
                 salary = m_sal.group(0).strip()
-        if not experience and _BOSS_EXPERIENCE_RE.search(val):
-            experience = val
+            continue
+        if m_sal and not salary:
+            salary = m_sal.group(0).strip()
+        if _BOSS_EXPERIENCE_RE.fullmatch(val) or _BOSS_EXPERIENCE_RE.search(val):
+            if not experience:
+                experience = val
+            continue
+        if not re.fullmatch(r"\d+", val):
+            meta_tokens.append(val)
 
-    # Standard BOSS Job Management order (verified in boss-recruiting native_uia.parse_job_card_texts):
-    # [title, ('集'?,) company, city, ..., status]
-    meta_tokens = [
-        v
-        for v in values[offset:]
-        if v not in ("开放中", "招聘中", "已关闭", "已下线", "审核中", "待开放", "编辑", "关闭", "刷新", "分享", "置顶", "查看牛人", "沟通", "更多")
-        and v != salary
-        and v != experience
-        and not re.fullmatch(r"\d+", v)
-    ]
+    # Also recover salary from title (e.g. "短期工+年底结清/7-8K") if subtitle didn't include it.
+    if not salary:
+        m_title_sal = _BOSS_SALARY_RE.search(clean_title)
+        if m_title_sal:
+            salary = m_title_sal.group(0).strip()
+
     company = ""
     city = ""
     if len(meta_tokens) >= 2:
@@ -1904,31 +2234,31 @@ def parse_boss_published_job_card(texts: list[str]) -> dict[str, Any] | None:
         city = meta_tokens[1]
     elif len(meta_tokens) == 1:
         token = meta_tokens[0]
-        if len(token) <= 6 and not any(k in token for k in ("公司", "科技", "电子", "制造", "集团", "半导体")):
+        if len(token) <= 6 and not any(k in token for k in ("公司", "科技", "电子", "制造", "集团", "半导体", "工厂", "实业")):
             city = token
         else:
             company = token
 
-    if status == "unknown" and (salary or city or company):
+    if status == "unknown" and (salary or city or company or metrics_available):
         status = "active"
         status_label = "开放中"
 
-    # Must have at least one real job-card signal to avoid scraping nav/header chrome.
-    if not (salary or city or company or status in ("active", "inactive")):
-        return None
-
-    clean_title = re.sub(r"\s*[（(](?:关闭|已关闭|开放中|招聘中)[)）]\s*$", "", title).strip() or title
     return {
         "key": f"boss:{clean_title}",
         "title": clean_title,
-        "raw_title": title,
+        "raw_title": raw_title,
         "company": company,
         "city": city,
         "salary": salary,
         "experience": experience,
         "is_collective": is_collective,
+        "is_competitive": is_competitive,
         "status": status,
         "status_label": status_label,
+        "viewed_me_count": int(metrics["viewed_me_count"]),
+        "chatted_count": int(metrics["chatted_count"]),
+        "interested_count": int(metrics["interested_count"]),
+        "metrics_available": bool(metrics_available),
         "summary": _build_published_job_summary(
             city=city,
             salary=salary,
@@ -1945,14 +2275,14 @@ def parse_boss_job_dropdown_option(
     *,
     source: str = "recommend_dropdown",
 ) -> dict[str, Any] | None:
-    """Parse a job option from BOSS Recommend/Data-Recruit job selector dropdown."""
+    """Parse a job option from BOSS Data-Recruit「全部职位」or Recommend job selector dropdown."""
     recovered = recover_boss_job_title(text, trailing_texts)
     if not recovered:
         return None
-    normalized = " ".join(recovered.split())
-    if normalized in _BOSS_JOB_DROPDOWN_IGNORE:
+    normalized = " ".join(recovered.split()).strip()
+    if not normalized or len(normalized) < 2 or len(normalized) > 140:
         return None
-    if len(normalized) < 2 or len(normalized) > 120:
+    if is_boss_job_promo_or_chrome(normalized):
         return None
 
     closed = bool(re.search(r"[（(](?:关闭|已关闭)[)）]", normalized))
@@ -1964,19 +2294,27 @@ def parse_boss_job_dropdown_option(
     if m_sal:
         salary = m_sal.group(0).strip()
 
-    without_sal = _BOSS_SALARY_RE.sub("", normalized).strip()
-    without_status = re.sub(r"\s*[（(](?:关闭|已关闭|开放中|招聘中)[)）]\s*$", "", without_sal).strip()
-    parts = [p for p in re.split(r"[\s·|/]+", without_status) if p]
     city = ""
-    title = without_status
-    if len(parts) >= 2 and 2 <= len(parts[-1]) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", parts[-1]):
-        # Common BOSS dropdown format: "<职位名> <城市> <薪资>" e.g. "数控车床操作工 苏州 7-9K"
-        if parts[-1] not in ("工程师", "操作工", "质检员", "主管", "经理", "专员", "助理", "实习生", "普工", "技工"):
-            city = parts[-1]
-            title = " ".join(parts[:-1]).strip() or without_status
+    if source == "data_recruit_dropdown":
+        # Data page「全部职位」dropdown shows the exact published title directly (may include "/7-8K")
+        title, is_collective, is_competitive = clean_boss_job_title(normalized)
+    else:
+        # Recommend dropdown commonly appends space-separated "<city> <salary>" (e.g. "SMT质检员 无锡 6-8K")
+        without_status = re.sub(r"\s*[（(](?:关闭|已关闭|开放中|招聘中|待开放)[)）]\s*$", "", normalized).strip()
+        without_sal = re.sub(
+            r"\s+(?:" + _BOSS_SALARY_RE.pattern + r")\s*$",
+            "",
+            without_status,
+        ).strip()
+        parts = [p for p in re.split(r"[\s·|]+", without_sal) if p]
+        title_raw = without_sal
+        if len(parts) >= 2 and 2 <= len(parts[-1]) <= 4 and re.fullmatch(r"[\u4e00-\u9fff]+", parts[-1]):
+            if parts[-1] not in ("工程师", "操作工", "质检员", "主管", "经理", "专员", "助理", "实习生", "普工", "技工"):
+                city = parts[-1]
+                title_raw = " ".join(parts[:-1]).strip() or without_sal
+        title, is_collective, is_competitive = clean_boss_job_title(title_raw)
 
-    title = title.strip()
-    if not title or title in _BOSS_JOB_DROPDOWN_IGNORE:
+    if not title or is_boss_job_promo_or_chrome(title):
         return None
 
     return {
@@ -1987,9 +2325,14 @@ def parse_boss_job_dropdown_option(
         "city": city,
         "salary": salary,
         "experience": "",
-        "is_collective": False,
+        "is_collective": is_collective,
+        "is_competitive": is_competitive,
         "status": status,
         "status_label": status_label,
+        "viewed_me_count": 0,
+        "chatted_count": 0,
+        "interested_count": 0,
+        "metrics_available": False,
         "summary": _build_published_job_summary(
             city=city,
             salary=salary,
@@ -1997,6 +2340,139 @@ def parse_boss_job_dropdown_option(
         ),
         "source": source,
     }
+
+
+def _titles_match_for_merge(a: str, b: str) -> bool:
+    """Return True when two BOSS job titles refer to the same job (handling ellipsis truncation)."""
+    sa = " ".join(str(a or "").split()).strip()
+    sb = " ".join(str(b or "").split()).strip()
+    if not sa or not sb:
+        return False
+    if sa == sb:
+        return True
+    pa = re.sub(r"(?:\.{2,}|…)+$", "", sa).strip()
+    pb = re.sub(r"(?:\.{2,}|…)+$", "", sb).strip()
+    if not pa or not pb:
+        return False
+    if pa == pb:
+        return True
+    shorter, longer = (pa, pb) if len(pa) <= len(pb) else (pb, pa)
+    if len(shorter) >= 6 and longer.startswith(shorter) and (
+        sa.endswith(("...", "…")) or sb.endswith(("...", "…"))
+    ):
+        return True
+    return False
+
+
+def merge_boss_published_jobs(
+    primary_jobs: list[dict[str, Any]],
+    secondary_jobs: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Merge and deduplicate BOSS job-management cards with Data-page「全部职位」dropdown jobs.
+
+    Preserves rich card metadata (``viewed_me_count``, ``chatted_count``, ``interested_count``,
+    ``company``, ``city``, ``salary``, ``status``) while upgrading ellipsized titles when a fuller
+    title is found, and appends any active jobs only seen in the secondary source.
+    """
+    merged: list[dict[str, Any]] = [dict(item) for item in (primary_jobs or []) if item and item.get("title")]
+
+    for cand in secondary_jobs or []:
+        if not cand or not cand.get("title"):
+            continue
+        matched_idx: int | None = None
+        for idx, existing in enumerate(merged):
+            if _titles_match_for_merge(existing["title"], cand["title"]):
+                matched_idx = idx
+                break
+        if matched_idx is None:
+            merged.append(dict(cand))
+            continue
+
+        existing = merged[matched_idx]
+        # Prefer the longer, non-ellipsized title while preserving card metrics & metadata
+        ex_t = str(existing.get("title") or "")
+        ca_t = str(cand.get("title") or "")
+        ex_trunc = ex_t.endswith(("...", "…"))
+        ca_trunc = ca_t.endswith(("...", "…"))
+        if (ex_trunc and not ca_trunc) or (len(ca_t) > len(ex_t) and not ca_trunc):
+            existing["title"] = ca_t
+            existing["key"] = f"boss:{ca_t}"
+        for field_name in ("company", "city", "salary", "experience"):
+            if not existing.get(field_name) and cand.get(field_name):
+                existing[field_name] = cand[field_name]
+        if not existing.get("metrics_available") and cand.get("metrics_available"):
+            existing["viewed_me_count"] = int(cand.get("viewed_me_count") or 0)
+            existing["chatted_count"] = int(cand.get("chatted_count") or 0)
+            existing["interested_count"] = int(cand.get("interested_count") or 0)
+            existing["metrics_available"] = True
+        if existing.get("status") == "unknown" and cand.get("status") in ("active", "pending", "inactive"):
+            existing["status"] = cand["status"]
+            existing["status_label"] = cand.get("status_label") or existing.get("status_label") or "开放中"
+        existing["summary"] = _build_published_job_summary(
+            city=str(existing.get("city") or ""),
+            salary=str(existing.get("salary") or ""),
+            company=str(existing.get("company") or ""),
+            status_label=str(existing.get("status_label") or ""),
+        )
+
+    # Sort「开放中」strictly ahead of「待开放」and「已关闭」, keeping relative order within each bucket
+    rank = {"active": 0, "pending": 1, "unknown": 2, "inactive": 3}
+    merged.sort(key=lambda j: rank.get(str(j.get("status") or "unknown"), 2))
+    return merged
+
+
+def _collect_card_ordered_tokens(
+    root: Any,
+    *,
+    walker: Any = None,
+    max_nodes: int = 80,
+) -> tuple[list[str], list[str]]:
+    """Collect ordered visible text/link tokens (DFS) and title-link candidates from a job card.
+
+    Captures BOTH ``CT_TEXT`` and ``CT_HYPERLINK`` so Row-1 titles rendered as links are never
+    dropped (which previously caused Row-2 company subtitles to become ``values[0]``).
+    """
+    tokens: list[str] = []
+    title_candidates: list[str] = []
+    visited = 0
+
+    def _dfs(node: Any) -> None:
+        nonlocal visited
+        if visited >= max_nodes or not _is_live_element(node):
+            return
+        visited += 1
+        if _element_is_offscreen(node):
+            return
+        ct = _element_control_type(node)
+        name = " ".join(_element_name(node).split()).strip()
+        children = iter_raw_children(node, walker)
+
+        if ct == CT_HYPERLINK:
+            # Capture child text inside hyperlink if present; otherwise use hyperlink's own CurrentName.
+            before_len = len(tokens)
+            for child in children:
+                _dfs(child)
+            if len(tokens) == before_len and name:
+                tokens.append(name)
+                if not is_boss_job_promo_or_chrome(name):
+                    title_candidates.append(name)
+            elif len(tokens) > before_len:
+                joined = tokens[before_len]
+                if joined and not is_boss_job_promo_or_chrome(joined):
+                    title_candidates.append(joined)
+            return
+
+        if ct == CT_TEXT:
+            if name:
+                tokens.append(name)
+            return
+
+        for child in children:
+            _dfs(child)
+
+    for child in iter_raw_children(root, walker):
+        _dfs(child)
+    return tokens, title_candidates
 
 
 def extract_boss_account_name(
@@ -2024,18 +2500,55 @@ def extract_boss_account_name(
     return ""
 
 
+def _is_job_card_candidate(
+    node: Any,
+    *,
+    walker: Any = None,
+) -> tuple[bool, list[str], list[str]]:
+    """Return ``(matches, tokens, title_candidates)`` if ``node`` looks like a single job card."""
+    ct = _element_control_type(node)
+    if ct not in (CT_LIST_ITEM, CT_GROUP) or _element_is_offscreen(node):
+        return False, [], []
+    cls = str(_element_prop(node, "CurrentClassName", "") or "")
+    is_known_card = "job-item-container" in cls.split()
+    tokens, title_cands = _collect_card_ordered_tokens(node, walker=walker, max_nodes=80)
+    if len(tokens) < 2:
+        return False, [], []
+    # Reject outer containers containing promo banners or multiple job cards
+    if any(
+        any(sub in t for sub in ("优先曝光", "曝光机会", "发布职位", "搜索职位名称", "全部职位类型"))
+        for t in tokens
+    ):
+        return False, [], []
+    if sum(1 for t in tokens if t in _BOSS_JOB_STATUS_LABELS) >= 2:
+        return False, [], []
+    if sum(1 for t in tokens if t == "看过我" or t.startswith("看过我")) >= 2:
+        return False, [], []
+
+    has_status = any(t in _BOSS_JOB_STATUS_LABELS for t in tokens)
+    has_metrics = any(
+        any(lbl in t for lbl in _BOSS_JOB_CARD_METRIC_LABELS)
+        for t in tokens
+    )
+    has_action = any(t in _BOSS_JOB_ACTION_TOKENS for t in tokens)
+    if is_known_card or has_status or has_metrics or has_action:
+        return True, tokens, title_cands
+    return False, [], []
+
+
 def extract_published_jobs_from_document(
     doc_element: Any,
     *,
     walker: Any = None,
     doc_url: str = "",
 ) -> list[dict[str, Any]]:
-    """Extract published BOSS jobs from a Job Management or Recommend/Data-Recruit UIA3 document."""
+    """Extract published BOSS jobs from a Job Management or Data-Recruit/Recommend UIA3 document."""
     if not _is_live_element(doc_element):
         return []
 
     url_lower = str(doc_url or "").lower()
     is_job_list = bool(BOSS_JOB_LIST_URL_RE.match(url_lower)) or "/job/list" in url_lower
+    is_data_page = bool(BOSS_DATA_RECRUIT_URL_RE.match(url_lower)) or "/data-recruit" in url_lower
     cards_by_title: dict[str, dict[str, Any]] = {}
 
     def _record(item: dict[str, Any] | None) -> None:
@@ -2046,48 +2559,50 @@ def extract_published_jobs_from_document(
         if prev is None:
             cards_by_title[title] = item
         else:
-            # Prefer active record or richer metadata (salary/city/company)
-            prev_score = (2 if prev.get("status") == "active" else 0) + sum(
-                1 for f in ("salary", "city", "company") if prev.get(f)
+            prev_score = (
+                (4 if prev.get("metrics_available") else 0)
+                + (2 if prev.get("status") == "active" else 0)
+                + sum(1 for f in ("salary", "city", "company") if prev.get(f))
             )
-            cur_score = (2 if item.get("status") == "active" else 0) + sum(
-                1 for f in ("salary", "city", "company") if item.get(f)
+            cur_score = (
+                (4 if item.get("metrics_available") else 0)
+                + (2 if item.get("status") == "active" else 0)
+                + sum(1 for f in ("salary", "city", "company") if item.get(f))
             )
             if cur_score > prev_score:
                 cards_by_title[title] = item
 
-    # Pass 1: Job Management cards (works with both ClassName and pure MSAA Proxy semantic trees)
+    # Pass 1: Job Management cards — walk innermost matching card containers (never outer wrappers
+    # or inner subtitle-only Groups).
     if is_job_list or not url_lower:
-        for desc in iter_raw_descendants(doc_element, walker=walker, max_nodes=1600):
-            ct = _element_control_type(desc)
-            if ct not in (CT_LIST_ITEM, CT_GROUP):
-                continue
-            if _element_is_offscreen(desc):
-                continue
-            cls = str(_element_prop(desc, "CurrentClassName", "") or "")
-            is_known_card = "job-item-container" in cls.split()
-            child_texts = [
-                _element_name(n).strip()
-                for n in iter_raw_descendants(desc, walker=walker, max_nodes=35)
-                if _element_control_type(n) == CT_TEXT and _element_name(n).strip()
-            ]
-            if not child_texts:
-                continue
-            has_job_markers = is_known_card or (
-                len(child_texts) >= 3
-                and (
-                    any(m in child_texts for m in ("开放中", "招聘中", "已关闭", "编辑", "查看牛人"))
-                    or any(_BOSS_SALARY_RE.search(t) for t in child_texts)
-                )
-            )
-            if has_job_markers:
-                _record(parse_boss_published_job_card(child_texts))
+        def _walk_job_cards(node: Any, budget: list[int]) -> bool:
+            """Return True if ``node`` or any descendant yielded a parsed job card."""
+            if budget[0] <= 0 or not _is_live_element(node) or _element_is_offscreen(node):
+                return False
+            budget[0] -= 1
+            children = iter_raw_children(node, walker)
+            child_found = False
+            for child in children:
+                if _walk_job_cards(child, budget):
+                    child_found = True
+            if child_found:
+                return True
+            matched, tokens, title_cands = _is_job_card_candidate(node, walker=walker)
+            if matched:
+                parsed = parse_boss_published_job_card(tokens, title_candidates=title_cands)
+                if parsed is not None:
+                    _record(parsed)
+                    return True
+            return False
+
+        _walk_job_cards(doc_element, [2200])
 
     if cards_by_title:
-        return list(cards_by_title.values())
+        return merge_boss_published_jobs(list(cards_by_title.values()), [])
 
-    # Pass 2: Open dropdown options (Recommend page job selector or Data Recruit dropdown)
-    for desc in iter_raw_descendants(doc_element, walker=walker, max_nodes=1000):
+    # Pass 2: Open dropdown options (Data-Recruit「全部职位」or Recommend job selector)
+    dropdown_source = "data_recruit_dropdown" if is_data_page else "recommend_dropdown"
+    for desc in iter_raw_descendants(doc_element, walker=walker, max_nodes=1200):
         ct = _element_control_type(desc)
         if ct != CT_LIST_ITEM or _element_is_offscreen(desc):
             continue
@@ -2096,35 +2611,196 @@ def extract_published_jobs_from_document(
         child_texts = [
             _element_name(n).strip()
             for n in iter_raw_descendants(desc, walker=walker, max_nodes=12)
-            if _element_control_type(n) == CT_TEXT and _element_name(n).strip()
+            if _element_control_type(n) in (CT_TEXT, CT_HYPERLINK) and _element_name(n).strip()
         ]
-        if "ui-select-item" in cls.split() or (name and (_BOSS_SALARY_RE.search(name) or "全部职位" in name)):
+        cand_text = name or " ".join(child_texts)
+        if not cand_text:
+            continue
+        if (
+            "ui-select-item" in cls.split()
+            or is_data_page
+            or _BOSS_SALARY_RE.search(cand_text)
+        ):
             _record(
                 parse_boss_job_dropdown_option(
-                    name or " ".join(child_texts),
-                    child_texts,
-                    source="data_recruit_dropdown" if "/data-recruit" in url_lower else "recommend_dropdown",
-                )
-            )
-        elif child_texts and any(_BOSS_SALARY_RE.search(t) for t in child_texts):
-            _record(
-                parse_boss_job_dropdown_option(
-                    " ".join(child_texts),
-                    None,
-                    source="recommend_dropdown",
+                    cand_text,
+                    child_texts if name else None,
+                    source=dropdown_source,
                 )
             )
 
     if cards_by_title:
-        return list(cards_by_title.values())
+        return merge_boss_published_jobs(list(cards_by_title.values()), [])
 
     # Pass 3: Recommend header current active job fallback (non-intrusive read-only)
-    header = extract_recommend_header(doc_element, walker=walker)
-    cur_title = str(header.get("current_job_title") or "").strip()
-    if cur_title:
-        _record(parse_boss_job_dropdown_option(cur_title, source="recommend_header"))
+    if not is_data_page:
+        header = extract_recommend_header(doc_element, walker=walker)
+        cur_title = str(header.get("current_job_title") or "").strip()
+        if cur_title:
+            _record(parse_boss_job_dropdown_option(cur_title, source="recommend_header"))
 
-    return list(cards_by_title.values())
+    return merge_boss_published_jobs(list(cards_by_title.values()), [])
+
+
+def parse_boss_performance_metrics(tokens: list[str]) -> dict[str, Any]:
+    """Parse the 8 BOSS Data-Recruit「数据概览」KPI metrics from ordered UIA3 text tokens.
+
+    Supports label-before-value (``["我看过", "128", ...]``), value-before-label
+    (``["128", "我看过", ...]``), inline (``"我看过 128"`` / ``"交换电话微信：4"``), and
+    gracefully ignores comparison percentages (``较前日 +12%``) or decorative hints.
+    """
+    values = [" ".join(str(v).split()).strip() for v in (tokens or []) if str(v).strip()]
+    metrics: dict[str, int] = {k: 0 for k in _PERFORMANCE_METRIC_KEYS}
+    raw_metrics: dict[str, str] = {}
+    matched_keys: set[str] = set()
+    consumed: set[int] = set()
+
+    alias_to_key: dict[str, str] = {}
+    for key, aliases in PERFORMANCE_METRIC_ALIASES:
+        for alias in aliases:
+            alias_to_key[alias] = key
+
+    def _find_nearby_number(idx: int) -> tuple[int, str, int] | None:
+        # Prefer immediately following value (BOSS Data page renders label then big number),
+        # searching up to 2 tokens ahead (skipping minor unit/hint text) and 1 token behind.
+        for offset in (1, 2, -1):
+            j = idx + offset
+            if j < 0 or j >= len(values) or j in consumed:
+                continue
+            cand = values[j]
+            if cand in alias_to_key:
+                continue
+            parsed = _parse_boss_metric_int(cand)
+            if parsed is not None:
+                return parsed, cand, j
+        return None
+
+    for idx, tok in enumerate(values):
+        # Pattern 1: exact alias match
+        key = alias_to_key.get(tok)
+        if key and key not in matched_keys:
+            consumed.add(idx)
+            nearby = _find_nearby_number(idx)
+            if nearby is not None:
+                val_int, val_raw, val_idx = nearby
+                metrics[key] = val_int
+                raw_metrics[key] = val_raw
+                consumed.add(val_idx)
+                matched_keys.add(key)
+            else:
+                raw_metrics[key] = "0"
+                matched_keys.add(key)
+            continue
+
+        # Pattern 2: inline "我看过 128" / "交换电话微信：4"
+        for alias, akey in alias_to_key.items():
+            if akey in matched_keys:
+                continue
+            if alias in tok and tok != alias:
+                rest = tok.replace(alias, " ").replace(":", " ").replace("：", " ").strip()
+                parsed = _parse_boss_metric_int(rest)
+                if parsed is not None:
+                    metrics[akey] = parsed
+                    raw_metrics[akey] = rest
+                    consumed.add(idx)
+                    matched_keys.add(akey)
+                    break
+
+    return {
+        "found_count": len(matched_keys),
+        "metrics": metrics,
+        "raw_metrics": raw_metrics,
+        "matched_keys": sorted(matched_keys),
+    }
+
+
+def extract_performance_metrics_from_document(
+    doc_element: Any,
+    *,
+    walker: Any = None,
+) -> dict[str, Any]:
+    """Extract the 8 BOSS Data-Recruit「数据概览」metrics from a UIA3 document."""
+    if not _is_live_element(doc_element):
+        return parse_boss_performance_metrics([])
+    tokens: list[str] = []
+    for desc in iter_raw_descendants(doc_element, walker=walker, max_nodes=1800):
+        if _element_is_offscreen(desc):
+            continue
+        ct = _element_control_type(desc)
+        if ct == CT_TEXT:
+            txt = " ".join(_element_name(desc).split()).strip()
+            if txt:
+                tokens.append(txt)
+    return parse_boss_performance_metrics(tokens)
+
+
+def _find_clickable_node_matching(
+    doc_element: Any,
+    predicate: Callable[[str, Any], bool],
+    *,
+    walker: Any = None,
+    control_types: tuple[int, ...] = (CT_GROUP, CT_BUTTON, CT_LIST_ITEM, CT_HYPERLINK, CT_TEXT),
+    max_nodes: int = 1200,
+) -> Any | None:
+    """Locate the first visible clickable (or matching) UIA3 node matching ``predicate(text, node)``."""
+    if not _is_live_element(doc_element):
+        return None
+    fallback: Any = None
+    for desc in iter_raw_descendants(doc_element, walker=walker, max_nodes=max_nodes):
+        if _element_is_offscreen(desc):
+            continue
+        ct = _element_control_type(desc)
+        if ct not in control_types:
+            continue
+        name = " ".join(_element_name(desc).split()).strip()
+        if not name and ct in (CT_GROUP, CT_LIST_ITEM, CT_BUTTON):
+            child_txts = [
+                _element_name(n).strip()
+                for n in iter_raw_descendants(desc, walker=walker, max_nodes=10)
+                if _element_control_type(n) == CT_TEXT and _element_name(n).strip()
+            ]
+            name = " ".join(child_txts).strip()
+        if not name or not predicate(name, desc):
+            continue
+        action = _element_legacy_default_action(desc).strip().lower()
+        if action in CLICKABLE_CARD_OPEN_ACTIONS or ct in (CT_BUTTON, CT_LIST_ITEM, CT_HYPERLINK):
+            return desc
+        if fallback is None:
+            fallback = desc
+    return fallback
+
+
+def _extract_data_recruit_dropdown_elements(
+    doc_element: Any,
+    *,
+    walker: Any = None,
+) -> list[tuple[dict[str, Any], Any]]:
+    """Return ``[(parsed_job, option_element), ...]`` from an open BOSS Data-Recruit「全部职位」menu."""
+    if not _is_live_element(doc_element):
+        return []
+    out: list[tuple[dict[str, Any], Any]] = []
+    seen: set[str] = set()
+    for desc in iter_raw_descendants(doc_element, walker=walker, max_nodes=1200):
+        if _element_is_offscreen(desc) or _element_control_type(desc) != CT_LIST_ITEM:
+            continue
+        name = _element_name(desc).strip()
+        child_texts = [
+            _element_name(n).strip()
+            for n in iter_raw_descendants(desc, walker=walker, max_nodes=12)
+            if _element_control_type(n) in (CT_TEXT, CT_HYPERLINK) and _element_name(n).strip()
+        ]
+        cand = name or " ".join(child_texts)
+        if not cand or cand in ("全部职位", "全部", "今日数据", "昨日数据") or cand.startswith("回查"):
+            continue
+        parsed = parse_boss_job_dropdown_option(
+            cand,
+            child_texts if name else None,
+            source="data_recruit_dropdown",
+        )
+        if parsed and parsed["title"] not in seen:
+            seen.add(parsed["title"])
+            out.append((parsed, desc))
+    return out
 
 
 # ------------------------------------------------------------------ Platform Backend Protocol
@@ -3285,7 +3961,13 @@ class BossElectronAdapter:
                 target = layers.client_host
         root = target.element if isinstance(target, DocumentInfo) else target
         if root is None:
-            return {"nav_chat": None, "nav_recommend": None, "nav_search": None, "nav_jobs": None}
+            return {
+                "nav_chat": None,
+                "nav_recommend": None,
+                "nav_search": None,
+                "nav_jobs": None,
+                "nav_data": None,
+            }
         return extract_left_nav(root, walker=self._resolve_walker(walker))
 
     def list_display_monitors(self) -> list[dict[str, Any]]:
@@ -3449,21 +4131,73 @@ class BossElectronAdapter:
                 self.bound_window.is_foreground = True
         return res
 
+    def _find_doc_matching(
+        self,
+        docs: list[DocumentInfo],
+        predicate: Callable[[DocumentInfo], bool],
+    ) -> DocumentInfo | None:
+        for doc in docs:
+            if doc.element is not None and predicate(doc):
+                return doc
+        return None
+
+    def _read_data_recruit_dropdown_jobs(
+        self,
+        data_doc: DocumentInfo,
+        *,
+        walker: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Read in-use job titles from BOSS「数据」page top-right「全部职位」dropdown."""
+        if data_doc.element is None:
+            return []
+        # First check if dropdown items are already visible in the DOM
+        open_items = _extract_data_recruit_dropdown_elements(data_doc.element, walker=walker)
+        if open_items:
+            return [job for job, _el in open_items]
+
+        # Otherwise click the top-right「全部职位」trigger, read options, and close cleanly
+        trigger = _find_clickable_node_matching(
+            data_doc.element,
+            lambda txt, _n: txt == "全部职位" or txt.startswith("全部职位"),
+            walker=walker,
+        )
+        if not _is_live_element(trigger):
+            return []
+        jobs: list[dict[str, Any]] = []
+        try:
+            self.dispatch_action(trigger)
+            self._sleep(0.25)
+            open_items = _extract_data_recruit_dropdown_elements(data_doc.element, walker=walker)
+            jobs = [job for job, _el in open_items]
+        except Exception:
+            jobs = []
+        finally:
+            try:
+                self.dispatch_action(trigger)
+            except Exception:
+                pass
+        return jobs
+
     def fetch_published_jobs(
         self,
         *,
         allow_navigation: bool = True,
         include_closed: bool = False,
+        include_data_dropdown: bool = True,
         wait_seconds: float = 2.5,
     ) -> dict[str, Any]:
         """Fetch all published jobs from the currently logged-in BOSS Electron account.
 
-        Strategy order (adapted from boss-recruiting native UIA inventory + job management):
+        Strategy order:
         1. Verify BOSS process & login state (fail with actionable hint if not running/tray/login).
-        2. Read already-loaded Job Management or Recommend/Data-Recruit documents.
-        3. If on Recommend and dropdown hasn't opened yet (with ``allow_navigation=True``),
-           open the Recommend job selector dropdown or navigate to left-nav ``职位管理`` to read
-           the complete published job list, then restore the original view cleanly.
+        2. Position B (primary): Read BOSS「职位」page (``/job/list``) structured job cards —
+           strictly extracts Row-1 published job title (stripping ``集``/``竞`` badges), Row-2
+           company/city/salary subtitle, status (``开放中``/``待开放``/``已关闭``), and real-time
+           counts (``看过我``, ``沟通过``, ``感兴趣``) while rejecting promo banners.
+        3. Position A (complement & dedup merge): When ``include_data_dropdown=True`` and
+           ``nav_data`` (or an open ``/data-recruit`` doc) is available, read the「数据」page
+           top-right「全部职位」dropdown and merge/deduplicate in-use titles with Position B.
+        4. Fallback: Recommend job selector dropdown or active recommend header.
         """
         state_info = self.detect_state(ax_timeout_s=0.35)
         state_name = str(state_info.get("state") or "not_running")
@@ -3526,64 +4260,114 @@ class BossElectronAdapter:
                     account_label = found_acc
                     break
 
-        extracted: list[dict[str, Any]] = []
-        source_used = "none"
+        layers = self.classify_document_layers(docs)
+        left_nav = self.extract_left_nav(layers.client_host, walker=walker) if layers.client_host else {}
+        prev_module = str(state_info.get("active_module") or layers.active_module or "recommend")
+        navigated = False
 
-        # 1) Prioritize an already-open Job Management document
-        for doc in docs:
-            if doc.element is None:
-                continue
-            if BOSS_JOB_LIST_URL_RE.match(doc.url) or "/job/list" in doc.url.lower():
-                found = extract_published_jobs_from_document(doc.element, walker=walker, doc_url=doc.url)
+        job_list_items: list[dict[str, Any]] = []
+        data_dropdown_items: list[dict[str, Any]] = []
+        sources_used: list[str] = []
+
+        try:
+            # 1) Position B: Read an already-open Job Management document, or navigate to「职位」
+            open_job_doc = self._find_doc_matching(
+                docs,
+                lambda d: bool(BOSS_JOB_LIST_URL_RE.match(d.url) or "/job/list" in (d.url or "").lower()),
+            )
+            if open_job_doc is not None:
+                found = extract_published_jobs_from_document(
+                    open_job_doc.element, walker=walker, doc_url=open_job_doc.url
+                )
                 if found:
-                    extracted = found
-                    source_used = "job_management"
-                    break
+                    job_list_items = found
+                    sources_used.append("job_management")
 
-        # 2) If not on Job Management and navigation is allowed, visit 职位管理 cleanly and return
-        if not extracted and allow_navigation and win is not None and backend is not None:
-            layers = self.classify_document_layers(docs)
-            left_nav = self.extract_left_nav(layers.client_host, walker=walker) if layers.client_host else {}
-            prev_module = state_info.get("active_module") or "recommend"
-            nav_jobs = left_nav.get("nav_jobs")
-            if _is_live_element(nav_jobs):
-                try:
-                    self.dispatch_action(nav_jobs)
-                    deadline = self._monotonic() + max(0.3, float(wait_seconds))
-                    while self._monotonic() < deadline:
-                        self._sleep(0.25)
-                        nav_docs = self.discover_documents(win.hwnd, timeout_s=0.25)
-                        for doc in nav_docs:
-                            if doc.element is not None and (
-                                BOSS_JOB_LIST_URL_RE.match(doc.url) or "/job/list" in doc.url.lower()
-                            ):
+            if not job_list_items and allow_navigation and win is not None and backend is not None:
+                nav_jobs = left_nav.get("nav_jobs")
+                if _is_live_element(nav_jobs):
+                    try:
+                        self.dispatch_action(nav_jobs)
+                        navigated = True
+                        deadline = self._monotonic() + max(0.3, float(wait_seconds))
+                        while self._monotonic() < deadline:
+                            self._sleep(0.25)
+                            nav_docs = self.discover_documents(win.hwnd, timeout_s=0.25)
+                            jdoc = self._find_doc_matching(
+                                nav_docs,
+                                lambda d: bool(
+                                    BOSS_JOB_LIST_URL_RE.match(d.url) or "/job/list" in (d.url or "").lower()
+                                ),
+                            )
+                            if jdoc is not None:
                                 found = extract_published_jobs_from_document(
-                                    doc.element, walker=walker, doc_url=doc.url
+                                    jdoc.element, walker=walker, doc_url=jdoc.url
                                 )
                                 if found:
-                                    extracted = found
-                                    source_used = "job_management"
+                                    job_list_items = found
+                                    sources_used.append("job_management")
                                     break
-                        if extracted:
-                            break
-                except Exception:
-                    pass
-                finally:
-                    # Restore previous left-nav tab so operator stays on their working page
-                    restore_target = (
-                        left_nav.get("nav_recommend")
-                        if prev_module == "recommend"
-                        else (left_nav.get("nav_chat") if prev_module == "chat" else None)
-                    )
-                    if _is_live_element(restore_target):
+                    except Exception:
+                        pass
+
+            # 2) Position A: Read「数据」page top-right「全部职位」dropdown to complement & dedup
+            if include_data_dropdown:
+                open_data_doc = self._find_doc_matching(
+                    docs,
+                    lambda d: bool(
+                        BOSS_DATA_RECRUIT_URL_RE.match(d.url) or "/data-recruit" in (d.url or "").lower()
+                    ),
+                )
+                if open_data_doc is not None:
+                    dd_jobs = self._read_data_recruit_dropdown_jobs(open_data_doc, walker=walker)
+                    if dd_jobs:
+                        data_dropdown_items = dd_jobs
+                        sources_used.append("data_recruit_dropdown")
+                elif allow_navigation and win is not None and backend is not None:
+                    nav_data = left_nav.get("nav_data")
+                    if _is_live_element(nav_data):
                         try:
-                            self.dispatch_action(restore_target)
+                            self.dispatch_action(nav_data)
+                            navigated = True
+                            deadline = self._monotonic() + max(0.3, float(wait_seconds))
+                            while self._monotonic() < deadline:
+                                self._sleep(0.25)
+                                nav_docs = self.discover_documents(win.hwnd, timeout_s=0.25)
+                                ddoc = self._find_doc_matching(
+                                    nav_docs,
+                                    lambda d: bool(
+                                        BOSS_DATA_RECRUIT_URL_RE.match(d.url)
+                                        or "/data-recruit" in (d.url or "").lower()
+                                    ),
+                                )
+                                if ddoc is not None:
+                                    dd_jobs = self._read_data_recruit_dropdown_jobs(ddoc, walker=walker)
+                                    if dd_jobs:
+                                        data_dropdown_items = dd_jobs
+                                        sources_used.append("data_recruit_dropdown")
+                                    break
                         except Exception:
                             pass
+        finally:
+            if navigated:
+                restore_map = {
+                    "recommend": left_nav.get("nav_recommend"),
+                    "chat": left_nav.get("nav_chat"),
+                    "jobs": left_nav.get("nav_jobs"),
+                    "data": left_nav.get("nav_data"),
+                }
+                restore_target = restore_map.get(prev_module)
+                if _is_live_element(restore_target):
+                    try:
+                        self.dispatch_action(restore_target)
+                    except Exception:
+                        pass
+
+        extracted = merge_boss_published_jobs(job_list_items, data_dropdown_items)
+        source_used = sources_used[0] if sources_used else "none"
 
         # 3) Fallback: Recommend job selector dropdown or active recommend header
         if not extracted:
-            layers = self.classify_document_layers(docs)
             rec_doc = layers.recommend_frame or layers.client_host
             if rec_doc is not None and rec_doc.element is not None:
                 found = extract_published_jobs_from_document(
@@ -3605,7 +4389,6 @@ class BossElectronAdapter:
                             if found:
                                 extracted = found
                                 source_used = "recommend_dropdown"
-                            # Toggle closed cleanly
                             self.dispatch_action(selector_el)
                         except Exception:
                             pass
@@ -3624,12 +4407,312 @@ class BossElectronAdapter:
             ),
             "action_hint": "" if returned_jobs else "open_boss_jobs",
             "source": source_used,
+            "sources": sources_used,
             "account_label": account_label or "当前BOSS账号",
             "jobs": returned_jobs,
             "total_count": len(returned_jobs),
             "active_count": len(active_jobs),
             "closed_count": len(closed_jobs),
             "fetched_at": time.strftime("%H:%M:%S"),
+        }
+
+    def collect_daily_performance(
+        self,
+        *,
+        stat_date: str | None = None,
+        collect_per_job: bool = True,
+        per_job_timeout_s: float = 2.5,
+        max_jobs: int = 20,
+        wait_seconds: float = 2.5,
+        allow_navigation: bool = True,
+    ) -> dict[str, Any]:
+        """Collect yesterday's 8 recruiter performance KPIs from BOSS「数据」→「数据概览」.
+
+        Selects ``回查YYYY-MM-DD`` (yesterday) in the date selector, captures the ``all_jobs``
+        aggregate across all 8 metrics (``我看过``, ``看过我``, ``我打招呼``, ``牛人新招呼``,
+        ``我沟通``, ``收获简历``, ``交换电话微信``, ``接受面试``), and best-effort iterates
+        each valid job in the top-right「全部职位」dropdown for ``per_job`` metrics without
+        blocking global summary on any slow or unselectable job.
+        """
+        target_date = str(stat_date or yesterday_china_iso()).strip()
+        target_label = format_boss_backcheck_date_label(target_date)
+
+        state_info = self.detect_state(ax_timeout_s=0.35)
+        state_name = str(state_info.get("state") or "not_running")
+        if state_name != "workbench_ready":
+            return {
+                "ok": False,
+                "code": f"boss_{state_name}",
+                "message": "BOSS 客户端尚未登录工作台，暂无法采集昨日业绩数据",
+                "stat_date": target_date,
+                "date_label": target_label,
+                "date_selected": False,
+                "boss_account_label": "",
+                "records": [],
+                "all_jobs_metrics": {k: 0 for k in _PERFORMANCE_METRIC_KEYS},
+                "per_job_count": 0,
+                "discovered_job_titles": [],
+                "skipped_jobs": [],
+                "collected_at": time.strftime("%H:%M:%S"),
+            }
+
+        walker = self._resolve_walker()
+        win = getattr(self, "bound_window", None)
+        backend = getattr(self, "backend", None)
+        docs = (
+            self.discover_documents(win.hwnd, timeout_s=0.35)
+            if (win is not None and backend is not None)
+            else []
+        )
+        account_label = ""
+        for doc in docs:
+            if doc.element is not None:
+                found_acc = extract_boss_account_name(doc.element, walker=walker)
+                if found_acc:
+                    account_label = found_acc
+                    break
+
+        layers = self.classify_document_layers(docs)
+        left_nav = self.extract_left_nav(layers.client_host, walker=walker) if layers.client_host else {}
+        prev_module = str(state_info.get("active_module") or layers.active_module or "recommend")
+        navigated = False
+
+        data_doc = self._find_doc_matching(
+            docs,
+            lambda d: bool(
+                BOSS_DATA_RECRUIT_URL_RE.match(d.url) or "/data-recruit" in (d.url or "").lower()
+            ),
+        )
+
+        records: list[dict[str, Any]] = []
+        all_metrics: dict[str, int] = {k: 0 for k in _PERFORMANCE_METRIC_KEYS}
+        discovered_titles: list[str] = []
+        skipped_jobs: list[str] = []
+        date_selected = False
+
+        try:
+            if data_doc is None and allow_navigation and win is not None and backend is not None:
+                nav_data = left_nav.get("nav_data")
+                if _is_live_element(nav_data):
+                    try:
+                        self.dispatch_action(nav_data)
+                        navigated = True
+                        deadline = self._monotonic() + max(0.3, float(wait_seconds))
+                        while self._monotonic() < deadline:
+                            self._sleep(0.25)
+                            nav_docs = self.discover_documents(win.hwnd, timeout_s=0.25)
+                            data_doc = self._find_doc_matching(
+                                nav_docs,
+                                lambda d: bool(
+                                    BOSS_DATA_RECRUIT_URL_RE.match(d.url)
+                                    or "/data-recruit" in (d.url or "").lower()
+                                ),
+                            )
+                            if data_doc is not None:
+                                break
+                    except Exception:
+                        data_doc = None
+
+            if data_doc is None or data_doc.element is None:
+                return {
+                    "ok": False,
+                    "code": "data_page_unavailable",
+                    "message": "未能定位 BOSS 左侧「数据」页文档节点，请打开「数据」页后重试",
+                    "stat_date": target_date,
+                    "date_label": target_label,
+                    "date_selected": False,
+                    "boss_account_label": account_label or "当前BOSS账号",
+                    "records": [],
+                    "all_jobs_metrics": all_metrics,
+                    "per_job_count": 0,
+                    "discovered_job_titles": [],
+                    "skipped_jobs": [],
+                    "collected_at": time.strftime("%H:%M:%S"),
+                }
+
+            # 1) Select「回查YYYY-MM-DD」(yesterday) in「数据概览」date dropdown
+            already_target_date = _find_clickable_node_matching(
+                data_doc.element,
+                lambda txt, _n: target_label in txt or (txt.startswith("回查") and target_date in txt),
+                walker=walker,
+                control_types=(CT_GROUP, CT_BUTTON, CT_TEXT),
+            )
+            if _is_live_element(already_target_date):
+                date_selected = True
+            else:
+                date_trigger = _find_clickable_node_matching(
+                    data_doc.element,
+                    lambda txt, _n: (
+                        txt in ("今日数据", "昨日数据", "今日", "昨日", "近7天", "近30天")
+                        or txt.startswith("回查")
+                        or bool(re.search(r"\d{4}-\d{2}-\d{2}", txt))
+                    ),
+                    walker=walker,
+                )
+                if _is_live_element(date_trigger):
+                    try:
+                        self.dispatch_action(date_trigger)
+                        self._sleep(0.25)
+                        date_opt = _find_clickable_node_matching(
+                            data_doc.element,
+                            lambda txt, _n: (
+                                target_label in txt
+                                or target_date in txt
+                                or txt in ("昨日", "昨日数据", "昨天")
+                            ),
+                            walker=walker,
+                            control_types=(CT_LIST_ITEM, CT_GROUP, CT_BUTTON, CT_TEXT),
+                        )
+                        if _is_live_element(date_opt):
+                            self.dispatch_action(date_opt)
+                            date_selected = True
+                            self._sleep(0.35)
+                    except Exception:
+                        pass
+
+            # 2) Extract「全部职位」summary across all 8 metrics
+            all_parsed = extract_performance_metrics_from_document(data_doc.element, walker=walker)
+            all_metrics = dict(all_parsed["metrics"])
+            if all_parsed["found_count"] > 0:
+                records.append(
+                    {
+                        "scope_type": "all_jobs",
+                        "boss_job_title": "",
+                        "unified_company_id": None,
+                        "unified_job_id": None,
+                        **all_metrics,
+                        "raw_metrics": dict(all_parsed["raw_metrics"]),
+                    }
+                )
+
+            # 3) Best-effort collect per-job metrics from top-right「全部职位」dropdown
+            if collect_per_job:
+                job_trigger = _find_clickable_node_matching(
+                    data_doc.element,
+                    lambda txt, _n: txt == "全部职位" or txt.startswith("全部职位"),
+                    walker=walker,
+                )
+                if _is_live_element(job_trigger):
+                    try:
+                        self.dispatch_action(job_trigger)
+                        self._sleep(0.25)
+                        dropdown_pairs = _extract_data_recruit_dropdown_elements(
+                            data_doc.element, walker=walker
+                        )
+                        discovered_titles = [j["title"] for j, _ in dropdown_pairs]
+                        # Close dropdown if we aren't selecting anything yet
+                        if not dropdown_pairs:
+                            try:
+                                self.dispatch_action(job_trigger)
+                            except Exception:
+                                pass
+                        else:
+                            for idx, (job_info, opt_el) in enumerate(dropdown_pairs[: max(0, int(max_jobs))]):
+                                job_title = str(job_info.get("title") or "").strip()
+                                if not job_title:
+                                    continue
+                                job_started = self._monotonic()
+                                try:
+                                    if idx > 0:
+                                        # Re-open dropdown (trigger text now reflects previously selected job)
+                                        cur_trigger = _find_clickable_node_matching(
+                                            data_doc.element,
+                                            lambda txt, _n, prev_t=dropdown_pairs[idx - 1][0]["title"]: (
+                                                txt == prev_t or txt == "全部职位" or prev_t in txt
+                                            ),
+                                            walker=walker,
+                                        ) or job_trigger
+                                        self.dispatch_action(cur_trigger)
+                                        self._sleep(0.2)
+                                        refreshed = _extract_data_recruit_dropdown_elements(
+                                            data_doc.element, walker=walker
+                                        )
+                                        opt_el = next(
+                                            (el for j, el in refreshed if j["title"] == job_title),
+                                            opt_el,
+                                        )
+                                    self.dispatch_action(opt_el)
+                                    self._sleep(0.25)
+                                    if (self._monotonic() - job_started) > float(per_job_timeout_s):
+                                        skipped_jobs.append(job_title)
+                                        continue
+                                    per_parsed = extract_performance_metrics_from_document(
+                                        data_doc.element, walker=walker
+                                    )
+                                    if per_parsed["found_count"] > 0:
+                                        records.append(
+                                            {
+                                                "scope_type": "per_job",
+                                                "boss_job_title": job_title,
+                                                "unified_company_id": None,
+                                                "unified_job_id": None,
+                                                **dict(per_parsed["metrics"]),
+                                                "raw_metrics": dict(per_parsed["raw_metrics"]),
+                                            }
+                                        )
+                                    else:
+                                        skipped_jobs.append(job_title)
+                                except Exception:
+                                    skipped_jobs.append(job_title)
+
+                            # Reset job filter back to「全部职位」cleanly
+                            try:
+                                last_title = dropdown_pairs[min(len(dropdown_pairs), max_jobs) - 1][0]["title"]
+                                reset_trigger = _find_clickable_node_matching(
+                                    data_doc.element,
+                                    lambda txt, _n: txt == last_title or last_title in txt or txt == "全部职位",
+                                    walker=walker,
+                                ) or job_trigger
+                                self.dispatch_action(reset_trigger)
+                                self._sleep(0.2)
+                                all_opt = _find_clickable_node_matching(
+                                    data_doc.element,
+                                    lambda txt, _n: txt == "全部职位",
+                                    walker=walker,
+                                    control_types=(CT_LIST_ITEM, CT_GROUP, CT_TEXT),
+                                )
+                                if _is_live_element(all_opt):
+                                    self.dispatch_action(all_opt)
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
+        finally:
+            if navigated:
+                restore_map = {
+                    "recommend": left_nav.get("nav_recommend"),
+                    "chat": left_nav.get("nav_chat"),
+                    "jobs": left_nav.get("nav_jobs"),
+                    "data": left_nav.get("nav_data"),
+                }
+                restore_target = restore_map.get(prev_module)
+                if _is_live_element(restore_target):
+                    try:
+                        self.dispatch_action(restore_target)
+                    except Exception:
+                        pass
+
+        per_job_count = sum(1 for r in records if r.get("scope_type") == "per_job")
+        ok = len(records) > 0
+        return {
+            "ok": ok,
+            "code": "ok" if ok else "performance_metrics_not_found",
+            "message": (
+                f"已采集昨日（{target_date}）业绩汇总"
+                + (f"及 {per_job_count} 个单岗位数据" if per_job_count else "")
+                if ok
+                else f"未在 BOSS「数据」页读取到昨日（{target_date}）业绩指标"
+            ),
+            "stat_date": target_date,
+            "date_label": target_label,
+            "date_selected": date_selected,
+            "boss_account_label": account_label or "当前BOSS账号",
+            "records": records,
+            "all_jobs_metrics": all_metrics,
+            "per_job_count": per_job_count,
+            "discovered_job_titles": discovered_titles,
+            "skipped_jobs": skipped_jobs,
+            "collected_at": time.strftime("%H:%M:%S"),
         }
 
     def verify_secondary_display_switch(

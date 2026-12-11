@@ -584,14 +584,15 @@ mod win_imp {
         EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW,
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART,
         GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, MSG, OBJID_WINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE,
-        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_EX_APPWINDOW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+        SW_MAXIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT,
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
     use crate::dock_geometry::{
         compute_standalone_auth_rect_anchored, compute_standalone_auth_rect_for_height,
-        is_eligible_boss_window, FrameInsets, MonitorWorkArea, Rect, SavedBossRestore,
+        enforce_strip_width_needs_retry, is_eligible_boss_window, FrameInsets, MonitorWorkArea,
+        Rect, SavedBossRestore,
     };
 
     static HOOK_SIGNAL_TX: OnceLock<Mutex<Option<mpsc::SyncSender<()>>>> = OnceLock::new();
@@ -1080,6 +1081,25 @@ mod win_imp {
                             sb_rect.width(),
                             sb_rect.height(),
                             SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
+                }
+
+                // Verify actual HWND width after SetWindowPos: if Windows WM_GETMINMAXINFO /
+                // SM_CXMINTRACK clamped the collapsed strip wider than `10 * scale` (creating a
+                // wide dark block), bypass WM_WINDOWPOSCHANGING with SWP_NOSENDCHANGING.
+                let mut actual = RECT::default();
+                if GetWindowRect(sidebar_hwnd, &mut actual).is_ok() {
+                    let actual_w = actual.right - actual.left;
+                    if enforce_strip_width_needs_retry(actual_w, sb_rect.width()) {
+                        let _ = SetWindowPos(
+                            sidebar_hwnd,
+                            HWND::default(),
+                            sb_rect.left,
+                            sb_rect.top,
+                            sb_rect.width(),
+                            sb_rect.height(),
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING,
                         );
                     }
                 }
@@ -1696,5 +1716,86 @@ mod tests {
         assert_eq!(found, Some(fake_exe));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_dock_manager_collapsed_maximize_and_expanded_maximize_then_collapse_175dpi() {
+        let dock = DockManager::new();
+        let mon_175 = MonitorWorkArea {
+            work_rect: Rect::new(0, 0, 2560, 1516),
+            monitor_rect: Rect::new(0, 0, 2560, 1600),
+            dpi_x: 168,
+            dpi_y: 168,
+        };
+        let windowed = BossWindowSnapshot {
+            hwnd: 0x9100,
+            pid: 5150,
+            class_name: "Chrome_WidgetWin_0".to_string(),
+            title: "BOSS直聘".to_string(),
+            frame_rect: Rect::new(140, 80, 1900, 1380),
+            dwm_insets: FrameInsets {
+                left: 12,
+                top: 0,
+                right: 12,
+                bottom: 12,
+            },
+            is_visible: true,
+            is_iconic: false,
+            is_zoomed: false,
+            is_foreground: true,
+            monitor: mon_175,
+        };
+
+        // Scenario A: Collapsed in windowed mode -> maximize BOSS -> stays 18px right-edge strip
+        {
+            let mut g = dock.inner.lock().unwrap();
+            let _ = g.sm.reconcile(Some(&windowed));
+            g.last_snapshot = Some(windowed.clone());
+        }
+        let strip_ev = dock.set_mode(DockMode::DockedStrip).unwrap();
+        assert_eq!(strip_ev.mode, DockMode::DockedStrip);
+
+        let mut zoomed = windowed.clone();
+        zoomed.frame_rect = Rect::new(0, 0, 2560, 1516);
+        zoomed.is_zoomed = true;
+        {
+            let mut g = dock.inner.lock().unwrap();
+            let placement = g.sm.reconcile(Some(&zoomed));
+            assert_eq!(placement.mode, DockMode::DockedStrip);
+            assert!(placement.is_fullscreen_embedded);
+            assert_eq!(placement.boss_target_rect, Some(Rect::new(0, 0, 2542, 1516)));
+            assert_eq!(placement.sidebar_rect, Some(Rect::new(2542, 0, 2560, 1516)));
+            g.last_snapshot = Some(zoomed.clone());
+            g.last_event.mode = placement.mode;
+            g.last_event.is_fullscreen_embedded = placement.is_fullscreen_embedded;
+        }
+        assert_eq!(dock.current_mode(), DockMode::DockedStrip);
+        assert!(dock.current_status().is_fullscreen_embedded);
+
+        // Scenario B: Expanded in windowed mode -> maximize BOSS -> then collapse -> 18px strip + wide BOSS
+        let dock2 = DockManager::new();
+        {
+            let mut g = dock2.inner.lock().unwrap();
+            let _ = g.sm.reconcile(Some(&windowed));
+            let p_full = g.sm.reconcile(Some(&zoomed));
+            assert_eq!(p_full.mode, DockMode::PinnedSplit);
+            assert_eq!(p_full.sidebar_rect, Some(Rect::new(1895, 0, 2560, 1516)));
+            g.last_snapshot = Some(zoomed);
+        }
+        let collapsed_full = dock2.set_mode(DockMode::DockedStrip).unwrap();
+        assert_eq!(collapsed_full.mode, DockMode::DockedStrip);
+        assert!(collapsed_full.is_fullscreen_embedded);
+        {
+            let mut g = dock2.inner.lock().unwrap();
+            let widened = BossWindowSnapshot {
+                frame_rect: Rect::new(0, 0, 2542, 1516),
+                is_zoomed: false,
+                ..windowed
+            };
+            let p_after = g.sm.reconcile(Some(&widened));
+            assert_eq!(p_after.mode, DockMode::DockedStrip);
+            assert_eq!(p_after.sidebar_rect, Some(Rect::new(2542, 0, 2560, 1516)));
+            assert_eq!(p_after.boss_target_rect, Some(Rect::new(0, 0, 2542, 1516)));
+        }
     }
 }

@@ -1,20 +1,25 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  BarChart3,
   BookOpen,
   Briefcase,
   CheckCircle2,
+  Circle,
+  Clock,
   ExternalLink,
   Layers,
   Loader2,
   RefreshCw,
   Sparkles,
+  Target,
   Zap,
 } from 'lucide-react';
 import type {
   BossPublishedJob,
   BossPublishedJobsResult,
   DailyMappingResult,
+  PerformanceSyncStatus,
   PlatformStatusResult,
   SelectorCatalogResult,
   SelectorCompanyGroup,
@@ -28,8 +33,11 @@ interface BossJobMappingPanelProps {
   catalog: SelectorCatalogResult | null;
   publishedJobs: BossPublishedJob[];
   publishedJobsMeta: Omit<BossPublishedJobsResult, 'jobs'> | null;
+  performanceSync: PerformanceSyncStatus | null;
+  performanceSyncing?: boolean;
   isHostingRunning?: boolean;
   onFetchPublishedJobs: () => Promise<void>;
+  onSyncPerformance: (force?: boolean) => Promise<void>;
   onWakeBoss: () => Promise<void>;
   onRefreshCatalog: () => Promise<void>;
   onMappingConfirmed: (mapping: DailyMappingResult) => void;
@@ -102,8 +110,11 @@ export function BossJobMappingPanel({
   catalog,
   publishedJobs,
   publishedJobsMeta,
+  performanceSync,
+  performanceSyncing = false,
   isHostingRunning = false,
   onFetchPublishedJobs,
+  onSyncPerformance,
   onWakeBoss,
   onRefreshCatalog,
   onMappingConfirmed,
@@ -220,6 +231,15 @@ export function BossJobMappingPanel({
         job_id: job.job_id,
         wordbook_id: job.wordbook?.id ?? null,
         reply_enabled: replyEnabled,
+        boss_job_status: bJob.status_label || bJob.status,
+        boss_city: bJob.city || undefined,
+        boss_salary: bJob.salary || undefined,
+        viewed_me_count:
+          typeof bJob.viewed_me_count === 'number' ? bJob.viewed_me_count : undefined,
+        chatted_count:
+          typeof bJob.chatted_count === 'number' ? bJob.chatted_count : undefined,
+        interested_count:
+          typeof bJob.interested_count === 'number' ? bJob.interested_count : undefined,
       });
       onMappingConfirmed(mapping);
       setDrafts((prev) => ({
@@ -376,9 +396,9 @@ export function BossJobMappingPanel({
           <button
             type="button"
             className="btn btn-secondary btn-xs"
-            disabled={busyTop !== null}
+            disabled={busyTop !== null || performanceSyncing}
             onClick={() => void handleFetchClick()}
-            title="从当前已登录的 BOSS 账号拉取全部已发布岗位"
+            title="从当前已登录的 BOSS 账号拉取全部已发布岗位、实时指标与昨日业绩"
           >
             <RefreshCw size={11} className={busyTop === 'fetch' ? 'spin' : ''} />
             拉取岗位
@@ -401,7 +421,7 @@ export function BossJobMappingPanel({
         <span>
           {isHostingRunning
             ? '修改映射后自动热切换当前词库与 RAG 上下文，无需重启'
-            : '支持中文 / 拼音 / 首字母搜索（如 hd、qs、mk），选择即实时保存生效'}
+            : '支持中文 / 拼音 / 首字母搜索，选中即实时同步云端并切换打招呼目标'}
         </span>
       </div>
 
@@ -461,6 +481,18 @@ export function BossJobMappingPanel({
             const selectedCloudJob = selectedCloudComp?.jobs.find(
               (j) => j.job_id === draft?.jobId,
             );
+            const subtitleParts = [bJob.company, bJob.city, bJob.salary].filter(Boolean);
+            const hasMetrics =
+              Boolean(bJob.metrics_available) ||
+              typeof bJob.viewed_me_count === 'number' ||
+              typeof bJob.chatted_count === 'number' ||
+              typeof bJob.interested_count === 'number';
+            const statusTone =
+              bJob.status === 'active'
+                ? 'active'
+                : bJob.status === 'pending'
+                  ? 'pending'
+                  : 'inactive';
 
             return (
               <div
@@ -469,11 +501,38 @@ export function BossJobMappingPanel({
               >
                 <div className="boss-map-row__head">
                   <div className="boss-map-row__title-wrap">
-                    <span className="boss-map-row__title" title={bJob.title}>
-                      {bJob.title}
-                    </span>
-                    {bJob.summary && (
-                      <span className="boss-map-row__meta">{bJob.summary}</span>
+                    <div className="boss-map-row__title-line">
+                      <span className="boss-map-row__title" title={bJob.title}>
+                        {bJob.title}
+                      </span>
+                      <span className={`boss-job-status-tag boss-job-status-tag--${statusTone}`}>
+                        {bJob.status_label || '开放中'}
+                      </span>
+                    </div>
+                    {subtitleParts.length > 0 && (
+                      <span className="boss-map-row__meta">{subtitleParts.join(' · ')}</span>
+                    )}
+                    {hasMetrics && (
+                      <div
+                        className="boss-map-row__metrics"
+                        aria-label={`看过我 ${bJob.viewed_me_count ?? 0}，沟通过 ${bJob.chatted_count ?? 0}，感兴趣 ${bJob.interested_count ?? 0}`}
+                      >
+                        <span>
+                          看过我 <strong>{bJob.viewed_me_count ?? 0}</strong>
+                        </span>
+                        <span className="boss-map-row__metric-sep" aria-hidden="true">
+                          ·
+                        </span>
+                        <span>
+                          沟通过 <strong>{bJob.chatted_count ?? 0}</strong>
+                        </span>
+                        <span className="boss-map-row__metric-sep" aria-hidden="true">
+                          ·
+                        </span>
+                        <span>
+                          感兴趣 <strong>{bJob.interested_count ?? 0}</strong>
+                        </span>
+                      </div>
                     )}
                   </div>
 
@@ -486,7 +545,7 @@ export function BossJobMappingPanel({
                     ) : isSynced ? (
                       <span className="cloud-pill cloud-pill--ok">
                         <CheckCircle2 size={10} />
-                        {draft?.justSavedLabel || (isCurrentTarget ? '当前生效' : '已同步')}
+                        {draft?.justSavedLabel || '已同步'}
                       </span>
                     ) : draft?.suggested ? (
                       <span className="cloud-pill cloud-pill--warn">
@@ -532,15 +591,48 @@ export function BossJobMappingPanel({
                 </div>
 
                 <div className="boss-map-row__foot">
-                  <label className="boss-map-row__reply-toggle">
-                    <input
-                      type="checkbox"
-                      checked={draft?.replyEnabled ?? true}
-                      disabled={draft?.saving}
-                      onChange={(e) => handleReplyToggle(bJob, e.target.checked)}
-                    />
-                    <span>自动回复</span>
-                  </label>
+                  <div className="boss-map-row__foot-left">
+                    <button
+                      type="button"
+                      className={`boss-target-radio ${isCurrentTarget ? 'is-selected' : ''}`}
+                      disabled={
+                        draft?.saving ||
+                        isCurrentTarget ||
+                        draft?.companyId == null ||
+                        draft?.jobId == null
+                      }
+                      title={
+                        isCurrentTarget
+                          ? '当前托管打招呼使用的目标岗位'
+                          : draft?.companyId != null && draft?.jobId != null
+                            ? '切换为当前打招呼目标岗位'
+                            : '请先选择云端企业与岗位'
+                      }
+                      onClick={() => {
+                        if (draft?.companyId && draft?.jobId) {
+                          void applyLiveMapping(
+                            bJob,
+                            draft.companyId,
+                            draft.jobId,
+                            draft.replyEnabled,
+                          );
+                        }
+                      }}
+                    >
+                      {isCurrentTarget ? <Target size={11} /> : <Circle size={11} />}
+                      <span>{isCurrentTarget ? '当前打招呼目标' : '设为打招呼目标'}</span>
+                    </button>
+
+                    <label className="boss-map-row__reply-toggle">
+                      <input
+                        type="checkbox"
+                        checked={draft?.replyEnabled ?? true}
+                        disabled={draft?.saving}
+                        onChange={(e) => handleReplyToggle(bJob, e.target.checked)}
+                      />
+                      <span>自动回复</span>
+                    </label>
+                  </div>
 
                   <div className="boss-map-row__foot-right">
                     {selectedCloudJob && (
@@ -551,9 +643,9 @@ export function BossJobMappingPanel({
                       >
                         <BookOpen size={10} />
                         {selectedCloudJob.wordbook
-                          ? `词库v${selectedCloudJob.wordbook.version}`
+                          ? `词库 v${selectedCloudJob.wordbook.version}`
                           : '无词库'}
-                        {selectedCloudJob.rag_sync.rag_ready ? ' · RAG✓' : ''}
+                        {selectedCloudJob.rag_sync.rag_ready ? ' · RAG 就绪' : ''}
                       </span>
                     )}
 
@@ -574,24 +666,6 @@ export function BossJobMappingPanel({
                         采纳并生效
                       </button>
                     )}
-
-                    {isSynced && !isCurrentTarget && draft?.companyId && draft?.jobId && (
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-xs"
-                        disabled={draft.saving}
-                        onClick={() =>
-                          void applyLiveMapping(
-                            bJob,
-                            draft.companyId!,
-                            draft.jobId!,
-                            draft.replyEnabled,
-                          )
-                        }
-                      >
-                        设为当前目标
-                      </button>
-                    )}
                   </div>
                 </div>
 
@@ -606,6 +680,51 @@ export function BossJobMappingPanel({
           })}
         </div>
       )}
+
+      {/* Minimalist 1-Line Yesterday Performance Sync Strip */}
+      <div
+        className={`perf-sync-bar ${performanceSync?.synced ? 'is-synced' : ''}`}
+        role="status"
+        aria-live="polite"
+      >
+        <div
+          className="perf-sync-bar__info"
+          title={
+            performanceSync?.all_jobs_metrics
+              ? `我看过 ${performanceSync.all_jobs_metrics.viewed_by_me ?? 0} · 看过我 ${performanceSync.all_jobs_metrics.viewed_me ?? 0} · 我打招呼 ${performanceSync.all_jobs_metrics.greeted_by_me ?? 0} · 牛人新招呼 ${performanceSync.all_jobs_metrics.candidate_new_greetings ?? 0} · 我沟通 ${performanceSync.all_jobs_metrics.chatted_by_me ?? 0} · 收获简历 ${performanceSync.all_jobs_metrics.resumes_received ?? 0} · 交换电话微信 ${performanceSync.all_jobs_metrics.exchanged_contact ?? 0} · 接受面试 ${performanceSync.all_jobs_metrics.interview_accepted ?? 0}`
+              : '采集 BOSS「数据」页昨日全部 8 项业绩并上报云端 SQL'
+          }
+        >
+          {performanceSyncing ? (
+            <Loader2 size={12} className="spin text-brand" />
+          ) : performanceSync?.synced ? (
+            <CheckCircle2 size={12} className="text-ok" />
+          ) : performanceSync ? (
+            <Clock size={12} className="text-muted" />
+          ) : (
+            <BarChart3 size={12} className="text-muted" />
+          )}
+          <span className="perf-sync-bar__text">
+            {performanceSyncing
+              ? '正在采集昨日业绩数据...'
+              : performanceSync?.synced
+                ? `昨日业绩(${performanceSync.stat_date})已同步`
+                : performanceSync?.stat_date
+                  ? performanceSync.message || `昨日业绩(${performanceSync.stat_date})待同步`
+                  : '昨日业绩待同步'}
+          </span>
+        </div>
+        <button
+          type="button"
+          className="btn btn-secondary btn-xs perf-sync-bar__btn"
+          disabled={performanceSyncing || busyTop !== null}
+          onClick={() => void onSyncPerformance(true)}
+          title="重新采集 BOSS 数据页前一天（回查昨日）全部个人业绩并同步云端"
+        >
+          <RefreshCw size={10} className={performanceSyncing ? 'spin' : ''} />
+          重采昨日业绩
+        </button>
+      </div>
     </section>
   );
 }

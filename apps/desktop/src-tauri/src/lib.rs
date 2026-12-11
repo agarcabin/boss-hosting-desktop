@@ -13,7 +13,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, State};
 
-use crate::dock_geometry::DockMode;
+use crate::dock_geometry::{
+    DockMode, MIN_WINDOW_PHYSICAL_HEIGHT, MIN_WINDOW_PHYSICAL_WIDTH,
+};
 use crate::dock_manager::{BossWindowEvent, DockManager};
 use crate::sidecar::SidecarManager;
 use crate::single_instance::{detect_legacy_conflicts, SingleInstanceGuard};
@@ -97,8 +99,26 @@ async fn get_anomaly_status(
     invoke_sidecar_rpc(state.sidecar.clone(), "anomaly.status".to_string(), payload).await
 }
 
+/// Clear any large minimum window width on the Tauri WebviewWindow so Win32 WM_GETMINMAXINFO
+/// never blocks `SetWindowPos` from shrinking the collapsed edge strip to `round(10.0 * scale)`.
+pub fn relax_window_min_size_for_docking<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.set_min_size(Some(tauri::Size::Physical(tauri::PhysicalSize::new(
+            MIN_WINDOW_PHYSICAL_WIDTH,
+            MIN_WINDOW_PHYSICAL_HEIGHT,
+        ))));
+    }
+}
+
 #[tauri::command]
-fn set_dock_mode(state: State<'_, AppState>, mode: DockMode) -> Result<BossWindowEvent, String> {
+fn set_dock_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: DockMode,
+) -> Result<BossWindowEvent, String> {
+    if mode == DockMode::DockedStrip {
+        relax_window_min_size_for_docking(&app);
+    }
     state.dock.set_mode(mode)
 }
 
@@ -113,7 +133,11 @@ fn dock_pointer_enter(state: State<'_, AppState>) -> Result<Option<BossWindowEve
 }
 
 #[tauri::command]
-fn dock_pointer_leave(state: State<'_, AppState>) -> Result<Option<BossWindowEvent>, String> {
+fn dock_pointer_leave(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<BossWindowEvent>, String> {
+    relax_window_min_size_for_docking(&app);
     state.dock.handle_pointer_leave()
 }
 
@@ -136,6 +160,9 @@ fn set_standalone_auth_mode(
     state: State<'_, AppState>,
     enabled: bool,
 ) -> Result<BossWindowEvent, String> {
+    if !enabled {
+        relax_window_min_size_for_docking(&app);
+    }
     let ev = state.dock.set_standalone_auth_mode(enabled)?;
     sync_window_taskbar_visibility(&app, enabled);
     let _ = app.emit("event.boss_window", &ev);
@@ -372,6 +399,9 @@ pub fn run() {
             #[cfg(windows)]
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.set_skip_taskbar(false);
+                let _ = main_win.set_min_size(Some(tauri::Size::Physical(
+                    tauri::PhysicalSize::new(MIN_WINDOW_PHYSICAL_WIDTH, MIN_WINDOW_PHYSICAL_HEIGHT),
+                )));
                 if let Ok(hwnd) = main_win.hwnd() {
                     #[allow(clippy::unnecessary_cast)]
                     let raw_hwnd = hwnd.0 as isize;

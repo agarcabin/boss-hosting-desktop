@@ -24,6 +24,7 @@ import type {
   DailyMappingResult,
   JobSummary,
   LogEntry,
+  PerformanceSyncStatus,
   PlatformStatusResult,
   RunStatusResult,
   SelectorCatalogResult,
@@ -32,7 +33,6 @@ import type {
 } from '../types/ipc';
 import { ipc, normalizeRunStatus } from '../lib/ipc';
 import { FocusSafeInput } from './FocusSafeField';
-import { CloudJobSelectorCard, type CloudJobSelection } from './CloudJobSelectorCard';
 import { BossJobMappingPanel } from './BossJobMappingPanel';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 
@@ -46,10 +46,12 @@ interface HostingTabProps {
   selectorCatalog: SelectorCatalogResult | null;
   publishedJobs: BossPublishedJob[];
   publishedJobsMeta: Omit<BossPublishedJobsResult, 'jobs'> | null;
+  performanceSync: PerformanceSyncStatus | null;
   onPublishedJobsChange: (
     jobs: BossPublishedJob[],
     meta: Omit<BossPublishedJobsResult, 'jobs'> | null,
   ) => void;
+  onPerformanceSyncChange: (next: PerformanceSyncStatus | null) => void;
   onSelectJobId: (id: string) => void;
   onRunStatusChange: (next: RunStatusResult) => void;
   onRefreshSelectorCatalog: () => Promise<void>;
@@ -70,7 +72,9 @@ export function HostingTab({
   selectorCatalog,
   publishedJobs,
   publishedJobsMeta,
+  performanceSync,
   onPublishedJobsChange,
+  onPerformanceSyncChange,
   onSelectJobId,
   onRunStatusChange,
   onRefreshSelectorCatalog,
@@ -83,7 +87,6 @@ export function HostingTab({
   const [targetCount, setTargetCount] = useState<number>(runStatus.target_count || 25);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [selfCheck, setSelfCheck] = useState<SelfCheckResult | null>(null);
-  const [selectedCloudJob, setSelectedCloudJob] = useState<CloudJobSelection | null>(null);
   const [offlineFallbackOpen, setOfflineFallbackOpen] = useState<boolean>(false);
 
   const isRunning = runStatus.phase === 'running';
@@ -155,14 +158,41 @@ export function HostingTab({
   const handleFetchPublishedJobs = async () => {
     setBusyAction('fetch_jobs');
     try {
-      const res = await ipc.bossFetchPublishedJobs({ allow_navigation: true });
+      const res = await ipc.bossFetchPublishedJobs({
+        allow_navigation: true,
+        sync_performance: true,
+      });
       const { jobs: list, ...meta } = res;
       onPublishedJobsChange(list || [], meta);
+      if (res.performance_sync) {
+        onPerformanceSyncChange(res.performance_sync);
+      }
       if (res.ok && res.total_count > 0) {
-        onNotify(`已拉取 ${res.total_count} 个 BOSS 已发布岗位`, 'info');
+        const perfHint = res.performance_sync?.synced ? '（含昨日业绩已同步）' : '';
+        onNotify(`已拉取 ${res.total_count} 个 BOSS 已发布岗位${perfHint}`, 'info');
       } else {
         onNotify(res.message || '暂未读取到已发布岗位', res.ok ? 'warn' : 'error');
       }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSyncYesterdayPerformance = async (force = true) => {
+    setBusyAction('perf_sync');
+    try {
+      const res = await ipc.bossSyncYesterdayPerformance({
+        force,
+        collect_per_job: true,
+        allow_navigation: true,
+      });
+      onPerformanceSyncChange(res);
+      onNotify(
+        res.message || (res.synced ? '昨日业绩已同步至云端' : '昨日业绩暂未采集完成'),
+        res.synced ? 'info' : res.ok ? 'warn' : 'error',
+      );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -176,6 +206,7 @@ export function HostingTab({
       const result = await ipc.systemSelfCheck({
         include_screenshot: true,
         fetch_jobs: true,
+        sync_performance: true,
         verify_display_switch: true,
         check_updates: true,
         auto_download_update: true,
@@ -186,6 +217,9 @@ export function HostingTab({
           result.published_jobs,
           result.published_jobs_meta ?? null,
         );
+      }
+      if (result.performance_sync) {
+        onPerformanceSyncChange(result.performance_sync);
       }
       const hasFail = result.items.some((item) => item.status === 'fail');
       if (result.update_check?.ready_to_restart) {
@@ -324,12 +358,12 @@ export function HostingTab({
 
     let jobId = '';
     if (isPlatformOnline) {
-      const targetCloudJobId = activeMapping?.job_id ?? selectedCloudJob?.job_id ?? null;
+      const targetCloudJobId = activeMapping?.job_id ?? null;
       if (targetCloudJobId !== null) {
         jobId = `cloud:${targetCloudJobId}`;
       } else {
         onNotify(
-          '请先在上方「BOSS 岗位 ⇄ 云端映射库」或「云端岗位快速切换」中选择企业与统一岗位',
+          '请先在上方「BOSS 岗位 ⇄ 云端映射库」中为 BOSS 岗位选择云端企业与统一岗位',
           'warn',
         );
         return;
@@ -627,36 +661,24 @@ export function HostingTab({
         )}
       </section>
 
-      {/* Real-Time BOSS Published Jobs <-> Cloud Mapping Library */}
+      {/* Real-Time BOSS Published Jobs <-> Cloud Mapping Library (Single Control Center) */}
       {isPlatformOnline && !isGuestOnline && (
         <BossJobMappingPanel
           platformStatus={platformStatus}
           catalog={selectorCatalog}
           publishedJobs={publishedJobs}
           publishedJobsMeta={publishedJobsMeta}
+          performanceSync={performanceSync}
+          performanceSyncing={busyAction === 'perf_sync'}
           isHostingRunning={isRunning || isPaused}
           onFetchPublishedJobs={handleFetchPublishedJobs}
+          onSyncPerformance={handleSyncYesterdayPerformance}
           onWakeBoss={handleWakeBoss}
           onRefreshCatalog={onRefreshSelectorCatalog}
           onMappingConfirmed={onMappingConfirmed}
           onNotify={onNotify}
         />
       )}
-
-      {/* Quick Cloud Job Selector Card (SearchableSelect + Live Switch) */}
-      <CloudJobSelectorCard
-        platformStatus={platformStatus}
-        catalog={selectorCatalog}
-        activeMapping={platformStatus.active_mapping}
-        activeWordbook={activeWordbook}
-        title="云端岗位快速切换"
-        disabled={isGuestOnline}
-        onRefreshCatalog={onRefreshSelectorCatalog}
-        onMappingConfirmed={onMappingConfirmed}
-        onSelectionChange={setSelectedCloudJob}
-        onOpenAuthGate={onOpenAuthGate}
-        onNotify={onNotify}
-      />
 
       {/* Live Cloud Wordbook Source Status / Unmapped Guidance Banner */}
       {isPlatformOnline && !isGuestOnline && (
@@ -746,13 +768,11 @@ export function HostingTab({
 
       {/* Hosting Target & Run Controls */}
       <section className="card">
-        {isPlatformOnline && (activeMapping || selectedCloudJob) && (
+        {isPlatformOnline && activeMapping && (
           <div className="cloud-active-job-summary">
-            <span className="field-label">当前托管目标</span>
+            <span className="field-label">当前打招呼目标</span>
             <div className="cloud-active-job-summary__val">
-              {activeMapping
-                ? activeMapping.boss_published_title
-                : `${selectedCloudJob!.company_name} · ${selectedCloudJob!.job_title}`}
+              {activeMapping.boss_published_title}
             </div>
           </div>
         )}

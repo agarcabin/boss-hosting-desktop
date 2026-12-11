@@ -39,7 +39,10 @@ _REPLY_BACKEND = str(Path(__file__).resolve().parents[1] / "combined_reply" / "b
 if _REPLY_BACKEND not in sys.path:
     sys.path.insert(0, _REPLY_BACKEND)
 
-from adapters.boss_electron import BossElectronAdapter  # noqa: E402
+from adapters.boss_electron import (  # noqa: E402
+    BossElectronAdapter,
+    yesterday_china_iso,
+)
 import anomaly_monitor as anomaly_mod  # noqa: E402
 import config_provider  # noqa: E402
 import electron_greeting_loop  # noqa: E402
@@ -143,6 +146,12 @@ class SidecarServer:
         self._vdd_installer_fn = vdd_installer_fn
         self._published_jobs: list[dict[str, Any]] = []
         self._published_jobs_meta: dict[str, Any] = {}
+        self._perf_sync_state_path: Path = (
+            Path(db_path).resolve().parent / "performance_sync_state.json"
+            if db_path is not None
+            else state_paths.performance_sync_state_path()
+        )
+        self._performance_sync_state: dict[str, Any] = self._load_performance_sync_state()
         self._secondary_switch_verified: bool = False
         self._secondary_switch_verified_sig: str = ""
         self._secondary_switch_verified_at: float | None = None
@@ -190,6 +199,8 @@ class SidecarServer:
             "system.self_check": self._rpc_system_self_check,
             "system.recall_boss": self._rpc_system_recall_boss,
             "boss.fetch_published_jobs": self._rpc_boss_fetch_published_jobs,
+            "boss.sync_yesterday_performance": self._rpc_boss_sync_yesterday_performance,
+            "boss.performance_sync_status": self._rpc_boss_performance_sync_status,
             "display.install_virtual_display": self._rpc_display_install_virtual_display,
             "display.verify_switch": self._rpc_display_verify_switch,
             "anomaly.status": self._rpc_anomaly_status,
@@ -750,6 +761,268 @@ class SidecarServer:
                 self._secondary_switch_last_error = str(res.get("message") or res.get("code") or "verification_failed")
         return res
 
+    def _load_performance_sync_state(self) -> dict[str, Any]:
+        try:
+            if self._perf_sync_state_path.is_file():
+                raw = json.loads(self._perf_sync_state_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return raw
+        except Exception:
+            pass
+        return {}
+
+    def _save_performance_sync_state(self, state: dict[str, Any]) -> None:
+        try:
+            self._perf_sync_state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._perf_sync_state_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self._perf_sync_state_path)
+        except Exception:
+            pass
+
+    def _sync_mapped_job_metrics_batch(
+        self,
+        published_jobs: list[dict[str, Any]],
+        *,
+        account_label: str = "",
+    ) -> dict[str, Any] | None:
+        """Push latest BOSS live job status & counts for already-mapped jobs via ``POST /api/v1/mappings/batch``."""
+        if (
+            not published_jobs
+            or not self.platform_client.is_authenticated
+            or self.platform_client.offline_mode
+            or self.platform_client.is_guest
+        ):
+            return None
+        daily_list = self.platform_client.daily_mappings_list()
+        if not daily_list:
+            return None
+        by_title = {
+            str(m.get("boss_published_title") or "").strip(): m
+            for m in daily_list
+            if isinstance(m, dict) and str(m.get("boss_published_title") or "").strip()
+        }
+        batch_items: list[dict[str, Any]] = []
+        for job in published_jobs:
+            title = str(job.get("title") or "").strip()
+            mapped = by_title.get(title)
+            if not mapped or mapped.get("job_id") is None:
+                continue
+            batch_items.append(
+                {
+                    "boss_account_label": str(account_label or mapped.get("boss_account_label") or "当前BOSS账号"),
+                    "boss_published_title": title,
+                    "company_id": mapped.get("company_id"),
+                    "job_id": mapped.get("job_id"),
+                    "wordbook_id": mapped.get("wordbook_id"),
+                    "reply_enabled": bool(mapped.get("reply_enabled", True)),
+                    "boss_job_status": str(job.get("status_label") or job.get("status") or ""),
+                    "boss_city": str(job.get("city") or ""),
+                    "boss_salary": str(job.get("salary") or ""),
+                    "viewed_me_count": int(job.get("viewed_me_count") or 0),
+                    "chatted_count": int(job.get("chatted_count") or 0),
+                    "interested_count": int(job.get("interested_count") or 0),
+                }
+            )
+        if not batch_items:
+            return None
+        try:
+            return self.platform_client.sync_daily_mappings_batch(
+                batch_items,
+                boss_account_label=account_label or "当前BOSS账号",
+            )
+        except Exception as exc:
+            self.log("warning", "platform", f"sync_mapped_job_metrics_batch_failed err={type(exc).__name__}: {exc}")
+            return None
+
+    def _enrich_performance_records_with_mappings(
+        self,
+        records: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        daily_list = self.platform_client.daily_mappings_list()
+        by_title = {
+            str(m.get("boss_published_title") or "").strip(): m
+            for m in daily_list
+            if isinstance(m, dict) and str(m.get("boss_published_title") or "").strip()
+        }
+        enriched: list[dict[str, Any]] = []
+        for rec in records or []:
+            item = dict(rec)
+            if item.get("scope_type") == "per_job":
+                title = str(item.get("boss_job_title") or "").strip()
+                mapped = by_title.get(title)
+                if mapped:
+                    if item.get("unified_company_id") is None and mapped.get("company_id") is not None:
+                        item["unified_company_id"] = int(mapped["company_id"])
+                    if item.get("unified_job_id") is None and mapped.get("job_id") is not None:
+                        item["unified_job_id"] = int(mapped["job_id"])
+            enriched.append(item)
+        return enriched
+
+    def _sync_yesterday_performance(
+        self,
+        *,
+        force: bool = False,
+        stat_date: str | None = None,
+        collect_per_job: bool = True,
+        allow_navigation: bool = True,
+    ) -> dict[str, Any]:
+        target_date = str(stat_date or yesterday_china_iso()).strip()
+        today_iso = platform_mod._china_today_iso()
+        with self._lock:
+            cached = dict(self._performance_sync_state or {})
+        if (
+            not force
+            and cached.get("stat_date") == target_date
+            and cached.get("synced_on_date") == today_iso
+            and bool(cached.get("uploaded"))
+        ):
+            return {
+                **cached,
+                "ok": True,
+                "synced": True,
+                "skipped_cached": True,
+                "message": f"昨日业绩({target_date})已同步",
+            }
+
+        collect_fn = getattr(self.boss, "collect_daily_performance", None)
+        if not callable(collect_fn):
+            return {
+                "ok": False,
+                "synced": False,
+                "uploaded": False,
+                "skipped_cached": False,
+                "stat_date": target_date,
+                "code": "performance_collector_unavailable",
+                "message": f"当前适配器未支持昨日业绩({target_date})自动采集",
+            }
+
+        collected = dict(
+            collect_fn(
+                stat_date=target_date,
+                collect_per_job=collect_per_job,
+                allow_navigation=allow_navigation,
+            )
+        )
+        if not collected.get("ok") or not collected.get("records"):
+            return {
+                "ok": False,
+                "synced": False,
+                "uploaded": False,
+                "skipped_cached": False,
+                "stat_date": target_date,
+                "code": str(collected.get("code") or "collect_failed"),
+                "message": str(collected.get("message") or f"昨日业绩({target_date})采集未完成"),
+                "all_jobs_metrics": collected.get("all_jobs_metrics") or {},
+                "per_job_count": int(collected.get("per_job_count") or 0),
+                "skipped_jobs": list(collected.get("skipped_jobs") or []),
+            }
+
+        account_label = str(collected.get("boss_account_label") or "当前BOSS账号").strip() or "当前BOSS账号"
+        records = self._enrich_performance_records_with_mappings(list(collected.get("records") or []))
+
+        uploaded = False
+        queued = False
+        upload_error = ""
+        if (
+            self.platform_client.is_authenticated
+            and not self.platform_client.offline_mode
+            and not self.platform_client.is_guest
+        ):
+            try:
+                ingest_res = self.platform_client.ingest_daily_performance(
+                    stat_date=target_date,
+                    boss_account_label=account_label,
+                    records=records,
+                    enqueue_on_failure=True,
+                )
+                uploaded = bool(ingest_res.get("ok"))
+                queued = bool(ingest_res.get("queued"))
+                if not uploaded:
+                    upload_error = str(ingest_res.get("error") or "")
+            except Exception as exc:
+                upload_error = str(exc)
+                self.log("warning", "platform", f"performance_daily_ingest_failed err={type(exc).__name__}: {exc}")
+
+        state_record: dict[str, Any] = {
+            "ok": bool(uploaded or not self.platform_client.is_authenticated or self.platform_client.offline_mode),
+            "synced": bool(uploaded),
+            "uploaded": bool(uploaded),
+            "queued": bool(queued),
+            "skipped_cached": False,
+            "stat_date": target_date,
+            "synced_on_date": today_iso,
+            "synced_at": time.strftime("%H:%M:%S"),
+            "boss_account_label": account_label,
+            "records_count": len(records),
+            "per_job_count": int(collected.get("per_job_count") or 0),
+            "all_jobs_metrics": dict(collected.get("all_jobs_metrics") or {}),
+            "skipped_jobs": list(collected.get("skipped_jobs") or []),
+            "upload_error": upload_error,
+            "message": (
+                f"昨日业绩({target_date})已同步"
+                if uploaded
+                else (
+                    f"昨日业绩({target_date})已采集，待网络恢复补传"
+                    if queued
+                    else (
+                        f"昨日业绩({target_date})采集成功（上报失败：{upload_error}）"
+                        if upload_error
+                        else f"昨日业绩({target_date})已采集（未登录云端）"
+                    )
+                )
+            ),
+        }
+        with self._lock:
+            self._performance_sync_state = dict(state_record)
+        if uploaded:
+            self._save_performance_sync_state(state_record)
+        self.log(
+            "info" if uploaded else "warn",
+            "boss_electron",
+            f"sync_yesterday_performance date={target_date} records={len(records)} uploaded={uploaded} queued={queued}",
+        )
+        return state_record
+
+    def _rpc_boss_performance_sync_status(self, _params: dict[str, Any]) -> dict[str, Any]:
+        target_date = yesterday_china_iso()
+        today_iso = platform_mod._china_today_iso()
+        with self._lock:
+            cached = dict(self._performance_sync_state or {})
+        synced_today = bool(
+            cached.get("stat_date") == target_date
+            and cached.get("synced_on_date") == today_iso
+            and cached.get("uploaded")
+        )
+        if synced_today:
+            return {
+                **cached,
+                "ok": True,
+                "synced": True,
+                "skipped_cached": True,
+                "message": f"昨日业绩({target_date})已同步",
+            }
+        return {
+            "ok": True,
+            "synced": False,
+            "uploaded": False,
+            "skipped_cached": False,
+            "stat_date": target_date,
+            "synced_at": str(cached.get("synced_at") or ""),
+            "all_jobs_metrics": cached.get("all_jobs_metrics") if cached.get("stat_date") == target_date else {},
+            "records_count": int(cached.get("records_count") or 0) if cached.get("stat_date") == target_date else 0,
+            "per_job_count": int(cached.get("per_job_count") or 0) if cached.get("stat_date") == target_date else 0,
+            "message": f"昨日业绩({target_date})待同步",
+        }
+
+    def _rpc_boss_sync_yesterday_performance(self, params: dict[str, Any]) -> dict[str, Any]:
+        return self._sync_yesterday_performance(
+            force=bool(params.get("force", True)),
+            stat_date=str(params.get("stat_date") or "").strip() or None,
+            collect_per_job=bool(params.get("collect_per_job", True)),
+            allow_navigation=bool(params.get("allow_navigation", True)),
+        )
+
     def _rpc_boss_fetch_published_jobs(self, params: dict[str, Any]) -> dict[str, Any]:
         allow_nav = bool(params.get("allow_navigation", True))
         include_closed = bool(params.get("include_closed", False))
@@ -773,6 +1046,18 @@ class SidecarServer:
         with self._lock:
             self._published_jobs = list(result.get("jobs") or [])
             self._published_jobs_meta = {k: v for k, v in result.items() if k != "jobs"}
+        if result.get("ok") and self._published_jobs:
+            batch_res = self._sync_mapped_job_metrics_batch(
+                self._published_jobs,
+                account_label=str(result.get("account_label") or ""),
+            )
+            if batch_res is not None:
+                result["mappings_metrics_synced"] = int(batch_res.get("count") or 0)
+        if bool(params.get("sync_performance", False)) and result.get("ok"):
+            result["performance_sync"] = self._sync_yesterday_performance(
+                force=bool(params.get("force_performance", False)),
+                allow_navigation=allow_nav,
+            )
         self.log(
             "info" if result.get("ok") else "warn",
             "boss_electron",
@@ -952,6 +1237,18 @@ class SidecarServer:
                 item_pub["action"] = pub_action
             items.append(item_pub)
 
+        perf_sync = report.get("performance_sync")
+        if isinstance(perf_sync, dict) and perf_sync.get("stat_date"):
+            perf_ok = bool(perf_sync.get("synced") or perf_sync.get("ok"))
+            items.append(
+                {
+                    "key": "yesterday_performance",
+                    "label": f"昨日业绩采集（{perf_sync.get('stat_date')}）",
+                    "status": "pass" if perf_ok else "warn",
+                    "detail": str(perf_sync.get("message") or "昨日业绩待同步"),
+                }
+            )
+
         shot = report.get("screenshot_check")
         if isinstance(shot, dict):
             items.append(
@@ -1111,6 +1408,18 @@ class SidecarServer:
             else:
                 report["published_jobs"] = list(self._published_jobs)
                 report["published_jobs_meta"] = dict(self._published_jobs_meta)
+
+        # 1b) Auto-collect & ingest yesterday's performance once per day (idempotent)
+        sync_perf_flag = bool(params.get("sync_performance", True))
+        if (
+            sync_perf_flag
+            and str(report.get("state") or "") == "workbench_ready"
+            and callable(getattr(self.boss, "collect_daily_performance", None))
+        ):
+            report["performance_sync"] = self._sync_yesterday_performance(
+                force=bool(params.get("force_performance", False)),
+                allow_navigation=bool(params.get("allow_job_navigation", True)),
+            )
 
         # 2) Monitor topology + mandatory real secondary-display switchability verification
         monitors = report.get("monitors")
@@ -2963,6 +3272,30 @@ class SidecarServer:
         raw_wordbook_id = params.get("wordbook_id")
         if raw_job_id is None:
             raise ValueError("job_id_required")
+
+        # Auto-enrich with live BOSS job metrics cached from the latest fetch when not explicitly provided
+        cached_job: dict[str, Any] = {}
+        with self._lock:
+            for j in self._published_jobs:
+                if str(j.get("title") or "").strip() == boss_published_title:
+                    cached_job = dict(j)
+                    break
+
+        def _opt_str(key: str, fallback_key: str) -> str | None:
+            raw = params.get(key)
+            if raw is not None and str(raw).strip():
+                return str(raw).strip()
+            fb = cached_job.get(fallback_key)
+            return str(fb).strip() if fb is not None and str(fb).strip() else None
+
+        def _opt_int(key: str) -> int | None:
+            raw = params.get(key)
+            if raw is not None:
+                return max(0, int(raw))
+            if cached_job and (cached_job.get("metrics_available") or cached_job.get(key) is not None):
+                return max(0, int(cached_job.get(key) or 0))
+            return None
+
         result = self.platform_client.confirm_daily_mapping(
             boss_account_label=boss_account_label,
             boss_published_title=boss_published_title,
@@ -2971,6 +3304,12 @@ class SidecarServer:
             wordbook_id=int(raw_wordbook_id) if raw_wordbook_id is not None else None,
             reply_enabled=bool(params.get("reply_enabled", True)),
             mapping_date=str(params.get("mapping_date") or "").strip() or None,
+            boss_job_status=_opt_str("boss_job_status", "status_label"),
+            boss_city=_opt_str("boss_city", "city"),
+            boss_salary=_opt_str("boss_salary", "salary"),
+            viewed_me_count=_opt_int("viewed_me_count"),
+            chatted_count=_opt_int("chatted_count"),
+            interested_count=_opt_int("interested_count"),
         )
         self.log(
             "info",

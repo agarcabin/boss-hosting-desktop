@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+/// Minimum physical window width/height configured on the Tauri host so Windows WM_GETMINMAXINFO
+/// never blocks SetWindowPos from shrinking the collapsed edge strip to `round(10.0 * scale)`.
+pub const MIN_WINDOW_PHYSICAL_WIDTH: u32 = 8;
+pub const MIN_WINDOW_PHYSICAL_HEIGHT: u32 = 80;
 /// Logical width (in 96-DPI DIPs) of the collapsed companion edge strip.
 pub const STRIP_LOGICAL_WIDTH: u32 = 10;
 /// Logical width (in 96-DPI DIPs) of the expanded companion drawer / pinned sidebar.
@@ -294,6 +298,13 @@ pub fn compute_pseudo_fullscreen_drawer_width(monitor: MonitorWorkArea) -> i32 {
     } else {
         desired.min(work_w)
     }
+}
+
+/// Return true when Windows WM_GETMINMAXINFO / SM_CXMINTRACK clamped the sidebar HWND wider than
+/// requested (e.g. a collapsed 18px strip stuck at 238px/630px), requiring a `SWP_NOSENDCHANGING`
+/// retry so the collapsed black strip never expands into a wide dark block.
+pub fn enforce_strip_width_needs_retry(actual_width: i32, target_width: i32) -> bool {
+    target_width > 0 && actual_width > target_width + 2
 }
 
 /// Compute the physical-pixel width of the collapsed 10px edge strip.
@@ -614,18 +625,27 @@ impl DockStateMachine {
         }
 
         // Enter joint pseudo-fullscreen when BOSS is maximized or fills the monitor work area.
+        // Preserve the user's collapsed 10px strip state when maximizing from `DockedStrip` so
+        // BOSS expands to `work_area.right - 10*scale` and the sidebar stays a slim edge strip
+        // (never leaving a wide dark block on the right).
         let is_full = is_boss_fullscreen_or_maximized(snapshot);
         if is_full && !self.pseudo_fullscreen_active {
+            let was_collapsed = self.mode == DockMode::DockedStrip
+                || (self.mode == DockMode::DetachedHidden
+                    && self.desired_attached_mode == Some(DockMode::DockedStrip));
             self.pseudo_fullscreen_active = true;
-            self.pseudo_fullscreen_collapsed = false;
-            self.fullscreen_user_unpinned = false;
+            self.pseudo_fullscreen_collapsed = was_collapsed;
+            self.fullscreen_user_unpinned = was_collapsed;
             self.saved_restore = Some(SavedBossRestore {
                 hwnd: snapshot.hwnd,
                 original_rect: snapshot.frame_rect,
                 was_zoomed: snapshot.is_zoomed,
             });
-            self.mode = DockMode::PinnedSplit;
-            return compute_pseudo_fullscreen_placement(snapshot, true, true);
+            let expanded = !was_collapsed;
+            let pinned = !was_collapsed;
+            let placement = compute_pseudo_fullscreen_placement(snapshot, expanded, pinned);
+            self.mode = placement.mode;
+            return placement;
         }
 
         // Stay in joint pseudo-fullscreen while BOSS matches joint fullscreen geometry;
@@ -1444,5 +1464,89 @@ mod tests {
         assert_eq!(clamped.height(), 680);
         assert!(clamped.bottom <= mon_100.work_rect.bottom - 16);
         assert!(clamped.top >= mon_100.work_rect.top + 16);
+    }
+
+    #[test]
+    fn test_collapsed_strip_maximize_boss_preserves_slim_strip_without_black_bar_175dpi() {
+        let mon = gate0_175_monitor(); // 2560x1516 @ 175% DPI -> strip = 18px, drawer = 665px
+        let mut sm = DockStateMachine::new();
+
+        // 1. Start windowed and collapse to the 10px (18px physical) edge strip.
+        let windowed = make_boss(0x8810, Rect::new(120, 80, 1800, 1380), mon);
+        let _ = sm.reconcile(Some(&windowed));
+        let (collapsed_win, _) = sm.collapse_to_strip(Some(&windowed));
+        assert_eq!(collapsed_win.mode, DockMode::DockedStrip);
+        assert_eq!(collapsed_win.sidebar_rect, Some(Rect::new(1800, 80, 1818, 1380)));
+
+        // 2. While collapsed, user clicks Maximize on BOSS (`is_zoomed = true`).
+        //    Must enter joint pseudo-fullscreen in COLLAPSED state:
+        //    BOSS gets [0, 0, 2542, 1516] (99.3% width) and sidebar gets [2542, 0, 2560, 1516] (18px).
+        let mut zoomed = make_boss(0x8810, Rect::new(0, 0, 2560, 1516), mon);
+        zoomed.is_zoomed = true;
+        let p_max = sm.reconcile(Some(&zoomed));
+        assert!(sm.is_pseudo_fullscreen());
+        assert_eq!(p_max.mode, DockMode::DockedStrip);
+        assert!(p_max.is_fullscreen_embedded);
+        assert!(p_max.should_restore_boss_before_move);
+        assert_eq!(p_max.boss_target_rect, Some(Rect::new(0, 0, 2542, 1516)));
+        assert_eq!(p_max.sidebar_rect, Some(Rect::new(2542, 0, 2560, 1516)));
+        let sb = p_max.sidebar_rect.unwrap();
+        assert_eq!(sb.width(), 18, "collapsed strip at 175% DPI must be 18px, never 630px+ black bar");
+        assert!(sb.width() >= MIN_WINDOW_PHYSICAL_WIDTH as i32);
+
+        // 3. Steady-state reconcile after SW_RESTORE + SetWindowPos keeps slim 18px strip.
+        let boss_widened = make_boss(0x8810, Rect::new(0, 0, 2542, 1516), mon);
+        let p_steady = sm.reconcile(Some(&boss_widened));
+        assert_eq!(p_steady.mode, DockMode::DockedStrip);
+        assert_eq!(p_steady.sidebar_rect, Some(Rect::new(2542, 0, 2560, 1516)));
+        assert_eq!(p_steady.boss_target_rect, Some(Rect::new(0, 0, 2542, 1516)));
+
+        // 4. Hovering the 18px strip expands to side-by-side drawer, and leaving re-collapses to 18px.
+        let p_expand = sm.on_pointer_enter(Some(&boss_widened)).expect("hover must expand");
+        assert_eq!(p_expand.mode, DockMode::DockedDrawer);
+        assert_eq!(p_expand.sidebar_rect, Some(Rect::new(1895, 0, 2560, 1516)));
+        assert_eq!(p_expand.boss_target_rect, Some(Rect::new(0, 0, 1895, 1516)));
+
+        let boss_narrowed = make_boss(0x8810, Rect::new(0, 0, 1895, 1516), mon);
+        let p_recollapse = sm.on_pointer_leave(Some(&boss_narrowed)).expect("leave must re-collapse");
+        assert_eq!(p_recollapse.mode, DockMode::DockedStrip);
+        assert_eq!(p_recollapse.sidebar_rect, Some(Rect::new(2542, 0, 2560, 1516)));
+        assert_eq!(p_recollapse.boss_target_rect, Some(Rect::new(0, 0, 2542, 1516)));
+
+        // 5. Dragging BOSS back out to windowed mode honors user's collapsed preference.
+        let p_windowed = sm.reconcile(Some(&windowed));
+        assert!(!sm.is_pseudo_fullscreen());
+        assert_eq!(p_windowed.mode, DockMode::DockedStrip);
+        assert_eq!(p_windowed.sidebar_rect, Some(Rect::new(1800, 80, 1818, 1380)));
+    }
+
+    #[test]
+    fn test_min_window_constraints_never_truncate_collapsed_strip_across_dpis() {
+        // Verify tauri.conf.json has no large minWidth blocking 10*scale strip shrinking.
+        let conf_text = include_str!("../tauri.conf.json");
+        let conf: serde_json::Value = serde_json::from_str(conf_text).expect("valid tauri.conf.json");
+        let win = &conf["app"]["windows"][0];
+        if let Some(min_w) = win.get("minWidth").and_then(|v| v.as_u64()) {
+            assert!(
+                min_w <= 10,
+                "tauri.conf.json minWidth ({min_w}) must be <= 10 so collapsed strip never becomes a wide black bar"
+            );
+        }
+        assert!(MIN_WINDOW_PHYSICAL_WIDTH <= 10);
+
+        for (dpi, expected_strip) in [(96u32, 10i32), (120, 13), (144, 15), (168, 18), (192, 20)] {
+            let mon = MonitorWorkArea {
+                work_rect: Rect::new(0, 0, 2560, 1516),
+                monitor_rect: Rect::new(0, 0, 2560, 1600),
+                dpi_x: dpi,
+                dpi_y: dpi,
+            };
+            let strip_w = compute_pseudo_fullscreen_strip_width(mon);
+            assert_eq!(strip_w, expected_strip);
+            assert!(strip_w >= MIN_WINDOW_PHYSICAL_WIDTH as i32);
+            assert!(!enforce_strip_width_needs_retry(strip_w, strip_w));
+            assert!(enforce_strip_width_needs_retry(630, strip_w));
+            assert!(enforce_strip_width_needs_retry(238, strip_w));
+        }
     }
 }

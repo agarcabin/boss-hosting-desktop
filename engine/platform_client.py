@@ -1319,6 +1319,12 @@ class PlatformClient:
         reply_enabled: bool = True,
         *,
         mapping_date: str | None = None,
+        boss_job_status: str | None = None,
+        boss_city: str | None = None,
+        boss_salary: str | None = None,
+        viewed_me_count: int | None = None,
+        chatted_count: int | None = None,
+        interested_count: int | None = None,
     ) -> dict[str, Any]:
         label = str(boss_account_label or "").strip()
         title = str(boss_published_title or "").strip()
@@ -1336,8 +1342,26 @@ class PlatformClient:
             payload["wordbook_id"] = int(wordbook_id)
         if mapping_date:
             payload["mapping_date"] = str(mapping_date).strip()
+        if boss_job_status is not None and str(boss_job_status).strip():
+            payload["boss_job_status"] = str(boss_job_status).strip()
+        if boss_city is not None and str(boss_city).strip():
+            payload["boss_city"] = str(boss_city).strip()
+        if boss_salary is not None and str(boss_salary).strip():
+            payload["boss_salary"] = str(boss_salary).strip()
+        if viewed_me_count is not None:
+            payload["viewed_me_count"] = max(0, int(viewed_me_count))
+        if chatted_count is not None:
+            payload["chatted_count"] = max(0, int(chatted_count))
+        if interested_count is not None:
+            payload["interested_count"] = max(0, int(interested_count))
 
-        resp = self._request_json("POST", "/mappings/daily", body=payload, auth_required=True)
+        try:
+            resp = self._request_json("POST", "/mappings/daily", body=payload, auth_required=True)
+        except PlatformClientError as exc:
+            if exc.status_code in (404, 405):
+                resp = self._request_json("POST", "/mappings", body=payload, auth_required=True)
+            else:
+                raise
         record = dict(resp)
         record.setdefault("boss_account_label", label)
         record.setdefault("boss_published_title", title)
@@ -1348,12 +1372,112 @@ class PlatformClient:
             record.setdefault("wordbook_id", int(wordbook_id))
         record.setdefault("reply_enabled", bool(reply_enabled))
         record.setdefault("mapping_date", str(mapping_date or _china_today_iso()))
+        for meta_key in (
+            "boss_job_status",
+            "boss_city",
+            "boss_salary",
+            "viewed_me_count",
+            "chatted_count",
+            "interested_count",
+        ):
+            if meta_key in payload:
+                record.setdefault(meta_key, payload[meta_key])
         with self._lock:
             self._active_mapping = dict(record)
             self._daily_mappings[title] = dict(record)
             self._active_wordbook = None
             self._persist_session()
         return record
+
+    def sync_daily_mappings_batch(
+        self,
+        items: list[dict[str, Any]],
+        *,
+        boss_account_label: str = "",
+        mapping_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Batch upsert today's BOSS-to-cloud job mappings with live job metrics via ``POST /api/v1/mappings/batch``."""
+        target_date = str(mapping_date or _china_today_iso()).strip()
+        default_label = str(boss_account_label or "").strip() or "当前BOSS账号"
+        normalized: list[dict[str, Any]] = []
+        for raw in items or []:
+            if not isinstance(raw, dict):
+                continue
+            title = str(raw.get("boss_published_title") or raw.get("boss_job_title") or "").strip()
+            raw_job_id = raw.get("job_id") if raw.get("job_id") is not None else raw.get("unified_job_id")
+            if not title or raw_job_id is None:
+                continue
+            raw_comp_id = raw.get("company_id") if raw.get("company_id") is not None else raw.get("unified_company_id")
+            entry: dict[str, Any] = {
+                "mapping_date": str(raw.get("mapping_date") or target_date).strip(),
+                "boss_account_label": str(raw.get("boss_account_label") or default_label).strip() or default_label,
+                "boss_published_title": title,
+                "boss_job_title": title,
+                "job_id": int(raw_job_id),
+                "unified_job_id": int(raw_job_id),
+                "reply_enabled": bool(raw.get("reply_enabled", True)),
+                "auto_reply_enabled": bool(raw.get("reply_enabled", True)),
+            }
+            if raw_comp_id is not None:
+                entry["company_id"] = int(raw_comp_id)
+                entry["unified_company_id"] = int(raw_comp_id)
+            if raw.get("wordbook_id") is not None:
+                entry["wordbook_id"] = int(raw["wordbook_id"])
+            if raw.get("boss_job_status") is not None and str(raw.get("boss_job_status")).strip():
+                entry["boss_job_status"] = str(raw["boss_job_status"]).strip()
+            if raw.get("boss_city") is not None and str(raw.get("boss_city")).strip():
+                entry["boss_city"] = str(raw["boss_city"]).strip()
+            if raw.get("boss_salary") is not None and str(raw.get("boss_salary")).strip():
+                entry["boss_salary"] = str(raw["boss_salary"]).strip()
+            if raw.get("viewed_me_count") is not None:
+                entry["viewed_me_count"] = max(0, int(raw["viewed_me_count"]))
+            if raw.get("chatted_count") is not None:
+                entry["chatted_count"] = max(0, int(raw["chatted_count"]))
+            if raw.get("interested_count") is not None:
+                entry["interested_count"] = max(0, int(raw["interested_count"]))
+            normalized.append(entry)
+
+        if not normalized:
+            return {"ok": True, "count": 0, "items": []}
+
+        body = {
+            "mapping_date": target_date,
+            "boss_account_label": default_label,
+            "items": normalized,
+        }
+        try:
+            resp = self._request_json("POST", "/mappings/batch", body=body, auth_required=True)
+            resp_items = resp.get("items") if isinstance(resp.get("items"), list) else normalized
+        except PlatformClientError as exc:
+            if exc.status_code not in (404, 405):
+                raise
+            resp_items = []
+            for item in normalized:
+                resp_items.append(
+                    self.confirm_daily_mapping(
+                        boss_account_label=item["boss_account_label"],
+                        boss_published_title=item["boss_published_title"],
+                        company_id=item.get("company_id"),
+                        job_id=item["job_id"],
+                        wordbook_id=item.get("wordbook_id"),
+                        reply_enabled=bool(item.get("reply_enabled", True)),
+                        mapping_date=item.get("mapping_date"),
+                        boss_job_status=item.get("boss_job_status"),
+                        boss_city=item.get("boss_city"),
+                        boss_salary=item.get("boss_salary"),
+                        viewed_me_count=item.get("viewed_me_count"),
+                        chatted_count=item.get("chatted_count"),
+                        interested_count=item.get("interested_count"),
+                    )
+                )
+            resp = {"ok": True, "count": len(resp_items), "items": resp_items}
+
+        with self._lock:
+            for item in resp_items:
+                if isinstance(item, dict) and item.get("boss_published_title") and item.get("job_id") is not None:
+                    self._daily_mappings[str(item["boss_published_title"]).strip()] = dict(item)
+            self._persist_session()
+        return {"ok": True, "count": len(resp_items), **resp}
 
     def get_daily_mappings(self, *, mapping_date: str | None = None) -> dict[str, Any]:
         """Fetch today's BOSS-to-cloud job mappings (merges cloud response with local cache)."""
@@ -2121,6 +2245,64 @@ class PlatformClient:
             raise ValueError("error_report_title_required")
         return self._request_json("POST", "/error-reports", body=payload, auth_required=True)
 
+    def ingest_daily_performance(
+        self,
+        *,
+        stat_date: str,
+        boss_account_label: str,
+        records: list[dict[str, Any]],
+        enqueue_on_failure: bool = True,
+    ) -> dict[str, Any]:
+        """Idempotently ingest yesterday's BOSS performance KPIs to ``POST /api/v1/performance/daily/ingest``."""
+        clean_date = str(stat_date or "").strip()
+        if not clean_date:
+            raise ValueError("stat_date_required")
+        clean_label = str(boss_account_label or "").strip() or "当前BOSS账号"
+        normalized_records: list[dict[str, Any]] = []
+        for raw in records or []:
+            if not isinstance(raw, dict):
+                continue
+            scope = "per_job" if str(raw.get("scope_type") or "").strip() == "per_job" else "all_jobs"
+            ucid = raw.get("unified_company_id")
+            ujid = raw.get("unified_job_id")
+            normalized_records.append(
+                {
+                    "scope_type": scope,
+                    "boss_job_title": str(raw.get("boss_job_title") or "").strip(),
+                    "unified_company_id": int(ucid) if ucid is not None else None,
+                    "unified_job_id": int(ujid) if ujid is not None else None,
+                    "viewed_by_me": max(0, int(raw.get("viewed_by_me") or 0)),
+                    "viewed_me": max(0, int(raw.get("viewed_me") or 0)),
+                    "greeted_by_me": max(0, int(raw.get("greeted_by_me") or 0)),
+                    "candidate_new_greetings": max(0, int(raw.get("candidate_new_greetings") or 0)),
+                    "chatted_by_me": max(0, int(raw.get("chatted_by_me") or 0)),
+                    "resumes_received": max(0, int(raw.get("resumes_received") or 0)),
+                    "exchanged_contact": max(0, int(raw.get("exchanged_contact") or 0)),
+                    "interview_accepted": max(0, int(raw.get("interview_accepted") or 0)),
+                    "raw_metrics": (
+                        dict(raw.get("raw_metrics") or {})
+                        if isinstance(raw.get("raw_metrics"), dict)
+                        else {}
+                    ),
+                }
+            )
+        if not normalized_records:
+            return {"ok": True, "ingested": 0, "queued": False}
+
+        body = {
+            "stat_date": clean_date,
+            "boss_account_label": clean_label,
+            "records": normalized_records,
+        }
+        try:
+            resp = self._request_json("POST", "/performance/daily/ingest", body=body, auth_required=True)
+            return {"ok": True, "queued": False, "ingested": len(normalized_records), **resp}
+        except PlatformClientError as exc:
+            if enqueue_on_failure and exc.retryable:
+                self._enqueue_retry("performance_daily_ingest", body, str(exc))
+                return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
+            raise
+
     def get_latest_desktop_update(
         self,
         *,
@@ -2177,6 +2359,8 @@ class PlatformClient:
                     self._request_json("POST", "/chats/ingest", body=task.payload, auth_required=True)
                 elif task.kind == "unanswered_question":
                     self._request_json("POST", "/unanswered-questions", body=task.payload, auth_required=True)
+                elif task.kind == "performance_daily_ingest":
+                    self._request_json("POST", "/performance/daily/ingest", body=task.payload, auth_required=True)
                 else:
                     dropped += 1
                     continue

@@ -85,6 +85,36 @@ export interface SelfCheckItem {
   action?: string;
 }
 
+export interface PerformanceMetrics8 {
+  viewed_by_me: number;
+  viewed_me: number;
+  greeted_by_me: number;
+  candidate_new_greetings: number;
+  chatted_by_me: number;
+  resumes_received: number;
+  exchanged_contact: number;
+  interview_accepted: number;
+}
+
+export interface PerformanceSyncStatus {
+  ok: boolean;
+  synced: boolean;
+  uploaded?: boolean;
+  queued?: boolean;
+  skipped_cached?: boolean;
+  stat_date: string;
+  synced_on_date?: string;
+  synced_at?: string;
+  boss_account_label?: string;
+  records_count?: number;
+  per_job_count?: number;
+  all_jobs_metrics?: Partial<PerformanceMetrics8>;
+  skipped_jobs?: string[];
+  upload_error?: string;
+  code?: string;
+  message: string;
+}
+
 export interface BossPublishedJob {
   key: string;
   title: string;
@@ -94,8 +124,13 @@ export interface BossPublishedJob {
   salary?: string;
   experience?: string;
   is_collective?: boolean;
-  status: 'active' | 'inactive' | 'unknown';
+  is_competitive?: boolean;
+  status: 'active' | 'pending' | 'inactive' | 'unknown';
   status_label: string;
+  viewed_me_count?: number;
+  chatted_count?: number;
+  interested_count?: number;
+  metrics_available?: boolean;
   summary?: string;
   source?: string;
 }
@@ -106,11 +141,14 @@ export interface BossPublishedJobsResult {
   message: string;
   action_hint?: string;
   source: string;
+  sources?: string[];
   account_label: string;
   jobs: BossPublishedJob[];
   total_count: number;
   active_count: number;
   closed_count: number;
+  mappings_metrics_synced?: number;
+  performance_sync?: PerformanceSyncStatus;
   fetched_at: string;
 }
 
@@ -159,6 +197,7 @@ export interface SelfCheckResult {
   on_secondary_display?: boolean;
   published_jobs?: BossPublishedJob[];
   published_jobs_meta?: Omit<BossPublishedJobsResult, 'jobs'>;
+  performance_sync?: PerformanceSyncStatus;
   update_check?: UpdateCheckResult;
 }
 
@@ -446,6 +485,12 @@ export interface DailyMappingResult {
   job_id: number;
   wordbook_id: number | null;
   reply_enabled: boolean;
+  boss_job_status?: string;
+  boss_city?: string;
+  boss_salary?: string;
+  viewed_me_count?: number;
+  chatted_count?: number;
+  interested_count?: number;
   effective_wordbook?: EffectiveWordbookInfo | null;
   hot_reloaded?: boolean;
   daily_mappings?: DailyMappingResult[];
@@ -569,6 +614,12 @@ export interface DailyMappingPayload {
   wordbook_id?: number | null;
   reply_enabled?: boolean;
   mapping_date?: string;
+  boss_job_status?: string;
+  boss_city?: string;
+  boss_salary?: string;
+  viewed_me_count?: number;
+  chatted_count?: number;
+  interested_count?: number;
 }
 
 export interface SyncedWordbookItem {

@@ -21,6 +21,7 @@ import type {
   HostInfo,
   JobSummary,
   LogEntry,
+  PerformanceSyncStatus,
   PlatformStatusResult,
   ReplyMappingRow,
   ReplyQueueEvent,
@@ -151,6 +152,7 @@ export function App(): React.JSX.Element {
     BossPublishedJobsResult,
     'jobs'
   > | null>(null);
+  const [performanceSync, setPerformanceSync] = useState<PerformanceSyncStatus | null>(null);
   const [runStatus, setRunStatus] = useState<RunStatusResult>(DEFAULT_RUN_STATUS);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string>('');
@@ -292,20 +294,35 @@ export function App(): React.JSX.Element {
         }
       }
 
-      const [cfgRes, jobsRes, statusRes, anomalyRes, mapRes, takeRes, logRes, platRes, errStatRes, updStatRes] =
-        await Promise.allSettled([
-          ipc.configGet(),
-          ipc.jobsList(),
-          ipc.runStatus(),
-          ipc.getAnomalyStatus(),
-          ipc.replyMappingsGet(),
-          ipc.replyTakeoversList(),
-          ipc.logsRecent(60),
-          ipc.platformStatus(),
-          ipc.errorReportStatus(),
-          ipc.updaterStatus(),
-        ]);
+      const [
+        cfgRes,
+        jobsRes,
+        statusRes,
+        anomalyRes,
+        mapRes,
+        takeRes,
+        logRes,
+        platRes,
+        errStatRes,
+        updStatRes,
+        perfStatRes,
+      ] = await Promise.allSettled([
+        ipc.configGet(),
+        ipc.jobsList(),
+        ipc.runStatus(),
+        ipc.getAnomalyStatus(),
+        ipc.replyMappingsGet(),
+        ipc.replyTakeoversList(),
+        ipc.logsRecent(60),
+        ipc.platformStatus(),
+        ipc.errorReportStatus(),
+        ipc.updaterStatus(),
+        ipc.bossPerformanceSyncStatus(),
+      ]);
       if (!active) return;
+      if (perfStatRes.status === 'fulfilled') {
+        setPerformanceSync(perfStatRes.value);
+      }
       if (errStatRes.status === 'fulfilled') {
         setErrorReportsPending(errStatRes.value.pending_count || 0);
       }
@@ -1029,7 +1046,9 @@ export function App(): React.JSX.Element {
             selectorCatalog={selectorCatalog}
             publishedJobs={publishedJobs}
             publishedJobsMeta={publishedJobsMeta}
+            performanceSync={performanceSync}
             onPublishedJobsChange={handlePublishedJobsChange}
+            onPerformanceSyncChange={setPerformanceSync}
             onSelectJobId={setSelectedJobId}
             onRunStatusChange={setRunStatus}
             onRefreshSelectorCatalog={refreshSelectorCatalog}

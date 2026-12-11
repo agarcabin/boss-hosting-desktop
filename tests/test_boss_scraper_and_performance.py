@@ -1,0 +1,828 @@
+"""Regression tests for refactored BOSS job card scraper, Data-page merge,
+real-time mapping metrics sync, and yesterday (回查YYYY-MM-DD) 8-KPI performance ingest.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+ENGINE = ROOT / "engine"
+for p in (str(ENGINE), str(ROOT)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from adapters import boss_electron as be  # noqa: E402
+import config_provider  # noqa: E402
+from hosting_sidecar import protocol, server  # noqa: E402
+import platform_client as pc  # noqa: E402
+import secrets_dpapi  # noqa: E402
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, sec: float) -> None:
+        self.now += max(0.0, float(sec))
+
+
+class _Node:
+    def __init__(
+        self,
+        ct: int,
+        *,
+        name: str = "",
+        value: str = "",
+        cls: str = "",
+        aid: str = "",
+        offscreen: bool = False,
+        legacy_action: str = "",
+        children: list[_Node] | None = None,
+        on_invoke=None,
+    ) -> None:
+        self.CurrentControlType = ct
+        self.CurrentName = name
+        self.CurrentClassName = cls
+        self.CurrentAutomationId = aid
+        self.CurrentIsOffscreen = offscreen
+        self._value = value
+        self._legacy_action = legacy_action
+        self.children = list(children or [])
+        self._on_invoke = on_invoke
+
+    def GetCurrentPropertyValue(self, prop_id: int):
+        if prop_id == 30045:
+            return self._value
+        return None
+
+    def GetCurrentPattern(self, pattern_id: int):
+        if pattern_id == be.PAT_LEGACY and (self._legacy_action or self._on_invoke is not None):
+            cb = self._on_invoke
+            action = self._legacy_action or "点击"
+
+            class _Legacy:
+                CurrentDefaultAction = action
+
+                def DoDefaultAction(self_inner):
+                    if cb is not None:
+                        cb()
+
+            return _Legacy()
+        return None
+
+
+class _FakeWalker:
+    def GetFirstChildElement(self, el: _Node):
+        return el.children[0] if getattr(el, "children", None) else None
+
+    def GetNextSiblingElement(self, el: _Node):
+        return None
+
+
+class _TreeWalker:
+    """Walker supporting parent/sibling links across an arbitrary _Node tree."""
+
+    def __init__(self, root: _Node) -> None:
+        self._next: dict[int, _Node | None] = {}
+        self._index(root)
+
+    def _index(self, node: _Node) -> None:
+        kids = getattr(node, "children", []) or []
+        for idx, child in enumerate(kids):
+            self._next[id(child)] = kids[idx + 1] if idx + 1 < len(kids) else None
+            self._index(child)
+
+    def refresh(self, root: _Node) -> None:
+        self._next.clear()
+        self._index(root)
+
+    def GetFirstChildElement(self, el: _Node):
+        kids = getattr(el, "children", []) or []
+        return kids[0] if kids else None
+
+    def GetNextSiblingElement(self, el: _Node):
+        return self._next.get(id(el))
+
+
+class _FakeBackend:
+    def __init__(self) -> None:
+        self.processes: list[be.ProcessInfo] = [be.ProcessInfo(pid=900, exe="boss-zhipin.exe")]
+        self.windows: list[be.WindowInfo] = [
+            be.WindowInfo(
+                hwnd=0x6100,
+                pid=900,
+                class_name="Chrome_WidgetWin_0",
+                title="BOSS直聘",
+                is_visible=True,
+                width=1920,
+                height=1040,
+                is_on_primary_monitor=True,
+                monitor_device=r"\\.\DISPLAY1",
+            )
+        ]
+        self.docs_by_hwnd: dict[int, list[be.DocumentInfo]] = {}
+        self.walker: _TreeWalker | None = None
+
+    def list_boss_processes(self):
+        return list(self.processes)
+
+    def list_top_windows(self, pids):
+        return [w for w in self.windows if w.pid in pids]
+
+    def list_render_child_hwnds(self, hwnd):
+        return []
+
+    def find_documents_for_hwnd(self, hwnd):
+        return list(self.docs_by_hwnd.get(hwnd, []))
+
+    def get_raw_view_walker(self):
+        return self.walker
+
+    def list_display_monitors(self):
+        return [
+            {
+                "index": 0,
+                "is_primary": True,
+                "device": r"\\.\DISPLAY1",
+                "rect": [0, 0, 2560, 1600],
+                "work_rect": [0, 0, 2560, 1516],
+                "width": 2560,
+                "height": 1600,
+            }
+        ]
+
+    def launch_exe(self, exe_path):
+        pass
+
+    def capture_print_window_bgra(self, hwnd, flags=be.PW_RENDERFULLCONTENT):
+        return b"\x00", 1, 1
+
+
+class _MemoryCipher:
+    def protect(self, data: bytes) -> bytes:
+        return data
+
+    def unprotect(self, data: bytes) -> bytes:
+        return data
+
+
+class _PlatformStubHandler(BaseHTTPRequestHandler):
+    state: dict = {}
+
+    def log_message(self, format, *args):
+        return
+
+    def _send_json(self, status: int, body: dict) -> None:
+        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length > 0 else b"{}"
+        return json.loads(raw.decode("utf-8"))
+
+    def do_POST(self) -> None:
+        path = self.path.split("?", 1)[0]
+        body = self._read_json()
+
+        if path == "/api/v1/auth/login":
+            self._send_json(
+                200,
+                {
+                    "access_token": "tok_test_perf_sync_123456",
+                    "user": {
+                        "id": 7,
+                        "username": "recruiter_demo",
+                        "display_name": "测试招聘专员",
+                        "role": "recruiter",
+                        "team_id": "t1",
+                        "team_name": "示例一组",
+                        "is_active": True,
+                    },
+                    "ai_profile": {"configured": True, "provider": "deepseek", "model": "deepseek-chat"},
+                },
+            )
+            return
+
+        if path in ("/api/v1/mappings/daily", "/api/v1/mappings"):
+            self.state.setdefault("mapping_posts", []).append({"path": path, "body": body})
+            rec = {
+                "id": len(self.state["mapping_posts"]),
+                "mapping_date": body.get("mapping_date") or "2026-12-11",
+                **body,
+            }
+            self._send_json(200, rec)
+            return
+
+        if path == "/api/v1/mappings/batch":
+            self.state.setdefault("batch_posts", []).append(body)
+            items = body.get("items") or []
+            self._send_json(200, {"ok": True, "count": len(items), "items": items})
+            return
+
+        if path == "/api/v1/performance/daily/ingest":
+            if self.state.get("fail_next_ingest_503"):
+                self.state["fail_next_ingest_503"] = False
+                self._send_json(503, {"code": "service_unavailable", "message": "temporary"})
+                return
+            self.state.setdefault("perf_ingests", []).append(body)
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "stat_date": body.get("stat_date"),
+                    "upserted": len(body.get("records") or []),
+                },
+            )
+            return
+
+        self._send_json(404, {"code": "not_found"})
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        if path == "/api/v1/wordbooks/effective":
+            self._send_json(200, {"items": []})
+            return
+        self._send_json(404, {"code": "not_found"})
+
+
+class BossJobScraperAndMetricsTests(unittest.TestCase):
+    def test_promo_banners_and_subtitle_groups_rejected_real_titles_and_metrics_extracted(self) -> None:
+        # Promo banners and chrome must never be parsed as jobs
+        self.assertIsNone(
+            be.parse_boss_published_job_card(["想要更多优先曝光机会吗？", "去加曝光", "开放中"])
+        )
+        self.assertIsNone(be.parse_boss_published_job_card(["+ 发布职位", "搜索职位名称", "全部职位类型"]))
+        # Standalone Row-2 subtitle Group (company/city/exp/salary without status/metrics/actions) must be rejected
+        self.assertIsNone(
+            be.parse_boss_published_job_card(["示例汽车部件", "宁波", "经验不限", "学历不限", "7-8K"])
+        )
+
+        # Real BOSS job card with Row-1 title + '集'/'竞' badges, Row-2 subtitle, 3 metrics, and status
+        card1 = be.parse_boss_published_job_card(
+            [
+                "年底结清+镇海短期工+白班计...",
+                "集",
+                "示例智造A · 宁波 · 经验不限 · 学历不限 · 7-8K",
+                "41",
+                "看过我",
+                "13",
+                "沟通过",
+                "0",
+                "感兴趣",
+                "开放中",
+                "编辑",
+            ]
+        )
+        self.assertIsNotNone(card1)
+        assert card1 is not None
+        self.assertEqual(card1["title"], "年底结清+镇海短期工+白班计...")
+        self.assertTrue(card1["is_collective"])
+        self.assertEqual(card1["company"], "示例智造A")
+        self.assertEqual(card1["city"], "宁波")
+        self.assertEqual(card1["salary"], "7-8K")
+        self.assertEqual(card1["viewed_me_count"], 41)
+        self.assertEqual(card1["chatted_count"], 13)
+        self.assertEqual(card1["interested_count"], 0)
+        self.assertTrue(card1["metrics_available"])
+        self.assertEqual(card1["status"], "active")
+        self.assertEqual(card1["status_label"], "开放中")
+
+        # Title with embedded "/7-8K" and trailing '竞' badge + '待开放' status
+        card2 = be.parse_boss_published_job_card(
+            [
+                "短期工+年底结清/7-8K竞",
+                "测试电子B",
+                "宁波",
+                "经验不限",
+                "7-8K",
+                "看过我 28",
+                "沟通过 9",
+                "感兴趣 3",
+                "待开放",
+            ]
+        )
+        self.assertIsNotNone(card2)
+        assert card2 is not None
+        self.assertEqual(card2["title"], "短期工+年底结清/7-8K")
+        self.assertTrue(card2["is_competitive"])
+        self.assertEqual(card2["viewed_me_count"], 28)
+        self.assertEqual(card2["chatted_count"], 9)
+        self.assertEqual(card2["interested_count"], 3)
+        self.assertEqual(card2["status"], "pending")
+        self.assertEqual(card2["status_label"], "待开放")
+
+    def test_document_walker_handles_promo_wrapper_hyperlink_titles_and_subtitle_groups(self) -> None:
+        # Simulates the exact real-world BOSS Job Management DOM hierarchy that tripped up the old scraper:
+        # Outer wrapper Group contains top promo banner + toolbar + list of job cards;
+        # each job card has Row-1 Hyperlink title + nested Row-2 subtitle Group + metrics + status.
+        job_card_1 = _Node(
+            be.CT_LIST_ITEM,
+            children=[
+                _Node(
+                    be.CT_GROUP,
+                    children=[
+                        _Node(be.CT_HYPERLINK, name="年底结清+镇海短期工+白班计..."),
+                        _Node(be.CT_TEXT, name="集"),
+                    ],
+                ),
+                _Node(
+                    be.CT_GROUP,
+                    children=[
+                        _Node(be.CT_TEXT, name="示例企业A"),
+                        _Node(be.CT_TEXT, name="宁波"),
+                        _Node(be.CT_TEXT, name="经验不限"),
+                        _Node(be.CT_TEXT, name="学历不限"),
+                        _Node(be.CT_TEXT, name="7-8K"),
+                    ],
+                ),
+                _Node(
+                    be.CT_GROUP,
+                    children=[
+                        _Node(be.CT_TEXT, name="41"),
+                        _Node(be.CT_TEXT, name="看过我"),
+                        _Node(be.CT_TEXT, name="13"),
+                        _Node(be.CT_TEXT, name="沟通过"),
+                        _Node(be.CT_TEXT, name="2"),
+                        _Node(be.CT_TEXT, name="感兴趣"),
+                    ],
+                ),
+                _Node(be.CT_TEXT, name="开放中"),
+                _Node(be.CT_HYPERLINK, name="编辑"),
+            ],
+        )
+        job_card_2 = _Node(
+            be.CT_LIST_ITEM,
+            children=[
+                _Node(be.CT_HYPERLINK, name="短期工+年底结清/7-8K 竞"),
+                _Node(
+                    be.CT_GROUP,
+                    children=[
+                        _Node(be.CT_TEXT, name="示例企业B"),
+                        _Node(be.CT_TEXT, name="宁波"),
+                        _Node(be.CT_TEXT, name="经验不限"),
+                        _Node(be.CT_TEXT, name="7-8K"),
+                    ],
+                ),
+                _Node(be.CT_TEXT, name="15"),
+                _Node(be.CT_TEXT, name="看过我"),
+                _Node(be.CT_TEXT, name="4"),
+                _Node(be.CT_TEXT, name="沟通过"),
+                _Node(be.CT_TEXT, name="1"),
+                _Node(be.CT_TEXT, name="感兴趣"),
+                _Node(be.CT_TEXT, name="待开放"),
+            ],
+        )
+        doc = _Node(
+            be.CT_DOCUMENT,
+            children=[
+                _Node(
+                    be.CT_GROUP,
+                    children=[
+                        _Node(
+                            be.CT_GROUP,
+                            children=[
+                                _Node(be.CT_TEXT, name="想要更多优先曝光机会吗？"),
+                                _Node(be.CT_BUTTON, name="去加曝光"),
+                            ],
+                        ),
+                        _Node(
+                            be.CT_GROUP,
+                            children=[
+                                _Node(be.CT_BUTTON, name="+ 发布职位"),
+                                _Node(be.CT_EDIT, name="搜索职位名称"),
+                                _Node(be.CT_TEXT, name="全部职位类型"),
+                            ],
+                        ),
+                        _Node(be.CT_LIST, children=[job_card_1, job_card_2]),
+                    ],
+                )
+            ],
+        )
+        walker = _TreeWalker(doc)
+        jobs = be.extract_published_jobs_from_document(
+            doc,
+            walker=walker,
+            doc_url="https://www.zhipin.com/web/client/job/list",
+        )
+        self.assertEqual(
+            [j["title"] for j in jobs],
+            ["年底结清+镇海短期工+白班计...", "短期工+年底结清/7-8K"],
+        )
+        # Ensure promo banner and company names were NOT scraped as job titles
+        for j in jobs:
+            self.assertNotIn("优先曝光", j["title"])
+            self.assertNotIn("示例企业", j["title"])
+        self.assertEqual(jobs[0]["viewed_me_count"], 41)
+        self.assertEqual(jobs[0]["chatted_count"], 13)
+        self.assertEqual(jobs[0]["interested_count"], 2)
+        self.assertEqual(jobs[0]["status_label"], "开放中")
+        self.assertEqual(jobs[1]["status_label"], "待开放")
+
+        # Merge with Position A (Data page「全部职位」dropdown): upgrades truncated title & adds missing job
+        data_dropdown = [
+            be.parse_boss_job_dropdown_option(
+                "年底结清+镇海短期工+白班计时",
+                source="data_recruit_dropdown",
+            ),
+            be.parse_boss_job_dropdown_option(
+                "央企操作普工/五险一金/7-8K",
+                source="data_recruit_dropdown",
+            ),
+        ]
+        merged = be.merge_boss_published_jobs(jobs, [x for x in data_dropdown if x])
+        self.assertEqual(len(merged), 3)
+        self.assertEqual(merged[0]["title"], "年底结清+镇海短期工+白班计时")
+        self.assertEqual(merged[0]["viewed_me_count"], 41)
+        self.assertEqual(merged[0]["chatted_count"], 13)
+        self.assertEqual(merged[1]["title"], "央企操作普工/五险一金/7-8K")
+        self.assertEqual(merged[2]["title"], "短期工+年底结清/7-8K")
+
+
+class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
+    def test_parse_boss_performance_metrics_all_8_fields_and_ignores_trends(self) -> None:
+        tokens = [
+            "数据概览",
+            "回查2026-12-10",
+            "我看过",
+            "128",
+            "较前日 +12%",
+            "看过我",
+            "45",
+            "较前日 -3%",
+            "我打招呼",
+            "62",
+            "牛人新招呼",
+            "14",
+            "我沟通",
+            "19",
+            "收获简历",
+            "6",
+            "交换电话微信",
+            "4",
+            "接受面试",
+            "2",
+        ]
+        parsed = be.parse_boss_performance_metrics(tokens)
+        self.assertEqual(parsed["found_count"], 8)
+        self.assertEqual(
+            parsed["metrics"],
+            {
+                "viewed_by_me": 128,
+                "viewed_me": 45,
+                "greeted_by_me": 62,
+                "candidate_new_greetings": 14,
+                "chatted_by_me": 19,
+                "resumes_received": 6,
+                "exchanged_contact": 4,
+                "interview_accepted": 2,
+            },
+        )
+
+        # Also verify China yesterday helper
+        ref = datetime(2026, 12, 11, 13, 30, tzinfo=timezone(timedelta(hours=8)))
+        self.assertEqual(be.yesterday_china_iso(ref), "2026-12-10")
+        self.assertEqual(be.format_boss_backcheck_date_label("2026-12-10"), "回查2026-12-10")
+
+    def test_end_to_end_collect_yesterday_performance_ingest_and_mapping_metrics_sync(self) -> None:
+        _PlatformStubHandler.state = {
+            "mapping_posts": [],
+            "batch_posts": [],
+            "perf_ingests": [],
+            "fail_next_ingest_503": False,
+        }
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _PlatformStubHandler)
+        base_url = f"http://127.0.0.1:{httpd.server_address[1]}"
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        clock = _FakeClock()
+        backend = _FakeBackend()
+
+        # Dynamic Data-Recruit mock document state
+        ui_state = {
+            "date_menu_open": False,
+            "job_menu_open": False,
+            "selected_date": "今日数据",
+            "selected_job": "全部职位",
+            "restored_recommend": False,
+        }
+
+        metrics_table = {
+            ("回查2026-12-10", "全部职位"): [128, 45, 62, 14, 19, 6, 4, 2],
+            ("回查2026-12-10", "短期工+年底结清/7-8K"): [70, 25, 34, 8, 11, 4, 3, 1],
+            ("今日数据", "全部职位"): [10, 2, 5, 1, 1, 0, 0, 0],
+        }
+
+        data_doc_root = _Node(be.CT_DOCUMENT)
+        walker = _TreeWalker(data_doc_root)
+        backend.walker = walker
+
+        def _rebuild_data_doc() -> None:
+            nums = metrics_table.get(
+                (ui_state["selected_date"], ui_state["selected_job"]),
+                [0, 0, 0, 0, 0, 0, 0, 0],
+            )
+            labels = [
+                "我看过",
+                "看过我",
+                "我打招呼",
+                "牛人新招呼",
+                "我沟通",
+                "收获简历",
+                "交换电话微信",
+                "接受面试",
+            ]
+            children: list[_Node] = [
+                _Node(be.CT_TEXT, name="数据概览"),
+                _Node(
+                    be.CT_BUTTON,
+                    name=ui_state["selected_date"],
+                    legacy_action="点击",
+                    on_invoke=lambda: (
+                        ui_state.__setitem__("date_menu_open", not ui_state["date_menu_open"]),
+                        _rebuild_data_doc(),
+                    ),
+                ),
+                _Node(
+                    be.CT_BUTTON,
+                    name=ui_state["selected_job"],
+                    legacy_action="点击",
+                    on_invoke=lambda: (
+                        ui_state.__setitem__("job_menu_open", not ui_state["job_menu_open"]),
+                        _rebuild_data_doc(),
+                    ),
+                ),
+            ]
+            if ui_state["date_menu_open"]:
+                children.append(
+                    _Node(
+                        be.CT_LIST_ITEM,
+                        name="回查2026-12-10",
+                        legacy_action="点击",
+                        on_invoke=lambda: (
+                            ui_state.__setitem__("selected_date", "回查2026-12-10"),
+                            ui_state.__setitem__("date_menu_open", False),
+                            _rebuild_data_doc(),
+                        ),
+                    )
+                )
+            if ui_state["job_menu_open"]:
+                def _select_job(title: str) -> None:
+                    ui_state["selected_job"] = title
+                    ui_state["job_menu_open"] = False
+                    _rebuild_data_doc()
+
+                def _fail_job() -> None:
+                    raise RuntimeError("transient_dropdown_timeout")
+
+                children.extend(
+                    [
+                        _Node(
+                            be.CT_LIST_ITEM,
+                            name="全部职位",
+                            legacy_action="点击",
+                            on_invoke=lambda: _select_job("全部职位"),
+                        ),
+                        _Node(
+                            be.CT_LIST_ITEM,
+                            name="短期工+年底结清/7-8K",
+                            legacy_action="点击",
+                            on_invoke=lambda: _select_job("短期工+年底结清/7-8K"),
+                        ),
+                        _Node(
+                            be.CT_LIST_ITEM,
+                            name="故障岗位测试项",
+                            legacy_action="点击",
+                            on_invoke=_fail_job,
+                        ),
+                    ]
+                )
+            for lbl, val in zip(labels, nums):
+                children.append(_Node(be.CT_TEXT, name=lbl))
+                children.append(_Node(be.CT_TEXT, name=str(val)))
+
+            data_doc_root.children = children
+            walker.refresh(data_doc_root)
+
+        _rebuild_data_doc()
+
+        def _enter_data_page() -> None:
+            backend.docs_by_hwnd[0x6100] = [
+                be.DocumentInfo(
+                    runtime_id=(77, 1),
+                    url="https://www.zhipin.com/web/client/data-recruit",
+                    source_hwnd=0x6100,
+                    element=data_doc_root,
+                )
+            ]
+
+        shell_doc = _Node(
+            be.CT_DOCUMENT,
+            children=[
+                _Node(
+                    be.CT_HYPERLINK,
+                    name="推荐牛人",
+                    value="https://www.zhipin.com/web/client/recommend",
+                    legacy_action="点击",
+                    on_invoke=lambda: ui_state.__setitem__("restored_recommend", True),
+                ),
+                _Node(
+                    be.CT_HYPERLINK,
+                    name="数据",
+                    value="https://www.zhipin.com/web/client/data-recruit",
+                    legacy_action="点击",
+                    on_invoke=_enter_data_page,
+                ),
+            ],
+        )
+        walker_shell = _TreeWalker(shell_doc)
+
+        # Combine both trees in walker index
+        class _MultiWalker:
+            def GetFirstChildElement(self, el):
+                return walker.GetFirstChildElement(el) or walker_shell.GetFirstChildElement(el)
+
+            def GetNextSiblingElement(self, el):
+                return walker.GetNextSiblingElement(el) or walker_shell.GetNextSiblingElement(el)
+
+        backend.walker = _MultiWalker()
+        backend.docs_by_hwnd[0x6100] = [
+            be.DocumentInfo(
+                runtime_id=(77, 0),
+                url="https://www.zhipin.com/web/client/recommend",
+                source_hwnd=0x6100,
+                element=shell_doc,
+            )
+        ]
+
+        adapter = be.BossElectronAdapter(
+            backend=backend,
+            sleep_fn=clock.sleep,
+            monotonic_fn=clock.monotonic,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            configs = root / "configs"
+            configs.mkdir(parents=True)
+            state_dir = root / "state"
+            state_dir.mkdir(parents=True)
+
+            provider = config_provider.LocalDesktopConfigProvider(
+                configs_root=configs,
+                secrets_store=secrets_dpapi.SecretsStore(
+                    state_dir / "secrets.dpapi",
+                    cipher=_MemoryCipher(),
+                ),
+            )
+            client = pc.PlatformClient(
+                base_url,
+                secrets_store=secrets_dpapi.SecretsStore(
+                    state_dir / "platform_session.dpapi",
+                    cipher=_MemoryCipher(),
+                ),
+            )
+            client.login("recruiter_demo", "secret123456")
+
+            srv = server.SidecarServer(
+                bearer_token=protocol.generate_bearer_token(),
+                provider=provider,
+                boss_adapter=adapter,
+                platform_client=client,
+                db_path=state_dir / "ledger.db",
+                reply_db_path=state_dir / "reply.db",
+            )
+
+            # 1) Confirm mapping with real-time job metrics -> verified sent to cloud API
+            mapped = srv.dispatch(
+                "platform.confirm_mapping",
+                {
+                    "boss_account_label": "示例招聘号",
+                    "boss_published_title": "短期工+年底结清/7-8K",
+                    "company_id": 101,
+                    "job_id": 201,
+                    "reply_enabled": True,
+                    "boss_job_status": "开放中",
+                    "boss_city": "宁波",
+                    "boss_salary": "7-8K",
+                    "viewed_me_count": 41,
+                    "chatted_count": 13,
+                    "interested_count": 2,
+                },
+            )
+            self.assertEqual(mapped["viewed_me_count"], 41)
+            self.assertEqual(mapped["chatted_count"], 13)
+            self.assertEqual(mapped["interested_count"], 2)
+            sent_map_body = _PlatformStubHandler.state["mapping_posts"][-1]["body"]
+            self.assertEqual(sent_map_body["boss_job_status"], "开放中")
+            self.assertEqual(sent_map_body["boss_city"], "宁波")
+            self.assertEqual(sent_map_body["boss_salary"], "7-8K")
+            self.assertEqual(sent_map_body["viewed_me_count"], 41)
+            self.assertEqual(sent_map_body["chatted_count"], 13)
+            self.assertEqual(sent_map_body["interested_count"], 2)
+
+            # 2) Sync yesterday performance via Sidecar RPC -> navigates to 数据, picks 回查2026-12-10,
+            #    collects all_jobs + per_job (skipping failing job gracefully), enriches unified IDs,
+            #    and POSTs to /api/v1/performance/daily/ingest!
+            perf_res = srv.dispatch(
+                "boss.sync_yesterday_performance",
+                {"stat_date": "2026-12-10", "force": True, "collect_per_job": True},
+            )
+            self.assertTrue(perf_res["ok"])
+            self.assertTrue(perf_res["synced"])
+            self.assertTrue(perf_res["uploaded"])
+            self.assertEqual(perf_res["stat_date"], "2026-12-10")
+            self.assertEqual(perf_res["records_count"], 2)
+            self.assertIn("故障岗位测试项", perf_res["skipped_jobs"])
+            self.assertTrue(ui_state["restored_recommend"])
+
+            ingests = _PlatformStubHandler.state["perf_ingests"]
+            self.assertEqual(len(ingests), 1)
+            payload = ingests[0]
+            self.assertEqual(payload["stat_date"], "2026-12-10")
+            self.assertEqual(len(payload["records"]), 2)
+            all_rec = payload["records"][0]
+            self.assertEqual(all_rec["scope_type"], "all_jobs")
+            self.assertEqual(all_rec["viewed_by_me"], 128)
+            self.assertEqual(all_rec["viewed_me"], 45)
+            self.assertEqual(all_rec["greeted_by_me"], 62)
+            self.assertEqual(all_rec["candidate_new_greetings"], 14)
+            self.assertEqual(all_rec["chatted_by_me"], 19)
+            self.assertEqual(all_rec["resumes_received"], 6)
+            self.assertEqual(all_rec["exchanged_contact"], 4)
+            self.assertEqual(all_rec["interview_accepted"], 2)
+
+            job_rec = payload["records"][1]
+            self.assertEqual(job_rec["scope_type"], "per_job")
+            self.assertEqual(job_rec["boss_job_title"], "短期工+年底结清/7-8K")
+            self.assertEqual(job_rec["unified_company_id"], 101)
+            self.assertEqual(job_rec["unified_job_id"], 201)
+            self.assertEqual(job_rec["viewed_by_me"], 70)
+            self.assertEqual(job_rec["interview_accepted"], 1)
+
+            # 3) Second non-forced sync on same day hits local cache without re-scraping or re-uploading
+            cached_res = srv.dispatch(
+                "boss.sync_yesterday_performance",
+                {"stat_date": "2026-12-10", "force": False},
+            )
+            self.assertTrue(cached_res["skipped_cached"])
+            self.assertEqual(len(_PlatformStubHandler.state["perf_ingests"]), 1)
+
+            # 4) Transient 503 on ingest queues retry and flush_retry_queue replays cleanly
+            _PlatformStubHandler.state["fail_next_ingest_503"] = True
+            queued_res = client.ingest_daily_performance(
+                stat_date="2026-12-09",
+                boss_account_label="示例招聘号",
+                records=[all_rec],
+                enqueue_on_failure=True,
+            )
+            self.assertFalse(queued_res["ok"])
+            self.assertTrue(queued_res["queued"])
+            flushed = client.flush_retry_queue()
+            self.assertEqual(flushed["succeeded"], 1)
+            self.assertEqual(len(_PlatformStubHandler.state["perf_ingests"]), 2)
+
+            # 5) Batch mapping metrics sync hits POST /api/v1/mappings/batch
+            batch_res = client.sync_daily_mappings_batch(
+                [
+                    {
+                        "boss_published_title": "短期工+年底结清/7-8K",
+                        "company_id": 101,
+                        "job_id": 201,
+                        "boss_job_status": "开放中",
+                        "boss_city": "宁波",
+                        "boss_salary": "7-8K",
+                        "viewed_me_count": 55,
+                        "chatted_count": 18,
+                        "interested_count": 4,
+                    }
+                ],
+                boss_account_label="示例招聘号",
+            )
+            self.assertTrue(batch_res["ok"])
+            self.assertEqual(len(_PlatformStubHandler.state["batch_posts"]), 1)
+            b_item = _PlatformStubHandler.state["batch_posts"][0]["items"][0]
+            self.assertEqual(b_item["viewed_me_count"], 55)
+            self.assertEqual(b_item["chatted_count"], 18)
+            self.assertEqual(b_item["interested_count"], 4)
+
+
+if __name__ == "__main__":
+    unittest.main()
