@@ -23,14 +23,17 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import queue
+import re
 import secrets
 import socket
 import ssl
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -80,6 +83,65 @@ _LEGACY_DEFAULT_PLATFORM_URLS = frozenset({
 DEFAULT_TIMEOUT_SECONDS = 15.0
 DEFAULT_AI_TIMEOUT_SECONDS = 30.0
 DEFAULT_MAX_RETRY_QUEUE = 200
+DEFAULT_MAX_RETRY_QUEUE_BYTES = 2 * 1024 * 1024
+DEFAULT_MAX_ASSET_PERSIST_BYTES = 64 * 1024
+DEFAULT_MAX_RETRY_ATTEMPTS = 20
+
+VALID_KNOWLEDGE_TRACKS = frozenset({
+    "job_core",
+    "supplemental_qa",
+    "reference_doc",
+})
+
+_RETRY_SENSITIVE_KEYS = frozenset({
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "access_token",
+    "refresh_token",
+    "session_token",
+    "bearer_token",
+    "authorization",
+    "api_key",
+    "llm_api_key",
+    "rag_api_key",
+    "deepseek_api_key",
+    "saved_password",
+    "platform_saved_password",
+    "platform_access_token",
+    "private_key",
+    "x-api-key",
+    "x-auth-token",
+})
+
+_RETRY_SENSITIVE_KEY_PARTS = (
+    "password",
+    "passwd",
+    "secret",
+    "api_key",
+    "private_key",
+    "access_token",
+    "refresh_token",
+    "session_token",
+    "bearer_token",
+)
+
+_RETRY_BINARY_IMAGE_KEYS = frozenset({
+    "original_image_bytes",
+    "highlighted_image_bytes",
+})
+
+_RETRY_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.I,
+)
+_RETRY_BEARER_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}", re.I)
+_RETRY_API_KEY_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{8,}|rag_[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|gho_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,})\b"
+)
+_RETRY_URL_CRED_RE = re.compile(r"(https?://)([^:@/\s]+):([^@/\s]+)@", re.I)
 
 _SCENE_TO_TASK_TYPE: dict[str, str] = {
     "greet_review": "greet_review",
@@ -388,12 +450,192 @@ def _encode_multipart(
     return crlf.join(parts), f"multipart/form-data; boundary={boundary}"
 
 
+def _atomic_write_json_bytes(path: Path, raw_bytes: bytes, *, prefix: str = ".plat-") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _is_sensitive_retry_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    if not low:
+        return False
+    if low in _RETRY_SENSITIVE_KEYS:
+        return True
+    return any(part in low for part in _RETRY_SENSITIVE_KEY_PARTS)
+
+
+def _scrub_retry_text(text: Any, *, max_length: int = 8000) -> str:
+    if text is None:
+        return ""
+    out = str(text)
+    if not out:
+        return ""
+    out = _RETRY_PEM_RE.sub("[PRIVATE_KEY_REDACTED]", out)
+    out = _RETRY_URL_CRED_RE.sub(r"\1[USER_REDACTED]:[SECRET_REDACTED]@", out)
+    out = _RETRY_BEARER_RE.sub(r"\1[TOKEN_REDACTED]", out)
+    out = _RETRY_API_KEY_RE.sub("[API_KEY_REDACTED]", out)
+    if max_length > 0 and len(out) > max_length:
+        out = out[:max_length]
+    return out
+
+
+def _binary_meta_summary(raw: bytes | bytearray) -> dict[str, Any]:
+    blob = bytes(raw)
+    return {
+        "binary_omitted": True,
+        "size_bytes": len(blob),
+        "sha256_prefix": hashlib.sha256(blob).hexdigest()[:16],
+    }
+
+
+def _sanitize_retry_value(value: Any, *, depth: int = 0) -> Any:
+    if depth > 8:
+        return "[MAX_DEPTH]"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return _binary_meta_summary(value)
+    if isinstance(value, str):
+        return _scrub_retry_text(value, max_length=16000)
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_retry_value(item, depth=depth + 1) for item in value]
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            low = key_str.strip().lower()
+            if _is_sensitive_retry_key(low):
+                # Never write credentials, tokens, or API keys to disk.
+                continue
+            if low in _RETRY_BINARY_IMAGE_KEYS:
+                meta_key = low[:-6] + "_meta" if low.endswith("_bytes") else f"{low}_meta"
+                if isinstance(v, (bytes, bytearray)):
+                    cleaned[meta_key] = _binary_meta_summary(v)
+                elif isinstance(v, str) and v:
+                    cleaned[meta_key] = {
+                        "binary_omitted": True,
+                        "size_bytes": len(v.encode("utf-8", errors="ignore")),
+                    }
+                continue
+            cleaned[key_str] = _sanitize_retry_value(v, depth=depth + 1)
+        return cleaned
+    return _scrub_retry_text(repr(value), max_length=1000)
+
+
+def _normalize_knowledge_track(source: Any) -> str:
+    if not isinstance(source, dict):
+        return "unknown"
+    for field_name in (
+        "track",
+        "source_track",
+        "track_type",
+        "source_type",
+        "doc_type",
+        "kind",
+        "layer",
+        "type",
+    ):
+        raw = str(source.get(field_name) or "").strip().lower()
+        if not raw:
+            continue
+        if raw in VALID_KNOWLEDGE_TRACKS:
+            return raw
+        if raw in ("core", "job_jd", "jd", "job_profile", "job_info", "position_core"):
+            return "job_core"
+        if raw in ("qa", "faq", "supplemental", "unanswered_qa", "qa_pair", "qa_supplement"):
+            return "supplemental_qa"
+        if raw in ("reference", "doc", "document", "company_doc", "external_doc", "ref_doc", "reference_document"):
+            return "reference_doc"
+    return "unknown"
+
+
+def _is_internal_knowledge_source(source: Any) -> bool:
+    if not isinstance(source, dict):
+        return False
+    if source.get("is_internal") is True or source.get("internal") is True:
+        return True
+    for field_name in ("visibility", "channel", "audience", "access_level", "exposure"):
+        val = str(source.get(field_name) or "").strip().lower()
+        if val in ("internal", "private", "internal_only", "staff_only"):
+            return True
+    return False
+
+
+def _parse_version_tuple(label: str, fallback_int: int) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(label or ""))]
+    if nums:
+        return tuple(nums)
+    return (int(fallback_int),)
+
+
+def _extract_wordbook_version_meta(item: dict[str, Any]) -> tuple[int, str]:
+    raw_pub = item.get("published_version")
+    raw_ver = item.get("version")
+    raw_label = str(item.get("version_label") or "").strip()
+
+    pub_int = 1
+    for candidate in (raw_pub, raw_ver):
+        if candidate is None or candidate == "":
+            continue
+        if isinstance(candidate, bool):
+            continue
+        if isinstance(candidate, int):
+            pub_int = max(1, candidate)
+            break
+        m = re.search(r"\d+", str(candidate))
+        if m:
+            pub_int = max(1, int(m.group(0)))
+            break
+
+    if raw_label:
+        norm_label = raw_label if raw_label.lower().startswith("v") else f"v{raw_label}"
+    elif isinstance(raw_ver, str) and "." in raw_ver.strip():
+        cleaned = raw_ver.strip()
+        norm_label = cleaned if cleaned.lower().startswith("v") else f"v{cleaned}"
+    else:
+        norm_label = f"v{pub_int}"
+    return pub_int, norm_label
+
+
+def _is_version_upgraded(
+    prev_version: int | None,
+    prev_label: str,
+    cur_version: int,
+    cur_label: str,
+) -> bool:
+    if prev_version is None and not prev_label:
+        return False
+    prev_tuple = _parse_version_tuple(prev_label, prev_version if prev_version is not None else 0)
+    cur_tuple = _parse_version_tuple(cur_label, cur_version)
+    max_len = max(len(prev_tuple), len(cur_tuple))
+    prev_padded = prev_tuple + (0,) * (max_len - len(prev_tuple))
+    cur_padded = cur_tuple + (0,) * (max_len - len(cur_tuple))
+    if cur_padded > prev_padded:
+        return True
+    if prev_version is not None and cur_version > prev_version:
+        return True
+    return False
+
+
 @dataclass
 class _RetryTask:
     kind: str
     payload: dict[str, Any]
     attempts: int = 0
     created_at: float = field(default_factory=time.time)
+    next_retry_at: float = 0.0
     last_error: str = ""
 
 
@@ -412,6 +654,10 @@ class PlatformClient:
         ai_timeout_seconds: float = DEFAULT_AI_TIMEOUT_SECONDS,
         ssl_context: ssl.SSLContext | None = None,
         max_retry_queue: int = DEFAULT_MAX_RETRY_QUEUE,
+        retry_queue_path: Path | str | None = None,
+        max_retry_queue_bytes: int = DEFAULT_MAX_RETRY_QUEUE_BYTES,
+        max_asset_persist_bytes: int = DEFAULT_MAX_ASSET_PERSIST_BYTES,
+        wordbook_versions_path: Path | str | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self._lock = threading.RLock()
@@ -430,6 +676,28 @@ class PlatformClient:
                 in_memory=in_memory,
             )
 
+        if retry_queue_path is not None:
+            self._retry_queue_path: Path | None = Path(retry_queue_path)
+        elif in_memory:
+            self._retry_queue_path = None
+        elif session_path is not None:
+            self._retry_queue_path = Path(session_path).resolve().parent / "platform_retry_queue.json"
+        else:
+            self._retry_queue_path = state_paths.platform_retry_queue_path()
+
+        if wordbook_versions_path is not None:
+            self._wordbook_versions_path: Path | None = Path(wordbook_versions_path)
+        elif in_memory:
+            self._wordbook_versions_path = None
+        elif session_path is not None:
+            self._wordbook_versions_path = Path(session_path).resolve().parent / "wordbook_versions.json"
+        else:
+            self._wordbook_versions_path = state_paths.wordbook_versions_path()
+
+        self._max_retry_queue = max(10, int(max_retry_queue))
+        self._max_retry_queue_bytes = max(4096, int(max_retry_queue_bytes))
+        self._max_asset_persist_bytes = max(0, int(max_asset_persist_bytes))
+
         self._base_url: str = DEFAULT_PLATFORM_BASE_URL
         self._base_url_custom: bool = False
         self._access_token: str = ""
@@ -441,15 +709,18 @@ class PlatformClient:
         self._active_mapping: dict[str, Any] | None = None
         self._daily_mappings: dict[str, dict[str, Any]] = {}
         self._active_wordbook: dict[str, Any] | None = None
+        self._wordbook_versions: dict[str, dict[str, Any]] = {}
         self._saved_username: str = ""
         self._saved_password: str = ""
         self._remember_password: bool = True
         self._auto_login: bool = True
         self._auto_launch_boss: bool = True
         self._auto_login_paused: bool = False
-        self._retry_queue: deque[_RetryTask] = deque(maxlen=max(10, int(max_retry_queue)))
+        self._retry_queue: deque[_RetryTask] = deque(maxlen=self._max_retry_queue)
 
         self._load_persisted_session()
+        self._load_persisted_retry_queue()
+        self._load_wordbook_versions()
         if base_url and str(base_url).strip():
             normalized = normalize_base_url(base_url)
             self._base_url = normalized
@@ -605,6 +876,14 @@ class PlatformClient:
     def pending_queue_size(self) -> int:
         with self._lock:
             return len(self._retry_queue)
+
+    @property
+    def retry_queue_path(self) -> Path | None:
+        return self._retry_queue_path
+
+    @property
+    def wordbook_versions_path(self) -> Path | None:
+        return self._wordbook_versions_path
 
     def can_use_cloud_ai(self) -> bool:
         """Return True iff logged into platform as a formal (non-guest) user with DeepSeek matched."""
@@ -1409,6 +1688,7 @@ class PlatformClient:
         *,
         boss_account_label: str = "",
         mapping_date: str | None = None,
+        enqueue_on_failure: bool = True,
     ) -> dict[str, Any]:
         """Batch upsert today's BOSS-to-cloud job mappings with live job metrics via ``POST /api/v1/mappings/batch``."""
         target_date = str(mapping_date or _china_today_iso()).strip()
@@ -1464,6 +1744,9 @@ class PlatformClient:
             resp_items = resp.get("items") if isinstance(resp.get("items"), list) else normalized
         except PlatformClientError as exc:
             if exc.status_code not in (404, 405):
+                if enqueue_on_failure and exc.retryable:
+                    self._enqueue_retry("daily_mappings_batch", body, str(exc))
+                    return {"ok": False, "queued": True, "count": 0, "error": str(exc), "code": exc.code}
                 raise
             resp_items = []
             for item in normalized:
@@ -1581,11 +1864,92 @@ class PlatformClient:
             items = [i for i in items if i.get("company_id") in (None, int(company_id))]
         if job_id is not None:
             items = [i for i in items if i.get("job_id") in (None, int(job_id))]
+
+        enriched_items: list[dict[str, Any]] = []
+        changed_wordbooks: list[dict[str, Any]] = []
+        any_version_changed = False
+        any_personal_override = False
+        for raw_item in items:
+            if not isinstance(raw_item, dict):
+                continue
+            item = dict(raw_item)
+            wb_id = item.get("wordbook_id") if item.get("wordbook_id") is not None else item.get("id")
+            item_job_id = item.get("job_id")
+            pub_ver, ver_label = _extract_wordbook_version_meta(item)
+            eff_source = str(item.get("effective_source") or "").strip().lower()
+            has_personal = bool(
+                eff_source in ("local_override", "personal_override")
+                or item.get("has_my_override")
+                or item.get("is_personal_override")
+                or item.get("has_personal_override")
+                or isinstance(item.get("personal_override"), dict)
+                or isinstance(item.get("my_override"), dict)
+            )
+            ov_base = item.get("override_base_version")
+            has_newer = bool(
+                item.get("has_newer_team_version")
+                or (has_personal and ov_base is not None and pub_ver > int(ov_base))
+            )
+            ver_check = self._record_and_check_wordbook_version(
+                wordbook_id=int(wb_id) if wb_id is not None else None,
+                job_id=int(item_job_id) if item_job_id is not None else None,
+                published_version=pub_ver,
+                version_label=ver_label,
+            )
+            item["published_version"] = pub_ver
+            item["version_label"] = ver_label
+            item["version_changed"] = bool(ver_check["version_changed"])
+            item["previous_published_version"] = ver_check["previous_published_version"]
+            item["previous_version_label"] = ver_check["previous_version_label"]
+            item["has_personal_override"] = has_personal
+            item["is_personal_override"] = has_personal
+            item["has_newer_team_version"] = has_newer
+            if item["version_changed"]:
+                any_version_changed = True
+            if has_personal:
+                any_personal_override = True
+            if item["version_changed"] or has_newer:
+                changed_wordbooks.append(
+                    {
+                        "wordbook_id": int(wb_id) if wb_id is not None else None,
+                        "job_id": int(item_job_id) if item_job_id is not None else None,
+                        "title": str(item.get("title") or "").strip(),
+                        "job_title": str(item.get("job_title") or "").strip(),
+                        "published_version": pub_ver,
+                        "version_label": ver_label,
+                        "previous_published_version": ver_check["previous_published_version"],
+                        "previous_version_label": ver_check["previous_version_label"],
+                        "version_changed": bool(item["version_changed"]),
+                        "has_personal_override": has_personal,
+                        "has_newer_team_version": has_newer,
+                    }
+                )
+            with self._lock:
+                if self._active_wordbook is not None:
+                    act_wb_id = self._active_wordbook.get("wordbook_id")
+                    act_job_id = self._active_wordbook.get("job_id")
+                    if (wb_id is not None and act_wb_id == int(wb_id)) or (
+                        item_job_id is not None and act_job_id == int(item_job_id)
+                    ):
+                        self._active_wordbook["published_version"] = pub_ver
+                        self._active_wordbook["version_label"] = ver_label
+                        self._active_wordbook["has_personal_override"] = has_personal
+                        self._active_wordbook["is_personal_override"] = has_personal
+                        self._active_wordbook["has_newer_team_version"] = has_newer
+                        if item["version_changed"]:
+                            self._active_wordbook["version_changed"] = True
+                            self._active_wordbook["previous_published_version"] = ver_check["previous_published_version"]
+                            self._active_wordbook["previous_version_label"] = ver_check["previous_version_label"]
+            enriched_items.append(item)
+
         return {
             "ok": True,
             "source": source,
-            "count": len(items),
-            "items": items,
+            "count": len(enriched_items),
+            "items": enriched_items,
+            "version_changed": any_version_changed,
+            "has_personal_override": any_personal_override,
+            "changed_wordbooks": changed_wordbooks,
             "synced_at": _utc_now_iso(),
         }
 
@@ -1933,6 +2297,19 @@ class PlatformClient:
             if is_personal
             else f"云端实时词库（正式版 v{published_version}）"
         )
+        pub_ver_int, version_label = _extract_wordbook_version_meta(
+            {**matched, "published_version": published_version}
+        )
+        ver_check = self._record_and_check_wordbook_version(
+            wordbook_id=final_wb_id,
+            job_id=final_job_id,
+            published_version=pub_ver_int,
+            version_label=version_label,
+        )
+        effective_has_newer = bool(
+            has_newer_team_version
+            or (is_personal and override_base_version is not None and pub_ver_int > int(override_base_version))
+        )
         summary_meta = {
             "job_id": final_job_id,
             "wordbook_id": final_wb_id,
@@ -1942,9 +2319,14 @@ class PlatformClient:
             "source": "personal_override" if is_personal else "team_published",
             "effective_source": "personal_override" if is_personal else "team_published",
             "is_personal_override": is_personal,
-            "published_version": published_version,
+            "has_personal_override": is_personal,
+            "published_version": pub_ver_int,
+            "version_label": version_label,
+            "previous_published_version": ver_check["previous_published_version"],
+            "previous_version_label": ver_check["previous_version_label"],
+            "version_changed": bool(ver_check["version_changed"]),
             "override_base_version": override_base_version,
-            "has_newer_team_version": has_newer_team_version,
+            "has_newer_team_version": effective_has_newer,
             "override_note": override_note,
             "display_label": display_label,
             "cache_path": str(cache_path),
@@ -1968,12 +2350,25 @@ class PlatformClient:
         identity_id: str = "hr-sim",
         conversation: Any = None,
         limit: int = 6,
+        channel: str = "external",
+        include_internal: bool = False,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
-        """Query the Unified Recruiting Platform SQL Knowledge Base (``POST /api/v1/knowledge/query``)."""
+        """Query the Unified Recruiting Platform SQL Knowledge Base (``POST /api/v1/knowledge/query``).
+
+        Hard guard: ``channel="external"`` (default) ALWAYS forces ``include_internal=False``
+        and strips any internal-marked sources returned by the server so candidate-facing
+        replies can never leak internal company memos or red-line notes.
+        """
         qtext = str(question or "").strip()
         if not qtext:
             raise ValueError("question_required")
+
+        resolved_channel = str(channel or "external").strip().lower() or "external"
+        if resolved_channel not in ("external", "internal"):
+            resolved_channel = "external"
+        # Hard guard: external channel MUST NEVER request or accept internal documents.
+        resolved_include_internal = bool(include_internal) if resolved_channel == "internal" else False
 
         with self._lock:
             active_map = dict(self._active_mapping) if self._active_mapping else {}
@@ -1989,6 +2384,8 @@ class PlatformClient:
             "scope": str(scope or "job").strip() or "job",
             "identity_id": str(identity_id or "hr-sim").strip() or "hr-sim",
             "limit": max(1, min(int(limit), 20)),
+            "channel": resolved_channel,
+            "include_internal": resolved_include_internal,
         }
         if resolved_job_id is not None:
             body["job_id"] = resolved_job_id
@@ -2004,13 +2401,45 @@ class PlatformClient:
             auth_required=True,
             timeout_seconds=float(timeout_seconds or self.ai_timeout_seconds),
         )
+        raw_sources = resp.get("sources") if isinstance(resp.get("sources"), list) else []
+        filtered_sources: list[dict[str, Any]] = []
+        source_tracks: list[str] = []
+        blocked_internal_sources = 0
+
+        for src in raw_sources:
+            if isinstance(src, dict):
+                if not resolved_include_internal and _is_internal_knowledge_source(src):
+                    blocked_internal_sources += 1
+                    continue
+                item = dict(src)
+                track = _normalize_knowledge_track(item)
+                if track != "unknown":
+                    item.setdefault("track", track)
+                    if track not in source_tracks:
+                        source_tracks.append(track)
+                filtered_sources.append(item)
+            else:
+                filtered_sources.append(src)
+
+        for top_key in ("source_tracks", "hit_tracks", "tracks"):
+            raw_top_tracks = resp.get(top_key)
+            if isinstance(raw_top_tracks, list):
+                for raw_t in raw_top_tracks:
+                    norm_t = _normalize_knowledge_track({"track": raw_t})
+                    if norm_t in VALID_KNOWLEDGE_TRACKS and norm_t not in source_tracks:
+                        source_tracks.append(norm_t)
+
         return {
             "ok": bool(resp.get("ok", True)),
             "reply": resp.get("reply"),
             "replies": resp.get("replies"),
             "styles": resp.get("styles") if isinstance(resp.get("styles"), list) else [],
             "needs_verification": bool(resp.get("needs_verification", False)),
-            "sources": resp.get("sources") if isinstance(resp.get("sources"), list) else [],
+            "sources": filtered_sources,
+            "source_tracks": source_tracks,
+            "channel": resolved_channel,
+            "include_internal": resolved_include_internal,
+            "blocked_internal_sources": blocked_internal_sources,
             "scope": resp.get("scope") or body["scope"],
             "identity_id": resp.get("identity_id") or body["identity_id"],
             "topic_category": str(resp.get("topic_category") or "general"),
@@ -2332,72 +2761,331 @@ class PlatformClient:
             auth_required=False,
         )
 
-    # ------------------------------------------------------------------ Local Retry Queue (Idempotent)
+    # ------------------------------------------------------------------ Wordbook Version Tracking
+
+    @staticmethod
+    def _wordbook_version_key(wordbook_id: int | None, job_id: int | None) -> str:
+        if wordbook_id is not None:
+            return f"wb:{int(wordbook_id)}"
+        if job_id is not None:
+            return f"job:{int(job_id)}"
+        return ""
+
+    def _load_wordbook_versions(self) -> None:
+        if self._wordbook_versions_path is None or not self._wordbook_versions_path.is_file():
+            return
+        try:
+            raw = json.loads(self._wordbook_versions_path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                loaded: dict[str, dict[str, Any]] = {}
+                for k, v in raw.items():
+                    if isinstance(k, str) and isinstance(v, dict):
+                        loaded[k] = {
+                            "published_version": int(v.get("published_version") or 1),
+                            "version_label": str(v.get("version_label") or f"v{int(v.get('published_version') or 1)}"),
+                            "updated_at": str(v.get("updated_at") or ""),
+                        }
+                with self._lock:
+                    self._wordbook_versions = loaded
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _persist_wordbook_versions(self) -> None:
+        if self._wordbook_versions_path is None:
+            return
+        try:
+            with self._lock:
+                snapshot = dict(self._wordbook_versions)
+            encoded = (json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            _atomic_write_json_bytes(self._wordbook_versions_path, encoded, prefix=".wbver-")
+        except OSError:
+            pass
+
+    def _record_and_check_wordbook_version(
+        self,
+        *,
+        wordbook_id: int | None,
+        job_id: int | None,
+        published_version: int,
+        version_label: str,
+    ) -> dict[str, Any]:
+        key = self._wordbook_version_key(wordbook_id, job_id)
+        if not key:
+            return {
+                "version_changed": False,
+                "previous_published_version": None,
+                "previous_version_label": "",
+            }
+        with self._lock:
+            prev = self._wordbook_versions.get(key)
+            prev_ver = int(prev["published_version"]) if isinstance(prev, dict) and prev.get("published_version") is not None else None
+            prev_label = str(prev.get("version_label") or "") if isinstance(prev, dict) else ""
+            changed = _is_version_upgraded(prev_ver, prev_label, published_version, version_label)
+            should_save = prev is None or changed or prev_ver != published_version or prev_label != version_label
+            if should_save:
+                self._wordbook_versions[key] = {
+                    "published_version": int(published_version),
+                    "version_label": str(version_label),
+                    "updated_at": _utc_now_iso(),
+                }
+        if should_save:
+            self._persist_wordbook_versions()
+        return {
+            "version_changed": changed,
+            "previous_published_version": prev_ver,
+            "previous_version_label": prev_label,
+        }
+
+    # ------------------------------------------------------------------ Local Retry Queue (Persistent & Idempotent)
+
+    def _serialize_retry_task_for_disk(self, task: _RetryTask) -> dict[str, Any]:
+        kind = str(task.kind or "")
+        raw_payload = task.payload if isinstance(task.payload, dict) else {}
+        if kind == "candidate_asset":
+            disk_payload: dict[str, Any] = {}
+            for k, v in raw_payload.items():
+                if k == "image_bytes":
+                    continue
+                if _is_sensitive_retry_key(k):
+                    continue
+                disk_payload[str(k)] = _sanitize_retry_value(v)
+            img_raw = raw_payload.get("image_bytes")
+            asset_kind = str(raw_payload.get("asset_kind") or "")
+            if isinstance(img_raw, (bytes, bytearray)) and img_raw:
+                blob = bytes(img_raw)
+                is_large_image = (
+                    asset_kind in ("original_image", "highlighted_image")
+                    and len(blob) > self._max_asset_persist_bytes
+                ) or len(blob) > self._max_asset_persist_bytes
+                if is_large_image:
+                    disk_payload["binary_omitted"] = True
+                    disk_payload["binary_size_bytes"] = len(blob)
+                    disk_payload["binary_sha256_prefix"] = hashlib.sha256(blob).hexdigest()[:16]
+                else:
+                    disk_payload["image_bytes_b64"] = base64.b64encode(blob).decode("ascii")
+            elif raw_payload.get("binary_omitted"):
+                disk_payload["binary_omitted"] = True
+                if "binary_size_bytes" in raw_payload:
+                    disk_payload["binary_size_bytes"] = int(raw_payload["binary_size_bytes"] or 0)
+        else:
+            disk_payload = _sanitize_retry_value(raw_payload)
+            if not isinstance(disk_payload, dict):
+                disk_payload = {}
+
+        return {
+            "kind": kind,
+            "payload": disk_payload,
+            "attempts": max(0, int(task.attempts)),
+            "created_at": float(task.created_at),
+            "next_retry_at": float(task.next_retry_at),
+            "last_error": _scrub_retry_text(task.last_error, max_length=300),
+        }
+
+    @staticmethod
+    def _deserialize_retry_task_from_disk(raw: Any) -> _RetryTask | None:
+        if not isinstance(raw, dict):
+            return None
+        kind = str(raw.get("kind") or "").strip()
+        payload = raw.get("payload")
+        if not kind or not isinstance(payload, dict):
+            return None
+        restored_payload = dict(payload)
+        if kind == "candidate_asset" and isinstance(restored_payload.get("image_bytes_b64"), str):
+            try:
+                restored_payload["image_bytes"] = base64.b64decode(restored_payload.pop("image_bytes_b64"))
+            except Exception:
+                restored_payload.pop("image_bytes_b64", None)
+                restored_payload["binary_omitted"] = True
+        return _RetryTask(
+            kind=kind,
+            payload=restored_payload,
+            attempts=max(0, int(raw.get("attempts") or 0)),
+            created_at=float(raw.get("created_at") or time.time()),
+            next_retry_at=float(raw.get("next_retry_at") or 0.0),
+            last_error=str(raw.get("last_error") or "")[:300],
+        )
+
+    def _load_persisted_retry_queue(self) -> None:
+        if self._retry_queue_path is None or not self._retry_queue_path.is_file():
+            return
+        try:
+            raw_text = self._retry_queue_path.read_text(encoding="utf-8-sig")
+            parsed = json.loads(raw_text)
+        except (OSError, ValueError):
+            return
+        items = parsed.get("items") if isinstance(parsed, dict) else parsed
+        if not isinstance(items, list):
+            return
+        restored: list[_RetryTask] = []
+        for entry in items[-self._max_retry_queue :]:
+            task = self._deserialize_retry_task_from_disk(entry)
+            if task is not None:
+                restored.append(task)
+        with self._lock:
+            self._retry_queue = deque(restored, maxlen=self._max_retry_queue)
+
+    def _persist_retry_queue(self) -> None:
+        if self._retry_queue_path is None:
+            return
+        with self._lock:
+            tasks_snapshot = list(self._retry_queue)[-self._max_retry_queue :]
+            serialized = [self._serialize_retry_task_for_disk(t) for t in tasks_snapshot]
+
+            def _encode(entries: list[dict[str, Any]]) -> bytes:
+                wrapper = {"version": 1, "items": entries}
+                return (json.dumps(wrapper, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+            encoded = _encode(serialized)
+            trimmed = False
+            while len(encoded) > self._max_retry_queue_bytes and serialized:
+                serialized.pop(0)
+                if self._retry_queue:
+                    self._retry_queue.popleft()
+                trimmed = True
+                encoded = _encode(serialized)
+
+            if len(encoded) > self._max_retry_queue_bytes:
+                serialized = []
+                self._retry_queue.clear()
+                encoded = _encode(serialized)
+            elif trimmed and len(self._retry_queue) > len(serialized):
+                while len(self._retry_queue) > len(serialized):
+                    self._retry_queue.popleft()
+
+        try:
+            _atomic_write_json_bytes(self._retry_queue_path, encoded, prefix=".retryq-")
+        except OSError:
+            pass
 
     def _enqueue_retry(self, kind: str, payload: dict[str, Any], error: str) -> None:
+        clean_error = _scrub_retry_text(error, max_length=300)
         with self._lock:
-            self._retry_queue.append(_RetryTask(kind=kind, payload=payload, attempts=1, last_error=error))
+            self._retry_queue.append(
+                _RetryTask(
+                    kind=kind,
+                    payload=payload,
+                    attempts=1,
+                    next_retry_at=0.0,
+                    last_error=clean_error,
+                )
+            )
+            self._persist_retry_queue()
 
-    def flush_retry_queue(self, *, max_items: int | None = None) -> dict[str, Any]:
-        """Replay queued telemetry/candidate/asset/chat/unanswered items idempotently."""
+    def flush_retry_queue(
+        self,
+        *,
+        max_items: int | None = None,
+        ignore_backoff: bool = False,
+    ) -> dict[str, Any]:
+        """Replay queued telemetry/candidate/asset/chat/mapping/unanswered/performance items idempotently."""
         succeeded = 0
         requeued = 0
         dropped = 0
-        limit = max_items if max_items is not None else len(self._retry_queue)
-        processed = 0
+        deferred = 0
 
-        while processed < limit:
-            with self._lock:
-                if not self._retry_queue:
-                    break
-                task = self._retry_queue.popleft()
-            processed += 1
-            try:
-                if task.kind == "telemetry_events":
-                    self._request_json("POST", "/telemetry/events/batch", body=task.payload, auth_required=True)
-                elif task.kind == "candidates_batch":
-                    self._request_json("POST", "/candidates/batch", body=task.payload, auth_required=True)
-                elif task.kind == "candidate_asset":
-                    p = task.payload
-                    self.upload_candidate_asset(
-                        p["candidate_uid"],
-                        p["asset_kind"],
-                        p["image_bytes"],
-                        filename=p.get("filename"),
-                        mime_type=p.get("mime_type", "image/png"),
-                        candidate_record_id=p.get("candidate_record_id"),
-                        candidate_name=p.get("candidate_name", ""),
-                        enqueue_on_failure=False,
-                    )
-                elif task.kind == "chat_ingest":
-                    self._request_json("POST", "/chats/ingest", body=task.payload, auth_required=True)
-                elif task.kind == "unanswered_question":
-                    self._request_json("POST", "/unanswered-questions", body=task.payload, auth_required=True)
-                elif task.kind == "performance_daily_ingest":
-                    self._request_json("POST", "/performance/daily/ingest", body=task.payload, auth_required=True)
-                else:
-                    dropped += 1
-                    continue
-                succeeded += 1
-            except PlatformClientError as exc:
-                if exc.retryable or exc.status_code == 401:
-                    task.attempts += 1
-                    task.last_error = str(exc)
-                    with self._lock:
-                        self._retry_queue.append(task)
-                    requeued += 1
-                    # Stop early on network outage so we don't spin through every queued item
-                    if exc.code == "network_error":
+        with self._lock:
+            initial_len = len(self._retry_queue)
+        limit = initial_len if max_items is None else min(initial_len, max(0, int(max_items)))
+        if limit <= 0:
+            return {
+                "succeeded": 0,
+                "requeued": 0,
+                "dropped": 0,
+                "deferred": 0,
+                "remaining": self.pending_queue_size,
+            }
+
+        processed = 0
+        scanned = 0
+        now_ts = time.time()
+        deferred_tasks: list[_RetryTask] = []
+
+        try:
+            while processed < limit and scanned < initial_len:
+                with self._lock:
+                    if not self._retry_queue:
                         break
-                else:
+                    task = self._retry_queue.popleft()
+                scanned += 1
+
+                if not ignore_backoff and task.next_retry_at > now_ts:
+                    deferred_tasks.append(task)
+                    deferred += 1
+                    continue
+
+                processed += 1
+                try:
+                    if task.kind == "telemetry_events":
+                        self._request_json("POST", "/telemetry/events/batch", body=task.payload, auth_required=True)
+                    elif task.kind == "candidates_batch":
+                        self._request_json("POST", "/candidates/batch", body=task.payload, auth_required=True)
+                    elif task.kind == "candidate_asset":
+                        p = task.payload
+                        img_bytes = p.get("image_bytes")
+                        if not isinstance(img_bytes, (bytes, bytearray)) or not img_bytes:
+                            # Oversized binary blob was intentionally omitted across restart; drop cleanly.
+                            dropped += 1
+                            continue
+                        self.upload_candidate_asset(
+                            p["candidate_uid"],
+                            p["asset_kind"],
+                            bytes(img_bytes),
+                            filename=p.get("filename"),
+                            mime_type=p.get("mime_type", "image/png"),
+                            candidate_record_id=p.get("candidate_record_id"),
+                            candidate_name=p.get("candidate_name", ""),
+                            enqueue_on_failure=False,
+                        )
+                    elif task.kind == "chat_ingest":
+                        self._request_json("POST", "/chats/ingest", body=task.payload, auth_required=True)
+                    elif task.kind == "unanswered_question":
+                        self._request_json("POST", "/unanswered-questions", body=task.payload, auth_required=True)
+                    elif task.kind == "performance_daily_ingest":
+                        self._request_json("POST", "/performance/daily/ingest", body=task.payload, auth_required=True)
+                    elif task.kind == "daily_mappings_batch":
+                        self._request_json("POST", "/mappings/batch", body=task.payload, auth_required=True)
+                    elif task.kind == "daily_mapping":
+                        try:
+                            self._request_json("POST", "/mappings/daily", body=task.payload, auth_required=True)
+                        except PlatformClientError as map_exc:
+                            if map_exc.status_code in (404, 405):
+                                self._request_json("POST", "/mappings", body=task.payload, auth_required=True)
+                            else:
+                                raise
+                    else:
+                        dropped += 1
+                        continue
+                    succeeded += 1
+                except PlatformClientError as exc:
+                    if exc.retryable or exc.status_code == 401:
+                        task.attempts += 1
+                        task.last_error = _scrub_retry_text(str(exc), max_length=300)
+                        if task.attempts <= DEFAULT_MAX_RETRY_ATTEMPTS:
+                            backoff_s = min(300.0, 2.0 * (2 ** min(task.attempts - 1, 7)))
+                            task.next_retry_at = time.time() + backoff_s
+                            with self._lock:
+                                self._retry_queue.append(task)
+                            requeued += 1
+                        else:
+                            dropped += 1
+                        # Stop early on network outage so we don't spin through every queued item
+                        if exc.code == "network_error":
+                            break
+                    else:
+                        dropped += 1
+                except Exception:
                     dropped += 1
-            except Exception:
-                dropped += 1
+        finally:
+            with self._lock:
+                for dt in reversed(deferred_tasks):
+                    self._retry_queue.appendleft(dt)
+                self._persist_retry_queue()
 
         return {
             "succeeded": succeeded,
             "requeued": requeued,
             "dropped": dropped,
+            "deferred": deferred,
             "remaining": self.pending_queue_size,
         }
 

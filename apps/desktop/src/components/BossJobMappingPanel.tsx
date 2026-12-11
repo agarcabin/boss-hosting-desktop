@@ -27,6 +27,7 @@ import type {
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
+import { WordbookVersionNotice } from './WordbookVersionNotice';
 
 interface BossJobMappingPanelProps {
   platformStatus: PlatformStatusResult;
@@ -424,6 +425,12 @@ export function BossJobMappingPanel({
             : '支持中文 / 拼音 / 首字母搜索，选中即实时同步云端并切换打招呼目标'}
         </span>
       </div>
+
+      <WordbookVersionNotice
+        platformBaseUrl={platformStatus.base_url}
+        activeWordbook={platformStatus.active_wordbook}
+        onNotify={onNotify}
+      />
 
       {publishedJobs.length === 0 ? (
         <div className="boss-mapping-empty">

@@ -432,7 +432,12 @@ export interface EffectiveWordbookInfo {
   source: 'personal_override' | 'team_published';
   effective_source: 'personal_override' | 'team_published';
   is_personal_override: boolean;
+  has_personal_override?: boolean;
   published_version: number;
+  version_label?: string;
+  previous_published_version?: number | null;
+  previous_version_label?: string;
+  version_changed?: boolean;
   override_base_version: number | null;
   has_newer_team_version: boolean;
   override_note?: string;
@@ -636,6 +641,12 @@ export interface SyncedWordbookItem {
   job_title: string;
   effective_source: 'local_override' | 'team_published';
   published_version: number;
+  version_label?: string;
+  previous_published_version?: number | null;
+  previous_version_label?: string;
+  version_changed?: boolean;
+  has_personal_override?: boolean;
+  is_personal_override?: boolean;
   override_base_version: number | null;
   has_newer_team_version: boolean;
   override_note?: string;
@@ -646,6 +657,21 @@ export interface WordbooksSyncResult {
   source: string;
   count: number;
   items: SyncedWordbookItem[];
+  version_changed?: boolean;
+  has_personal_override?: boolean;
+  changed_wordbooks?: Array<{
+    wordbook_id?: number | null;
+    job_id?: number | null;
+    title?: string;
+    job_title?: string;
+    published_version: number;
+    version_label?: string;
+    previous_published_version?: number | null;
+    previous_version_label?: string;
+    version_changed?: boolean;
+    has_personal_override?: boolean;
+    has_newer_team_version?: boolean;
+  }>;
   synced_at: string;
 }
 

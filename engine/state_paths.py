@@ -83,6 +83,14 @@ def error_reports_queue_path() -> Path:
     return state_dir() / "error_reports_queue.json"
 
 
+def platform_retry_queue_path() -> Path:
+    return state_dir() / "platform_retry_queue.json"
+
+
+def wordbook_versions_path() -> Path:
+    return state_dir() / "wordbook_versions.json"
+
+
 def performance_sync_state_path() -> Path:
     return state_dir() / "performance_sync_state.json"
 
