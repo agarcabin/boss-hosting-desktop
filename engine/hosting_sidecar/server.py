@@ -1404,13 +1404,14 @@ class SidecarServer:
             )
             if result.get("ok") and result.get("code") == "ok" and result["jobs"]:
                 result["message"] = f"已拉取 {len(result['jobs'])} 个 BOSS 已发布岗位"
+        published_jobs = list(result.get("jobs") or [])
         with self._lock:
-            self._published_jobs = list(result.get("jobs") or [])
+            self._published_jobs = published_jobs
             self._published_jobs_meta = {k: v for k, v in result.items() if k != "jobs"}
             self._published_jobs_date = platform_mod._china_today_iso() if result.get("ok") else None
-        if result.get("ok") and self._published_jobs:
+        if result.get("ok") and published_jobs:
             batch_res = self._sync_mapped_job_metrics_batch(
-                self._published_jobs,
+                published_jobs,
                 account_label=str(result.get("account_label") or ""),
             )
             if batch_res is not None:

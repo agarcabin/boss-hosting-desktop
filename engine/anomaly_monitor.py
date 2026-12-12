@@ -1122,10 +1122,11 @@ class AnomalyMonitor:
 
     def stop(self, timeout_s: float = 2.0) -> None:
         """Stop the background watchdog thread cleanly (idempotent)."""
-        with self._lock:
+        with self.hosting_transition(), self._lock:
             self._stop_event.set()
             thread = self._thread
-        if thread is not None and thread.is_alive():
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=timeout_s)
         with self._lock:
-            self._thread = None
+            if self._thread is thread and (thread is None or not thread.is_alive()):
+                self._thread = None

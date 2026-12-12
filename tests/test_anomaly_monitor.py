@@ -379,6 +379,52 @@ class AnomalyMonitorTests(unittest.TestCase):
         self.assertEqual(gate_ok["cleared_code"], "human_verification_required")
         self.assertIsNone(monitor.active_alert)
 
+    def test_rate_notice_freezes_only_the_running_ledger_generation(self):
+        run_id = self._create_running_run()
+        emitted = []
+        monitor = am.AnomalyMonitor(
+            collector=_StubCollector(am.BossSignalSnapshot(platform_notice_texts=["今日打招呼次数已达上限"])),
+            db_path=self.db_path,
+            get_active_run_id=lambda: run_id,
+            on_alert=emitted.append,
+        )
+        self.assertTrue(monitor.inspect_once().frozen)
+        monitor.inspect_once()
+        with contextlib.closing(ledger.connect(self.db_path)) as db:
+            self.assertEqual(ledger.control_state(db, run_id), "paused")
+            self.assertEqual(ledger.pause_reason(db, run_id), "rate_limited")
+            freezes = db.execute(
+                "SELECT COUNT(*) FROM run_audit WHERE run_id=? AND event='anomaly_freeze'", (run_id,),
+            ).fetchone()[0]
+        self.assertEqual(freezes, 1)
+        self.assertEqual(len(emitted), 1)
+
+    def test_timed_out_stop_does_not_restart_a_second_listener_or_publish_an_old_result(self):
+        entered, release = threading.Event(), threading.Event()
+        rate = am.BossSignalSnapshot(platform_notice_texts=["操作过于频繁，请稍后再试"])
+        emitted = []
+
+        class BlockedCollector:
+            def collect(self, **_kwargs):
+                entered.set()
+                release.wait(timeout=2)
+                return rate
+
+        monitor = am.AnomalyMonitor(collector=BlockedCollector(), on_alert=emitted.append)
+        monitor.start()
+        try:
+            self.assertTrue(entered.wait(timeout=2))
+            worker = monitor._thread
+            monitor.stop(timeout_s=0.01)
+            monitor.start()
+            self.assertIs(monitor._thread, worker)
+        finally:
+            release.set()
+            monitor.stop()
+        self.assertEqual(emitted, [])
+        self.assertIsNone(monitor.active_alert)
+        self.assertFalse(monitor.status()["running"])
+
     def test_background_monitor_thread_detects_and_stops_cleanly(self):
         run_id = self._create_running_run()
         event = threading.Event()
