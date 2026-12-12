@@ -435,7 +435,13 @@ class Cloud:
             local_intro = not substantive and any(_platform_intro(text) for text in burst)
             local_status = len(substantive) == 1 and RECRUITING_QUESTION.fullmatch(substantive[0].strip())
             if local_intro or local_status:
-                if local_status and request.get('completed_questions'):
+                if local_status and self.use_platform_knowledge():
+                    company_id, job_id, _ = self._resolve_atomic_platform_scope(request, request['snapshot'])
+                    if company_id is None or job_id is None:
+                        return {'action': 'manual', 'text': '会话岗位映射未核实，请人工确认', 'sources': []}
+                    message = next(message for message in active if message['text'] == substantive[0])
+                    local = self.recruiting_reply(request['snapshot'], message)
+                elif local_status and request.get('completed_questions'):
                     if request['snapshot'].get('job_recruiting_active') is not True:
                         return {'action': 'manual', 'text': '当天的岗位招聘状态未核实，请人工确认', 'sources': []}
                     local = {'action': 'reply', 'text': '这个岗位目前还在招',

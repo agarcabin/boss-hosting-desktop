@@ -64,7 +64,7 @@ describe('0.0.1-beta.6 Codex 15-finding frontend & host regression guards', () =
     );
   });
 
-  it('P1-12 & P1-8 & P1-14: App.tsx, HudBarApp.tsx, HostingTab.tsx, Rust exit timeout & 0.0.1-beta.6 alignment', () => {
+  it('P1-12 & P1-8 & P1-14: App.tsx, HudBarApp.tsx, HostingTab.tsx, Rust exit timeout & current Beta version alignment', () => {
     const desktopRoot = process.cwd();
     const repoRoot = resolve(desktopRoot, '..', '..');
 
@@ -90,9 +90,9 @@ describe('0.0.1-beta.6 Codex 15-finding frontend & host regression guards', () =
     const pkg = JSON.parse(readFileSync(resolve(desktopRoot, 'package.json'), 'utf-8'));
     const tauriConf = JSON.parse(readFileSync(resolve(desktopRoot, 'src-tauri/tauri.conf.json'), 'utf-8'));
     const engVer = JSON.parse(readFileSync(resolve(repoRoot, 'engine/version.json'), 'utf-8'));
-    assert.equal(pkg.version, '0.0.1-beta.6');
-    assert.equal(tauriConf.version, '0.0.1-beta.6');
-    assert.equal(engVer.version, '0.0.1-beta.6');
+    assert.equal(pkg.version, '0.0.1-beta.7');
+    assert.equal(tauriConf.version, '0.0.1-beta.7');
+    assert.equal(engVer.version, '0.0.1-beta.7');
     assert.equal(engVer.channel, 'beta');
     assert.equal(engVer.epoch, 2);
   });

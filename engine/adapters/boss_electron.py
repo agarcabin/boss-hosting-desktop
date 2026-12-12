@@ -35,6 +35,7 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -316,6 +317,13 @@ _COWORKER_TAB_LABEL_RE = re.compile(
 _MY_PROGRESS_TAB_LABEL_RE = re.compile(
     r"^我的沟通(?:进度|记录)(?:\s*[（(]?\s*\d+\s*[)）]?)?$"
 )
+_COWORKER_MORE_RE = re.compile(r"(?:加载|查看|展开)更多(?:同事沟通记录|沟通记录|[（(]\d+[)）])?")
+
+
+def is_coworker_more_label(text: str) -> bool:
+    return bool(_COWORKER_MORE_RE.fullmatch(text.strip()))
+
+
 _OVERLAY_CLOSE_NAMES: frozenset[str] = frozenset({"关闭", "×", "✕", "✖", "╳", "close", "Close"})
 _OVERLAY_NEXT_NAMES: frozenset[str] = frozenset({"下一位", "下一个", "下一份", ">", "›", "》", "next", "Next"})
 _OVERLAY_PREV_NAMES: frozenset[str] = frozenset({"上一位", "上一个", "上一份", "<", "‹", "《", "prev", "Prev"})
@@ -819,6 +827,7 @@ class ResumeOverlay:
     coworker_records_raw: list[list[str]] = field(default_factory=list)
     coworker_list_scrollable: bool = False
     coworker_offscreen_records: bool = False
+    coworker_more_control: Any = None
 
     def capture_bounds(self) -> dict[str, int]:
         """Return preferred screen bounds for PrintWindow cropping (AutomationId='resume' first)."""
@@ -1824,6 +1833,7 @@ def extract_resume_overlay(
     coworker_records_raw: list[list[str]] = []
     coworker_list_scrollable = False
     coworker_offscreen_records = False
+    coworker_more_candidates: list[Any] = []
 
     _header_ignore = frozenset({
         "收藏", "转发", "举报", "不合适", "打招呼", "继续沟通", "继续打招呼", "立即沟通",
@@ -1956,6 +1966,13 @@ def extract_resume_overlay(
     for list_bounds, list_elem in sidebar_lists:
         if tab_has_bounds and list_bounds["y"] < tab_top_y - 16:
             continue
+        list_nodes = list(iter_raw_descendants(list_elem, walker=walker, max_nodes=121))
+        if not any("mate-log-item" in _element_class_name(n).split() for n in list_nodes) and not any(
+            re.search(r"向\s*(?:ta|他|她)\s*发起沟通", _element_name(n), re.I) for n in list_nodes
+        ):
+            continue
+        if len(list_nodes) > 120:
+            coworker_offscreen_records = True
         # Check ScrollPattern (10004) without failing if unsupported
         try:
             sp = list_elem.GetCurrentPattern(10004)
@@ -1965,7 +1982,16 @@ def extract_resume_overlay(
                     coworker_list_scrollable = True
         except Exception:
             pass
-        for child in iter_raw_descendants(list_elem, walker=walker, max_nodes=120):
+        for child in list_nodes:
+            if (
+                tab_has_bounds
+                and _element_control_type(child) in (CT_BUTTON, CT_HYPERLINK)
+                and not _element_is_offscreen(child)
+                and is_coworker_more_label(_element_name(child))
+            ):
+                coworker_more_candidates.append(child)
+                if _element_name(child) not in coworker_texts:
+                    coworker_texts.append(_element_name(child))
             if _element_control_type(child) != CT_LIST_ITEM:
                 continue
             item_off = _element_is_offscreen(child)
@@ -2108,6 +2134,7 @@ def extract_resume_overlay(
         coworker_records_raw=coworker_records_raw,
         coworker_list_scrollable=coworker_list_scrollable,
         coworker_offscreen_records=coworker_offscreen_records,
+        coworker_more_control=coworker_more_candidates[0] if len(coworker_more_candidates) == 1 else None,
     )
 
 
@@ -3090,6 +3117,38 @@ def _titles_match_for_merge(a: str, b: str) -> bool:
     return False
 
 
+_JOB_ID_RE = re.compile(r"(?:encrypt[_-]?job[_-]?id|job[_-]?id)[=:_-]([a-zA-Z0-9_-]+)", re.I)
+_JOB_DETAIL_PATH_RE = re.compile(r"/job_detail/([a-zA-Z0-9_-]+)(?:\.html|[/?#]|$)")
+
+
+def _published_job_id(root: Any, walker: Any) -> str:
+    ids: set[str] = set()
+    nodes = [root, *iter_raw_descendants(root, walker=walker, max_nodes=80)]
+    for node in nodes:
+        aid = _JOB_ID_RE.fullmatch(_element_automation_id(node))
+        value = _element_value(node) if _element_control_type(node) == CT_HYPERLINK else ""
+        url = _JOB_DETAIL_PATH_RE.search(value) or re.search(r"[?&]" + _JOB_ID_RE.pattern, value, re.I)
+        for match in (aid, url):
+            if match:
+                ids.add(match.group(1))
+    return next(iter(ids)) if len(ids) == 1 else ""
+
+
+_JOB_IDENTITY_FIELDS = ("company", "city", "salary", "experience")
+
+
+def _set_published_job_identity(job: dict[str, Any], job_id: str) -> dict[str, Any]:
+    if job_id:
+        job["boss_job_id"] = job_id
+        job["key"] = f"boss-id:{job_id}"
+    elif any(job.get(field) for field in _JOB_IDENTITY_FIELDS):
+        fingerprint = json.dumps([job.get(field) or "" for field in _JOB_IDENTITY_FIELDS], ensure_ascii=False)
+        job["key"] = f"boss:{job['title']}:{hashlib.sha256(fingerprint.encode()).hexdigest()[:12]}"
+    else:
+        job["key"] = f"boss:{job['title']}"
+    return job
+
+
 def merge_boss_published_jobs(
     primary_jobs: list[dict[str, Any]],
     secondary_jobs: list[dict[str, Any]],
@@ -3100,29 +3159,49 @@ def merge_boss_published_jobs(
     ``company``, ``city``, ``salary``, ``status``) while upgrading ellipsized titles when a fuller
     title is found, and appends any active jobs only seen in the secondary source.
     """
-    merged: list[dict[str, Any]] = [dict(item) for item in (primary_jobs or []) if item and item.get("title")]
-
-    for cand in secondary_jobs or []:
+    merged: list[dict[str, Any]] = []
+    for is_secondary, cand in [(False, j) for j in primary_jobs] + [(True, j) for j in secondary_jobs]:
         if not cand or not cand.get("title"):
             continue
-        matched_idx: int | None = None
-        for idx, existing in enumerate(merged):
-            if _titles_match_for_merge(existing["title"], cand["title"]):
-                matched_idx = idx
-                break
-        if matched_idx is None:
-            merged.append(dict(cand))
+        cand_id = str(cand.get("boss_job_id") or "")
+        matching_ids = [j for j in merged if cand_id and j.get("boss_job_id") == cand_id]
+        title_matches = [
+            j for j in merged
+            if (not cand_id or not j.get("boss_job_id"))
+            and _titles_match_for_merge(j["title"], cand["title"])
+        ]
+        compatible = [
+            j for j in title_matches
+            if all(
+                not j.get(f) or not cand.get(f) or j[f] == cand[f]
+                for f in _JOB_IDENTITY_FIELDS
+            )
+            and (
+                is_secondary
+                or all((j.get(f) or "") == (cand.get(f) or "") for f in _JOB_IDENTITY_FIELDS)
+            )
+        ]
+        if is_secondary and not cand_id and title_matches and len(compatible) != 1:
+            # A title-only data option cannot tell apart same-name cards or override card metadata.
+            continue
+        matches = matching_ids or compatible
+        if len(matches) != 1:
+            merged.append(_set_published_job_identity(dict(cand), cand_id))
             continue
 
-        existing = merged[matched_idx]
+        existing = matches[0]
         # Prefer the longer, non-ellipsized title while preserving card metrics & metadata
         ex_t = str(existing.get("title") or "")
         ca_t = str(cand.get("title") or "")
         ex_trunc = ex_t.endswith(("...", "…"))
         ca_trunc = ca_t.endswith(("...", "…"))
-        if (ex_trunc and not ca_trunc) or (len(ca_t) > len(ex_t) and not ca_trunc):
+        if ex_trunc and not ca_trunc and _titles_match_for_merge(ex_t, ca_t):
             existing["title"] = ca_t
-            existing["key"] = f"boss:{ca_t}"
+        aliases = set(existing.get("title_aliases") or ()) | set(cand.get("title_aliases") or ())
+        aliases.update((ex_t, ca_t))
+        aliases.discard(existing["title"])
+        if aliases:
+            existing["title_aliases"] = sorted(aliases)
         for field_name in ("company", "city", "salary", "experience"):
             if not existing.get(field_name) and cand.get(field_name):
                 existing[field_name] = cand[field_name]
@@ -3140,6 +3219,7 @@ def merge_boss_published_jobs(
             company=str(existing.get("company") or ""),
             status_label=str(existing.get("status_label") or ""),
         )
+        _set_published_job_identity(existing, str(existing.get("boss_job_id") or cand_id))
 
     # Sort「开放中」strictly ahead of「待开放」and「已关闭」, keeping relative order within each bucket
     rank = {"active": 0, "pending": 1, "unknown": 2, "inactive": 3}
@@ -3275,28 +3355,7 @@ def extract_published_jobs_from_document(
     url_lower = str(doc_url or "").lower()
     is_job_list = bool(BOSS_JOB_LIST_URL_RE.match(url_lower)) or "/job/list" in url_lower
     is_data_page = bool(BOSS_DATA_RECRUIT_URL_RE.match(url_lower)) or "/data-recruit" in url_lower
-    cards_by_title: dict[str, dict[str, Any]] = {}
-
-    def _record(item: dict[str, Any] | None) -> None:
-        if not item or not item.get("title"):
-            return
-        title = item["title"]
-        prev = cards_by_title.get(title)
-        if prev is None:
-            cards_by_title[title] = item
-        else:
-            prev_score = (
-                (4 if prev.get("metrics_available") else 0)
-                + (2 if prev.get("status") == "active" else 0)
-                + sum(1 for f in ("salary", "city", "company") if prev.get(f))
-            )
-            cur_score = (
-                (4 if item.get("metrics_available") else 0)
-                + (2 if item.get("status") == "active" else 0)
-                + sum(1 for f in ("salary", "city", "company") if item.get(f))
-            )
-            if cur_score > prev_score:
-                cards_by_title[title] = item
+    jobs: list[dict[str, Any]] = []
 
     # Pass 1: Job Management cards — walk innermost matching card containers (never outer wrappers
     # or inner subtitle-only Groups).
@@ -3306,6 +3365,12 @@ def extract_published_jobs_from_document(
             if budget[0] <= 0 or not _is_live_element(node) or _element_is_offscreen(node):
                 return False
             budget[0] -= 1
+            if "job-item-container" in _element_class_name(node).split():
+                matched, tokens, title_cands = _is_job_card_candidate(node, walker=walker)
+                parsed = parse_boss_published_job_card(tokens, title_candidates=title_cands) if matched else None
+                if parsed is not None:
+                    jobs.append(_set_published_job_identity(parsed, _published_job_id(node, walker)))
+                    return True
             children = iter_raw_children(node, walker)
             child_found = False
             for child in children:
@@ -3317,14 +3382,14 @@ def extract_published_jobs_from_document(
             if matched:
                 parsed = parse_boss_published_job_card(tokens, title_candidates=title_cands)
                 if parsed is not None:
-                    _record(parsed)
+                    jobs.append(_set_published_job_identity(parsed, _published_job_id(node, walker)))
                     return True
             return False
 
         _walk_job_cards(doc_element, [2200])
 
-    if cards_by_title:
-        return merge_boss_published_jobs(list(cards_by_title.values()), [])
+    if jobs or is_job_list:
+        return merge_boss_published_jobs(jobs, [])
 
     # Pass 2: Open dropdown options (Data-Recruit「全部职位」or Recommend job selector)
     dropdown_source = "data_recruit_dropdown" if is_data_page else "recommend_dropdown"
@@ -3347,25 +3412,25 @@ def extract_published_jobs_from_document(
             or is_data_page
             or _BOSS_SALARY_RE.search(cand_text)
         ):
-            _record(
-                parse_boss_job_dropdown_option(
-                    cand_text,
-                    child_texts if name else None,
-                    source=dropdown_source,
-                )
+            parsed = parse_boss_job_dropdown_option(
+                cand_text, child_texts if name else None, source=dropdown_source,
             )
+            if parsed:
+                jobs.append(_set_published_job_identity(parsed, _published_job_id(desc, walker)))
 
-    if cards_by_title:
-        return merge_boss_published_jobs(list(cards_by_title.values()), [])
+    if jobs:
+        return merge_boss_published_jobs(jobs, [])
 
     # Pass 3: Recommend header current active job fallback (non-intrusive read-only)
     if not is_data_page:
         header = extract_recommend_header(doc_element, walker=walker)
         cur_title = str(header.get("current_job_title") or "").strip()
         if cur_title:
-            _record(parse_boss_job_dropdown_option(cur_title, source="recommend_header"))
+            parsed = parse_boss_job_dropdown_option(cur_title, source="recommend_header")
+            if parsed:
+                jobs.append(parsed)
 
-    return merge_boss_published_jobs(list(cards_by_title.values()), [])
+    return merge_boss_published_jobs(jobs, [])
 
 
 def parse_boss_performance_metrics(tokens: list[str]) -> dict[str, Any]:
@@ -3535,8 +3600,9 @@ def _extract_data_recruit_dropdown_elements(
             continue
         if not include_closed and not is_open_boss_job(parsed):
             continue
-        if parsed["title"] not in seen:
-            seen.add(parsed["title"])
+        _set_published_job_identity(parsed, _published_job_id(desc, walker))
+        if parsed["key"] not in seen:
+            seen.add(parsed["key"])
             out.append((parsed, desc))
     return out
 
@@ -5736,7 +5802,7 @@ class BossElectronAdapter:
         predicate: Callable[[DocumentInfo], bool],
     ) -> DocumentInfo | None:
         for doc in docs:
-            if doc.element is not None and predicate(doc):
+            if doc.element is not None and not doc.is_offscreen and predicate(doc):
                 return doc
         return None
 
@@ -5788,6 +5854,8 @@ class BossElectronAdapter:
                 ):
                     has_sibling_status = True
             if open_tab is not None and has_sibling_status:
+                if _is_element_selected(open_tab, walker):
+                    return True
                 action = _element_legacy_default_action(open_tab).strip().lower()
                 ct = _element_control_type(open_tab)
                 if action in CLICKABLE_CARD_OPEN_ACTIONS or ct in (CT_BUTTON, CT_HYPERLINK, CT_LIST_ITEM, CT_GROUP, CT_TEXT):
@@ -6276,6 +6344,9 @@ class BossElectronAdapter:
                             and not is_closed_job_title(str(job_info.get("raw_title") or job_info.get("title") or ""))
                         ]
                         discovered_titles = [j["title"] for j, _ in dropdown_pairs]
+                        ambiguous_titles = {title for title in discovered_titles if discovered_titles.count(title) > 1}
+                        skipped_jobs.extend(sorted(ambiguous_titles))
+                        dropdown_pairs = [(j, el) for j, el in dropdown_pairs if j["title"] not in ambiguous_titles]
                         # Close dropdown if we aren't selecting anything yet
                         if not dropdown_pairs:
                             try:
@@ -6303,10 +6374,10 @@ class BossElectronAdapter:
                                         refreshed = _extract_data_recruit_dropdown_elements(
                                             data_doc.element, walker=walker, include_closed=False
                                         )
-                                        opt_el = next(
-                                            (el for j, el in refreshed if j["title"] == job_title),
-                                            opt_el,
-                                        )
+                                        opt_el = next((el for j, el in refreshed if j["key"] == job_info["key"]), None)
+                                        if not _is_live_element(opt_el):
+                                            skipped_jobs.append(job_title)
+                                            break
                                     self.dispatch_action(opt_el)
                                     self._sleep(0.25)
                                     if (self._monotonic() - job_started) > float(per_job_timeout_s):
@@ -7002,9 +7073,11 @@ class BossElectronAdapter:
 
             refreshed = self.read_current_chat_dialog()
             if not refreshed.get("ok"):
+                reason = str(refreshed.get("reason") or "dialog_unavailable_before_submit")
                 return {
                     "ok": False,
-                    "reason": str(refreshed.get("reason") or "dialog_unavailable_before_submit"),
+                    "reason": "conversation_changed_before_submit" if reason == "conversation_selection_mismatch" else reason,
+                    "detail_reason": reason,
                     "sent_texts": list(sent_texts),
                 }
             if refreshed.get("closed"):
@@ -7179,7 +7252,7 @@ import contextlib as _chat_contextlib  # noqa: E402
 contextlib = _chat_contextlib
 
 _CHAT_CONTACT_DATE_RE = re.compile(
-    r"^(?:刚刚|今天|昨天|前天|\d{1,2}分钟前|\d{1,2}小时前|\d{1,2}:\d{2}|"
+    r"^(?:刚刚|今天|昨天|前天|(?:今天|昨天|前天)\s*\d{1,2}:\d{2}|\d{1,2}分钟前|\d{1,2}小时前|\d{1,2}:\d{2}|"
     r"\d{2,4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?|\d{1,2}月\d{1,2}日)$"
 )
 _CHAT_UNREAD_NUM_RE = re.compile(r"^(\d{1,3})\+?$")
@@ -7255,6 +7328,7 @@ def _invoke_chat_submit(element: Any) -> dict[str, Any]:
 
 _PLACEHOLDER_CHAT_CANDIDATE_NAMES: frozenset[str] = frozenset({"当前候选人", "候选人", "未知候选人"})
 _PLACEHOLDER_CHAT_JOB_TITLES: frozenset[str] = frozenset({"当前岗位", "未知岗位", "未映射岗位"})
+_CHAT_CONVERSATION_AID_RE = re.compile(r"(?:conversation|chat)[_-]?id[=:_-]([a-zA-Z0-9_-]+)", re.I)
 
 
 def _make_chat_conversation_id(candidate_name: str, job_title: str) -> str:
@@ -7289,7 +7363,7 @@ def _has_valid_chat_identity(dialog: dict[str, Any] | None) -> tuple[bool, str]:
     if not cname or cname in _PLACEHOLDER_CHAT_CANDIDATE_NAMES:
         return False, "missing_candidate_identity"
     jtitle = " ".join(str(dialog.get("job_title") or "").split()).strip()
-    if not jtitle or jtitle in _PLACEHOLDER_CHAT_JOB_TITLES:
+    if not jtitle or jtitle in _PLACEHOLDER_CHAT_JOB_TITLES or jtitle.endswith(("...", "…")):
         return False, "missing_job_identity"
     cid = str(dialog.get("conversation_id") or "").strip()
     if not cid:
@@ -7354,7 +7428,7 @@ def _looks_like_chat_message_snippet(text: str) -> bool:
     s = " ".join(str(text or "").split()).strip()
     if not s:
         return False
-    if s.startswith(("[送达]", "[已读]", "[未读]", "[新招呼]", "您好", "你好", "请问", "在吗", "嗨", "老板")):
+    if s.startswith(("[送达]", "[已读]", "[未读]", "[新招呼]", "您好", "你好", "请问", "在吗", "嗨", "刚刚看了", "还招人吗")):
         return True
     if s.endswith(("?", "？", "。", "！", "!", "~", "～")):
         return True
@@ -7386,6 +7460,7 @@ def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
     candidate_name = ""
     job_title = ""
     preview = ""
+    job_in_header = False
 
     if _CHAT_CONTACT_DATE_RE.fullmatch(rem[0]):
         # Standard BOSS row order: [unread], date, candidate_name, job_title, [preview...]
@@ -7401,15 +7476,20 @@ def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
         date_str = rem[1]
         job_title = rem[2] if len(rem) >= 3 else ""
         preview = " ".join(rem[3:]) if len(rem) >= 4 else ""
+    elif len(rem) >= 3 and _CHAT_CONTACT_DATE_RE.fullmatch(rem[2]):
+        # Current layout: candidate and job share the first line with the timestamp.
+        candidate_name, job_title, date_str = rem[:3]
+        preview = " ".join(rem[3:])
+        job_in_header = True
     else:
         candidate_name = rem[0]
         job_title = rem[1] if len(rem) >= 2 else ""
         preview = " ".join(rem[2:]) if len(rem) >= 3 else ""
 
-    if not candidate_name or candidate_name in _CHAT_FILTER_TABS:
+    if not candidate_name or candidate_name in _CHAT_FILTER_TABS or _looks_like_chat_message_snippet(candidate_name):
         return None
-    if job_title and not preview and _looks_like_chat_message_snippet(job_title):
-        preview = job_title
+    if job_title and not job_in_header and _looks_like_chat_message_snippet(job_title):
+        preview = " ".join(part for part in (job_title, preview) if part)
         job_title = ""
     outbound_preview = preview.startswith(("[送达]", "[已读]", "[未读]"))
     is_unread = bool(unread_count > 0 or ("[新招呼]" in preview and not outbound_preview))
@@ -7466,18 +7546,19 @@ def extract_chat_conversations(
             candidate_rows.append(desc)
             continue
         if ct == CT_LIST_ITEM:
-            if has_doc_bounds and b["width"] > 0:
+            if has_doc_bounds:
                 rel_x = (b["x"] - doc_x) / doc_w
                 if rel_x > 0.42 or b["width"] < 100 or b["height"] < 36:
                     continue
             candidate_rows.append(desc)
 
     results: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
+    seen_keys: dict[str, dict[str, Any]] = {}
     for row in candidate_rows:
         if len(results) >= max_items:
             break
         texts: list[str] = []
+        positioned: list[tuple[dict[str, int], str]] = []
         has_unread_class = False
         for sub in iter_raw_descendants(row, walker=walker, max_nodes=40):
             if _element_is_offscreen(sub):
@@ -7489,29 +7570,47 @@ def extract_chat_conversations(
                 t = " ".join(_element_name(sub).split()).strip()
                 if t:
                     texts.append(t)
+                    positioned.append((_element_bounds(sub), t))
         if not texts:
             own = " ".join(_element_name(row).split()).strip()
             if own:
                 texts = [own]
+        # Prefer the visual header when RawView visits the preview before the name/job.
+        clocks = [(b, t) for b, t in positioned if b["height"] and _CHAT_CONTACT_DATE_RE.fullmatch(t)]
+        if len(clocks) == 1:
+            clock, stamp = clocks[0]
+            header = sorted(
+                (b["x"], i) for i, (b, t) in enumerate(positioned)
+                if b["height"] and 0 <= clock["x"] - b["x"] and t != stamp
+                and abs((b["y"] + b["height"] / 2) - (clock["y"] + clock["height"] / 2)) <= clock["height"] / 2
+            )
+            header_texts = [positioned[i][1] for _, i in header]
+            if len(header_texts) == 2 or (len(header_texts) == 3 and _CHAT_UNREAD_NUM_RE.fullmatch(header_texts[0])):
+                used = {i for _, i in header}
+                texts = [*header_texts, stamp, *(t for i, (_, t) in enumerate(positioned) if i not in used and t != stamp)]
         parsed = parse_chat_contact_row_texts(texts)
         if parsed is None:
             continue
         if has_unread_class and not parsed["is_unread"]:
             parsed["is_unread"] = True
             parsed["unread_count"] = max(1, int(parsed["unread_count"] or 0))
-        conv_id = _make_chat_conversation_id(parsed["candidate_name"], parsed["job_title"])
-        if conv_id in seen_keys:
-            continue
-        seen_keys.add(conv_id)
-        results.append(
-            {
-                **parsed,
-                "conversation_id": conv_id,
-                "is_selected": _is_element_selected(row, walker),
-                "bounds": _element_bounds(row),
-                "element": row,
-            }
+        aid = _CHAT_CONVERSATION_AID_RE.fullmatch(_element_automation_id(row))
+        conv_id = (
+            "boss-conv-" + hashlib.sha256(aid.group(1).encode()).hexdigest()[:20]
+            if aid else _make_chat_conversation_id(parsed["candidate_name"], parsed["job_title"])
         )
+        selected = _is_element_selected(row, walker)
+        bounds = _element_bounds(row)
+        if conv_id in seen_keys:
+            previous = seen_keys[conv_id]
+            previous["is_selected"] = previous["is_selected"] or selected
+            other_bounds = previous["bounds"]
+            if not aid and bounds["height"] and other_bounds["height"] and abs(bounds["y"] - other_bounds["y"]) >= min(bounds["height"], other_bounds["height"]):
+                previous["identity_ambiguous"] = True
+            continue
+        item = {**parsed, "conversation_id": conv_id, "is_selected": selected, "bounds": bounds, "element": row}
+        seen_keys[conv_id] = item
+        results.append(item)
     return results
 
 
@@ -7531,7 +7630,8 @@ def extract_current_chat_dialog(
     has_doc_bounds = doc_b["width"] > 0 and doc_b["height"] > 0
 
     conversations = extract_chat_conversations(chat_doc_element, walker=walker, max_items=40)
-    selected_conv = next((c for c in conversations if c.get("is_selected")), None)
+    selected_rows = [c for c in conversations if c.get("is_selected")]
+    selected_conv = selected_rows[0] if len(selected_rows) == 1 else None
 
     editor_el: Any = None
     send_btn: Any = None
@@ -7567,7 +7667,8 @@ def extract_current_chat_dialog(
             elif ct == CT_GROUP and ("submit" in cls_tokens or "btn-send" in cls_tokens):
                 send_btn = desc
 
-        if not header_name and any(t in cls_tokens for t in ("name-box", "geek-name", "name-text")):
+        in_header = has_doc_bounds and has_b and rel_x >= 0.30 and rel_y <= 0.18
+        if in_header and not header_name and any(t in cls_tokens for t in ("name-box", "geek-name", "name-text")):
             sub_txts = [
                 " ".join(_element_name(s).split()).strip()
                 for s in iter_raw_descendants(desc, walker=walker, max_nodes=12)
@@ -7575,7 +7676,7 @@ def extract_current_chat_dialog(
             ]
             header_name = "".join(sub_txts) or nm
 
-        if not header_job and any(t in cls_tokens for t in ("position-name", "source-job")):
+        if in_header and not header_job and any(t in cls_tokens for t in ("position-name", "source-job")):
             sub_txts = [
                 " ".join(_element_name(s).split()).strip()
                 for s in iter_raw_descendants(desc, walker=walker, max_nodes=12)
@@ -7593,7 +7694,7 @@ def extract_current_chat_dialog(
             if _CHAT_CLOSED_RE.match(nm):
                 closed = True
             m_pos = _CHAT_POSITION_CARD_RE.fullmatch(nm)
-            if m_pos and not header_job:
+            if m_pos and in_header and not header_job:
                 header_job = m_pos.group(1).strip()
             if nm in ("男", "男性", "性别：男"):
                 gender = "male"
@@ -7612,20 +7713,22 @@ def extract_current_chat_dialog(
 
     # Geometric header extraction from the right-hand dialog pane FIRST (never let stale left-sidebar
     # selected_conv mask a live right-pane candidate/job switch when CSS classes are stripped!)
-    if not header_name and right_texts:
+    if right_texts:
         top_texts = [
             nm
             for b, nm in right_texts
-            if (not has_doc_bounds or b["width"] == 0 or (b["y"] - doc_y) / doc_h <= 0.18)
+            if has_doc_bounds and b["width"] > 0 and (b["y"] - doc_y) / doc_h <= 0.18
             and nm not in _CHAT_HEADER_CHROME
             and nm not in _CHAT_FILTER_TABS
             and nm not in _CHAT_DELIVERY_META
             and not _CHAT_PURE_CLOCK_RE.fullmatch(nm)
         ]
-        for cand_txt in top_texts:
-            if len(cand_txt) <= 16 and not any(k in cand_txt for k in ("沟通职位", "经验", "本科", "大专", "K", "k")):
-                header_name = cand_txt
-                break
+        if not header_name:
+            for cand_txt in top_texts:
+                if (len(cand_txt) <= 16 and not _looks_like_chat_message_snippet(cand_txt)
+                        and not any(k in cand_txt for k in ("沟通职位", "经验", "本科", "大专", "K", "k"))):
+                    header_name = cand_txt
+                    break
         if not header_job:
             for idx_t, cand_txt in enumerate(top_texts):
                 if cand_txt in ("沟通职位", "沟通职位：") and idx_t + 1 < len(top_texts):
@@ -7633,10 +7736,16 @@ def extract_current_chat_dialog(
                     break
 
     if selected_conv is not None:
-        if not header_name:
-            header_name = str(selected_conv.get("candidate_name") or "")
-        if not header_job:
-            header_job = str(selected_conv.get("job_title") or "")
+        if selected_conv.get("identity_ambiguous"):
+            return {"ok": False, "reason": "conversation_identity_ambiguous"}
+        row_name = str(selected_conv.get("candidate_name") or "")
+        row_job = str(selected_conv.get("job_title") or "")
+        if (header_name and header_name != row_name) or (
+            header_job and row_job and not _chat_job_titles_compatible(row_job, header_job)
+        ):
+            return {"ok": False, "reason": "conversation_selection_mismatch"}
+        if header_name == row_name and not header_job:
+            header_job = row_job
 
     if editor_el is None and not closed:
         return {
@@ -7699,8 +7808,6 @@ def extract_current_chat_dialog(
                     continue
                 m_pos = _CHAT_POSITION_CARD_RE.fullmatch(val)
                 if m_pos:
-                    if not header_job:
-                        header_job = m_pos.group(1).strip()
                     continue
                 sub_texts.append(val)
                 sb = _element_bounds(sub)
@@ -7749,11 +7856,15 @@ def extract_current_chat_dialog(
 
     candidate_name = " ".join(header_name.split()).strip()
     job_title = " ".join(header_job.split()).strip()
-    conv_id = _make_chat_conversation_id(candidate_name, job_title) if (candidate_name and job_title) else ""
+    row_id = str((selected_conv or {}).get("conversation_id") or "")
+    conv_id = ""
+    if candidate_name and job_title:
+        conv_id = row_id if row_id.startswith("boss-conv-") else _make_chat_conversation_id(candidate_name, job_title)
     return {
         "ok": True,
         "reason": "ok",
         "conversation_id": conv_id,
+        "selected_row_id": row_id,
         "candidate_name": candidate_name,
         "candidate_gender": gender,
         "job_title": job_title,

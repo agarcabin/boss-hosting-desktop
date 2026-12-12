@@ -1,0 +1,234 @@
+"""Regression fixtures with synthetic BOSS rows, dialogs, job cards and notices."""
+from datetime import datetime, timezone
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock
+
+from adapters import boss_electron as be
+import anomaly_monitor as am
+import electron_auto_reply as ear
+import electron_greeting_loop as egl
+from hosting_sidecar.server import SidecarServer
+from test_beta5_coworker_display_reply_force import _MockUiaNode as Node, _MockWalker as Walker
+from test_beta5_coworker_display_reply_force import _FakePlatformForReply, _make_test_provider
+from test_beta6_codex_15_findings import _build_live_chat_adapter
+
+
+def text_node(label, *, x=0, y=0):
+    return Node(be.CT_TEXT, name=label, bounds={"x": x, "y": y, "width": 80, "height": 18})
+
+
+class PublishedJobsTests(unittest.TestCase):
+    def test_duplicate_refresh_labels_with_same_published_id_produce_two_rows(self):
+        def job(job_id, title):
+            return {"boss_job_id": job_id, "title": title, "status": "active"}
+
+        rows = be.merge_boss_published_jobs(
+            [job("demoA", "合成操作岗"), job("demoB", "合成维护岗")],
+            [job("demoA", "合成操作岗（长期）"), job("demoB", "合成维护岗（早班）")],
+        )
+        self.assertEqual([r["title"] for r in rows], ["合成操作岗", "合成维护岗"])
+
+    def test_duplicate_id_across_groups_and_dropdown_preserves_distinct_same_name_jobs(self):
+        def card(job_id, title):
+            return Node(be.CT_GROUP, class_name="job-item-container", children=[
+                Node(be.CT_HYPERLINK, name=title, value=f"https://www.zhipin.com/job_detail/{job_id}.html"),
+                text_node("开放中"), text_node("示例甲公司"), text_node("示例市"),
+            ])
+
+        def option(job_id, title):
+            return Node(be.CT_LIST_ITEM, name=title, class_name="ui-select-item", automation_id=f"jobId-{job_id}")
+
+        title = "合成设备维护岗位"
+        walker = Walker()
+        doc = walker.link(Node(be.CT_DOCUMENT, children=[
+            Node(be.CT_LIST, children=[card("demoA", title), card("demoB", title)]),
+            Node(be.CT_LIST, children=[card("demoA", title + "（招聘中）"), card("demoB", title)]),
+        ]))
+        cards = be.extract_published_jobs_from_document(doc, walker=walker, doc_url="/job/list")
+        options = walker.link(Node(be.CT_DOCUMENT, children=[
+            option("demoA", title), option("demoB", title), option("demoA", title),
+            Node(be.CT_LIST_ITEM, name=title, class_name="ui-select-item"),
+        ]))
+        dropdown = [job for job, _ in be._extract_data_recruit_dropdown_elements(options, walker=walker)]
+        rows = be.merge_boss_published_jobs(cards + cards, dropdown + dropdown)
+        self.assertEqual(len(cards), 2)
+        self.assertEqual([(r["key"], r["title"]) for r in rows], [("boss-id:demoA", title), ("boss-id:demoB", title)])
+        self.assertEqual(be.merge_boss_published_jobs(rows, rows), rows)
+
+    def test_saved_alias_syncs_once_and_duplicate_names_are_not_sent_to_title_only_api(self):
+        platform = Mock(is_authenticated=True, offline_mode=False, is_guest=False)
+        platform.daily_mappings_list.return_value = [
+            {"boss_published_title": "合成设备维护...", "company_id": 11, "job_id": 21},
+            {"boss_published_title": "合成同名岗", "company_id": 12, "job_id": 22},
+        ]
+        service = SidecarServer.__new__(SidecarServer)
+        service.platform_client = platform
+        rows = be.merge_boss_published_jobs([
+            {"title": "合成设备维护...", "boss_job_id": "demoA", "viewed_me_count": 4},
+            {"title": "合成同名岗", "boss_job_id": "demoB"},
+            {"title": "合成同名岗", "boss_job_id": "demoC"},
+        ], [{"title": "合成设备维护技术岗", "boss_job_id": "demoA"}])
+        service._sync_mapped_job_metrics_batch(rows, account_label="合成账号")
+        records = platform.sync_daily_mappings_batch.call_args.args[0]
+        self.assertEqual([(r["boss_published_title"], r["job_id"], r["viewed_me_count"]) for r in records],
+                         [("合成设备维护...", 21, 4)])
+
+
+class CoworkerHistoryTests(unittest.TestCase):
+    def test_expansion_requires_same_candidate_and_positive_evidence_of_complete_history(self):
+        now = datetime(2026, 12, 12, 3, tzinfo=timezone.utc)
+        old, older, boundary = "2026-12-02 09:26", "2026-12-01 10:30", "2026-12-05 11:00"
+        more = Node(be.CT_BUTTON, name="查看更多")
+        tab = Node(be.CT_TAB_ITEM, name="同事沟通进度")
+
+        def overlay(stamps, *, name="样例甲", control=None, scrollable=False):
+            return be.ResumeOverlay(
+                None, "合成浮层", {}, resume_anchor_id=f"fixture:{name}",
+                candidate_name=name, coworker_tab=tab, coworker_more_control=control,
+                coworker_texts=["查看更多"] if control else [], sidebar_texts=[],
+                coworker_records_raw=[["向Ta发起沟通", stamp] for stamp in stamps],
+                coworker_list_scrollable=scrollable, coworker_offscreen_records=False,
+            )
+
+        first = overlay([old], control=more)
+        for refreshed, expected in (
+            (overlay([old, older]), "continue"),
+            (overlay([old, boundary]), "skip"),
+            (overlay([old]), "review"),
+            (overlay([older]), "review"),
+            (overlay([old, older], scrollable=True), "review"),
+            (overlay([old, older], name="样例乙"), "review"),
+        ):
+            with self.subTest(expected=expected, stamps=refreshed.coworker_records_raw):
+                loop = egl.ElectronGreetingLoop.__new__(egl.ElectronGreetingLoop)
+                clock = [0.0]
+                loop.rules = {}
+                loop.job_cfg = {"coworker_days": 7}
+                loop._clock = lambda: now
+                loop._monotonic = lambda: clock[0]
+                loop._interruptible_sleep = lambda delay: clock.__setitem__(0, clock[0] + delay)
+                loop._coworker_reader = None
+                loop._pre_action_gate = Mock()
+                loop.config = SimpleNamespace(strict_coworker_require_tab=True)
+                loop.boss = SimpleNamespace(
+                    dispatch_action=Mock(), detect_state=Mock(), extract_resume_overlay=lambda: refreshed,
+                )
+                res = loop._evaluate_coworker(first)
+                self.assertEqual(res["action"], expected)
+                loop.boss.dispatch_action.assert_called_once_with(more)
+                if expected == "continue":
+                    self.assertIn("2026-12-02 09:26（10 天前，超过 7 天放行）", res["pass_note"])
+                    reason = egl.format_decision_reason_zh(
+                        f"overlay_button_flipped_to:继续沟通|coworker_pass={res['pass_note']}", "sent",
+                    )
+                    self.assertIn("已确认打招呼成功", reason)
+                    self.assertIn(res["pass_note"], reason)
+        complete = egl.parse_coworker_observation_from_overlay(overlay([old]), now_utc=now)
+        self.assertTrue(complete["records_complete"])
+
+
+class ChatLayoutTests(unittest.TestCase):
+    def test_poll_and_force_bind_row_job_and_reject_an_unmapped_current_dialog(self):
+        for preview in ("我刚看到这个岗位", "现在还在招聘吗？"):
+            with self.subTest(preview=preview), tempfile.TemporaryDirectory() as tmp:
+                adapter, state, _, job_node, row = _build_live_chat_adapter(
+                    active_candidate="样例甲", active_job="装配检验员", initial_question=preview,
+                )
+                walker = adapter._resolve_walker()
+                doc = adapter._find_chat_document().element
+                job_node.CurrentName = ""
+                row._children = [
+                    text_node(preview, x=140, y=206), text_node("21:06", x=316, y=166),
+                    text_node("样例甲", x=140, y=166), text_node("装配检验员", x=218, y=166),
+                ]
+                row.CurrentClassName += " unread"
+                row._children.append(Node(be.CT_TEXT, class_name="unread-dot"))
+                walker.link(doc)
+                adapter.ensure_chat_page = lambda: {"ok": True, "previous_module": "chat"}
+                adapter.read_unread_chat_badge = lambda **_kw: 0
+                platform = _FakePlatformForReply()
+                root = Path(tmp)
+                controller = ear.ElectronAutoReplyController(
+                    boss_adapter=adapter, anomaly_monitor=am.AnomalyMonitor(boss_adapter=adapter),
+                    platform_client=platform, config_provider=_make_test_provider(root),
+                    reply_db_path=root / "reply.sqlite3", reply_prefs_root=root,
+                )
+                controller.boss_job_recruiting_status = lambda title: title == "装配检验员"
+                if preview == "现在还在招聘吗？":
+                    controller.boss_job_recruiting_status = lambda _title: None
+                    self.assertEqual(controller.force_reply_current_dialog(preview_only=True)["action"], "manual")
+                    controller.boss_job_recruiting_status = lambda title: title == "装配检验员"
+                self.assertEqual(adapter.scan_chat_conversations()[0]["candidate_name"], "样例甲")
+                forced = controller.force_reply_current_dialog(preview_only=True)
+                self.assertTrue(forced["ok"], forced)
+                self.assertEqual(state["submit_clicks"], 0)
+                result = controller.process_unread_round()
+                self.assertEqual(result["replied_count"], 1, result)
+                if preview == "现在还在招聘吗？":
+                    self.assertEqual(platform.kb_queries, [])
+                    self.assertIn("还在招", adapter.read_current_chat_dialog()["messages"][-1]["text"])
+                else:
+                    self.assertEqual({q["job_id"] for q in platform.kb_queries}, {223})
+                row._children[3].CurrentName = "装配检验员主管"
+                count = len(platform.kb_queries)
+                self.assertEqual(controller.force_reply_current_dialog(preview_only=True)["action"], "manual")
+                self.assertEqual(len(platform.kb_queries), count)
+
+
+class RateNoticeTests(unittest.TestCase):
+    def test_visible_platform_notice_only_and_never_copy_the_rest_of_the_prompt(self):
+        collector = am.BossElectronSignalCollector(Mock())
+        walker = Walker()
+        phrase = "限制沟通"
+        notice = Node(be.CT_GROUP, class_name="ui-toast", is_offscreen=True, children=[text_node(phrase)])
+        content = Node(be.CT_LIST_ITEM, children=[Node(be.CT_GROUP, class_name="ui-toast", children=[text_node(phrase)])])
+        doc = walker.link(Node(be.CT_DOCUMENT, children=[content, notice, text_node(phrase)]))
+        self.assertEqual(collector._sample_platform_notices(doc, walker), [])
+        self.assertIsNone(am.detect_anomaly_from_snapshot(am.BossSignalSnapshot(webview_texts=[phrase])))
+        notice.CurrentIsOffscreen = False
+        notice._children[0].CurrentName = "今日沟通次数已达上限，请重新核对样例甲的信息"
+        snap = am.BossSignalSnapshot(platform_notice_texts=collector._sample_platform_notices(doc, walker))
+        alert = am.detect_anomaly_from_snapshot(snap)
+        self.assertEqual(alert.code, am.AnomalyCode.RATE_LIMITED)
+        self.assertEqual(alert.matched_signal, "今日沟通次数已达上限")
+        self.assertNotIn("样例甲", alert.detail)
+
+    def test_paused_and_restarted_host_discards_inflight_results_and_duplicates(self):
+        active = [True]
+        notify = Mock()
+        freeze = Mock()
+        collector = Mock()
+        monitor = am.AnomalyMonitor(collector=collector, is_hosting_active=lambda: active[0], on_alert=notify, on_freeze=freeze)
+        rate = am.BossSignalSnapshot(platform_notice_texts=["操作过于频繁，请稍后再试"])
+
+        def pause_during_collection(**_kwargs):
+            with monitor.hosting_transition():
+                active[0] = False
+            return rate
+
+        collector.collect.side_effect = pause_during_collection
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+        self.assertIsNone(monitor.active_alert)
+        collector.collect.side_effect = None
+        collector.collect.return_value = rate
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+        self.assertFalse(monitor.check_before_resume()["can_resume"])
+        notify.assert_not_called()
+        freeze.assert_not_called()
+
+        def restart_during_collection(**_kwargs):
+            with monitor.hosting_transition():
+                active[0] = True
+            return rate
+
+        active[0] = True
+        collector.collect.side_effect = restart_during_collection
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+        collector.collect.side_effect = None
+        self.assertTrue(monitor.inspect_once().emitted)
+        self.assertTrue(monitor.inspect_once().deduplicated)
+        notify.assert_called_once()
+        freeze.assert_called_once()

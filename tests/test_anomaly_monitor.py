@@ -167,7 +167,7 @@ class AnomalyMonitorTests(unittest.TestCase):
         # 3. Rate limited
         rate_snap = am.BossSignalSnapshot(
             boss_state="workbench_ready",
-            webview_texts=["提示", "今日打招呼上限已满，操作频繁请明日再试"],
+            platform_notice_texts=["提示", "今日打招呼上限已满，操作频繁请明日再试"],
         )
         rate_alert = am.detect_anomaly_from_snapshot(rate_snap)
         self.assertEqual(rate_alert.code, am.AnomalyCode.RATE_LIMITED)

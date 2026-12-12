@@ -18,7 +18,7 @@ Provides the complete RPC surface agreed with the Tauri 2 Rust/React host:
 from __future__ import annotations
 
 import argparse
-from collections import deque
+from collections import Counter, deque
 import contextlib
 from datetime import datetime, timedelta, timezone
 import inspect
@@ -46,6 +46,7 @@ from adapters.boss_electron import (  # noqa: E402
     BossElectronAdapter,
     is_closed_job_title,
     match_recommend_job_title as BossElectronAdapter_match_job,
+    merge_boss_published_jobs,
     yesterday_china_iso,
 )
 import anomaly_monitor as anomaly_mod  # noqa: E402
@@ -157,6 +158,7 @@ class SidecarServer:
         self._exit_cleaned_up = False
         self._published_jobs: list[dict[str, Any]] = []
         self._published_jobs_meta: dict[str, Any] = {}
+        self._published_jobs_date: str | None = None
         self._perf_sync_state_path: Path = (
             Path(db_path).resolve().parent / "performance_sync_state.json"
             if db_path is not None
@@ -229,6 +231,8 @@ class SidecarServer:
             on_event=self.emit_event,
             on_health_alert=self.emit_health_alert,
         )
+        self.auto_reply_controller.boss_job_title_is_ambiguous = self._boss_job_title_is_ambiguous
+        self.auto_reply_controller.boss_job_recruiting_status = self._boss_job_recruiting_status
 
         self._methods: dict[str, Callable[[dict[str, Any]], Any]] = {
             "system.health": self._rpc_system_health,
@@ -1092,6 +1096,23 @@ class SidecarServer:
         except Exception:
             pass
 
+    @staticmethod
+    def _published_job_titles(job: dict[str, Any]) -> set[str]:
+        return {job["title"], *(job.get("title_aliases") or ())}
+
+    def _boss_job_title_is_ambiguous(self, title: str) -> bool:
+        with self._lock:
+            return sum(title in self._published_job_titles(job) for job in self._published_jobs) > 1
+
+    def _boss_job_recruiting_status(self, title: str) -> bool | None:
+        with self._lock:
+            if self._published_jobs_date != platform_mod._china_today_iso():
+                return None
+            matches = [job for job in self._published_jobs if title in self._published_job_titles(job)]
+        if len(matches) == 1:
+            return matches[0].get("status") == "active"
+        return None
+
     def _sync_mapped_job_metrics_batch(
         self,
         published_jobs: list[dict[str, Any]],
@@ -1115,15 +1136,22 @@ class SidecarServer:
             if isinstance(m, dict) and str(m.get("boss_published_title") or "").strip()
         }
         batch_items: list[dict[str, Any]] = []
+        title_counts = Counter(
+            title for job in published_jobs for title in self._published_job_titles(job)
+        )
         for job in published_jobs:
             title = str(job.get("title") or "").strip()
-            mapped = by_title.get(title)
+            if title_counts[title] > 1:
+                continue
+            matched_titles = [t for t in self._published_job_titles(job) if t in by_title and title_counts[t] == 1]
+            saved_title = title if title in matched_titles else (matched_titles[0] if len(matched_titles) == 1 else "")
+            mapped = by_title.get(saved_title)
             if not mapped or mapped.get("job_id") is None:
                 continue
             batch_items.append(
                 {
                     "boss_account_label": str(account_label or mapped.get("boss_account_label") or "当前BOSS账号"),
-                    "boss_published_title": title,
+                    "boss_published_title": saved_title,
                     "company_id": mapped.get("company_id"),
                     "job_id": mapped.get("job_id"),
                     "wordbook_id": mapped.get("wordbook_id"),
@@ -1355,29 +1383,31 @@ class SidecarServer:
                 "closed_count": 0,
                 "fetched_at": time.strftime("%H:%M:%S"),
             }
-        if not include_closed and isinstance(result.get("jobs"), list):
+        if isinstance(result.get("jobs"), list):
             raw_jobs = list(result.get("jobs") or [])
+            unique_jobs = merge_boss_published_jobs([j for j in raw_jobs if isinstance(j, dict)], [])
             filtered_jobs = [
-                j for j in raw_jobs
-                if isinstance(j, dict)
-                and not is_closed_job_title(
+                j for j in unique_jobs
+                if not is_closed_job_title(
                     str(j.get("raw_title") or j.get("title") or "")
                 )
                 and (str(j.get("status") or "active").strip().lower() == "active")
                 and str(j.get("status_label") or "开放中").strip()
                 not in ("待开放", "已关闭", "已下线", "审核未通过", "审核失败", "审核中", "已暂停")
             ]
-            if len(filtered_jobs) != len(raw_jobs):
-                result["jobs"] = filtered_jobs
-                result["total_count"] = len(filtered_jobs)
-                result["active_count"] = len(filtered_jobs)
-                result["closed_count"] = max(
-                    int(result.get("closed_count") or 0),
-                    len(raw_jobs) - len(filtered_jobs),
-                )
+            result["jobs"] = unique_jobs if include_closed else filtered_jobs
+            result["total_count"] = len(result["jobs"])
+            result["active_count"] = len(filtered_jobs)
+            result["closed_count"] = max(
+                int(result.get("closed_count") or 0) if not include_closed else 0,
+                len(unique_jobs) - len(filtered_jobs),
+            )
+            if result.get("ok") and result.get("code") == "ok" and result["jobs"]:
+                result["message"] = f"已拉取 {len(result['jobs'])} 个 BOSS 已发布岗位"
         with self._lock:
             self._published_jobs = list(result.get("jobs") or [])
             self._published_jobs_meta = {k: v for k, v in result.items() if k != "jobs"}
+            self._published_jobs_date = platform_mod._china_today_iso() if result.get("ok") else None
         if result.get("ok") and self._published_jobs:
             batch_res = self._sync_mapped_job_metrics_batch(
                 self._published_jobs,
@@ -2979,6 +3009,9 @@ class SidecarServer:
                         if boss_published_title:
                             break
 
+        if boss_published_title and self._boss_job_title_is_ambiguous(boss_published_title):
+            raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
+
         if start_mode == "force_current_resume":
             read_rec_job_fn = getattr(self.boss, "read_current_recommend_job_title", None)
             live_boss_job = read_rec_job_fn().strip() if callable(read_rec_job_fn) else ""
@@ -2987,6 +3020,8 @@ class SidecarServer:
                 if use_cloud_mapping:
                     active_map = self.platform_client.active_mapping or {}
                     expected_title = boss_published_title
+                    if self._boss_job_title_is_ambiguous(live_boss_job):
+                        raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
                     if not expected_title:
                         if active_map and (cloud_ref_job_id is None or active_map.get("job_id") == cloud_ref_job_id):
                             expected_title = str(active_map.get("job_title") or "").strip()
@@ -3284,9 +3319,10 @@ class SidecarServer:
                 reason=str(params.get("reason") or "manual_stop"),
             )
 
-        with contextlib.closing(self._open_ledger()) as db:
-            ledger.control(db, argparse.Namespace(run=run_id_str, action=action), emit=False)
-            summary = self._run_summary(db, run_id_str)
+        with self.anomaly_monitor.hosting_transition():
+            with contextlib.closing(self._open_ledger()) as db:
+                ledger.control(db, argparse.Namespace(run=run_id_str, action=action), emit=False)
+                summary = self._run_summary(db, run_id_str)
 
         with self._lock:
             loop = self._active_loop if self._loop_run_id == run_id_str else None
@@ -4332,12 +4368,14 @@ class SidecarServer:
         raw_wordbook_id = params.get("wordbook_id")
         if raw_job_id is None:
             raise ValueError("job_id_required")
+        if self._boss_job_title_is_ambiguous(boss_published_title):
+            raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
 
         # Auto-enrich with live BOSS job metrics cached from the latest fetch when not explicitly provided
         cached_job: dict[str, Any] = {}
         with self._lock:
             for j in self._published_jobs:
-                if str(j.get("title") or "").strip() == boss_published_title:
+                if boss_published_title in self._published_job_titles(j):
                     cached_job = dict(j)
                     break
 
