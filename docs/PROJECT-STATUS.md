@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **当前版本**：`v0.0.1-beta.6`（`beta` 测试版通道；`main` 正式版保持 `v0.0.1`，纪元 `epoch: 2`）
+- **当前版本**：`v0.0.1-beta.7`（`beta` 测试版通道，`main` 正式版为 `v0.0.1`，纪元 `epoch: 2`）
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **更新日期**：`2026-12-12`
 
@@ -19,7 +19,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.6）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.7）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -61,9 +61,9 @@ boss-hosting-desktop/
 │       │   ├── beta6_codex_15_findings.test.ts # 0.0.1-beta.6 告警清除防误抹、强制起步岗位对齐与退出超时前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.6）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.6）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.6）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.7）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.7）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.7）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -74,7 +74,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.0.1-beta.6、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.0.1-beta.7、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -133,7 +133,7 @@ boss-hosting-desktop/
   - 小窗模式严格贴齐 BOSS 可见右外缘（`sidebar.left == boss_visible.right`），彻底取消向右边界 clamp 回推，允许侧栏超出屏幕右边缘以杜绝任何情况下遮挡 BOSS 正文；
   - BOSS 最大化/全屏时进入原生 Win32 联合伪全屏（零注入、零风控）：展开态与 BOSS 左右并列铺满整个 `work_area`（`380 * scale`）；收起态精准贴齐屏幕最右边缘（`10 * scale` 黑色长条）且 BOSS 同步自动拓宽；移入/点击细条恢复并列，手动拖拽/缩放 BOSS 时平滑退出回到小窗外挂模式；
 - **云端一体化平台直连**：默认接入线上 `/platform` 接口，自动匹配云端 DeepSeek 与云端 RAG 知识库，拉取企业/岗位目录与实时词库（个人草稿优先于团队正式版）；
-- **BOSS 在招岗位实时映射与拼音搜索**：自动扫描 BOSS「职位管理」在招岗位，支持离线全拼/首字母搜索匹配云端岗位，并支持托管运行中热切换；
+- **BOSS 在招岗位实时映射与拼音搜索**：优先按 BOSS 发布 ID 合并职位卡片和下拉项，两条同名发布保留独立行。云端标题唯一对应时恢复已有映射，支持离线拼音搜索和热切换。
 - **虚拟副屏（Parsec VDD）只检不切 + 托盘主副屏切换 + 退出安全收尾**：安装虚拟副屏与一键自检仅检测驱动与副屏就绪状态，绝不自动将 BOSS 或桌面端拉往副屏；系统托盘右键菜单提供「切到主屏」「切到副屏」即时切换（单屏给出友好提示）；应用退出时严格按顺序先将 BOSS 与本应用切回主屏可见工作区、再仅关闭虚拟副屏（不影响真实物理副屏）、最后优雅终止 Sidecar；
 - **人机验证零绕过冻结告警**：检测到安全验证/验证码时立即冻结，提供一键召回主屏与人工完成后复查恢复机制。
 
@@ -148,10 +148,18 @@ boss-hosting-desktop/
    - 当前所有更新包均已强制执行 SHA-256 校验；Rust 侧已完备支持 Ed25519 验签（`apps/desktop/src-tauri/src/updater.rs`），后续正式对外大规模分发时可在 CI Secrets 注入签发私钥并在 `tauri.conf.json` 配置公钥。
 3. **本机便携版运行时说明**：
    - 本机 `dist/latest/portable/` 搭载内置 `runtime/python/`，更新便携包时务必保留 `runtime/` 目录（本项目的自动热更新脚本与本地发布脚本均已保证保留 `runtime/`）。
+4. **Beta.7 本机只读复验**：本轮以合成 UIA 树、会话、时间边界和暂停竞争回归为验收证据。实机待核对 BOSS 当前版本是否暴露岗位 ID、历史展开控件和频控提示容器。云端支持发布 ID 前，同名岗位映射需人工核对。
 
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1-beta.7` — `2026-12-12`
+
+- 岗位采集、合并及同步统一按可读发布 ID 去重。标题层保留唯一旧别名，维持既有云端关联。同名不同 ID 的行分别显示和统计，标题有歧义时暂停该岗位的映射写入及指标同步。
+- 同事记录只在可确认的同事列表中尝试展开唯一可见控件。复读要求同一候选人且新增历史可核对，近期记录仍直接跳过，旧记录缺失时转人工。招呼成功继续依赖发送回执。
+- 回复优先读取列表首行姓名、岗位和时间，将下一行当作消息预览。普通轮询和强制当前会话均校验会话与岗位映射，招聘状态问句使用当天已核实的在招状态。
+- 频控检测采用 BOSS 可见系统提示或归属明确的弹窗，手动暂停和运行切换会废弃在途检测，重复监听只发一次告警。告警保存规则命中的固定片段。启动和恢复仍复查当前风控、人机验证和登录状态。
 
 ### `v0.0.1-beta.6` — `2026-12-12`（一次性彻底根治 Codex 复查与逐行核实确认的全部 15 项源码级缺陷：3 P0 + 11 P1 + 1 P2）
 - **P0 高危红线根治（3 项）**：

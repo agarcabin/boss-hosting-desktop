@@ -111,6 +111,7 @@ def clear_stale_anomalies_safely(
         check_screenshot=False,
         check_selectors=False,
         run_id=run_id,
+        preflight=True,
     )
     if insp.anomaly_detected and insp.alert is not None:
         live_alert = insp.alert.to_dict()
@@ -181,6 +182,8 @@ class ElectronAutoReplyController:
     ) -> None:
         self.boss = boss_adapter
         self.anomaly_monitor = anomaly_monitor
+        self.boss_job_title_is_ambiguous: Callable[[str], bool] = lambda _title: False
+        self.boss_job_recruiting_status: Callable[[str], bool | None] = lambda _title: None
         self.platform_client = platform_client
         self.provider = config_provider
         self.reply_db_path = Path(reply_db_path) if reply_db_path is not None else state_paths.reply_db_path()
@@ -278,12 +281,12 @@ class ElectronAutoReplyController:
 
     # ------------------------------------------------------------------ Safety Gate
 
-    def _safety_check(self) -> dict[str, Any] | None:
+    def _safety_check(self, *, preflight: bool = False) -> dict[str, Any] | None:
         """Return blocking alert dict if an anomaly (e.g. CAPTCHA) is active; None when safe to proceed."""
-        insp = self.anomaly_monitor.inspect_once(check_screenshot=False, check_selectors=False)
+        insp = self.anomaly_monitor.inspect_once(check_screenshot=False, check_selectors=False, preflight=preflight)
         if insp.anomaly_detected and insp.alert is not None:
             alert_dict = insp.alert.to_dict()
-            if self._on_health_alert is not None and not (insp.emitted or insp.deduplicated):
+            if self._on_health_alert is not None and not (preflight or insp.emitted or insp.deduplicated):
                 with contextlib.suppress(Exception):
                     self._on_health_alert(alert_dict)
             return alert_dict
@@ -336,20 +339,22 @@ class ElectronAutoReplyController:
         candidates = list(daily_list)
         if active_map and all(m.get("job_id") != active_map.get("job_id") for m in candidates if isinstance(m, dict)):
             candidates.insert(0, active_map)
-
+        if clean_title and self.boss_job_title_is_ambiguous(clean_title):
+            return {"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"}
         best_map: dict[str, Any] | None = None
-        best_score = 0
         if clean_title:
-            for m in candidates:
-                if not isinstance(m, dict):
-                    continue
-                m_title = str(m.get("boss_published_title") or m.get("job_title") or "").strip()
-                if not m_title:
-                    continue
-                score = be.match_recommend_job_title(m_title, clean_title)
-                if score > best_score:
-                    best_score = score
-                    best_map = m
+            matches = [
+                m for m in candidates if isinstance(m, dict) and m.get("job_id") is not None
+                and be._chat_job_titles_compatible(
+                    str(m.get("boss_published_title") or m.get("job_title") or ""), clean_title
+                )
+            ]
+            exact = [m for m in matches if str(m.get("boss_published_title") or m.get("job_title") or "").strip() == clean_title]
+            matches = exact or matches
+            if len(matches) > 1:
+                return {"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"}
+            if matches:
+                best_map = matches[0]
 
         if best_map is None and allow_active_fallback:
             if active_map and active_map.get("job_id") is not None:
@@ -375,7 +380,7 @@ class ElectronAutoReplyController:
         if clean_title and local_lookup:
             for rec in local_lookup:
                 bt = str(rec.get("boss_title") or "").strip()
-                if bt and be.match_recommend_job_title(bt, clean_title) > 0:
+                if bt and bt == clean_title:
                     gp = str(rec.get("greeting_position") or "")
                     jid = int(gp.split(":", 1)[1]) if gp.startswith("cloud:") and gp.split(":", 1)[1].isdigit() else None
                     cid_raw = str(rec.get("cloud_company") or "")
@@ -660,7 +665,7 @@ class ElectronAutoReplyController:
             "job_title": job_title,
             "platform_job_id": mapping_info.get("job_id"),
             "platform_company_id": mapping_info.get("company_id"),
-            "job_recruiting_active": True,
+            "job_recruiting_active": self.boss_job_recruiting_status(job_title),
             "messages": effective_messages,
             "draft": "" if preview_only else draft,
         }
@@ -800,7 +805,8 @@ class ElectronAutoReplyController:
                         "message": msg,
                     }
 
-            alert = self._safety_check()
+            safety_check = (lambda: self._safety_check(preflight=True)) if force else self._safety_check
+            alert = safety_check()
             if alert is not None:
                 msg = f"发送前检测到异常/人机验证（{alert.get('code')}），已立即安全冻结"
                 self._log("warning", msg)
@@ -818,7 +824,7 @@ class ElectronAutoReplyController:
                 expected_candidate_name=candidate_name,
                 expected_job_title=job_title,
                 expected_conversation_id=conv_id,
-                safety_check_fn=self._safety_check,
+                safety_check_fn=safety_check,
                 cancel_check_fn=cancel_check_fn,
             )
             if not send_res.get("ok"):
@@ -1052,11 +1058,21 @@ class ElectronAutoReplyController:
                     not cand_name
                     or cand_name in be._PLACEHOLDER_CHAT_CANDIDATE_NAMES
                     or not row_conv_id
+                    or item.get("identity_ambiguous")
                 ):
                     msg = f"会话列表项缺少稳定身份标识（{alias}），已转人工处理"
                     self._log("warning", msg)
                     outcomes.append({"ok": False, "action": "manual", "reason": "conversation_identity_incomplete", "message": msg})
                     continue
+
+                if not row_job and item.get("is_selected"):
+                    current = self.boss.read_current_chat_dialog()
+                    valid, _ = be._has_valid_chat_identity(current)
+                    if (current.get("ok") and valid and current.get("selected_row_id") == row_conv_id
+                            and current.get("candidate_name") == cand_name):
+                        row_job = str(current["job_title"])
+                        row_conv_id = str(current["conversation_id"])
+                        item = {**item, "job_title": row_job, "conversation_id": row_conv_id}
 
                 if not row_job or row_job in be._PLACEHOLDER_CHAT_JOB_TITLES:
                     self._clear_pending_retry_conversation(row_conv_id)
@@ -1112,7 +1128,7 @@ class ElectronAutoReplyController:
                     outcomes.append(
                         {
                             "ok": False,
-                            "action": "error",
+                            "action": "manual",
                             "reason": open_reason,
                             "candidate_alias": alias,
                             "job_title": row_job,
@@ -1133,7 +1149,7 @@ class ElectronAutoReplyController:
                     outcomes.append(
                         {
                             "ok": False,
-                            "action": "error",
+                            "action": "manual",
                             "reason": "conversation_mismatch",
                             "detail_reason": mismatch_reason,
                             "candidate_alias": alias,
@@ -1281,7 +1297,7 @@ class ElectronAutoReplyController:
                 self._log("warning", msg)
                 return {
                     "ok": False,
-                    "action": "error",
+                    "action": "manual" if str(dialog.get("reason") or "").startswith("conversation_") else "error",
                     "reason": str(dialog.get("reason") or "no_open_chat_dialog"),
                     "cleared_anomalies": clear_res["cleared_codes"],
                     "message": msg,
@@ -1289,14 +1305,23 @@ class ElectronAutoReplyController:
 
             mapping_info = self._resolve_job_mapping(
                 str(dialog.get("job_title") or ""),
-                allow_active_fallback=True,
+                allow_active_fallback=False,
             )
+            valid_id, id_reason = be._has_valid_chat_identity(dialog)
+            if not valid_id or not mapping_info.get("mapped"):
+                reason = id_reason if not valid_id else str(mapping_info.get("unmapped_reason") or "job_not_mapped")
+                msg = "当前会话身份或岗位映射无法确认，已转人工处理"
+                self._log("warning", f"{msg}（{reason}）")
+                return {
+                    "ok": False, "action": "manual", "reason": reason, "message": msg,
+                    "cleared_anomalies": clear_res["cleared_codes"],
+                }
             res = self._execute_dialog_reply(
                 dialog,
                 mapping_info,
                 force=True,
                 preview_only=preview_only,
-                allow_active_mapping_fallback=True,
+                allow_active_mapping_fallback=False,
             )
             res["cleared_anomalies"] = clear_res["cleared_codes"]
             return res
@@ -1338,7 +1363,7 @@ class ElectronAutoReplyController:
         if stale_thread is not None and stale_thread is not threading.current_thread():
             stale_thread.join(timeout=0.05)
 
-        with self._state_lock:
+        with self.anomaly_monitor.hosting_transition(), self._state_lock:
             live_thread = self._thread is not None and self._thread.is_alive()
             token_active = self._run_cancel_event is not None and not self._run_cancel_event.is_set()
             if live_thread:
@@ -1379,7 +1404,7 @@ class ElectronAutoReplyController:
         return self.status()
 
     def pause_standalone(self) -> dict[str, Any]:
-        with self._state_lock:
+        with self.anomaly_monitor.hosting_transition(), self._state_lock:
             if self._standalone_state == "running":
                 self._pause_event.set()
                 self._standalone_state = "paused"
@@ -1393,7 +1418,7 @@ class ElectronAutoReplyController:
 
     def stop_standalone(self, *, join_timeout: float = 2.0) -> dict[str, Any]:
         t: threading.Thread | None = None
-        with self._state_lock:
+        with self.anomaly_monitor.hosting_transition(), self._state_lock:
             was_active = self._standalone_state != "idle" or (self._thread is not None and self._thread.is_alive())
             if self._run_cancel_event is not None:
                 self._run_cancel_event.set()

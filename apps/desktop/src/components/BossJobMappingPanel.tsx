@@ -121,8 +121,8 @@ export function BossJobMappingPanel({
   onMappingConfirmed,
   onNotify,
 }: BossJobMappingPanelProps): React.JSX.Element {
-  const companies = catalog?.items ?? [];
-  const dailyMappings = platformStatus.daily_mappings ?? [];
+  const companies = useMemo(() => catalog?.items ?? [], [catalog?.items]);
+  const dailyMappings = useMemo(() => platformStatus.daily_mappings ?? [], [platformStatus.daily_mappings]);
   const activeMapping = platformStatus.active_mapping;
   const isPlatformOnline = Boolean(
     platformStatus.authenticated && !platformStatus.offline_mode && !platformStatus.is_guest,
@@ -130,6 +130,34 @@ export function BossJobMappingPanel({
 
   const [busyTop, setBusyTop] = useState<'fetch' | 'catalog' | 'wake' | null>(null);
   const [drafts, setDrafts] = useState<Record<string, RowDraft>>({});
+
+  const titleCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const job of publishedJobs) {
+      for (const title of new Set([job.title, ...(job.title_aliases ?? [])])) {
+        counts.set(title, (counts.get(title) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [publishedJobs]);
+
+  const savedByJobKey = useMemo(() => {
+    const saved = new Map<string, DailyMappingResult>();
+    const available = [...dailyMappings, ...(activeMapping ? [activeMapping] : [])];
+    for (const job of publishedJobs) {
+      if (titleCounts.get(job.title) !== 1) continue;
+      const exact = available.find((mapping) => mapping.boss_published_title === job.title);
+      const aliases = new Set(available.filter((mapping) => (
+        titleCounts.get(mapping.boss_published_title) === 1 &&
+        job.title_aliases?.includes(mapping.boss_published_title)
+      )).map((mapping) => mapping.boss_published_title));
+      const match = exact ?? (aliases.size === 1
+        ? available.find((mapping) => aliases.has(mapping.boss_published_title))
+        : undefined);
+      if (match) saved.set(job.key, match);
+    }
+    return saved;
+  }, [publishedJobs, titleCounts, dailyMappings, activeMapping]);
 
   const companyOptions: SearchableSelectOption[] = useMemo(
     () =>
@@ -166,9 +194,7 @@ export function BossJobMappingPanel({
     setDrafts((prev) => {
       const next: Record<string, RowDraft> = { ...prev };
       for (const bJob of publishedJobs) {
-        const saved =
-          dailyMappings.find((m) => m.boss_published_title === bJob.title) ??
-          (activeMapping?.boss_published_title === bJob.title ? activeMapping : undefined);
+        const saved = savedByJobKey.get(bJob.key);
         const existing = next[bJob.key];
 
         if (saved) {
@@ -198,7 +224,7 @@ export function BossJobMappingPanel({
       }
       return next;
     });
-  }, [publishedJobs, dailyMappings, activeMapping, companies]);
+  }, [publishedJobs, savedByJobKey, companies]);
 
   const applyLiveMapping = async (
     bJob: BossPublishedJob,
@@ -206,6 +232,7 @@ export function BossJobMappingPanel({
     jobId: number,
     replyEnabled: boolean,
   ) => {
+    if (titleCounts.get(bJob.title) !== 1) return;
     const comp = companies.find((c) => c.company_id === companyId);
     const job = comp?.jobs.find((j) => j.job_id === jobId);
     if (!comp || !job) return;
@@ -227,7 +254,7 @@ export function BossJobMappingPanel({
       const accLabel = publishedJobsMeta?.account_label || '当前BOSS账号';
       const mapping = await ipc.platformConfirmMapping({
         boss_account_label: accLabel,
-        boss_published_title: bJob.title,
+        boss_published_title: savedByJobKey.get(bJob.key)?.boss_published_title ?? bJob.title,
         company_id: comp.company_id,
         job_id: job.job_id,
         wordbook_id: job.wordbook?.id ?? null,
@@ -466,12 +493,12 @@ export function BossJobMappingPanel({
       ) : (
         <div className="boss-mapping-list">
           {publishedJobs.map((bJob) => {
-            const draft = drafts[bJob.key];
-            const savedRecord = dailyMappings.find(
-              (m) => m.boss_published_title === bJob.title,
-            );
+            const ambiguous = titleCounts.get(bJob.title) !== 1;
+            const draft = ambiguous ? undefined : drafts[bJob.key];
+            const savedRecord = savedByJobKey.get(bJob.key);
             const isCurrentTarget =
-              activeMapping?.boss_published_title === bJob.title &&
+              Boolean(savedRecord) &&
+              activeMapping?.boss_published_title === savedRecord?.boss_published_title &&
               activeMapping?.job_id === (draft?.jobId ?? savedRecord?.job_id);
             const isSynced =
               Boolean(savedRecord) &&
@@ -544,7 +571,9 @@ export function BossJobMappingPanel({
                   </div>
 
                   <div className="boss-map-row__status">
-                    {draft?.saving ? (
+                    {ambiguous ? (
+                      <span className="cloud-pill cloud-pill--warn">同名岗位需人工核对</span>
+                    ) : draft?.saving ? (
                       <span className="cloud-pill cloud-pill--brand">
                         <Loader2 size={10} className="spin" />
                         同步中
@@ -576,7 +605,7 @@ export function BossJobMappingPanel({
                       options={companyOptions}
                       placeholder="搜企业（支持首字母）"
                       searchPlaceholder="输中文 / 拼音 / 首字母..."
-                      disabled={draft?.saving || companies.length === 0}
+                      disabled={ambiguous || draft?.saving || companies.length === 0}
                       onChange={(val) => handleCompanySelect(bJob, val)}
                     />
                   </div>
@@ -591,7 +620,7 @@ export function BossJobMappingPanel({
                         draft?.companyId == null ? '请先选企业' : '搜岗位（支持首字母）'
                       }
                       searchPlaceholder="输岗位名 / 首字母..."
-                      disabled={draft?.saving || draft?.companyId == null || jobOpts.length === 0}
+                      disabled={ambiguous || draft?.saving || draft?.companyId == null || jobOpts.length === 0}
                       onChange={(val) => handleJobSelect(bJob, val)}
                     />
                   </div>
@@ -633,8 +662,8 @@ export function BossJobMappingPanel({
                     <label className="boss-map-row__reply-toggle">
                       <input
                         type="checkbox"
-                        checked={draft?.replyEnabled ?? true}
-                        disabled={draft?.saving}
+                        checked={!ambiguous && (draft?.replyEnabled ?? true)}
+                        disabled={ambiguous || draft?.saving}
                         onChange={(e) => handleReplyToggle(bJob, e.target.checked)}
                       />
                       <span>自动回复</span>

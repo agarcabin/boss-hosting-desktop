@@ -68,7 +68,6 @@ from windows_process import decode_output, hidden_options  # noqa: E402
 
 GREETED_CONFIRM_NAMES = frozenset({"继续沟通", "继续打招呼", "立即沟通"})
 SUCCESS_RECEIPT_HINTS = ("打招呼成功", "已打招呼", "已发送招呼", "已发送")
-COWORKER_MORE_HINTS = ("加载更多", "查看更多", "展开更多")
 
 
 def _parse_reason_meta(raw: str) -> tuple[str, dict[str, str], list[str]]:
@@ -116,7 +115,7 @@ def format_decision_reason_zh(reason: str, status: str = "") -> str:
         "coworker_time_unreadable": "同事沟通时间格式无法解析，保守转人工",
         "coworker_unreadable_review": "同事沟通记录不完整，保守转人工",
         "coworker_progress_unavailable": "同事沟通记录区域不可读，保守转人工",
-        "coworker_history_incomplete_requires_fresh_lookup": "同事沟通记录存在未展开更多项，保守转人工",
+        "coworker_history_incomplete_requires_fresh_lookup": "同事沟通历史尚未读全，保守转人工",
         "capture_black_frame": "简历截屏异常（黑屏/低熵），暂停并转人工",
         "ocr_empty_text": "电子简历 OCR 未识别出有效文字，转人工",
         "hr_job_eligible": "命中电子简历正向词库且分值达标，符合要求",
@@ -594,8 +593,13 @@ def parse_coworker_observation_from_overlay(
     if not all_texts:
         all_texts = list(sidebar_texts)
 
-    # Check explicit empty markers inside coworker section first
-    for txt in all_texts:
+    has_load_more = any(be.is_coworker_more_label(txt) for txt in all_texts)
+    has_hidden_records = bool(
+        getattr(overlay, "coworker_list_scrollable", False)
+        or getattr(overlay, "coworker_offscreen_records", False)
+    )
+    # Empty placeholder text can coexist with a loading or partially rendered history.
+    for txt in texts if not (raw_groups or has_load_more or has_hidden_records) else ():
         if coworker_progress.is_coworker_empty_text(txt) or any(hint in txt for hint in be.COWORKER_EMPTY_HINTS):
             return {
                 "state": "empty",
@@ -609,11 +613,6 @@ def parse_coworker_observation_from_overlay(
 
     parsed_records: list[dict[str, str]] = []
     unreadable_record_found = False
-    has_load_more = any(any(m in txt for m in COWORKER_MORE_HINTS) for txt in (all_texts + sidebar_texts))
-    has_hidden_records = bool(
-        getattr(overlay, "coworker_list_scrollable", False)
-        or getattr(overlay, "coworker_offscreen_records", False)
-    )
 
     coworker_groups = [
         grp for grp in raw_groups if any(coworker_progress.is_coworker_record_marker(line) for line in grp)
@@ -745,7 +744,7 @@ def parse_coworker_observation_from_overlay(
             "observed_at": observed_iso,
         }
 
-    if overlay.coworker_tab is not None:
+    if overlay.coworker_tab is not None or has_load_more or has_hidden_records:
         # Tab exists but no readable records and no explicit empty hint -> fail-closed!
         return {
             "state": "unavailable",
@@ -1364,6 +1363,10 @@ class ElectronGreetingLoop:
 
         # Polite focus_guard yield (never steal focus)
         self._wait_focus_guard()
+        if self._stop_event.is_set() or self._ledger_control_state() == "stopped":
+            raise _LoopHalt("manual_stop", state="stopped")
+        if self._pause_event.is_set() or self._ledger_control_state() in ("paused", "login_required"):
+            raise _LoopHalt("manual_pause", state="paused")
 
     def _wait_while_paused(self, summary: LoopSummary) -> bool:
         """Suspend with zero UI actions until resumed (True) or stopped (False)."""
@@ -1769,6 +1772,16 @@ class ElectronGreetingLoop:
             }
         now_utc = self._clock()
         threshold_days = float(self.job_cfg.get("coworker_days", 7))
+        deadline = self._monotonic() + 5.0
+
+        def same_resume(refreshed: be.ResumeOverlay | None) -> bool:
+            if refreshed is None or not be.is_same_candidate_overlay(overlay, refreshed):
+                return False
+            if overlay.resume_anchor_id and overlay.resume_anchor_id == refreshed.resume_anchor_id:
+                return True
+            before, _ = overlay.stable_feature_tokens()
+            after, _ = refreshed.stable_feature_tokens()
+            return bool(set(before).intersection(after))
         try:
             if self._coworker_reader is not None:
                 obs = self._coworker_reader(overlay, self.boss)
@@ -1796,13 +1809,14 @@ class ElectronGreetingLoop:
             and overlay.coworker_tab is not None
             and getattr(overlay, "my_progress_tab", None) is not None
         ):
+            self._pre_action_gate()
             with contextlib.suppress(Exception):
-                self._pre_action_gate()
                 self.boss.dispatch_action(overlay.coworker_tab)
                 self._sleep(min(0.2, self.config.poll_interval_s))
                 self.boss.detect_state(ax_timeout_s=0.25)
                 refreshed = self.boss.extract_resume_overlay()
-                if refreshed is not None:
+                if same_resume(refreshed):
+                    overlay = refreshed
                     obs = parse_coworker_observation_from_overlay(
                         refreshed,
                         now_utc=now_utc,
@@ -1812,6 +1826,35 @@ class ElectronGreetingLoop:
         # Strict evaluation: recent contact -> skip; confirmed empty/all-old/not_found(lookup_completed) -> continue;
         # anything unreadable/incomplete/unavailable -> fail-closed review (never fake empty)
         res = coworker_progress.evaluate(obs, at=now_utc, threshold_days=threshold_days)
+        more = overlay.coworker_more_control
+        if (
+            self._coworker_reader is None
+            and res.get("reason") == "coworker_history_incomplete_requires_fresh_lookup"
+            and be._is_live_element(more)
+            and self._monotonic() < deadline
+        ):
+            self._pre_action_gate()
+            before = [r["greeting_at"] for r in obs["records"]]
+            with contextlib.suppress(be.BossElectronError):
+                self.boss.dispatch_action(more)
+                while self._monotonic() < deadline:
+                    self._interruptible_sleep(min(0.25, max(0.0, deadline - self._monotonic())))
+                    self.boss.detect_state(ax_timeout_s=0.25)
+                    refreshed = self.boss.extract_resume_overlay()
+                    if not same_resume(refreshed):
+                        break
+                    updated = parse_coworker_observation_from_overlay(
+                        refreshed, now_utc=now_utc,
+                        strict_require_tab=self.config.strict_coworker_require_tab,
+                    )
+                    after = [r.get("greeting_at") for r in updated.get("records", ()) if isinstance(r, dict)]
+                    result = coworker_progress.evaluate(updated, at=now_utc, threshold_days=threshold_days)
+                    if result.get("skip") or (
+                        result.get("may_continue") and len(after) > len(before)
+                        and all(after.count(stamp) >= before.count(stamp) for stamp in set(before))
+                    ):
+                        res = result
+                        break
         if res.get("skip") and res.get("matched_display") is not None:
             res["detailed_reason"] = (
                 f"{res['reason']}|coworker_at={res['matched_display']}"

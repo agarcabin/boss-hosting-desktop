@@ -14,6 +14,7 @@ Iron rule (strictly zero bypass):
 from __future__ import annotations
 
 import contextlib
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -116,12 +117,14 @@ LOGIN_EXPIRED_TEXT_RE = re.compile(
 )
 
 RATE_LIMITED_TEXT_RE = re.compile(
-    r"今日打招呼(?:次数)?已达上限|今日打招呼上限|打招呼(?:次数)?已达上限|"
-    r"今日沟通(?:次数)?已达上限|沟通(?:次数)?已达上限|已达今日上限|"
-    r"操作(?:过于)?频繁|发送受限|暂时无法打招呼|限制沟通|风控限制|"
-    r"账号异常|账号存在异常",
+    r"^(?:您的?|当前)?(?P<signal>(?:今日)?(?:打招呼|沟通)(?:次数)?(?:已达(?:到)?上限|上限已满|已用完)|"
+    r"已达今日上限|操作(?:过于)?频繁|发送受限|暂时无法打招呼|限制沟通|风控限制|"
+    r"账号(?:存在)?异常)(?=$|[，。！：、 ,.!:]|请|暂)",
     re.I,
 )
+
+_NOTICE_CLASSES = frozenset({"ui-message", "ui-toast", "ui-notification", "boss-toast", "el-message", "el-notification"})
+_CONTENT_CLASSES = frozenset({"geek-item", "geek-item-wrap", "message-item", "chat-message-list", "item-friend", "item-myself", "recommend-list", "geek-card"})
 
 
 def _utc_iso(ts: datetime | None = None) -> str:
@@ -144,6 +147,7 @@ class BossSignalSnapshot:
     document_urls: list[str] = field(default_factory=list)
     document_titles: list[str] = field(default_factory=list)
     webview_texts: list[str] = field(default_factory=list)
+    platform_notice_texts: list[str] = field(default_factory=list)
     popup_windows: list[dict[str, Any]] = field(default_factory=list)
     screenshot_result: dict[str, Any] | None = None
     selector_check_ok: bool | None = None
@@ -235,7 +239,7 @@ def build_alert(
         boss_on_secondary_display=bool(boss_on_secondary_display),
         detected_at=detected_at or _utc_iso(),
         source=source,
-        matched_signal=str(matched_signal or ""),
+        matched_signal=_safe_detail(matched_signal),
         run_id=run_id,
         reminder=reminder,
     )
@@ -363,26 +367,28 @@ def detect_anomaly_from_snapshot(
     for popup in snapshot.popup_windows:
         if popup.get("is_visible") is False:
             continue
-        for candidate_str in [popup.get("title", ""), *(popup.get("texts") or ())]:
-            m = RATE_LIMITED_TEXT_RE.search(str(candidate_str or ""))
+        title = str(popup.get("title") or "")
+        texts = (popup.get("texts") or ()) if popup.get("is_rate_notice") else ()
+        for candidate_str in [title, *texts]:
+            m = RATE_LIMITED_TEXT_RE.search(str(candidate_str or "").strip())
             if m:
                 return build_alert(
                     AnomalyCode.RATE_LIMITED,
-                    f"检测到 BOSS 频控/上限弹窗（{m.group(0)}），已暂停托管保护账号安全。",
+                    f"检测到 BOSS 频控或上限弹窗（{m['signal']}）。",
                     boss_on_secondary_display=secondary,
                     source="popup_window",
-                    matched_signal=m.group(0),
+                    matched_signal=m['signal'],
                     detected_at=detected_at,
                 )
-    for txt in snapshot.webview_texts:
-        m = RATE_LIMITED_TEXT_RE.search(str(txt or ""))
+    for txt in snapshot.platform_notice_texts:
+        m = RATE_LIMITED_TEXT_RE.search(str(txt or "").strip())
         if m:
             return build_alert(
                 AnomalyCode.RATE_LIMITED,
-                f"检测到 BOSS 频控或上限提示（{m.group(0)}），已暂停托管保护账号安全。",
+                f"检测到 BOSS 频控或上限提示（{m['signal']}）。",
                 boss_on_secondary_display=secondary,
-                source="webview_text",
-                matched_signal=m.group(0),
+                source="platform_notice",
+                matched_signal=m['signal'],
                 detected_at=detected_at,
             )
 
@@ -458,6 +464,33 @@ class BossElectronSignalCollector:
                     break
         return samples
 
+    def _sample_platform_notices(self, root: Any, walker: Any) -> list[str]:
+        """Use visible alert/toast/dialog containers outside candidate content."""
+        pending = deque([(root, False)])
+        samples: list[str] = []
+        for _ in range(MAX_WEBVIEW_NODES_PER_DOC):
+            if not pending:
+                break
+            node, in_notice = pending.popleft()
+            if be._element_is_offscreen(node):
+                continue
+            classes = set(be._element_class_name(node).lower().split())
+            aid = be._element_automation_id(node).lower()
+            ct = be._element_control_type(node)
+            if (classes & _CONTENT_CLASSES or aid in _CONTENT_CLASSES
+                    or aid.startswith(be.RESUME_DIALOG_AUTOMATION_ID_PREFIX)
+                    or ct in (be.CT_LIST_ITEM, be.CT_EDIT)):
+                continue
+            if ct == be.CT_DOCUMENT:
+                in_notice = False
+            role = str(be._element_prop(node, "CurrentAriaRole", "") or "").lower()
+            in_notice = in_notice or bool(classes & _NOTICE_CLASSES) or role in ("alert", "alertdialog", "dialog")
+            name = be._element_name(node).strip()
+            if in_notice and name and len(name) <= MAX_TEXT_ITEM_CHARS:
+                samples.append(name)
+            pending.extend((child, in_notice) for child in be.iter_raw_children(node, walker))
+        return samples
+
     def collect(
         self,
         *,
@@ -479,7 +512,12 @@ class BossElectronSignalCollector:
         doc_urls: list[str] = []
         doc_titles: list[str] = []
         webview_texts: list[str] = []
+        platform_notice_texts: list[str] = []
         popup_windows: list[dict[str, Any]] = []
+        document_ids = {
+            (d.get("source_hwnd"), tuple(d.get("runtime_id") or ()))
+            for d in state_info.get("documents") or [] if not d.get("is_offscreen")
+        }
 
         for d in state_info.get("documents") or []:
             if d.get("url"):
@@ -499,11 +537,13 @@ class BossElectronSignalCollector:
                 doc_titles.append(doc.name)
             if doc.element is not None:
                 webview_texts.extend(self._sample_element_texts(doc.element, walker))
+                if (doc.source_hwnd, tuple(doc.runtime_id)) in document_ids and not doc.is_offscreen:
+                    platform_notice_texts.extend(self._sample_platform_notices(doc.element, walker))
 
         # Inspect same-PID visible popup windows (e.g. verification/security modal windows)
         backend = getattr(self.boss, "backend", None)
         bound_win = getattr(self.boss, "bound_window", None)
-        if backend is not None and bound_win is not None:
+        if backend is not None and bound_win is not None and win_dict and bound_win.hwnd == win_dict.get("hwnd"):
             try:
                 same_pid_windows = backend.list_top_windows({bound_win.pid})
             except Exception:
@@ -523,6 +563,8 @@ class BossElectronSignalCollector:
                             popup_texts.append(pd.name)
                         if pd.element is not None:
                             popup_texts.extend(self._sample_element_texts(pd.element, walker))
+                            if not pd.is_offscreen:
+                                platform_notice_texts.extend(self._sample_platform_notices(pd.element, walker))
                 except Exception:
                     pass
                 popup_windows.append(
@@ -534,6 +576,7 @@ class BossElectronSignalCollector:
                         "width": w.width,
                         "height": w.height,
                         "texts": popup_texts,
+                        "is_rate_notice": w.class_name == "#32770" or bool(RATE_LIMITED_TEXT_RE.match(w.title.strip())),
                     }
                 )
 
@@ -567,6 +610,7 @@ class BossElectronSignalCollector:
             document_urls=doc_urls,
             document_titles=doc_titles,
             webview_texts=webview_texts,
+            platform_notice_texts=platform_notice_texts,
             popup_windows=popup_windows,
             screenshot_result=screenshot_result,
             selector_check_ok=selector_check_ok,
@@ -591,13 +635,14 @@ def freeze_run_in_ledger(
                 ledger.run_row(db, run_id)
             except ValueError:
                 return False
-            current = ledger.control_state(db, run_id)
-            if current == "stopped":
-                return False
             at = ledger.now()
             at_iso = ledger.iso(at)
             db.execute("BEGIN IMMEDIATE")
             try:
+                current = ledger.control_state(db, run_id)
+                if current == "stopped" or (alert.code == AnomalyCode.RATE_LIMITED and current != "running"):
+                    db.rollback()
+                    return False
                 row = db.execute(
                     "SELECT state, pause_reason, updated_at, paused_at, paused_seconds FROM run_control WHERE run_id=?",
                     (run_id,),
@@ -678,6 +723,8 @@ class AnomalyMonitor:
         self._clock = clock_fn or (lambda: datetime.now(timezone.utc))
 
         self._lock = threading.RLock()
+        self._rate_lock = threading.RLock()
+        self._rate_epoch = 0
         self._active_alert: AnomalyAlert | None = None
         self._alert_history: list[dict[str, Any]] = []
         self._stop_event = threading.Event()
@@ -721,6 +768,13 @@ class AnomalyMonitor:
         except Exception:
             return False
 
+    @contextlib.contextmanager
+    def hosting_transition(self):
+        """Fence rate-limit inspections started before a manual lifecycle transition."""
+        with self._rate_lock:
+            self._rate_epoch += 1
+            yield
+
     def _apply_detected_alert(self, alert: AnomalyAlert, run_id: str | None) -> InspectionResult:
         alert.run_id = run_id
         # Idle / stopped state must NEVER spam desktop Toast or beep for WINDOW_LOST
@@ -734,8 +788,19 @@ class AnomalyMonitor:
         emit_payload: dict[str, Any] | None = None
         freeze_payload: dict[str, Any] | None = None
 
+        if alert.code == AnomalyCode.RATE_LIMITED and run_id and self.db_path is not None:
+            frozen = freeze_run_in_ledger(self.db_path, run_id, alert)
+            if not frozen:
+                with self._lock:
+                    existing = self._active_alert
+                return InspectionResult(False, existing, screen_clear=False)
+
         with self._lock:
             existing = self._active_alert
+            if (alert.code == AnomalyCode.RATE_LIMITED and existing is not None and existing.code in (
+                AnomalyCode.HUMAN_VERIFICATION_REQUIRED, AnomalyCode.LOGIN_EXPIRED,
+            )):
+                return InspectionResult(True, existing, deduplicated=True, frozen=frozen)
             if existing is not None and existing.code == alert.code:
                 # Same unresolved anomaly: update secondary-display status silently, do NOT spam alerts
                 existing.boss_on_secondary_display = alert.boss_on_secondary_display
@@ -753,7 +818,7 @@ class AnomalyMonitor:
             freeze_payload = active_ref.to_dict()
 
         # Always guarantee active run is frozen atomically (even if run started while anomaly persisted)
-        if run_id and self.db_path is not None:
+        if alert.code != AnomalyCode.RATE_LIMITED and run_id and self.db_path is not None:
             frozen = freeze_run_in_ledger(self.db_path, run_id, active_ref)
         if self._on_freeze is not None and (emitted or frozen):
             self._on_freeze(freeze_payload, run_id)
@@ -775,17 +840,39 @@ class AnomalyMonitor:
         check_screenshot: bool = False,
         check_selectors: bool = False,
         run_id: str | None = None,
+        preflight: bool = False,
     ) -> InspectionResult:
         """Perform one synchronous read-only inspection pass (safe for tests and runner checkpoints)."""
         now_iso = _utc_iso(self._clock())
         with self._lock:
             self._last_checked_at = now_iso
+        with self._rate_lock:
+            rate_epoch = self._rate_epoch
+            active_at_start = self._hosting_is_active()
+            resolved_run_id = self._resolve_run_id(run_id)
         snapshot = self.collector.collect(
             check_screenshot=check_screenshot,
             check_selectors=check_selectors,
         )
         alert = detect_anomaly_from_snapshot(snapshot, detected_at=now_iso)
-        resolved_run_id = self._resolve_run_id(run_id)
+        if alert is not None and alert.code == AnomalyCode.RATE_LIMITED:
+            with self._rate_lock:
+                if rate_epoch != self._rate_epoch or resolved_run_id != self._resolve_run_id(run_id):
+                    # A preflight blocks conservatively without publishing a stale observation.
+                    if preflight:
+                        return InspectionResult(True, alert, screen_clear=False)
+                    return InspectionResult(False, self.active_alert, screen_clear=False)
+                if not (active_at_start and self._hosting_is_active()):
+                    return InspectionResult(preflight, alert if preflight else self.active_alert, screen_clear=False)
+                existing = self.active_alert
+                if existing is not None and existing.code in (
+                    AnomalyCode.HUMAN_VERIFICATION_REQUIRED, AnomalyCode.LOGIN_EXPIRED,
+                ):
+                    return InspectionResult(True, existing, deduplicated=True)
+                result = self._apply_detected_alert(alert, resolved_run_id)
+                if preflight and not result.anomaly_detected:
+                    return InspectionResult(True, alert, screen_clear=False)
+                return result
         if alert is not None:
             return self._apply_detected_alert(alert, resolved_run_id)
 
@@ -915,6 +1002,7 @@ class AnomalyMonitor:
             check_screenshot=check_screenshot,
             check_selectors=check_selectors,
             run_id=resolved_run_id,
+            preflight=True,
         )
         if res.anomaly_detected and res.alert is not None:
             reminder_payload = res.alert.to_dict()
@@ -975,6 +1063,7 @@ class AnomalyMonitor:
             check_screenshot=check_screenshot,
             check_selectors=check_selectors,
             run_id=resolved_run_id,
+            preflight=True,
         )
         if res.anomaly_detected and res.alert is not None:
             return {
@@ -1033,10 +1122,11 @@ class AnomalyMonitor:
 
     def stop(self, timeout_s: float = 2.0) -> None:
         """Stop the background watchdog thread cleanly (idempotent)."""
-        with self._lock:
+        with self.hosting_transition(), self._lock:
             self._stop_event.set()
             thread = self._thread
-        if thread is not None and thread.is_alive():
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
             thread.join(timeout=timeout_s)
         with self._lock:
-            self._thread = None
+            if self._thread is thread and (thread is None or not thread.is_alive()):
+                self._thread = None

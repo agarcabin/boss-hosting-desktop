@@ -118,6 +118,8 @@ export interface PerformanceSyncStatus {
 export interface BossPublishedJob {
   key: string;
   title: string;
+  boss_job_id?: string;
+  title_aliases?: string[];
   raw_title?: string;
   company?: string;
   city?: string;
