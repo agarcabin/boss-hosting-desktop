@@ -173,6 +173,7 @@ class SidecarServer:
         self._retry_flush_interval_seconds: float = max(0.05, float(retry_flush_interval_seconds))
         self._retry_flush_stop = threading.Event()
         self._retry_flush_thread: threading.Thread | None = None
+        self._resume_cache_cleanup_day: str | None = None
 
         ver_info = _load_version()
         self.updater: updater_mod.DesktopUpdater = updater or updater_mod.DesktopUpdater(
@@ -305,6 +306,14 @@ class SidecarServer:
     def start_anomaly_monitor(self) -> None:
         self.anomaly_monitor.start()
         self.start_retry_flush_worker()
+
+    def _prune_resume_cache_once_today(self) -> None:
+        day = datetime.now().date().isoformat()
+        with self._lock:
+            if self._resume_cache_cleanup_day == day:
+                return
+            self._resume_cache_cleanup_day = day
+        state_paths.prune_resume_capture_cache()
 
     def stop_anomaly_monitor(self) -> None:
         self.anomaly_monitor.stop()
@@ -2611,6 +2620,7 @@ class SidecarServer:
             reporter = platform_mod.PlatformTelemetryReporter(
                 self.platform_client,
                 on_error=lambda err: self.log("warning", "platform", f"telemetry_upload_failed error={err}"),
+                on_warning=lambda message: self.log("warning", "platform", message),
             )
             try:
                 sig = inspect.signature(factory)
@@ -2800,6 +2810,7 @@ class SidecarServer:
                     self._loop_thread = None
                     self._active_loop = None
                     self._loop_run_id = None
+            self._prune_resume_cache_once_today()
 
     def _stop_active_loop(
         self,
@@ -4798,6 +4809,7 @@ def main() -> None:
     args = parser.parse_args()
     token = protocol.read_bearer_token_from_stdin()
     server = SidecarServer(bearer_token=token, auto_start_monitor=False, auto_run_loop=True)
+    server._prune_resume_cache_once_today()
 
     def _on_parent_gone() -> None:
         try:

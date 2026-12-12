@@ -828,6 +828,7 @@ class ResumeOverlay:
     coworker_list_scrollable: bool = False
     coworker_offscreen_records: bool = False
     coworker_more_control: Any = None
+    active_status: str = ""
 
     def capture_bounds(self) -> dict[str, int]:
         """Return preferred screen bounds for PrintWindow cropping (AutomationId='resume' first)."""
@@ -1823,6 +1824,7 @@ def extract_resume_overlay(
     my_progress_tab = None
     candidate_name = ""
     header_texts: list[str] = []
+    active_status = ""
     profile_facts: list[str] = []
     body_anchors: list[str] = []
     resume_anchor_id = ""
@@ -1902,6 +1904,10 @@ def extract_resume_overlay(
                 and name not in _header_ignore
             ):
                 if rel_y <= 0.25:
+                    if not active_status and _VOLATILE_OVERLAY_TEXT_RE.fullmatch(name) and (
+                        name.endswith(("活跃", "在线"))
+                    ):
+                        active_status = name
                     if not candidate_name and (
                         re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", name)
                         or re.fullmatch(r"[\u4e00-\u9fa5](?:先生|女士|同学|师傅)", name)
@@ -2126,6 +2132,7 @@ def extract_resume_overlay(
         my_progress_tab=my_progress_tab,
         candidate_name=candidate_name,
         header_texts=header_texts,
+        active_status=active_status,
         profile_facts=profile_facts,
         body_anchors=body_anchors,
         resume_anchor_id=resume_anchor_id,

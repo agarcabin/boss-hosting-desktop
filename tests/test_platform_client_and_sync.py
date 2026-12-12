@@ -93,6 +93,8 @@ class MockPlatformState:
         self.knowledge_calls: list[dict[str, Any]] = []
         self.ai_fail_status: int | None = None
         self.telemetry_fail_status: int | None = None
+        self.review_disk_paused = False
+        self.review_upload_attempts = 0
         self.effective_wordbooks_forbidden: bool = False
         self.wordbook_has_personal_override: bool = True
         self.wordbook_published_markdown: str = (
@@ -607,7 +609,7 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
                 self._send_json(200, {"inserted": len(evs), "duplicated": 0, "session_ids": [1]})
                 return
 
-            if path == "/api/v1/candidates/batch":
+            if path == "/api/v1/telemetry/candidates/batch":
                 body = self._read_json()
                 recs = body.get("records") or []
                 rec_ids = []
@@ -620,10 +622,16 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
                 return
 
             asset_match = re.fullmatch(r"/api/v1/candidates/([^/]+)/assets", path)
-            if asset_match:
-                cand_uid = urllib.parse.unquote(asset_match.group(1))
+            is_review = path == "/api/v1/telemetry/assets/upload"
+            if asset_match or is_review:
                 raw_body = self._read_body()
                 fields, files = _parse_multipart_simple(self.headers.get("Content-Type", ""), raw_body)
+                if is_review:
+                    state.review_upload_attempts += 1
+                    if state.review_disk_paused:
+                        self._send_json(507, {"detail": "disk_low_watermark_image_paused"})
+                        return
+                cand_uid = fields.get("candidate_uid", "") if is_review else urllib.parse.unquote(asset_match.group(1))
                 file_tuple = files.get("file")
                 if not file_tuple:
                     self._send_json(400, {"detail": "empty_asset_file"})
@@ -634,12 +642,15 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
                     "candidate_uid": cand_uid,
                     "candidate_record_id": int(fields["candidate_record_id"]) if fields.get("candidate_record_id") else None,
                     "asset_kind": fields.get("asset_kind", ""),
+                    "asset_purpose": fields.get("asset_purpose", ""),
+                    "retention_days": fields.get("retention_days", ""),
                     "candidate_name": fields.get("candidate_name", ""),
                     "filename": fname,
                     "mime_type": mime,
                     "size": len(fbytes),
                     "sha256": hashlib.sha256(fbytes).hexdigest(),
                     "is_png": fbytes.startswith(b"\x89PNG\r\n\x1a\n"),
+                    "is_webp": fbytes.startswith(b"RIFF") and fbytes[8:12] == b"WEBP",
                 }
                 with state.lock:
                     state.assets.append(entry)
@@ -822,6 +833,8 @@ class _MockBossForTelemetry:
             greeting_button_name="继续沟通" if self._greeted else "打招呼",
             greeted=self._greeted,
             close_button=self._overlay_close_btn,
+            candidate_name="示例甲",
+            header_texts=["男 · 28岁 · 5年 · 大专"],
             coworker_tab=None,
             coworker_texts=[],
             sidebar_texts=["打招呼成功"] if self._greeted else [],
@@ -1122,7 +1135,7 @@ class PlatformClientAndSyncTests(unittest.TestCase):
         png_bytes = egl.encode_bgra_to_png(b"\x20\x40\x60\xff" * 4, 2, 2)
         asset_res = client.upload_candidate_asset(
             "cand-retry-01",
-            "original_image",
+            "exchanged_file",
             png_bytes,
             candidate_name="示例重试候选人",
         )
@@ -1158,7 +1171,7 @@ class PlatformClientAndSyncTests(unittest.TestCase):
         self.assertEqual(len(self.state.chats), 1)
         self.assertEqual(len(self.state.unanswered), 1)
 
-    def test_greeting_loop_reports_stage_timings_and_in_memory_images(self) -> None:
+    def test_greeting_loop_reports_structured_resume_and_stage_timings_without_images(self) -> None:
         client = pc.PlatformClient(self.base_url, in_memory=True)
         client.login("demo_lead", "demo-password-123")
         client.confirm_daily_mapping(
@@ -1194,6 +1207,7 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 ocr_fn=lambda _bgra, _w, _h: {
                     "ok": True,
                     "text": "熟悉数控车床操作与换模调试，能看懂图纸并使用量具在产线完成检验，5年经验",
+                    "raw_text": "熟 悉 数 控 车 床 操 作与换模调试，能看懂图纸并使用量具在产线完成检验，5年经验",
                 },
                 platform_reporter=reporter,
                 composition_visible_fn=lambda: False,
@@ -1204,7 +1218,7 @@ class PlatformClientAndSyncTests(unittest.TestCase):
             self.assertEqual(summary.state, "completed")
             self.assertEqual(summary.sent, 1)
 
-        # Verify telemetry session, events, candidate record + stage_timings, and in-memory PNG assets uploaded
+        # A routine greeting uses one candidate batch record with inline OCR.
         self.assertEqual(len(self.state.sessions), 1)
         event_types = [e["event_type"] for e in self.state.events]
         self.assertIn("start", event_types)
@@ -1219,12 +1233,61 @@ class PlatformClientAndSyncTests(unittest.TestCase):
             {"list_screen", "open_resume", "capture_ocr", "rule_score", "greet_click_verify"} <= stage_names,
             f"missing stages: {stage_names}",
         )
-        asset_kinds = {a["asset_kind"] for a in self.state.assets}
-        self.assertEqual(asset_kinds, {"original_image", "highlighted_image", "ocr_text"})
-        for a in self.state.assets:
-            if a["asset_kind"] in ("original_image", "highlighted_image"):
-                self.assertTrue(a["is_png"])
-                self.assertGreater(a["size"], 32)
+        profile = uploaded_rec["resume_profile_json"]
+        self.assertEqual(profile["candidate_name"], "示例甲")
+        self.assertEqual(profile["decision"], "sent")
+        self.assertEqual(profile["age"], 28)
+        self.assertEqual(profile["ocr_text"], uploaded_rec["ocr_text"])
+        self.assertTrue(profile["ocr_text"].startswith("熟 悉 数 控"))
+        self.assertGreaterEqual(profile["parse_confidence"], 0.55)
+        self.assertEqual(self.state.assets, [])
+        self.assertEqual(self.state.review_upload_attempts, 0)
+
+    def test_candidate_images_are_review_only_and_disk_pause_keeps_json(self) -> None:
+        client = pc.PlatformClient(self.base_url, in_memory=True)
+        client.login("demo_lead", "demo-password-123")
+        warnings = []
+        reporter = pc.PlatformTelemetryReporter(client, on_warning=warnings.append)
+        frame = (b"\x20\x40\x60\xff" * 32, 8, 4)
+        try:
+            for idx, (status, confidence) in enumerate((("sent", 0.55), ("skipped", 0.95), ("review", 0.93), ("skipped", 0.54))):
+                reporter.report_candidate({
+                    "candidate_uid": f"synthetic-{idx}", "greet_status": status,
+                    "ocr_text": "离线合成 OCR", "resume_profile_json": {"parse_confidence": confidence},
+                }, capture_frame=frame)
+            reporter._queue.join()
+            self.assertEqual(len(self.state.candidates), 4)
+            self.assertEqual(self.state.review_upload_attempts, 2)
+            self.assertEqual([a["candidate_uid"] for a in self.state.assets], ["synthetic-2", "synthetic-3"])
+            for a in self.state.assets:
+                self.assertEqual(a["filename"], "resume-review.webp")
+                self.assertEqual(a["mime_type"], "image/webp")
+                self.assertTrue(a["is_webp"])
+                self.assertEqual(a["asset_kind"], "original_image")
+                self.assertEqual(a["asset_purpose"], "review_debug")
+                self.assertEqual(a["retention_days"], "14")
+                self.assertIsInstance(a["candidate_record_id"], int)
+
+            self.state.review_disk_paused = True
+            reporter.report_candidate({"candidate_uid": "paused-example", "greet_status": "review",
+                                       "ocr_text": "离线合成 OCR", "resume_profile_json": {"parse_confidence": 0.2}},
+                                      capture_frame=frame)
+            reporter._queue.join()
+            self.assertEqual(self.state.candidates[-1]["candidate_uid"], "paused-example")
+            self.assertEqual(self.state.review_upload_attempts, 3)
+            self.assertEqual(len(self.state.assets), 2)
+            self.assertEqual(client.pending_queue_size, 0)
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("HTTP 507", warnings[0])
+
+            for kind in ("original_image", "highlighted_image"):
+                client._enqueue_retry("candidate_asset", {"candidate_uid": "old-example", "asset_kind": kind,
+                                                         "image_bytes": b"legacy screenshot"}, "test")
+            self.assertEqual(client.flush_retry_queue(ignore_backoff=True)["dropped"], 2)
+            self.assertEqual(self.state.review_upload_attempts, 3)
+            self.assertEqual(len(self.state.assets), 2)
+        finally:
+            reporter.close()
 
     def test_sidecar_platform_rpc_contract_end_to_end(self) -> None:
         token = protocol.generate_bearer_token()

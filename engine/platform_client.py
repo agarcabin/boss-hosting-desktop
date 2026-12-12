@@ -44,6 +44,8 @@ import uuid
 
 import secrets_dpapi
 import state_paths
+from resume_image import encode_review_image
+from resume_parser import REVIEW_CONFIDENCE
 
 PLATFORM_ROLES = frozenset({
     "super_admin",
@@ -59,11 +61,11 @@ GUEST_BLOCKED_MESSAGE = (
 )
 
 VALID_ASSET_KINDS = frozenset({
-    "original_image",
-    "highlighted_image",
     "ocr_text",
     "exchanged_file",
 })
+_CANDIDATES_BATCH_PATH = "/telemetry/candidates/batch"
+_DISK_IMAGE_PAUSED = "disk_low_watermark_image_paused"
 
 VALID_STAGE_NAMES = frozenset({
     "list_screen",
@@ -555,8 +557,8 @@ def _mask_fallback_name(raw_name: str) -> str:
     return s[0] + ("*" * min(6, len(s) - 1))
 
 
-def _redact_retry_pii_fallback(value: Any, *, key_hint: str = "", depth: int = 0) -> Any:
-    """PII-minimizing fallback used ONLY on non-Windows environments where Win32 DPAPI is unavailable."""
+def _redact_retry_pii_fallback(value: Any, *, key_hint: str = "", depth: int = 0, resume: bool = False) -> Any:
+    """Minimize PII on disk if the DPAPI retry payload cannot be encrypted."""
     if depth > 8:
         return "[MAX_DEPTH]"
     if value is None or isinstance(value, (bool, int, float)):
@@ -564,15 +566,19 @@ def _redact_retry_pii_fallback(value: Any, *, key_hint: str = "", depth: int = 0
     if isinstance(value, str):
         import llm_client as _llm_mod
 
+        if key_hint == "ocr_text" or (resume and key_hint in ("personal_advantage", "summary", "company", "school", "decision_reason")):
+            # Free text and organization names can identify a candidate without recognizable PII patterns.
+            return ""
         redacted = _llm_mod.redact_pii(_scrub_retry_text(value, max_length=16000))
         if key_hint in ("candidate_name", "name"):
             return _mask_fallback_name(redacted)
         return redacted
     if isinstance(value, (list, tuple)):
-        return [_redact_retry_pii_fallback(it, key_hint=key_hint, depth=depth + 1) for it in value]
+        return [_redact_retry_pii_fallback(it, key_hint=key_hint, depth=depth + 1, resume=resume) for it in value]
     if isinstance(value, dict):
         return {
-            str(k): _redact_retry_pii_fallback(v, key_hint=str(k).strip().lower(), depth=depth + 1)
+            str(k): _redact_retry_pii_fallback(v, key_hint=str(k).strip().lower(), depth=depth + 1,
+                                              resume=resume or k == "resume_profile_json")
             for k, v in value.items()
             if not _is_sensitive_retry_key(str(k))
         }
@@ -2634,13 +2640,45 @@ class PlatformClient:
 
         body = {"records": normalized_records}
         try:
-            resp = self._request_json("POST", "/candidates/batch", body=body, auth_required=True)
+            resp = self._request_json("POST", _CANDIDATES_BATCH_PATH, body=body, auth_required=True)
             return {"ok": True, "queued": False, **resp}
         except PlatformClientError as exc:
             if enqueue_on_failure and exc.retryable:
                 self._enqueue_retry("candidates_batch", body, str(exc))
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
+
+    def upload_resume_asset(
+        self,
+        candidate_uid: str,
+        capture_frame: tuple[bytes, int, int],
+        *,
+        candidate_record_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Upload one short-lived review image. Candidate JSON has its own retry path."""
+        raw, mime, ext = encode_review_image(*capture_frame)
+        fields = {
+            "candidate_uid": candidate_uid,
+            "asset_kind": "original_image",
+            "asset_purpose": "review_debug",
+            "retention_days": "14",
+        }
+        if candidate_record_id is not None:
+            fields["candidate_record_id"] = str(candidate_record_id)
+        try:
+            response = self._request_multipart(
+                "/telemetry/assets/upload",
+                fields=fields,
+                file_field="file",
+                filename=f"resume-review.{ext}",
+                content_type=mime,
+                file_bytes=raw,
+            )
+        except PlatformClientError as exc:
+            if exc.status_code == 507 or exc.code == _DISK_IMAGE_PAUSED:
+                return {"ok": False, "skipped": True, "code": _DISK_IMAGE_PAUSED}
+            raise
+        return {"ok": True, **response}
 
     def upload_candidate_asset(
         self,
@@ -2952,13 +2990,9 @@ class PlatformClient:
                     continue
                 disk_payload[str(k)] = _sanitize_retry_value(v)
             img_raw = raw_payload.get("image_bytes")
-            asset_kind = str(raw_payload.get("asset_kind") or "")
             if isinstance(img_raw, (bytes, bytearray)) and img_raw:
                 blob = bytes(img_raw)
-                is_large_image = (
-                    asset_kind in ("original_image", "highlighted_image")
-                    and len(blob) > self._max_asset_persist_bytes
-                ) or len(blob) > self._max_asset_persist_bytes
+                is_large_image = len(blob) > self._max_asset_persist_bytes
                 if is_large_image:
                     disk_payload["binary_omitted"] = True
                     disk_payload["binary_size_bytes"] = len(blob)
@@ -3157,12 +3191,12 @@ class PlatformClient:
                     if task.kind == "telemetry_events":
                         self._request_json("POST", "/telemetry/events/batch", body=task.payload, auth_required=True)
                     elif task.kind == "candidates_batch":
-                        self._request_json("POST", "/candidates/batch", body=task.payload, auth_required=True)
+                        self._request_json("POST", _CANDIDATES_BATCH_PATH, body=task.payload, auth_required=True)
                     elif task.kind == "candidate_asset":
                         p = task.payload
                         img_bytes = p.get("image_bytes")
-                        if not isinstance(img_bytes, (bytes, bytearray)) or not img_bytes:
-                            # Oversized binary blob was intentionally omitted across restart; drop cleanly.
+                        if p.get("asset_kind") not in VALID_ASSET_KINDS or not isinstance(img_bytes, (bytes, bytearray)) or not img_bytes:
+                            # Drop old screenshot uploads and binaries omitted during persistence.
                             dropped += 1
                             continue
                         self.upload_candidate_asset(
@@ -3245,6 +3279,7 @@ class PlatformTelemetryReporter:
         device_id: str = "",
         max_pending: int = 256,
         on_error: Callable[[str], None] | None = None,
+        on_warning: Callable[[str], None] | None = None,
     ) -> None:
         self.client = client
         mapping = client.active_mapping or {}
@@ -3252,6 +3287,7 @@ class PlatformTelemetryReporter:
         self.job_id = job_id if job_id is not None else mapping.get("job_id")
         self.device_id = str(device_id or socket.gethostname() or "desktop")[:128]
         self._on_error = on_error
+        self._on_warning = on_warning
         self._session_id: int | None = None
         self._session_uid: str | None = None
         self._queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=max(16, int(max_pending)))
@@ -3288,19 +3324,25 @@ class PlatformTelemetryReporter:
         self,
         record: dict[str, Any],
         *,
-        original_image_bytes: bytes | None = None,
-        highlighted_image_bytes: bytes | None = None,
-        ocr_text: str = "",
+        capture_frame: tuple[bytes, int, int] | None = None,
     ) -> bool:
-        return self._enqueue(
-            "candidate",
-            {
-                "record": dict(record),
-                "original_image_bytes": original_image_bytes,
-                "highlighted_image_bytes": highlighted_image_bytes,
-                "ocr_text": ocr_text,
-            },
+        rec = dict(record)
+        rec.setdefault("session_id", self._session_id)
+        if rec.get("company_id") is None and self.company_id is not None:
+            rec["company_id"] = self.company_id
+        if rec.get("job_id") is None and self.job_id is not None:
+            rec["job_id"] = self.job_id
+        profile = rec.get("resume_profile_json")
+        confidence = profile.get("parse_confidence") if isinstance(profile, dict) else None
+        attach = rec.get("greet_status") == "review" or (
+            isinstance(confidence, (int, float)) and confidence < REVIEW_CONFIDENCE
         )
+        if self._enqueue("candidate", {"record": rec, "capture_frame": capture_frame if attach else None}):
+            return True
+        if self._closed.is_set() or not self.client.is_authenticated or self.client.offline_mode:
+            return False
+        self.client._enqueue_retry("candidates_batch", {"records": [rec]}, "candidate_worker_queue_full")
+        return True
 
     def report_event(
         self,
@@ -3353,7 +3395,12 @@ class PlatformTelemetryReporter:
 
     def _run_worker(self) -> None:
         while True:
-            item = self._queue.get()
+            try:
+                item = self._queue.get(timeout=0.25)
+            except queue.Empty:
+                if self._closed.is_set():
+                    break
+                continue
             if item is None:
                 self._queue.task_done()
                 break
@@ -3363,7 +3410,8 @@ class PlatformTelemetryReporter:
             except Exception as exc:
                 if self._on_error is not None:
                     try:
-                        self._on_error(f"{action}:{exc}")
+                        suffix = f":HTTP {exc.status_code}" if isinstance(exc, PlatformClientError) and exc.status_code else ""
+                        self._on_error(f"{action}:{type(exc).__name__}{suffix}")
                     except Exception:
                         pass
             finally:
@@ -3419,76 +3467,19 @@ class PlatformTelemetryReporter:
 
         if action == "candidate":
             rec = dict(payload["record"])
-            rec.setdefault("session_id", self._session_id)
-            if rec.get("company_id") is None and self.company_id is not None:
-                rec["company_id"] = self.company_id
-            if rec.get("job_id") is None and self.job_id is not None:
-                rec["job_id"] = self.job_id
-            for timing in rec.get("stage_timings") or []:
-                if isinstance(timing, dict) and timing.get("session_id") is None:
-                    timing["session_id"] = self._session_id
-
-            record_id: int | None = None
-            try:
-                res = self.client.upload_candidates_batch([rec], enqueue_on_failure=True)
-                ids = res.get("record_ids") if isinstance(res, dict) else None
-                if isinstance(ids, list) and ids:
-                    record_id = int(ids[0])
-            except PlatformClientError:
-                pass
-
+            if rec.get("session_id") is None:
+                rec["session_id"] = self._session_id
+            result = self.client.upload_candidates_batch([rec], enqueue_on_failure=True)
+            frame = payload.get("capture_frame")
             uid = str(rec.get("candidate_uid") or rec.get("candidate_hash") or "").strip()
-            cname = str(rec.get("candidate_name") or "").strip()
-            if uid:
-                orig_bytes = payload.get("original_image_bytes")
-                if isinstance(orig_bytes, (bytes, bytearray)) and orig_bytes:
-                    try:
-                        self.client.upload_candidate_asset(
-                            uid,
-                            "original_image",
-                            bytes(orig_bytes),
-                            filename=f"{uid}_original.png",
-                            mime_type="image/png",
-                            candidate_record_id=record_id,
-                            candidate_name=cname,
-                            enqueue_on_failure=True,
-                        )
-                    except PlatformClientError:
-                        pass
+            if result.get("ok") and uid and frame is not None:
+                ids = result.get("record_ids") or []
+                record_id = ids[0] if ids and isinstance(ids[0], int) else None
+                asset = self.client.upload_resume_asset(uid, frame, candidate_record_id=record_id)
+                if asset.get("code") == _DISK_IMAGE_PAUSED and self._on_warning is not None:
+                    self._on_warning(f"{_DISK_IMAGE_PAUSED} (HTTP 507)，已跳过复核截图，候选人 JSON 已上报")
 
-                marked_bytes = payload.get("highlighted_image_bytes")
-                if isinstance(marked_bytes, (bytes, bytearray)) and marked_bytes:
-                    try:
-                        self.client.upload_candidate_asset(
-                            uid,
-                            "highlighted_image",
-                            bytes(marked_bytes),
-                            filename=f"{uid}_highlighted.png",
-                            mime_type="image/png",
-                            candidate_record_id=record_id,
-                            candidate_name=cname,
-                            enqueue_on_failure=True,
-                        )
-                    except PlatformClientError:
-                        pass
-
-                ocr_text = str(payload.get("ocr_text") or "").strip()
-                if ocr_text:
-                    try:
-                        self.client.upload_candidate_asset(
-                            uid,
-                            "ocr_text",
-                            ocr_text.encode("utf-8"),
-                            filename=f"{uid}_ocr.txt",
-                            mime_type="text/plain; charset=utf-8",
-                            candidate_record_id=record_id,
-                            candidate_name=cname,
-                            enqueue_on_failure=True,
-                        )
-                    except PlatformClientError:
-                        pass
-
-            # Opportunistically drain any previously queued retry items
+            # Opportunistically drain any previously queued retry items.
             if self.client.pending_queue_size > 0:
                 self.client.flush_retry_queue(max_items=5)
             return

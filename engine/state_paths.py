@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import re
+import stat
+import time
 
 STATE_DIR_ENV = "BOSS_HOSTING_DESKTOP_STATE_DIR"
 APP_STATE_FOLDER = "BossHostingDesktop"
@@ -97,6 +100,53 @@ def performance_sync_state_path() -> Path:
 
 def workflow_root() -> Path:
     return state_dir() / "workflow"
+
+
+def resume_capture_cache_dir() -> Path:
+    return state_dir() / "resume-capture-cache"
+
+
+def prune_resume_capture_cache(*, now: float | None = None) -> int:
+    """Remove aged screenshots written by the desktop OCR worker, including interrupted runs."""
+    cutoff = (time.time() if now is None else now) - 7 * 24 * 60 * 60
+    root = resume_capture_cache_dir()
+
+    def is_reparse_point(info: os.stat_result) -> bool:
+        return bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+
+    try:
+        root_info = root.lstat()
+        if not stat.S_ISDIR(root_info.st_mode) or is_reparse_point(root_info):
+            return 0
+        runs = list(root.iterdir())
+    except OSError:
+        return 0
+
+    removed = 0
+    for run in runs:
+        if not re.fullmatch(r"boss-ocr-[a-z0-9_]+", run.name):
+            continue
+        try:
+            folder_info = run.lstat()
+            if not stat.S_ISDIR(folder_info.st_mode) or is_reparse_point(folder_info):
+                continue
+        except OSError:
+            continue
+        for name in ("resume-crop.png", "resume-crop-marked.png"):
+            image = run / name
+            try:
+                info = image.lstat()
+                if stat.S_ISREG(info.st_mode) and not is_reparse_point(info) and info.st_mtime < cutoff:
+                    image.unlink()
+                    removed += 1
+            except OSError:
+                continue
+        if folder_info.st_mtime < cutoff:
+            try:
+                run.rmdir()
+            except OSError:
+                pass
+    return removed
 
 
 def startup_dir() -> Path:

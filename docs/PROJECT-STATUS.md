@@ -79,6 +79,8 @@ boss-hosting-desktop/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
 │   ├── platform_client.py              # 云端 /platform/ 客户端、DPAPI 会话存储与离线重试队列
+│   ├── resume_parser.py                # 电子简历结构化字段、OCR 原文、规则结果与解析置信度
+│   ├── resume_image.py                 # 本机 OCR PNG 与复核截图 WebP 内存编码
 │   ├── updater.py                      # 双通道自动更新、防 v0.1.0 回退、SHA-256 校验与便携版热替换脚本
 │   ├── error_reporter.py               # 严格脱敏错误上报器与持久化离线重试队列
 │   ├── adapters/boss_electron.py       # BOSS Electron Win32 UIA3 自动化（多 DPI 副屏安全裁剪、消息未读会话扫描与零抢焦点发信）
@@ -94,7 +96,7 @@ boss-hosting-desktop/
 │   └── combined_reply/                 # 自动回复、静默队列与 RAG 问答子模块
 ├── scripts/
 │   └── privacy_gate.py                 # 零凭据/零 PII/零内网私密路径门禁扫描脚本
-├── tests/                              # Python 离线单元测试集（45+ 测试文件）
+├── tests/                              # Python 离线单元测试集（45+ 测试文件；含 test_structured_resume_telemetry.py 简历解析/复核 WebP/7 天清理）
 └── docs/
     ├── PROJECT-STATUS.md               # 本文件（实时项目说明书）
     ├── CONVERGENCE-CHECKLIST.md        # 旧服务（/console、/rag、/dashboard、kanban）收敛至 /platform/ 核对清单
@@ -136,6 +138,7 @@ boss-hosting-desktop/
 - **BOSS 在招岗位实时映射与拼音搜索**：优先按 BOSS 发布 ID 合并职位卡片和下拉项，两条同名发布保留独立行。云端标题唯一对应时恢复已有映射，支持离线拼音搜索和热切换。
 - **虚拟副屏（Parsec VDD）只检不切 + 托盘主副屏切换 + 退出安全收尾**：安装虚拟副屏与一键自检仅检测驱动与副屏就绪状态，绝不自动将 BOSS 或桌面端拉往副屏；系统托盘右键菜单提供「切到主屏」「切到副屏」即时切换（单屏给出友好提示）；应用退出时严格按顺序先将 BOSS 与本应用切回主屏可见工作区、再仅关闭虚拟副屏（不影响真实物理副屏）、最后优雅终止 Sidecar；
 - **人机验证零绕过冻结告警**：检测到安全验证/验证码时立即冻结，提供一键召回主屏与人工完成后复查恢复机制。
+- **电子简历结构化上报**：招呼循环以 UIA、卡片、WinRT OCR、同事沟通结果和规则分数生成 `resume_profile_json`。候选人决策与 OCR 文本通过 `POST /api/v1/telemetry/candidates/batch` 一起提交。列表阶段结束或画面不可用时使用已有字段，缺失文本与经历保留空值。
 
 ---
 
@@ -149,10 +152,17 @@ boss-hosting-desktop/
 3. **本机便携版运行时说明**：
    - 本机 `dist/latest/portable/` 搭载内置 `runtime/python/`，更新便携包时务必保留 `runtime/` 目录（本项目的自动热更新脚本与本地发布脚本均已保证保留 `runtime/`）。
 4. **Beta.7 本机只读复验**：本轮以合成 UIA 树、会话、时间边界和暂停竞争回归为验收证据。实机待核对 BOSS 当前版本是否暴露岗位 ID、历史展开控件和频控提示容器。云端支持发布 ID 前，同名岗位映射需人工核对。
+5. **结构化简历联调**：部署支持 `resume_profile_json` 与复核图片 TTL 的云端版本后，联调候选人详情展示、关键词高亮和附件自动过期。实际免传图比例按真实 OCR 置信度与复核比例统计。
 
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1-beta.7` — `2026-12-12`（结构化电子简历与复核截图）
+
+- 桌面端本地提取基础信息、求职期望、个人优势、工作和教育经历，同步同事沟通、规则命中和决策。默认上报紧凑的 UTF-8 JSON，超长 OCR 和经历文本按约 4 KiB 的结构化字段预算收敛。
+- 仅复核或置信度低于 `0.55` 且取得有效截图时，允许上传一张 `review_debug` 附件，`retention_days=14`。图片内存压缩为 `quality=75`、宽度最多 `1200px` 的 WebP，编码不可用时使用 JPEG 或 PNG。已打招呼和已跳过的高置信度记录只走 JSON，历史原图、标注图重试任务会丢弃。云端 HTTP `507` 记录警告，图片跳过且不进入重试队列。
+- WinRT OCR 的中间图片位于应用自有 `resume-capture-cache`。正常 OCR 结束即时删除，Sidecar 启动以及跨日后的首次运行结束清理遗留超过 7 天的原图与标注图缓存。
 
 ### `v0.0.1-beta.7` — `2026-12-12`
 

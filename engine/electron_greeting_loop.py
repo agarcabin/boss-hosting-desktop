@@ -37,7 +37,6 @@ import json
 import os
 from pathlib import Path
 import re
-import struct
 import subprocess
 import sys
 import tempfile
@@ -45,7 +44,6 @@ import threading
 import time
 from typing import Any, Callable
 import uuid
-import zlib
 
 _ENGINE_ROOT = str(Path(__file__).resolve().parent)
 if _ENGINE_ROOT not in sys.path:
@@ -61,6 +59,8 @@ import ledger  # noqa: E402
 import llm_client  # noqa: E402
 import overall_review  # noqa: E402
 import powershell_host  # noqa: E402
+import resume_parser  # noqa: E402
+from resume_image import encode_bgra_to_png  # noqa: E402
 import run_admission  # noqa: E402
 import run_safety  # noqa: E402
 import state_paths  # noqa: E402
@@ -308,75 +308,6 @@ class LoopSummary:
 # ------------------------------------------------------------------ Pure-Python PNG & Windows OCR
 
 
-def encode_bgra_to_png(bgra: bytes, width: int, height: int) -> bytes:
-    """Encode top-down 32-bit BGRA pixels into a minimal RGB PNG purely in memory."""
-    if width <= 0 or height <= 0 or len(bgra) < width * height * 4:
-        raise ValueError("invalid_bgra_buffer")
-
-    raw_rows = bytearray()
-    stride = width * 4
-    for y in range(height):
-        raw_rows.append(0)  # filter type 0 (None)
-        row_start = y * stride
-        for x in range(width):
-            off = row_start + x * 4
-            # BGRA -> RGB
-            raw_rows.append(bgra[off + 2])
-            raw_rows.append(bgra[off + 1])
-            raw_rows.append(bgra[off])
-
-    def _chunk(tag: bytes, payload: bytes) -> bytes:
-        crc = zlib.crc32(tag)
-        crc = zlib.crc32(payload, crc) & 0xFFFFFFFF
-        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
-
-    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    compressed = zlib.compress(bytes(raw_rows), level=1)
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + _chunk(b"IHDR", ihdr)
-        + _chunk(b"IDAT", compressed)
-        + _chunk(b"IEND", b"")
-    )
-
-
-def build_highlighted_bgra_png(
-    bgra: bytes,
-    width: int,
-    height: int,
-    score_detail: dict[str, Any] | None = None,
-) -> bytes:
-    """Create an in-memory highlighted resume PNG (zero disk writes, stdlib only)."""
-    if width <= 0 or height <= 0 or len(bgra) < width * height * 4:
-        raise ValueError("invalid_bgra_buffer")
-    buf = bytearray(bgra[: width * height * 4])
-    hits = (score_detail or {}).get("hits") or []
-    neg_hits = (score_detail or {}).get("negative_hits") or []
-    bar_h = min(height, max(2, height // 12))
-    stride = width * 4
-    mid_x = width // 2 if (hits and neg_hits) else (width if hits else 0)
-    for y in range(bar_h):
-        row_off = y * stride
-        for x in range(width):
-            off = row_off + x * 4
-            if hits and (not neg_hits or x < mid_x):
-                # Translucent fluorescent green (#39FF14 -> B=20, G=255, R=57)
-                buf[off] = (buf[off] * 3 + 20) // 4
-                buf[off + 1] = (buf[off + 1] * 3 + 255) // 4
-                buf[off + 2] = (buf[off + 2] * 3 + 57) // 4
-            elif neg_hits:
-                # Translucent fluorescent red (#FF3131 -> B=49, G=49, R=255)
-                buf[off] = (buf[off] * 3 + 49) // 4
-                buf[off + 1] = (buf[off + 1] * 3 + 49) // 4
-                buf[off + 2] = (buf[off + 2] * 3 + 255) // 4
-            else:
-                # Subtle teal accent bar for scored review frame
-                buf[off] = (buf[off] * 3 + 136) // 4
-                buf[off + 1] = (buf[off + 1] * 3 + 148) // 4
-                buf[off + 2] = (buf[off + 2] * 3 + 13) // 4
-    return encode_bgra_to_png(bytes(buf), width, height)
-
-
 _WINRT_CJK_GAP_RE = re.compile(
     r"(?<=[\u3400-\u9fff\u3000-\u303f\uff00-\uffef])[ \t]+(?=[\u3400-\u9fff\u3000-\u303f\uff00-\uffef])"
 )
@@ -414,7 +345,9 @@ def run_windows_ocr_on_bgra(
     if not script.is_file():
         raise FileNotFoundError(f"windows_ocr_script_missing:{script}")
 
-    with tempfile.TemporaryDirectory(prefix="boss-ocr-") as tmp_dir:
+    cache = state_paths.resume_capture_cache_dir()
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="boss-ocr-", dir=cache, ignore_cleanup_errors=True) as tmp_dir:
         tmp_img = Path(tmp_dir) / "resume-crop.png"
         tmp_img.write_bytes(png_bytes)
         cmd = powershell_host.winrt_command(script, "-ImagePath", str(tmp_img), "-Language", language)
@@ -439,9 +372,11 @@ def run_windows_ocr_on_bgra(
         payload = json.loads(stdout[start:] if start >= 0 else stdout)
         if not isinstance(payload, dict) or payload.get("state") != "ok":
             raise ValueError("windows_ocr_invalid_payload")
+        raw_text = str(payload.get("text") or "")
         return {
             "ok": True,
-            "text": normalize_winrt_ocr_text(str(payload.get("text") or "")),
+            "text": normalize_winrt_ocr_text(raw_text),
+            "raw_text": raw_text,
             "line_count": int(payload.get("lineCount") or 0),
             "language": str(payload.get("language") or language),
         }
@@ -1503,47 +1438,73 @@ class ElectronGreetingLoop:
         ocr_text: str = "",
         capture_frame: tuple[bytes, int, int] | None = None,
         overlay: be.ResumeOverlay | None = None,
+        coworker_result: dict[str, Any] | None = None,
+        captured_at: datetime | None = None,
+        capture_if_open: bool = False,
     ) -> None:
         if self._platform_reporter is None:
             return
         greet_status = final_status if final_status in ("sent", "skipped", "review", "unknown") else "skipped"
         detail = score_detail or {}
+        report_at = self._clock()
+        pending_halt = None
+        if capture_if_open and overlay is not None and overlay.capture_bounds():
+            try:
+                self._pre_action_gate()
+                current = self.boss.extract_resume_overlay()
+                if current is not None and be.is_same_candidate_overlay(overlay, current):
+                    captured_at = self._clock()
+                    _, _, _, ocr_text = self._capture_and_ocr_resume(current, required=False)
+            except _LoopHalt as halt:
+                pending_halt = halt
+            except (OSError, ValueError, be.BossElectronError):
+                self._emit_log("warning", "resume_telemetry_capture_unavailable")
+            finally:
+                capture_frame = self._last_capture_frame
+                self._last_capture_frame = None
+
+        hit_keywords = self._extract_keyword_names(detail.get("hits"))
+        deduct_keywords = self._extract_keyword_names(detail.get("negative_hits"))
+        rule_score = float(detail.get("score") or 0.0)
+        decision_reason = llm_client.redact_pii(ai_reason)[:1000]
+        profile = resume_parser.parse_resume_profile(
+            candidate_name=getattr(overlay, "candidate_name", ""),
+            header_texts=[*(getattr(overlay, "header_texts", ()) or ()), getattr(overlay, "active_status", "")],
+            card_texts=getattr(card, "texts", ()),
+            ocr_text=ocr_text,
+            coworker_result=coworker_result,
+            hit_keywords=hit_keywords,
+            deduct_keywords=deduct_keywords,
+            rule_score=rule_score,
+            decision=greet_status,
+            decision_reason=decision_reason,
+            captured_at=captured_at or report_at,
+        )
         record = {
             "candidate_uid": candidate_id,
             "candidate_hash": candidate_id,
-            "candidate_name": self._extract_candidate_name(card, candidate_id, overlay=overlay),
+            "candidate_name": profile["candidate_name"] or self._extract_candidate_name(card, candidate_id, overlay=overlay),
             "card_decision": card_decision,
             "resume_view_seconds": round(max(0.0, float(resume_view_seconds)), 2),
-            "hit_keywords": self._extract_keyword_names(detail.get("hits")),
-            "deduct_keywords": self._extract_keyword_names(detail.get("negative_hits")),
-            "rule_score": float(detail.get("score") or 0.0),
+            "hit_keywords": hit_keywords,
+            "deduct_keywords": deduct_keywords,
+            "rule_score": profile["rule_score"],
             "ai_review_decision": ai_decision,
-            "ai_review_reason": llm_client.redact_pii(ai_reason)[:1000],
+            "ai_review_reason": decision_reason,
             "coworker_checked": bool(coworker_checked),
             "greet_status": greet_status,
-            "greeted_at": self._clock().isoformat(),
+            "greeted_at": report_at.isoformat(),
             "client_record_id": f"{self._run_id}:{candidate_id}",
             "stage_timings": list(stage_timings),
+            "resume_profile_json": profile,
+            "ocr_text": profile["ocr_text"],
         }
-        orig_png: bytes | None = None
-        marked_png: bytes | None = None
-        if capture_frame is not None:
-            try:
-                bgra, w, h = capture_frame
-                orig_png = encode_bgra_to_png(bgra, w, h)
-                marked_png = build_highlighted_bgra_png(bgra, w, h, detail)
-            except Exception:
-                orig_png = None
-                marked_png = None
         try:
-            self._platform_reporter.report_candidate(
-                record,
-                original_image_bytes=orig_png,
-                highlighted_image_bytes=marked_png,
-                ocr_text=ocr_text,
-            )
+            self._platform_reporter.report_candidate(record, capture_frame=capture_frame)
         except Exception:
-            pass
+            self._emit_log("warning", "resume_telemetry_enqueue_failed")
+        if pending_halt is not None:
+            raise pending_halt
 
     # ------------------------------------------------------------------ Overlay & Receipt Operations
 
@@ -1864,11 +1825,13 @@ class ElectronGreetingLoop:
             res["pass_note"] = str(res.get("reason_zh") or "")
         return res
 
-    def _capture_and_ocr_resume(self, overlay: be.ResumeOverlay) -> tuple[bool, str, str]:
+    def _capture_and_ocr_resume(self, overlay: be.ResumeOverlay, *, required: bool = True) -> tuple[bool, str, str, str]:
         """Capture ``AutomationId='resume'`` via PrintWindow(PW_RENDERFULLCONTENT=2) and run Windows OCR."""
         bounds = overlay.capture_bounds()
         cap = self.boss.capture_region_frame(bounds, flags=be.PW_RENDERFULLCONTENT)
         if not cap.get("ok"):
+            if not required:
+                return False, "", "resume_telemetry_capture_unavailable", ""
             # Immediately feed into AnomalyMonitor so ledger freezes & event.health_alert fires!
             insp = self.anomaly_monitor.report_capture_failure(
                 cap,
@@ -1895,18 +1858,21 @@ class ElectronGreetingLoop:
             ocr_raw = self._ocr_fn(bgra, width, height)
             if isinstance(ocr_raw, str):
                 text = ocr_raw.strip()
+                source_text = ocr_raw
             elif isinstance(ocr_raw, dict):
+                source_text = str(ocr_raw.get("raw_text") or ocr_raw.get("text") or "")
                 if ocr_raw.get("ok") is False:
-                    return False, "", str(ocr_raw.get("reason") or "ocr_failed")
+                    return False, "", str(ocr_raw.get("reason") or "ocr_failed"), source_text
                 text = str(ocr_raw.get("text") or "").strip()
             else:
                 text = ""
+                source_text = ""
         except Exception as exc:
-            return False, "", f"ocr_exception:{type(exc).__name__}"
+            return False, "", f"ocr_exception:{type(exc).__name__}", ""
 
         if not text:
-            return False, "", "ocr_empty_text"
-        return True, text, "ok"
+            return False, "", "ocr_empty_text", source_text
+        return True, text, "ok", source_text
 
     def _score_and_ai_review(
         self,
@@ -2053,6 +2019,7 @@ class ElectronGreetingLoop:
                 ai_decision="",
                 ai_reason="overlay_already_greeted",
                 stage_timings=stage_timings,
+                capture_if_open=True,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -2092,9 +2059,11 @@ class ElectronGreetingLoop:
                 resume_view_seconds=self._monotonic() - opened_at,
                 score_detail=None,
                 coworker_checked=True,
+                coworker_result=coworker_res,
                 ai_decision="",
                 ai_reason=reason,
                 stage_timings=stage_timings,
+                capture_if_open=True,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -2123,9 +2092,11 @@ class ElectronGreetingLoop:
                 resume_view_seconds=self._monotonic() - opened_at,
                 score_detail=None,
                 coworker_checked=True,
+                coworker_result=coworker_res,
                 ai_decision="",
                 ai_reason=reason,
                 stage_timings=stage_timings,
+                capture_if_open=True,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -2141,7 +2112,7 @@ class ElectronGreetingLoop:
         ocr_started_mono = self._monotonic()
         ocr_started_dt = self._clock()
         try:
-            ocr_ok, ocr_text, ocr_reason = self._capture_and_ocr_resume(overlay)
+            ocr_ok, ocr_text, ocr_reason, source_ocr_text = self._capture_and_ocr_resume(overlay)
         except _LoopHalt:
             stage_timings.append(
                 self._make_stage_timing(candidate_id, "capture_ocr", ocr_started_mono, ocr_started_dt)
@@ -2168,9 +2139,11 @@ class ElectronGreetingLoop:
                 resume_view_seconds=self._monotonic() - opened_at,
                 score_detail=None,
                 coworker_checked=coworker_checked,
+                coworker_result=coworker_res,
                 ai_decision="",
                 ai_reason="capture_black_frame",
                 stage_timings=stage_timings,
+                captured_at=ocr_started_dt,
             )
             self._last_capture_frame = None
             raise
@@ -2203,10 +2176,12 @@ class ElectronGreetingLoop:
                 resume_view_seconds=self._monotonic() - opened_at,
                 score_detail=None,
                 coworker_checked=coworker_checked,
+                coworker_result=coworker_res,
                 ai_decision="",
                 ai_reason=ocr_reason,
                 stage_timings=stage_timings,
                 capture_frame=capture_frame,
+                captured_at=ocr_started_dt,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -2246,11 +2221,13 @@ class ElectronGreetingLoop:
                 resume_view_seconds=self._monotonic() - opened_at,
                 score_detail=score_detail,
                 coworker_checked=coworker_checked,
+                coworker_result=coworker_res,
                 ai_decision="circuit_open",
                 ai_reason="llm_auth_circuit_open",
                 stage_timings=stage_timings,
-                ocr_text=ocr_text,
+                ocr_text=source_ocr_text,
                 capture_frame=capture_frame,
+                captured_at=ocr_started_dt,
             )
             raise
 
@@ -2300,11 +2277,13 @@ class ElectronGreetingLoop:
                 resume_view_seconds=self._monotonic() - opened_at,
                 score_detail=score_detail,
                 coworker_checked=coworker_checked,
+                coworker_result=coworker_res,
                 ai_decision=ai_decision,
                 ai_reason=ai_reason,
                 stage_timings=stage_timings,
-                ocr_text=ocr_text,
+                ocr_text=source_ocr_text,
                 capture_frame=capture_frame,
+                captured_at=ocr_started_dt,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -2340,11 +2319,13 @@ class ElectronGreetingLoop:
                 resume_view_seconds=self._monotonic() - opened_at,
                 score_detail=score_detail,
                 coworker_checked=coworker_checked,
+                coworker_result=coworker_res,
                 ai_decision=ai_decision,
                 ai_reason=ai_reason,
                 stage_timings=stage_timings,
-                ocr_text=ocr_text,
+                ocr_text=source_ocr_text,
                 capture_frame=capture_frame,
+                captured_at=ocr_started_dt,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -2381,11 +2362,13 @@ class ElectronGreetingLoop:
                 resume_view_seconds=self._monotonic() - opened_at,
                 score_detail=score_detail,
                 coworker_checked=coworker_checked,
+                coworker_result=coworker_res,
                 ai_decision=ai_decision,
                 ai_reason=f"dry_run_eligible:{ai_reason}",
                 stage_timings=stage_timings,
-                ocr_text=ocr_text,
+                ocr_text=source_ocr_text,
                 capture_frame=capture_frame,
+                captured_at=ocr_started_dt,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -2416,11 +2399,13 @@ class ElectronGreetingLoop:
                 resume_view_seconds=self._monotonic() - opened_at,
                 score_detail=score_detail,
                 coworker_checked=coworker_checked,
+                coworker_result=coworker_res,
                 ai_decision=ai_decision,
                 ai_reason="greeting_button_unavailable",
                 stage_timings=stage_timings,
-                ocr_text=ocr_text,
+                ocr_text=source_ocr_text,
                 capture_frame=capture_frame,
+                captured_at=ocr_started_dt,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -2467,11 +2452,13 @@ class ElectronGreetingLoop:
             resume_view_seconds=self._monotonic() - opened_at,
             score_detail=score_detail,
             coworker_checked=coworker_checked,
+            coworker_result=coworker_res,
             ai_decision=ai_decision,
             ai_reason=f"{ai_reason}|{receipt_reason}" if ai_reason else receipt_reason,
             stage_timings=stage_timings,
-            ocr_text=ocr_text,
+            ocr_text=source_ocr_text,
             capture_frame=capture_frame,
+            captured_at=ocr_started_dt,
         )
         if close_when_done:
             self._close_resume_overlay(overlay)

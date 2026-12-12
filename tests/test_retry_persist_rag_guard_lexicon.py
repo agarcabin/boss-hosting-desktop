@@ -219,7 +219,7 @@ def _start_mock_platform(state: _PlatformServerState) -> tuple[ThreadingHTTPServ
                 return
 
             with state.lock:
-                if path.endswith("/api/v1/candidates/batch"):
+                if path.endswith("/api/v1/telemetry/candidates/batch"):
                     state.candidates.extend(body.get("records") or [])
                     self._send_json(200, {"inserted": len(body.get("records") or []), "duplicated": 0, "record_ids": [1]})
                 elif path.endswith("/api/v1/chats/ingest"):
@@ -409,7 +409,7 @@ class RetryPersistRagGuardLexiconTests(unittest.TestCase):
             # 2) Enqueue oversized candidate_asset image (>512 bytes) + small ocr_text asset (<=512 bytes)
             client.upload_candidate_asset(
                 "cand-img-big",
-                "original_image",
+                "exchanged_file",
                 large_png,
                 candidate_name="测试候选人乙",
             )
