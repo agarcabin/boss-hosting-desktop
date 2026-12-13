@@ -1268,6 +1268,7 @@ class TestBeta6Codex15Findings(unittest.TestCase):
     # P1-11: No missing-title fallback in auto poll & atomic (company_id, job_id)
     # ==========================================================================
     def test_p1_11_auto_poll_never_falls_back_on_missing_or_unmapped_title_and_cloud_never_splices_cross_company_ids(self):
+        logs = []
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             adapter, state, _, _, row_a = _build_live_chat_adapter(
@@ -1305,12 +1306,32 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                 reply_db_path=tmp_path / "reply.sqlite3",
                 reply_prefs_root=tmp_path,
                 sleep_fn=lambda _s: None,
+                on_log=lambda _level, message: logs.append(message),
             )
             res = ctrl.process_unread_round(trigger="poll")
             self.assertEqual(res["replied_count"], 0)
             self.assertEqual(len(platform.kb_queries), 0, "Must NEVER query active_mapping KB for missing/unmapped job!")
             self.assertEqual([o["reason"] for o in res["outcomes"]], ["missing_job_title", "job_not_mapped"])
             self.assertTrue(all(o["action"] == "manual" for o in res["outcomes"]))
+            diagnostics = [
+                json.loads(message.split(" ", 1)[1])
+                for message in logs if message.startswith("reply_job_diagnostic ")
+            ]
+            row, handoff, unmapped_row, mapping = diagnostics
+            self.assertEqual(row["stage"], "conversation_row")
+            self.assertEqual(row["title_state"], "missing")
+            self.assertFalse(row["selected"])
+            self.assertEqual(handoff["stage"], "job_handoff")
+            self.assertEqual(handoff["trace_id"], row["trace_id"])
+            self.assertFalse(handoff["mapping_attempted"])
+            self.assertEqual(mapping["trace_id"], unmapped_row["trace_id"])
+            self.assertEqual(mapping["stage"], "row_mapping")
+            self.assertEqual(mapping["reason"], "job_not_mapped")
+            self.assertEqual(mapping["match_count"], 0)
+            self.assertTrue(mapping["candidates"]["active"]["has_job_id"])
+            self.assertFalse(mapping["allow_active_fallback"])
+            for raw in ("郑先生", "吴先生", "焊工", "装配检验员", "conv-missing-job"):
+                self.assertNotIn(raw, str(diagnostics))
 
             # Direct Cloud atomic pair check: job_id=999 with company_id=None MUST NOT splice company_id=10 from active_mapping(job_id=223)!
             cloud_engine = cloud_mod.Cloud({"reply_identity": "hr-sim"}, platform_client=platform)
