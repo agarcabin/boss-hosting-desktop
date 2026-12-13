@@ -785,8 +785,7 @@ class PlatformClient:
         self._load_wordbook_versions()
         if base_url and str(base_url).strip():
             normalized = normalize_base_url(base_url)
-            self._base_url = normalized
-            self._base_url_custom = normalized != DEFAULT_PLATFORM_BASE_URL
+            self._bind_login_server(normalized)
 
     # ------------------------------------------------------------------ Session DPAPI Persistence
 
@@ -829,6 +828,11 @@ class PlatformClient:
         self._auto_launch_boss = _parse_dpapi_bool(data.get("platform_auto_launch_boss"), default=True)
         if not self._remember_password:
             self._saved_password = ""
+            self._auto_login = False
+        # Older clients persisted live tokens regardless of the startup option.
+        if not self._auto_login:
+            self._access_token = ""
+            self._user = self._ai_profile = self._rag_profile = self._rag_runtime = None
 
         raw_url = str(data.get("platform_base_url") or "").strip()
         custom_flag = str(data.get("platform_base_url_custom") or "").strip() == "1"
@@ -866,7 +870,7 @@ class PlatformClient:
         patch = {
             "platform_base_url": self._base_url,
             "platform_base_url_custom": "1" if self._base_url_custom else "",
-            "platform_access_token": self._access_token,
+            "platform_access_token": self._access_token if self._auto_login else "",
             "platform_user_json": json.dumps(self._user, ensure_ascii=False) if self._user else "",
             "platform_ai_profile_json": json.dumps(self._ai_profile, ensure_ascii=False) if self._ai_profile else "",
             "platform_rag_profile_json": json.dumps(self._rag_profile, ensure_ascii=False) if self._rag_profile else "",
@@ -1015,11 +1019,18 @@ class PlatformClient:
             self._persist_session()
             return self.status()
 
+    def _bind_login_server(self, normalized: str) -> None:
+        if normalized != self._base_url:
+            self._saved_password = ""
+            self._access_token = ""
+            self._user = self._ai_profile = self._rag_profile = self._rag_runtime = None
+        self._base_url = normalized
+        self._base_url_custom = normalized != DEFAULT_PLATFORM_BASE_URL
+
     def set_base_url(self, base_url: str) -> str:
         normalized = normalize_base_url(base_url)
         with self._lock:
-            self._base_url = normalized
-            self._base_url_custom = normalized != DEFAULT_PLATFORM_BASE_URL
+            self._bind_login_server(normalized)
             self._persist_session()
             return normalized
 
@@ -1302,6 +1313,7 @@ class PlatformClient:
                 if (
                     self._remember_password
                     and self._saved_password
+                    and (not base_url or normalize_base_url(base_url) == self._base_url)
                     and (not uname or uname == self._saved_username)
                 ):
                     uname = uname or self._saved_username
@@ -1377,6 +1389,10 @@ class PlatformClient:
                 out = self.status()
                 out.update({"ok": False, "auto_logged_in": False, "skipped": True, "reason": "offline_mode"})
                 return out
+            if not self._auto_login or (base_url and normalize_base_url(base_url) != self._base_url):
+                out = self.status()
+                out.update({"ok": False, "auto_logged_in": False, "skipped": True, "reason": "auto_login_disabled"})
+                return out
             if self._auto_login_paused:
                 out = self.status()
                 out.update({"ok": False, "auto_logged_in": False, "skipped": True, "reason": "paused_after_logout"})
@@ -1403,6 +1419,10 @@ class PlatformClient:
                         "refresh_error": str(exc),
                     })
                     return out
+                with self._lock:
+                    self._access_token = ""
+                    self._user = None
+                    self._persist_session()
                 # Access token expired -> fall through to re-login with DPAPI saved credentials if available.
 
         if not can_rel:

@@ -41,6 +41,7 @@ import config_provider as cfg_mod  # noqa: E402
 import focus_guard  # noqa: E402
 import llm_client  # noqa: E402
 import state_paths  # noqa: E402
+import updater  # noqa: E402
 
 CN_TZ = timezone(timedelta(hours=8))
 
@@ -203,6 +204,7 @@ class ElectronAutoReplyController:
         monotonic_fn: Callable[[], float] = time.monotonic,
         clock_fn: Callable[[], datetime] | None = None,
     ) -> None:
+        self.app_version = updater.load_installed_version_info()["version"]
         self.boss = boss_adapter
         self.anomaly_monitor = anomaly_monitor
         self.boss_job_title_is_ambiguous: Callable[[str], bool] = lambda _title: False
@@ -283,7 +285,7 @@ class ElectronAutoReplyController:
     def _log_job_diagnostic(self, trace_id: str, stage: str, *, ok: bool, **fields: Any) -> None:
         if trace_id:
             # Callers pass only fixed labels, counts and flags. Never serialize UI text or IDs.
-            record = {"trace_id": trace_id, "stage": stage, "ok": ok, **fields}
+            record = {"app_version": self.app_version, "trace_id": trace_id, "stage": stage, "ok": ok, **fields}
             self._log("info", "reply_job_diagnostic " + json.dumps(record, separators=(",", ":")),
                       update_activity=False)
 
@@ -431,7 +433,7 @@ class ElectronAutoReplyController:
             ]
             exact = [m for m in matches if str(m.get("boss_published_title") or m.get("job_title") or "").strip() == clean_title]
             compatible_count, exact_count = len(matches), len(exact)
-            matches = exact or matches
+            matches = exact
             match_count = len(matches)
             if len(matches) > 1:
                 return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"},
@@ -463,24 +465,26 @@ class ElectronAutoReplyController:
 
         # Check local preferences fallback (strictly requires non-empty clean_title match)
         if clean_title and local_lookup:
-            for rec in local_lookup:
-                bt = str(rec.get("boss_title") or "").strip()
-                if bt and bt == clean_title:
-                    local_exact_count += 1
-                    gp = str(rec.get("greeting_position") or "")
-                    jid = int(gp.split(":", 1)[1]) if gp.startswith("cloud:") and gp.split(":", 1)[1].isdigit() else None
-                    cid_raw = str(rec.get("cloud_company") or "")
-                    cid = int(cid_raw) if cid_raw.isdigit() else None
-                    if jid is not None:
-                        local_reply_enabled = allow_active_fallback or bool(rec.get("enabled", True))
-                        return finish({
-                            "mapped": True,
-                            "reply_enabled": local_reply_enabled,
-                            "company_id": cid,
-                            "job_id": jid,
-                            "job_title": clean_title,
-                            "mapped_boss_title": bt,
-                        }, source="local", reason="matched" if local_reply_enabled else "reply_disabled")
+            records = [rec for rec in local_lookup if str(rec.get("boss_title") or "").strip() == clean_title]
+            local_exact_count = len(records)
+            targets = {(str(rec.get("greeting_position") or ""), str(rec.get("cloud_company") or ""))
+                       for rec in records}
+            if len(targets) > 1:
+                return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"},
+                              reason="ambiguous_mapping")
+            if targets:
+                position, company = targets.pop()
+                prefix, _, job_id = position.partition(":")
+                if prefix == "cloud" and job_id.isdigit():
+                    enabled = allow_active_fallback or clean_title not in local_disabled
+                    return finish({
+                        "mapped": True,
+                        "reply_enabled": enabled,
+                        "company_id": int(company) if company.isdigit() else None,
+                        "job_id": int(job_id),
+                        "job_title": clean_title,
+                        "mapped_boss_title": clean_title,
+                    }, source="local", reason="matched" if enabled else "reply_disabled")
 
         if allow_active_fallback:
             return finish({
@@ -1568,7 +1572,7 @@ class ElectronAutoReplyController:
             )
             self._thread = t
             t.start()
-        self._log("info", "已启动独立自动回复托管：高频监听 BOSS「消息」未读红点与候选人新消息")
+        self._log("info", f"已启动独立自动回复托管 v{self.app_version}：高频监听 BOSS「消息」未读红点与候选人新消息")
         self._emit_queue_event(pending_count=0, candidate_label=None)
         return self.status()
 

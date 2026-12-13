@@ -7499,6 +7499,16 @@ def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
         job_title = rem[1] if len(rem) >= 2 else ""
         preview = " ".join(rem[2:]) if len(rem) >= 3 else ""
 
+    # Electron can expose both labels of the main line as one Text node.
+    # In a three-field row the remaining line is the preview, even when it
+    # happens to be an exact published job title. Split only the header.
+    if len(rem) == 3 and layout in ("timestamp_first", "timestamp_after_name"):
+        preview = job_title
+        name, separator, title = candidate_name.partition(" ")
+        candidate_name = name if separator else candidate_name
+        job_title = title if separator else ""
+        layout = "combined_header" if separator else layout
+
     if not candidate_name or candidate_name in _CHAT_FILTER_TABS or _looks_like_chat_message_snippet(candidate_name):
         return None
     title_looks_like_preview = bool(job_title and not job_in_header and _looks_like_chat_message_snippet(job_title))
@@ -7517,7 +7527,7 @@ def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
         "chat_diagnostics": {
             "layout": layout,
             "token_count": len(tokens),
-            "title_looks_like_preview": title_looks_like_preview,
+            "title_looks_like_preview": title_looks_like_preview or (not job_title and _looks_like_chat_message_snippet(preview)),
         },
     }
 
@@ -7578,6 +7588,8 @@ def extract_chat_conversations(
             break
         texts: list[str] = []
         positioned: list[tuple[dict[str, int], str]] = []
+        semantic_titles: set[str] = set()
+        other_labels: list[tuple[dict[str, int], str]] = []
         has_unread_class = False
         text_source = "descendant_text"
         for sub in iter_raw_descendants(row, walker=walker, max_nodes=40):
@@ -7586,11 +7598,22 @@ def extract_chat_conversations(
             s_cls = _element_class_name(sub).lower()
             if any(k in s_cls for k in ("badge-count", "red-point", "unread-dot", "badge-dot")):
                 has_unread_class = True
+            if set(s_cls.split()) & {"position-name", "source-job", "job-title", "job-name"}:
+                title = " ".join(_element_name(sub).split())
+                if title:
+                    semantic_titles.add(title)
             if _element_control_type(sub) == CT_TEXT:
                 t = " ".join(_element_name(sub).split()).strip()
                 if t:
                     texts.append(t)
                     positioned.append((_element_bounds(sub), t))
+            elif _element_control_type(sub) in (CT_GROUP, CT_HYPERLINK):
+                # Chromium may expose the job chip as a named leaf rather than
+                # a Text descendant. Only use it if its position proves that
+                # it follows the candidate on this row's visual header.
+                label = " ".join(_element_name(sub).split())
+                if label and not iter_raw_children(sub, walker):
+                    other_labels.append((_element_bounds(sub), label))
         if not texts:
             text_source = "row_name"
             own = " ".join(_element_name(row).split()).strip()
@@ -7602,17 +7625,45 @@ def extract_chat_conversations(
             clock, stamp = clocks[0]
             header = sorted(
                 (b["x"], i) for i, (b, t) in enumerate(positioned)
-                if b["height"] and 0 <= clock["x"] - b["x"] and t != stamp
+                if b["height"] and b["x"] < clock["x"] and t != stamp
                 and abs((b["y"] + b["height"] / 2) - (clock["y"] + clock["height"] / 2)) <= clock["height"] / 2
             )
             header_texts = [positioned[i][1] for _, i in header]
-            if len(header_texts) == 2 or (len(header_texts) == 3 and _CHAT_UNREAD_NUM_RE.fullmatch(header_texts[0])):
+            distinct_columns = len({x for x, _ in header}) == len(header)
+            if distinct_columns and (len(header_texts) == 2 or (
+                len(header_texts) == 3 and _CHAT_UNREAD_NUM_RE.fullmatch(header_texts[0])
+            )):
                 used = {i for _, i in header}
                 texts = [*header_texts, stamp, *(t for i, (_, t) in enumerate(positioned) if i not in used and t != stamp)]
                 text_source = "positioned_header"
+            elif len(header_texts) == 1:
+                # Some clients coalesce the two header labels, and enumerate
+                # the lower line first. Bounds establish which text is the header.
+                lower = [t for b, t in positioned if b["y"] >= clock["y"] + clock["height"]]
+                name_bounds = positioned[header[0][1]][0]
+                chip_titles = {
+                    label for b, label in other_labels
+                    if b["height"] and b["width"] and name_bounds["width"]
+                    and name_bounds["x"] + name_bounds["width"] <= b["x"] < clock["x"]
+                    and abs(b["y"] + b["height"]/2 - clock["y"] - clock["height"]/2) <= clock["height"]/2
+                }
+                semantic_titles.update(chip_titles)
+                if len(positioned) == 3 and len(lower) == 1:
+                    texts = [stamp, header_texts[0], lower[0]]
+                    text_source = "positioned_header"
         parsed = parse_chat_contact_row_texts(texts)
         if parsed is None:
             continue
+        if semantic_titles:
+            if parsed["job_title"]:
+                semantic_titles.add(parsed["job_title"])
+            if len(semantic_titles) == 1:
+                title = next(iter(semantic_titles))
+                parsed["job_title"] = title
+                text_source = "row_job_label"
+            else:
+                parsed["job_title"] = ""
+                parsed["identity_ambiguous"] = True
         if has_unread_class and not parsed["is_unread"]:
             parsed["is_unread"] = True
             parsed["unread_count"] = max(1, int(parsed["unread_count"] or 0))

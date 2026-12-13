@@ -59,7 +59,7 @@ interface PlatformAuthGateProps {
 export function PlatformAuthGate({
   status,
   standalone = false,
-  appVersion = '0.0.1-beta.9',
+  appVersion = '0.0.1-beta.10',
   releaseChannel = 'beta',
   onAuthenticated,
   onEnterOffline,
@@ -137,7 +137,8 @@ export function PlatformAuthGate({
   ]);
 
   const savedCredReadyForCurrentUser = Boolean(
-    useSavedPassword &&
+    normalizedBaseUrl === (status.base_url || defaultUrl).replace(/\/+$/, '') &&
+      useSavedPassword &&
       prefs?.has_saved_password &&
       !password &&
       username.trim() !== '' &&
@@ -240,7 +241,16 @@ export function PlatformAuthGate({
     busy,
   ]);
 
+  const preferenceWrite = useRef(Promise.resolve());
+  const persistPrefs = (patch: Parameters<typeof ipc.platformSaveLoginPrefs>[0]) => {
+    preferenceWrite.current = preferenceWrite.current
+      .then(() => ipc.platformSaveLoginPrefs(patch))
+      .then(() => {})
+      .catch(() => setErrorMsg('登录设置保存失败，请重新选择或登录后再试'));
+  };
+
   const handleToggleRemember = (checked: boolean) => {
+    persistPrefs({ remember_password: checked });
     setRememberPassword(checked);
     if (!checked) {
       setAutoLogin(false);
@@ -249,6 +259,7 @@ export function PlatformAuthGate({
   };
 
   const handleToggleAutoLogin = (checked: boolean) => {
+    persistPrefs({ auto_login: checked });
     setAutoLogin(checked);
     if (checked) {
       setRememberPassword(true);
@@ -312,6 +323,7 @@ export function PlatformAuthGate({
 
     setBusy(true);
     try {
+      await preferenceWrite.current;
       const next = await ipc.platformLogin({
         base_url: trimmedUrl,
         username: trimmedUser,
@@ -678,7 +690,10 @@ export function PlatformAuthGate({
                         type="checkbox"
                         checked={autoLaunchBoss}
                         disabled={busy}
-                        onChange={(e) => setAutoLaunchBoss(e.target.checked)}
+                        onChange={(e) => {
+                          setAutoLaunchBoss(e.target.checked);
+                          persistPrefs({ auto_launch_boss: e.target.checked });
+                        }}
                       />
                       <span>登录时打开 BOSS</span>
                     </label>

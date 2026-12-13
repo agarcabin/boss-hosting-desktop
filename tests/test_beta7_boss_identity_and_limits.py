@@ -1,4 +1,4 @@
-"""Regression fixtures with synthetic BOSS rows, dialogs, job cards and notices."""
+﻿"""Regression fixtures with synthetic BOSS rows, dialogs, job cards and notices."""
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -132,6 +132,61 @@ class CoworkerHistoryTests(unittest.TestCase):
 
 
 class ChatLayoutTests(unittest.TestCase):
+    def test_three_field_rows_keep_preview_out_of_job_mapping(self):
+        def row(y, header, preview, labels=()):
+            return Node(be.CT_LIST_ITEM, bounds={"x": 60, "y": y, "width": 300, "height": 60},
+                        children=[text_node("21:06", x=316, y=y),
+                                  text_node(header, x=140, y=y),
+                                  text_node(preview, x=140, y=y+30),
+                                  *(Node(be.CT_GROUP, class_name="job-name", name=j) for j in labels)])
+
+        doc = Node(be.CT_DOCUMENT, children=[
+            row(100, "样例甲 装配检验员", "设备维护"),
+            row(180, "样例乙 设备维护", "装配检验员"),
+            row(260, "样例丙", "装配检验员"),
+            row(340, "样例丁", "设备维护", ["岗甲", "岗乙"]),
+            row(420, "样例戊", "设备维护", ["岗丙"]),
+        ])
+        chip_row = row(500, "样例己", "设备维护")
+        chip_row._children.append(Node(be.CT_GROUP, name="包装检验", bounds={"x": 223, "y": 500, "width": 68, "height": 16}))
+        doc._children.append(chip_row)
+        walker = Walker()
+        walker.link(doc)
+        rows = be.extract_chat_conversations(doc, walker=walker)
+        self.assertEqual([(r["candidate_name"], r["job_title"]) for r in rows], [
+            ("样例甲", "装配检验员"), ("样例乙", "设备维护"), ("样例丙", ""),
+            ("样例丁", ""), ("样例戊", "岗丙"), ("样例己", "包装检验"),
+        ])
+        self.assertTrue(rows[3]["identity_ambiguous"])
+        self.assertEqual(rows[0]["chat_diagnostics"]["token_count"], 3)
+
+    def test_combined_header_enters_exact_row_mapping(self):
+        adapter, _, _, job_node, row = _build_live_chat_adapter(
+            active_candidate="样例甲", active_job="装配检验员", initial_question="请问在哪里上班？",
+        )
+        job_node.CurrentName = ""
+        row._children = [
+            text_node("21:06", x=316, y=168),
+            text_node("样例甲 装配检验员", x=140, y=168),
+            text_node("请问在哪里上班？", x=140, y=206),
+            Node(be.CT_TEXT, class_name="unread-dot"),
+        ]
+        adapter._resolve_walker().link(adapter._find_chat_document().element)
+        adapter.ensure_chat_page = lambda: {"ok": True, "previous_module": "chat"}
+        adapter.read_unread_chat_badge = lambda **_kw: 0
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            platform = _FakePlatformForReply()
+            controller = ear.ElectronAutoReplyController(
+                boss_adapter=adapter, anomaly_monitor=am.AnomalyMonitor(boss_adapter=adapter),
+                platform_client=platform, config_provider=_make_test_provider(root),
+                reply_db_path=root / "reply.sqlite3", reply_prefs_root=root,
+            )
+            result = controller.process_unread_round()
+            self.assertEqual(result["replied_count"], 1, result)
+            self.assertEqual({q["job_id"] for q in platform.kb_queries}, {223})
+            self.assertFalse(controller._resolve_job_mapping("装配检…")["mapped"])
+
     def test_poll_and_force_bind_row_job_and_reject_an_unmapped_current_dialog(self):
         for preview in ("我刚看到这个岗位", "现在还在招聘吗？"):
             with self.subTest(preview=preview), tempfile.TemporaryDirectory() as tmp:
@@ -178,6 +233,7 @@ class ChatLayoutTests(unittest.TestCase):
                     for message in logs if message.startswith("reply_job_diagnostic ")
                 ]
                 dialog_read, mapping, request_log, generated = diagnostics
+                self.assertTrue(all(d["app_version"] == ear.updater.APP_VERSION for d in diagnostics))
                 self.assertEqual(dialog_read["stage"], "force_dialog_read")
                 self.assertEqual(dialog_read["parser"]["title_source"], "selected_row")
                 self.assertEqual(mapping["match_count"], 1)
