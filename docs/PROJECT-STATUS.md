@@ -1,8 +1,8 @@
-﻿# 招呼托管桌面端（Boss Hosting Desktop）项目实时说明书
+# 招呼托管桌面端（Boss Hosting Desktop）项目实时说明书
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **当前代码版本**：`v0.0.1-beta.10`（`beta` 测试版通道，`main` 正式版为 `v0.0.1`，纪元 `epoch: 2`）
+- **当前代码版本**：`v0.0.1-beta.11`（`beta` 测试版通道，`main` 正式版为 `v0.0.1`，纪元 `epoch: 2`）
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **更新日期**：`2026-12-13`
 
@@ -19,7 +19,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.10）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.11）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -61,9 +61,9 @@ boss-hosting-desktop/
 │       │   ├── beta6_codex_15_findings.test.ts # 0.0.1-beta.6 告警清除防误抹、强制起步岗位对齐与退出超时前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.10）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.10）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.10）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.11）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.11）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.11）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -74,7 +74,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.0.1-beta.10、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.0.1-beta.11、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -109,7 +109,7 @@ boss-hosting-desktop/
 ## 二、截至 v0.0.1 已完成能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。Beta 应用与内核统一为 `0.0.1-beta.10`，Windows 清单为 `0.0.1.10`，设置页显示完整版本与通道。
+- **同通道版本同步**。Beta 应用与内核统一为 `0.0.1-beta.11`，Windows 清单为 `0.0.1.11`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.0.1-x64.exe`、`BossHostingDesktop-0.0.1-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -136,7 +136,7 @@ boss-hosting-desktop/
   - BOSS 最大化/全屏时进入原生 Win32 联合伪全屏（零注入、零风控）：展开态与 BOSS 左右并列铺满整个 `work_area`（`380 * scale`）；收起态精准贴齐屏幕最右边缘（`10 * scale` 黑色长条）且 BOSS 同步自动拓宽；移入/点击细条恢复并列，手动拖拽/缩放 BOSS 时平滑退出回到小窗外挂模式；
 - **云端一体化平台直连**：默认接入线上 `/platform` 接口，自动匹配云端 DeepSeek 与云端 RAG 知识库，拉取企业/岗位目录与实时词库（个人草稿优先于团队正式版）；
 - **BOSS 在招岗位实时映射与拼音搜索**：优先按 BOSS 发布 ID 合并职位卡片和下拉项，两条同名发布保留独立行。云端标题唯一对应时恢复已有映射，支持离线拼音搜索和热切换。
-- **自动回复岗位诊断**。运行日志记录消息列表解析、选中会话补读、右侧会话身份、岗位映射与请求快照的结果。职位标题、会话身份或唯一映射无法确认时维持人工处理。
+- **自动回复会话身份与岗位标题诊断**。会话行身份按「原生 row id / 会话 href → 组合键（脱敏姓名 + 职位标题 + 时间 + 末条消息预览 + 行位置槽）」分级识别；同一屏两个同名「陈**」按位置槽得到唯一会话 ID，同一行重复抓取则稳定合并。`timestamp_first + positioned_header` 布局下从行头第二行恢复职位标题（已知发布标题优先），诊断行记录 `identity_source` / `identity_conflict_source` / `title_source` / `title_state`。职位标题、会话身份或唯一映射无法确认时维持人工处理，绝不静默回退默认岗位。
 - **虚拟副屏（Parsec VDD）只检不切 + 托盘主副屏切换 + 退出安全收尾**：安装虚拟副屏与一键自检仅检测驱动与副屏就绪状态，绝不自动将 BOSS 或桌面端拉往副屏；系统托盘右键菜单提供「切到主屏」「切到副屏」即时切换（单屏给出友好提示）；应用退出时严格按顺序先将 BOSS 与本应用切回主屏可见工作区、再仅关闭虚拟副屏（不影响真实物理副屏）、最后优雅终止 Sidecar；
 - **人机验证零绕过冻结告警**：检测到安全验证/验证码时立即冻结，提供一键召回主屏与人工完成后复查恢复机制。
 - **电子简历结构化上报**：招呼循环以 UIA、卡片、WinRT OCR、同事沟通结果和规则分数生成 `resume_profile_json`。候选人决策与 OCR 文本通过 `POST /api/v1/telemetry/candidates/batch` 一起提交。列表阶段结束或画面不可用时使用已有字段，缺失文本与经历保留空值。
@@ -159,6 +159,14 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1-beta.11`（2026-12-13，自动回复会话身份与职位标题）
+
+- **根因**：beta.10 的 `timestamp_first + positioned_header` 三字段行把第二行一律当作消息预览，导致「姓名 + 应聘职位」行丢失职位标题；无原生 row id 时 `conversation_id` 回退为 `sha256(masked name::job_title)`，大量打码「陈**」+ 空标题产生同一去重键，被旧逻辑标记为 `identity_ambiguous` 并全部转人工，实机一条回复都未发出。
+- **会话身份分级**：原生 row id / 会话 href 与 `data-*` 标识优先；缺失时用「脱敏姓名 + 职位标题 + 时间 + 末条消息预览」组合键；同一屏仍冲突的同名行按可视位置槽生成 `-rNN` 唯一 ID，并在诊断中记录 `identity_conflict_source=shared_composite_key`。同一行被 RawView 重复枚举时按几何位置稳定合并，不再判歧义。
+- **职位标题恢复**：`positioned_header` 布局下用第二行几何信息 + 云端已发布标题词表区分「职位标题」与「消息预览」；合并的 header 文本支持有/无空格拆分（含 `陈**产品经理` 形式）。标题标签冲突记为 `title_conflict`（标题问题），不再污染会话身份；缺标题仍转人工并输出可诊断的 `title_source` / `has_preview`。
+- **发送闭环**：会话身份唯一且岗位映射唯一时正常生成并发送回复；同一屏同名同岗位的两条会话使用各自唯一 row id 计算防重指纹。新增 `tests/test_beta11_auto_reply_identity.py` 覆盖布局、打码重名、无原生 row id、conv_id 回退冲突、重复抓取与 handoff 诊断。
+- **发版**：全端统一升至 `0.0.1-beta.11`（`app.manifest: 0.0.1.11`，`channel: "beta"`，`epoch: 2`），改动仅合入 `beta`。
 
 ### `v0.0.1-beta.10`（2026-12-13）
 

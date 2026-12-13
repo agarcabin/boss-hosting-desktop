@@ -6817,6 +6817,7 @@ class BossElectronAdapter:
         walker: Any = None,
         max_items: int = 40,
         recover_unread_tab: bool = False,
+        known_job_titles: Any = (),
     ) -> list[dict[str, Any]]:
         """Scan BOSS chat sidebar conversation list items (both class-aware and RawView semantic)."""
         doc_obj = chat_doc if chat_doc is not None else self._find_chat_document()
@@ -6824,7 +6825,9 @@ class BossElectronAdapter:
         if not _is_live_element(root):
             return []
         resolved_walker = self._resolve_walker(walker)
-        items = extract_chat_conversations(root, walker=resolved_walker, max_items=max_items)
+        items = extract_chat_conversations(
+            root, walker=resolved_walker, max_items=max_items, known_job_titles=known_job_titles,
+        )
         if recover_unread_tab and not any(it.get("is_unread") for it in items):
             # Try clicking the「未读」filter pill if unread badge > 0 but unread rows are scrolled below viewport
             unread_tab = _find_clickable_node_matching(
@@ -6841,7 +6844,8 @@ class BossElectronAdapter:
                     refreshed_doc = self._find_chat_document()
                     if refreshed_doc is not None and _is_live_element(refreshed_doc.element):
                         switched_items = extract_chat_conversations(
-                            refreshed_doc.element, walker=resolved_walker, max_items=max_items
+                            refreshed_doc.element, walker=resolved_walker, max_items=max_items,
+                            known_job_titles=known_job_titles,
                         )
                         if switched_items:
                             for s_it in switched_items:
@@ -6865,6 +6869,7 @@ class BossElectronAdapter:
         expected_name = " ".join(str(item.get("candidate_name") or "").split()).strip()
         expected_job = " ".join(str(item.get("job_title") or "").split()).strip()
         expected_conv_id = str(item.get("conversation_id") or "").strip()
+        expected_native = str(item.get("native_conversation_id") or "").strip()
         if (
             not expected_name
             or expected_name in _PLACEHOLDER_CHAT_CANDIDATE_NAMES
@@ -6910,6 +6915,7 @@ class BossElectronAdapter:
                     expected_name=expected_name,
                     expected_job=expected_job,
                     expected_conv_id=expected_conv_id,
+                    expected_native_conv_id=expected_native,
                 )
                 if matched:
                     return dialog
@@ -6932,6 +6938,7 @@ class BossElectronAdapter:
         chat_doc: DocumentInfo | Any | None = None,
         *,
         walker: Any = None,
+        known_job_titles: Any = (),
     ) -> dict[str, Any]:
         """Read the currently open BOSS chat dialog directly (zero conversation switch, zero unread requirement)."""
         doc_obj = chat_doc if chat_doc is not None else self._find_chat_document()
@@ -6945,7 +6952,9 @@ class BossElectronAdapter:
                 "reason": "chat_page_not_open",
                 "message": "当前 BOSS 未处于「消息」聊天界面，请先在 BOSS 打开一个聊天对话框",
             }
-        return extract_current_chat_dialog(root, walker=self._resolve_walker(walker))
+        return extract_current_chat_dialog(
+            root, walker=self._resolve_walker(walker), known_job_titles=known_job_titles,
+        )
 
     def send_chat_reply_segments(
         self,
@@ -7337,7 +7346,6 @@ def _invoke_chat_submit(element: Any) -> dict[str, Any]:
 
 _PLACEHOLDER_CHAT_CANDIDATE_NAMES: frozenset[str] = frozenset({"当前候选人", "候选人", "未知候选人"})
 _PLACEHOLDER_CHAT_JOB_TITLES: frozenset[str] = frozenset({"当前岗位", "未知岗位", "未映射岗位"})
-_CHAT_CONVERSATION_AID_RE = re.compile(r"(?:conversation|chat)[_-]?id[=:_-]([a-zA-Z0-9_-]+)", re.I)
 
 
 def _make_chat_conversation_id(candidate_name: str, job_title: str) -> str:
@@ -7402,6 +7410,7 @@ def _chat_dialog_matches_expected(
     expected_name: str = "",
     expected_job: str = "",
     expected_conv_id: str = "",
+    expected_native_conv_id: str = "",
 ) -> tuple[bool, str]:
     valid_id, id_reason = _has_valid_chat_identity(dialog)
     if not valid_id:
@@ -7413,12 +7422,31 @@ def _chat_dialog_matches_expected(
     exp_name = " ".join(str(expected_name or "").split()).strip()
     exp_job = " ".join(str(expected_job or "").split()).strip()
     exp_cid = str(expected_conv_id or "").strip()
+    exp_native = str(expected_native_conv_id or "").strip()
+    if not exp_native and exp_cid.startswith("boss-conv-"):
+        exp_native = exp_cid
+    dialog_native = str(dialog.get("native_conversation_id") or "").strip()
+    selected_row_id = str(dialog.get("selected_row_id") or "").strip()
+    if not dialog_native and selected_row_id.startswith("boss-conv-"):
+        dialog_native = selected_row_id
 
     if exp_name and cur_name != exp_name:
         return False, "conversation_candidate_mismatch"
     if exp_job and not _chat_job_titles_compatible(exp_job, cur_job):
         return False, "conversation_job_mismatch"
-    if exp_cid and cur_cid != exp_cid:
+    if exp_native:
+        if dialog_native and dialog_native != exp_native:
+            return False, "conversation_id_mismatch"
+        # Native ids are authoritative when both sides expose them; when the
+        # right pane has no native row id, the verified name+job pair is the
+        # strongest available signal (same as the locked send gate).
+        return True, "ok"
+    if exp_cid and cur_cid and exp_cid != cur_cid:
+        # A composite row id carries preview/date/position while the right
+        # pane derives its id from (name, job). Both are derived from the same
+        # verified name+job pair, so accept them as the same conversation.
+        if exp_cid.startswith("conv-") and cur_cid.startswith("conv-"):
+            return True, "ok"
         # Allow conversation_id difference ONLY when sidebar job title had ellipsis truncation of the full header title
         if (
             exp_name
@@ -7444,8 +7472,130 @@ def _looks_like_chat_message_snippet(text: str) -> bool:
     return False
 
 
-def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
-    """Parse ordered UIA texts inside one BOSS chat conversation list row."""
+_CHAT_TITLE_KEYWORDS = (
+    "岗位", "职位", "工程师", "经理", "主管", "专员", "助理", "总监", "主任", "组长", "班长",
+    "会计", "出纳", "人事", "行政", "运营", "设计", "开发", "测试", "销售", "客服", "司机",
+    "保安", "厨师", "店长", "导购", "文员", "秘书", "质检", "检验", "操作", "技工", "普工",
+    "包装", "装配", "维修", "维护", "采购", "仓管", "客服", "顾问", "代表", "策划", "编辑",
+)
+_CHAT_TITLE_SUFFIX_RE = re.compile(r"(?:员|师|长|工|管|主任|经理|主管|总监|助理|专员|顾问|代表|文员|秘书)$")
+_CHAT_MASKED_NAME_PREFIX_RE = re.compile(r"^([\u4e00-\u9fa5A-Za-z]{1,3}(?:\*{1,4}|＊{1,4}))(.+)$")
+_CHAT_NATIVE_ID_TOKEN_RE = re.compile(
+    r"(?:conversation[_-]?id|conversationid|chat[_-]?id|chatid|session[_-]?id|sessionid|"
+    r"friend[_-]?id|friendid|boss[_-]?id|bossid|geek[_-]?id|geekid|uid)"
+    r"\s*[=:_/?#-]\s*([A-Za-z0-9_-]{4,})",
+    re.I,
+)
+_CHAT_NATIVE_OPAQUE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,}$")
+
+
+def _normalize_known_chat_job_titles(known_job_titles: Any) -> tuple[str, ...]:
+    if known_job_titles is None:
+        return ()
+    if isinstance(known_job_titles, str):
+        known_job_titles = [known_job_titles]
+    titles: set[str] = set()
+    with contextlib.suppress(Exception):
+        for title in known_job_titles:
+            clean = " ".join(str(title or "").split()).strip()
+            if clean:
+                titles.add(clean)
+    return tuple(sorted(titles, key=len, reverse=True))
+
+
+def _chat_title_matches_known(text: str, known_titles: tuple[str, ...]) -> bool:
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean:
+        return False
+    return any(clean == known for known in known_titles)
+
+
+def _looks_like_chat_job_title(text: str) -> bool:
+    """Conservative title-like check used only to classify a row's second line."""
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean or len(clean) > 28:
+        return False
+    if clean in _CHAT_FILTER_TABS or clean in _CHAT_DELIVERY_META or clean in _CHAT_HEADER_CHROME:
+        return False
+    if _CHAT_CONTACT_DATE_RE.fullmatch(clean) or _CHAT_UNREAD_NUM_RE.fullmatch(clean):
+        return False
+    if clean.startswith(("[", "【", "（", "(")):
+        return False
+    if _looks_like_chat_message_snippet(clean):
+        return False
+    if any(keyword in clean for keyword in _CHAT_TITLE_KEYWORDS):
+        return True
+    return bool(_CHAT_TITLE_SUFFIX_RE.search(clean))
+
+
+def _split_combined_chat_header(text: str, known_titles: tuple[str, ...] = ()) -> tuple[str, str] | None:
+    """Split a coalesced ``name + job title`` UIA header (with or without a space)."""
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean:
+        return None
+    name, separator, rest = clean.partition(" ")
+    if separator and name.strip() and rest.strip():
+        return name.strip(), rest.strip()
+    for title in known_titles:
+        if title and len(clean) > len(title) and clean.endswith(title):
+            candidate = clean[: -len(title)].strip()
+            if candidate and not _looks_like_chat_message_snippet(candidate):
+                return candidate, title
+    masked = _CHAT_MASKED_NAME_PREFIX_RE.fullmatch(clean)
+    if masked:
+        candidate_name, candidate_title = masked.group(1).strip(), masked.group(2).strip()
+        if candidate_title and _looks_like_chat_job_title(candidate_title):
+            return candidate_name, candidate_title
+    return None
+
+
+def _extract_chat_native_row_identity(row: Any, walker: Any = None) -> tuple[str, str]:
+    """Read a stable native conversation id if BOSS exposes one (id / href / data attr)."""
+    candidates: list[tuple[str, str]] = []
+    own_aid = _element_automation_id(row).strip()
+    if own_aid:
+        candidates.append((own_aid, "row_automation_id"))
+    own_value = _element_value(row).strip()
+    if own_value:
+        candidates.append((own_value, "row_url"))
+    for sub in iter_raw_descendants(row, walker=walker, max_nodes=40):
+        aid = _element_automation_id(sub).strip()
+        if aid:
+            candidates.append((aid, "descendant_automation_id"))
+        if _element_control_type(sub) == CT_HYPERLINK:
+            href = _element_value(sub).strip()
+            if href:
+                candidates.append((href, "descendant_href"))
+    for raw, source in candidates:
+        match = _CHAT_NATIVE_ID_TOKEN_RE.search(raw)
+        if match:
+            token = match.group(1).strip("_-")
+            if len(token) >= 4:
+                return token, source
+    # Some BOSS builds put the opaque conversation id directly in the row's
+    # AutomationId without a key prefix. Only accept long, digit-bearing values
+    # so generic labels such as "geek-item" are never treated as identities.
+    if own_aid and _CHAT_NATIVE_OPAQUE_ID_RE.fullmatch(own_aid) and any(ch.isdigit() for ch in own_aid):
+        return own_aid, "row_automation_id"
+    return "", ""
+
+
+def _chat_native_conversation_id(token: str) -> str:
+    return "boss-conv-" + hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()[:20]
+
+
+def parse_chat_contact_row_texts(
+    values: list[str],
+    known_job_titles: Any = (),
+) -> dict[str, Any] | None:
+    """Parse ordered UIA texts inside one BOSS chat conversation list row.
+
+    BOSS exposes the header line (masked name + timestamp), the applied job
+    title line and the message preview. Depending on the Electron AXTree the
+    job title can be a separate header text, a coalesced header text, or the
+    first lower line. ``known_job_titles`` (cloud/published titles) removes the
+    guesswork between "job title" and "message preview".
+    """
     tokens = [" ".join(str(v or "").split()).strip() for v in (values or []) if str(v or "").strip()]
     if not tokens:
         return None
@@ -7454,6 +7604,7 @@ def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
     if tokens[0] in _CHAT_FILTER_TABS and len(tokens) <= 2:
         return None
 
+    known_titles = _normalize_known_chat_job_titles(known_job_titles)
     unread_count = 0
     idx = 0
     m_unread = _CHAT_UNREAD_NUM_RE.fullmatch(tokens[0])
@@ -7470,6 +7621,7 @@ def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
     job_title = ""
     preview = ""
     job_in_header = False
+    title_source = "none"
     layout = "no_timestamp"
 
     if _CHAT_CONTACT_DATE_RE.fullmatch(rem[0]):
@@ -7494,20 +7646,40 @@ def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
         candidate_name, job_title, date_str = rem[:3]
         preview = " ".join(rem[3:])
         job_in_header = True
+        title_source = "row_header"
     else:
         candidate_name = rem[0]
         job_title = rem[1] if len(rem) >= 2 else ""
         preview = " ".join(rem[2:]) if len(rem) >= 3 else ""
+        if job_title:
+            title_source = "row_header"
 
-    # Electron can expose both labels of the main line as one Text node.
-    # In a three-field row the remaining line is the preview, even when it
-    # happens to be an exact published job title. Split only the header.
+    # Three visible fields mean the header is one text node and the last line is
+    # either the applied job title or the message preview. BOSS desktop chat
+    # rows put the applied title on the second line, above the preview, so a
+    # title-like second line must be recovered instead of being discarded.
     if len(rem) == 3 and layout in ("timestamp_first", "timestamp_after_name"):
-        preview = job_title
-        name, separator, title = candidate_name.partition(" ")
-        candidate_name = name if separator else candidate_name
-        job_title = title if separator else ""
-        layout = "combined_header" if separator else layout
+        trailing = job_title
+        split = _split_combined_chat_header(candidate_name, known_titles)
+        if split is not None:
+            candidate_name, job_title = split
+            preview = trailing
+            layout = "combined_header"
+            title_source = "combined_header"
+        elif _chat_title_matches_known(trailing, known_titles):
+            job_title = trailing
+            preview = ""
+            layout = "positioned_second_line"
+            title_source = "known_job_title"
+        elif _looks_like_chat_job_title(trailing):
+            job_title = trailing
+            preview = ""
+            layout = "positioned_second_line"
+            title_source = "positioned_second_line"
+        else:
+            job_title = ""
+            preview = trailing
+            title_source = "none"
 
     if not candidate_name or candidate_name in _CHAT_FILTER_TABS or _looks_like_chat_message_snippet(candidate_name):
         return None
@@ -7515,6 +7687,7 @@ def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
     if title_looks_like_preview:
         preview = " ".join(part for part in (job_title, preview) if part)
         job_title = ""
+        title_source = "none"
     outbound_preview = preview.startswith(("[送达]", "[已读]", "[未读]"))
     is_unread = bool(unread_count > 0 or ("[新招呼]" in preview and not outbound_preview))
     return {
@@ -7528,6 +7701,7 @@ def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
             "layout": layout,
             "token_count": len(tokens),
             "title_looks_like_preview": title_looks_like_preview or (not job_title and _looks_like_chat_message_snippet(preview)),
+            "title_source": title_source,
         },
     }
 
@@ -7549,15 +7723,91 @@ def _is_element_selected(node: Any, walker: Any = None) -> bool:
     return False
 
 
+def _chat_rows_same_visual_row(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    """True when two extracted entries are the same rendered row (RawView duplicates)."""
+    lb = left.get("bounds") or {}
+    rb = right.get("bounds") or {}
+    lh, rh = int(lb.get("height") or 0), int(rb.get("height") or 0)
+    if not lh or not rh:
+        return False
+    if abs(int(lb.get("x") or 0) - int(rb.get("x") or 0)) > 40:
+        return False
+    return abs(int(lb.get("y") or 0) - int(rb.get("y") or 0)) < max(6, min(lh, rh) // 2)
+
+
+def _finalize_chat_conversation_identities(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge duplicate scans and disambiguate same-screen rows that share a composite key.
+
+    Native conversation ids are authoritative. When BOSS exposes no native id,
+    the composite key (masked name + job title + date + preview) is unique in
+    most cases; two visually distinct rows that still collide (e.g. two masked
+    ``陈**`` rows applying to the same job with identical previews) get a
+    stable row-position slot instead of being marked ambiguous and handed off.
+    """
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    order: list[str] = []
+    for item in items:
+        key = str(item.get("conversation_id") or "")
+        if not key:
+            continue
+        bucket = grouped.setdefault(key, [])
+        if not bucket:
+            order.append(key)
+        duplicate = next((existing for existing in bucket if _chat_rows_same_visual_row(existing, item)), None)
+        if duplicate is not None:
+            duplicate["is_selected"] = bool(duplicate.get("is_selected")) or bool(item.get("is_selected"))
+            duplicate["is_unread"] = bool(duplicate.get("is_unread")) or bool(item.get("is_unread"))
+            duplicate["unread_count"] = max(int(duplicate.get("unread_count") or 0), int(item.get("unread_count") or 0))
+            continue
+        bucket.append(item)
+
+    resolved: list[dict[str, Any]] = []
+    for key in order:
+        bucket = grouped[key]
+        if len(bucket) == 1:
+            resolved.append(bucket[0])
+            continue
+        if bucket[0].get("identity_source") == "native_row_id":
+            head = bucket[0]
+            for duplicate in bucket[1:]:
+                head["is_selected"] = bool(head.get("is_selected")) or bool(duplicate.get("is_selected"))
+                head["is_unread"] = bool(head.get("is_unread")) or bool(duplicate.get("is_unread"))
+                head["unread_count"] = max(int(head.get("unread_count") or 0), int(duplicate.get("unread_count") or 0))
+            resolved.append(head)
+            continue
+        bucket.sort(key=lambda it: (
+            int((it.get("bounds") or {}).get("y") or 0),
+            int((it.get("bounds") or {}).get("x") or 0),
+        ))
+        for rank, item in enumerate(bucket):
+            item["identity_slot"] = rank + 1
+            item["identity_collision_count"] = len(bucket)
+            item["identity_source"] = "composite_position"
+            item["identity_conflict_source"] = "shared_composite_key"
+            item["conversation_id"] = f"{key}-r{rank + 1:02d}"
+            diagnostics = item.setdefault("chat_diagnostics", {})
+            diagnostics["identity_slot"] = rank + 1
+            diagnostics["identity_collision_count"] = len(bucket)
+            diagnostics["identity_conflict_source"] = "shared_composite_key"
+            resolved.append(item)
+    resolved.sort(key=lambda it: (
+        int((it.get("bounds") or {}).get("y") or 0),
+        int((it.get("bounds") or {}).get("x") or 0),
+    ))
+    return resolved
+
+
 def extract_chat_conversations(
     chat_doc_element: Any,
     *,
     walker: Any = None,
     max_items: int = 40,
+    known_job_titles: Any = (),
 ) -> list[dict[str, Any]]:
     """Extract conversation rows from the left-hand conversation list of BOSS Chat page."""
     if not _is_live_element(chat_doc_element):
         return []
+    known_titles = _normalize_known_chat_job_titles(known_job_titles)
     doc_b = _element_bounds(chat_doc_element)
     doc_x = doc_b["x"]
     doc_w = max(1, doc_b["width"])
@@ -7581,10 +7831,9 @@ def extract_chat_conversations(
                     continue
             candidate_rows.append(desc)
 
-    results: list[dict[str, Any]] = []
-    seen_keys: dict[str, dict[str, Any]] = {}
+    extracted: list[dict[str, Any]] = []
     for row in candidate_rows:
-        if len(results) >= max_items:
+        if len(extracted) >= max_items * 2:
             break
         texts: list[str] = []
         positioned: list[tuple[dict[str, int], str]] = []
@@ -7592,6 +7841,7 @@ def extract_chat_conversations(
         other_labels: list[tuple[dict[str, int], str]] = []
         has_unread_class = False
         text_source = "descendant_text"
+        lower_texts: list[str] = []
         for sub in iter_raw_descendants(row, walker=walker, max_nodes=40):
             if _element_is_offscreen(sub):
                 continue
@@ -7629,17 +7879,26 @@ def extract_chat_conversations(
                 and abs((b["y"] + b["height"] / 2) - (clock["y"] + clock["height"] / 2)) <= clock["height"] / 2
             )
             header_texts = [positioned[i][1] for _, i in header]
-            distinct_columns = len({x for x, _ in header}) == len(header)
-            if distinct_columns and (len(header_texts) == 2 or (
+            if len(header_texts) == 2 or (
                 len(header_texts) == 3 and _CHAT_UNREAD_NUM_RE.fullmatch(header_texts[0])
-            )):
+            ):
                 used = {i for _, i in header}
                 texts = [*header_texts, stamp, *(t for i, (_, t) in enumerate(positioned) if i not in used and t != stamp)]
                 text_source = "positioned_header"
+                if len(header_texts) >= 2:
+                    title_candidate = header_texts[-1]
+                    if title_candidate and not _chat_title_matches_known(title_candidate, known_titles) \
+                            and _looks_like_chat_job_title(title_candidate):
+                        semantic_titles.add(title_candidate)
             elif len(header_texts) == 1:
                 # Some clients coalesce the two header labels, and enumerate
                 # the lower line first. Bounds establish which text is the header.
-                lower = [t for b, t in positioned if b["y"] >= clock["y"] + clock["height"]]
+                lower = [
+                    (b, t) for b, t in positioned
+                    if b["height"] and b["y"] >= clock["y"] + clock["height"] and t != stamp
+                ]
+                lower.sort(key=lambda pair: (pair[0]["y"], pair[0]["x"]))
+                lower_texts = [t for _b, t in lower]
                 name_bounds = positioned[header[0][1]][0]
                 chip_titles = {
                     label for b, label in other_labels
@@ -7649,49 +7908,102 @@ def extract_chat_conversations(
                 }
                 semantic_titles.update(chip_titles)
                 if len(positioned) == 3 and len(lower) == 1:
-                    texts = [stamp, header_texts[0], lower[0]]
+                    texts = [stamp, header_texts[0], lower[0][1]]
                     text_source = "positioned_header"
-        parsed = parse_chat_contact_row_texts(texts)
+        parsed = parse_chat_contact_row_texts(texts, known_job_titles=known_titles)
         if parsed is None:
             continue
+        title_conflict = False
+        parsed_title_source = str(parsed["chat_diagnostics"].get("title_source") or "none")
         if semantic_titles:
-            if parsed["job_title"]:
+            # Explicit DOM/class labels win over the second-line heuristic. A
+            # single label is authoritative; conflicting labels must not be
+            # guessed, but they are a title problem, never an identity problem.
+            if parsed["job_title"] and parsed_title_source in ("row_header", "combined_header", "known_job_title"):
                 semantic_titles.add(parsed["job_title"])
+            semantic_titles.discard("")
             if len(semantic_titles) == 1:
-                title = next(iter(semantic_titles))
-                parsed["job_title"] = title
+                parsed["job_title"] = next(iter(semantic_titles))
                 text_source = "row_job_label"
+                parsed["chat_diagnostics"]["title_source"] = "row_job_label"
             else:
                 parsed["job_title"] = ""
-                parsed["identity_ambiguous"] = True
+                title_conflict = True
+                text_source = "row_job_label"
+                parsed["chat_diagnostics"]["title_source"] = "row_job_label_conflict"
+        elif not parsed["job_title"] and lower_texts:
+            # Geometry fallback: the second visible line is the applied job
+            # title when it is known/title-like; otherwise keep it as preview.
+            recovered = next(
+                (t for t in lower_texts if _chat_title_matches_known(t, known_titles)),
+                "",
+            )
+            if not recovered:
+                non_preview = [
+                    t for t in lower_texts
+                    if not _looks_like_chat_message_snippet(t)
+                    and not _CHAT_CONTACT_DATE_RE.fullmatch(t)
+                    and t not in _CHAT_DELIVERY_META
+                ]
+                if len(non_preview) == 1 and _looks_like_chat_job_title(non_preview[0]):
+                    recovered = non_preview[0]
+            if recovered:
+                parsed["job_title"] = recovered
+                remaining = [t for t in lower_texts if t != recovered]
+                parsed["preview"] = " ".join(remaining).strip() or parsed["preview"]
+                parsed["chat_diagnostics"]["title_source"] = "positioned_second_line"
         if has_unread_class and not parsed["is_unread"]:
             parsed["is_unread"] = True
             parsed["unread_count"] = max(1, int(parsed["unread_count"] or 0))
-        aid = _CHAT_CONVERSATION_AID_RE.fullmatch(_element_automation_id(row))
-        parsed["chat_diagnostics"].update(text_source=text_source, has_native_row_id=bool(aid))
-        conv_id = (
-            "boss-conv-" + hashlib.sha256(aid.group(1).encode()).hexdigest()[:20]
-            if aid else _make_chat_conversation_id(parsed["candidate_name"], parsed["job_title"])
+        native_token, native_source = _extract_chat_native_row_identity(row, walker)
+        native_conv_id = _chat_native_conversation_id(native_token) if native_token else ""
+        name_norm = " ".join(str(parsed.get("candidate_name") or "").split()).strip()
+        title_norm = " ".join(str(parsed.get("job_title") or "").split()).strip()
+        date_norm = " ".join(str(parsed.get("date") or "").split()).strip()
+        preview_norm = " ".join(str(parsed.get("preview") or "").split()).strip()
+        identity_base_id = _make_chat_conversation_id(name_norm, title_norm) if name_norm else ""
+        if native_conv_id:
+            conv_id = native_conv_id
+            identity_source = "native_row_id"
+        elif name_norm:
+            composite_seed = "\x1f".join((name_norm, title_norm, date_norm, preview_norm))
+            conv_id = "conv-" + hashlib.sha256(composite_seed.encode("utf-8")).hexdigest()[:20]
+            identity_source = "composite"
+        else:
+            continue
+        parsed["chat_diagnostics"].update(
+            text_source=text_source,
+            has_native_row_id=bool(native_conv_id),
+            native_id_source=native_source,
+            title_source=parsed["chat_diagnostics"].get("title_source") or "none",
+            title_conflict=title_conflict,
+            identity_source=identity_source,
         )
         selected = _is_element_selected(row, walker)
         bounds = _element_bounds(row)
-        if conv_id in seen_keys:
-            previous = seen_keys[conv_id]
-            previous["is_selected"] = previous["is_selected"] or selected
-            other_bounds = previous["bounds"]
-            if not aid and bounds["height"] and other_bounds["height"] and abs(bounds["y"] - other_bounds["y"]) >= min(bounds["height"], other_bounds["height"]):
-                previous["identity_ambiguous"] = True
-            continue
-        item = {**parsed, "conversation_id": conv_id, "is_selected": selected, "bounds": bounds, "element": row}
-        seen_keys[conv_id] = item
-        results.append(item)
-    return results
+        item = {
+            **parsed,
+            "conversation_id": conv_id,
+            "identity_base_id": identity_base_id,
+            "native_conversation_id": native_conv_id,
+            "identity_source": identity_source,
+            "identity_conflict_source": "",
+            "identity_slot": 0,
+            "identity_ambiguous": False,
+            "title_conflict": title_conflict,
+            "is_selected": selected,
+            "bounds": bounds,
+            "element": row,
+        }
+        extracted.append(item)
+    return _finalize_chat_conversation_identities(extracted)[:max_items]
 
 
 def extract_current_chat_dialog(
     chat_doc_element: Any,
     *,
     walker: Any = None,
+    known_job_titles: Any = (),
 ) -> dict[str, Any]:
     """Extract the currently open right-hand conversation dialog in BOSS Chat page."""
     if not _is_live_element(chat_doc_element):
@@ -7703,7 +8015,9 @@ def extract_current_chat_dialog(
     doc_h = max(1, doc_b["height"])
     has_doc_bounds = doc_b["width"] > 0 and doc_b["height"] > 0
 
-    conversations = extract_chat_conversations(chat_doc_element, walker=walker, max_items=40)
+    conversations = extract_chat_conversations(
+        chat_doc_element, walker=walker, max_items=40, known_job_titles=known_job_titles,
+    )
     selected_rows = [c for c in conversations if c.get("is_selected")]
     selected_conv = selected_rows[0] if len(selected_rows) == 1 else None
 
@@ -7821,6 +8135,8 @@ def extract_current_chat_dialog(
         "has_header_title": bool(header_job),
         "has_selected_row_title": bool((selected_conv or {}).get("job_title")),
         "title_source": title_source,
+        "selected_identity_source": str((selected_conv or {}).get("identity_source") or "none"),
+        "selected_identity_conflict_source": str((selected_conv or {}).get("identity_conflict_source") or ""),
     }
     if selected_conv is not None:
         if selected_conv.get("identity_ambiguous"):
@@ -7947,13 +8263,19 @@ def extract_current_chat_dialog(
     candidate_name = " ".join(header_name.split()).strip()
     job_title = " ".join(header_job.split()).strip()
     row_id = str((selected_conv or {}).get("conversation_id") or "")
+    row_base_id = str((selected_conv or {}).get("identity_base_id") or "")
+    native_conv_id = str((selected_conv or {}).get("native_conversation_id") or "")
     conv_id = ""
     if candidate_name and job_title:
-        conv_id = row_id if row_id.startswith("boss-conv-") else _make_chat_conversation_id(candidate_name, job_title)
+        if row_id.startswith("boss-conv-"):
+            conv_id = row_id
+        else:
+            conv_id = row_base_id or _make_chat_conversation_id(candidate_name, job_title)
     return {
         "ok": True,
         "reason": "ok",
         "conversation_id": conv_id,
+        "native_conversation_id": native_conv_id,
         "selected_row_id": row_id,
         "chat_diagnostics": diagnostics,
         "candidate_name": candidate_name,
