@@ -1,4 +1,4 @@
-# Boss Hosting Desktop (`agarcabin/boss-hosting-desktop`) — Agent 必读手册
+﻿# Boss Hosting Desktop (`agarcabin/boss-hosting-desktop`) — Agent 必读手册
 
 本文件面向所有进入本仓库协作开发、调试、测试或发布的 AI Agent 与工程师。开始任何代码改动前，请务必先通读本手册与 [docs/PROJECT-STATUS.md](docs/PROJECT-STATUS.md)。
 

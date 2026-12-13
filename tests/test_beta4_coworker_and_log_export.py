@@ -507,7 +507,7 @@ class TestBeta4LogCopyExportAndGreetingScope(unittest.TestCase):
         svg_path = REPO_ROOT / "apps" / "desktop" / "public" / "brand-cloud.svg"
         self.assertTrue(svg_path.is_file())
         svg_text = svg_path.read_text(encoding="utf-8")
-        self.assertIn("#0D9488", svg_text)
+        self.assertIn("#54BCB7", svg_text)
         self.assertIn("#FFFFFF", svg_text)
 
 

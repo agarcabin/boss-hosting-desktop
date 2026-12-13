@@ -176,6 +176,8 @@ class SidecarServer:
         self._resume_cache_cleanup_day: str | None = None
 
         ver_info = _load_version()
+        self.app_version = str(ver_info["version"])
+        self.log("info", "sidecar", f"desktop_started app_version={self.app_version}")
         self.updater: updater_mod.DesktopUpdater = updater or updater_mod.DesktopUpdater(
             platform_base_url_getter=lambda: self.platform_client.base_url,
             platform_token_getter=lambda: self.platform_client.access_token,
@@ -3270,7 +3272,7 @@ class SidecarServer:
                     summary["aligned_boss_job"] = aligned_boss_job
 
             self.emit_event("event.run_state", summary)
-            self.log("info", "run", f"run_started run_id={run_id} start_mode={start_mode}")
+            self.log("info", "run", f"run_started app_version={self.app_version} run_id={run_id} start_mode={start_mode}")
 
             if self._should_run_loop:
                 auto_reply_enabled = self._default_auto_reply_enabled(params)
@@ -4065,7 +4067,7 @@ class SidecarServer:
         text, count = error_reporter_mod.format_sanitized_log_lines(items, max_entries=limit)
         return {
             "ok": True,
-            "text": text,
+            "text": f"# Boss Hosting Desktop v{self.app_version}\n{text}",
             "count": count,
             "sanitized": True,
         }
@@ -4229,7 +4231,7 @@ class SidecarServer:
         self.log(
             "info",
             "platform",
-            f"platform_login username={user_info.get('username', '')} role={user_info.get('role', '')} cloud_ai={result.get('cloud_ai_ready')}",
+            f"platform_login role={user_info.get('role', '')} cloud_ai={result.get('cloud_ai_ready')}",
         )
         if result.get("authenticated"):
             flushed = self._flush_platform_retry_queue_safe(

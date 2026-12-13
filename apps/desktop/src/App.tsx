@@ -307,6 +307,21 @@ export function App(): React.JSX.Element {
         }
       }
 
+      // The host starts Python asynchronously. Its named pipe may still be
+      // authenticating when the webview mounts on a cold launch.
+      if (infoRes.status === 'fulfilled' && !infoRes.value.sidecar_connected) {
+        const deadline = Date.now() + 30000;
+        while (active && Date.now() < deadline) {
+          await new Promise((resolve) => window.setTimeout(resolve, 250));
+          if (!active) return;
+          const host = await ipc.getHostInfo().catch(() => null);
+          if (host?.sidecar_connected) {
+            setHostInfo(host);
+            break;
+          }
+        }
+      }
+      if (!active) return;
       const [
         cfgRes,
         jobsRes,
@@ -348,10 +363,9 @@ export function App(): React.JSX.Element {
         let resolvedPlat = platRes.value;
         const lp = resolvedPlat.login_prefs;
         const shouldTryAutoLogin = Boolean(
-          !resolvedPlat.authenticated &&
-            !resolvedPlat.offline_mode &&
+          !resolvedPlat.offline_mode &&
             lp?.auto_login &&
-            lp?.has_saved_password &&
+            (resolvedPlat.authenticated || lp?.has_saved_password) &&
             !lp?.auto_login_paused,
         );
 
@@ -360,15 +374,16 @@ export function App(): React.JSX.Element {
           try {
             const autoRes = await ipc.platformAutoLogin();
             if (!active) return;
+            resolvedPlat = autoRes;
             if (autoRes.auto_logged_in && autoRes.authenticated) {
-              resolvedPlat = autoRes;
               const autoGuest = Boolean(autoRes.is_guest || autoRes.user?.role === 'guest');
               if (!autoGuest && (autoRes.login_prefs?.auto_launch_boss ?? true)) {
                 void ensureBossLaunchedAfterLogin();
               }
             }
           } catch {
-            // Silent auto-login failed -> fall through cleanly to centered login window.
+            // A rejected/expired token must not unlock the workspace.
+            resolvedPlat = { ...resolvedPlat, authenticated: false, user: null };
           } finally {
             if (active) setAutoLoggingIn(false);
           }
@@ -908,16 +923,16 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
-  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.9';
+  const appVersion = hostInfo?.app_version ?? '0.0.1-beta.10';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
-  if (autoLoggingIn) {
+  if (autoLoggingIn || !platformHydrated) {
     return (
       <div className="shell-root shell-root--auth">
         <div className="auth-splash" role="status" aria-live="polite">
           <div className="auth-splash__spinner" />
-          <div className="auth-splash__title">正在安全自动登录...</div>
+          <div className="auth-splash__title">{autoLoggingIn ? '正在安全自动登录...' : '正在读取登录设置...'}</div>
           <div className="auth-splash__sub">正在校验 DPAPI 加密凭据并同步云端引擎</div>
         </div>
       </div>

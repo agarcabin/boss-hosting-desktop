@@ -4,6 +4,7 @@ real-time cloud mapping hot-swap, and virtual display install + switchability ve
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 import json
 from pathlib import Path
 import sys
@@ -255,6 +256,32 @@ class LoginPrefsAndDpapiAutoLoginTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
+
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI required")
+    def test_windows_dpapi_round_trip_preserves_password_whitespace(self):
+        import uuid
+        session = Path(self.temp.name) / "credentials.dpapi"
+        password = f" {uuid.uuid4().hex} "
+        store = secrets_dpapi.SecretsStore(session)
+        store.update({"platform_saved_password": password})
+        self.assertNotIn(password.encode(), session.read_bytes())
+        self.assertEqual(secrets_dpapi.SecretsStore(session).get("platform_saved_password"), password)
+
+    def test_manual_login_after_restart_honors_remembered_credentials(self):
+        session = Path(self.temp.name) / "session.dpapi"
+        cipher = _MemoryXorCipher()
+        first = pc.PlatformClient(self.base_url, session_path=session, cipher=cipher)
+        first.login("recruiter_a", "SecretPass123!", remember_password=True, auto_login=False)
+        second = pc.PlatformClient(session_path=session, cipher=cipher)
+        self.assertFalse(second.is_authenticated)
+        self.assertFalse(second.auto_login()["auto_logged_in"])
+        with self.assertRaises(ValueError):
+            second.login("recruiter_a", "", base_url="https://example.invalid", use_saved_password=True)
+        self.assertTrue(second.login("recruiter_a", "", use_saved_password=True)["authenticated"])
+        second.update_login_prefs(remember_password=False)
+        third = pc.PlatformClient(session_path=session, cipher=cipher)
+        self.assertFalse(third.login_prefs()["has_saved_password"])
+        self.assertFalse(third.is_authenticated)
 
     def test_dpapi_remember_password_auto_login_and_logout_pause(self) -> None:
         session_file = Path(self.temp.name) / "platform_session.dpapi"
