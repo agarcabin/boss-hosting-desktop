@@ -4,6 +4,7 @@ real-time cloud mapping hot-swap, and virtual display install + switchability ve
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import contextlib
 import os
 import json
 from pathlib import Path
@@ -244,6 +245,16 @@ def _rpc_call(client_conn, method: str, params: dict | None = None, req_id: int 
         notifications.append(msg)
 
 
+def _shutdown_http_server(httpd: ThreadingHTTPServer, timeout_s: float = 5.0) -> None:
+    """Bound the test-server shutdown so a stuck handler can never hang the whole suite."""
+    worker = threading.Thread(target=httpd.shutdown, daemon=True)
+    worker.start()
+    worker.join(timeout_s)
+    if worker.is_alive():
+        with contextlib.suppress(Exception):
+            httpd.server_close()
+
+
 class LoginPrefsAndDpapiAutoLoginTests(unittest.TestCase):
     def setUp(self) -> None:
         _StubPlatformHandler.state = {"login_calls": 0, "mappings": {}}
@@ -255,7 +266,7 @@ class LoginPrefsAndDpapiAutoLoginTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.addCleanup(self.httpd.server_close)
-        self.addCleanup(self.httpd.shutdown)
+        self.addCleanup(_shutdown_http_server, self.httpd)
 
     @unittest.skipUnless(os.name == "nt", "Windows DPAPI required")
     def test_windows_dpapi_round_trip_preserves_password_whitespace(self):
@@ -440,7 +451,7 @@ class LiveMappingHotSwapAndVddSelfCheckTests(unittest.TestCase):
         )
         self.addCleanup(self.temp.cleanup)
         self.addCleanup(self.httpd.server_close)
-        self.addCleanup(self.httpd.shutdown)
+        self.addCleanup(_shutdown_http_server, self.httpd)
 
     def test_vdd_install_and_mandatory_switch_verification_in_self_check(self) -> None:
         primary_mon = {
