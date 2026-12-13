@@ -7735,6 +7735,54 @@ def _chat_rows_same_visual_row(left: dict[str, Any], right: dict[str, Any]) -> b
     return abs(int(lb.get("y") or 0) - int(rb.get("y") or 0)) < max(6, min(lh, rh) // 2)
 
 
+def _collect_chat_header_row_labels(
+    positioned: list[tuple[dict[str, int], str]],
+    other_labels: list[tuple[dict[str, int], str]],
+    clock: dict[str, int],
+    stamp: str,
+) -> list[tuple[dict[str, int], str]]:
+    """Collect the labels that share one conversation row's header line.
+
+    Current BOSS Electron builds render the masked candidate name and the
+    applied job title as **leaf Groups** (``ControlType=50026`` with no child),
+    while the timestamp and the unread badge number stay ``Text`` nodes. The
+    unread badge / avatar containers are Groups that own children, so they are
+    already absent from ``other_labels``. Labels are ordered by x; the left-most
+    non-badge label is the candidate and every following label is a title
+    candidate.
+    """
+    labels: list[tuple[dict[str, int], str]] = []
+    clock_center = clock["y"] + clock["height"] / 2
+    tolerance = max(10.0, clock["height"] / 2)
+    for bounds, raw in [*positioned, *other_labels]:
+        clean = " ".join(str(raw or "").split()).strip()
+        if not clean or clean == stamp:
+            continue
+        if bounds["width"] <= 0 or bounds["height"] <= 0:
+            continue
+        if bounds["x"] >= clock["x"]:
+            continue
+        if abs((bounds["y"] + bounds["height"] / 2) - clock_center) > tolerance:
+            continue
+        if _CHAT_UNREAD_NUM_RE.fullmatch(clean) or _CHAT_CONTACT_DATE_RE.fullmatch(clean):
+            continue
+        if clean in _CHAT_FILTER_TABS or clean in _CHAT_DELIVERY_META or clean in _CHAT_HEADER_CHROME:
+            continue
+        if _looks_like_chat_message_snippet(clean):
+            continue
+        labels.append((bounds, clean))
+    labels.sort(key=lambda pair: (pair[0]["x"], pair[0]["y"]))
+    deduped: list[tuple[dict[str, int], str]] = []
+    for bounds, label in labels:
+        if any(
+            prev_label == label and abs(prev_bounds["x"] - bounds["x"]) <= 4
+            for prev_bounds, prev_label in deduped
+        ):
+            continue
+        deduped.append((bounds, label))
+    return deduped
+
+
 def _finalize_chat_conversation_identities(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Merge duplicate scans and disambiguate same-screen rows that share a composite key.
 
@@ -7871,6 +7919,7 @@ def extract_chat_conversations(
                 texts = [own]
         # Prefer the visual header when RawView visits the preview before the name/job.
         clocks = [(b, t) for b, t in positioned if b["height"] and _CHAT_CONTACT_DATE_RE.fullmatch(t)]
+        structured_header: list[tuple[dict[str, int], str]] = []
         if len(clocks) == 1:
             clock, stamp = clocks[0]
             header = sorted(
@@ -7879,7 +7928,29 @@ def extract_chat_conversations(
                 and abs((b["y"] + b["height"] / 2) - (clock["y"] + clock["height"] / 2)) <= clock["height"] / 2
             )
             header_texts = [positioned[i][1] for _, i in header]
-            if len(header_texts) == 2 or (
+            lower = [
+                (b, t) for b, t in positioned
+                if b["height"] and b["y"] >= clock["y"] + clock["height"] and t != stamp
+            ]
+            lower.sort(key=lambda pair: (pair[0]["y"], pair[0]["x"]))
+            structured_header = _collect_chat_header_row_labels(positioned, other_labels, clock, stamp)
+            if len(structured_header) >= 2:
+                # Current BOSS builds expose the masked candidate name and the
+                # applied job title as leaf Groups on the timestamp line. Rebuild
+                # an ordered text view the parser understands, then take the
+                # title from the header labels explicitly below.
+                unread_hint = next(
+                    (t for _b, t in positioned if _CHAT_UNREAD_NUM_RE.fullmatch(t)),
+                    "",
+                )
+                header_name = structured_header[0][1]
+                lower_texts = [t for _b, t in lower]
+                texts = [
+                    *([unread_hint] if unread_hint else []),
+                    stamp, header_name, *lower_texts,
+                ]
+                text_source = "positioned_header"
+            elif len(header_texts) == 2 or (
                 len(header_texts) == 3 and _CHAT_UNREAD_NUM_RE.fullmatch(header_texts[0])
             ):
                 used = {i for _, i in header}
@@ -7893,11 +7964,6 @@ def extract_chat_conversations(
             elif len(header_texts) == 1:
                 # Some clients coalesce the two header labels, and enumerate
                 # the lower line first. Bounds establish which text is the header.
-                lower = [
-                    (b, t) for b, t in positioned
-                    if b["height"] and b["y"] >= clock["y"] + clock["height"] and t != stamp
-                ]
-                lower.sort(key=lambda pair: (pair[0]["y"], pair[0]["x"]))
                 lower_texts = [t for _b, t in lower]
                 name_bounds = positioned[header[0][1]][0]
                 chip_titles = {
@@ -7915,43 +7981,86 @@ def extract_chat_conversations(
             continue
         title_conflict = False
         parsed_title_source = str(parsed["chat_diagnostics"].get("title_source") or "none")
-        if semantic_titles:
-            # Explicit DOM/class labels win over the second-line heuristic. A
-            # single label is authoritative; conflicting labels must not be
-            # guessed, but they are a title problem, never an identity problem.
-            if parsed["job_title"] and parsed_title_source in ("row_header", "combined_header", "known_job_title"):
-                semantic_titles.add(parsed["job_title"])
-            semantic_titles.discard("")
-            if len(semantic_titles) == 1:
-                parsed["job_title"] = next(iter(semantic_titles))
-                text_source = "row_job_label"
-                parsed["chat_diagnostics"]["title_source"] = "row_job_label"
+        if len(structured_header) >= 2:
+            # Name = left-most non-badge header label; every following label is
+            # a title candidate. Known published titles disambiguate first, then
+            # a single positional candidate is authoritative. Two or more
+            # candidates without a known-title match stay a real conflict so the
+            # row is handed off instead of silently mapping the wrong job.
+            header_name = structured_header[0][1]
+            title_candidates: list[str] = []
+            for _bounds, label in structured_header[1:]:
+                if label == header_name or label in title_candidates:
+                    continue
+                title_candidates.append(label)
+            known_candidates = [t for t in title_candidates if _chat_title_matches_known(t, known_titles)]
+            if len(known_candidates) == 1:
+                parsed["job_title"] = known_candidates[0]
+                title_source = "known_job_title"
+            elif len(known_candidates) > 1:
+                parsed["job_title"] = ""
+                title_source = "row_header_group_conflict"
+                title_conflict = True
+            elif len(title_candidates) == 1:
+                parsed["job_title"] = title_candidates[0]
+                title_source = "row_header_group"
+            elif title_candidates:
+                parsed["job_title"] = ""
+                title_source = "row_header_group_conflict"
+                title_conflict = True
             else:
                 parsed["job_title"] = ""
-                title_conflict = True
-                text_source = "row_job_label"
-                parsed["chat_diagnostics"]["title_source"] = "row_job_label_conflict"
-        elif not parsed["job_title"] and lower_texts:
-            # Geometry fallback: the second visible line is the applied job
-            # title when it is known/title-like; otherwise keep it as preview.
-            recovered = next(
-                (t for t in lower_texts if _chat_title_matches_known(t, known_titles)),
-                "",
-            )
-            if not recovered:
-                non_preview = [
-                    t for t in lower_texts
-                    if not _looks_like_chat_message_snippet(t)
-                    and not _CHAT_CONTACT_DATE_RE.fullmatch(t)
-                    and t not in _CHAT_DELIVERY_META
-                ]
-                if len(non_preview) == 1 and _looks_like_chat_job_title(non_preview[0]):
-                    recovered = non_preview[0]
-            if recovered:
-                parsed["job_title"] = recovered
-                remaining = [t for t in lower_texts if t != recovered]
-                parsed["preview"] = " ".join(remaining).strip() or parsed["preview"]
-                parsed["chat_diagnostics"]["title_source"] = "positioned_second_line"
+                title_source = "none"
+            parsed["candidate_name"] = header_name
+            parsed["preview"] = " ".join(lower_texts).strip()
+            parsed["chat_diagnostics"]["layout"] = "structured_header"
+            parsed["chat_diagnostics"]["title_source"] = title_source
+            parsed["chat_diagnostics"]["title_candidates"] = title_candidates
+            text_source = "positioned_header"
+        else:
+            semantic_titles = {
+                label for label in semantic_titles
+                if label and label != parsed["candidate_name"]
+                and not _CHAT_UNREAD_NUM_RE.fullmatch(label)
+                and not _CHAT_CONTACT_DATE_RE.fullmatch(label)
+            }
+            if semantic_titles:
+                # Explicit DOM/class labels win over the second-line heuristic. A
+                # single label is authoritative; conflicting labels must not be
+                # guessed, but they are a title problem, never an identity problem.
+                if parsed["job_title"] and parsed_title_source in ("row_header", "combined_header", "known_job_title"):
+                    semantic_titles.add(parsed["job_title"])
+                semantic_titles.discard("")
+                if len(semantic_titles) == 1:
+                    parsed["job_title"] = next(iter(semantic_titles))
+                    text_source = "row_job_label"
+                    parsed["chat_diagnostics"]["title_source"] = "row_job_label"
+                else:
+                    parsed["job_title"] = ""
+                    title_conflict = True
+                    text_source = "row_job_label"
+                    parsed["chat_diagnostics"]["title_source"] = "row_job_label_conflict"
+            elif not parsed["job_title"] and lower_texts:
+                # Geometry fallback: the second visible line is the applied job
+                # title when it is known/title-like; otherwise keep it as preview.
+                recovered = next(
+                    (t for t in lower_texts if _chat_title_matches_known(t, known_titles)),
+                    "",
+                )
+                if not recovered:
+                    non_preview = [
+                        t for t in lower_texts
+                        if not _looks_like_chat_message_snippet(t)
+                        and not _CHAT_CONTACT_DATE_RE.fullmatch(t)
+                        and t not in _CHAT_DELIVERY_META
+                    ]
+                    if len(non_preview) == 1 and _looks_like_chat_job_title(non_preview[0]):
+                        recovered = non_preview[0]
+                if recovered:
+                    parsed["job_title"] = recovered
+                    remaining = [t for t in lower_texts if t != recovered]
+                    parsed["preview"] = " ".join(remaining).strip() or parsed["preview"]
+                    parsed["chat_diagnostics"]["title_source"] = "positioned_second_line"
         if has_unread_class and not parsed["is_unread"]:
             parsed["is_unread"] = True
             parsed["unread_count"] = max(1, int(parsed["unread_count"] or 0))
