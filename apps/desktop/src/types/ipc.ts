@@ -12,6 +12,7 @@ export type AlertSeverity = 'info' | 'warning' | 'error' | 'critical';
 
 export type AnomalyCode =
   | 'human_verification_required'
+  | 'boss_app_error'
   | 'login_expired'
   | 'rate_limited'
   | 'window_lost'

@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **当前代码版本**：`v0.0.1-beta.12`（`beta` 测试版通道，`main` 正式版为 `v0.0.1`，纪元 `epoch: 2`）
+- **当前代码版本**：`v0.0.1-beta.13`（`beta` 测试版通道，`main` 正式版为 `v0.0.1`，纪元 `epoch: 2`）
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **更新日期**：`2026-12-14`
 
@@ -19,7 +19,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.12）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.13）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -35,7 +35,7 @@ boss-hosting-desktop/
 │       │   │   ├── ReplyTab.tsx            # 「回复」主标签（顶部自动回复控制中心、「强制从当前对话框开始回复」+预览、独立监听启停、实时[auto_reply]日志流）
 │       │   │   ├── JobsTab.tsx             # 云端岗位词库同步、本地离线岗位开关配置（内嵌于招呼设置）
 │       │   │   ├── SettingsTab.tsx         # 云端 RAG/AI 状态、Parsec VDD 虚拟副屏、离线补传队列、Beta 更新开关与错误上报
-│       │   │   ├── AnomalyAlertBanner.tsx  # 置顶异常/人机验证冻结告警条（召回主屏/复查恢复/一键上报）
+│       │   │   ├── AnomalyAlertBanner.tsx  # 置顶异常/人机验证/BOSS 自身错误冻结告警条（召回主屏/复查恢复/一键上报）
 │       │   │   ├── ErrorBoundary.tsx       # React 渲染崩溃兜底与自动上报
 │       │   │   ├── ErrorReportModal.tsx    # 手动提交错误报告弹窗
 │       │   │   ├── EdgeStrip.tsx           # 10px 超窄贴边状态条
@@ -61,9 +61,9 @@ boss-hosting-desktop/
 │       │   ├── beta6_codex_15_findings.test.ts # 0.0.1-beta.6 告警清除防误抹、强制起步岗位对齐与退出超时前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.12）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.12）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.12）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.13）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.13）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.13）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -74,7 +74,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.0.1-beta.12、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.0.1-beta.13、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -83,11 +83,11 @@ boss-hosting-desktop/
 │   ├── resume_image.py                 # 本机 OCR PNG 与复核截图 WebP 内存编码
 │   ├── updater.py                      # 双通道自动更新、防 v0.1.0 回退、SHA-256 校验与便携版热替换脚本
 │   ├── error_reporter.py               # 严格脱敏错误上报器与持久化离线重试队列
-│   ├── adapters/boss_electron.py       # BOSS Electron Win32 UIA3 自动化（多 DPI 副屏安全裁剪、Text+Group 会话行头岗位标题解析、消息未读会话扫描与零抢焦点发信）
+│   ├── adapters/boss_electron.py       # BOSS Electron Win32 UIA3 自动化（多 DPI 副屏安全裁剪、会话行岗位标题解析、BOSS 自身错误弹窗只读识别、会话切换校验与幂等唤醒）
 │   ├── virtual_display.py              # Parsec VDD 虚拟副屏自动安装、启用与检测
 │   ├── electron_greeting_loop.py       # 推荐牛人自动筛选与打招呼主循环（支持当前简历强制起步、防卡同一候选人与自动回复穿插）
 │   ├── electron_auto_reply.py          # 原生 BOSS Electron 自动回复控制器（独立高频轮询 + 打招呼联动穿插 + 当前对话框强制回复）
-│   ├── anomaly_monitor.py              # 页面异常、人机验证、登录失效、黑屏监控与强制冻结
+│   ├── anomaly_monitor.py              # 页面异常、人机验证、登录失效、BOSS 自身错误弹窗、黑屏监控与强制冻结
 │   ├── llm_client.py                   # AI 复盘客户端、PII 脱敏、数据围栏与 401/402/403 熔断
 │   ├── config_provider.py              # 非敏感配置（含 check_beta_updates）与 DPAPI 凭据隔离
 │   ├── secrets_dpapi.py                # Windows DPAPI 加密存储与掩码工具
@@ -109,7 +109,7 @@ boss-hosting-desktop/
 ## 二、截至 v0.0.1 已完成能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。Beta 应用与内核统一为 `0.0.1-beta.12`，Windows 清单为 `0.0.1.12`，设置页显示完整版本与通道。
+- **同通道版本同步**。Beta 应用与内核统一为 `0.0.1-beta.13`，Windows 清单为 `0.0.1.13`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.0.1-x64.exe`、`BossHostingDesktop-0.0.1-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -139,6 +139,8 @@ boss-hosting-desktop/
 - **自动回复会话身份与岗位标题诊断**。会话行身份按「原生 row id / 会话 href → 组合键（脱敏姓名 + 职位标题 + 时间 + 末条消息预览 + 行位置槽）」分级识别；同一屏两个同名「陈**」按位置槽得到唯一会话 ID，同一行重复抓取则稳定合并。`timestamp_first + positioned_header` 布局下从行头第二行恢复职位标题（已知发布标题优先），诊断行记录 `identity_source` / `identity_conflict_source` / `title_source` / `title_state`。职位标题、会话身份或唯一映射无法确认时维持人工处理，绝不静默回退默认岗位。
 - **虚拟副屏（Parsec VDD）只检不切 + 托盘主副屏切换 + 退出安全收尾**：安装虚拟副屏与一键自检仅检测驱动与副屏就绪状态，绝不自动将 BOSS 或桌面端拉往副屏；系统托盘右键菜单提供「切到主屏」「切到副屏」即时切换（单屏给出友好提示）；应用退出时严格按顺序先将 BOSS 与本应用切回主屏可见工作区、再仅关闭虚拟副屏（不影响真实物理副屏）、最后优雅终止 Sidecar；
 - **人机验证零绕过冻结告警**：检测到安全验证/验证码时立即冻结，提供一键召回主屏与人工完成后复查恢复机制。
+- **BOSS 自身错误弹窗环境异常冻结**：只读扫描 BOSS 进程窗口（`#32770` / 标题 `Error` / 文本含 `A JavaScript error occurred`、`Uncaught Exception`），命中即按 critical 冻结全部自动化、Windows 通知 + 侧边栏红色横幅，日志记录脱敏后的窗口标题/文本摘要，不再无限重试 `conversation_switch`；人工关闭弹窗或重启 BOSS 后可点「已处理，继续托管」经现有 anomaly acknowledge/复查恢复链路继续。
+- **会话切换加固与幂等唤醒**：点击会话行后必须命中目标 header 姓名；header 岗位标题缺失/`header_label` 截断时用行身份 + 已知标题交叉校验，仅在同名行岗位唯一且已知标题确认时放行，否则保持拦截并记录 `same_name_job_title_count` 等诊断。`system.wake_boss` 检测到已存在 `boss-zhipin.exe` 主进程时只恢复/置前现有窗口，不再启动第二个实例。
 - **电子简历结构化上报**：招呼循环以 UIA、卡片、WinRT OCR、同事沟通结果和规则分数生成 `resume_profile_json`。候选人决策与 OCR 文本通过 `POST /api/v1/telemetry/candidates/batch` 一起提交。列表阶段结束或画面不可用时使用已有字段，缺失文本与经历保留空值。
 
 ---
@@ -159,6 +161,14 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1-beta.13`（2026-12-14，修复自动回复会话切换）
+
+- **会话切换**。beta.12 实测会话行岗位解析正常，UIA 点击后右侧仍停留在上一会话，手动点击可打开。每次点击都按目标会话身份重新查找 UIA 行，优先使用姓名 Group 的屏幕中心，后备使用会话行中心。确认点击位置属于前台 BOSS 窗口后发送鼠标事件。右侧须打开并匹配姓名、岗位和可用会话身份。切换失败最多重试一次，记录遮罩姓名和点击坐标。beta.12 的岗位标题解析、岗位映射及发送前校验继续使用。
+- **窗口互斥**。侧栏消息切换和回复持有 Sidecar 的共享锁。招呼导航取得同一把锁后复查运行状态，再返回推荐页。暂停或停止会中断会话切换。
+- **客户端异常**。只读检查 BOSS 原生错误弹窗，命中后冻结自动化并发出通知。关闭错误框或重启 BOSS 后可人工复查恢复。错误报告使用固定诊断标签。
+- **唤醒**。已有 `boss-zhipin.exe` 时只尝试恢复现有窗口，确认无主进程才启动。并发唤醒经共享锁串行。
+- **回归**。合成测试覆盖物理点击坐标、重新定位、旧 header、岗位缺失、选中行错配、暂停、招呼导航互斥、错误弹窗冻结及重复启动。版本统一为 `0.0.1-beta.13`，Windows 清单为 `0.0.1.13`。BOSS 指标抓取排在 beta.14。
 
 ### `v0.0.1-beta.12`（2026-12-14，自动回复会话行头 Group 岗位标题）
 

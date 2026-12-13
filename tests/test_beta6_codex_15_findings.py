@@ -453,6 +453,8 @@ class TestBeta6Codex15Findings(unittest.TestCase):
             "is_selected": False,
             "element": dead_click_row_b,
         }
+        adapter.scan_chat_conversations = lambda **_kw: [item_b]
+        adapter.backend.click_screen_point = lambda _hwnd, _x, _y: True
         open_res = adapter.open_chat_conversation(item_b, timeout_s=0.6, poll_interval_s=0.2)
         self.assertFalse(open_res["ok"], f"Stuck switch to B must NEVER return A with ok=True: {open_res}")
         self.assertEqual(open_res["reason"], "conversation_switch_timeout")
@@ -505,7 +507,7 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                 active_job="装配检验员",
             )
             # Mark row_a unread for standalone polling
-            conv_id = be._make_chat_conversation_id("王先生", "装配检验员")
+            conv_id = adapter.scan_chat_conversations()[0]["conversation_id"]
             adapter.ensure_chat_page = lambda **_kw: {"ok": True, "navigated": False, "previous_module": "chat", "active_module": "chat"}  # type: ignore[assignment]
             adapter.read_unread_chat_badge = lambda **_kw: 1  # type: ignore[assignment]
             adapter.scan_chat_conversations = lambda **_kw: [  # type: ignore[assignment]
@@ -1157,7 +1159,7 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                 append_bubble_on_send=False,
                 clear_draft_on_send=True,
             )
-            conv_id = be._make_chat_conversation_id("孙先生", "装配检验员")
+            conv_id = adapter_no_bubble.scan_chat_conversations()[0]["conversation_id"]
             adapter_no_bubble.ensure_chat_page = lambda **_kw: {"ok": True, "navigated": False, "previous_module": "chat", "active_module": "chat"}  # type: ignore[assignment]
             adapter_no_bubble.read_unread_chat_badge = lambda **_kw: 0  # type: ignore[assignment]
 
@@ -1214,7 +1216,8 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                 append_bubble_on_send=True,
                 clear_draft_on_send=True,
             )
-            conv_qian = be._make_chat_conversation_id("钱女士", "装配检验员")
+            conv_qian = adapter_ok.scan_chat_conversations()[0]["conversation_id"]
+            adapter_ok.backend.click_screen_point = lambda _hwnd, _x, _y: True
             unread_flag = {"unread": True}
 
             def _scan_convs(**_kw):

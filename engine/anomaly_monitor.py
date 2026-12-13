@@ -40,6 +40,7 @@ class AnomalyCode(str, Enum):
     """Structured anomaly codes monitored in real time during BOSS hosting."""
 
     HUMAN_VERIFICATION_REQUIRED = "human_verification_required"
+    BOSS_APP_ERROR = "boss_app_error"
     LOGIN_EXPIRED = "login_expired"
     RATE_LIMITED = "rate_limited"
     WINDOW_LOST = "window_lost"
@@ -58,6 +59,13 @@ _ANOMALY_META: dict[AnomalyCode, dict[str, Any]] = {
     AnomalyCode.LOGIN_EXPIRED: {
         "severity": "critical",
         "title": "BOSS 登录态已失效，已自动暂停托管",
+        "requires_manual_resume": True,
+        "play_sound": True,
+        "send_toast": True,
+    },
+    AnomalyCode.BOSS_APP_ERROR: {
+        "severity": "critical",
+        "title": "检测到 BOSS 客户端自身错误弹窗，已自动暂停托管",
         "requires_manual_resume": True,
         "play_sound": True,
         "send_toast": True,
@@ -149,6 +157,7 @@ class BossSignalSnapshot:
     webview_texts: list[str] = field(default_factory=list)
     platform_notice_texts: list[str] = field(default_factory=list)
     popup_windows: list[dict[str, Any]] = field(default_factory=list)
+    boss_app_error: dict[str, Any] | None = None
     screenshot_result: dict[str, Any] | None = None
     selector_check_ok: bool | None = None
     selector_mismatch_detail: str = ""
@@ -245,6 +254,20 @@ def build_alert(
     )
 
 
+def _build_boss_app_error_alert(
+    signature: dict[str, Any], *, secondary: bool, detected_at: str | None,
+) -> AnomalyAlert:
+    signal = signature.get("matched_signal")
+    return build_alert(
+        AnomalyCode.BOSS_APP_ERROR,
+        "BOSS 客户端错误弹窗阻塞操作。请手动关闭弹窗或重启 BOSS，再点击「已处理，继续托管」。",
+        boss_on_secondary_display=secondary,
+        source="boss_error_window",
+        matched_signal="javascript_error" if signal == "javascript_error" else "native_error_dialog",
+        detected_at=detected_at,
+    )
+
+
 def detect_anomaly_from_snapshot(
     snapshot: BossSignalSnapshot,
     *,
@@ -279,6 +302,13 @@ def detect_anomaly_from_snapshot(
                     matched_signal=m.group(0),
                     detected_at=detected_at,
                 )
+
+    signature = snapshot.boss_app_error or next(
+        (match for popup in snapshot.popup_windows if (match := be.classify_boss_error_window(popup)) is not None),
+        None,
+    )
+    if signature is not None:
+        return _build_boss_app_error_alert(signature, secondary=secondary, detected_at=detected_at)
 
     for url in snapshot.document_urls:
         m = HUMAN_VERIFICATION_URL_RE.search(str(url or ""))
@@ -567,6 +597,23 @@ class BossElectronSignalCollector:
                                 platform_notice_texts.extend(self._sample_platform_notices(pd.element, walker))
                 except Exception:
                     pass
+                # Native Win32 dialogs (#32770) expose their message via child
+                # Static controls, not UIA Documents. Read them read-only so BOSS's
+                # own "A JavaScript error occurred in the main process" dialog is
+                # classified as an environment anomaly.
+                read_texts_fn = getattr(backend, "read_window_texts", None)
+                if callable(read_texts_fn) and (
+                    w.class_name == be.BOSS_ERROR_DIALOG_CLASS
+                    or be.BOSS_APP_ERROR_TITLE_RE.match(str(w.title or "").strip())
+                    or be.BOSS_APP_ERROR_TEXT_RE.search(str(w.title or ""))
+                ):
+                    try:
+                        for raw_txt in read_texts_fn(w.hwnd) or []:
+                            clean_txt = " ".join(str(raw_txt or "").split()).strip()
+                            if clean_txt and clean_txt not in popup_texts:
+                                popup_texts.append(clean_txt)
+                    except Exception:
+                        pass
                 popup_windows.append(
                     {
                         "hwnd": w.hwnd,
@@ -579,6 +626,12 @@ class BossElectronSignalCollector:
                         "is_rate_notice": w.class_name == "#32770" or bool(RATE_LIMITED_TEXT_RE.match(w.title.strip())),
                     }
                 )
+
+        app_error = None
+        if not win_dict:
+            scan_error = getattr(self.boss, "detect_boss_app_error_window", None)
+            if callable(scan_error):
+                app_error = scan_error()
 
         screenshot_result: dict[str, Any] | None = None
         if check_screenshot and boss_state == "workbench_ready" and isinstance(win_dict, dict) and win_dict.get("hwnd"):
@@ -612,6 +665,7 @@ class BossElectronSignalCollector:
             webview_texts=webview_texts,
             platform_notice_texts=platform_notice_texts,
             popup_windows=popup_windows,
+            boss_app_error=app_error,
             screenshot_result=screenshot_result,
             selector_check_ok=selector_check_ok,
             selector_mismatch_detail=selector_mismatch_detail,
@@ -958,6 +1012,19 @@ class AnomalyMonitor:
             source="selector",
             matched_signal="selector_mismatch",
             detected_at=now_iso,
+        )
+        return self._apply_detected_alert(alert, self._resolve_run_id(run_id))
+
+    def report_boss_app_error(
+        self,
+        signature: dict[str, Any],
+        *,
+        boss_on_secondary_display: bool = False,
+        run_id: str | None = None,
+    ) -> InspectionResult:
+        """Directly latch a BOSS crash/error dialog (e.g. adapter scan during a click) into the alert pipeline."""
+        alert = _build_boss_app_error_alert(
+            signature, secondary=boss_on_secondary_display, detected_at=_utc_iso(self._clock()),
         )
         return self._apply_detected_alert(alert, self._resolve_run_id(run_id))
 

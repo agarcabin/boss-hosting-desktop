@@ -2610,62 +2610,65 @@ class ElectronGreetingLoop:
         force_job_sync: bool = False,
     ) -> dict[str, Any]:
         """Ensure BOSS is on「推荐」page and switched to the mapped BOSS job before scanning cards."""
-        layers = getattr(self.boss, "bound_layers", None)
-        active_module = self._infer_active_module(state_info)
-        has_rec_frame = bool(layers is not None and layers.recommend_frame is not None)
-        needs_nav = (active_module != "recommend") or (layers is not None and not has_rec_frame)
+        # Reply rounds use this same lock through their final identity check and send.
+        with self._ui_lock:
+            self._pre_action_gate()
+            layers = getattr(self.boss, "bound_layers", None)
+            active_module = self._infer_active_module(state_info)
+            has_rec_frame = bool(layers is not None and layers.recommend_frame is not None)
+            needs_nav = (active_module != "recommend") or (layers is not None and not has_rec_frame)
 
-        nav_result: dict[str, Any] = {
-            "ok": True,
-            "navigated": False,
-            "active_module": active_module,
-        }
-        if needs_nav and callable(getattr(self.boss, "ensure_recommend_page", None)):
-            self._emit_log(
-                "info",
-                f"navigating_to_recommend_page from_module={active_module} has_recommend_frame={has_rec_frame}",
-            )
-            nav_result = self.boss.ensure_recommend_page(
-                timeout_s=float(self.config.recommend_ready_timeout_s),
-                poll_interval_s=max(0.1, min(0.4, float(self.config.poll_interval_s))),
-                wait_for_cards=True,
-                cards_wait_timeout_s=min(4.5, float(self.config.recommend_ready_timeout_s)),
-            )
-            self._emit_log(
-                "info" if nav_result.get("ok") else "warning",
-                (
-                    f"recommend_page_ready ok={nav_result.get('ok')} navigated={nav_result.get('navigated')} "
-                    f"module={nav_result.get('active_module')} header_found={nav_result.get('header_found')} "
-                    f"cards={nav_result.get('cards_count')} elapsed={nav_result.get('elapsed_s')}s "
-                    f"reason={nav_result.get('reason')}"
-                ),
-            )
+            nav_result: dict[str, Any] = {
+                "ok": True,
+                "navigated": False,
+                "active_module": active_module,
+            }
+            if needs_nav and callable(getattr(self.boss, "ensure_recommend_page", None)):
+                self._emit_log(
+                    "info",
+                    f"navigating_to_recommend_page from_module={active_module} has_recommend_frame={has_rec_frame}",
+                )
+                nav_result = self.boss.ensure_recommend_page(
+                    timeout_s=float(self.config.recommend_ready_timeout_s),
+                    poll_interval_s=max(0.1, min(0.4, float(self.config.poll_interval_s))),
+                    wait_for_cards=True,
+                    cards_wait_timeout_s=min(4.5, float(self.config.recommend_ready_timeout_s)),
+                )
+                self._emit_log(
+                    "info" if nav_result.get("ok") else "warning",
+                    (
+                        f"recommend_page_ready ok={nav_result.get('ok')} navigated={nav_result.get('navigated')} "
+                        f"module={nav_result.get('active_module')} header_found={nav_result.get('header_found')} "
+                        f"cards={nav_result.get('cards_count')} elapsed={nav_result.get('elapsed_s')}s "
+                        f"reason={nav_result.get('reason')}"
+                    ),
+                )
 
-        with self._config_lock:
-            target_boss_job = self.boss_job_title
-        if (
-            target_boss_job
-            and (force_job_sync or not self._recommend_job_synced)
-            and callable(getattr(self.boss, "select_recommend_job", None))
-        ):
-            sw_res = self.boss.select_recommend_job(
-                target_boss_job,
-                wait_cards_timeout_s=min(6.0, float(self.config.recommend_ready_timeout_s)),
-                poll_interval_s=max(0.1, min(0.4, float(self.config.poll_interval_s))),
-            )
-            if sw_res.get("ok"):
-                self._recommend_job_synced = True
-            self._emit_log(
-                "info" if sw_res.get("ok") else "warning",
-                (
-                    f"recommend_job_sync ok={sw_res.get('ok')} switched={sw_res.get('switched')} "
-                    f"already={sw_res.get('already_selected')} target={target_boss_job!r} "
-                    f"current={sw_res.get('current_job_title')!r} cards={sw_res.get('cards_count')} "
-                    f"reason={sw_res.get('reason')}"
-                ),
-            )
-            nav_result["job_switch"] = sw_res
-        return nav_result
+            with self._config_lock:
+                target_boss_job = self.boss_job_title
+            if (
+                target_boss_job
+                and (force_job_sync or not self._recommend_job_synced)
+                and callable(getattr(self.boss, "select_recommend_job", None))
+            ):
+                sw_res = self.boss.select_recommend_job(
+                    target_boss_job,
+                    wait_cards_timeout_s=min(6.0, float(self.config.recommend_ready_timeout_s)),
+                    poll_interval_s=max(0.1, min(0.4, float(self.config.poll_interval_s))),
+                )
+                if sw_res.get("ok"):
+                    self._recommend_job_synced = True
+                self._emit_log(
+                    "info" if sw_res.get("ok") else "warning",
+                    (
+                        f"recommend_job_sync ok={sw_res.get('ok')} switched={sw_res.get('switched')} "
+                        f"already={sw_res.get('already_selected')} target={target_boss_job!r} "
+                        f"current={sw_res.get('current_job_title')!r} cards={sw_res.get('cards_count')} "
+                        f"reason={sw_res.get('reason')}"
+                    ),
+                )
+                nav_result["job_switch"] = sw_res
+            return nav_result
 
     def _emit_no_cards_diagnostic(self, state_info: dict[str, Any]) -> None:
         """Emit rich read-only diagnostics whenever recommend cards are genuinely empty."""

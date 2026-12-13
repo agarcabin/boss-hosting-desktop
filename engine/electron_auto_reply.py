@@ -52,6 +52,8 @@ _CHAT_DIAGNOSTIC_REASONS = frozenset({
     "conversation_mismatch", "conversation_candidate_mismatch", "conversation_job_mismatch",
     "conversation_id_mismatch", "missing_candidate_identity", "missing_job_identity",
     "missing_conversation_id", "anomaly:human_verification_required", "anomaly:login_expired",
+    "boss_app_error", "anomaly:boss_app_error", "boss_error_dialog_blocks_chat_pane",
+    "conversation_selection_mismatch",
 })
 
 
@@ -1320,7 +1322,9 @@ class ElectronAutoReplyController:
                 was_unread_or_retry = bool(item.get("is_unread")) or (row_conv_id in pending_retry_ids)
                 self._emit_queue_event(pending_count=max(1, len(targets) - idx), candidate_label=f"{alias} · {row_job}")
                 self._log("info", f"进入未读候选人会话：{alias}（{row_job}）")
-                dialog = self.boss.open_chat_conversation(item)
+                dialog = self.boss.open_chat_conversation(
+                    item, known_job_titles=known_titles, cancel_check_fn=cancel_check_fn,
+                )
                 if not dialog.get("ok"):
                     open_reason = str(dialog.get("reason") or "conversation_switch_timeout")
                     self._log_job_diagnostic(
@@ -1328,6 +1332,26 @@ class ElectronAutoReplyController:
                         detail_reason=_chat_diagnostic_reason(dialog.get("detail_reason")),
                         parser=dialog.get("chat_diagnostics", {}),
                     )
+                    if open_reason.startswith("cancelled:"):
+                        aborted_reason = open_reason
+                        break
+                    if open_reason == "boss_app_error" or open_reason.startswith("anomaly:"):
+                        code = open_reason.removeprefix("anomaly:")
+                        if open_reason == "boss_app_error":
+                            inspection = self.anomaly_monitor.report_boss_app_error(dialog.get("boss_error") or {})
+                            alert = inspection.alert.to_dict()
+                            self._log("warning", "检测到 BOSS 客户端自身异常弹窗，已暂停自动化")
+                        else:
+                            alert = self._safety_check()
+                        msg = f"BOSS 环境异常（{code}），已冻结自动回复等待人工处理"
+                        self._log("warning", msg)
+                        aborted_reason = f"anomaly:{code}"
+                        active_alert_out = alert
+                        outcomes.append({
+                            "ok": False, "action": "frozen", "reason": aborted_reason,
+                            "candidate_alias": alias, "job_title": row_job, "active_alert": alert, "message": msg,
+                        })
+                        break
                     self._log("warning", f"未能打开目标会话 {alias}（已拦截防错发）：{open_reason}")
                     outcomes.append(
                         {
@@ -1433,7 +1457,7 @@ class ElectronAutoReplyController:
                     # Unread badge was cleared when BOSS opened the thread, but reply did not send (e.g. cloud timeout):
                     # remember this thread so the next poll round re-checks it instead of losing follow-up!
                     self._record_pending_retry_conversation(
-                        dlg_conv_id,
+                        row_conv_id,
                         candidate_name=cand_name,
                         job_title=dlg_job,
                         question_summary=str(res.get("question_summary") or ""),
