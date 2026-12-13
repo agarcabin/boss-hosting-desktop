@@ -1219,7 +1219,7 @@ export function HostingTab({
                         ? '转人工'
                         : '已跳过'}
                   </span>
-                  <span className="recent-outcome-alias">{rec.candidate_alias}</span>
+                  <span className="recent-outcome-alias">{rec.candidate_name || rec.candidate_alias}</span>
                   <span className="recent-outcome-reason" title={rec.reason_zh}>
                     {rec.reason_zh}
                   </span>

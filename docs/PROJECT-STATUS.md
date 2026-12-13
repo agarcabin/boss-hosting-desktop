@@ -1,10 +1,10 @@
-# 招呼托管桌面端（Boss Hosting Desktop）项目实时说明书
+﻿# 招呼托管桌面端（Boss Hosting Desktop）项目实时说明书
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **当前版本**：`v0.0.1-beta.7`（`beta` 测试版通道，`main` 正式版为 `v0.0.1`，纪元 `epoch: 2`）
+- **当前代码版本**：`v0.0.1-beta.8`（`beta` 测试版通道，`main` 正式版为 `v0.0.1`，纪元 `epoch: 2`）
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
-- **更新日期**：`2026-12-12`
+- **更新日期**：`2026-12-13`
 
 ---
 
@@ -19,7 +19,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.7）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.8）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -61,9 +61,9 @@ boss-hosting-desktop/
 │       │   ├── beta6_codex_15_findings.test.ts # 0.0.1-beta.6 告警清除防误抹、强制起步岗位对齐与退出超时前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.7）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.7）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.7）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.8）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.8）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.8）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -74,7 +74,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.0.1-beta.7、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.0.1-beta.8、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -109,7 +109,7 @@ boss-hosting-desktop/
 ## 二、截至 v0.0.1 已完成能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **全端统一版本号 `0.0.1`**（`package.json`、`tauri.conf.json`、`Cargo.toml`、`app.manifest`、`engine/version.json`、Sidecar `APP_VERSION`、以及桌面端登录窗/侧栏头部紧凑显示 `v0.0.1` 或 `v0.0.1-beta`，设置页显示完整通道详情）。
+- **同通道版本同步**。Beta 应用与内核统一为 `0.0.1-beta.8`，Windows 清单为 `0.0.1.8`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.0.1-x64.exe`、`BossHostingDesktop-0.0.1-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -146,7 +146,7 @@ boss-hosting-desktop/
 
 1. **云端 `/platform/api/v1/desktop/updates/latest` 历史 `v0.1.0` 已拦截 + Beta 发布记录补齐**：
    - 经 `2026-12-11` Wave 2-B 实测，线上 `GET /platform/api/v1/desktop/updates/latest`（`stable` 与 `beta`）已由服务端数据库基线接管（`source: database`，`latest_version: 0.0.1`），**不再返回历史归档 `v0.1.0`**；桌面端同时保留 Python/Rust 双侧防 `v0.1.0` 回退保护。
-   - 后续可在发布正式或 Beta 产物后向服务端发布表写入对应 `0.0.1-beta.2` / `0.0.2` 的下载 URL 与 `sha256`，使客户端一键自检可直接触发云端自动下载更新。
+   - GitHub Beta 预发布产物就绪后，云端自动更新仍需在平台发布表登记该版本的下载 URL 和 `sha256`。
 2. **Ed25519 发布验签公钥注入（后续发版增强）**：
    - 当前所有更新包均已强制执行 SHA-256 校验；Rust 侧已完备支持 Ed25519 验签（`apps/desktop/src-tauri/src/updater.rs`），后续正式对外大规模分发时可在 CI Secrets 注入签发私钥并在 `tauri.conf.json` 配置公钥。
 3. **本机便携版运行时说明**：
@@ -157,6 +157,12 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1-beta.8` — `2026-12-13`（item 63：决策全名展示与自动回复岗位上下文）
+
+- 招呼记录与托管看板的近期决策在本地优先展示候选人全名，缺少全名时回退至脱敏别名。复制摘要保留脱敏别名。
+- 自动回复将当前会话唯一映射的 `platform_job_id` 和 `platform_company_id` 同时写入请求与快照，平台据此限定岗位词库；岗位映射缺失或有歧义时转人工。
+- 核对 HR 岗位词库配置的使用路径。候选人意向、BOSS 沟通率、分析器缺失策略、位置偏好及总体复核由 `hr_job.assessment` 使用，列表预筛由 `hr_job.list_assessment` 使用。
 
 ### `v0.0.1-beta.7` — `2026-12-12`（结构化电子简历与复核截图）
 

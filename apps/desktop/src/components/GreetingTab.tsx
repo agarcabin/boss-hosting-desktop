@@ -439,7 +439,7 @@ export function GreetingTab({
                           {item.decision === 'review' && <AlertTriangle size={10} />}
                           {badge.label}
                         </span>
-                        <span className="record-card__alias">{item.candidate_alias}</span>
+                        <span className="record-card__alias">{item.candidate_name || item.candidate_alias}</span>
                         {item.score !== null && (
                           <span className="record-card__score">{item.score}分</span>
                         )}

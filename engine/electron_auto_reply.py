@@ -591,6 +591,16 @@ class ElectronAutoReplyController:
         cancel_check_fn: Callable[[], str | None] | None = None,
     ) -> dict[str, Any]:
         valid_id, id_reason = be._has_valid_chat_identity(dialog)
+        # The cloud request must carry the mapping resolved for this exact
+        # conversation. Never let a partially populated mapping fall through to
+        # the platform client's active-job context.
+        if not mapping_info.get("mapped") or mapping_info.get("job_id") is None:
+            return {
+                "ok": False,
+                "action": "manual",
+                "reason": str(mapping_info.get("unmapped_reason") or "job_mapping_required"),
+                "message": "当前会话未解析到明确岗位映射，已转人工处理",
+            }
         candidate_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
         alias = mask_candidate_alias(candidate_name)
         job_title = " ".join(str(dialog.get("job_title") or "").split()).strip()
@@ -679,6 +689,11 @@ class ElectronAutoReplyController:
             "platform_job_id": mapping_info.get("job_id"),
             "platform_company_id": mapping_info.get("company_id"),
         }
+        # Keep the authoritative scope alongside the snapshot as a second
+        # explicit input to the cloud adapter; this also makes stale dialog
+        # metadata unable to replace the resolved mapping.
+        snapshot["platform_job_id"] = mapping_info.get("job_id")
+        snapshot["platform_company_id"] = mapping_info.get("company_id")
 
         self._emit_queue_event(pending_count=1, candidate_label=f"{alias} · {job_title}")
         self._log("info", f"正在为 {alias}（{job_title}）检索云端公开轨知识库生成回复...")

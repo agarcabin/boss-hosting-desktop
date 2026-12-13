@@ -296,6 +296,7 @@ export interface GreetingRecordItem {
   id: string;
   run_id: string;
   timestamp: string;
+  candidate_name?: string;
   candidate_alias: string;
   job_title: string;
   decision: 'sent' | 'skipped' | 'review' | 'unknown' | string;

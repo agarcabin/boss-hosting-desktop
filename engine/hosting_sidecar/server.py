@@ -3561,6 +3561,9 @@ class SidecarServer:
                         "id": f"{r['run_id']}:{r['candidate_hash'][:12]}",
                         "run_id": str(r["run_id"] or ""),
                         "timestamp": str(r["assessed_at"] or r["updated_at"] or ""),
+                        # This is a local, authenticated decision-history view. Keep the
+                        # original name available here; redact only exported diagnostics.
+                        "candidate_name": str(r["candidate_name"] or ""),
                         "candidate_alias": llm_client.redact_pii(str(ev.get("candidate_alias") or r["candidate_name"] or f"候选人#{str(r['candidate_hash'])[:6]}")),
                         "job_title": str(ev.get("job_title") or r["run_position"] or self._active_job_title or ""),
                         "decision": dec,
