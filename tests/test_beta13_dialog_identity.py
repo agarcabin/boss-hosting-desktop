@@ -40,6 +40,104 @@ class _FakeClock:
         self.now += seconds
 
 
+class GroupChatComposerTests(unittest.TestCase):
+    def test_plain_chromium_composer_requires_an_exact_send_label(self):
+        def bounds(x, y, width, height):
+            return {"x": x, "y": y, "width": width, "height": height}
+
+        editor = _MockUiaNode(
+            be.CT_GROUP, bounds=bounds(840, 1340, 980, 112),
+            children=[_MockUiaNode(be.CT_TEXT, name="Test draft")],
+        )
+        label = _MockUiaNode(be.CT_TEXT, name="发送")
+        button = _MockUiaNode(be.CT_GROUP, children=[label])
+        send_area = _MockUiaNode(be.CT_GROUP, bounds=bounds(1640, 1410, 140, 70), children=[button])
+        container_bounds = bounds(840, 1340, 980, 160)
+        composer = _MockUiaNode(be.CT_GROUP, bounds=container_bounds, children=[editor, send_area])
+        walker = _MockWalker()
+        walker.link(composer)
+
+        self.assertEqual(be._match_group_chat_composer(composer, container_bounds, walker=walker), (editor, button))
+        self.assertEqual(be._read_chat_editor_raw(editor, walker=walker), "Test draft")
+        label.CurrentName = "Cancel"
+        self.assertIsNone(be._match_group_chat_composer(composer, container_bounds, walker=walker))
+
+
+    def test_group_composer_submits_two_segments_only_after_matching_each_draft(self):
+        clock = _FakeClock()
+        adapter = be.BossElectronAdapter(
+            backend=SimpleNamespace(), sleep_fn=clock.sleep, monotonic_fn=clock.monotonic,
+        )
+        editor = _MockUiaNode(be.CT_GROUP)
+        send = _MockUiaNode(be.CT_GROUP)
+        messages = []
+        draft = ""
+
+        def read_dialog():
+            return {
+                "ok": True,
+                "candidate_name": "Fixture Person",
+                "job_title": "Fixture Job",
+                "conversation_id": "conv-fixture",
+                "editor_element": editor,
+                "send_button": send,
+                "draft": draft,
+                "messages": list(messages),
+            }
+
+        def write_draft(_editor, text):
+            nonlocal draft
+            draft = text
+            return True
+
+        def submit(element):
+            nonlocal draft
+            self.assertIs(element, send)
+            messages.append({"role": "recruiter", "text": draft})
+            draft = ""
+
+        with (
+            patch.object(adapter, "detect_boss_app_error_window", return_value=None),
+            patch.object(adapter, "detect_state", return_value={"state": "workbench_ready"}),
+            patch.object(adapter, "read_current_chat_dialog", side_effect=read_dialog),
+            patch.object(adapter, "_write_chat_editor_text", side_effect=write_draft),
+            patch.object(be, "_invoke_chat_submit", side_effect=submit) as send_action,
+        ):
+            result = adapter.send_chat_reply_segments(["First", "Second"])
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["sent_texts"], ["First", "Second"])
+            self.assertEqual(send_action.call_count, 2)
+
+            adapter._write_chat_editor_text.side_effect = lambda *_args: True
+            result = adapter.send_chat_reply_segments(["Unverified"])
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["reason"], "chat_editor_write_failed")
+            self.assertEqual(send_action.call_count, 2)
+
+    def test_right_header_matches_text_by_position_not_uia_walk_order(self):
+        def item(control_type, name, x, y, width=80, height=25):
+            return _MockUiaNode(
+                control_type, name=name,
+                bounds={"x": x, "y": y, "width": width, "height": height},
+            )
+
+        header = [
+            item(be.CT_TEXT, "31岁", 440, 90),
+            item(be.CT_TEXT, "沟通职位：", 680, 142),
+            item(be.CT_TEXT, "工作经历", 440, 142),
+            item(be.CT_TEXT, "示例岗位", 780, 142),
+            item(be.CT_TEXT, "示例候选人", 440, 45),
+            item(be.CT_EDIT, "", 440, 810, 500, 100),
+        ]
+        root = item(be.CT_DOCUMENT, "", 0, 0, 1000, 1000)
+        root._children = header
+        walker = _MockWalker()
+        walker.link(root)
+        dialog = be.extract_current_chat_dialog(root, walker=walker)
+        self.assertEqual(dialog["candidate_name"], "示例候选人")
+        self.assertEqual(dialog["job_title"], "示例岗位")
+
+
 class BossAppErrorWindowTests(unittest.TestCase):
     def test_classifies_native_javascript_error_dialog_and_redacts_user_path(self):
         sig = be.classify_boss_error_window(

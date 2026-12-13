@@ -7339,6 +7339,12 @@ class BossElectronAdapter:
                     "sent_texts": list(sent_texts),
                 }
 
+            if _element_control_type(editor) == CT_GROUP and (
+                not _is_live_element(refreshed.get("send_button"))
+                or _normalize_chat_editor_text(str(refreshed.get("draft") or "")) != target_norm
+            ):
+                return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": sent_texts}
+
             live_send_btn = refreshed.get("send_button") if _is_live_element(refreshed.get("send_button")) else send_btn
             try:
                 _invoke_chat_submit(live_send_btn)
@@ -7430,6 +7436,8 @@ class BossElectronAdapter:
         if not target_norm:
             return False
 
+        walker = self._resolve_walker(None) if _element_control_type(editor) == CT_GROUP else None
+
         # Tier 1a: UIA ValuePattern (10002).SetValue — works zero-focus on both primary & virtual secondary display!
         try:
             vp = editor.GetCurrentPattern(PAT_VALUE)
@@ -7440,7 +7448,7 @@ class BossElectronAdapter:
                     import comtypes.gen.UIAutomationClient as U
 
                     vp.QueryInterface(U.IUIAutomationValuePattern).SetValue(text)
-                if _normalize_chat_editor_text(_read_chat_editor_raw(editor)) == target_norm:
+                if _normalize_chat_editor_text(_read_chat_editor_raw(editor, walker=walker)) == target_norm:
                     return True
         except Exception:
             pass
@@ -7455,7 +7463,7 @@ class BossElectronAdapter:
                     import comtypes.gen.UIAutomationClient as U
 
                     lp.QueryInterface(U.IUIAutomationLegacyIAccessiblePattern).SetValue(text)
-                if _normalize_chat_editor_text(_read_chat_editor_raw(editor)) == target_norm:
+                if _normalize_chat_editor_text(_read_chat_editor_raw(editor, walker=walker)) == target_norm:
                     return True
         except Exception:
             pass
@@ -7482,7 +7490,7 @@ class BossElectronAdapter:
                     code_unit = int.from_bytes(units[i : i + 2], "little")
                     user32.PostMessageW(target_render, WM_CHAR, code_unit, 1)
                 self._sleep(0.08)
-                if _normalize_chat_editor_text(_read_chat_editor_raw(editor)) == target_norm:
+                if _normalize_chat_editor_text(_read_chat_editor_raw(editor, walker=walker)) == target_norm:
                     return True
             except Exception:
                 pass
@@ -7529,7 +7537,7 @@ def _normalize_chat_editor_text(raw: str) -> str:
     return _CHAT_EDITOR_OBJ_CHARS_RE.sub("", str(raw or "")).strip()
 
 
-def _read_chat_editor_raw(editor: Any) -> str:
+def _read_chat_editor_raw(editor: Any, *, walker: Any = None) -> str:
     val = _element_value(editor)
     if val:
         return val
@@ -7539,6 +7547,12 @@ def _read_chat_editor_raw(editor: Any) -> str:
             return str(tp.DocumentRange.GetText(-1) or "")
     except Exception:
         pass
+    if _element_control_type(editor) == CT_GROUP:
+        return "\n".join(
+            _element_name(child)
+            for child in iter_raw_children(editor, walker)
+            if _element_control_type(child) == CT_TEXT
+        )
     nm = _element_name(editor).strip()
     if nm and not nm.startswith(("请输入", "按Enter", "回复", "输入消息")):
         return nm
@@ -8344,6 +8358,36 @@ def extract_chat_conversations(
     return _finalize_chat_conversation_identities(extracted)[:max_items]
 
 
+def _match_group_chat_composer(
+    group: Any, bounds: dict[str, int], *, walker: Any,
+) -> tuple[Any, Any] | None:
+    """Recognize the plain Chromium Group layout by its editor and Send siblings."""
+    children = [node for node in iter_raw_children(group, walker) if not _element_is_offscreen(node)]
+    if len(children) != 2 or any(_element_control_type(node) != CT_GROUP for node in children):
+        return None
+    editor, send_area = children
+    editor_bounds = _element_bounds(editor)
+    send_bounds = _element_bounds(send_area)
+    if not (
+        editor_bounds["x"] == bounds["x"] and editor_bounds["y"] == bounds["y"]
+        and editor_bounds["width"] >= bounds["width"] * 0.9
+        and bounds["height"] * 0.4 <= editor_bounds["height"] < bounds["height"]
+        and 0 < send_bounds["width"] <= bounds["width"] * 0.35
+        and send_bounds["x"] >= bounds["x"] + bounds["width"] * 0.55
+        and send_bounds["y"] >= bounds["y"]
+    ):
+        return None
+    if any(_element_control_type(node) != CT_TEXT for node in iter_raw_children(editor, walker)):
+        return None
+    for button in iter_raw_children(send_area, walker):
+        if _element_control_type(button) not in (CT_BUTTON, CT_GROUP) or _element_is_offscreen(button):
+            continue
+        labels = iter_raw_children(button, walker)
+        if len(labels) == 1 and _element_control_type(labels[0]) == CT_TEXT and _element_name(labels[0]).strip() == "发送":
+            return editor, button
+    return None
+
+
 def extract_current_chat_dialog(
     chat_doc_element: Any,
     *,
@@ -8376,6 +8420,7 @@ def extract_current_chat_dialog(
     class_msg_nodes: list[Any] = []
     right_lists: list[tuple[dict[str, int], Any]] = []
     right_texts: list[tuple[dict[str, int], str]] = []
+    group_composers: list[tuple[Any, Any]] = []
 
     for desc in iter_raw_descendants(chat_doc_element, walker=walker, max_nodes=1800):
         if _element_is_offscreen(desc):
@@ -8394,6 +8439,12 @@ def extract_current_chat_dialog(
                 editor_el = desc
             elif editor_el is None and "搜索" not in nm and rel_x >= 0.28 and (not has_doc_bounds or rel_y >= 0.50):
                 editor_el = desc
+
+        if ct == CT_GROUP and has_doc_bounds and has_b and rel_x >= 0.28 and rel_y >= 0.68:
+            if b["width"] >= doc_w * 0.3 and b["height"] <= doc_h * 0.3:
+                match = _match_group_chat_composer(desc, b, walker=walker)
+                if match is not None:
+                    group_composers.append(match)
 
         if send_btn is None and ct in (CT_BUTTON, CT_GROUP):
             if ct == CT_BUTTON and (nm in ("发送", "submit", "Send") or "submit" in cls_tokens or "btn-send" in cls_tokens):
@@ -8440,6 +8491,13 @@ def extract_current_chat_dialog(
                 gender = "female"
             right_texts.append((b, nm))
 
+    if len(group_composers) == 1:
+        group_editor, group_send = group_composers[0]
+        if editor_el is None:
+            editor_el = group_editor
+        if send_btn is None:
+            send_btn = group_send
+
     # Fallback send button search if button label is rendered inside a child Text node
     if send_btn is None:
         send_btn = _find_clickable_node_matching(
@@ -8453,7 +8511,7 @@ def extract_current_chat_dialog(
     # selected_conv mask a live right-pane candidate/job switch when CSS classes are stripped!)
     if right_texts:
         top_texts = [
-            nm
+            (b, nm)
             for b, nm in right_texts
             if has_doc_bounds and b["width"] > 0 and (b["y"] - doc_y) / doc_h <= 0.18
             and nm not in _CHAT_HEADER_CHROME
@@ -8462,15 +8520,22 @@ def extract_current_chat_dialog(
             and not _CHAT_PURE_CLOCK_RE.fullmatch(nm)
         ]
         if not header_name:
-            for cand_txt in top_texts:
+            for _, cand_txt in sorted(top_texts, key=lambda item: (item[0]["y"], item[0]["x"])):
                 if (len(cand_txt) <= 16 and not _looks_like_chat_message_snippet(cand_txt)
                         and not any(k in cand_txt for k in ("沟通职位", "经验", "本科", "大专", "K", "k"))):
                     header_name = cand_txt
                     break
         if not header_job:
-            for idx_t, cand_txt in enumerate(top_texts):
-                if cand_txt in ("沟通职位", "沟通职位：") and idx_t + 1 < len(top_texts):
-                    header_job = top_texts[idx_t + 1]
+            for label_bounds, label in top_texts:
+                if label.rstrip("：:") != "沟通职位":
+                    continue
+                candidates = [
+                    (bounds, name) for bounds, name in top_texts
+                    if bounds["x"] >= label_bounds["x"] + label_bounds["width"] - 2
+                    and abs(bounds["y"] - label_bounds["y"]) <= max(4, label_bounds["height"] // 2)
+                ]
+                if candidates:
+                    header_job = min(candidates, key=lambda item: item[0]["x"])[1]
                     title_source = "header_label"
                     break
 
@@ -8513,7 +8578,7 @@ def extract_current_chat_dialog(
             "message": "当前「消息」页未打开任何候选人聊天对话框，请先点击打开一个对话",
         }
 
-    draft = _normalize_chat_editor_text(_read_chat_editor_raw(editor_el)) if _is_live_element(editor_el) else ""
+    draft = _normalize_chat_editor_text(_read_chat_editor_raw(editor_el, walker=walker)) if _is_live_element(editor_el) else ""
     editor_top = _element_bounds(editor_el)["y"] if _is_live_element(editor_el) else (doc_y + int(doc_h * 0.78))
 
     # Extract ordered transcript messages (CSS-class-first, RawView list/geometry fallback)
