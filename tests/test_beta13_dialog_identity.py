@@ -341,8 +341,7 @@ class Win32MouseTests(unittest.TestCase):
             return True
 
         user32 = SimpleNamespace(
-            IsWindowEnabled=Mock(return_value=True), GetForegroundWindow=Mock(return_value=1),
-            SetForegroundWindow=Mock(), WindowFromPoint=Mock(return_value=3),
+            IsWindowEnabled=Mock(return_value=True), WindowFromPoint=Mock(return_value=3),
             GetAncestor=Mock(return_value=1), SetCursorPos=Mock(return_value=True),
             GetCursorPos=Mock(side_effect=cursor_position), mouse_event=Mock(),
         )

@@ -3881,23 +3881,24 @@ class Win32BossBackend:
         user32.WindowFromPoint.restype = wintypes.HWND
         user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
         user32.GetAncestor.restype = wintypes.HWND
-        user32.GetForegroundWindow.restype = wintypes.HWND
-        user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
         user32.IsWindowEnabled.argtypes = (wintypes.HWND,)
         user32.mouse_event.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t)
 
         if not user32.IsWindowEnabled(hwnd):
             return False
-        if user32.GetForegroundWindow() != hwnd:
-            user32.SetForegroundWindow(hwnd)
         point = wintypes.POINT(x, y)
         hit = user32.WindowFromPoint(point)
-        if user32.GetForegroundWindow() != hwnd or not hit or user32.GetAncestor(hit, 2) != hwnd:
+        if not hit or user32.GetAncestor(hit, 2) != hwnd:
             return False
         if not user32.SetCursorPos(x, y):
             return False
         actual = wintypes.POINT()
         if not user32.GetCursorPos(ctypes.byref(actual)) or (actual.x, actual.y) != (x, y):
+            return False
+        # A physical click can activate a visible background BOSS window. Confirm
+        # the point is still owned by BOSS after the cursor move.
+        hit = user32.WindowFromPoint(actual)
+        if not hit or user32.GetAncestor(hit, 2) != hwnd:
             return False
         user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
         user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
