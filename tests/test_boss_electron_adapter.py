@@ -266,13 +266,13 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertEqual({d.runtime_id for d in docs}, {(42, 99), (42, 100)})
         self.assertEqual(clock.sleeps, [0.2])
 
-    def test_wake_from_tray_single_instance_polling(self):
+    def test_wake_from_tray_launches_only_when_no_main_process(self):
         clock = _FakeClock()
         backend = _FakeBackend()
         exe = Path(r"C:\APP\BOSS直聘\boss-zhipin\boss-zhipin.exe")
-        backend.processes = [be.ProcessInfo(pid=200, exe="boss-zhipin.exe", path=str(exe))]
 
         def become_visible():
+            backend.processes = [be.ProcessInfo(pid=200, exe="boss-zhipin.exe", path=str(exe))]
             backend.windows = [
                 be.WindowInfo(hwnd=0x3102A, pid=200, class_name="Chrome_WidgetWin_1", title="BOSS直聘", is_visible=True, width=1200, height=800)
             ]
@@ -285,6 +285,8 @@ class BossElectronAdapterTests(unittest.TestCase):
         res = adapter.wake_from_tray(timeout_s=5.0, poll_interval_s=0.2)
         self.assertTrue(res["woke"])
         self.assertEqual(res["state"], "workbench_ready")
+        self.assertTrue(res["launched"])
+        self.assertFalse(res["reused_existing"])
         self.assertEqual(backend.launched, [exe])
 
     def test_uia3_action_dispatch_prefers_legacy_then_invoke_fallback(self):

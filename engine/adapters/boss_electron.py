@@ -29,6 +29,7 @@ Strictly implements the Gate 0 and Gate 0.5 verified contracts locked in
 from __future__ import annotations
 
 from collections import deque
+import contextlib
 import copy
 import ctypes
 from ctypes import wintypes
@@ -69,6 +70,17 @@ ALLOWED_WINDOW_CLASSES = frozenset({"Chrome_WidgetWin_0", "Chrome_WidgetWin_1"})
 RENDER_HOST_CLASS = "Chrome_RenderWidgetHostHWND"
 MIN_MAIN_WINDOW_WIDTH = 400
 MIN_MAIN_WINDOW_HEIGHT = 300
+
+# BOSS's own Electron main-process crash dialog (e.g. ElectronStore EPERM while
+# atomically writing localStorage) is a native Win32 message box. It blocks the
+# right-hand chat pane, so it must be classified as an environment anomaly
+# instead of a conversation-switch timeout. Read-only detection only.
+BOSS_ERROR_DIALOG_CLASS = "#32770"
+BOSS_APP_ERROR_TEXT_RE = re.compile(
+    r"a javascript error occurred(?: in the main process)?|uncaught exception",
+    re.I,
+)
+BOSS_APP_ERROR_TITLE_RE = re.compile(r"^(?:error|错误|异常|程序错误|uncaught exception)$", re.I)
 
 WAKE_POLL_INTERVAL_SECONDS = 0.2
 WAKE_TIMEOUT_SECONDS = 5.0
@@ -3621,12 +3633,15 @@ class PlatformBackend(Protocol):
     def list_top_windows(self, pids: set[int]) -> list[WindowInfo]: ...
     def list_render_child_hwnds(self, hwnd: int) -> list[int]: ...
     def find_documents_for_hwnd(self, hwnd: int) -> list[DocumentInfo]: ...
+    def read_window_texts(self, hwnd: int) -> list[str]: ...
+    def wake_window(self, hwnd: int) -> bool: ...
+    def click_screen_point(self, hwnd: int, x: int, y: int) -> bool: ...
     def launch_exe(self, exe_path: Path) -> None: ...
     def capture_print_window_bgra(self, hwnd: int, flags: int = PW_RENDERFULLCONTENT) -> tuple[bytes, int, int]: ...
 
 
 class Win32BossBackend:
-    """Real read-only Win32 + UIA3 COM backend implementing Gate 0 contracts."""
+    """Win32 window operations and UIA3 access for BOSS."""
 
     def __init__(self) -> None:
         self._tls = threading.local()
@@ -3812,6 +3827,99 @@ class Win32BossBackend:
         cb = cb_type(_cb)
         user32.EnumWindows(cb, 0)
         return result
+
+    def read_window_texts(self, hwnd: int) -> list[str]:
+        """Read-only title + child control text of a top-level window (e.g. native error dialog).
+
+        Use bounded WM_GETTEXT for controls in the other process.
+        """
+        if os.name != "nt" or not int(hwnd or 0):
+            return []
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+        user32.SendMessageTimeoutW.argtypes = (
+            wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+            wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_size_t),
+        )
+        user32.SendMessageTimeoutW.restype = wintypes.LPARAM
+        texts: list[str] = []
+        title_buf = ctypes.create_unicode_buffer(1024)
+        if user32.GetWindowTextW(int(hwnd), title_buf, len(title_buf)):
+            title = " ".join(title_buf.value.split()).strip()
+            if title:
+                texts.append(title)
+        cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        remaining = 16
+
+        def _cb(child: int, _lparam: int) -> bool:
+            nonlocal remaining
+            if remaining <= 0:
+                return False
+            remaining -= 1
+            buf = ctypes.create_unicode_buffer(512)
+            copied = ctypes.c_size_t()
+            if user32.SendMessageTimeoutW(child, 0x000D, len(buf), ctypes.addressof(buf), 0x0002, 40, ctypes.byref(copied)):
+                clean = " ".join(buf.value.split()).strip()
+                if clean and clean not in texts:
+                    texts.append(clean)
+            return True
+
+        try:
+            user32.EnumChildWindows(int(hwnd), cb_type(_cb), 0)
+        except Exception:
+            pass
+        return texts
+
+    def click_screen_point(self, hwnd: int, x: int, y: int) -> bool:
+        """Click a physical UIA screen coordinate only when BOSS owns the point."""
+        if os.name != "nt":
+            return False
+        self._enable_dpi()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.WindowFromPoint.argtypes = (wintypes.POINT,)
+        user32.WindowFromPoint.restype = wintypes.HWND
+        user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        user32.GetAncestor.restype = wintypes.HWND
+        user32.IsWindowEnabled.argtypes = (wintypes.HWND,)
+        user32.mouse_event.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t)
+
+        if not user32.IsWindowEnabled(hwnd):
+            return False
+        point = wintypes.POINT(x, y)
+        hit = user32.WindowFromPoint(point)
+        if not hit or user32.GetAncestor(hit, 2) != hwnd:
+            return False
+        if not user32.SetCursorPos(x, y):
+            return False
+        actual = wintypes.POINT()
+        if not user32.GetCursorPos(ctypes.byref(actual)) or (actual.x, actual.y) != (x, y):
+            return False
+        # A physical click can activate a visible background BOSS window. Confirm
+        # the point is still owned by BOSS after the cursor move.
+        hit = user32.WindowFromPoint(actual)
+        if not hit or user32.GetAncestor(hit, 2) != hwnd:
+            return False
+        user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+        user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+        return True
+
+    def wake_window(self, hwnd: int) -> bool:
+        """Restore/show and foreground an existing top-level BOSS window without moving it."""
+        if os.name != "nt" or not int(hwnd or 0):
+            return False
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        target = int(hwnd)
+        user32.IsIconic.argtypes = (wintypes.HWND,)
+        user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+        user32.BringWindowToTop.argtypes = (wintypes.HWND,)
+        user32.SetForegroundWindow.argtypes = (wintypes.HWND,)
+        if user32.IsIconic(target):
+            user32.ShowWindow(target, SW_RESTORE)
+        else:
+            user32.ShowWindow(target, SW_SHOW)
+        user32.BringWindowToTop(target)
+        return bool(user32.SetForegroundWindow(target))
 
     @staticmethod
     def _enum_direct_render_children(user32: Any, hwnd: int) -> list[int]:
@@ -4495,6 +4603,36 @@ class BossElectronAdapter:
         )
         return candidates
 
+    def detect_boss_app_error_window(self) -> dict[str, Any] | None:
+        """Read only BOSS-owned visible popups and return a fixed error signature."""
+        list_processes = getattr(self.backend, "list_boss_processes", None)
+        if not callable(list_processes):
+            return None
+        try:
+            pids = {p.pid for p in list_processes() if p.exe.lower() in BOSS_PROCESS_NAMES}
+            windows = self.backend.list_top_windows(pids)
+        except Exception:
+            return None
+        bound_hwnd = self.bound_window.hwnd if self.bound_window is not None else None
+        read_texts = getattr(self.backend, "read_window_texts", None)
+        for window in windows:
+            if window.hwnd == bound_hwnd or not window.is_visible or window.width <= 0 or window.height <= 0:
+                continue
+            title = str(window.title or "").strip()
+            snapshot = {"class_name": window.class_name, "title": title}
+            signature = classify_boss_error_window(snapshot)
+            if signature is not None:
+                return signature
+            if callable(read_texts) and (
+                window.class_name == BOSS_ERROR_DIALOG_CLASS or BOSS_APP_ERROR_TITLE_RE.fullmatch(title)
+            ):
+                with contextlib.suppress(Exception):
+                    snapshot["texts"] = read_texts(window.hwnd)
+                    signature = classify_boss_error_window(snapshot)
+                    if signature is not None:
+                        return signature
+        return None
+
     def discover_documents(
         self,
         hwnd: int,
@@ -4651,18 +4789,33 @@ class BossElectronAdapter:
         timeout_s: float = WAKE_TIMEOUT_SECONDS,
         poll_interval_s: float = WAKE_POLL_INTERVAL_SECONDS,
     ) -> dict[str, Any]:
-        """Wake BOSS Electron via single-instance launch and poll 200ms up to 5000ms."""
+        """Wake BOSS Electron via single-instance launch and poll 200ms up to 5000ms.
+
+        If a ``boss-zhipin.exe`` main process already exists, restore/wake its
+        window instead of launching again. The real incident (beta.12) had a
+        second main process start at 01:10 while nine BOSS processes were alive,
+        which re-triggered the ElectronStore write failure and its error dialog.
+        """
         started = self._monotonic()
         initial = self.detect_state(ax_timeout_s=0.2)
         if initial["state"] in ("login_page", "workbench_ready"):
-            return dict(initial, woke=False, elapsed_ms=0.0)
+            return dict(initial, woke=False, elapsed_ms=0.0, launched=False, reused_existing=True)
 
         procs = self.backend.list_boss_processes()
-        exe = self.resolve_exe_path(procs)
-        if exe is None:
-            raise BossElectronError("boss_exe_path_not_found")
+        main_procs = [p for p in procs if p.exe.lower() == BOSS_MAIN_EXE]
+        reused_existing = bool(main_procs)
+        woke_existing = False
+        if reused_existing:
+            recoverable = self.find_recoverable_boss_windows(procs)
+            if recoverable:
+                with contextlib.suppress(Exception):
+                    woke_existing = self.backend.wake_window(recoverable[0].hwnd)
+        else:
+            exe = self.resolve_exe_path(procs)
+            if exe is None:
+                raise BossElectronError("boss_exe_path_not_found")
+            self.backend.launch_exe(exe)
 
-        self.backend.launch_exe(exe)
         deadline = started + max(0.0, timeout_s)
         while True:
             eligible = self.find_main_windows()
@@ -4672,6 +4825,10 @@ class BossElectronAdapter:
                     detected,
                     woke=True,
                     elapsed_ms=round((self._monotonic() - started) * 1000.0, 1),
+                    launched=not reused_existing,
+                    reused_existing=reused_existing,
+                    existing_main_process_count=len(main_procs),
+                    woke_existing_window=woke_existing,
                 )
             remaining = deadline - self._monotonic()
             if remaining <= 0:
@@ -4682,6 +4839,10 @@ class BossElectronAdapter:
                     "elapsed_ms": round((self._monotonic() - started) * 1000.0, 1),
                     "window": None,
                     "documents": [],
+                    "launched": not reused_existing,
+                    "reused_existing": reused_existing,
+                    "existing_main_process_count": len(main_procs),
+                    "woke_existing_window": woke_existing,
                 }
             self._sleep(min(poll_interval_s, remaining))
 
@@ -6855,82 +7016,146 @@ class BossElectronAdapter:
                             return switched_items
         return items
 
+    def _click_chat_row(self, target: dict[str, Any], known_job_titles: Any) -> tuple[bool, tuple[int, int] | None]:
+        """Reacquire the target row by identity before using its current physical bounds."""
+        matches = [
+            row for row in self.scan_chat_conversations(known_job_titles=known_job_titles)
+            if row.get("conversation_id") == target["conversation_id"]
+            and row.get("candidate_name") == target["candidate_name"]
+            and row.get("job_title") == target["job_title"]
+            and row.get("identity_collision_count", 1) == target.get("identity_collision_count", 1)
+        ]
+        window = self.bound_window
+        if len(matches) != 1 or window is None:
+            return False, None
+        row = matches[0]["element"]
+        if not _is_live_element(row) or _element_is_offscreen(row):
+            return False, None
+        bounds = _element_bounds(row)
+        if bounds["width"] <= 0 or bounds["height"] <= 0:
+            return False, None
+        x = bounds["x"] + bounds["width"] // 2
+        y = bounds["y"] + bounds["height"] // 2
+        walker = self._resolve_walker(None)
+        for child in iter_raw_descendants(row, walker=walker, max_nodes=40):
+            if (
+                _element_control_type(child) != CT_GROUP or _element_is_offscreen(child)
+                or " ".join(_element_name(child).split()) != target["candidate_name"]
+                or iter_raw_children(child, walker)
+            ):
+                continue
+            name_bounds = _element_bounds(child)
+            nx = name_bounds["x"] + name_bounds["width"] // 2
+            ny = name_bounds["y"] + name_bounds["height"] // 2
+            if (
+                name_bounds["width"] > 0 and name_bounds["height"] > 0
+                and bounds["x"] <= nx < bounds["x"] + bounds["width"]
+                and bounds["y"] <= ny < bounds["y"] + bounds["height"]
+            ):
+                x, y = nx, ny
+                break
+        with contextlib.suppress(Exception):
+            return self.backend.click_screen_point(window.hwnd, x, y), (x, y)
+        return False, (x, y)
+
     def open_chat_conversation(
         self,
         item: dict[str, Any],
         *,
+        known_job_titles: Any = (),
         timeout_s: float = 4.5,
         poll_interval_s: float = 0.25,
+        cancel_check_fn: Callable[[], str | None] | None = None,
     ) -> dict[str, Any]:
-        """Open a chat conversation row and wait for verified right-hand dialog identity to match."""
+        """Open a row and verify the right pane before permitting any reply."""
         if not isinstance(item, dict):
             return {"ok": False, "reason": "conversation_identity_incomplete"}
-        target_el = item.get("element") if item.get("element") is not None else item.get("row_element")
-        expected_name = " ".join(str(item.get("candidate_name") or "").split()).strip()
-        expected_job = " ".join(str(item.get("job_title") or "").split()).strip()
-        expected_conv_id = str(item.get("conversation_id") or "").strip()
-        expected_native = str(item.get("native_conversation_id") or "").strip()
+        expected_name = " ".join(str(item.get("candidate_name") or "").split())
+        expected_job = " ".join(str(item.get("job_title") or "").split())
+        expected_id = str(item.get("conversation_id") or "").strip()
         if (
-            not expected_name
-            or expected_name in _PLACEHOLDER_CHAT_CANDIDATE_NAMES
-            or not expected_job
-            or expected_job in _PLACEHOLDER_CHAT_JOB_TITLES
-            or not expected_conv_id
+            not expected_name or expected_name in _PLACEHOLDER_CHAT_CANDIDATE_NAMES
+            or not expected_job or expected_job in _PLACEHOLDER_CHAT_JOB_TITLES or not expected_id
         ):
             return {"ok": False, "reason": "conversation_identity_incomplete"}
 
+        target = dict(item, candidate_name=expected_name, job_title=expected_job, conversation_id=expected_id)
         was_selected = bool(item.get("is_selected"))
-        if not was_selected:
-            if not _is_live_element(target_el):
-                return {"ok": False, "reason": "conversation_row_not_clickable"}
-            dispatched = False
-            with contextlib.suppress(Exception):
-                self.dispatch_action(target_el)
-                dispatched = True
-            if not dispatched:
-                try:
-                    sel_pat = target_el.GetCurrentPattern(10010)
-                    if sel_pat is not None and hasattr(sel_pat, "Select"):
-                        sel_pat.Select()
-                        dispatched = True
-                except Exception:
-                    pass
-            if not dispatched:
-                return {"ok": False, "reason": "conversation_row_not_clickable"}
+        clicked = False
+        click_points: list[tuple[int, int]] = []
+        last_dialog: dict[str, Any] = {}
+        reason = "conversation_row_not_clickable"
+        phase_timeout = max(0.15, float(timeout_s) / 2)
+        for attempt in range(2):
+            cancel = cancel_check_fn() if cancel_check_fn is not None else None
+            if cancel:
+                return {"ok": False, "reason": f"cancelled:{cancel}"}
+            state = self.detect_state(ax_timeout_s=0.3)
+            app_error = self.detect_boss_app_error_window()
+            if app_error is not None:
+                return {"ok": False, "reason": "boss_app_error", "boss_error": app_error,
+                        "detail_reason": "boss_error_dialog_blocks_chat_pane"}
+            abort = _detect_state_chat_abort_reason(state)
+            if abort is not None:
+                return {"ok": False, "reason": abort}
+            if not was_selected or attempt:
+                cancel = cancel_check_fn() if cancel_check_fn is not None else None
+                if cancel:
+                    return {"ok": False, "reason": f"cancelled:{cancel}"}
+                did_click, point = self._click_chat_row(target, known_job_titles)
+                if point is not None:
+                    click_points.append(point)
+                clicked |= did_click
+                if not did_click:
+                    continue
 
-        monotonic_fn = getattr(self, "_monotonic", time.monotonic)
-        sleep_fn = getattr(self, "_sleep", time.sleep)
-        deadline = monotonic_fn() + max(0.3, float(timeout_s))
-        last_mismatch_reason = "conversation_not_opened"
-        dialog: dict[str, Any] = {}
-        while True:
-            st = self.detect_state(ax_timeout_s=0.3)
-            st_abort = _detect_state_chat_abort_reason(st)
-            if st_abort is not None:
-                return {"ok": False, "reason": st_abort}
-            dialog = self.read_current_chat_dialog()
-            if dialog.get("ok"):
-                matched, m_reason = _chat_dialog_matches_expected(
-                    dialog,
-                    expected_name=expected_name,
-                    expected_job=expected_job,
-                    expected_conv_id=expected_conv_id,
-                    expected_native_conv_id=expected_native,
-                )
-                if matched:
-                    return dialog
-                last_mismatch_reason = m_reason
-            else:
-                last_mismatch_reason = str(dialog.get("reason") or "conversation_not_opened")
-            now = monotonic_fn()
-            if now >= deadline:
-                break
-            sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.0, deadline - now)))
+            deadline = self._monotonic() + phase_timeout
+            while True:
+                cancel = cancel_check_fn() if cancel_check_fn is not None else None
+                if cancel:
+                    return {"ok": False, "reason": f"cancelled:{cancel}"}
+                app_error = self.detect_boss_app_error_window()
+                if app_error is not None:
+                    return {"ok": False, "reason": "boss_app_error", "boss_error": app_error,
+                            "detail_reason": "boss_error_dialog_blocks_chat_pane"}
+                abort = _detect_state_chat_abort_reason(self.detect_state(ax_timeout_s=0.3))
+                if abort is not None:
+                    return {"ok": False, "reason": abort}
+                last_dialog = self.read_current_chat_dialog(known_job_titles=known_job_titles)
+                reason = str(last_dialog.get("reason") or "conversation_not_opened")
+                if last_dialog.get("ok"):
+                    matched, reason = _chat_dialog_matches_expected(
+                        last_dialog,
+                        expected_name=expected_name,
+                        expected_job=expected_job,
+                        expected_conv_id=expected_id,
+                        expected_native_conv_id=str(item.get("native_conversation_id") or ""),
+                    )
+                    selected_id = last_dialog.get("selected_row_id")
+                    # A present selection must be the exact target. When two visible rows
+                    # share the header identity, the header alone cannot identify either.
+                    if matched and (
+                        (selected_id and selected_id != expected_id)
+                        or (not selected_id and (item.get("identity_slot") or
+                            last_dialog.get("chat_diagnostics", {}).get("same_header_identity_count", 0) > 1))
+                    ):
+                        matched, reason = False, "conversation_id_mismatch"
+                    if matched:
+                        return last_dialog
+                remaining = deadline - self._monotonic()
+                if remaining <= 0:
+                    break
+                self._sleep(min(max(0.05, float(poll_interval_s)), remaining))
+
+        diagnostics = dict(last_dialog.get("chat_diagnostics") or {})
+        diagnostics["click_points"] = click_points
         return {
             "ok": False,
-            "reason": "conversation_mismatch" if was_selected else "conversation_switch_timeout",
-            "detail_reason": last_mismatch_reason,
-            "chat_diagnostics": dialog.get("chat_diagnostics", {}),
+            "reason": "conversation_switch_timeout" if clicked else (
+                "conversation_mismatch" if was_selected else "conversation_row_not_clickable"
+            ),
+            "detail_reason": reason,
+            "chat_diagnostics": diagnostics,
         }
 
     def read_current_chat_dialog(
@@ -7266,9 +7491,6 @@ class BossElectronAdapter:
 
 # ------------------------------------------------------------------ Pure Chat UIA Parsing Helpers
 
-import contextlib as _chat_contextlib  # noqa: E402
-contextlib = _chat_contextlib
-
 _CHAT_CONTACT_DATE_RE = re.compile(
     r"^(?:刚刚|今天|昨天|前天|(?:今天|昨天|前天)\s*\d{1,2}:\d{2}|\d{1,2}分钟前|\d{1,2}小时前|\d{1,2}:\d{2}|"
     r"\d{2,4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?|\d{1,2}月\d{1,2}日)$"
@@ -7370,6 +7592,20 @@ def _detect_state_chat_abort_reason(state_info: dict[str, Any] | None) -> str | 
         return "anomaly:login_expired"
     if st_name and st_name != "workbench_ready":
         return f"boss_not_ready:{st_name}"
+    return None
+
+
+def classify_boss_error_window(window: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Classify a BOSS-owned popup and return only fixed diagnostic labels."""
+    if not isinstance(window, dict) or window.get("is_visible") is False:
+        return None
+    title = " ".join(str(window.get("title") or "").split())
+    for candidate in (title, *(window.get("texts") or ())):
+        if BOSS_APP_ERROR_TEXT_RE.search(" ".join(str(candidate).split())):
+            return {"title": "Error", "text_summary": "BOSS Electron JavaScript error",
+                    "matched_signal": "javascript_error"}
+    if window.get("class_name") == BOSS_ERROR_DIALOG_CLASS and BOSS_APP_ERROR_TITLE_RE.fullmatch(title):
+        return {"title": "Error", "text_summary": "BOSS native error dialog", "matched_signal": "native_error_dialog"}
     return None
 
 
@@ -8246,6 +8482,14 @@ def extract_current_chat_dialog(
         "title_source": title_source,
         "selected_identity_source": str((selected_conv or {}).get("identity_source") or "none"),
         "selected_identity_conflict_source": str((selected_conv or {}).get("identity_conflict_source") or ""),
+        "same_header_identity_count": sum(
+            bool(header_name and header_job and row.get("candidate_name") == header_name
+                 and _chat_job_titles_compatible(str(row.get("job_title") or ""), header_job))
+            for row in conversations
+        ),
+        "header_name_masked": (
+            header_name[0] + "***" if len(header_name) > 1 and "\u4e00" <= header_name[0] <= "\u9fff" else "***"
+        ) if header_name else "",
     }
     if selected_conv is not None:
         if selected_conv.get("identity_ambiguous"):

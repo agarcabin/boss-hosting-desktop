@@ -1,0 +1,556 @@
+"""beta.13 regression: BOSS self-error dialog detection, dialog-identity hardening, launch guard.
+
+All fixtures are synthetic; no real candidate names, chats, credentials or machine paths.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+
+from adapters import boss_electron as be
+import anomaly_monitor as am
+import electron_auto_reply as ear
+import electron_greeting_loop as egl
+from test_beta6_codex_15_findings import _MockUiaNode, _MockWalker
+from test_beta11_auto_reply_identity import (
+    _IdentityReplyBoss,
+    _row_item,
+    diagnostics_from,
+)
+from test_beta5_coworker_display_reply_force import (
+    _FakePlatformForReply,
+    _make_test_provider,
+)
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+class BossAppErrorWindowTests(unittest.TestCase):
+    def test_classifies_native_javascript_error_dialog_and_redacts_user_path(self):
+        sig = be.classify_boss_error_window(
+            {
+                "hwnd": 0x500,
+                "class_name": "#32770",
+                "title": "Error",
+                "is_visible": True,
+                "texts": [
+                    "A JavaScript error occurred in the main process",
+                    "Error: EPERM: operation not permitted, open "
+                    "'C:\\Users\\TestUser\\AppData\\Roaming\\BOSS直聘\\ElectronStore\\boss-zhipin_localStorage.json.tmp-1'",
+                ],
+            }
+        )
+        self.assertIsNotNone(sig)
+        assert sig is not None
+        self.assertEqual(sig["matched_signal"], "javascript_error")
+        self.assertNotIn("TestUser", repr(sig))
+        self.assertNotIn("ElectronStore", repr(sig))
+
+    def test_text_signal_matches_even_without_classic_error_title(self):
+        sig = be.classify_boss_error_window(
+            {
+                "class_name": "Chrome_WidgetWin_1",
+                "title": "提示",
+                "is_visible": True,
+                "texts": ["Uncaught Exception: retryify exhausted"],
+            }
+        )
+        self.assertIsNotNone(sig)
+        assert sig is not None
+        self.assertEqual(sig["matched_signal"], "javascript_error")
+
+    def test_classic_error_title_without_readable_text_is_detected(self):
+        sig = be.classify_boss_error_window(
+            {"class_name": "#32770", "title": "Error", "is_visible": True, "texts": []}
+        )
+        self.assertIsNotNone(sig)
+        assert sig is not None
+        self.assertEqual(sig["title"], "Error")
+
+    def test_rate_limit_dialog_is_not_misclassified_as_app_error(self):
+        sig = be.classify_boss_error_window(
+            {
+                "class_name": "#32770",
+                "title": "提示",
+                "is_visible": True,
+                "texts": ["今日打招呼上限已满，操作频繁请明日再试"],
+            }
+        )
+        self.assertIsNone(sig)
+
+    def test_human_verification_popup_is_not_misclassified_as_app_error(self):
+        sig = be.classify_boss_error_window(
+            {
+                "class_name": "Chrome_WidgetWin_1",
+                "title": "安全验证",
+                "is_visible": True,
+                "texts": ["请拖动滑块完成验证"],
+            }
+        )
+        self.assertIsNone(sig)
+
+
+class BossAppErrorAnomalyTests(unittest.TestCase):
+    def test_snapshot_with_boss_error_popup_freezes_as_critical(self):
+        snap = am.BossSignalSnapshot(
+            boss_state="workbench_ready",
+            popup_windows=[
+                {
+                    "hwnd": 0x500,
+                    "class_name": "#32770",
+                    "title": "Error",
+                    "is_visible": True,
+                    "texts": [
+                        "A JavaScript error occurred in the main process",
+                        "Error: EPERM: operation not permitted, open 'C:\\Users\\TestUser\\AppData\\Roaming\\BOSS直聘\\ElectronStore\\x.json.tmp-1'",
+                    ],
+                }
+            ],
+        )
+        alert = am.detect_anomaly_from_snapshot(snap)
+        self.assertIsNotNone(alert)
+        assert alert is not None
+        self.assertEqual(alert.code, am.AnomalyCode.BOSS_APP_ERROR)
+        self.assertEqual(alert.severity, "critical")
+        self.assertTrue(alert.requires_manual_resume)
+        self.assertTrue(alert.play_sound)
+        self.assertTrue(alert.send_toast)
+        self.assertEqual(alert.source, "boss_error_window")
+        self.assertNotIn("TestUser", alert.detail)
+
+    def test_native_dialog_child_texts_are_collected_and_latched(self):
+        class _Backend:
+            def __init__(self) -> None:
+                self.processes = [be.ProcessInfo(pid=900, exe="boss-zhipin.exe")]
+                self.windows = [
+                    be.WindowInfo(
+                        hwnd=0x3102A,
+                        pid=900,
+                        class_name="Chrome_WidgetWin_0",
+                        title="BOSS直聘",
+                        is_visible=True,
+                        width=1200,
+                        height=800,
+                    ),
+                    be.WindowInfo(
+                        hwnd=0x500,
+                        pid=900,
+                        class_name="#32770",
+                        title="Error",
+                        is_visible=True,
+                        width=620,
+                        height=220,
+                    ),
+                ]
+                self.docs_by_hwnd = {
+                    0x3102A: [
+                        be.DocumentInfo(
+                            runtime_id=(1, 1),
+                            url="https://www.zhipin.com/web/chat/recommend",
+                            source_hwnd=0x3102A,
+                        )
+                    ]
+                }
+
+            def list_boss_processes(self):
+                return list(self.processes)
+
+            def list_top_windows(self, pids):
+                return [w for w in self.windows if w.pid in pids]
+
+            def list_render_child_hwnds(self, _hwnd):
+                return []
+
+            def find_documents_for_hwnd(self, hwnd):
+                return list(self.docs_by_hwnd.get(int(hwnd), []))
+
+            def read_window_texts(self, hwnd):
+                if int(hwnd) == 0x500:
+                    return [
+                        "Error",
+                        "A JavaScript error occurred in the main process",
+                        "Error: EPERM: operation not permitted, open 'C:\\Users\\TestUser\\AppData\\Roaming\\BOSS直聘\\ElectronStore\\x.json.tmp-1'",
+                    ]
+                return []
+
+            def launch_exe(self, _exe_path):
+                raise AssertionError("must not launch BOSS while scanning anomalies")
+
+            def capture_print_window_bgra(self, _hwnd, flags=be.PW_RENDERFULLCONTENT):
+                return b"", 0, 0
+
+        alerts: list[dict] = []
+        adapter = be.BossElectronAdapter(backend=_Backend())
+        monitor = am.AnomalyMonitor(boss_adapter=adapter, on_alert=alerts.append)
+        result = monitor.inspect_once()
+        self.assertTrue(result.anomaly_detected)
+        self.assertIsNotNone(result.alert)
+        assert result.alert is not None
+        self.assertEqual(result.alert.code, am.AnomalyCode.BOSS_APP_ERROR)
+        self.assertEqual(result.alert.matched_signal, "javascript_error")
+        self.assertNotIn("TestUser", result.alert.detail)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["code"], "boss_app_error")
+        latched = monitor.active_alert_dict()
+        self.assertEqual(latched["code"], "boss_app_error")
+
+    def test_report_boss_app_error_uses_acknowledge_resume_pipeline(self):
+        alerts: list[dict] = []
+        monitor = am.AnomalyMonitor(
+            collector=am.BossElectronSignalCollector(be.BossElectronAdapter()),
+            on_alert=alerts.append,
+        )
+        res = monitor.report_boss_app_error(
+            {"title": "Error", "text_summary": "A JavaScript error occurred in the main process", "matched_signal": "Error"}
+        )
+        self.assertTrue(res.anomaly_detected)
+        self.assertEqual(res.alert.code, am.AnomalyCode.BOSS_APP_ERROR)
+        ack = monitor.acknowledge()
+        self.assertTrue(ack["acknowledged"])
+        self.assertTrue(ack["active_alert"]["acknowledged"])
+
+
+class _DialogAdapter(be.BossElectronAdapter):
+    def __init__(self, *, dialogs=(), error_after_click=False, **kwargs):
+        super().__init__(backend=SimpleNamespace(click_screen_point=self._click), **kwargs)
+        self.dialogs = dialogs
+        self.error_after_click = error_after_click
+        self.clicks = []
+        self.scans = 0
+        self.target = _row_item(
+            candidate_name="候选人甲", job_title="装配检验员", conversation_id="conv-demo-1",
+        )
+        self.target["is_selected"] = False
+        self.bound_window = be.WindowInfo(hwnd=1, pid=2, class_name="Chrome_WidgetWin_1", title="BOSS",
+                                         is_visible=True, width=1280, height=900)
+
+    def detect_state(self, **_kwargs):
+        return {"state": "workbench_ready", "active_module": "chat"}
+
+    def detect_boss_app_error_window(self):
+        if self.error_after_click and self.clicks:
+            return {"title": "Error", "matched_signal": "javascript_error"}
+        return None
+
+    def _resolve_walker(self, _walker):
+        return _MockWalker()
+
+    def scan_chat_conversations(self, **_kwargs):
+        self.scans += 1
+        y = 40 + self.scans * 50
+        name = _MockUiaNode(
+            be.CT_GROUP, name=self.target["candidate_name"],
+            bounds={"x": -260, "y": y + 8, "width": 40, "height": 18},
+        )
+        row = _MockUiaNode(
+            be.CT_LIST_ITEM, children=[name],
+            bounds={"x": -290, "y": y, "width": 240, "height": 46},
+        )
+        return [dict(self.target, element=row)]
+
+    def _click(self, hwnd, x, y):
+        self.clicks.append((hwnd, x, y))
+        return True
+
+    def dispatch_action(self, _element):
+        raise AssertionError("UIA action must not be used to open a chat row")
+
+    def read_current_chat_dialog(self, **_kwargs):
+        return self.dialogs[min(len(self.clicks) - 1, len(self.dialogs) - 1)]
+
+
+class DialogMouseClickTests(unittest.TestCase):
+    @staticmethod
+    def dialog(name="候选人甲", **details):
+        return {
+            "ok": True, "candidate_name": name, "job_title": "装配检验员",
+            "conversation_id": "conv-demo-header",
+            "chat_diagnostics": {"header_name_masked": name[0] + "***"},
+            **details,
+        }
+
+    def adapter(self, **kwargs):
+        clock = _FakeClock()
+        return _DialogAdapter(sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, **kwargs)
+
+    def test_old_header_retries_using_fresh_leaf_group_coordinates(self):
+        adapter = self.adapter(dialogs=[self.dialog("候选人乙"), self.dialog()])
+        self.assertTrue(adapter.open_chat_conversation(adapter.target, timeout_s=0.4)["ok"])
+        self.assertEqual(adapter.clicks, [(1, -240, 107), (1, -240, 157)])
+
+    def test_stale_header_is_blocked_after_one_retry(self):
+        adapter = self.adapter(dialogs=[self.dialog("测试姓名")])
+        result = adapter.open_chat_conversation(adapter.target, timeout_s=0.4)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["detail_reason"], "conversation_candidate_mismatch")
+        self.assertEqual(result["chat_diagnostics"]["header_name_masked"], "测***")
+        self.assertEqual(result["chat_diagnostics"]["click_points"], [(-240, 107), (-240, 157)])
+        self.assertNotIn("测试姓名", repr(result))
+
+    def test_missing_header_job_is_not_filled_from_stale_target(self):
+        adapter = self.adapter(dialogs=[self.dialog(job_title="")])
+        result = adapter.open_chat_conversation(adapter.target, timeout_s=0.4)
+        self.assertEqual(result["detail_reason"], "missing_job_identity")
+
+    def test_same_header_with_different_selected_row_is_rejected(self):
+        adapter = self.adapter(dialogs=[self.dialog(selected_row_id="conv-other-row")])
+        result = adapter.open_chat_conversation(adapter.target, timeout_s=0.4)
+        self.assertEqual(result["detail_reason"], "conversation_id_mismatch")
+
+    def test_missing_fresh_row_never_clicks_cached_element(self):
+        adapter = self.adapter()
+        adapter.scan_chat_conversations = lambda **_kw: []
+        result = adapter.open_chat_conversation(adapter.target)
+        self.assertEqual(result["reason"], "conversation_row_not_clickable")
+        self.assertEqual(adapter.clicks, [])
+
+    def test_error_after_first_click_short_circuits_switch(self):
+        adapter = self.adapter(error_after_click=True)
+        result = adapter.open_chat_conversation(adapter.target)
+        self.assertEqual(result["reason"], "boss_app_error")
+        self.assertEqual(len(adapter.clicks), 1)
+
+    def test_pause_after_first_click_short_circuits_switch(self):
+        adapter = self.adapter()
+        result = adapter.open_chat_conversation(
+            adapter.target, cancel_check_fn=lambda: "manual_pause" if adapter.clicks else None,
+        )
+        self.assertEqual(result["reason"], "cancelled:manual_pause")
+        self.assertEqual(len(adapter.clicks), 1)
+
+
+class Win32MouseTests(unittest.TestCase):
+    def test_click_uses_screen_coordinates_and_blocks_other_windows(self):
+        def cursor_position(point):
+            point._obj.x, point._obj.y = -240, 107
+            return True
+
+        user32 = SimpleNamespace(
+            IsWindowEnabled=Mock(return_value=True), WindowFromPoint=Mock(return_value=3),
+            GetAncestor=Mock(return_value=1), SetCursorPos=Mock(return_value=True),
+            GetCursorPos=Mock(side_effect=cursor_position), mouse_event=Mock(),
+        )
+        backend = be.Win32BossBackend()
+        with patch.object(be.os, "name", "nt"), patch.object(be.ctypes, "WinDLL", return_value=user32, create=True), \
+                patch.object(backend, "_enable_dpi"):
+            self.assertTrue(backend.click_screen_point(1, -240, 107))
+            user32.SetCursorPos.assert_called_once_with(-240, 107)
+            self.assertEqual([call.args[0] for call in user32.mouse_event.call_args_list], [2, 4])
+            user32.mouse_event.reset_mock()
+            user32.GetAncestor.return_value = 4
+            self.assertFalse(backend.click_screen_point(1, -240, 107))
+            user32.mouse_event.assert_not_called()
+
+
+class GreetingReplyLockTests(unittest.TestCase):
+    def test_greeting_navigation_waits_for_reply_to_release_shared_lock(self):
+        loop = egl.ElectronGreetingLoop.__new__(egl.ElectronGreetingLoop)
+        loop._ui_lock = threading.RLock()
+        loop._config_lock = threading.RLock()
+        loop.boss_job_title = ""
+        loop._pre_action_gate = Mock()
+        loop._emit_log = Mock()
+        loop.config = SimpleNamespace(recommend_ready_timeout_s=1, poll_interval_s=0.1)
+        entered = threading.Event()
+        navigated = threading.Event()
+        loop.boss = SimpleNamespace(
+            ensure_recommend_page=lambda **_kw: navigated.set() or {"ok": True},
+        )
+
+        def greet():
+            entered.set()
+            loop._ensure_recommend_ready({"active_module": "chat"})
+
+        worker = threading.Thread(target=greet, daemon=True)
+        with loop._ui_lock:
+            worker.start()
+            self.assertTrue(entered.wait(1))
+            self.assertFalse(navigated.wait(0.05))
+        worker.join(1)
+        self.assertTrue(navigated.is_set())
+        self.assertFalse(worker.is_alive())
+
+
+class _BossErrorReplyBoss(_IdentityReplyBoss):
+    def __init__(self, conversations, error):
+        super().__init__(conversations)
+        self.error = error
+
+    def open_chat_conversation(self, _item, **_kwargs):
+        return {
+            "ok": False,
+            "reason": "boss_app_error",
+            "detail_reason": "boss_error_dialog_blocks_chat_pane",
+            "boss_error": dict(self.error),
+            "chat_diagnostics": {"title_source": "none", "selected_row_count": 0},
+        }
+
+
+class AutoReplyBossErrorTests(unittest.TestCase):
+    def test_round_freezes_instead_of_retrying_switch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            boss = _BossErrorReplyBoss(
+                [_row_item()],
+                {
+                    "title": "Error",
+                    "text_summary": "A JavaScript error occurred in the main process",
+                    "matched_signal": "JavaScript error",
+                },
+            )
+            logs: list[str] = []
+            controller = ear.ElectronAutoReplyController(
+                boss_adapter=boss,
+                anomaly_monitor=am.AnomalyMonitor(boss_adapter=boss),
+                platform_client=_FakePlatformForReply(),
+                config_provider=_make_test_provider(root),
+                reply_db_path=root / "reply.sqlite3",
+                reply_prefs_root=root,
+                on_log=lambda _lvl, msg: logs.append(msg),
+                sleep_fn=lambda _s: None,
+            )
+            result = controller.process_unread_round(trigger="test_poll")
+            self.assertEqual(result["reason"], "anomaly:boss_app_error", result)
+            self.assertEqual(result["outcomes"][0]["action"], "frozen")
+            self.assertEqual(boss.sent_batches, [])
+            self.assertEqual(controller.anomaly_monitor.active_alert_dict()["code"], "boss_app_error")
+            self.assertTrue(any("BOSS 客户端自身异常弹窗" in message for message in logs))
+            diagnostics = diagnostics_from(logs)
+            identity = next(d for d in diagnostics if d["stage"] == "dialog_identity")
+            self.assertFalse(identity["ok"])
+            self.assertEqual(identity["reason"], "boss_app_error")
+
+
+class _WakeBackend:
+    def __init__(self, exe: Path) -> None:
+        self.exe = exe
+        self.processes = [be.ProcessInfo(pid=200, exe="boss-zhipin.exe", path=str(exe))]
+        self.windows = [
+            be.WindowInfo(
+                hwnd=0x3102A,
+                pid=200,
+                class_name="Chrome_WidgetWin_0",
+                title="BOSS直聘",
+                is_visible=False,
+                is_iconic=True,
+                width=1200,
+                height=800,
+            )
+        ]
+        self.docs_by_hwnd = {
+            0x3102A: [
+                be.DocumentInfo(
+                    runtime_id=(1, 2),
+                    url="https://www.zhipin.com/web/chat/recommend",
+                    source_hwnd=0x3102A,
+                )
+            ]
+        }
+        self.launched: list[Path] = []
+        self.wake_calls: list[int] = []
+
+    def list_display_monitors(self):
+        return [
+            {
+                "index": 0,
+                "is_primary": True,
+                "device": r"\\.\DISPLAY1",
+                "rect": [0, 0, 2560, 1600],
+                "work_rect": [0, 0, 2560, 1520],
+            }
+        ]
+
+    def list_boss_processes(self):
+        return list(self.processes)
+
+    def list_top_windows(self, pids):
+        return [w for w in self.windows if w.pid in pids]
+
+    def list_render_child_hwnds(self, _hwnd):
+        return []
+
+    def find_documents_for_hwnd(self, hwnd):
+        return list(self.docs_by_hwnd.get(int(hwnd), []))
+
+    def read_window_texts(self, _hwnd):
+        return []
+
+    def wake_window(self, hwnd):
+        self.wake_calls.append(int(hwnd))
+        for w in self.windows:
+            if int(w.hwnd) == int(hwnd):
+                w.is_visible = True
+                w.is_iconic = False
+        return True
+
+    def launch_exe(self, exe_path):
+        self.launched.append(Path(exe_path))
+
+    def capture_print_window_bgra(self, _hwnd, flags=be.PW_RENDERFULLCONTENT):
+        return b"", 0, 0
+
+
+class WakeLaunchGuardTests(unittest.TestCase):
+    def test_existing_main_process_is_woken_without_launching_second_instance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "boss-zhipin.exe"
+            exe.write_bytes(b"stub")
+            backend = _WakeBackend(exe)
+            clock = _FakeClock()
+            adapter = be.BossElectronAdapter(
+                backend=backend, exe_path=exe, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic
+            )
+            res = adapter.wake_from_tray(timeout_s=2.0, poll_interval_s=0.2)
+            self.assertTrue(res["woke"], res)
+            self.assertTrue(res["reused_existing"])
+            self.assertFalse(res["launched"])
+            self.assertEqual(res["existing_main_process_count"], 1)
+            self.assertEqual(backend.wake_calls, [0x3102A])
+            self.assertEqual(backend.launched, [])
+
+    def test_no_main_process_launches_exactly_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "boss-zhipin.exe"
+            exe.write_bytes(b"stub")
+
+            class _EmptyBackend(_WakeBackend):
+                def __init__(self, exe_path: Path) -> None:
+                    super().__init__(exe_path)
+                    self.processes = []
+
+                def launch_exe(self, exe_path):
+                    super().launch_exe(exe_path)
+                    self.processes = [be.ProcessInfo(pid=200, exe="boss-zhipin.exe", path=str(exe_path))]
+                    for w in self.windows:
+                        w.is_visible = True
+                        w.is_iconic = False
+
+            backend = _EmptyBackend(exe)
+            clock = _FakeClock()
+            adapter = be.BossElectronAdapter(
+                backend=backend, exe_path=exe, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic
+            )
+            res = adapter.wake_from_tray(timeout_s=2.0, poll_interval_s=0.2)
+            self.assertTrue(res["woke"], res)
+            self.assertTrue(res["launched"])
+            self.assertFalse(res["reused_existing"])
+            self.assertEqual(backend.launched, [exe])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -591,6 +591,9 @@ class SidecarServer:
         self.log("warning", "anomaly_monitor", f"run_frozen code={alert.get('code')} run_id={run_id}")
         code_val = str(alert.get("code") or "")
         if code_val == "human_verification_required" or str(alert.get("severity") or "") == "critical":
+            # BOSS's own crash dialog is reported under the existing boss_ui_error
+            # category so the platform schema stays unchanged; the structured code
+            # (boss_app_error) is still carried in context_json.
             self._safe_auto_report(
                 trigger_stage="auto_greet",
                 error_type="captcha_freeze" if code_val == "human_verification_required" else "boss_ui_error",
@@ -947,12 +950,26 @@ class SidecarServer:
 
     def _rpc_system_wake_boss(self, params: dict[str, Any]) -> dict[str, Any]:
         timeout_s = float(params.get("timeout_seconds", 5.0))
-        result = dict(self.boss.wake_from_tray(timeout_s=timeout_s))
+        with self._boss_ui_lock:
+            result = dict(self.boss.wake_from_tray(timeout_s=timeout_s))
         state_name = str(result.get("state") or "not_running")
         result.setdefault("ok", bool(result.get("woke") or state_name in ("workbench_ready", "login_page")))
         result.setdefault("message", self._boss_state_summary(state_name))
-        self.emit_event("event.boss_window", {"state": state_name, "window": result.get("window")})
-        self.log("info", "boss_electron", f"wake_boss state={state_name}")
+        self.emit_event(
+            "event.boss_window",
+            {
+                "state": state_name,
+                "window": result.get("window"),
+                "launched": result.get("launched"),
+                "reused_existing": result.get("reused_existing"),
+            },
+        )
+        self.log(
+            "info",
+            "boss_electron",
+            f"wake_boss state={state_name} launched={result.get('launched')} "
+            f"reused_existing={result.get('reused_existing')}",
+        )
         return result
 
     def _rpc_system_recall_boss(self, _params: dict[str, Any]) -> dict[str, Any]:
@@ -2361,6 +2378,8 @@ class SidecarServer:
         if control == "paused":
             if pause_reason == "human_verification_required":
                 return "人机验证暂停（等待人工完成）"
+            if pause_reason == "boss_app_error":
+                return "BOSS 自身错误暂停（等待人工处理）"
             return f"已暂停（{pause_reason}）" if pause_reason else "已暂停"
         if control == "stopped":
             return "已安全终止"
@@ -2515,8 +2534,12 @@ class SidecarServer:
         payload = dict(alert or {})
         payload.setdefault("run_id", run_id)
         code = str(payload.get("code") or "")
-        if code == anomaly_mod.AnomalyCode.HUMAN_VERIFICATION_REQUIRED.value:
-            # Hard safety invariant: human verification MUST be critical with sound + toast + freeze.
+        if code in (
+            anomaly_mod.AnomalyCode.HUMAN_VERIFICATION_REQUIRED.value,
+            anomaly_mod.AnomalyCode.BOSS_APP_ERROR.value,
+        ):
+            # Hard safety invariant: human verification and BOSS's own crash dialog
+            # MUST be critical with sound + toast + freeze.
             payload["severity"] = "critical"
             payload["play_sound"] = True
             payload["send_toast"] = True
