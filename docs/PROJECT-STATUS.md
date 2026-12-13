@@ -2,9 +2,9 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **当前代码版本**：`v0.0.1-beta.11`（`beta` 测试版通道，`main` 正式版为 `v0.0.1`，纪元 `epoch: 2`）
+- **当前代码版本**：`v0.0.1-beta.12`（`beta` 测试版通道，`main` 正式版为 `v0.0.1`，纪元 `epoch: 2`）
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
-- **更新日期**：`2026-12-13`
+- **更新日期**：`2026-12-14`
 
 ---
 
@@ -19,7 +19,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.11）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.12）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -61,9 +61,9 @@ boss-hosting-desktop/
 │       │   ├── beta6_codex_15_findings.test.ts # 0.0.1-beta.6 告警清除防误抹、强制起步岗位对齐与退出超时前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.11）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.11）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.11）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.12）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.12）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.12）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -74,7 +74,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.0.1-beta.11、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.0.1-beta.12、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -83,7 +83,7 @@ boss-hosting-desktop/
 │   ├── resume_image.py                 # 本机 OCR PNG 与复核截图 WebP 内存编码
 │   ├── updater.py                      # 双通道自动更新、防 v0.1.0 回退、SHA-256 校验与便携版热替换脚本
 │   ├── error_reporter.py               # 严格脱敏错误上报器与持久化离线重试队列
-│   ├── adapters/boss_electron.py       # BOSS Electron Win32 UIA3 自动化（多 DPI 副屏安全裁剪、消息未读会话扫描与零抢焦点发信）
+│   ├── adapters/boss_electron.py       # BOSS Electron Win32 UIA3 自动化（多 DPI 副屏安全裁剪、Text+Group 会话行头岗位标题解析、消息未读会话扫描与零抢焦点发信）
 │   ├── virtual_display.py              # Parsec VDD 虚拟副屏自动安装、启用与检测
 │   ├── electron_greeting_loop.py       # 推荐牛人自动筛选与打招呼主循环（支持当前简历强制起步、防卡同一候选人与自动回复穿插）
 │   ├── electron_auto_reply.py          # 原生 BOSS Electron 自动回复控制器（独立高频轮询 + 打招呼联动穿插 + 当前对话框强制回复）
@@ -109,7 +109,7 @@ boss-hosting-desktop/
 ## 二、截至 v0.0.1 已完成能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。Beta 应用与内核统一为 `0.0.1-beta.11`，Windows 清单为 `0.0.1.11`，设置页显示完整版本与通道。
+- **同通道版本同步**。Beta 应用与内核统一为 `0.0.1-beta.12`，Windows 清单为 `0.0.1.12`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.0.1-x64.exe`、`BossHostingDesktop-0.0.1-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -159,6 +159,15 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1-beta.12`（2026-12-14，自动回复会话行头 Group 岗位标题）
+
+- **根因确认**：用 UIA 在真实 BOSS Electron 上实测，每个会话行是 `ListItem(50007)`：未读角标 Group 内含 Text 数字；行头容器 Group 内的时间是 Text，而候选人姓名与岗位标题都是**无子节点的 Group(50026)**；预览容器 Group 内含消息 Text。beta.11 的 `extract_chat_conversations` 只把 `CT_TEXT` 放进 `positioned`，行头 Text 只剩未读数字与时间；`len(header_texts)==1` 分支把未读角标「2」的 bounds 当作 `name_bounds`，几何过滤把姓名 Group 与岗位标题 Group 一起收进 `semantic_titles`，长度 ≥2 即 `title_conflict` / `row_job_label_conflict`，最终 `missing_job_title` 全部转人工。
+- **行头解析**：新增 `_collect_chat_header_row_labels`，把行头同一视觉行内所有带 bounds、非空 name 的 Text 与叶子 Group/Hyperlink 按 x 排序，排除未读数字、时间、筛选/控件文案、消息片段与有子节点的未读角标/头像容器；最左标签为候选人姓名，其余为岗位标题候选。
+- **标题判定**：优先精确匹配 `known_job_titles`（唯一命中才采用）；否则仅有一个候选标签时直接采用「紧挨姓名右侧」的 Group；两个及以上候选且已知标题无法唯一区分时保留真冲突（`row_header_group_conflict`），并把 `title_candidates` 两个候选值写入诊断，禁止静默回退。姓名不再进入 `semantic_titles`，时间、预览与未读数字同样排除。
+- **身份不变**：beta.11 的 native row id / composite / 位置槽身份逻辑完全未改，仅修正标题与冲突判定。
+- **回归**：新增 `tests/test_beta12_structured_chat_rows.py`，用合成 fixture（ListItem + 未读 Text + 行头 Group[姓名, 岗位标题] + 预览 Group）覆盖同名不同行、标题含「+」与数字、无已知标题、行头三个 Group（含来源岗位冲突且记录两个候选值）、已知标题消歧、legacy timestamp_first 以及结构化行驱动真实回复；原有 beta.11/beta.7 布局测试不回归。
+- **发版**：全端统一升至 `0.0.1-beta.12`（`app.manifest: 0.0.1.12`，`channel: "beta"`，`epoch: 2`），改动仅合入 `beta`。
 
 ### `v0.0.1-beta.11`（2026-12-13，自动回复会话身份与职位标题）
 
