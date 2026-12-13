@@ -334,6 +334,33 @@ class ElectronAutoReplyController:
 
     # ------------------------------------------------------------------ Mapping & Cloud RAG
 
+    def _known_boss_job_titles(self) -> tuple[str, ...]:
+        """Collect locally known BOSS published titles for row title/preview disambiguation."""
+        titles: set[str] = set()
+        if self.platform_client is not None:
+            with contextlib.suppress(Exception):
+                for mapping in self.platform_client.daily_mappings_list() or []:
+                    if isinstance(mapping, dict):
+                        title = str(mapping.get("boss_published_title") or mapping.get("job_title") or "").strip()
+                        if title:
+                            titles.add(title)
+            with contextlib.suppress(Exception):
+                active = dict(self.platform_client.active_mapping or {})
+                title = str(active.get("boss_published_title") or active.get("job_title") or "").strip()
+                if title:
+                    titles.add(title)
+        with contextlib.suppress(Exception):
+            prefs = self._open_preferences()
+            for _acc, entry in (prefs.data.get("accounts") or {}).items():
+                if not isinstance(entry, dict):
+                    continue
+                for rec in entry.get("records") or []:
+                    if isinstance(rec, dict):
+                        title = str(rec.get("boss_title") or "").strip()
+                        if title:
+                            titles.add(title)
+        return tuple(sorted(titles, key=len, reverse=True))
+
     def _resolve_job_mapping(
         self,
         dialog_job_title: str,
@@ -701,7 +728,13 @@ class ElectronAutoReplyController:
         candidate_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
         alias = mask_candidate_alias(candidate_name)
         job_title = " ".join(str(dialog.get("job_title") or "").split()).strip()
-        conv_id = str(dialog.get("conversation_id") or "").strip()
+        # Same masked name + same job can legitimately appear twice on one screen;
+        # the unique row identity (native id or composite position slot) must key
+        # dedupe fingerprints and pending retries instead of the shared base id.
+        conv_id = (
+            str(dialog.get("selected_row_id") or "").strip()
+            or str(dialog.get("conversation_id") or "").strip()
+        )
         if not valid_id:
             self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason=_chat_diagnostic_reason(id_reason))
             msg = f"聊天会话身份不完整（{id_reason}），为防止错发已中止自动回复"
@@ -1117,7 +1150,10 @@ class ElectronAutoReplyController:
                 }
 
             navigated_chat = bool(nav_res.get("navigated")) or nav_res.get("previous_module") != "chat"
-            conversations = self.boss.scan_chat_conversations(recover_unread_tab=(badge_count > 0))
+            known_titles = self._known_boss_job_titles()
+            conversations = self.boss.scan_chat_conversations(
+                recover_unread_tab=(badge_count > 0), known_job_titles=known_titles,
+            )
             unread_items = [c for c in conversations if c.get("is_unread")]
 
             with self._state_lock:
@@ -1154,7 +1190,7 @@ class ElectronAutoReplyController:
                 None,
             )
             if selected_item is not None and not targets:
-                cur_dlg = self.boss.read_current_chat_dialog()
+                cur_dlg = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
                 if cur_dlg.get("ok") and not cur_dlg.get("closed") and not str(cur_dlg.get("draft") or "").strip():
                     msgs = cur_dlg.get("messages") or []
                     if msgs and msgs[-1].get("role") == "candidate":
@@ -1186,13 +1222,21 @@ class ElectronAutoReplyController:
 
                 has_name = bool(cand_name) and cand_name not in be._PLACEHOLDER_CHAT_CANDIDATE_NAMES
                 identity_ok = has_name and bool(row_conv_id) and not item.get("identity_ambiguous")
+                diagnostics = item.get("chat_diagnostics") or {}
                 self._log_job_diagnostic(
                     trace_id, "conversation_row", ok=bool(identity_ok),
                     reason="ok" if identity_ok else "conversation_identity_incomplete",
                     selected=bool(item.get("is_selected")), unread=bool(item.get("is_unread")),
                     has_name=has_name, has_conversation_id=bool(row_conv_id),
-                    identity_ambiguous=bool(item.get("identity_ambiguous")), title_state=_chat_title_state(row_job),
-                    parser=item.get("chat_diagnostics", {}),
+                    identity_ambiguous=bool(item.get("identity_ambiguous")),
+                    identity_source=str(item.get("identity_source") or "unknown"),
+                    identity_conflict_source=str(item.get("identity_conflict_source") or ""),
+                    identity_slot=int(item.get("identity_slot") or 0),
+                    has_native_row_id=bool(item.get("native_conversation_id")),
+                    title_state=_chat_title_state(row_job),
+                    title_source=str(diagnostics.get("title_source") or "none"),
+                    title_conflict=bool(item.get("title_conflict")),
+                    parser=diagnostics,
                 )
                 if not identity_ok:
                     msg = f"会话列表项缺少稳定身份标识（{alias}），已转人工处理"
@@ -1201,7 +1245,7 @@ class ElectronAutoReplyController:
                     continue
 
                 if not row_job and item.get("is_selected"):
-                    current = self.boss.read_current_chat_dialog()
+                    current = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
                     valid, id_reason = be._has_valid_chat_identity(current)
                     same_row = current.get("selected_row_id") == row_conv_id
                     same_name = current.get("candidate_name") == cand_name
@@ -1216,13 +1260,17 @@ class ElectronAutoReplyController:
                     )
                     if recovered:
                         row_job = str(current["job_title"])
-                        row_conv_id = str(current["conversation_id"])
-                        item = {**item, "job_title": row_job, "conversation_id": row_conv_id}
+                        item = {**item, "job_title": row_job}
+                        diagnostics["title_source"] = str((current.get("chat_diagnostics") or {}).get("title_source") or "selected_row")
 
                 if not row_job or row_job in be._PLACEHOLDER_CHAT_JOB_TITLES:
                     self._log_job_diagnostic(
                         trace_id, "job_handoff", ok=False, reason="missing_job_title",
                         title_state=_chat_title_state(row_job), mapping_attempted=False,
+                        identity_source=str(item.get("identity_source") or "unknown"),
+                        title_source=str(diagnostics.get("title_source") or "none"),
+                        title_conflict=bool(item.get("title_conflict")),
+                        has_preview=bool(str(item.get("preview") or "").strip()),
                     )
                     self._clear_pending_retry_conversation(row_conv_id)
                     with self._state_lock:
@@ -1298,6 +1346,7 @@ class ElectronAutoReplyController:
                     expected_name=cand_name,
                     expected_job=row_job,
                     expected_conv_id=row_conv_id,
+                    expected_native_conv_id=str(item.get("native_conversation_id") or ""),
                 )
                 dlg_job = " ".join(str(dialog.get("job_title") or "").split()).strip()
                 self._log_job_diagnostic(
@@ -1453,7 +1502,7 @@ class ElectronAutoReplyController:
                 }
 
             trace_id = uuid.uuid4().hex[:8]
-            dialog = self.boss.read_current_chat_dialog()
+            dialog = self.boss.read_current_chat_dialog(known_job_titles=self._known_boss_job_titles())
             valid_id, id_reason = be._has_valid_chat_identity(dialog)
             self._log_job_diagnostic(
                 trace_id, "force_dialog_read", ok=bool(dialog.get("ok") and valid_id),

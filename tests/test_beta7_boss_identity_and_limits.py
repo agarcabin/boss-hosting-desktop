@@ -1,4 +1,4 @@
-﻿"""Regression fixtures with synthetic BOSS rows, dialogs, job cards and notices."""
+"""Regression fixtures with synthetic BOSS rows, dialogs, job cards and notices."""
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -154,10 +154,11 @@ class ChatLayoutTests(unittest.TestCase):
         walker.link(doc)
         rows = be.extract_chat_conversations(doc, walker=walker)
         self.assertEqual([(r["candidate_name"], r["job_title"]) for r in rows], [
-            ("样例甲", "装配检验员"), ("样例乙", "设备维护"), ("样例丙", ""),
+            ("样例甲", "装配检验员"), ("样例乙", "设备维护"), ("样例丙", "装配检验员"),
             ("样例丁", ""), ("样例戊", "岗丙"), ("样例己", "包装检验"),
         ])
-        self.assertTrue(rows[3]["identity_ambiguous"])
+        self.assertTrue(rows[3]["title_conflict"])
+        self.assertFalse(rows[3].get("identity_ambiguous"))
         self.assertEqual(rows[0]["chat_diagnostics"]["token_count"], 3)
 
     def test_combined_header_enters_exact_row_mapping(self):

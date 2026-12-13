@@ -59,7 +59,7 @@ interface PlatformAuthGateProps {
 export function PlatformAuthGate({
   status,
   standalone = false,
-  appVersion = '0.0.1-beta.10',
+  appVersion = '0.0.1-beta.11',
   releaseChannel = 'beta',
   onAuthenticated,
   onEnterOffline,

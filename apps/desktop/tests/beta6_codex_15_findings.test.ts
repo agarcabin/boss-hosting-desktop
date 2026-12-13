@@ -90,9 +90,9 @@ describe('0.0.1-beta.6 Codex 15-finding frontend & host regression guards', () =
     const pkg = JSON.parse(readFileSync(resolve(desktopRoot, 'package.json'), 'utf-8'));
     const tauriConf = JSON.parse(readFileSync(resolve(desktopRoot, 'src-tauri/tauri.conf.json'), 'utf-8'));
     const engVer = JSON.parse(readFileSync(resolve(repoRoot, 'engine/version.json'), 'utf-8'));
-    assert.equal(pkg.version, '0.0.1-beta.10');
-    assert.equal(tauriConf.version, '0.0.1-beta.10');
-    assert.equal(engVer.version, '0.0.1-beta.10');
+    assert.equal(pkg.version, '0.0.1-beta.11');
+    assert.equal(tauriConf.version, '0.0.1-beta.11');
+    assert.equal(engVer.version, '0.0.1-beta.11');
     assert.equal(engVer.channel, 'beta');
     assert.equal(engVer.epoch, 2);
   });
