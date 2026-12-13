@@ -6897,6 +6897,7 @@ class BossElectronAdapter:
         sleep_fn = getattr(self, "_sleep", time.sleep)
         deadline = monotonic_fn() + max(0.3, float(timeout_s))
         last_mismatch_reason = "conversation_not_opened"
+        dialog: dict[str, Any] = {}
         while True:
             st = self.detect_state(ax_timeout_s=0.3)
             st_abort = _detect_state_chat_abort_reason(st)
@@ -6923,6 +6924,7 @@ class BossElectronAdapter:
             "ok": False,
             "reason": "conversation_mismatch" if was_selected else "conversation_switch_timeout",
             "detail_reason": last_mismatch_reason,
+            "chat_diagnostics": dialog.get("chat_diagnostics", {}),
         }
 
     def read_current_chat_dialog(
@@ -7468,8 +7470,10 @@ def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
     job_title = ""
     preview = ""
     job_in_header = False
+    layout = "no_timestamp"
 
     if _CHAT_CONTACT_DATE_RE.fullmatch(rem[0]):
+        layout = "timestamp_first"
         # Standard BOSS row order: [unread], date, candidate_name, job_title, [preview...]
         date_str = rem[0]
         if len(rem) < 2:
@@ -7478,12 +7482,14 @@ def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
         job_title = rem[2] if len(rem) >= 3 else ""
         preview = " ".join(rem[3:]) if len(rem) >= 4 else ""
     elif len(rem) >= 2 and _CHAT_CONTACT_DATE_RE.fullmatch(rem[1]):
+        layout = "timestamp_after_name"
         # Alternate row order: [unread], candidate_name, date, job_title, [preview...]
         candidate_name = rem[0]
         date_str = rem[1]
         job_title = rem[2] if len(rem) >= 3 else ""
         preview = " ".join(rem[3:]) if len(rem) >= 4 else ""
     elif len(rem) >= 3 and _CHAT_CONTACT_DATE_RE.fullmatch(rem[2]):
+        layout = "timestamp_after_title"
         # Current layout: candidate and job share the first line with the timestamp.
         candidate_name, job_title, date_str = rem[:3]
         preview = " ".join(rem[3:])
@@ -7495,7 +7501,8 @@ def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
 
     if not candidate_name or candidate_name in _CHAT_FILTER_TABS or _looks_like_chat_message_snippet(candidate_name):
         return None
-    if job_title and not job_in_header and _looks_like_chat_message_snippet(job_title):
+    title_looks_like_preview = bool(job_title and not job_in_header and _looks_like_chat_message_snippet(job_title))
+    if title_looks_like_preview:
         preview = " ".join(part for part in (job_title, preview) if part)
         job_title = ""
     outbound_preview = preview.startswith(("[送达]", "[已读]", "[未读]"))
@@ -7507,6 +7514,11 @@ def parse_chat_contact_row_texts(values: list[str]) -> dict[str, Any] | None:
         "candidate_name": candidate_name,
         "job_title": job_title,
         "preview": preview,
+        "chat_diagnostics": {
+            "layout": layout,
+            "token_count": len(tokens),
+            "title_looks_like_preview": title_looks_like_preview,
+        },
     }
 
 
@@ -7567,6 +7579,7 @@ def extract_chat_conversations(
         texts: list[str] = []
         positioned: list[tuple[dict[str, int], str]] = []
         has_unread_class = False
+        text_source = "descendant_text"
         for sub in iter_raw_descendants(row, walker=walker, max_nodes=40):
             if _element_is_offscreen(sub):
                 continue
@@ -7579,6 +7592,7 @@ def extract_chat_conversations(
                     texts.append(t)
                     positioned.append((_element_bounds(sub), t))
         if not texts:
+            text_source = "row_name"
             own = " ".join(_element_name(row).split()).strip()
             if own:
                 texts = [own]
@@ -7595,6 +7609,7 @@ def extract_chat_conversations(
             if len(header_texts) == 2 or (len(header_texts) == 3 and _CHAT_UNREAD_NUM_RE.fullmatch(header_texts[0])):
                 used = {i for _, i in header}
                 texts = [*header_texts, stamp, *(t for i, (_, t) in enumerate(positioned) if i not in used and t != stamp)]
+                text_source = "positioned_header"
         parsed = parse_chat_contact_row_texts(texts)
         if parsed is None:
             continue
@@ -7602,6 +7617,7 @@ def extract_chat_conversations(
             parsed["is_unread"] = True
             parsed["unread_count"] = max(1, int(parsed["unread_count"] or 0))
         aid = _CHAT_CONVERSATION_AID_RE.fullmatch(_element_automation_id(row))
+        parsed["chat_diagnostics"].update(text_source=text_source, has_native_row_id=bool(aid))
         conv_id = (
             "boss-conv-" + hashlib.sha256(aid.group(1).encode()).hexdigest()[:20]
             if aid else _make_chat_conversation_id(parsed["candidate_name"], parsed["job_title"])
@@ -7644,6 +7660,7 @@ def extract_current_chat_dialog(
     send_btn: Any = None
     header_name = ""
     header_job = ""
+    title_source = "none"
     gender = ""
     closed = False
     class_msg_nodes: list[Any] = []
@@ -7690,6 +7707,8 @@ def extract_current_chat_dialog(
                 if _element_control_type(s) == CT_TEXT and _element_name(s).strip()
             ]
             header_job = " ".join(sub_txts).strip() or nm
+            if header_job:
+                title_source = "header_class"
 
         if "message-item" in cls_tokens or any(t in cls_tokens for t in ("item-friend", "item-myself", "item-system")):
             class_msg_nodes.append(desc)
@@ -7703,6 +7722,8 @@ def extract_current_chat_dialog(
             m_pos = _CHAT_POSITION_CARD_RE.fullmatch(nm)
             if m_pos and in_header and not header_job:
                 header_job = m_pos.group(1).strip()
+                if header_job:
+                    title_source = "header_position_card"
             if nm in ("男", "男性", "性别：男"):
                 gender = "male"
             elif nm in ("女", "女性", "性别：女"):
@@ -7740,24 +7761,35 @@ def extract_current_chat_dialog(
             for idx_t, cand_txt in enumerate(top_texts):
                 if cand_txt in ("沟通职位", "沟通职位：") and idx_t + 1 < len(top_texts):
                     header_job = top_texts[idx_t + 1]
+                    title_source = "header_label"
                     break
 
+    diagnostics = {
+        "selected_row_count": len(selected_rows),
+        "has_header_name": bool(header_name),
+        "has_header_title": bool(header_job),
+        "has_selected_row_title": bool((selected_conv or {}).get("job_title")),
+        "title_source": title_source,
+    }
     if selected_conv is not None:
         if selected_conv.get("identity_ambiguous"):
-            return {"ok": False, "reason": "conversation_identity_ambiguous"}
+            return {"ok": False, "reason": "conversation_identity_ambiguous", "chat_diagnostics": diagnostics}
         row_name = str(selected_conv.get("candidate_name") or "")
         row_job = str(selected_conv.get("job_title") or "")
         if (header_name and header_name != row_name) or (
             header_job and row_job and not _chat_job_titles_compatible(row_job, header_job)
         ):
-            return {"ok": False, "reason": "conversation_selection_mismatch"}
+            return {"ok": False, "reason": "conversation_selection_mismatch", "chat_diagnostics": diagnostics}
         if header_name == row_name and not header_job:
             header_job = row_job
+            if header_job:
+                diagnostics["title_source"] = "selected_row"
 
     if editor_el is None and not closed:
         return {
             "ok": False,
             "reason": "no_open_chat_dialog",
+            "chat_diagnostics": diagnostics,
             "message": "当前「消息」页未打开任何候选人聊天对话框，请先点击打开一个对话",
         }
 
@@ -7872,6 +7904,7 @@ def extract_current_chat_dialog(
         "reason": "ok",
         "conversation_id": conv_id,
         "selected_row_id": row_id,
+        "chat_diagnostics": diagnostics,
         "candidate_name": candidate_name,
         "candidate_gender": gender,
         "job_title": job_title,

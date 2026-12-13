@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -42,6 +43,28 @@ import llm_client  # noqa: E402
 import state_paths  # noqa: E402
 
 CN_TZ = timezone(timedelta(hours=8))
+
+_CHAT_DIAGNOSTIC_REASONS = frozenset({
+    "ok", "chat_document_missing", "chat_page_not_open", "no_open_chat_dialog", "dialog_unavailable",
+    "conversation_identity_ambiguous", "conversation_identity_incomplete", "conversation_selection_mismatch",
+    "conversation_row_not_clickable", "conversation_not_opened", "conversation_switch_timeout",
+    "conversation_mismatch", "conversation_candidate_mismatch", "conversation_job_mismatch",
+    "conversation_id_mismatch", "missing_candidate_identity", "missing_job_identity",
+    "missing_conversation_id", "anomaly:human_verification_required", "anomaly:login_expired",
+})
+
+
+def _chat_diagnostic_reason(reason: Any) -> str:
+    return reason if isinstance(reason, str) and reason in _CHAT_DIAGNOSTIC_REASONS else "other"
+
+
+def _chat_title_state(title: str) -> str:
+    if not title:
+        return "missing"
+    if title in be._PLACEHOLDER_CHAT_JOB_TITLES:
+        return "placeholder"
+    return "truncated" if title.endswith(("...", "…")) else "present"
+
 
 # Stale non-CAPTCHA anomaly codes safe to auto-clear on explicit operator force-start
 STALE_CLEARABLE_ANOMALY_CODES: frozenset[str] = frozenset(
@@ -246,15 +269,23 @@ class ElectronAutoReplyController:
         except Exception:
             pass
 
-    def _log(self, level: str, message: str) -> None:
+    def _log(self, level: str, message: str, *, update_activity: bool = True) -> None:
         clean = llm_client.redact_pii(str(message or ""))
-        with self._state_lock:
-            self._last_activity = clean[:180]
+        if update_activity:
+            with self._state_lock:
+                self._last_activity = clean[:180]
         if self._on_log is not None:
             try:
                 self._on_log(level, clean)
             except Exception:
                 pass
+
+    def _log_job_diagnostic(self, trace_id: str, stage: str, *, ok: bool, **fields: Any) -> None:
+        if trace_id:
+            # Callers pass only fixed labels, counts and flags. Never serialize UI text or IDs.
+            record = {"trace_id": trace_id, "stage": stage, "ok": ok, **fields}
+            self._log("info", "reply_job_diagnostic " + json.dumps(record, separators=(",", ":")),
+                      update_activity=False)
 
     def _emit_queue_event(self, *, pending_count: int = 0, candidate_label: str | None = None) -> None:
         with self._state_lock:
@@ -306,20 +337,31 @@ class ElectronAutoReplyController:
         dialog_job_title: str,
         *,
         allow_active_fallback: bool = False,
+        trace_id: str = "",
+        stage: str = "job_mapping",
     ) -> dict[str, Any]:
         """Map BOSS conversation job title -> Unified Platform ``(company_id, job_id, reply_enabled)``."""
         clean_title = " ".join(str(dialog_job_title or "").split()).strip()
         daily_list: list[dict[str, Any]] = []
         active_map: dict[str, Any] = {}
+        daily_read = active_read = "no_client"
         if self.platform_client is not None:
-            with contextlib.suppress(Exception):
+            daily_read = active_read = "read_failed"
+            try:
                 daily_list = list(self.platform_client.daily_mappings_list() or [])
-            with contextlib.suppress(Exception):
+                daily_read = "ok"
+            except Exception:
+                pass
+            try:
                 active_map = dict(self.platform_client.active_mapping or {})
+                active_read = "ok"
+            except Exception:
+                pass
 
         # Check local Preferences overrides as well
         local_disabled: set[str] = set()
         local_lookup: list[dict[str, Any]] = []
+        local_read = "read_failed"
         try:
             prefs = self._open_preferences()
             for _acc, entry in (prefs.data.get("accounts") or {}).items():
@@ -333,15 +375,53 @@ class ElectronAutoReplyController:
                         local_lookup.append(rec)
                         if rec.get("enabled") is False:
                             local_disabled.add(bt)
+            local_read = "ok"
         except Exception:
             pass
 
         candidates = list(daily_list)
-        if active_map and all(m.get("job_id") != active_map.get("job_id") for m in candidates if isinstance(m, dict)):
+        active_included = bool(active_map) and all(
+            m.get("job_id") != active_map.get("job_id") for m in candidates if isinstance(m, dict)
+        )
+        if active_included:
             candidates.insert(0, active_map)
+
+        compatible_count = exact_count = match_count = None
+        local_exact_count = 0
+
+        def finish(result: dict[str, Any], *, source: str = "none", reason: str = "matched") -> dict[str, Any]:
+            if trace_id:
+                # Summarize cache candidates by shape, including matching titles with a missing job ID.
+                matching_without_job_id = sum(
+                    1 for m in candidates if isinstance(m, dict) and m.get("job_id") is None
+                    and be._chat_job_titles_compatible(
+                        str(m.get("boss_published_title") or m.get("job_title") or ""), clean_title
+                    )
+                )
+                self._log_job_diagnostic(
+                    trace_id, stage, ok=bool(result.get("mapped")),
+                    reason=reason, title_state=_chat_title_state(clean_title), source=source,
+                    has_job_id=result.get("job_id") is not None, has_company_id=result.get("company_id") is not None,
+                    reply_enabled=bool(result.get("reply_enabled")), allow_active_fallback=allow_active_fallback,
+                    compatible_count=compatible_count, exact_count=exact_count, match_count=match_count,
+                    candidates={
+                        "daily": {"read": daily_read, "count": len(daily_list)},
+                        "active": {"read": active_read, "present": bool(active_map), "included": active_included,
+                                   "has_job_id": active_map.get("job_id") is not None,
+                                   "has_title": bool(active_map.get("boss_published_title") or active_map.get("job_title"))},
+                        "local": {"read": local_read, "count": len(local_lookup),
+                                  "examined_exact_count": local_exact_count},
+                        "matching_without_job_id": matching_without_job_id,
+                    },
+                )
+            return result
+
         if clean_title and self.boss_job_title_is_ambiguous(clean_title):
-            return {"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"}
+            return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"},
+                          reason="ambiguous_published_title")
         best_map: dict[str, Any] | None = None
+        source = "none"
+        compatible_count = exact_count = match_count = 0
         if clean_title:
             matches = [
                 m for m in candidates if isinstance(m, dict) and m.get("job_id") is not None
@@ -350,70 +430,78 @@ class ElectronAutoReplyController:
                 )
             ]
             exact = [m for m in matches if str(m.get("boss_published_title") or m.get("job_title") or "").strip() == clean_title]
+            compatible_count, exact_count = len(matches), len(exact)
             matches = exact or matches
+            match_count = len(matches)
             if len(matches) > 1:
-                return {"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"}
+                return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"},
+                              reason="ambiguous_mapping")
             if matches:
                 best_map = matches[0]
+                source = "active_title_match" if best_map is active_map else "daily"
 
         if best_map is None and allow_active_fallback:
             if active_map and active_map.get("job_id") is not None:
                 best_map = active_map
             elif candidates:
                 best_map = next((m for m in candidates if isinstance(m, dict) and m.get("job_id") is not None), None)
+            source = "active_fallback" if best_map is active_map else "daily_fallback"
 
         if best_map is not None:
             m_title = str(best_map.get("boss_published_title") or best_map.get("job_title") or clean_title or "当前绑定岗位")
             reply_enabled = bool(best_map.get("reply_enabled", True))
             if m_title in local_disabled and not allow_active_fallback:
                 reply_enabled = False
-            return {
+            return finish({
                 "mapped": True,
                 "reply_enabled": True if allow_active_fallback else reply_enabled,
                 "company_id": best_map.get("company_id"),
                 "job_id": best_map.get("job_id"),
                 "job_title": clean_title or m_title,
                 "mapped_boss_title": m_title,
-            }
+            }, source=source, reason="matched" if reply_enabled or allow_active_fallback else "reply_disabled")
 
         # Check local preferences fallback (strictly requires non-empty clean_title match)
         if clean_title and local_lookup:
             for rec in local_lookup:
                 bt = str(rec.get("boss_title") or "").strip()
                 if bt and bt == clean_title:
+                    local_exact_count += 1
                     gp = str(rec.get("greeting_position") or "")
                     jid = int(gp.split(":", 1)[1]) if gp.startswith("cloud:") and gp.split(":", 1)[1].isdigit() else None
                     cid_raw = str(rec.get("cloud_company") or "")
                     cid = int(cid_raw) if cid_raw.isdigit() else None
                     if jid is not None:
-                        return {
+                        local_reply_enabled = allow_active_fallback or bool(rec.get("enabled", True))
+                        return finish({
                             "mapped": True,
-                            "reply_enabled": True if allow_active_fallback else bool(rec.get("enabled", True)),
+                            "reply_enabled": local_reply_enabled,
                             "company_id": cid,
                             "job_id": jid,
                             "job_title": clean_title,
                             "mapped_boss_title": bt,
-                        }
+                        }, source="local", reason="matched" if local_reply_enabled else "reply_disabled")
 
         if allow_active_fallback:
-            return {
+            return finish({
                 "mapped": bool(self.platform_client and self.platform_client.can_use_cloud_rag()),
                 "reply_enabled": True,
                 "company_id": active_map.get("company_id") if active_map else None,
                 "job_id": active_map.get("job_id") if active_map else None,
                 "job_title": clean_title or "当前对话岗位",
                 "mapped_boss_title": clean_title or "当前对话岗位",
-            }
+            }, source="cloud_context_fallback", reason="no_scoped_match")
 
-        return {
+        reason = "missing_job_title" if not clean_title else "job_not_mapped"
+        return finish({
             "mapped": False,
             "reply_enabled": False,
-            "unmapped_reason": "missing_job_title" if not clean_title else "job_not_mapped",
+            "unmapped_reason": reason,
             "company_id": None,
             "job_id": None,
             "job_title": clean_title,
             "mapped_boss_title": "",
-        }
+        }, reason=reason)
 
     def _build_cloud_engine(self) -> tuple[Any, Callable[[], None]]:
         """Instantiate ``combined_reply`` ``Cloud`` wired to ``PlatformClient`` (or local DPAPI RAG fallback)."""
@@ -589,12 +677,17 @@ class ElectronAutoReplyController:
         preview_only: bool = False,
         allow_active_mapping_fallback: bool = False,
         cancel_check_fn: Callable[[], str | None] | None = None,
+        trace_id: str = "",
     ) -> dict[str, Any]:
         valid_id, id_reason = be._has_valid_chat_identity(dialog)
         # The cloud request must carry the mapping resolved for this exact
         # conversation. Never let a partially populated mapping fall through to
         # the platform client's active-job context.
         if not mapping_info.get("mapped") or mapping_info.get("job_id") is None:
+            self._log_job_diagnostic(
+                trace_id, "reply_request", ok=False, reason="job_mapping_required",
+                has_job_id=mapping_info.get("job_id") is not None,
+            )
             return {
                 "ok": False,
                 "action": "manual",
@@ -606,6 +699,7 @@ class ElectronAutoReplyController:
         job_title = " ".join(str(dialog.get("job_title") or "").split()).strip()
         conv_id = str(dialog.get("conversation_id") or "").strip()
         if not valid_id:
+            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason=_chat_diagnostic_reason(id_reason))
             msg = f"聊天会话身份不完整（{id_reason}），为防止错发已中止自动回复"
             self._log("warning", msg)
             return {"ok": False, "action": "manual", "reason": id_reason, "message": msg}
@@ -614,17 +708,20 @@ class ElectronAutoReplyController:
         draft = str(dialog.get("draft") or "").strip()
 
         if dialog.get("closed"):
+            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="conversation_closed")
             msg = f"会话已关闭（{alias}），无法发送回复"
             self._log("warning", msg)
             return {"ok": False, "action": "skipped", "reason": "conversation_closed", "message": msg}
 
         if draft and not preview_only:
+            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="human_draft_present")
             msg = f"检测到聊天输入框内已有人工草稿（{alias}），为避免误发已保留草稿"
             self._log("warning", msg)
             return {"ok": False, "action": "manual", "reason": "human_draft_present", "message": msg}
 
         question = extract_latest_candidate_question(messages, allow_fallback=force)
         if not question and not force:
+            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="latest_message_not_candidate")
             return {
                 "ok": False,
                 "action": "skipped",
@@ -635,6 +732,7 @@ class ElectronAutoReplyController:
         turn_fp = compute_turn_fingerprint(conv_id, messages)
         if not force and not preview_only:
             if turn_fp in self._replied_fingerprints:
+                self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="already_replied_turn")
                 return {
                     "ok": False,
                     "action": "skipped",
@@ -642,6 +740,7 @@ class ElectronAutoReplyController:
                     "message": f"会话 {alias} 当前轮次已回复过，防重跳过",
                 }
             if turn_fp in self._unconfirmed_turns:
+                self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="pending_receipt_verification")
                 return {
                     "ok": False,
                     "action": "skipped",
@@ -652,6 +751,7 @@ class ElectronAutoReplyController:
         if cancel_check_fn is not None:
             creason = cancel_check_fn()
             if creason:
+                self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="cancelled")
                 return {
                     "ok": False,
                     "action": "cancelled",
@@ -689,11 +789,16 @@ class ElectronAutoReplyController:
             "platform_job_id": mapping_info.get("job_id"),
             "platform_company_id": mapping_info.get("company_id"),
         }
-        # Keep the authoritative scope alongside the snapshot as a second
-        # explicit input to the cloud adapter; this also makes stale dialog
-        # metadata unable to replace the resolved mapping.
-        snapshot["platform_job_id"] = mapping_info.get("job_id")
-        snapshot["platform_company_id"] = mapping_info.get("company_id")
+        self._log_job_diagnostic(
+            trace_id, "reply_request", ok=True, title_state=_chat_title_state(snapshot["job_title"]),
+            has_job_id=request["platform_job_id"] is not None,
+            has_company_id=request["platform_company_id"] is not None,
+            snapshot_has_job_id=snapshot["platform_job_id"] is not None,
+            snapshot_has_company_id=snapshot["platform_company_id"] is not None,
+            scope_matches_snapshot=(request["platform_job_id"], request["platform_company_id"])
+            == (snapshot["platform_job_id"], snapshot["platform_company_id"]),
+            allow_active_fallback=request["allow_active_mapping_fallback"], preview_only=preview_only,
+        )
 
         self._emit_queue_event(pending_count=1, candidate_label=f"{alias} · {job_title}")
         self._log("info", f"正在为 {alias}（{job_title}）检索云端公开轨知识库生成回复...")
@@ -707,6 +812,7 @@ class ElectronAutoReplyController:
                     if cloud_cli.use_platform_knowledge():
                         gen_result = dict(cloud_cli._generate_via_platform_knowledge(request) or {})
             except Exception as exc:
+                self._log_job_diagnostic(trace_id, "cloud_generate", ok=False, reason="cloud_generate_failed")
                 err_msg = f"云端知识库生成回复失败（{alias}）：{llm_client.redact_pii(str(exc))[:120]}"
                 self._log("error", err_msg)
                 return {
@@ -716,6 +822,11 @@ class ElectronAutoReplyController:
                     "question_summary": llm_client.redact_pii(question)[:160],
                     "message": err_msg,
                 }
+
+            action = str(gen_result.get("action") or "manual")
+            self._log_job_diagnostic(
+                trace_id, "cloud_generate", ok=True, outcome=action if action in {"reply", "skip"} else "manual",
+            )
 
             # Re-check cancellation token IMMEDIATELY after cloud generation returns before touching UI or cloud ingest!
             if not preview_only and cancel_check_fn is not None:
@@ -733,7 +844,6 @@ class ElectronAutoReplyController:
                         "message": msg,
                     }
 
-            action = str(gen_result.get("action") or "manual")
             if action == "skip":
                 skip_reason = str(gen_result.get("reason") or "skipped_by_policy")
                 with self._state_lock:
@@ -1068,13 +1178,19 @@ class ElectronAutoReplyController:
                 row_job = " ".join(str(item.get("job_title") or "").split()).strip()
                 row_conv_id = str(item.get("conversation_id") or "").strip()
                 alias = mask_candidate_alias(cand_name)
+                trace_id = uuid.uuid4().hex[:8]
 
-                if (
-                    not cand_name
-                    or cand_name in be._PLACEHOLDER_CHAT_CANDIDATE_NAMES
-                    or not row_conv_id
-                    or item.get("identity_ambiguous")
-                ):
+                has_name = bool(cand_name) and cand_name not in be._PLACEHOLDER_CHAT_CANDIDATE_NAMES
+                identity_ok = has_name and bool(row_conv_id) and not item.get("identity_ambiguous")
+                self._log_job_diagnostic(
+                    trace_id, "conversation_row", ok=bool(identity_ok),
+                    reason="ok" if identity_ok else "conversation_identity_incomplete",
+                    selected=bool(item.get("is_selected")), unread=bool(item.get("is_unread")),
+                    has_name=has_name, has_conversation_id=bool(row_conv_id),
+                    identity_ambiguous=bool(item.get("identity_ambiguous")), title_state=_chat_title_state(row_job),
+                    parser=item.get("chat_diagnostics", {}),
+                )
+                if not identity_ok:
                     msg = f"会话列表项缺少稳定身份标识（{alias}），已转人工处理"
                     self._log("warning", msg)
                     outcomes.append({"ok": False, "action": "manual", "reason": "conversation_identity_incomplete", "message": msg})
@@ -1082,18 +1198,32 @@ class ElectronAutoReplyController:
 
                 if not row_job and item.get("is_selected"):
                     current = self.boss.read_current_chat_dialog()
-                    valid, _ = be._has_valid_chat_identity(current)
-                    if (current.get("ok") and valid and current.get("selected_row_id") == row_conv_id
-                            and current.get("candidate_name") == cand_name):
+                    valid, id_reason = be._has_valid_chat_identity(current)
+                    same_row = current.get("selected_row_id") == row_conv_id
+                    same_name = current.get("candidate_name") == cand_name
+                    recovered = bool(current.get("ok") and valid and same_row and same_name)
+                    reason = current.get("reason") if not current.get("ok") else id_reason
+                    if current.get("ok") and valid and not recovered:
+                        reason = "conversation_selection_mismatch"
+                    self._log_job_diagnostic(
+                        trace_id, "selected_dialog_read", ok=recovered, reason=_chat_diagnostic_reason(reason),
+                        same_row=same_row, same_name=same_name, parser=current.get("chat_diagnostics", {}),
+                        title_state=_chat_title_state(str(current.get("job_title") or "").strip()),
+                    )
+                    if recovered:
                         row_job = str(current["job_title"])
                         row_conv_id = str(current["conversation_id"])
                         item = {**item, "job_title": row_job, "conversation_id": row_conv_id}
 
                 if not row_job or row_job in be._PLACEHOLDER_CHAT_JOB_TITLES:
+                    self._log_job_diagnostic(
+                        trace_id, "job_handoff", ok=False, reason="missing_job_title",
+                        title_state=_chat_title_state(row_job), mapping_attempted=False,
+                    )
                     self._clear_pending_retry_conversation(row_conv_id)
                     with self._state_lock:
                         self._stats["handoffs"] += 1
-                    msg = f"会话 {alias} 缺少职位标题，禁止静默回退其他岗位映射，已转人工处理"
+                    msg = "会话缺少职位标题，禁止静默回退其他岗位映射，已转人工处理"
                     self._persist_handoff(
                         conversation_id=row_conv_id,
                         candidate_alias=alias,
@@ -1105,7 +1235,9 @@ class ElectronAutoReplyController:
                     outcomes.append({"ok": False, "action": "manual", "reason": "missing_job_title", "candidate_alias": alias, "message": msg})
                     continue
 
-                mapping_info = self._resolve_job_mapping(row_job, allow_active_fallback=False)
+                mapping_info = self._resolve_job_mapping(
+                    row_job, trace_id=trace_id, stage="row_mapping", allow_active_fallback=False,
+                )
                 if not mapping_info.get("mapped"):
                     self._clear_pending_retry_conversation(row_conv_id)
                     with self._state_lock:
@@ -1139,6 +1271,11 @@ class ElectronAutoReplyController:
                 dialog = self.boss.open_chat_conversation(item)
                 if not dialog.get("ok"):
                     open_reason = str(dialog.get("reason") or "conversation_switch_timeout")
+                    self._log_job_diagnostic(
+                        trace_id, "dialog_identity", ok=False, reason=_chat_diagnostic_reason(open_reason),
+                        detail_reason=_chat_diagnostic_reason(dialog.get("detail_reason")),
+                        parser=dialog.get("chat_diagnostics", {}),
+                    )
                     self._log("warning", f"未能打开目标会话 {alias}（已拦截防错发）：{open_reason}")
                     outcomes.append(
                         {
@@ -1158,6 +1295,12 @@ class ElectronAutoReplyController:
                     expected_job=row_job,
                     expected_conv_id=row_conv_id,
                 )
+                dlg_job = " ".join(str(dialog.get("job_title") or "").split()).strip()
+                self._log_job_diagnostic(
+                    trace_id, "dialog_identity", ok=matched_open, reason=_chat_diagnostic_reason(mismatch_reason),
+                    title_state=_chat_title_state(dlg_job), title_changed=dlg_job != row_job,
+                    has_conversation_id=bool(dialog.get("conversation_id")), parser=dialog.get("chat_diagnostics", {}),
+                )
                 if not matched_open:
                     msg = f"打开会话后右侧窗口身份与目标不一致（{alias}：{mismatch_reason}），已立即中止发送"
                     self._log("warning", msg)
@@ -1175,7 +1318,6 @@ class ElectronAutoReplyController:
                     continue
 
                 dlg_conv_id = str(dialog.get("conversation_id") or row_conv_id).strip()
-                dlg_job = " ".join(str(dialog.get("job_title") or "").split()).strip()
                 if not dlg_job or dlg_job in be._PLACEHOLDER_CHAT_JOB_TITLES:
                     self._clear_pending_retry_conversation(row_conv_id)
                     self._clear_pending_retry_conversation(dlg_conv_id)
@@ -1193,7 +1335,9 @@ class ElectronAutoReplyController:
 
                 # Re-resolve mapping if dialog header revealed full (untruncated) job title; NEVER keep stale mapping on miss!
                 if dlg_job != row_job:
-                    mapping_info = self._resolve_job_mapping(dlg_job, allow_active_fallback=False)
+                    mapping_info = self._resolve_job_mapping(
+                        dlg_job, trace_id=trace_id, stage="dialog_mapping", allow_active_fallback=False,
+                    )
                     if not mapping_info.get("mapped"):
                         self._clear_pending_retry_conversation(row_conv_id)
                         self._clear_pending_retry_conversation(dlg_conv_id)
@@ -1222,6 +1366,7 @@ class ElectronAutoReplyController:
                     preview_only=False,
                     allow_active_mapping_fallback=False,
                     cancel_check_fn=cancel_check_fn,
+                    trace_id=trace_id,
                 )
                 outcomes.append(res)
                 if res.get("ok") and res.get("action") == "replied":
@@ -1303,7 +1448,15 @@ class ElectronAutoReplyController:
                     "message": msg,
                 }
 
+            trace_id = uuid.uuid4().hex[:8]
             dialog = self.boss.read_current_chat_dialog()
+            valid_id, id_reason = be._has_valid_chat_identity(dialog)
+            self._log_job_diagnostic(
+                trace_id, "force_dialog_read", ok=bool(dialog.get("ok") and valid_id),
+                reason=_chat_diagnostic_reason(id_reason if dialog.get("ok") else dialog.get("reason")),
+                title_state=_chat_title_state(str(dialog.get("job_title") or "").strip()),
+                has_conversation_id=bool(dialog.get("conversation_id")), parser=dialog.get("chat_diagnostics", {}),
+            )
             if not dialog.get("ok"):
                 msg = str(
                     dialog.get("message")
@@ -1321,8 +1474,8 @@ class ElectronAutoReplyController:
             mapping_info = self._resolve_job_mapping(
                 str(dialog.get("job_title") or ""),
                 allow_active_fallback=False,
+                trace_id=trace_id,
             )
-            valid_id, id_reason = be._has_valid_chat_identity(dialog)
             if not valid_id or not mapping_info.get("mapped"):
                 reason = id_reason if not valid_id else str(mapping_info.get("unmapped_reason") or "job_not_mapped")
                 msg = "当前会话身份或岗位映射无法确认，已转人工处理"
@@ -1337,6 +1490,7 @@ class ElectronAutoReplyController:
                 force=True,
                 preview_only=preview_only,
                 allow_active_mapping_fallback=False,
+                trace_id=trace_id,
             )
             res["cleared_anomalies"] = clear_res["cleared_codes"]
             return res

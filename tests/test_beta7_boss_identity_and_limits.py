@@ -1,10 +1,11 @@
 """Regression fixtures with synthetic BOSS rows, dialogs, job cards and notices."""
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from adapters import boss_electron as be
 import anomaly_monitor as am
@@ -13,7 +14,7 @@ import electron_greeting_loop as egl
 from hosting_sidecar.server import SidecarServer
 from test_beta5_coworker_display_reply_force import _MockUiaNode as Node, _MockWalker as Walker
 from test_beta5_coworker_display_reply_force import _FakePlatformForReply, _make_test_provider
-from test_beta6_codex_15_findings import _build_live_chat_adapter
+from test_beta6_codex_15_findings import _build_live_chat_adapter, cloud_mod
 
 
 def text_node(label, *, x=0, y=0):
@@ -150,11 +151,13 @@ class ChatLayoutTests(unittest.TestCase):
                 adapter.ensure_chat_page = lambda: {"ok": True, "previous_module": "chat"}
                 adapter.read_unread_chat_badge = lambda **_kw: 0
                 platform = _FakePlatformForReply()
+                logs = []
                 root = Path(tmp)
                 controller = ear.ElectronAutoReplyController(
                     boss_adapter=adapter, anomaly_monitor=am.AnomalyMonitor(boss_adapter=adapter),
                     platform_client=platform, config_provider=_make_test_provider(root),
                     reply_db_path=root / "reply.sqlite3", reply_prefs_root=root,
+                    on_log=lambda _level, message: logs.append(message),
                 )
                 controller.boss_job_recruiting_status = lambda title: title == "装配检验员"
                 if preview == "现在还在招聘吗？":
@@ -162,7 +165,31 @@ class ChatLayoutTests(unittest.TestCase):
                     self.assertEqual(controller.force_reply_current_dialog(preview_only=True)["action"], "manual")
                     controller.boss_job_recruiting_status = lambda title: title == "装配检验员"
                 self.assertEqual(adapter.scan_chat_conversations()[0]["candidate_name"], "样例甲")
-                forced = controller.force_reply_current_dialog(preview_only=True)
+                logs.clear()
+                with patch.object(cloud_mod.Cloud, "generate", autospec=True, side_effect=cloud_mod.Cloud.generate) as generate:
+                    forced = controller.force_reply_current_dialog(preview_only=True)
+                request = generate.call_args.args[1]
+                self.assertEqual(request["platform_job_id"], 223)
+                self.assertEqual(request["snapshot"]["platform_job_id"], request["platform_job_id"])
+                self.assertEqual(request["snapshot"]["platform_company_id"], request["platform_company_id"])
+                self.assertEqual(request["snapshot"]["job_title"], "装配检验员")
+                diagnostics = [
+                    json.loads(message.split(" ", 1)[1])
+                    for message in logs if message.startswith("reply_job_diagnostic ")
+                ]
+                dialog_read, mapping, request_log, generated = diagnostics
+                self.assertEqual(dialog_read["stage"], "force_dialog_read")
+                self.assertEqual(dialog_read["parser"]["title_source"], "selected_row")
+                self.assertEqual(mapping["match_count"], 1)
+                self.assertTrue(mapping["has_job_id"])
+                self.assertTrue(request_log["scope_matches_snapshot"])
+                self.assertTrue(request_log["snapshot_has_job_id"])
+                self.assertFalse(request_log["allow_active_fallback"])
+                self.assertEqual(generated["outcome"], "reply")
+                self.assertEqual(len({d["trace_id"] for d in diagnostics}), 1)
+                self.assertNotIn("装配检验员", str(diagnostics))
+                self.assertNotIn("样例甲", str(diagnostics))
+                self.assertNotIn(preview, str(diagnostics))
                 self.assertTrue(forced["ok"], forced)
                 self.assertEqual(state["submit_clicks"], 0)
                 result = controller.process_unread_round()
@@ -176,6 +203,79 @@ class ChatLayoutTests(unittest.TestCase):
                 count = len(platform.kb_queries)
                 self.assertEqual(controller.force_reply_current_dialog(preview_only=True)["action"], "manual")
                 self.assertEqual(len(platform.kb_queries), count)
+
+    def test_selected_row_without_title_hands_off_and_records_parser_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter, state, _, job_node, row = _build_live_chat_adapter(
+                active_candidate="样例乙", active_job="装配检验员", initial_question="请问在哪里上班？",
+            )
+            doc = adapter._find_chat_document().element
+            job_node.CurrentName = ""
+            row._children = [
+                text_node("样例乙", x=140, y=166), text_node("21:06", x=316, y=166),
+                text_node("请问在哪里上班？", x=140, y=206),
+                Node(be.CT_TEXT, class_name="unread-dot"),
+            ]
+            adapter._resolve_walker().link(doc)
+            adapter.ensure_chat_page = lambda: {"ok": True, "previous_module": "chat"}
+            adapter.read_unread_chat_badge = lambda **_kw: 0
+            platform = _FakePlatformForReply()
+            root = Path(tmp)
+            logs = []
+            controller = ear.ElectronAutoReplyController(
+                boss_adapter=adapter, anomaly_monitor=am.AnomalyMonitor(boss_adapter=adapter),
+                platform_client=platform, config_provider=_make_test_provider(root),
+                reply_db_path=root / "reply.sqlite3", reply_prefs_root=root,
+                on_log=lambda _level, message: logs.append(message),
+            )
+            result = controller.process_unread_round()
+            self.assertEqual([(r["action"], r["reason"]) for r in result["outcomes"]], [("manual", "missing_job_title")])
+            self.assertEqual(platform.kb_queries, [])
+            self.assertEqual(state["submit_clicks"], 0)
+            diagnostics = [
+                json.loads(message.split(" ", 1)[1])
+                for message in logs if message.startswith("reply_job_diagnostic ")
+            ]
+            row_log, selected, handoff = diagnostics
+            self.assertTrue(row_log["parser"]["title_looks_like_preview"])
+            self.assertEqual(selected["stage"], "selected_dialog_read")
+            self.assertEqual(selected["reason"], "missing_job_identity")
+            self.assertEqual(selected["parser"]["title_source"], "none")
+            self.assertEqual(handoff["stage"], "job_handoff")
+            self.assertEqual(len({d["trace_id"] for d in diagnostics}), 1)
+
+    def test_ambiguous_mapping_reports_counts_and_blocks_force_reply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            title = "装配检验员"
+            adapter, state, _, _, _ = _build_live_chat_adapter(active_candidate="样例丙", active_job=title)
+            platform = _FakePlatformForReply()
+            platform.daily_mappings_list = lambda: [
+                {"boss_published_title": title, "job_id": 224},
+                {"boss_published_title": title, "job_id": 225},
+                {"boss_published_title": title, "job_id": None},
+            ]
+            root = Path(tmp)
+            logs = []
+            controller = ear.ElectronAutoReplyController(
+                boss_adapter=adapter, anomaly_monitor=am.AnomalyMonitor(boss_adapter=adapter),
+                platform_client=platform, config_provider=_make_test_provider(root),
+                reply_db_path=root / "reply.sqlite3", reply_prefs_root=root,
+                on_log=lambda _level, message: logs.append(message),
+            )
+            result = controller.force_reply_current_dialog()
+            self.assertEqual((result["action"], result["reason"]), ("manual", "ambiguous_job_title"))
+            self.assertEqual(platform.kb_queries, [])
+            self.assertEqual(state["submit_clicks"], 0)
+            dialog_log, mapping = [
+                json.loads(message.split(" ", 1)[1])
+                for message in logs if message.startswith("reply_job_diagnostic ")
+            ]
+            self.assertEqual(dialog_log["trace_id"], mapping["trace_id"])
+            self.assertEqual(mapping["reason"], "ambiguous_mapping")
+            self.assertGreaterEqual(mapping["match_count"], 2)
+            self.assertEqual(mapping["match_count"], mapping["exact_count"])
+            self.assertEqual(mapping["candidates"]["matching_without_job_id"], 1)
+            self.assertFalse(mapping["has_job_id"])
 
 
 class RateNoticeTests(unittest.TestCase):
