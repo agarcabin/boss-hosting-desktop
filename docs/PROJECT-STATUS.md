@@ -164,6 +164,7 @@ boss-hosting-desktop/
 
 ### Local reply compatibility follow-up
 
+- 便携 ZIP 随包携带 Python 3.12 和 Windows UI 自动化所需依赖。发布流水线用复制到临时发布目录的解释器加载托管内核，避免在仅有系统 Python 别名的机器上报命名管道超时。
 - 已在本机重现平台 HTTP 422。发送请求将招聘方角色映射为平台协议的 hr，保留原内部角色。Chromium 输入框重绘时使用新界面树复读草稿，写入只执行一次，发送前仍核对会话和待发内容。
 
 ### `v0.0.1-beta.14` (release candidate)

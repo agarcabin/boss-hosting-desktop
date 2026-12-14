@@ -123,6 +123,7 @@ jobs:
           Write-Host "Resolved release metadata: channel=$channel base_version=$baseVersion artifact_version=$artifactVersion artifact_name=$artifactName"
 
       - name: Setup Python 3.12
+        id: setup-portable-python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -156,6 +157,7 @@ jobs:
         env:
           RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
           ARTIFACT_VERSION: ${{ steps.meta.outputs.artifact_version }}
+          PORTABLE_PYTHON_EXECUTABLE: ${{ steps.setup-portable-python.outputs.python-path }}
         run: |
           $version = $env:ARTIFACT_VERSION
           $channel = $env:RELEASE_CHANNEL
@@ -198,6 +200,29 @@ jobs:
           if (Test-Path "scripts/privacy_gate.py") {
             python scripts/privacy_gate.py --scan-all --root $portableStage
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          # Use the official CPython provided by actions/setup-python and smoke-test
+          # the copy from the same directory layout the portable host resolves.
+          $pythonExe = (Resolve-Path -LiteralPath $env:PORTABLE_PYTHON_EXECUTABLE).ProviderPath
+          $pythonRoot = Split-Path $pythonExe -Parent
+          if (-not (Test-Path (Join-Path $pythonRoot "Lib/encodings") -PathType Container)) {
+            throw "Cannot locate the Windows Python runtime for the portable bundle"
+          }
+          $runtimeStage = Join-Path $portableStage "runtime"
+          New-Item -ItemType Directory -Path $runtimeStage | Out-Null
+          $pythonStage = Join-Path $runtimeStage "python"
+          Copy-Item -LiteralPath $pythonRoot -Destination $pythonStage -Recurse
+          $embeddedPython = Join-Path $pythonStage "python.exe"
+          & $embeddedPython -m pip install --disable-pip-version-check --no-cache-dir -r engine/requirements.txt comtypes
+          if ($LASTEXITCODE -ne 0) { throw "Cannot install portable Python dependencies" }
+
+          Push-Location (Join-Path $portableStage "engine")
+          try {
+            & $embeddedPython -E -s -c "import comtypes, cryptography, cv2, openpyxl, PIL, pypdf; import hosting_sidecar.server"
+            if ($LASTEXITCODE -ne 0) { throw "Staged portable sidecar could not import with its bundled Python" }
+          } finally {
+            Pop-Location
           }
 
           $portableName = "BossHostingDesktop-$version-win64-portable.zip"
