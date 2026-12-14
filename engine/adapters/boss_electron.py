@@ -7443,37 +7443,41 @@ class BossElectronAdapter:
         if not target_norm:
             return False
 
-        walker = self._resolve_walker(None) if _element_control_type(editor) == CT_GROUP else None
+        group_editor = _element_control_type(editor) == CT_GROUP
+        walker = self._resolve_walker(None) if group_editor else None
 
-        # Tier 1a: UIA ValuePattern (10002).SetValue — works zero-focus on both primary & virtual secondary display!
-        try:
-            vp = editor.GetCurrentPattern(PAT_VALUE)
-            if vp is not None:
-                if hasattr(vp, "SetValue"):
-                    vp.SetValue(text)
-                else:
-                    import comtypes.gen.UIAutomationClient as U
+        # On an unnamed Chromium Group, Legacy.SetValue may insert text before
+        # that text is visible in UIA. A second writer would append it again.
+        if not group_editor:
+            # Tier 1a: UIA ValuePattern (10002).SetValue — works zero-focus on both primary & virtual secondary display!
+            try:
+                vp = editor.GetCurrentPattern(PAT_VALUE)
+                if vp is not None:
+                    if hasattr(vp, "SetValue"):
+                        vp.SetValue(text)
+                    else:
+                        import comtypes.gen.UIAutomationClient as U
 
-                    vp.QueryInterface(U.IUIAutomationValuePattern).SetValue(text)
-                if _normalize_chat_editor_text(_read_chat_editor_raw(editor, walker=walker)) == target_norm:
-                    return True
-        except Exception:
-            pass
+                        vp.QueryInterface(U.IUIAutomationValuePattern).SetValue(text)
+                    if _normalize_chat_editor_text(_read_chat_editor_raw(editor, walker=walker)) == target_norm:
+                        return True
+            except Exception:
+                pass
 
-        # Tier 1b: UIA LegacyIAccessiblePattern (10018).SetValue
-        try:
-            lp = editor.GetCurrentPattern(PAT_LEGACY)
-            if lp is not None:
-                if hasattr(lp, "SetValue"):
-                    lp.SetValue(text)
-                else:
-                    import comtypes.gen.UIAutomationClient as U
+            # Tier 1b: UIA LegacyIAccessiblePattern (10018).SetValue
+            try:
+                lp = editor.GetCurrentPattern(PAT_LEGACY)
+                if lp is not None:
+                    if hasattr(lp, "SetValue"):
+                        lp.SetValue(text)
+                    else:
+                        import comtypes.gen.UIAutomationClient as U
 
-                    lp.QueryInterface(U.IUIAutomationLegacyIAccessiblePattern).SetValue(text)
-                if _normalize_chat_editor_text(_read_chat_editor_raw(editor, walker=walker)) == target_norm:
-                    return True
-        except Exception:
-            pass
+                        lp.QueryInterface(U.IUIAutomationLegacyIAccessiblePattern).SetValue(text)
+                    if _normalize_chat_editor_text(_read_chat_editor_raw(editor, walker=walker)) == target_norm:
+                        return True
+            except Exception:
+                pass
 
         # Tier 2: Windows PostMessageW WM_CHAR directly to render child HWND (zero global focus theft!)
         win = getattr(self, "bound_window", None)
