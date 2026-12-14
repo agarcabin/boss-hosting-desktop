@@ -758,7 +758,7 @@ class Cloud:
         scope = 'job' if norm_job_id is not None else ('company' if norm_company_id is not None else 'global')
         identity_id = str(self.cfg.get('reply_identity') or 'hr-sim').strip() or 'hr-sim'
         conversation = [
-            {'role': m['role'], 'text': m['text']}
+            {'role': 'hr' if m['role'] == 'recruiter' else 'candidate', 'text': m['text']}
             for m in dialogue[-20:]
         ]
 

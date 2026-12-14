@@ -72,6 +72,7 @@ class GroupChatComposerTests(unittest.TestCase):
         send = _MockUiaNode(be.CT_GROUP)
         messages = []
         draft = ""
+        visible_at = 0.0
 
         def read_dialog():
             return {
@@ -81,14 +82,15 @@ class GroupChatComposerTests(unittest.TestCase):
                 "conversation_id": "conv-fixture",
                 "editor_element": editor,
                 "send_button": send,
-                "draft": draft,
+                "draft": draft if clock.now >= visible_at else "",
                 "messages": list(messages),
             }
 
         def write_draft(_editor, text):
-            nonlocal draft
+            nonlocal draft, visible_at
             draft = text
-            return True
+            visible_at = clock.now + 0.25
+            return False
 
         def submit(element):
             nonlocal draft
@@ -114,6 +116,29 @@ class GroupChatComposerTests(unittest.TestCase):
             self.assertEqual(result["reason"], "chat_editor_write_failed")
             self.assertEqual(send_action.call_count, 2)
 
+    def test_group_editor_uses_single_native_writer(self):
+        adapter = be.BossElectronAdapter(
+            backend=SimpleNamespace(list_render_child_hwnds=lambda _hwnd: [2]),
+            sleep_fn=lambda _seconds: None,
+        )
+        adapter.bound_window = SimpleNamespace(hwnd=1)
+        editor = _MockUiaNode(
+            be.CT_GROUP, bounds={"x": 840, "y": 1340, "width": 980, "height": 112},
+        )
+        editor.GetCurrentPattern = Mock(side_effect=AssertionError("Group must skip SetValue"))
+        api = Mock()
+        api.ScreenToClient.return_value = True
+        with (
+            patch.object(be.os, "name", "nt"),
+            patch.object(be.ctypes, "WinDLL", return_value=api, create=True),
+            patch.object(adapter, "_resolve_walker", return_value=None),
+            patch.object(be, "_read_chat_editor_raw", return_value="Test"),
+        ):
+            self.assertTrue(adapter._write_chat_editor_text(editor, "Test"))
+        editor.GetCurrentPattern.assert_not_called()
+        typed = [call.args[2] for call in api.PostMessageW.call_args_list if call.args[1] == 0x0102]
+        self.assertEqual(typed, list(map(ord, "Test")))
+
     def test_right_header_matches_text_by_position_not_uia_walk_order(self):
         def item(control_type, name, x, y, width=80, height=25):
             return _MockUiaNode(
@@ -136,6 +161,33 @@ class GroupChatComposerTests(unittest.TestCase):
         dialog = be.extract_current_chat_dialog(root, walker=walker)
         self.assertEqual(dialog["candidate_name"], "示例候选人")
         self.assertEqual(dialog["job_title"], "示例岗位")
+
+
+    def test_wide_candidate_bubble_uses_sender_avatar_instead_of_midpoint(self):
+        def node(control_type, x, y, width, height, *, name="", children=None):
+            return _MockUiaNode(
+                control_type, name=name, children=children,
+                bounds={"x": x, "y": y, "width": width, "height": height},
+            )
+
+        transcript = node(be.CT_LIST, 450, 190, 500, 560, children=[
+            node(be.CT_LIST_ITEM, 450, 250, 500, 130, children=[
+                node(be.CT_IMAGE, 480, 265, 42, 42),
+                node(be.CT_TEXT, 550, 265, 310, 88, name="Wide candidate message"),
+            ]),
+            node(be.CT_LIST_ITEM, 450, 400, 500, 110, children=[
+                node(be.CT_TEXT, 550, 410, 315, 75, name="Recruiter message"),
+                node(be.CT_IMAGE, 888, 410, 42, 42),
+            ]),
+        ])
+        doc = node(be.CT_DOCUMENT, 0, 0, 1000, 1000, children=[
+            transcript,
+            node(be.CT_EDIT, 450, 800, 500, 100),
+        ])
+        walker = _MockWalker()
+        walker.link(doc)
+        dialog = be.extract_current_chat_dialog(doc, walker=walker)
+        self.assertEqual([message["role"] for message in dialog["messages"]], ["candidate", "recruiter"])
 
 
 class BossAppErrorWindowTests(unittest.TestCase):
