@@ -7305,45 +7305,52 @@ class BossElectronAdapter:
                 and _normalize_chat_editor_text(str(m.get("text") or "")) == target_norm
             )
 
+            group_editor = _element_control_type(editor) == CT_GROUP
             wrote = self._write_chat_editor_text(editor, text)
-            if not wrote:
+            if not wrote and not group_editor:
                 return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": sent_texts}
 
-            # Pre-submit gate & conversation identity re-verification right BEFORE clicking send
-            gate_before_submit = _check_abort_gates()
-            if gate_before_submit is not None:
-                return gate_before_submit
+            # Chromium can replace the unnamed Group after writing and expose the
+            # draft on a fresh tree only. Wait for exact readback without retyping.
+            draft_deadline = monotonic_fn() + (1.5 if group_editor else 0)
+            while True:
+                gate_before_submit = _check_abort_gates()
+                if gate_before_submit is not None:
+                    return gate_before_submit
 
-            refreshed = self.read_current_chat_dialog()
-            if not refreshed.get("ok"):
-                reason = str(refreshed.get("reason") or "dialog_unavailable_before_submit")
-                return {
-                    "ok": False,
-                    "reason": "conversation_changed_before_submit" if reason == "conversation_selection_mismatch" else reason,
-                    "detail_reason": reason,
-                    "sent_texts": list(sent_texts),
-                }
-            if refreshed.get("closed"):
-                return {"ok": False, "reason": "conversation_closed", "sent_texts": list(sent_texts)}
-            matched_pre_submit, pre_submit_reason = _chat_dialog_matches_expected(
-                refreshed,
-                expected_name=locked_name,
-                expected_job=locked_job,
-                expected_conv_id=locked_conv_id,
-            )
-            if not matched_pre_submit:
-                return {
-                    "ok": False,
-                    "reason": "conversation_changed_before_submit",
-                    "detail_reason": pre_submit_reason,
-                    "sent_texts": list(sent_texts),
-                }
+                refreshed = self.read_current_chat_dialog()
+                if not refreshed.get("ok"):
+                    reason = str(refreshed.get("reason") or "dialog_unavailable_before_submit")
+                    return {
+                        "ok": False,
+                        "reason": "conversation_changed_before_submit" if reason == "conversation_selection_mismatch" else reason,
+                        "sent_texts": list(sent_texts),
+                    }
+                if refreshed.get("closed"):
+                    return {"ok": False, "reason": "conversation_closed", "sent_texts": list(sent_texts)}
+                matched_pre_submit, pre_submit_reason = _chat_dialog_matches_expected(
+                    refreshed,
+                    expected_name=locked_name,
+                    expected_job=locked_job,
+                    expected_conv_id=locked_conv_id,
+                )
+                if not matched_pre_submit:
+                    return {
+                        "ok": False,
+                        "reason": "conversation_changed_before_submit",
+                        "detail_reason": pre_submit_reason,
+                        "sent_texts": list(sent_texts),
+                    }
 
-            if _element_control_type(editor) == CT_GROUP and (
-                not _is_live_element(refreshed.get("send_button"))
-                or _normalize_chat_editor_text(str(refreshed.get("draft") or "")) != target_norm
-            ):
-                return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": sent_texts}
+                if not group_editor or (
+                    _is_live_element(refreshed.get("send_button"))
+                    and _normalize_chat_editor_text(str(refreshed.get("draft") or "")) == target_norm
+                ):
+                    break
+                remaining = draft_deadline - monotonic_fn()
+                if remaining <= 0:
+                    return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": sent_texts}
+                sleep_fn(min(0.1, remaining))
 
             live_send_btn = refreshed.get("send_button") if _is_live_element(refreshed.get("send_button")) else send_btn
             try:

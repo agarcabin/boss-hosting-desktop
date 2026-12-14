@@ -162,6 +162,10 @@ boss-hosting-desktop/
 
 ## 四、变更记录（倒序）
 
+### Local reply compatibility follow-up
+
+- 已在本机重现平台 HTTP 422。发送请求将招聘方角色映射为平台协议的 hr，保留原内部角色。Chromium 输入框重绘时使用新界面树复读草稿，写入只执行一次，发送前仍核对会话和待发内容。
+
 ### `v0.0.1-beta.14` (release candidate)
 
 - 修复 Windows 将聊天输入框暴露为 Group 时无法识别的问题，按右侧标题的坐标读取候选人和沟通岗位。发送前重新核对会话身份与草稿。

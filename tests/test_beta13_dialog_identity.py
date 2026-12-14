@@ -72,6 +72,7 @@ class GroupChatComposerTests(unittest.TestCase):
         send = _MockUiaNode(be.CT_GROUP)
         messages = []
         draft = ""
+        visible_at = 0.0
 
         def read_dialog():
             return {
@@ -81,14 +82,15 @@ class GroupChatComposerTests(unittest.TestCase):
                 "conversation_id": "conv-fixture",
                 "editor_element": editor,
                 "send_button": send,
-                "draft": draft,
+                "draft": draft if clock.now >= visible_at else "",
                 "messages": list(messages),
             }
 
         def write_draft(_editor, text):
-            nonlocal draft
+            nonlocal draft, visible_at
             draft = text
-            return True
+            visible_at = clock.now + 0.25
+            return False
 
         def submit(element):
             nonlocal draft

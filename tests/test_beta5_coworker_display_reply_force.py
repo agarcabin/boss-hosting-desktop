@@ -930,6 +930,7 @@ class TestBeta5AutoReplyClosedLoopAndForceControls(unittest.TestCase):
             self.assertEqual(platform.kb_queries[0]["channel"], "external")
             self.assertFalse(platform.kb_queries[0]["include_internal"])
             self.assertEqual(platform.kb_queries[0]["job_id"], 223)
+            self.assertEqual([turn["role"] for turn in platform.kb_queries[0]["conversation"]], ["hr", "candidate"])
 
             # Second scan on the exact same candidate turn must NOT duplicate-reply
             boss.conversations[0]["is_unread"] = True
