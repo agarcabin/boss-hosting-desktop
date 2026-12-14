@@ -163,6 +163,33 @@ class GroupChatComposerTests(unittest.TestCase):
         self.assertEqual(dialog["job_title"], "示例岗位")
 
 
+    def test_wide_candidate_bubble_uses_sender_avatar_instead_of_midpoint(self):
+        def node(control_type, x, y, width, height, *, name="", children=None):
+            return _MockUiaNode(
+                control_type, name=name, children=children,
+                bounds={"x": x, "y": y, "width": width, "height": height},
+            )
+
+        transcript = node(be.CT_LIST, 450, 190, 500, 560, children=[
+            node(be.CT_LIST_ITEM, 450, 250, 500, 130, children=[
+                node(be.CT_IMAGE, 480, 265, 42, 42),
+                node(be.CT_TEXT, 550, 265, 310, 88, name="Wide candidate message"),
+            ]),
+            node(be.CT_LIST_ITEM, 450, 400, 500, 110, children=[
+                node(be.CT_TEXT, 550, 410, 315, 75, name="Recruiter message"),
+                node(be.CT_IMAGE, 888, 410, 42, 42),
+            ]),
+        ])
+        doc = node(be.CT_DOCUMENT, 0, 0, 1000, 1000, children=[
+            transcript,
+            node(be.CT_EDIT, 450, 800, 500, 100),
+        ])
+        walker = _MockWalker()
+        walker.link(doc)
+        dialog = be.extract_current_chat_dialog(doc, walker=walker)
+        self.assertEqual([message["role"] for message in dialog["messages"]], ["candidate", "recruiter"])
+
+
 class BossAppErrorWindowTests(unittest.TestCase):
     def test_classifies_native_javascript_error_dialog_and_redacts_user_path(self):
         sig = be.classify_boss_error_window(
