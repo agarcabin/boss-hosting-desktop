@@ -74,3 +74,35 @@ class GreetingQuotaTests(unittest.TestCase):
         self.assertEqual(restart.snapshot("account-a", "publication-b")["target"], 0)
         self.assertNotEqual(account_key("https://example.invalid", {"id": 1}),
                             account_key("https://example.invalid", {"id": 2}))
+
+    def test_dispatch_rechecks_goal_and_day_after_reservation(self):
+        self.store.set_target("account-a", "job-a", 2)
+        sent, _ = self.store.reserve("account-a", "job-a", "first", defer_dispatch=True)
+        self.assertIsNone(self.store.authorize_dispatch("account-a", sent))
+        self.store.resolve("account-a", sent, "sent")
+        pending, _ = self.store.reserve("account-a", "job-a", "second", defer_dispatch=True)
+        restarted = self.open_store()
+        self.assertEqual(restarted.set_target("account-a", "job-a", 1)["remaining"], 0)
+        self.assertEqual(self.store.authorize_dispatch("account-a", pending), "job_quota_reached")
+        self.assertIsNone(restarted.snapshot("account-a", "job-a")["pending"])
+
+        restarted.set_target("account-a", "job-a", 2)
+        pending, _ = self.store.reserve("account-a", "job-a", "second", defer_dispatch=True)
+        self.day += timedelta(days=1)
+        self.assertEqual(self.store.authorize_dispatch("account-a", pending), "quota_day_changed")
+        self.assertEqual(restarted.snapshot("account-a", "job-a")["remaining"], 2)
+        self.assertIsNone(restarted.reserve("account-a", "job-a", "second")[1])
+
+    def test_restart_releases_only_reservations_that_never_reached_dispatch(self):
+        self.store.set_target("account-a", "job-a", 2)
+        reserved, _ = self.store.reserve("account-a", "job-a", "fixture", defer_dispatch=True)
+        restarted = self.open_store()
+        self.assertIsNone(restarted.snapshot("account-a", "job-a")["pending"])
+        self.assertEqual(restarted.reserve("account-a", "job-a", "other")[1], "greeting_receipt_pending")
+        restarted.recover_unsent_reservations()
+        self.assertEqual(self.store.authorize_dispatch("account-a", reserved), "greeting_receipt_pending")
+
+        next_token, _ = restarted.reserve("account-a", "job-a", "fixture", defer_dispatch=True)
+        self.assertIsNone(restarted.authorize_dispatch("account-a", next_token))
+        restarted.recover_unsent_reservations()
+        self.assertEqual(restarted.snapshot("account-a", "job-a")["pending"]["token"], next_token)

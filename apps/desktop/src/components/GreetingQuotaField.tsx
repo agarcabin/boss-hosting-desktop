@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { ipc, isTauriRuntime } from '../lib/ipc';
 import type { GreetingQuota } from '../types/ipc';
 import { FocusSafeInput } from './FocusSafeField';
@@ -7,9 +7,11 @@ interface Props {
   jobId: string;
   jobTitle: string;
   onNotify: (message: string, level: 'error') => void;
+  showReceipt?: boolean;
 }
 
-export function GreetingQuotaField({ jobId, jobTitle, onNotify }: Props): React.JSX.Element {
+export function GreetingQuotaField({ jobId, jobTitle, onNotify, showReceipt = true }: Props): React.JSX.Element {
+  const inputId = useId();
   const [quota, setQuota] = useState<GreetingQuota | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -72,11 +74,11 @@ export function GreetingQuotaField({ jobId, jobTitle, onNotify }: Props): React.
 
   return (
     <div className="field-group flex-1">
-      <label className="field-label" htmlFor="hosting-target-count">
-        每日总目标
+      <label className="field-label" htmlFor={inputId}>
+        今日总目标
       </label>
       <FocusSafeInput
-        id="hosting-target-count"
+        id={inputId}
         type="text"
         inputMode="numeric"
         className="text-input"
@@ -97,13 +99,13 @@ export function GreetingQuotaField({ jobId, jobTitle, onNotify }: Props): React.
       )}
       {draft !== null && (
         <>
-          <small>保存后保留今日已完成数。设为 0 后，本岗位停止发起新的招呼。</small>
+          <small>保存后保留今日已完成数。目标达到或低于已完成人数时，本岗位停止发起新的招呼。</small>
           {!validTarget && <small role="status">请输入 0 至 500 的整数。</small>}
           <button type="button" className="btn" disabled={busy || !validTarget} onClick={saveTarget}>保存</button>
           <button type="button" className="btn" disabled={busy} onClick={() => setDraft(null)}>取消</button>
         </>
       )}
-      {quota?.pending && (
+      {showReceipt && quota?.pending && (
         <>
           <small>{new Date(quota.pending.opened_at).toLocaleString()} 的招呼回执待核对。请核对对应会话后再确认结果。</small>
           <select aria-label="已核对的招呼结果" value={verdict ?? ''} disabled={busy}

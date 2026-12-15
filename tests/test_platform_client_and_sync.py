@@ -93,6 +93,7 @@ class MockPlatformState:
         self.knowledge_calls: list[dict[str, Any]] = []
         self.ai_fail_status: int | None = None
         self.telemetry_fail_status: int | None = None
+        self.telemetry_lose_heartbeat_ack = False
         self.review_disk_paused = False
         self.review_upload_attempts = 0
         self.effective_wordbooks_forbidden: bool = False
@@ -589,6 +590,12 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
 
             if path == "/api/v1/telemetry/sessions":
                 body = self._read_json()
+                existing = next((row for row in state.sessions if (
+                    row["session_uid"] == body.get("session_uid") and row["recruiter_id"] == user["id"]
+                )), None)
+                if existing is not None:
+                    self._send_json(200, existing)
+                    return
                 row = {
                     "id": state.next_id(),
                     "session_uid": body.get("session_uid") or f"sess-{state.next_id()}",
@@ -605,8 +612,18 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
                 body = self._read_json()
                 evs = body.get("events") or []
                 with state.lock:
-                    state.events.extend(evs)
-                self._send_json(200, {"inserted": len(evs), "duplicated": 0, "session_ids": [1]})
+                    seen = {event.get("client_event_id") for event in state.events}
+                    inserted = [event for event in evs if event.get("client_event_id") not in seen]
+                    state.events.extend(inserted)
+                    lost_ack = state.telemetry_lose_heartbeat_ack and any(
+                        event["event_type"] == "heartbeat" for event in evs
+                    )
+                    if lost_ack:
+                        state.telemetry_fail_status = 503
+                if lost_ack:
+                    self._send_json(503, {"detail": "temporary_outage"})
+                    return
+                self._send_json(200, {"inserted": len(inserted), "duplicated": len(evs) - len(inserted), "session_ids": [1]})
                 return
 
             if path == "/api/v1/telemetry/candidates/batch":
@@ -1192,6 +1209,42 @@ class PlatformClientAndSyncTests(unittest.TestCase):
         self.assertTrue(self.state.assets[0]["is_png"])
         self.assertEqual(len(self.state.chats), 1)
         self.assertEqual(len(self.state.unanswered), 1)
+
+    def test_usage_duration_replays_once_after_lost_ack_and_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            retry_path = Path(tmp) / "retry.json"
+            client = pc.PlatformClient(self.base_url, in_memory=True, retry_queue_path=retry_path)
+            client.login("demo_lead", "demo-password-123")
+            self.state.telemetry_lose_heartbeat_ack = True
+            reporter = pc.PlatformTelemetryReporter(client, device_id="fixture")
+            reporter.start_session(run_id="fixture-run", now=100)
+            reporter.update_duration(130, "heartbeat")
+            reporter.update_duration(145, "pause", reason="window_lost")
+            self.assertEqual(reporter.active_seconds(345), 45)
+            reporter.update_duration(345, "resume")
+            reporter.update_duration(375, "heartbeat")
+            reporter.update_duration(390, "captcha_alert", reason="human_verification_required")
+            self.assertEqual(reporter.active_seconds(490), 90)
+            reporter.update_duration(490, "resume")
+            reporter.finish_session(now=525)
+            self.assertEqual(reporter.active_seconds(600), 125)
+            self.assertEqual([event["event_type"] for event in self.state.events], ["start", "heartbeat"])
+            committed_id = self.state.events[-1]["client_event_id"]
+
+            self.state.telemetry_lose_heartbeat_ack = False
+            self.state.telemetry_fail_status = None
+            restarted = pc.PlatformClient(self.base_url, in_memory=True, retry_queue_path=retry_path)
+            restarted.login("demo_lead", "demo-password-123")
+            restarted.flush_run_telemetry()
+            restarted.flush_run_telemetry()
+            self.assertEqual(len(self.state.sessions), 1)
+            events = self.state.events
+            self.assertEqual(sum(event["client_event_id"] == committed_id for event in events), 1)
+            self.assertEqual([(event["event_type"], event["duration_delta_seconds"]) for event in events], [
+                ("start", 0), ("heartbeat", 30), ("pause", 15), ("resume", 0),
+                ("heartbeat", 30), ("captcha_alert", 15), ("resume", 0), ("stop", 35),
+            ])
+            self.assertEqual(sum(event["duration_delta_seconds"] for event in events), 125)
 
     def test_greeting_loop_reports_structured_resume_and_stage_timings_without_images(self) -> None:
         client = pc.PlatformClient(self.base_url, in_memory=True)

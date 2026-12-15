@@ -95,12 +95,19 @@ class GreetingQuotas:
                        (account, job, target))
             return self._snapshot(db, account, job, self.local_day().isoformat())
 
-    def reserve(self, account, job, candidate_id):
+    def recover_unsent_reservations(self):
+        """Release undispatched reservations left behind by the previous sidecar."""
+        with self.transaction() as db:
+            db.execute("UPDATE receipts SET status='not-sent' WHERE status='reserved'")
+
+    def reserve(self, account, job, candidate_id, *, defer_dispatch=False):
         candidate = hashlib.sha256(candidate_id.encode()).hexdigest()
         with self.transaction() as db:
             day = self.local_day().isoformat()
             current = self._snapshot(db, account, job, day)
-            if current["pending"]:
+            if current["pending"] or db.execute(
+                "SELECT 1 FROM receipts WHERE account=? AND status='reserved' LIMIT 1", (account,),
+            ).fetchone():
                 return None, "greeting_receipt_pending"
             if not current["remaining"]:
                 return None, "job_quota_reached"
@@ -111,17 +118,36 @@ class GreetingQuotas:
                 return None, "already_greeted"
             token = uuid4().hex
             db.execute(
-                "INSERT INTO receipts VALUES (?, ?, ?, ?, ?, 'pending', ?)",
-                (token, account, job, day, candidate, datetime.now().astimezone().isoformat()),
+                "INSERT INTO receipts VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (token, account, job, day, candidate, "reserved" if defer_dispatch else "pending",
+                 datetime.now().astimezone().isoformat()),
             )
             return token, None
+
+    def authorize_dispatch(self, account, token):
+        """Recheck a reservation at the dispatch boundary after a concurrent goal edit."""
+        with self.transaction() as db:
+            row = db.execute(
+                "SELECT job, day FROM receipts WHERE account=? AND token=? AND status='reserved'",
+                (account, token),
+            ).fetchone()
+            if row is None:
+                return "greeting_receipt_pending"
+            job, reserved_day = row
+            day = self.local_day().isoformat()
+            if reserved_day == day and self._snapshot(db, account, job, day)["remaining"]:
+                db.execute("UPDATE receipts SET status='pending' WHERE token=?", (token,))
+                return None
+            db.execute("UPDATE receipts SET status='not-sent' WHERE token=?", (token,))
+            return "job_quota_reached" if reserved_day == day else "quota_day_changed"
 
     def resolve(self, account, token, status):
         if status not in ("sent", "not-sent"):
             raise ValueError("invalid_greeting_receipt")
         with self.transaction() as db:
             row = db.execute("SELECT status FROM receipts WHERE account=? AND token=?", (account, token)).fetchone()
-            if row is None or row[0] not in ("pending", status):
+            allowed = ("pending", status, "reserved") if status == "not-sent" else ("pending", status)
+            if row is None or row[0] not in allowed:
                 raise ValueError("greeting_receipt_conflict")
             if row[0] == status:
                 return False

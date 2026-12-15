@@ -125,6 +125,7 @@ class SidecarServer:
         self.platform_client = platform_client or platform_mod.PlatformClient()
         self.db_path = Path(db_path) if db_path is not None else state_paths.ledger_db_path()
         self.greeting_quotas = GreetingQuotas(self.db_path.with_name("greeting-quotas.sqlite3"))
+        self.greeting_quotas.recover_unsent_reservations()
         self.reply_db_path = Path(reply_db_path) if reply_db_path is not None else state_paths.reply_db_path()
         self.reply_prefs_root = Path(reply_prefs_root) if reply_prefs_root is not None else None
         self._llm_factory = llm_factory
@@ -394,6 +395,12 @@ class SidecarServer:
                 except Exception:
                     self.log("warning", "platform", "chat_archive_flush_failed")
             self._flush_platform_retry_queue_safe(trigger="periodic", max_items=20, ignore_backoff=False)
+            flush_telemetry = getattr(self.platform_client, "flush_run_telemetry", None)
+            if flush_telemetry is not None:
+                try:
+                    flush_telemetry()
+                except Exception:
+                    self.log("warning", "platform", "run_telemetry_flush_failed")
             if (
                 self.platform_client.is_authenticated
                 and not self.platform_client.offline_mode
@@ -593,7 +600,10 @@ class SidecarServer:
                 self._active_step = self._phase_label("paused", code_str)
         if loop is not None and hasattr(loop, "request_pause"):
             try:
-                loop.request_pause()
+                if isinstance(loop, electron_greeting_loop.ElectronGreetingLoop):
+                    loop.request_pause(code_str or "anomaly_active")
+                else:
+                    loop.request_pause()
             except Exception:
                 pass
         try:
@@ -2549,6 +2559,7 @@ class SidecarServer:
         with self._lock:
             cached_stats = dict(self._active_loop_stats) if (self._active_run_id == run_id and self._active_loop_stats) else None
             cached_step = self._active_step if self._active_run_id == run_id else None
+            loop = self._active_loop if self._loop_run_id == run_id else None
         effective_override = stats_override or cached_stats
         replied = 0
         if getattr(self, "auto_reply_controller", None) is not None:
@@ -2595,6 +2606,7 @@ class SidecarServer:
                 else self.platform_client.active_wordbook
             ),
             "started_at": row["started_at"],
+            "active_seconds": loop.active_seconds() if isinstance(loop, electron_greeting_loop.ElectronGreetingLoop) else 0,
             "stop_reason": row["stop_reason"] if "stop_reason" in row.keys() else None,
             "stats": {
                 "judged": viewed,
@@ -2734,7 +2746,9 @@ class SidecarServer:
             "on_health_alert": lambda alert: self._on_loop_health_alert(run_id, alert),
             "on_log": lambda entry: self._on_loop_log(run_id, entry),
         }
-        if self.platform_client.is_authenticated and not self.platform_client.offline_mode:
+        if factory is electron_greeting_loop.ElectronGreetingLoop or (
+            self.platform_client.is_authenticated and not self.platform_client.offline_mode
+        ):
             reporter = platform_mod.PlatformTelemetryReporter(
                 self.platform_client,
                 on_error=lambda err: self.log("warning", "platform", f"telemetry_upload_failed error={err}"),
@@ -3685,6 +3699,8 @@ class SidecarServer:
                 # Loop thread had previously exited in paused state; re-spawn it cleanly.
                 self._start_loop_thread(run_id_str, saved_cfg)
 
+        if isinstance(loop, electron_greeting_loop.ElectronGreetingLoop):
+            summary["active_seconds"] = loop.active_seconds()
         self.emit_event("event.run_state", summary)
         self.log("info", "run", f"run_{action} run_id={run_id_str}")
         return summary

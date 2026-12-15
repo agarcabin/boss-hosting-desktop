@@ -179,18 +179,20 @@ export function HostingTab({
   const isPaused = runStatus.phase === 'paused';
 
   useEffect(() => {
-    if (!runStatus.started_at || (!isRunning && !isPaused)) {
+    if (!isRunning && !isPaused) {
       setElapsedSec(0);
       return;
     }
-    const startMs = Date.parse(runStatus.started_at);
-    if (Number.isNaN(startMs)) return;
-    const tick = () => setElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    const activeSeconds = runStatus.active_seconds ?? 0;
+    const receivedAt = performance.now();
+    const tick = () => setElapsedSec(activeSeconds + (
+      isRunning ? Math.floor((performance.now() - receivedAt) / 1000) : 0
+    ));
     tick();
     if (!isRunning) return;
     const id = window.setInterval(tick, 1000);
     return () => window.clearInterval(id);
-  }, [runStatus.started_at, isRunning, isPaused]);
+  }, [runStatus, isRunning, isPaused]);
 
   const elapsedLabel = useMemo(() => {
     if (elapsedSec <= 0) return '00:00';
@@ -977,12 +979,12 @@ export function HostingTab({
         )}
 
         <div className="field-row">
-          <GreetingQuotaField
+          {!isPlatformOnline && <GreetingQuotaField
             key={JSON.stringify([platformStatus.base_url, platformStatus.user?.id, platformStatus.user?.username, platformStatus.offline_mode, quotaJobId, quotaJobTitle])}
             jobId={isGuestOnline ? '' : quotaJobId}
             jobTitle={quotaJobTitle}
             onNotify={onNotify}
-          />
+          />}
           <div className="field-group flex-1">
             <div className="field-label">当前阶段</div>
             <div className="phase-pill" title={runStatus.current_step}>
@@ -1136,7 +1138,7 @@ export function HostingTab({
                   options={offlineJobOptions}
                   placeholder="本机离线目录暂无岗位文件"
                   searchPlaceholder="搜索本地企业或岗位（支持首字母）"
-                  disabled={isRunning || jobs.length === 0}
+                  disabled={jobs.length === 0}
                   onChange={onSelectJobId}
                 />
               </div>

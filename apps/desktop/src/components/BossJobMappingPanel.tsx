@@ -29,6 +29,7 @@ import type {
 import { ipc } from '../lib/ipc';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 import { WordbookVersionNotice } from './WordbookVersionNotice';
+import { GreetingQuotaField } from './GreetingQuotaField';
 
 interface BossJobMappingPanelProps {
   platformStatus: PlatformStatusResult;
@@ -626,6 +627,16 @@ export function BossJobMappingPanel({
                     />
                   </div>
                 </div>
+
+                {!ambiguous && savedRecord && (
+                  <GreetingQuotaField
+                    key={JSON.stringify([platformStatus.base_url, platformStatus.user?.id, platformStatus.user?.username, savedRecord.job_id, savedRecord.boss_published_title])}
+                    jobId={`cloud:${savedRecord.job_id}`}
+                    jobTitle={savedRecord.boss_published_title}
+                    showReceipt={isCurrentTarget}
+                    onNotify={onNotify}
+                  />
+                )}
 
                 <div className="boss-map-row__foot">
                   <div className="boss-map-row__foot-left">

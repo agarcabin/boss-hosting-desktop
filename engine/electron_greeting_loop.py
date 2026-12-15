@@ -830,11 +830,13 @@ class ElectronGreetingLoop:
     def run_id(self) -> str:
         return self._run_id
 
-    def request_pause(self) -> None:
+    def request_pause(self, reason: str = "manual_pause") -> None:
         self._pause_event.set()
+        self._pause_duration(reason)
         self._wake_event.set()
 
     def request_resume(self) -> None:
+        self._update_duration("resume")
         self._pause_event.clear()
         self._emitted_alert_codes.clear()
         self._wake_event.set()
@@ -842,6 +844,27 @@ class ElectronGreetingLoop:
     def request_stop(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        self._update_duration("stop")
+
+    def _update_duration(self, event_type: str, reason: str = "") -> None:
+        if self._platform_reporter is not None:
+            try:
+                self._platform_reporter.update_duration(self._monotonic(), event_type, reason=reason)
+            except Exception:
+                self._emit_log("warning", "run_duration_report_failed")
+
+    def _pause_duration(self, reason: str) -> None:
+        event = (
+            "captcha_alert"
+            if reason == anomaly_mod.AnomalyCode.HUMAN_VERIFICATION_REQUIRED.value
+            else "pause"
+        )
+        self._update_duration(event, reason)
+
+    def active_seconds(self) -> int:
+        if self._platform_reporter is None:
+            return 0
+        return self._platform_reporter.active_seconds(self._monotonic())
 
     def hot_swap_profile(
         self,
@@ -1283,6 +1306,7 @@ class ElectronGreetingLoop:
     def _freeze_run_with_reason(
         self, pause_reason: str, alert: dict[str, Any] | None = None, *, only_running: bool = False,
     ) -> None:
+        self._pause_duration(pause_reason)
         if not self._run_id or not self.db_path.exists():
             return
         at_iso = ledger.iso(self._clock())
@@ -1375,6 +1399,7 @@ class ElectronGreetingLoop:
             run_id=self._run_id,
         )
         if inspection.anomaly_detected and inspection.alert is not None:
+            self._pause_duration(inspection.alert.code.value)
             alert_dict = inspection.alert.to_dict()
             if not inspection.frozen:
                 self._freeze_run_with_reason(inspection.alert.code.value, alert_dict)
@@ -1410,6 +1435,7 @@ class ElectronGreetingLoop:
             self._freeze_run_with_reason("resume_rejection_prompt")
             self._emit_log("warning", "resume_rejection_prompt_paused")
             raise _LoopHalt("resume_rejection_prompt", state="paused")
+        self._update_duration("heartbeat")
 
     def _wait_while_paused(self, summary: LoopSummary) -> bool:
         """Suspend with zero UI actions until resumed (True) or stopped (False)."""
@@ -2696,7 +2722,20 @@ class ElectronGreetingLoop:
                     return "not-sent"
                 self._pre_action_gate()
                 self._quota_context()
-                token, blocked = store.reserve(account, job, candidate_id)
+                token, blocked = store.reserve(account, job, candidate_id, defer_dispatch=True)
+                if blocked == "greeting_receipt_pending":
+                    raise _LoopHalt(blocked)
+                if blocked:
+                    if close_when_done:
+                        self._close_resume_overlay(overlay)
+                    return blocked
+                try:
+                    self._pre_action_gate()
+                    self._quota_context()
+                except Exception:
+                    store.resolve(account, token, "not-sent")
+                    raise
+                blocked = store.authorize_dispatch(account, token)
                 if blocked == "greeting_receipt_pending":
                     raise _LoopHalt(blocked)
                 if blocked:
@@ -3175,18 +3214,22 @@ class ElectronGreetingLoop:
                         close_when_done=False,
                     )
                     self._emit_progress(summary, stage="candidate_processed", detail=outcome)
+                    if self.config.quota_store is not None and outcome in ("job_quota_reached", "quota_day_changed"):
+                        self._close_resume_overlay(cur_ov)
+                        self._quota_rotate = True
+                        return consecutive_greetings
                     if self._refresh_resume_identity(cur_ov) is None:
                         break
-                    if not str(summary.candidate_outcomes[-1].get("reason", "")).startswith(
+                    if summary.candidate_outcomes and not str(summary.candidate_outcomes[-1].get("reason", "")).startswith(
                         ("resume_identity_", "resume_ocr_anchor_unconfirmed")
                     ):
                         processed_overlays.append(cur_ov)
 
-                    if self.config.quota_store is not None and outcome in ("sent", "job_quota_reached"):
+                    if self.config.quota_store is not None and outcome == "sent":
                         if cur_ov is not None:
                             self._close_resume_overlay(cur_ov)
                         self._quota_rotate = True
-                        return consecutive_greetings + int(outcome == "sent")
+                        return consecutive_greetings + 1
 
                     if outcome == "sent":
                         consecutive_greetings += 1
@@ -3265,6 +3308,20 @@ class ElectronGreetingLoop:
 
     def run(self) -> LoopSummary:
         """Execute the greeting loop until target reached, exhausted, paused, stopped, or halted by anomaly."""
+        summary = None
+        try:
+            summary = self._run()
+            return summary
+        finally:
+            if self._platform_reporter is not None:
+                try:
+                    self._platform_reporter.finish_session(
+                        summary.to_dict() if summary is not None else None, now=self._monotonic(),
+                    )
+                except Exception:
+                    self._emit_log("warning", "run_duration_finish_failed")
+
+    def _run(self) -> LoopSummary:
         run_id = self._ensure_run_record()
         summary = LoopSummary(
             run_id=run_id,
@@ -3299,12 +3356,19 @@ class ElectronGreetingLoop:
         self._emit_progress(summary, stage="started")
         if self._platform_reporter is not None:
             try:
-                self._platform_reporter.start_session(run_id=run_id, position=self.position)
+                self._platform_reporter.start_session(
+                    run_id=run_id, position=self.position, now=self._monotonic(),
+                    running=not self._pause_event.is_set(),
+                )
             except Exception:
                 pass
 
         while True:
             try:
+                if self._stop_event.is_set():
+                    raise _LoopHalt("manual_stop", state="stopped")
+                if self._pause_event.is_set():
+                    raise _LoopHalt("manual_pause")
                 if self.config.quota_store is not None:
                     seen_candidates = self._choose_quota_job()
                     if force_entry_pending and self._quota_job_index != 0:
@@ -3437,6 +3501,14 @@ class ElectronGreetingLoop:
                 for card, visit_key in unseen:
                     if visit_key in seen_candidates:
                         continue
+                    if self.config.quota_store is not None:
+                        store, account, job = self._quota_context()
+                        quota = store.snapshot(account, job)
+                        if quota["pending"]:
+                            raise _LoopHalt("greeting_receipt_pending")
+                        if quota["day"] != self._quota_day or not quota["remaining"]:
+                            self._quota_rotate = True
+                            break
                     if self._run_target_reached(summary):
                         summary.state = "completed"
                         summary.stop_reason = "target_reached"
@@ -3488,7 +3560,7 @@ class ElectronGreetingLoop:
                         trigger="every_n" if force_reply_scan else "after_candidate",
                         force_scan=force_reply_scan,
                     )
-                    if self.config.quota_store is not None and outcome in ("sent", "job_quota_reached"):
+                    if self.config.quota_store is not None and outcome in ("sent", "job_quota_reached", "quota_day_changed"):
                         self._quota_rotate = True
                         break
                     if nav_after_cand:
@@ -3509,19 +3581,7 @@ class ElectronGreetingLoop:
                         summary.pause_reason = halt.reason.split(":", 1)[1]
                     else:
                         summary.pause_reason = halt.reason
-                    if self._platform_reporter is not None:
-                        try:
-                            ev_type = (
-                                "captcha_alert"
-                                if summary.pause_reason == anomaly_mod.AnomalyCode.HUMAN_VERIFICATION_REQUIRED.value
-                                else "pause"
-                            )
-                            self._platform_reporter.report_event(
-                                ev_type,
-                                payload={"pause_reason": summary.pause_reason or halt.reason},
-                            )
-                        except Exception:
-                            pass
+                    self._pause_duration(summary.pause_reason or halt.reason)
                     if self.config.wait_on_pause:
                         self._pause_event.set()
                         self._emit_progress(
@@ -3531,6 +3591,7 @@ class ElectronGreetingLoop:
                         )
                         self._emit_log("info", f"loop_paused reason={summary.pause_reason or halt.reason}")
                         if self._wait_while_paused(summary):
+                            self._update_duration("resume")
                             summary.state = "running"
                             summary.stop_reason = ""
                             summary.pause_reason = None
@@ -3540,11 +3601,6 @@ class ElectronGreetingLoop:
                             continue
                 break
 
-        if self._platform_reporter is not None:
-            try:
-                self._platform_reporter.finish_session(summary.to_dict())
-            except Exception:
-                pass
         self._emit_progress(summary, stage="finished", detail=summary.stop_reason)
         self._emit_log(
             "info",

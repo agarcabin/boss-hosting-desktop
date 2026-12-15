@@ -23,6 +23,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from contextlib import closing
 import base64
 import hashlib
 import json
@@ -32,6 +33,7 @@ import queue
 import re
 import secrets
 import socket
+import sqlite3
 import ssl
 import tempfile
 import threading
@@ -802,6 +804,13 @@ class PlatformClient:
         self._remember_password: bool = True
         self._auto_launch_boss: bool = True
         self._retry_queue: deque[_RetryTask] = deque(maxlen=self._max_retry_queue)
+        self._telemetry_db = (
+            self._retry_queue_path.with_name("run_telemetry.sqlite3")
+            if self._retry_queue_path is not None else None
+        )
+        self._telemetry_events: deque[dict[str, Any]] = deque()
+        self._telemetry_flush_lock = threading.Lock()
+        self._telemetry_session: tuple[str, str, int] | None = None
 
         self._load_persisted_session()
         self._load_persisted_retry_queue()
@@ -1171,9 +1180,14 @@ class PlatformClient:
         base_url_override: str | None = None,
         timeout_seconds: float | None = None,
         chat_archive_scope: str | None = None,
+        telemetry_owner: str | None = None,
     ) -> dict[str, Any]:
         headers: dict[str, str] = {"Accept": "application/json"}
         with self._lock:
+            if telemetry_owner is not None and (
+                self._offline_mode or telemetry_owner != self._performance_owner()
+            ):
+                raise PlatformClientError("telemetry_owner_changed", code="telemetry_owner_changed", retryable=True)
             if chat_archive_scope is not None and chat_archive_scope != self.chat_archive_scope():
                 raise PlatformClientError("chat_archive_scope_changed", code="chat_archive_scope_changed")
             url = self._build_url(api_path, base_url_override=base_url_override, query=query)
@@ -2568,6 +2582,66 @@ class PlatformClient:
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
 
+    def _connect_telemetry(self) -> sqlite3.Connection:
+        assert self._telemetry_db is not None
+        self._telemetry_db.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(self._telemetry_db, timeout=2)
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "owner TEXT NOT NULL, body TEXT NOT NULL)"
+        )
+        db.execute("CREATE INDEX IF NOT EXISTS events_owner ON events(owner, seq)")
+        return db
+
+    def _queue_run_telemetry(self, payload: dict[str, Any]) -> None:
+        if self._telemetry_db is None:
+            with self._lock:
+                self._telemetry_events.append(payload)
+            return
+        with closing(self._connect_telemetry()) as db, db:
+            db.execute("INSERT INTO events(owner, body) VALUES (?, ?)", (payload["owner"], json.dumps(payload)))
+
+    def flush_run_telemetry(self, *, max_items: int = 20) -> None:
+        owner = self._performance_owner()
+        if not owner or self.offline_mode:
+            return
+        if self._telemetry_db is not None and not self._telemetry_db.is_file():
+            return
+        with self._telemetry_flush_lock:
+            if self._telemetry_db is None:
+                with self._lock:
+                    rows = [(None, item) for item in self._telemetry_events if item["owner"] == owner][:max_items]
+            else:
+                with closing(self._connect_telemetry()) as db:
+                    rows = [(row[0], json.loads(row[1])) for row in db.execute(
+                        "SELECT seq, body FROM events WHERE owner=? ORDER BY seq LIMIT ?", (owner, max_items),
+                    )]
+            for seq, payload in rows:
+                self._post_run_telemetry(payload)
+                # Keep an unacknowledged event in sequence with its original client_event_id.
+                if seq is None:
+                    with self._lock:
+                        self._telemetry_events.remove(payload)
+                else:
+                    with closing(self._connect_telemetry()) as db, db:
+                        db.execute("DELETE FROM events WHERE seq=?", (seq,))
+
+    def _post_run_telemetry(self, payload: dict[str, Any]) -> None:
+        owner = payload["owner"]
+        session = payload["session"]
+        uid = session["session_uid"]
+        cached = self._telemetry_session
+        if cached is None or cached[:2] != (owner, uid):
+            row = self._request_json("POST", "/telemetry/sessions", body=session, telemetry_owner=owner)
+            session_id = row.get("id")
+            if not isinstance(session_id, int):
+                raise PlatformClientError("telemetry_session_id_missing", code="telemetry_session_id_missing")
+            cached = self._telemetry_session = (owner, uid, session_id)
+        event = {**payload["event"], "session_id": cached[2], "session_uid": uid}
+        self._request_json(
+            "POST", "/telemetry/events/batch", body={"events": [event]}, telemetry_owner=owner,
+        )
+
     def upload_candidates_batch(
         self,
         records: list[dict[str, Any]],
@@ -3473,8 +3547,8 @@ class PlatformClient:
 class PlatformTelemetryReporter:
     """Non-blocking background telemetry/candidate/asset reporter hook for ElectronGreetingLoop.
 
-    All report methods enqueue work onto a bounded daemon worker queue and return immediately
-    so network latency or cloud outages NEVER block greeting or reply automation.
+    Candidate uploads use a bounded daemon queue. Run telemetry is committed locally
+    before the background worker can upload it.
     """
 
     def __init__(
@@ -3495,8 +3569,15 @@ class PlatformTelemetryReporter:
         self.device_id = str(device_id or socket.gethostname() or "desktop")[:128]
         self._on_error = on_error
         self._on_warning = on_warning
-        self._session_id: int | None = None
         self._session_uid: str | None = None
+        self._session: dict[str, Any] | None = None
+        self._owner = ""
+        self._clock_lock = threading.Lock()
+        self._running_since: float | None = None
+        self._whole_seconds = 0
+        self._fractional_seconds = 0.0
+        self._stopped = False
+        self._flush_requested = threading.Event()
         self._queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=max(16, int(max_pending)))
         self._closed = threading.Event()
         self._worker = threading.Thread(
@@ -3515,17 +3596,52 @@ class PlatformTelemetryReporter:
         except queue.Full:
             return False
 
-    def start_session(self, *, run_id: str, position: str = "") -> bool:
+    def start_session(self, *, run_id: str, position: str = "", now: float | None = None,
+                      running: bool = True) -> bool:
         self._session_uid = f"run-{run_id[:24]}"
-        return self._enqueue(
-            "start_session",
-            {
-                "session_uid": self._session_uid,
-                "device_id": self.device_id,
-                "position": position,
-                "started_at": _utc_now_iso(),
-            },
-        )
+        self._owner = "" if self.client.offline_mode else self.client._performance_owner()
+        self._session = {
+            "session_uid": self._session_uid,
+            "device_id": self.device_id,
+            "started_at": _utc_now_iso(),
+            "status": "running",
+        }
+        with self._clock_lock:
+            if self._stopped:
+                return False
+            if running:
+                self._running_since = time.monotonic() if now is None else now
+            return self.report_event("start")
+
+    def update_duration(self, now: float, event_type: str = "heartbeat", *, reason: str = "") -> None:
+        with self._clock_lock:
+            if self._stopped:
+                return
+            if event_type == "resume":
+                if self._running_since is None:
+                    self._running_since = now
+                    self.report_event("resume")
+                return
+            since = self._running_since
+            if event_type == "heartbeat" and (since is None or now - since < 30):
+                return
+            if since is None and event_type != "stop":
+                return
+            total = self._fractional_seconds + (max(0.0, now - since) if since is not None else 0.0)
+            seconds = int(total)
+            self.report_event(
+                event_type, duration_delta_seconds=seconds,
+                payload={"pause_reason": reason} if reason else None,
+            )
+            self._whole_seconds += seconds
+            self._fractional_seconds = total - seconds
+            self._running_since = now if event_type == "heartbeat" else None
+            self._stopped = event_type == "stop"
+
+    def active_seconds(self, now: float) -> int:
+        with self._clock_lock:
+            active = 0.0 if self._running_since is None else max(0.0, now - self._running_since)
+            return self._whole_seconds + int(self._fractional_seconds + active)
 
     def report_candidate(
         self,
@@ -3534,7 +3650,6 @@ class PlatformTelemetryReporter:
         capture_frame: tuple[bytes, int, int] | None = None,
     ) -> bool:
         rec = dict(record)
-        rec.setdefault("session_id", self._session_id)
         if rec.get("company_id") is None and self.company_id is not None:
             rec["company_id"] = self.company_id
         if rec.get("job_id") is None and self.job_id is not None:
@@ -3558,15 +3673,21 @@ class PlatformTelemetryReporter:
         duration_delta_seconds: int = 0,
         payload: dict[str, Any] | None = None,
     ) -> bool:
-        return self._enqueue(
-            "event",
-            {
+        if not self._owner or self._session is None:
+            return False
+        self.client._queue_run_telemetry({
+            "owner": self._owner,
+            "session": self._session,
+            "event": {
+                "client_event_id": f"ev-{uuid.uuid4().hex[:20]}",
                 "event_type": event_type,
                 "event_time": _utc_now_iso(),
                 "duration_delta_seconds": max(0, int(duration_delta_seconds)),
                 "payload": dict(payload or {}),
             },
-        )
+        })
+        self._flush_requested.set()
+        return True
 
     def report_unanswered_question(
         self,
@@ -3586,8 +3707,9 @@ class PlatformTelemetryReporter:
             },
         )
 
-    def finish_session(self, summary: dict[str, Any] | None = None, *, flush_timeout_s: float = 3.0) -> None:
-        self.report_event("stop", payload={"summary": summary or {}})
+    def finish_session(self, summary: dict[str, Any] | None = None, *, flush_timeout_s: float = 3.0,
+                       now: float | None = None) -> None:
+        self.update_duration(time.monotonic() if now is None else now, "stop")
         self.close(timeout_s=flush_timeout_s)
 
     def close(self, *, timeout_s: float = 3.0) -> None:
@@ -3602,6 +3724,13 @@ class PlatformTelemetryReporter:
 
     def _run_worker(self) -> None:
         while True:
+            if self._flush_requested.is_set():
+                self._flush_requested.clear()
+                try:
+                    self.client.flush_run_telemetry()
+                except Exception:
+                    if self._on_error is not None:
+                        self._on_error("run_telemetry:flush_failed")
             try:
                 item = self._queue.get(timeout=0.25)
             except queue.Empty:
@@ -3610,7 +3739,7 @@ class PlatformTelemetryReporter:
                 continue
             if item is None:
                 self._queue.task_done()
-                break
+                continue
             action, payload = item
             try:
                 self._handle_task(action, payload)
@@ -3627,55 +3756,11 @@ class PlatformTelemetryReporter:
     def _handle_task(self, action: str, payload: dict[str, Any]) -> None:
         if not self.client.is_authenticated or self.client.offline_mode:
             return
-        if action == "start_session":
-            try:
-                res = self.client.start_telemetry_session(
-                    session_uid=payload.get("session_uid"),
-                    device_id=payload.get("device_id", self.device_id),
-                    started_at=payload.get("started_at"),
-                    status="running",
-                )
-                if isinstance(res.get("id"), int):
-                    self._session_id = res["id"]
-                self.client.upload_telemetry_events(
-                    [
-                        {
-                            "session_id": self._session_id,
-                            "session_uid": self._session_uid,
-                            "event_type": "start",
-                            "event_time": payload.get("started_at"),
-                            "payload": {"position": payload.get("position", "")},
-                        }
-                    ],
-                    enqueue_on_failure=True,
-                )
-            except PlatformClientError:
-                pass
-            return
-
-        if action == "event":
-            try:
-                self.client.upload_telemetry_events(
-                    [
-                        {
-                            "session_id": self._session_id,
-                            "session_uid": self._session_uid,
-                            "event_type": payload["event_type"],
-                            "event_time": payload.get("event_time"),
-                            "duration_delta_seconds": payload.get("duration_delta_seconds", 0),
-                            "payload": payload.get("payload") or {},
-                        }
-                    ],
-                    enqueue_on_failure=True,
-                )
-            except PlatformClientError:
-                pass
-            return
-
         if action == "candidate":
             rec = dict(payload["record"])
-            if rec.get("session_id") is None:
-                rec["session_id"] = self._session_id
+            cached = self.client._telemetry_session
+            if rec.get("session_id") is None and cached and cached[:2] == (self._owner, self._session_uid):
+                rec["session_id"] = cached[2]
             result = self.client.upload_candidates_batch([rec], enqueue_on_failure=True)
             frame = payload.get("capture_frame")
             uid = str(rec.get("candidate_uid") or rec.get("candidate_hash") or "").strip()

@@ -420,6 +420,7 @@ export interface GreetingQuota {
 }
 
 export interface RunStatusResult {
+  active_seconds?: number;
   ok?: boolean;
   code?: string;
   message?: string;

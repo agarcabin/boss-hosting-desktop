@@ -23,8 +23,12 @@ describe('per-job daily greeting quota contracts', () => {
     assert.ok(fieldSrc.includes('String(quota.target)'));
     assert.ok(!fieldSrc.includes('修改总目标'));
     assert.ok(fieldSrc.includes("event.key === 'Enter' && validTarget"));
-    assert.ok(fieldSrc.includes('设为 0 后，本岗位停止发起新的招呼'));
+    assert.ok(fieldSrc.includes('目标达到或低于已完成人数时，本岗位停止发起新的招呼'));
     assert.ok(fieldSrc.includes('ipc.resolveGreetingReceipt'));
+    assert.ok(fieldSrc.includes('useId()'));
+    const mappingSrc = readFileSync(resolve(process.cwd(), 'src/components/BossJobMappingPanel.tsx'), 'utf-8');
+    assert.ok(mappingSrc.includes('jobId={`cloud:${savedRecord.job_id}`}'));
+    assert.ok(mappingSrc.includes('jobTitle={savedRecord.boss_published_title}'));
   });
 
   it('wires the greeting quota RPCs and exposes the read-only preview shape', async () => {
