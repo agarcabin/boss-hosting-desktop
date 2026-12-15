@@ -1031,6 +1031,10 @@ class ElectronAutoReplyController:
 
             # Discard stale generations before displaying them or acting on them.
             creason = check_cancel(check_run=not preview_only)
+            current = None
+            if not creason and "pane_native_conversation_id" in dialog:
+                current = self.boss.read_current_chat_dialog(known_job_titles=self._known_boss_job_titles())
+                creason = check_cancel(check_run=not preview_only)
             if creason:
                 msg = f"自动回复已在生成返回后取消（{creason}）"
                 self._log("info", msg)
@@ -1043,6 +1047,19 @@ class ElectronAutoReplyController:
                     "question_summary": llm_client.redact_pii(question)[:160],
                     "message": msg,
                 }
+
+            if current is not None:
+                matched, reason = be._chat_dialog_matches_expected(
+                    current, expected_name=candidate_name, expected_job=job_title,
+                    expected_conv_id=pane_conversation_id, require_native_ids=True, **native_identity,
+                )
+                if not current.get("ok") or not matched:
+                    return {
+                        "ok": False,
+                        "action": "manual",
+                        "reason": (current.get("reason") or reason) if not current.get("ok") else reason,
+                        "message": "回复生成期间会话身份发生变化，已转人工处理",
+                    }
 
             if action == "skip":
                 skip_reason = str(gen_result.get("reason") or "skipped_by_policy")

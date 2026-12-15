@@ -7954,7 +7954,8 @@ class BossElectronAdapter:
             )
             if not matched:
                 return False, reason
-            if native_identity["expected_native_conv_id"] or locked_conv_id.startswith("boss-conv-"):
+            if (locked_conv_id.startswith("boss-conv-") or locked_row_id.startswith("boss-conv-")
+                    or (not locked_row_id and native_identity["expected_native_conv_id"])):
                 return True, "ok"
             if (locked_row_id or locked_messages is not None) and (
                 not locked_row_id or dialog.get("selected_row_id") != locked_row_id
@@ -8680,7 +8681,9 @@ def _chat_job_titles_compatible(expected_job: str, actual_job: str) -> bool:
 
 def _chat_native_expectations(dialog: dict[str, Any]) -> dict[str, str]:
     return {
-        "expected_native_conv_id": str(dialog.get("native_conversation_id") or ""),
+        "expected_native_conv_id": str(
+            dialog.get("native_conversation_id") or dialog.get("pane_native_conversation_id") or ""
+        ),
         "expected_native_candidate_id": str(dialog.get("native_candidate_id") or ""),
         "expected_native_geek_id": str(dialog.get("native_geek_id") or ""),
         "expected_native_account_id": str(dialog.get("native_account_id") or ""),
@@ -8729,7 +8732,7 @@ def _chat_dialog_matches_expected(
     exp_native = str(expected_native_conv_id or "").strip()
     if not exp_native and exp_cid.startswith("boss-conv-"):
         exp_native = exp_cid
-    dialog_native = str(dialog.get("native_conversation_id") or "").strip()
+    dialog_native = _chat_native_expectations(dialog)["expected_native_conv_id"].strip()
     selected_row_id = str(dialog.get("selected_row_id") or "").strip()
     if not dialog_native and selected_row_id.startswith("boss-conv-"):
         dialog_native = selected_row_id
@@ -9521,6 +9524,126 @@ def _match_group_chat_composer(
     return None
 
 
+_CHAT_TITLE_NAME_CLASSES = {"name-box", "geek-name", "name-text"}
+_CHAT_TITLE_JOB_CLASSES = {"position-name", "source-job"}
+_CHAT_NON_TITLE_CLASS_RE = re.compile(
+    r"(?:^|[-_])(?:message|transcript|quote|quoted|blockquote|reference)(?:$|[-_])",
+)
+
+
+def _visible_chat_title_paths(document: Any, bounds: dict[str, int], *, walker: Any):
+    """Yield visible title-band nodes with their UIA ancestry."""
+    if bounds["width"] <= 0 or bounds["height"] <= 0:
+        return
+    left = bounds["x"] + bounds["width"] * 0.30
+    right = bounds["x"] + bounds["width"]
+    top = bounds["y"]
+    bottom = top + bounds["height"] * 0.18
+    queue = deque((node,) for node in iter_raw_children(document, walker))
+    for _ in range(1800):
+        if not queue:
+            break
+        path = queue.popleft()
+        node = path[-1]
+        if _element_is_offscreen(node):
+            continue
+        ct = _element_control_type(node)
+        classes = set(_element_class_name(node).split())
+        is_title = bool(classes & (_CHAT_TITLE_NAME_CLASSES | _CHAT_TITLE_JOB_CLASSES | {"chat-header"}))
+        if (ct in (CT_DOCUMENT, CT_LIST, CT_LIST_ITEM, CT_EDIT, CT_BUTTON)
+                or (ct == CT_HYPERLINK and not is_title)
+                or classes & {"item-friend", "item-myself", "item-system"}
+                or any(_CHAT_NON_TITLE_CLASS_RE.search(cls) for cls in classes)):
+            continue
+        box = _element_bounds(node)
+        x, y = box["x"], box["y"]
+        if ct == CT_PANE and not is_title and top <= y and y + box["height"] <= bottom:
+            continue
+        if box["width"] > 0 and box["height"] > 0:
+            if x + box["width"] <= left or x >= right or y > bottom or y + box["height"] <= top:
+                continue
+            if left <= x < right and top <= y <= bottom:
+                yield path, box, ct, classes, " ".join(_element_name(node).split())
+        queue.extend((*path, child) for child in iter_raw_children(node, walker))
+
+
+def _read_chat_panel_header(
+    document: Any, bounds: dict[str, int], *, walker: Any,
+) -> tuple[str, str, str, set[str]]:
+    visible = list(_visible_chat_title_paths(document, bounds, walker=walker))
+    text_nodes = [(path, box, label) for path, box, ct, _, label in visible if ct == CT_TEXT and label]
+
+    def title_text(path, label, separator):
+        return separator.join(
+            text for child, _, text in text_nodes
+            if len(child) > len(path) and child[len(path) - 1] is path[-1]
+        ) or label
+
+    name = job = ""
+    name_path = ()
+    source = "none"
+    for path, _, ct, classes, label in visible:
+        if not name and classes & _CHAT_TITLE_NAME_CLASSES:
+            name = title_text(path, label, "")
+            if name:
+                name_path = path
+        if not job and classes & _CHAT_TITLE_JOB_CLASSES:
+            job = title_text(path, label, " ")
+            if job:
+                source = "header_class"
+        if not job and ct == CT_TEXT and (position := _CHAT_POSITION_CARD_RE.fullmatch(label)):
+            job = position.group(1).strip()
+            if job:
+                source = "header_position_card"
+
+    top_texts = [
+        (path, box, label) for path, box, label in text_nodes
+        if label not in _CHAT_HEADER_CHROME and label not in _CHAT_FILTER_TABS
+        and label not in _CHAT_DELIVERY_META and not _CHAT_PURE_CLOCK_RE.fullmatch(label)
+    ]
+    if not name:
+        for path, _, label in sorted(top_texts, key=lambda item: (item[1]["y"], item[1]["x"])):
+            if (len(label) <= 16 and not _looks_like_chat_message_snippet(label)
+                    and not any(k in label for k in ("沟通职位", "经验", "本科", "大专", "K", "k"))):
+                name, name_path = label, path
+                break
+    if not job:
+        for _, box, label in top_texts:
+            if label.rstrip("：:") != "沟通职位":
+                continue
+            candidates = [
+                (other["x"], text) for _, other, text in top_texts
+                if other["x"] >= box["x"] + box["width"] - 2
+                and abs(other["y"] - box["y"]) <= max(4, box["height"] // 2)
+            ]
+            if candidates:
+                job = min(candidates, key=lambda item: item[0])[1]
+                source = "header_label"
+                break
+
+    # A header owns title fields only if it contains the selected name.
+    title_bottom = bounds["y"] + bounds["height"] * 0.18
+    scope = next((
+        path for path, box, ct, classes, _ in visible
+        if len(path) < len(name_path) and name_path[len(path) - 1] is path[-1]
+        and ("chat-header" in classes or (ct == CT_GROUP and box["y"] + box["height"] <= title_bottom))
+    ), name_path)
+    owned = {
+        id(node): node for path, _, _, _, _ in visible
+        if scope and len(path) >= len(scope) and path[len(scope) - 1] is scope[-1]
+        for node in path[len(scope) - 1:]
+    }
+    ids = set()
+    for node in owned.values():
+        value = _element_value(node) if _element_control_type(node) == CT_HYPERLINK else ""
+        for raw in (_element_automation_id(node), value):
+            for match in _CHAT_CONVERSATION_ID_TOKEN_RE.finditer(raw):
+                token = match.group(1).strip("_-")
+                if len(token) >= 4:
+                    ids.add(_chat_native_conversation_id(token))
+    return name, job, source, ids
+
+
 def extract_current_chat_dialog(
     chat_doc_element: Any,
     *,
@@ -9548,19 +9671,17 @@ def extract_current_chat_dialog(
 
     editor_el: Any = None
     send_btn: Any = None
-    header_name = ""
-    header_job = ""
-    title_source = "none"
+    header_name, header_job, title_source, pane_conversation_ids = _read_chat_panel_header(
+        chat_doc_element, doc_b, walker=walker,
+    )
     gender = ""
     closed = False
     account_ids: set[str] = set()
     account_id_pattern = re.compile(r"(?:^|[?&#;])(?:bossAccountId|recruiterId)=([A-Za-z0-9_-]{4,128})(?=$|[&#;])", re.I)
     candidate_ids: set[str] = set()
     pane_geek_ids: set[str] = set()
-    pane_conversation_ids: set[str] = set()
     class_msg_nodes: list[Any] = []
     right_lists: list[tuple[dict[str, int], Any]] = []
-    right_texts: list[tuple[dict[str, int], str]] = []
     group_composers: list[tuple[Any, Any]] = []
     time_text_nodes: list[tuple[dict[str, int], str, Any]] = []
     scan_order: dict[int, int] = {}
@@ -9611,35 +9732,6 @@ def extract_current_chat_dialog(
             elif ct == CT_GROUP and ("submit" in cls_tokens or "btn-send" in cls_tokens):
                 send_btn = desc
 
-        in_header = has_doc_bounds and has_b and rel_x >= 0.30 and rel_y <= 0.18
-        if in_header and cls_tokens.intersection(
-            ("chat-header", "name-box", "geek-name", "name-text", "position-name", "source-job")
-        ):
-            # Only explicit IDs attached to the right-pane header are evidence
-            # about the open conversation. The transcript may link to other chats.
-            for raw in (aid_scan, _element_value(desc) if ct == CT_HYPERLINK else ""):
-                for match in _CHAT_CONVERSATION_ID_TOKEN_RE.finditer(raw):
-                    token = match.group(1).strip("_-")
-                    if len(token) >= 4:
-                        pane_conversation_ids.add(_chat_native_conversation_id(token))
-        if in_header and not header_name and any(t in cls_tokens for t in ("name-box", "geek-name", "name-text")):
-            sub_txts = [
-                " ".join(_element_name(s).split()).strip()
-                for s in iter_raw_descendants(desc, walker=walker, max_nodes=12)
-                if _element_control_type(s) == CT_TEXT and _element_name(s).strip()
-            ]
-            header_name = "".join(sub_txts) or nm
-
-        if in_header and not header_job and any(t in cls_tokens for t in ("position-name", "source-job")):
-            sub_txts = [
-                " ".join(_element_name(s).split()).strip()
-                for s in iter_raw_descendants(desc, walker=walker, max_nodes=12)
-                if _element_control_type(s) == CT_TEXT and _element_name(s).strip()
-            ]
-            header_job = " ".join(sub_txts).strip() or nm
-            if header_job:
-                title_source = "header_class"
-
         if "message-item" in cls_tokens or any(t in cls_tokens for t in ("item-friend", "item-myself", "item-system")):
             class_msg_nodes.append(desc)
 
@@ -9649,18 +9741,12 @@ def extract_current_chat_dialog(
         if ct == CT_TEXT and nm and rel_x >= 0.30:
             if _CHAT_CLOSED_RE.match(nm):
                 closed = True
-            m_pos = _CHAT_POSITION_CARD_RE.fullmatch(nm)
-            if m_pos and in_header and not header_job:
-                header_job = m_pos.group(1).strip()
-                if header_job:
-                    title_source = "header_position_card"
             if nm in ("男", "男性", "性别：男"):
                 gender = "male"
             elif nm in ("女", "女性", "性别：女"):
                 gender = "female"
             if _is_chat_time_text(nm) and (not has_doc_bounds or rel_y > 0.18):
                 time_text_nodes.append((b, nm, desc))
-            right_texts.append((b, nm))
 
     if len(group_composers) == 1:
         group_editor, group_send = group_composers[0]
@@ -9677,38 +9763,6 @@ def extract_current_chat_dialog(
             walker=walker,
             control_types=(CT_BUTTON, CT_GROUP),
         )
-
-    # Geometric header extraction from the right-hand dialog pane FIRST (never let stale left-sidebar
-    # selected_conv mask a live right-pane candidate/job switch when CSS classes are stripped!)
-    if right_texts:
-        top_texts = [
-            (b, nm)
-            for b, nm in right_texts
-            if has_doc_bounds and b["width"] > 0 and (b["y"] - doc_y) / doc_h <= 0.18
-            and nm not in _CHAT_HEADER_CHROME
-            and nm not in _CHAT_FILTER_TABS
-            and nm not in _CHAT_DELIVERY_META
-            and not _CHAT_PURE_CLOCK_RE.fullmatch(nm)
-        ]
-        if not header_name:
-            for _, cand_txt in sorted(top_texts, key=lambda item: (item[0]["y"], item[0]["x"])):
-                if (len(cand_txt) <= 16 and not _looks_like_chat_message_snippet(cand_txt)
-                        and not any(k in cand_txt for k in ("沟通职位", "经验", "本科", "大专", "K", "k"))):
-                    header_name = cand_txt
-                    break
-        if not header_job:
-            for label_bounds, label in top_texts:
-                if label.rstrip("：:") != "沟通职位":
-                    continue
-                candidates = [
-                    (bounds, name) for bounds, name in top_texts
-                    if bounds["x"] >= label_bounds["x"] + label_bounds["width"] - 2
-                    and abs(bounds["y"] - label_bounds["y"]) <= max(4, label_bounds["height"] // 2)
-                ]
-                if candidates:
-                    header_job = min(candidates, key=lambda item: item[0]["x"])[1]
-                    title_source = "header_label"
-                    break
 
     diagnostics = {
         "selected_row_count": len(selected_rows),
@@ -10017,8 +10071,10 @@ def extract_current_chat_dialog(
     row_id = str((selected_conv or {}).get("conversation_id") or "")
     row_base_id = str((selected_conv or {}).get("identity_base_id") or "")
     native_conv_id = str((selected_conv or {}).get("native_conversation_id") or "")
-    if native_conv_id:
-        pane_conversation_ids.add(native_conv_id)
+    pane_native_conv_id = next(iter(pane_conversation_ids)) if len(pane_conversation_ids) == 1 else ""
+    pane_conversation_conflict = len(pane_conversation_ids) > 1 or bool(
+        native_conv_id and pane_native_conv_id and native_conv_id != pane_native_conv_id
+    )
     conv_id = ""
     if candidate_name and job_title:
         if row_id.startswith("boss-conv-"):
@@ -10030,11 +10086,12 @@ def extract_current_chat_dialog(
         "reason": "ok",
         "conversation_id": conv_id,
         "native_conversation_id": native_conv_id,
+        "pane_native_conversation_id": pane_native_conv_id,
         "native_account_id": next(iter(account_ids)) if len(account_ids) == 1 else "",
         "native_candidate_id": native_candidate_id,
         "native_identity_conflict": (
             len(account_ids) > 1 or len(candidate_ids) > 1 or len(pane_geek_ids) > 1
-            or len(pane_conversation_ids) > 1
+            or pane_conversation_conflict
             or bool((selected_conv or {}).get("native_identity_conflict"))
         ),
         "native_geek_id": next(iter(pane_geek_ids)) if len(pane_geek_ids) == 1 else "",
