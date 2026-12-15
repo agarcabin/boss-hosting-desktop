@@ -51,6 +51,9 @@ class Preferences:
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
         os.replace(temporary, self.path)
 
+    def flush(self):
+        self._save(self.data)
+
     def _records(self, account):
         return self.data.setdefault('accounts', {}).setdefault(account, {'records': []})
 

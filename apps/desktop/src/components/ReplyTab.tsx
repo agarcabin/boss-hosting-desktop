@@ -26,6 +26,7 @@ import type {
   TakeoverItem,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
+import { replyRecordView } from '../lib/recordMeta';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 
 type ReplySubTab = 'settings' | 'records';
@@ -545,26 +546,35 @@ export function ReplyTab({
               </div>
             ) : (
               <div className="record-list">
-                {sentRecords.map((rec) => (
-                  <article key={rec.id} className="record-card">
-                    <div className="record-card__top">
-                      <div className="record-card__who">
-                        <span className="decision-pill decision-pill--sent">已回复</span>
-                        <span className="record-card__alias">{rec.candidate_alias}</span>
+                {sentRecords.map((rec) => {
+                  const view = replyRecordView(rec);
+                  return (
+                    <article key={rec.id} className="record-card">
+                      <div className="record-card__top">
+                        <div className="record-card__who">
+                          <span className="decision-pill decision-pill--sent">已回复</span>
+                          <span className="record-card__alias">{view.displayName}</span>
+                          {view.maskedSource && (
+                            <span className="badge badge--neutral">来源已脱敏</span>
+                          )}
+                          {view.legacyMissing && (
+                            <span className="badge badge--neutral">历史记录未含完整姓名/会话标识</span>
+                          )}
+                        </div>
+                        <span className="record-card__time">{view.timeText}</span>
                       </div>
-                      <span className="record-card__time">{rec.timestamp}</span>
-                    </div>
-                    {rec.job_title && (
-                      <div className="record-card__job">
-                        岗位：{rec.job_title} · 命中：{rec.knowledge_track}
-                      </div>
-                    )}
-                    {rec.question_summary && (
-                      <div className="record-card__q">问：{rec.question_summary}</div>
-                    )}
-                    <div className="record-card__reason">答：{rec.reply_text}</div>
-                  </article>
-                ))}
+                      {rec.job_title && (
+                        <div className="record-card__job">
+                          岗位：{rec.job_title} · 命中：{rec.knowledge_track}
+                        </div>
+                      )}
+                      {rec.question_summary && (
+                        <div className="record-card__q">问：{rec.question_summary}</div>
+                      )}
+                      <div className="record-card__reason">答：{rec.reply_text}</div>
+                    </article>
+                  );
+                })}
               </div>
             )}
           </section>

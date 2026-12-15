@@ -49,6 +49,7 @@ boss-hosting-desktop/
 │       │   │   ├── wordbookNotice.ts       # 词库版本升级提醒判定与安全网页端词库链接构造
 │       │   │   ├── ipc.ts                  # Tauri invoke / Sidecar RPC 桥接 + 浏览器预览 Mock（含日志复制/导出与记录范围筛选）
 │       │   │   ├── logTools.ts             # 前端运行日志/招呼明细脱敏格式化与剪贴板工具
+│       │   │   ├── recordMeta.ts           # 招呼/回复记录姓名状态、历史缺失提示与聊天关联标签格式化
 │       │   │   ├── pinyin.ts               # 离线拼音全拼/首字母索引与匹配算法
 │       │   │   └── pinyinData.ts           # 内置离线汉字拼音字典
 │       │   ├── types/ipc.ts                # 前后端 IPC/RPC 完整 TypeScript 类型契约
@@ -61,6 +62,7 @@ boss-hosting-desktop/
 │       │   ├── beta5_force_and_reply.test.ts # 双「强制从当前开始」入口、自动回复控制中心与 RPC 超时契约单测
 │       │   ├── beta6_codex_15_findings.test.ts # 0.0.1-beta.6 告警清除防误抹、强制起步岗位对齐与退出超时前端单测
 │       │   ├── greeting_quota_contract.test.ts # 按岗位每日额度字段挂载、IPC 契约与浏览器只读预览单测
+│       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
 │           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.16）
@@ -81,6 +83,7 @@ boss-hosting-desktop/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
 │   ├── platform_client.py              # 云端 /platform/ 客户端、DPAPI 会话存储与离线重试队列
+│   ├── chat_archive.py                 # D06 独立逐气泡归档、DPAPI 加密出队和逐条确认
 │   ├── resume_parser.py                # 电子简历结构化字段、OCR 原文、规则结果与解析置信度
 │   ├── resume_image.py                 # 本机 OCR PNG 与复核截图 WebP 内存编码
 │   ├── updater.py                      # 双通道自动更新、防 v0.1.0 回退、SHA-256 校验与便携版热替换脚本
@@ -143,6 +146,8 @@ boss-hosting-desktop/
 - **自动回复会话身份与岗位标题诊断**。会话行身份按「原生 row id / 会话 href → 组合键（脱敏姓名 + 职位标题 + 时间 + 末条消息预览 + 行位置槽）」分级识别；同一屏两个同名「陈**」按位置槽得到唯一会话 ID，同一行重复抓取则稳定合并。`timestamp_first + positioned_header` 布局下从行头第二行恢复职位标题（已知发布标题优先），诊断行记录 `identity_source` / `identity_conflict_source` / `title_source` / `title_state`。职位标题、会话身份或唯一映射无法确认时维持人工处理，绝不静默回退默认岗位。
 - **虚拟副屏（Parsec VDD）只检不切 + 托盘主副屏切换 + 退出安全收尾**：安装虚拟副屏与一键自检仅检测驱动与副屏就绪状态，绝不自动将 BOSS 或桌面端拉往副屏；系统托盘右键菜单提供「切到主屏」「切到副屏」即时切换（单屏给出友好提示）；应用退出时严格按顺序先将 BOSS 与本应用切回主屏可见工作区、再仅关闭虚拟副屏（不影响真实物理副屏）、最后优雅终止 Sidecar；
 - **人机验证零绕过冻结告警**：检测到安全验证/验证码时立即冻结，提供一键召回主屏与人工完成后复查恢复机制。
+- **D06 逐条归档（本地实现）**。平台为登录用户下发 `desktop_chat_sync_v1: true` 后，托管轮询双重校验当前选中会话，或复用既有未读会话的安全打开路径，同步可见气泡。显式操作「强制从当前对话框开始回复」也可归档当前会话，预览保持只读。归档发生在生成回复前，已确认的自动发送分段也可独立入队。模型仍可合并候选人连续提问，旧平台继续使用原有问答归档。
+- **item 92 聊天元数据与记录详情（M1+M2 桌面端）**。在 D06 基础上，仅在平台同时下发 `desktop_chat_sync_v1` 与 `desktop_chat_metadata_v1` 时，桌面端通过独立会话元数据出箱/端点补充来源显示名（含脱敏标记）、岗位标题原文（截断与占位处理）、可选已核实候选人与时间分层；旧平台缺能力位时退回 D06 原协议，不发送新端点或新字段。会话级与候选人级原生标识分流，仅候选人级标识不会生成会话归档；`sent_at_text / sent_at / sent_at_precision / sent_time_state / observed_at` 分开记录，观测时间不冒充发送时间。桌面回复记录补齐姓名、会话键与发送确认时间，旧记录明确提示历史缺失；招呼记录展示姓名缺失/脱敏与「未关联聊天记录」状态，复制摘要仍保持脱敏别名。
 - **BOSS 自身错误弹窗环境异常冻结**：只读扫描 BOSS 进程窗口（`#32770` / 标题 `Error` / 文本含 `A JavaScript error occurred`、`Uncaught Exception`），命中即按 critical 冻结全部自动化、Windows 通知 + 侧边栏红色横幅，日志记录脱敏后的窗口标题/文本摘要，不再无限重试 `conversation_switch`；人工关闭弹窗或重启 BOSS 后可点「已处理，继续托管」经现有 anomaly acknowledge/复查恢复链路继续。
 - **会话切换加固与幂等唤醒**：点击会话行后必须命中目标 header 姓名；header 岗位标题缺失/`header_label` 截断时用行身份 + 已知标题交叉校验，仅在同名行岗位唯一且已知标题确认时放行，否则保持拦截并记录 `same_name_job_title_count` 等诊断。`system.wake_boss` 检测到已存在 `boss-zhipin.exe` 主进程时只恢复/置前现有窗口，不再启动第二个实例。
 - **电子简历结构化上报**：招呼循环以已确认的 UIA、卡片、WinRT OCR、同事沟通结果和规则分数生成 `resume_profile_json`。候选人决策与有效 OCR 文本沿用 `POST /api/v1/telemetry/candidates/batch`。D11/D12 将截图用于本地 OCR，身份无法确认的采集转本地复核。缺失文本与经历保留空值。
@@ -189,15 +194,44 @@ boss-hosting-desktop/
 
 9. **D05/D18 后续联调**。D16 继续负责识别可归因的 BOSS 频控和总额提示，额度层没有可用的 BOSS 总剩余数字接口。D19/21 接入时保留发送前岗位和额度复核、持久预留及未知回执冻结。D20 继续以观测统计为准，额度取自招呼回执。人工核销会更新额度账本，D20 如需纳入该事件须接入对应数据源。当前计划取启动时已配置的可用岗位及映射，新增轮转岗位或改绑词库后需重新启动。线上同名发布仅支持推荐页能安全辨认的绑定。
 
+10. **Item 92 桌面端元数据与记录详情联调**：桌面端 M1+M2 已本地实现并通过合成回归。真实 BOSS 原生候选人标识（geekId/friendId 等）、逐气泡时间文本是位于气泡内还是分隔条及其分组关系仍待实机核对；平台侧元数据端点、迁移与读取解析由另一 Worker 同步实现，需两端合并后验证能力协商、确认回执、列表姓名/岗位/时间状态与作用域隔离，不采集真实候选人资料。
+
+### D06 平台接口约定与待验
+
+- 在测试环境实现 `POST /platform/api/v1/desktop/chat-sync/v1/messages` 后，按参与用户启用登录用户对象的 `desktop_chat_sync_v1: true`。Bearer 确定写入用户与租户。请求为 `{"messages": [...]}`，每批至多 50 条。每条携带 `account_key`、`conversation_key`、全局幂等键 `client_message_id`，以及 `direction`（candidate/recruiter/system）、`kind`（text/attachment/contact_exchange）和 `source`（auto/observed）。`observed` 表示 UI 已显示，人工发送和来源不明的历史消息均属此类。文本携带 `content`。附件和交换事件只携带类型及方向，详情页应能在无正文时展示事件。
+- 用签入用户、账号键和会话键关联详情，展示名、岗位变更或同名候选人都不参与查重。平台提交后返回 `{"acknowledged_client_message_ids": [...]}`，已提交的幂等重放也逐条确认。相同键属于不同租户、会话或不可变消息内容时拒绝确认。无确认、部分确认和错误均保留对应待传记录，按退避重传。SQLite 仅落盘 DPAPI 密文和待传索引，成功后只留幂等记录。旧聚合记录应标为历史聚合数据，回填时不从拼接问答推导气泡身份。
+- 详情优先使用有定义的 `source_sequence`，该字段可空。缺源序号时用 `previous_client_message_id` 和 `next_client_message_id` 恢复已观测的局部顺序，允许邻接目标延迟到达。相互无连边的历史窗口顺序未知，平台需要标为片段。接收时间不代表 BOSS 发送时间。`history_scope=visible_window` 表示本次 UIA 可见窗口内的逐条观测，不表示完整历史；已授权会话可由人工滚动并在已有轮询中持续观测，桌面端没有主动翻历史。
+- 实机待验项包括 BOSS 账号与会话原生 ID 的可见性、消息 ID 与顺序元数据在滚动及重启后的稳定性、附件和交换卡片选择器以及跨页窗口覆盖率。选择器尚只经合成 UIA 验证，缺可验证的账号、会话或气泡 ID 时跳过归档，避免误并或重复。平台鉴权、幂等回执、详情排序、旧聚合切换与生产隐私审查仍待平台侧联调。
+
+### D06 元数据扩展（item 92 桌面端约定）
+
+- 平台对白名单桌面会话除 `desktop_chat_sync_v1` 外可追加 `desktop_chat_metadata_v1: true`。桌面端仅在两个能力位同时为真时发送元数据端点与新消息字段；旧平台缺少 `desktop_chat_metadata_v1` 时只发送原始 D06 字段到 `/messages`，不调用新端点。新平台收到旧载荷时缺失字段按 `sent_time_state="unknown"`、无 `observed_at` 处理，不报错、不丢弃消息。
+- 元数据端点 `POST /platform/api/v1/desktop/chat-sync/v1/conversations`，每批至多 50 条，Bearer 桌面会话并复用白名单/角色校验；请求体 `{"conversations": [...]}`，每条含 `account_key`、`conversation_key`、`source_candidate_name`（可为 null，不覆盖已有值）、`source_name_masked`（bool 或 null）、`source_job_title`（截断标题原文，服务端按省略号标截断）、`candidate_uid`（可选已核实 opaque 键）、`history_scope="visible_window"`、`captured_at`（RFC3339 带时区）。响应 `{"acknowledged_conversation_keys": [...]}`，无效/冲突项不确认；`candidate_uid` 校验不通过时忽略关联字段并确认。会话键派生与消息端点一致：`account_key = sha256("boss-account", scope, native_account_id)`、`conversation_key = sha256("boss-conversation", account_key, native_conversation_id)`；`candidate_uid = sha256("boss-candidate", account_key, native_candidate_token)` 仅在同一账号下由候选人级原生标识派生，不参与会话键。
+- 消息载荷新增 `sent_at_text`（界面原文）、`sent_at`（仅在无歧义时解析的本地时区 RFC3339）、`sent_at_precision`（`minute`/`day`/`unknown`）、`sent_time_state`（`source_message`/`source_separator`/`observed_only`/`unknown`）、`observed_at`（桌面采集时刻）。气泡内时间节点标 `source_message`；气泡间时间分隔条按视觉顺序作用于其后气泡组并标 `source_separator`；无时间节点标 `observed_only` 并保留 `observed_at`；时间文本无法解析标 `unknown` 并保留原文；`sent_at` 无法无歧义确定时为 null，绝不用 `observed_at` 冒充发送时间，时间文本不进入消息正文。
+- 会话元数据出箱 `chat_archive.sqlite3.conversations` 同样仅落盘 DPAPI 密文与内容摘要（用于幂等/变化去重），成功后清空 `payload` 仅保留摘要；越权/跨账号 scope 不确认不越界；`flush_chat_archive()` 先独立刷新元数据队列再刷新气泡队列，任一端失败独立退避重试。桌面本地 `sent_replies` 补齐 `candidate_name`、`source_name_masked`、`account_key`、`conversation_key`、`candidate_uid` 与 `sent_at`（发送确认时刻），旧记录 RPC 返回空值并在卡片显示「历史记录未含完整姓名/会话标识」；招呼记录返回 `candidate_name_state` 与 `chat_link_state`，卡片显示「历史仅含脱敏」「未关联聊天记录」等状态，复制摘要继续只使用脱敏别名。D15 跨端档案跳转与平台侧读取解析不在本期桌面端范围。
+
 ---
 
 ## 四、变更记录（倒序）
+
+### item 92 桌面端元数据与记录详情（M1+M2，基于 beta.16）— `2026-12-15`
+
+- **合并基线**：先提交 item 91（D06）改动，再合并 `origin/beta`（`beta.16`，含 PR #10/#11 与后续合入的 PR #12）；解决 `boss_electron.py` 发送回执与 `PROJECT-STATUS.md` 冲突时保留 beta.16 的严格精确回执与 D06 的 `on_archive_receipt` 归档回调，并保留 #12 的 D01/D02 昨日业绩协议记录。
+- **源采集**：`extract_current_chat_dialog` 新增来源显示名与脱敏标记（全名/`*`·`＊`/占位名缺失）、岗位原文与截断/占位状态、会话级与候选人级原生标识分流（仅 `geekId/friendId` 不再充当会话 ID）、可选已核实候选键派生，以及 `sent_at_text / sent_at / sent_at_precision / sent_time_state / observed_at` 分层；气泡内时间节点与气泡间分隔条按视觉顺序归属，相对/纯时钟仅在无歧义时解析，不以观测时间冒充发送时间，时间文本不进入消息正文。
+- **出箱与能力协商**：`chat_archive.py` 新增 `conversations` 元数据表（DPAPI 密文 + 内容摘要去重，成功后清空 payload），`capture()` 幂等补写元数据，`flush_metadata()` 独立确认/退避；`platform_client.py` 识别 `desktop_chat_metadata_v1`，仅在双能力位同时开启时调用 `POST /desktop/chat-sync/v1/conversations` 并发送新消息字段，旧平台退回 D06 原字段与端点，旧消息载荷兼容上传。
+- **桌面前端与记录**：`electron_auto_reply.py` 回复记录补齐 `candidate_name/source_name_masked/account_key/conversation_key/candidate_uid/sent_at`；`server.py` 的回复记录 RPC 对旧记录返回空字段，招呼记录返回 `candidate_name_state` 与 `chat_link_state`；`ReplyTab.tsx`/`GreetingTab.tsx` 经 `recordMeta.ts` 展示来源脱敏、历史缺失与「未关联聊天记录」状态，复制摘要继续仅使用脱敏别名；补齐 `preferences.Preferences.flush()` 使回复记录可持久化。
+- **验证**：合并 PR #12 后全量 Python unittest 561 项通过（2 项跳过），含新增 `tests/test_item92_chat_metadata.py` 12 项合成回归；前端 `typecheck` 与 `npm test` 30 项通过（含新增 `item92_record_metadata.test.ts`）；`privacy_gate.py` 0 findings；`git diff --check` 通过。
+- **待验**：真实 BOSS 原生候选人标识、逐气泡时间节点/分隔条归属与实机姓名可见性待验证；平台侧元数据端点与读取解析由另一 Worker 同步实现，两端合并后联调。
 
 ### `v0.0.1-beta.16` — `2026-12-15`（合并 PR #10、PR #11 并发布 Windows Beta 预发布版）
 
 - **合并 PR #10（D05/D18 每岗独立招呼额度）**：提交 `da3d764`，合并提交 `0e72997`。按账号与岗位持久保存每日总目标与成功回执，发送前预留、确认回执才扣减，未知回执跨岗位、跨重启冻结并等待人工核对。
 - **合并 PR #11（Items 93/94 电子简历非截图读取与身份校验、后台优先与输入焦点保护）**：提交 `c1493ff`。合并前解决与 `beta` 的冲突并保持两侧语义：`engine/electron_greeting_loop.py` 将招呼回执的候选人身份复核与额度预留/核销流程合并，`docs/PROJECT-STATUS.md` 合并两侧开发记录；冲突解决合并提交 `c723118`，PR 合并提交 `0a1bbbd`。
 - **版本与发布**：全端统一升至 `0.0.1-beta.16`（`app.manifest: 0.0.1.16`，`channel: "beta"`，`epoch: 2`），推送标签 `v0.0.1-beta.16` 触发 Windows CI/Release 产出 NSIS 安装包、便携 ZIP、`.sha256` 与 `release-manifest.json`，GitHub Release 标记为 Pre-release；`main` 零改动。
+
+### D06 本地改动 — `2026-12-14`
+
+- 基于远端 `beta` 的 `cb6302c` 实现按气泡采集和独立加密补传。未读目标点击前重新确认红点，已读重试仅复用当前选中会话。增加 13 轮合成源、采集、模拟确认对照，以及丢回执、跨账号与重启回归。
 
 ### D10 共享适配器本地加固（2026-12-14，基于 beta.15）
 

@@ -386,6 +386,12 @@ class SidecarServer:
 
     def _retry_flush_loop(self) -> None:
         while not self._retry_flush_stop.wait(self._retry_flush_interval_seconds):
+            flush_chat = getattr(self.platform_client, "flush_chat_archive", None)
+            if flush_chat is not None:
+                try:
+                    flush_chat()
+                except Exception:
+                    self.log("warning", "platform", "chat_archive_flush_failed")
             self._flush_platform_retry_queue_safe(trigger="periodic", max_items=20, ignore_backoff=False)
             if (
                 self.platform_client.is_authenticated
@@ -3815,6 +3821,13 @@ class SidecarServer:
                     [x.strip() for x in str(r["pros"] or "").split("、") if x.strip()]
                 )
                 neg_hits = ev.get("negative_hits") if isinstance(ev.get("negative_hits"), list) else []
+                stored_name = str(r["candidate_name"] or "").strip()
+                if not stored_name:
+                    name_state = "missing"
+                elif "*" in stored_name or "＊" in stored_name:
+                    name_state = "source_masked"
+                else:
+                    name_state = "source_full"
                 records.append(
                     {
                         "id": f"{r['run_id']}:{r['candidate_hash'][:12]}",
@@ -3822,7 +3835,9 @@ class SidecarServer:
                         "timestamp": str(r["assessed_at"] or r["updated_at"] or ""),
                         # This is a local, authenticated decision-history view. Keep the
                         # original name available here; redact only exported diagnostics.
-                        "candidate_name": str(r["candidate_name"] or ""),
+                        "candidate_name": stored_name,
+                        "candidate_name_state": name_state,
+                        "chat_link_state": "unlinked",
                         "candidate_alias": llm_client.redact_pii(str(ev.get("candidate_alias") or r["candidate_name"] or f"候选人#{str(r['candidate_hash'])[:6]}")),
                         "job_title": str(ev.get("job_title") or r["run_position"] or self._active_job_title or ""),
                         "decision": dec,
@@ -3880,6 +3895,9 @@ class SidecarServer:
                             "id": rec_id,
                             "run_id": str(ar["run_id"] or ""),
                             "timestamp": str(ar["at"] or ""),
+                            "candidate_name": "",
+                            "candidate_name_state": "missing",
+                            "chat_link_state": "unlinked",
                             "candidate_alias": f"历史记录#{ar['id']}",
                             "job_title": str(ar["run_position"] or self._active_job_title or ""),
                             "decision": dec,
@@ -4003,7 +4021,18 @@ class SidecarServer:
                         {
                             "id": str(row.get("id") or f"reply-{idx}"),
                             "timestamp": str(row.get("timestamp") or row.get("sent_at") or ""),
+                            "sent_at": str(row.get("sent_at") or "") or None,
                             "candidate_alias": llm_client.redact_pii(str(row.get("candidate_alias") or row.get("candidate") or "候选人")),
+                            "candidate_name": (
+                                str(row.get("candidate_name") or "").strip() or None
+                            ),
+                            "source_name_masked": (
+                                row.get("source_name_masked")
+                                if isinstance(row.get("source_name_masked"), bool) else None
+                            ),
+                            "account_key": str(row.get("account_key") or "") or None,
+                            "conversation_key": str(row.get("conversation_key") or "") or None,
+                            "candidate_uid": str(row.get("candidate_uid") or "") or None,
                             "job_title": str(row.get("job_title") or row.get("job") or ""),
                             "question_summary": llm_client.redact_pii(str(row.get("question_summary") or row.get("question") or ""))[:160],
                             "reply_text": llm_client.redact_pii(str(row.get("reply_text") or row.get("reply") or ""))[:240],

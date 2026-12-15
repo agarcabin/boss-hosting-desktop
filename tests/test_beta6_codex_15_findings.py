@@ -1220,7 +1220,7 @@ class TestBeta6Codex15Findings(unittest.TestCase):
             self.assertEqual(poll_after_unconf["outcomes"][0]["reason"], "pending_receipt_verification")
             self.assertEqual(st_no_bubble["submit_clicks"], 1, "Must NOT blindly duplicate-send unconfirmed turn!")
 
-            # C) Unread thread opened -> unread dot cleared + deselected -> cloud KB fails once -> next poll retries & succeeds!
+            # C) Keep the retry pending until the operator returns to the now-read thread.
             adapter_ok, st_ok, _, _, row_ok = _build_live_chat_adapter(
                 active_candidate="钱女士",
                 active_job="装配检验员",
@@ -1229,7 +1229,7 @@ class TestBeta6Codex15Findings(unittest.TestCase):
             )
             conv_qian = adapter_ok.scan_chat_conversations()[0]["conversation_id"]
             adapter_ok.backend.click_screen_point = lambda _hwnd, _x, _y: True
-            unread_flag = {"unread": True}
+            unread_flag = {"unread": True, "selected": False}
 
             def _scan_convs(**_kw):
                 return [
@@ -1238,7 +1238,7 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                         "candidate_name": "钱女士",
                         "job_title": "装配检验员",
                         "is_unread": unread_flag["unread"],
-                        "is_selected": False,  # Even when no longer selected AND no longer unread!
+                        "is_selected": unread_flag["selected"],
                         "unread_count": 1 if unread_flag["unread"] else 0,
                         "element": row_ok,
                     }
@@ -1247,8 +1247,10 @@ class TestBeta6Codex15Findings(unittest.TestCase):
             orig_open = adapter_ok.open_chat_conversation
 
             def _open_clears_unread(item, **kw):
-                unread_flag["unread"] = False
-                return orig_open(item, **kw)
+                dialog = orig_open(item, **kw)
+                if dialog.get("ok"):
+                    unread_flag["unread"] = False
+                return dialog
 
             adapter_ok.open_chat_conversation = _open_clears_unread  # type: ignore[assignment]
             adapter_ok.scan_chat_conversations = _scan_convs  # type: ignore[assignment]
@@ -1271,9 +1273,16 @@ class TestBeta6Codex15Findings(unittest.TestCase):
             self.assertFalse(unread_flag["unread"], "BOSS cleared unread badge upon opening conversation")
             self.assertIn(conv_qian, ctrl2._pending_retry_conversations)
 
-            # Round 2: unread badge is 0 and row is NOT selected, yet pending-retry recovers 钱女士 and commits cloud hooks AFTER send!
+            # A pending retry cannot reopen a deselected row once its unread dot clears.
             round2 = ctrl2.process_unread_round(trigger="poll")
-            self.assertEqual(round2["replied_count"], 1)
+            self.assertEqual(round2["replied_count"], 0)
+            self.assertIn(conv_qian, ctrl2._pending_retry_conversations)
+            self.assertEqual(st_ok["submit_clicks"], 0)
+
+            # Once the operator selects the row, retry without switching conversations.
+            unread_flag["selected"] = True
+            round3 = ctrl2.process_unread_round(trigger="poll")
+            self.assertEqual(round3["replied_count"], 1)
             self.assertNotIn(conv_qian, ctrl2._pending_retry_conversations)
             self.assertEqual(len(platform2.chat_ingests), 1)
             self.assertEqual(len(platform2.unanswered_reports), 1)
