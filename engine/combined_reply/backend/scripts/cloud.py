@@ -204,6 +204,8 @@ class Cloud:
     def __init__(self, cfg, *, platform_client=None):
         self.cfg = cfg or {}
         self.platform_client = _resolve_platform_client(self.cfg, platform_client)
+        scope = getattr(self.platform_client, "candidate_name_scope", None)
+        self._candidate_owner = scope() if scope else ""
         self._hook_threads = []
         self._legacy_configured = False
         if self.use_platform_knowledge():
@@ -545,6 +547,7 @@ class Cloud:
                 job_id=job_id,
                 job_title=job_title,
                 enqueue_on_failure=True,
+                candidate_owner=self._candidate_owner,
             )
 
         self._spawn_platform_hook('platform-chat-ingest', _send)
@@ -573,6 +576,7 @@ class Cloud:
                 topic_category=str(topic_category or 'general').strip() or 'general',
                 context_messages=context_msgs,
                 enqueue_on_failure=True,
+                candidate_owner=self._candidate_owner,
             )
 
         self._spawn_platform_hook('platform-unanswered-report', _send)

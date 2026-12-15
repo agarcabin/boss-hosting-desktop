@@ -1103,6 +1103,8 @@ class TestBeta5AutoReplyClosedLoopAndForceControls(unittest.TestCase):
             )
             boss._greet_btn = first_btn
 
+            platform.candidate_name_scope = lambda: "fixture-owner"
+            boss.read_bound_native_account_id = lambda: "fixture-boss"
             # Inject deterministic fast OCR into loop builder for this offline test
             orig_build = server._build_greeting_loop
 

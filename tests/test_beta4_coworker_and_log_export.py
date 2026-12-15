@@ -459,6 +459,10 @@ class TestBeta4LogCopyExportAndGreetingScope(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "ledger.sqlite3"
             server = SidecarServer(bearer_token="b" * 64, auto_start_monitor=False, db_path=db_path)
+            from chat_archive import chat_archive_keys
+            server.platform_client.candidate_name_scope = lambda: "fixture-owner"
+            server._native_record_account = lambda: "fixture-boss"
+            account_key = chat_archive_keys("fixture-owner", "fixture-boss", "")[0]
             now_cn = datetime.now(timezone(timedelta(hours=8)))
             today_iso = now_cn.astimezone(timezone.utc).isoformat()
             old_iso = (now_cn - timedelta(days=3)).astimezone(timezone.utc).isoformat()
@@ -487,6 +491,11 @@ class TestBeta4LogCopyExportAndGreetingScope(unittest.TestCase):
                     "INSERT INTO run_audit(run_id, at, event, detail) VALUES (?, ?, ?, ?)",
                     ("run_today", old_iso, "candidate_review", "before_midnight"),
                 )
+                db.execute(
+                    "INSERT INTO greeting_record_owners SELECT run_id, 'audit:' || id, ? FROM run_audit",
+                    (account_key,),
+                )
+                db.execute("INSERT INTO greeting_record_owners VALUES ('empty_run', '', ?)", (account_key,))
                 db.commit()
 
             self.assertEqual(server._rpc_run_greeting_records({"scope": "recent"})["items"], [])
@@ -515,8 +524,16 @@ class TestBeta4LogCopyExportAndGreetingScope(unittest.TestCase):
             )
             names = CandidateNames(Path(tmp) / "names.sqlite3", InMemoryMockCipher())
             server.platform_client = SimpleNamespace(candidate_names=names, candidate_name_scope=lambda: "synthetic-account")
-            digest = sha256(b"run-a\x00synthetic-candidate").hexdigest()[:12]
-            item = f"run-a:{digest}"
+            from chat_archive import chat_archive_keys
+            server._native_record_account = lambda: "boss-a"
+            digest = sha256(b"run-a\x00synthetic-candidate").hexdigest()
+            item = f"run-a:{digest[:12]}"
+            with contextlib.closing(server._open_ledger()) as db:
+                db.execute("""CREATE TABLE assessments(run_id, candidate_hash, candidate_name, updated_at,
+                    electronic_score, overall_score, decision, pros, cons, electronic_evidence)""")
+                db.execute("INSERT INTO assessments VALUES ('run-a', ?, '', '', 1, 1, 'sent', '', '', '')", (digest,))
+                db.execute("INSERT INTO greeting_record_owners VALUES ('run-a', ?, ?)",
+                           (digest, chat_archive_keys("synthetic-account", "boss-a", "")[0]))
             server._observe_greeting_name("synthetic-account", "run-b", "synthetic-candidate", "合成甲", "boss-a", "geek-fixture-1")
             self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {})
             server._observe_greeting_name("synthetic-account", "run-a", "synthetic-candidate", "", "boss-a", "geek-fixture-1")
@@ -524,7 +541,7 @@ class TestBeta4LogCopyExportAndGreetingScope(unittest.TestCase):
             server.platform_client.candidate_name_scope = lambda: "other-account"
             self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {})
             server.platform_client.candidate_name_scope = lambda: "synthetic-account"
-            server._observe_greeting_name("synthetic-account", "run-a", "synthetic-candidate", "", "boss-b", "geek-fixture-1")
+            server._native_record_account = lambda: "boss-b"
             self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {})
 
     def test_unified_emerald_cloud_icon_assets_contract(self):

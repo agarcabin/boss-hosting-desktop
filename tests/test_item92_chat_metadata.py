@@ -539,6 +539,7 @@ class ReplyRecordMetadataTests(unittest.TestCase):
             platform.candidate_names = CandidateNames(root / "names.sqlite3", InMemoryMockCipher())
             platform.candidate_name_scope = lambda: "synthetic-owner"
             boss = _IdentityReplyBoss([])
+            boss.read_bound_native_account_id = lambda: "synthetic-boss"
             server = sidecar_server.SidecarServer(
                 bearer_token="b" * 64, auto_start_monitor=False, db_path=root / "ledger.sqlite3",
                 reply_db_path=root / "reply.sqlite3", reply_prefs_root=root, boss_adapter=boss,
@@ -572,17 +573,24 @@ class ReplyRecordMetadataTests(unittest.TestCase):
             )
             self.assertIsNone(summary[0]["candidate_name"])
             self.assertIsNone(controller._open_preferences().data["sent_replies"][-1]["candidate_name"])
-            platform.candidate_name_scope = lambda: "different-owner"
-            result = server._rpc_reply_records_list({})
-            self.assertIsNone(result["sent_records"][0]["candidate_name"])
-            self.assertIsNone(result["takeovers"][0]["candidate_name"])
+            for scope, account in (("different-owner", "synthetic-boss"), ("synthetic-owner", "other-boss")):
+                platform.candidate_name_scope = lambda: scope
+                boss.read_bound_native_account_id = lambda: account
+                result = server._rpc_reply_records_list({})
+                self.assertEqual(result["sent_records"], [])
+                self.assertEqual(result["takeovers"], [])
 
     def test_sent_reply_record_fields_and_legacy_rpc_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             fixed_now = datetime(2026, 12, 15, 2, 0, 0, tzinfo=timezone.utc)
             boss = _IdentityReplyBoss([])
+            boss.read_bound_native_account_id = lambda: "sample-account"
             platform = _FakePlatformForReply()
+            platform.candidate_name_scope = lambda: "owner"
+            from candidate_names import CandidateNames
+            from secrets_dpapi import InMemoryMockCipher
+            platform.candidate_names = CandidateNames(root / "names.sqlite3", InMemoryMockCipher())
             controller = ear.ElectronAutoReplyController(
                 boss_adapter=boss,
                 anomaly_monitor=am.AnomalyMonitor(boss_adapter=boss),
@@ -626,10 +634,11 @@ class ReplyRecordMetadataTests(unittest.TestCase):
                 reply_text="您好，包吃住。",
                 needs_verification=False,
                 turn_fingerprint="turn-sample",
+                name_source=dialog, name_owner="owner",
             )
             prefs = controller._open_preferences()
             stored = prefs.data["sent_replies"][-1]
-            self.assertEqual(stored["candidate_name"], "示例甲")
+            self.assertIsNone(stored["candidate_name"])
             self.assertEqual(stored["candidate_alias"], "示**")
             self.assertEqual(stored["conversation_key"], conversation_key)
             self.assertEqual(stored["candidate_uid"], chat_candidate_uid(account_key, "sample-geek"))
@@ -643,6 +652,7 @@ class ReplyRecordMetadataTests(unittest.TestCase):
             )
             legacy = {
                 "id": "legacy-reply-1",
+                "account_key": account_key,
                 "timestamp": "2026-12-14 09:30:00",
                 "candidate_alias": "历**",
                 "job_title": "合成岗位",
@@ -656,8 +666,8 @@ class ReplyRecordMetadataTests(unittest.TestCase):
             srv = sidecar_server.SidecarServer(
                 bearer_token="a" * 64,
                 provider=_make_test_provider(root),
-                boss_adapter=_IdentityReplyBoss([]),
-                platform_client=PlatformClient(in_memory=True),
+                boss_adapter=boss,
+                platform_client=platform,
                 db_path=root / "ledger.sqlite3",
                 reply_db_path=root / "reply.sqlite3",
                 reply_prefs_root=root,
@@ -680,13 +690,13 @@ class ReplyRecordMetadataTests(unittest.TestCase):
             with unittest.mock.patch.object(srv, "_records_today", return_value="2026-12-15"):
                 prefs = srv._open_reply_preferences()
                 prefs.data["sent_replies"].extend([
-                    {"id": "before", "run_id": "latest", "sent_at": "2026-12-14T15:59:59Z"},
-                    {"id": "after", "run_id": "latest", "sent_at": "2026-12-14T16:00:00Z"},
-                    {"id": "other-run", "run_id": "earlier", "sent_at": "2026-12-14T16:00:01Z"},
+                    {"id": "before", "account_key": account_key, "run_id": "latest", "sent_at": "2026-12-14T15:59:59Z"},
+                    {"id": "after", "account_key": account_key, "run_id": "latest", "sent_at": "2026-12-14T16:00:00Z"},
+                    {"id": "other-run", "account_key": account_key, "run_id": "earlier", "sent_at": "2026-12-14T16:00:01Z"},
                 ])
                 prefs.data["reply_records"] = [
-                    {"id": "imported", "timestamp": "2026-12-15 08:00:00"},
-                    {"id": "after", "timestamp": "2026-12-15 09:00:00"},
+                    {"id": "imported", "account_key": account_key, "timestamp": "2026-12-15 08:00:00"},
+                    {"id": "after", "account_key": account_key, "timestamp": "2026-12-15 09:00:00"},
                 ]
                 prefs.flush()
                 self.assertEqual(srv._rpc_reply_records_list({"scope": "recent"})["sent_records"], [])
@@ -765,6 +775,11 @@ class ReplyRecordMetadataTests(unittest.TestCase):
                 reply_prefs_root=root,
                 auto_start_monitor=False,
             )
+            srv.platform_client.candidate_name_scope = lambda: "fixture-owner"
+            srv._native_record_account = lambda: "fixture-boss"
+            owner = chat_archive_keys("fixture-owner", "fixture-boss", "")[0]
+            with closing(srv._open_ledger()) as db:
+                db.execute("INSERT INTO greeting_record_owners SELECT run_id, candidate_hash, ? FROM assessments", (owner,))
             res = srv._rpc_run_greeting_records({"decision": "all", "scope": "all", "limit": 20})
             self.assertTrue(res["ok"])
             by_alias = {item["candidate_alias"]: item for item in res["items"]}

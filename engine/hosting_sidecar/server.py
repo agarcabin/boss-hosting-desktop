@@ -59,6 +59,7 @@ from hosting_sidecar import protocol  # noqa: E402
 import ledger  # noqa: E402
 from greeting_quotas import GreetingQuotas, account_key  # noqa: E402
 from candidate_names import full_name
+from chat_archive import chat_archive_keys
 import llm_client  # noqa: E402
 import platform_client as platform_mod  # noqa: E402
 import secrets_dpapi  # noqa: E402
@@ -276,6 +277,7 @@ class SidecarServer:
             "run.resume": self._rpc_run_resume,
             "run.stop": self._rpc_run_stop,
             "run.switch_display": self._rpc_run_switch_display,
+            "records.account": self._rpc_records_account,
             "run.greeting_records": self._rpc_run_greeting_records,
             "reply.status": self._rpc_reply_status,
             "reply.start": self._rpc_reply_start,
@@ -2583,6 +2585,7 @@ class SidecarServer:
         active_job_title = self._active_job_title or (Path(str(profile_path)).stem if profile_path else None)
         active_alert = active_alert_override if active_alert_override is not None else self.anomaly_monitor.active_alert_dict()
         current_step = step_override or (cached_step if control in ("running", "paused") else None) or self._phase_label(control, pause_reason)
+        _, _, record_owner = self._business_record_access()
         payload: dict[str, Any] = {
             "run_id": run_id,
             "state": control,
@@ -2618,7 +2621,8 @@ class SidecarServer:
                 "skipped": skipped,
                 "review": review,
             },
-            "recent_outcomes": self._query_greeting_records(db, run_id=run_id, limit=3),
+            "records_account": record_owner,
+            "recent_outcomes": self._query_greeting_records(db, run_id=run_id, limit=3, record_owner=record_owner),
             "display": self._display_side,
         }
         if stage:
@@ -2751,6 +2755,7 @@ class SidecarServer:
         ):
             reporter = platform_mod.PlatformTelemetryReporter(
                 self.platform_client,
+                candidate_owner=loop_config.platform_record_owner,
                 on_error=lambda err: self.log("warning", "platform", f"telemetry_upload_failed error={err}"),
                 on_warning=lambda message: self.log("warning", "platform", message),
             )
@@ -3009,6 +3014,7 @@ class SidecarServer:
         return summary
 
     def _idle_run_status(self) -> dict[str, Any]:
+        _, _, record_owner = self._business_record_access()
         return {
             "run_id": None,
             "state": "idle",
@@ -3037,7 +3043,8 @@ class SidecarServer:
                 "skipped": 0,
                 "review": 0,
             },
-            "recent_outcomes": self._safe_recent_greeting_records(limit=3),
+            "records_account": record_owner,
+            "recent_outcomes": self._safe_recent_greeting_records(limit=3, record_owner=record_owner),
             "display": self._display_side,
         }
 
@@ -3153,20 +3160,46 @@ class SidecarServer:
         ids = params.get("ids")
         if not isinstance(ids, list):
             return {}
-        store, owner = self._candidate_name_access()
-        if store and owner:
-            return {key: name for key in ids[:3] if isinstance(key, str)
-                    if (name := store.lookup(owner, key))}
-        return {}
+        store, owner, account_key = self._business_record_access()
+        if not store or not account_key:
+            return {}
+        run_id = getattr(self, "_active_run_id", None)
+        with contextlib.closing(self._open_ledger()) as db:
+            recent = self._query_greeting_records(db, run_id=run_id, limit=3, record_owner=account_key)
+        allowed = {item["id"] for item in recent}
+        names = {key: name for key in ids[:3] if isinstance(key, str) and key in allowed
+                 if (name := store.lookup(owner, key, account_key=account_key))}
+        if run_id != getattr(self, "_active_run_id", None) or not self._record_account_is_current(owner, account_key):
+            return {}
+        return names
 
     def _candidate_name_access(self):
         client = self.platform_client
         scope = getattr(client, "candidate_name_scope", None)
         return getattr(client, "candidate_names", None), scope() if scope else ""
 
+    def _native_record_account(self) -> str:
+        with contextlib.suppress(Exception):
+            read = getattr(self.boss, "read_current_native_account_id", None) or self.boss.read_bound_native_account_id
+            return str(read() or "").strip()
+        return ""
+
+    def _business_record_access(self):
+        store, owner = self._candidate_name_access()
+        account = self._native_record_account() if owner else ""
+        if not account or owner != self._candidate_name_access()[1]:
+            return store, "", ""
+        return store, owner, chat_archive_keys(owner, account, "")[0]
+
+    def _record_account_is_current(self, owner, account_key):
+        return (owner, account_key) == self._business_record_access()[1:]
+
+    def _rpc_records_account(self, _params):
+        return self._business_record_access()[2]
+
     def _observe_greeting_name(self, owner, run_id, candidate_id, name, account, geek_id):
         store, current_owner = self._candidate_name_access()
-        if store and owner and owner == current_owner:
+        if store and owner and account and owner == current_owner:
             digest = hashlib.sha256(f"{run_id}\x00{candidate_id}".encode()).hexdigest()
             store.observe(owner, f"{run_id}:{digest[:12]}", name, account=account, geek_id=geek_id)
 
@@ -3203,6 +3236,7 @@ class SidecarServer:
         return self._rpc_run_start(merged)
 
     def _rpc_run_start(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, name_owner = self._candidate_name_access()
         # Hard gate: guest accounts on the unified platform are strictly view-only and cannot start hosting.
         if (
             self.platform_client.is_authenticated
@@ -3547,6 +3581,10 @@ class SidecarServer:
                         created,
                     )
                 run_id = created["run_id"]
+                name_account = self._native_record_account() if name_owner == self._candidate_name_access()[1] and name_owner else ""
+                record_owner = chat_archive_keys(name_owner, name_account, "")[0] if name_account else ""
+                if record_owner:
+                    db.execute("INSERT INTO greeting_record_owners VALUES (?, '', ?)", (run_id, record_owner))
                 with self._lock:
                     self._active_run_id = run_id
                     self._active_job_id = str(job.get("project_id") or ref)
@@ -3580,7 +3618,17 @@ class SidecarServer:
                         "auto_reply_worker_still_stopping",
                         {"message": "独立自动回复线程正在安全退出中，请稍候再启动自动打招呼"},
                     )
-                _, name_owner = self._candidate_name_access()
+                def greeting_record_owner(account):
+                    nonlocal name_account
+                    if not account or not name_owner or name_owner != self._candidate_name_access()[1]:
+                        return ""
+                    if not name_account:
+                        name_account = account
+                    observed = chat_archive_keys(name_owner, account, "")[0]
+                    if account != name_account or (record_owner and observed != record_owner):
+                        return ""
+                    return observed
+
                 loop_config = electron_greeting_loop.LoopConfig(
                     profile_path=Path(job["profile"]),
                     target=target,
@@ -3598,10 +3646,12 @@ class SidecarServer:
                     current_quota_account=self._quota_account if quota_managed else None,
                     quota_jobs=quota_jobs,
                     load_quota_profile=self._load_quota_profile,
+                    platform_record_owner=name_owner,
+                    greeting_record_owner=greeting_record_owner,
                     on_candidate_display_name=(
                         lambda candidate, name, account, geek_id: self._observe_greeting_name(
                             name_owner, run_id, candidate, name, account, geek_id,
-                        )
+                        ) if greeting_record_owner(account) else None
                     ),
                 )
                 try:
@@ -3820,47 +3870,51 @@ class SidecarServer:
         return merged
 
     def _greeting_record_source(self, db: Any) -> str:
-        has_assessments = db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='assessments'"
-        ).fetchone()
-        modern = """
+        columns = {r[1] for r in db.execute("PRAGMA table_info(assessments)")}
+        assessed_at = "COALESCE(a.assessed_at, a.updated_at)" if "assessed_at" in columns else "a.updated_at"
+        modern = f"""
             SELECT a.run_id, a.candidate_hash, a.candidate_name,
-                   COALESCE(a.assessed_at, a.updated_at) AS assessed_at, a.updated_at,
+                   {assessed_at} AS assessed_at, a.updated_at,
                    a.electronic_score, a.overall_score, COALESCE(NULLIF(a.decision, ''), 'review') AS decision,
                    a.pros, a.cons, a.electronic_evidence, ri.position AS run_position,
-                   NULL AS audit_id, NULL AS detail, a.rowid AS ordinal
+                   NULL AS audit_id, NULL AS detail, a.rowid AS ordinal, ownership.owner AS record_owner
             FROM assessments a LEFT JOIN run_identity ri ON ri.run_id = a.run_id
+            LEFT JOIN greeting_record_owners ownership
+                ON ownership.run_id = a.run_id AND ownership.record_key = a.candidate_hash
         """
-        exclude_assessed = (
-            "AND NOT EXISTS (SELECT 1 FROM assessments a WHERE a.run_id = ra.run_id)"
-            if has_assessments else ""
-        )
+        exclude_assessed = """
+            AND NOT EXISTS (
+                SELECT 1 FROM assessments a JOIN greeting_record_owners ao
+                ON ao.run_id = a.run_id AND ao.record_key = a.candidate_hash
+                WHERE a.run_id = ra.run_id AND ao.owner = ownership.owner
+            )
+        """ if columns else ""
         legacy = f"""
-            SELECT ra.run_id, NULL, '', ra.at, ra.at, NULL, NULL, SUBSTR(ra.event, 11),
-                   NULL, NULL, NULL, ri.position, ra.id, ra.detail, ra.id
+            SELECT ra.run_id, NULL AS candidate_hash, '' AS candidate_name, ra.at AS assessed_at,
+                   ra.at AS updated_at, NULL AS electronic_score, NULL AS overall_score,
+                   SUBSTR(ra.event, 11) AS decision, NULL AS pros, NULL AS cons,
+                   NULL AS electronic_evidence, ri.position AS run_position, ra.id AS audit_id,
+                   ra.detail, ra.id AS ordinal, ownership.owner AS record_owner
             FROM run_audit ra LEFT JOIN run_identity ri ON ri.run_id = ra.run_id
+            LEFT JOIN greeting_record_owners ownership
+                ON ownership.run_id = ra.run_id AND ownership.record_key = 'audit:' || ra.id
             WHERE ra.event IN ('candidate_sent', 'candidate_skipped', 'candidate_review', 'candidate_unknown')
             {exclude_assessed}
         """
-        if has_assessments:
-            return modern + " UNION ALL " + legacy
-        return """SELECT run_id, NULL AS candidate_hash, '' AS candidate_name,
-                  assessed_at, assessed_at AS updated_at, NULL AS electronic_score,
-                  NULL AS overall_score, decision, NULL AS pros, NULL AS cons,
-                  NULL AS electronic_evidence, run_position, audit_id, detail, audit_id AS ordinal
-                  FROM (SELECT ra.run_id, ra.at AS assessed_at, SUBSTR(ra.event, 11) AS decision,
-                        ri.position AS run_position, ra.id AS audit_id, ra.detail
-                        FROM run_audit ra LEFT JOIN run_identity ri ON ri.run_id = ra.run_id
-                        WHERE ra.event IN ('candidate_sent', 'candidate_skipped', 'candidate_review', 'candidate_unknown'))"""
+        return modern + " UNION ALL " + legacy if columns else legacy
 
     def _query_greeting_records(
         self, db: Any, *, run_id: str | None = None, decision: str | None = None,
         limit: int = 100, offset: int = 0, day: str | None = None, empty: bool = False,
-        source: str | None = None, business_names: bool = False,
+        source: str | None = None, business_names: bool = False, record_owner: str | None = None,
     ) -> list[dict[str, Any]]:
-        if empty:
+        if record_owner is None:
+            record_owner = self._business_record_access()[2]
+        if empty or not record_owner:
             return []
         where, args = self._greeting_scope_filter(run_id, day)
+        where += " AND record_owner = ?"
+        args.append(record_owner)
         if decision and decision != "all":
             where += " AND decision = ?"
             args.append(decision)
@@ -3911,7 +3965,7 @@ class SidecarServer:
                         "candidate_name_state": name_state if business_names else "missing",
                         "chat_link_state": "unlinked",
                         "candidate_alias": llm_client.redact_pii(alias),
-                        "job_title": str(ev.get("job_title") or r["run_position"] or self._active_job_title or ""),
+                        "job_title": str(ev.get("job_title") or r["run_position"] or ""),
                         "decision": dec,
                         "score": (
                             ev["score"]
@@ -3940,7 +3994,7 @@ class SidecarServer:
                         "candidate_name_state": "missing",
                         "chat_link_state": "unlinked",
                         "candidate_alias": f"历史记录#{r['audit_id']}",
-                        "job_title": str(r["run_position"] or self._active_job_title or ""),
+                        "job_title": str(r["run_position"] or ""),
                         "decision": dec,
                         "score": None,
                         "hits": [],
@@ -3953,10 +4007,10 @@ class SidecarServer:
                 )
         return records
 
-    def _safe_recent_greeting_records(self, *, limit: int = 3) -> list[dict[str, Any]]:
+    def _safe_recent_greeting_records(self, *, limit: int = 3, record_owner: str = "") -> list[dict[str, Any]]:
         try:
             with contextlib.closing(self._open_ledger()) as db:
-                return self._query_greeting_records(db, limit=limit)
+                return self._query_greeting_records(db, limit=limit, record_owner=record_owner)
         except Exception:
             return []
 
@@ -3999,18 +4053,31 @@ class SidecarServer:
         scope = self._records_scope(params)
         limit = max(1, min(300, int(params.get("limit") or 100)))
         offset = max(0, int(params.get("offset") or 0))
+        name_store, owner, account_key = self._business_record_access()
         counts = {"all": 0, "sent": 0, "skipped": 0, "review": 0, "unknown": 0}
         with contextlib.closing(self._open_ledger()) as db:
             db.create_function("record_business_date", 1, self._timestamp_to_cn_date)
             db.execute("BEGIN")
-            recent = db.execute("SELECT run_id FROM runs ORDER BY started_at DESC, rowid DESC LIMIT 1").fetchone()
-            latest_run_id = getattr(self, "_active_run_id", None) or (recent[0] if recent else None)
+            recent = db.execute("""SELECT runs.run_id FROM runs
+                WHERE EXISTS (SELECT 1 FROM greeting_record_owners ownership
+                              WHERE ownership.run_id = runs.run_id AND ownership.owner = ? AND ownership.owner <> '')
+                ORDER BY started_at DESC, rowid DESC LIMIT 1""", (account_key,)).fetchone()
+            active_run = getattr(self, "_active_run_id", None)
+            active_owned = account_key and active_run and db.execute(
+                "SELECT 1 FROM greeting_record_owners WHERE run_id = ? AND owner = ? LIMIT 1",
+                (active_run, account_key),
+            ).fetchone()
+            latest_run_id = active_run if active_owned else (recent[0] if recent else None)
             run_id = requested_run or (latest_run_id if scope == "recent" else None)
             day = self._records_today() if scope == "today" and not requested_run else None
             empty = scope == "recent" and not run_id
             source = self._greeting_record_source(db)
             where, args = self._greeting_scope_filter(run_id, day)
-            total_history = db.execute(f"SELECT COUNT(*) FROM ({source})").fetchone()[0]
+            where += " AND record_owner = ? AND record_owner <> ''"
+            args.append(account_key)
+            total_history = db.execute(
+                f"SELECT COUNT(*) FROM ({source}) WHERE record_owner = ? AND record_owner <> ''", (account_key,),
+            ).fetchone()[0]
             if not empty:
                 for key, count in db.execute(f"SELECT decision, COUNT(*) FROM ({source}) WHERE {where} GROUP BY decision", args):
                     counts["all"] += count
@@ -4018,16 +4085,18 @@ class SidecarServer:
                         counts[key] = count
             items = self._query_greeting_records(
                 db, run_id=run_id, decision=decision, limit=limit, offset=offset, day=day,
-                empty=empty, source=source, business_names=True,
+                empty=empty, source=source, business_names=True, record_owner=account_key,
             )
         effective_scope = "run" if requested_run else scope
-        name_store, owner = self._candidate_name_access()
-        if name_store and owner:
+        if name_store and account_key:
             for item in items:
-                if name := name_store.lookup(owner, item["id"]):
+                if name := name_store.lookup(owner, item["id"], account_key=account_key):
                     item.update(candidate_name=name, candidate_name_state="source_full")
-                if conversation_key := name_store.conversation(owner, item["id"]):
+                if conversation_key := name_store.conversation(owner, item["id"], account_key=account_key):
                     item.update(conversation_key=conversation_key, chat_link_state="linked")
+        if not self._record_account_is_current(owner, account_key):
+            items, latest_run_id, total_history = [], None, 0
+            counts = dict.fromkeys(counts, 0)
         return {
             "ok": True, "items": items, "counts": counts, "filter": decision,
             "scope": scope, "effective_scope": effective_scope,
@@ -4043,10 +4112,13 @@ class SidecarServer:
         today = self._records_today()
         status = self.auto_reply_controller.status(combined_active=self._is_combined_reply_active())
         recent_run_id = getattr(self, "_active_run_id", None) if status.get("combined_active") else status.get("latest_run_id")
-        takeovers_data = self._rpc_reply_takeovers_list(params)
+        # These fields describe live controller state and are not scoped record data.
+        status.pop("active_candidate_label", None)
+        status.pop("latest_run_id", None)
+        name_store, owner, account_key = self._business_record_access()
+        takeovers_data = self._read_reply_takeovers(account_key)
         total = 0
         sent_records: list[dict[str, Any]] = []
-        name_store, owner = self._candidate_name_access()
         try:
             prefs = self._open_reply_preferences()
             # Keep imported legacy records after the first new reply. Prefer
@@ -4058,7 +4130,12 @@ class SidecarServer:
                 if not isinstance(history, list):
                     continue
                 for idx, row in reversed(list(enumerate(history))):
-                    if not isinstance(row, dict):
+                    if not isinstance(row, dict) or not account_key:
+                        continue
+                    # Legacy sent replies already carry the hash of the platform and native accounts
+                    # when the actual conversation was confirmed at send time.
+                    row_owner = row.get("record_owner", row.get("account_key"))
+                    if row_owner != account_key:
                         continue
                     record_id = str(row.get("id") or f"{storage_key}-{idx}")
                     if record_id in seen:
@@ -4075,9 +4152,10 @@ class SidecarServer:
             for _, record_id, row in rows[offset:offset + limit]:
                 name = ""
                 if name_store and owner:
-                    name = name_store.lookup(owner, record_id)
-                    if not name and not row.get("candidate_name_local") and row.get("conversation_key"):
-                        name = name_store.lookup(owner, f"chat:{row['conversation_key']}")
+                    # The exact legacy reply ID is already bound by the row's verified account key.
+                    name = name_store.lookup(owner, record_id, account_key=account_key if "record_owner" in row else None)
+                    if not name and row.get("conversation_key"):
+                        name = name_store.lookup(owner, f"chat:{row['conversation_key']}", account_key=account_key)
                 if not name and row.get("source_name_masked") is not True:
                     name = full_name(row.get("candidate_name"))
                 source_name = str(row.get("candidate_name") or "").strip()
@@ -4106,11 +4184,14 @@ class SidecarServer:
                 )
         except Exception:
             pass
+        takeovers = self._flatten_takeovers(takeovers_data, business_names=True)
+        if not self._record_account_is_current(owner, account_key):
+            sent_records, total, takeovers, takeovers_data = [], 0, [], {}
         return {
             "ok": True,
             "sent_records": sent_records,
             "total": total,
-            "takeovers": self._flatten_takeovers(takeovers_data, business_names=True),
+            "takeovers": takeovers,
             "quiet_queue": list(takeovers_data.get("quiet_queue") or []),
             "rag_channel": "external",
             "reply_status": status,
@@ -4241,7 +4322,7 @@ class SidecarServer:
     def _flatten_takeovers(self, raw: dict[str, Any], *, business_names: bool = False) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         seen_conv: set[str] = set()
-        name_store, owner = self._candidate_name_access() if business_names else (None, "")
+        name_store, owner, account_key = self._business_record_access() if business_names else (None, "", "")
         for idx, row in enumerate(raw.get("handoffs") or []):
             if not isinstance(row, dict):
                 continue
@@ -4253,7 +4334,7 @@ class SidecarServer:
                     "candidate_alias": (
                         "候选人" if conv.startswith(("chat:", "handoff-")) else llm_client.redact_pii(conv or "候选人")
                     ),
-                    "candidate_name": name_store.lookup(owner, conv) or None if name_store else None,
+                    "candidate_name": name_store.lookup(owner, conv, account_key=account_key) or None if name_store and account_key else None,
                     "job_title": str(row.get("source") or "待确认岗位"),
                     "reason": llm_client.redact_pii(str(row.get("reason") or row.get("question") or "需人工介入")),
                     "created_at": str(row.get("updated") or row.get("created") or ""),
@@ -4378,28 +4459,50 @@ class SidecarServer:
         return result
 
     def _rpc_reply_takeovers_list(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, owner, account_key = self._business_record_access()
+        expected_account = params.get("records_account", account_key)
+        result = self._read_reply_takeovers(account_key if expected_account == account_key else "")
+        if not self._record_account_is_current(owner, account_key):
+            result["handoffs"] = []
+        return result
+
+    def _read_reply_takeovers(self, account_key: str) -> dict[str, Any]:
         import engine as reply_engine
 
-        account = params.get("account")
-        store = reply_engine.Store(self.reply_db_path, account=account)
-        status = store.status()
+        # A legacy handoff can be matched to an exact conversation key from a
+        # sent reply whose existing account key verifies both accounts.
+        verified_chats = set()
+        if account_key:
+            with contextlib.suppress(Exception):
+                prefs = self._open_reply_preferences()
+                for storage_key in ("sent_replies", "reply_records"):
+                    history = prefs.data.get(storage_key)
+                    if not isinstance(history, list):
+                        continue
+                    for row in history:
+                        if (isinstance(row, dict)
+                                and row.get("record_owner", row.get("account_key")) == account_key
+                                and isinstance(row.get("conversation_key"), str) and row["conversation_key"]):
+                            verified_chats.add("chat:" + row["conversation_key"])
+
+        store = reply_engine.Store(self.reply_db_path)
         with store.db() as db:
-            manual_rows = [
-                dict(r)
-                for r in db.execute(
-                    "SELECT id, job, reason, rounds FROM conversations WHERE manual=1 ORDER BY rowid DESC LIMIT 100"
-                ).fetchall()
-            ]
             handoff_rows = [
                 dict(r)
                 for r in db.execute(
-                    "SELECT conversation, question, reason, source, created, updated FROM handoffs ORDER BY updated DESC LIMIT 100"
-                ).fetchall()
+                    """SELECT h.conversation, h.question, h.reason, h.source, h.created, h.updated
+                       FROM handoffs h LEFT JOIN handoff_owners o USING (conversation)
+                       WHERE ? <> '' AND (o.owner = ? OR (
+                           o.owner IS NULL AND h.conversation IN (SELECT value FROM json_each(?))
+                       ))
+                       ORDER BY h.updated DESC LIMIT 100""",
+                    (account_key, account_key, json.dumps(sorted(verified_chats))),
+                )
             ]
         return {
-            "control": status["control"],
-            "counts": status["counts"],
-            "manual_conversations": manual_rows,
+            "control": store.setting("control"),
+            "counts": {},
+            "manual_conversations": [],
             "handoffs": handoff_rows,
         }
 

@@ -701,6 +701,7 @@ class _RetryTask:
     created_at: float = field(default_factory=time.time)
     next_retry_at: float = 0.0
     last_error: str = ""
+    candidate_owner: str = ""
 
 
 _LEGACY_PLATFORM_SESSION_FIELDS = (
@@ -1191,9 +1192,11 @@ class PlatformClient:
         timeout_seconds: float | None = None,
         chat_archive_scope: str | None = None,
         telemetry_owner: str | None = None,
+        candidate_owner: str | None = None,
     ) -> dict[str, Any]:
         headers: dict[str, str] = {"Accept": "application/json"}
         with self._lock:
+            self._check_candidate_owner(candidate_owner)
             if telemetry_owner is not None and (
                 self._offline_mode or telemetry_owner != self._performance_owner()
             ):
@@ -1254,9 +1257,11 @@ class PlatformClient:
         content_type: str,
         file_bytes: bytes,
         timeout_seconds: float | None = None,
+        candidate_owner: str | None = None,
     ) -> dict[str, Any]:
-        url = self._build_url(api_path)
         with self._lock:
+            self._check_candidate_owner(candidate_owner)
+            url = self._build_url(api_path)
             token = self._access_token
         if not token:
             raise PlatformClientError(
@@ -2703,7 +2708,10 @@ class PlatformClient:
         records: list[dict[str, Any]],
         *,
         enqueue_on_failure: bool = True,
+        candidate_owner: str | None = None,
     ) -> dict[str, Any]:
+        if candidate_owner is None:
+            candidate_owner = self.candidate_name_scope()
         if not records:
             return {"ok": True, "inserted": 0, "duplicated": 0, "record_ids": [], "queued": False}
         normalized_records: list[dict[str, Any]] = []
@@ -2738,11 +2746,12 @@ class PlatformClient:
 
         body = {"records": normalized_records}
         try:
-            resp = self._request_json("POST", _CANDIDATES_BATCH_PATH, body=body, auth_required=True)
+            resp = self._request_json("POST", _CANDIDATES_BATCH_PATH, body=body, auth_required=True,
+                                      candidate_owner=candidate_owner)
             return {"ok": True, "queued": False, **resp}
         except PlatformClientError as exc:
             if enqueue_on_failure and exc.retryable:
-                self._enqueue_retry("candidates_batch", body, str(exc))
+                self._enqueue_retry("candidates_batch", body, str(exc), candidate_owner=candidate_owner)
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
 
@@ -2752,8 +2761,11 @@ class PlatformClient:
         capture_frame: tuple[bytes, int, int],
         *,
         candidate_record_id: int | None = None,
+        candidate_owner: str | None = None,
     ) -> dict[str, Any]:
         """Upload one short-lived review image. Candidate JSON has its own retry path."""
+        if candidate_owner is None:
+            candidate_owner = self.candidate_name_scope()
         raw, mime, ext = encode_review_image(*capture_frame)
         fields = {
             "candidate_uid": candidate_uid,
@@ -2771,6 +2783,7 @@ class PlatformClient:
                 filename=f"resume-review.{ext}",
                 content_type=mime,
                 file_bytes=raw,
+                candidate_owner=candidate_owner,
             )
         except PlatformClientError as exc:
             if exc.status_code == 507 or exc.code == _DISK_IMAGE_PAUSED:
@@ -2789,7 +2802,10 @@ class PlatformClient:
         candidate_record_id: int | None = None,
         candidate_name: str = "",
         enqueue_on_failure: bool = True,
+        candidate_owner: str | None = None,
     ) -> dict[str, Any]:
+        if candidate_owner is None:
+            candidate_owner = self.candidate_name_scope()
         uid = str(candidate_uid or "").strip()
         if not uid:
             raise ValueError("candidate_uid_required")
@@ -2816,6 +2832,7 @@ class PlatformClient:
                 filename=resolved_filename,
                 content_type=mime_type,
                 file_bytes=raw,
+                candidate_owner=candidate_owner,
             )
             return {"ok": True, "queued": False, **resp}
         except PlatformClientError as exc:
@@ -2832,9 +2849,15 @@ class PlatformClient:
                         "candidate_name": candidate_name,
                     },
                     str(exc),
+                    candidate_owner=candidate_owner,
                 )
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
+
+    def _check_candidate_owner(self, owner: str | None) -> None:
+        if owner is not None and (not owner or owner != self.candidate_name_scope()):
+            raise PlatformClientError("candidate_owner_changed", code="candidate_owner_changed",
+                                      retryable=bool(owner))
 
     def candidate_name_scope(self) -> str:
         with self._lock:
@@ -2909,7 +2932,10 @@ class PlatformClient:
         job_id: int | None = None,
         job_title: str = "",
         enqueue_on_failure: bool = True,
+        candidate_owner: str | None = None,
     ) -> dict[str, Any]:
+        if candidate_owner is None:
+            candidate_owner = self.candidate_name_scope()
         cname = str(candidate_name or "").strip()
         if not cname or not messages:
             raise ValueError("candidate_name_and_messages_required")
@@ -2939,11 +2965,12 @@ class PlatformClient:
             "messages": normalized_msgs,
         }
         try:
-            resp = self._request_json("POST", "/chats/ingest", body=body, auth_required=True)
+            resp = self._request_json("POST", "/chats/ingest", body=body, auth_required=True,
+                                      candidate_owner=candidate_owner)
             return {"ok": True, "queued": False, **resp}
         except PlatformClientError as exc:
             if enqueue_on_failure and exc.retryable:
-                self._enqueue_retry("chat_ingest", body, str(exc))
+                self._enqueue_retry("chat_ingest", body, str(exc), candidate_owner=candidate_owner)
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
 
@@ -2959,7 +2986,10 @@ class PlatformClient:
         topic_category: str = "general",
         context_messages: list[dict[str, Any]] | None = None,
         enqueue_on_failure: bool = True,
+        candidate_owner: str | None = None,
     ) -> dict[str, Any]:
+        if candidate_owner is None:
+            candidate_owner = self.candidate_name_scope()
         qtext = str(question_text or "").strip()
         if not qtext:
             raise ValueError("question_text_required")
@@ -2974,11 +3004,12 @@ class PlatformClient:
             "context_messages": list(context_messages or []),
         }
         try:
-            resp = self._request_json("POST", "/unanswered-questions", body=body, auth_required=True)
+            resp = self._request_json("POST", "/unanswered-questions", body=body, auth_required=True,
+                                      candidate_owner=candidate_owner)
             return {"ok": True, "queued": False, **resp}
         except PlatformClientError as exc:
             if enqueue_on_failure and exc.retryable:
-                self._enqueue_retry("unanswered_question", body, str(exc))
+                self._enqueue_retry("unanswered_question", body, str(exc), candidate_owner=candidate_owner)
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
 
@@ -3322,6 +3353,8 @@ class PlatformClient:
             "next_retry_at": float(task.next_retry_at),
             "last_error": _scrub_retry_text(task.last_error, max_length=300),
         }
+        if task.candidate_owner:
+            entry["candidate_owner"] = task.candidate_owner
         if has_omitted_binary:
             entry["binary_omitted"] = True
 
@@ -3378,6 +3411,7 @@ class PlatformClient:
         return _RetryTask(
             kind=kind,
             payload=restored_payload,
+            candidate_owner=str(raw.get("candidate_owner") or ""),
             attempts=max(0, int(raw.get("attempts") or 0)),
             created_at=float(raw.get("created_at") or time.time()),
             next_retry_at=float(raw.get("next_retry_at") or 0.0),
@@ -3445,7 +3479,7 @@ class PlatformClient:
         except OSError:
             pass
 
-    def _enqueue_retry(self, kind: str, payload: dict[str, Any], error: str) -> None:
+    def _enqueue_retry(self, kind: str, payload: dict[str, Any], error: str, *, candidate_owner: str = "") -> None:
         clean_error = _scrub_retry_text(error, max_length=300)
         with self._lock:
             self._retry_queue.append(
@@ -3455,6 +3489,7 @@ class PlatformClient:
                     attempts=1,
                     next_retry_at=0.0,
                     last_error=clean_error,
+                    candidate_owner=candidate_owner,
                 )
             )
             self._persist_retry_queue()
@@ -3523,6 +3558,21 @@ class PlatformClient:
                         deferred += 1
                         continue
 
+                if task.kind == "candidate_asset" and (
+                    task.payload.get("asset_kind") not in VALID_ASSET_KINDS
+                    or not isinstance(task.payload.get("image_bytes"), (bytes, bytearray))
+                    or not task.payload["image_bytes"]
+                ):
+                    # Old screenshot formats and omitted binaries cannot be replayed.
+                    dropped += 1
+                    processed += 1
+                    continue
+                if task.kind in ("candidates_batch", "candidate_asset", "chat_ingest", "unanswered_question"):
+                    if not task.candidate_owner or task.candidate_owner != self.candidate_name_scope():
+                        deferred_tasks.append(task)
+                        deferred += 1
+                        continue
+
                 if not ignore_backoff and task.next_retry_at > now_ts:
                     deferred_tasks.append(task)
                     deferred += 1
@@ -3533,28 +3583,27 @@ class PlatformClient:
                     if task.kind == "telemetry_events":
                         self._request_json("POST", "/telemetry/events/batch", body=task.payload, auth_required=True)
                     elif task.kind == "candidates_batch":
-                        self._request_json("POST", _CANDIDATES_BATCH_PATH, body=task.payload, auth_required=True)
+                        self.upload_candidates_batch(task.payload["records"], enqueue_on_failure=False,
+                                                     candidate_owner=task.candidate_owner)
                     elif task.kind == "candidate_asset":
                         p = task.payload
-                        img_bytes = p.get("image_bytes")
-                        if p.get("asset_kind") not in VALID_ASSET_KINDS or not isinstance(img_bytes, (bytes, bytearray)) or not img_bytes:
-                            # Drop old screenshot uploads and binaries omitted during persistence.
-                            dropped += 1
-                            continue
                         self.upload_candidate_asset(
                             p["candidate_uid"],
                             p["asset_kind"],
-                            bytes(img_bytes),
+                            bytes(p["image_bytes"]),
                             filename=p.get("filename"),
                             mime_type=p.get("mime_type", "image/png"),
                             candidate_record_id=p.get("candidate_record_id"),
                             candidate_name=p.get("candidate_name", ""),
                             enqueue_on_failure=False,
+                            candidate_owner=task.candidate_owner,
                         )
                     elif task.kind == "chat_ingest":
-                        self._request_json("POST", "/chats/ingest", body=task.payload, auth_required=True)
+                        self._request_json("POST", "/chats/ingest", body=task.payload,
+                                           auth_required=True, candidate_owner=task.candidate_owner)
                     elif task.kind == "unanswered_question":
-                        self._request_json("POST", "/unanswered-questions", body=task.payload, auth_required=True)
+                        self._request_json("POST", "/unanswered-questions", body=task.payload,
+                                           auth_required=True, candidate_owner=task.candidate_owner)
                     elif task.kind == "performance_daily_ingest":
                         if not self._post_performance(task.payload["owner"], task.payload["body"]).get("ok"):
                             dropped += 1
@@ -3574,7 +3623,10 @@ class PlatformClient:
                         continue
                     succeeded += 1
                 except PlatformClientError as exc:
-                    if exc.retryable or exc.status_code == 401:
+                    if exc.code == "candidate_owner_changed":
+                        deferred_tasks.append(task)
+                        deferred += 1
+                    elif exc.retryable or exc.status_code == 401:
                         task.attempts += 1
                         task.last_error = _scrub_retry_text(str(exc), max_length=300)
                         if task.attempts <= DEFAULT_MAX_RETRY_ATTEMPTS:
@@ -3624,6 +3676,7 @@ class PlatformTelemetryReporter:
         max_pending: int = 256,
         on_error: Callable[[str], None] | None = None,
         on_warning: Callable[[str], None] | None = None,
+        candidate_owner: str | None = None,
     ) -> None:
         self.client = client
         mapping = client.active_mapping or {}
@@ -3635,6 +3688,10 @@ class PlatformTelemetryReporter:
         self._session_uid: str | None = None
         self._session: dict[str, Any] | None = None
         self._owner = ""
+        candidate_scope = getattr(client, "candidate_name_scope", None)
+        self._candidate_owner = (
+            candidate_owner if candidate_owner is not None else (candidate_scope() if candidate_scope else "")
+        )
         self._clock_lock = threading.Lock()
         self._running_since: float | None = None
         self._whole_seconds = 0
@@ -3722,11 +3779,16 @@ class PlatformTelemetryReporter:
         attach = rec.get("greet_status") == "review" or (
             isinstance(confidence, (int, float)) and confidence < REVIEW_CONFIDENCE
         )
-        if self._enqueue("candidate", {"record": rec, "capture_frame": capture_frame if attach else None}):
-            return True
-        if self._closed.is_set() or not self.client.is_authenticated or self.client.offline_mode:
+        owner = self._candidate_owner
+        if not owner or self._closed.is_set():
             return False
-        self.client._enqueue_retry("candidates_batch", {"records": [rec]}, "candidate_worker_queue_full")
+        if owner == self.client.candidate_name_scope() and self._enqueue(
+            "candidate", {"record": rec, "capture_frame": capture_frame if attach else None, "owner": owner},
+        ):
+            return True
+        self.client._enqueue_retry(
+            "candidates_batch", {"records": [rec]}, "candidate_worker_deferred", candidate_owner=owner,
+        )
         return True
 
     def report_event(
@@ -3764,6 +3826,7 @@ class PlatformTelemetryReporter:
             "unanswered_question",
             {
                 "question_text": question_text,
+                "owner": self._candidate_owner,
                 "candidate_uid": candidate_uid,
                 "topic_category": topic_category,
                 "context_messages": list(context_messages or []),
@@ -3817,20 +3880,25 @@ class PlatformTelemetryReporter:
                 self._queue.task_done()
 
     def _handle_task(self, action: str, payload: dict[str, Any]) -> None:
-        if not self.client.is_authenticated or self.client.offline_mode:
-            return
         if action == "candidate":
             rec = dict(payload["record"])
+            owner = payload["owner"]
+            if owner != self.client.candidate_name_scope():
+                self.client._enqueue_retry(
+                    "candidates_batch", {"records": [rec]}, "candidate_owner_changed", candidate_owner=owner,
+                )
+                return
             cached = self.client._telemetry_session
             if rec.get("session_id") is None and cached and cached[:2] == (self._owner, self._session_uid):
                 rec["session_id"] = cached[2]
-            result = self.client.upload_candidates_batch([rec], enqueue_on_failure=True)
+            result = self.client.upload_candidates_batch([rec], enqueue_on_failure=True, candidate_owner=owner)
             frame = payload.get("capture_frame")
             uid = str(rec.get("candidate_uid") or rec.get("candidate_hash") or "").strip()
             if result.get("ok") and uid and frame is not None:
                 ids = result.get("record_ids") or []
                 record_id = ids[0] if ids and isinstance(ids[0], int) else None
-                asset = self.client.upload_resume_asset(uid, frame, candidate_record_id=record_id)
+                asset = self.client.upload_resume_asset(uid, frame, candidate_record_id=record_id,
+                                                        candidate_owner=owner)
                 if asset.get("code") == _DISK_IMAGE_PAUSED and self._on_warning is not None:
                     self._on_warning(f"{_DISK_IMAGE_PAUSED} (HTTP 507)，已跳过复核截图，候选人 JSON 已上报")
 
@@ -3848,6 +3916,7 @@ class PlatformTelemetryReporter:
                     candidate_uid=payload.get("candidate_uid", ""),
                     topic_category=payload.get("topic_category", "general"),
                     context_messages=payload.get("context_messages") or [],
+                    candidate_owner=payload["owner"],
                     enqueue_on_failure=True,
                 )
             except PlatformClientError:

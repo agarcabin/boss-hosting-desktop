@@ -422,6 +422,7 @@ export interface GreetingQuota {
 }
 
 export interface RunStatusResult {
+  records_account?: string;
   active_seconds?: number;
   ok?: boolean;
   code?: string;

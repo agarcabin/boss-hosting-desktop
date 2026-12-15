@@ -5498,6 +5498,18 @@ class BossElectronAdapter:
             "bgra": cropped,
         }
 
+    def read_current_native_account_id(self) -> str:
+        """Read the current account without changing the adapter's window binding."""
+        windows = self.find_main_windows(self.backend.list_boss_processes())
+        if len(windows) != 1:
+            return ""
+        docs = self.discover_documents(windows[0].hwnd, timeout_s=0.1)
+        if self.classify_documents(docs) != "workbench_ready":
+            return ""
+        layers = self.classify_document_layers(docs)
+        account_docs = [doc for doc in (layers.client_host, layers.shell) if doc is not None]
+        return _extract_boss_account_id(account_docs, self._resolve_walker()) if account_docs else ""
+
     def read_bound_native_account_id(self) -> str:
         """Resolve the signed-in account control in the already bound BOSS workbench."""
         layers = getattr(self, "bound_layers", None)

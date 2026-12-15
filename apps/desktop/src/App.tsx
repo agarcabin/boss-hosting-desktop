@@ -162,7 +162,7 @@ export function App(): React.JSX.Element {
   const [selectedJobId, setSelectedJobId] = useState<string>('');
   const [mappings, setMappings] = useState<ReplyMappingRow[]>([]);
   const [replyQueue, setReplyQueue] = useState<ReplyQueueEvent>(DEFAULT_REPLY_QUEUE);
-  const [takeovers, setTakeovers] = useState<TakeoverItem[]>([]);
+  const [recordAccess, setRecordAccess] = useState<{ platform: string; account: string; takeovers: TakeoverItem[] }>();
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [activeAlert, setActiveAlert] = useState<ActiveAlert | null>(null);
   const [alertBusyAction, setAlertBusyAction] = useState<AlertBusyAction>(null);
@@ -328,7 +328,6 @@ export function App(): React.JSX.Element {
         statusRes,
         anomalyRes,
         mapRes,
-        takeRes,
         logRes,
         platRes,
         errStatRes,
@@ -340,7 +339,6 @@ export function App(): React.JSX.Element {
         ipc.runStatus(),
         ipc.getAnomalyStatus(),
         ipc.replyMappingsGet(),
-        ipc.replyTakeoversList(),
         ipc.logsRecent(60),
         ipc.platformStatus(),
         ipc.errorReportStatus(),
@@ -422,7 +420,6 @@ export function App(): React.JSX.Element {
         setActiveAlert(hydratedAlert);
       }
       if (mapRes.status === 'fulfilled') setMappings(mapRes.value);
-      if (takeRes.status === 'fulfilled') setTakeovers(takeRes.value);
       if (logRes.status === 'fulfilled') setLogs(logRes.value);
     };
 
@@ -903,7 +900,7 @@ export function App(): React.JSX.Element {
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
   const appVersion = hostInfo?.app_version ?? '0.0.2-beta.19';
-  const recordsAccount = JSON.stringify([
+  const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
     platformStatus.offline_mode,
@@ -911,6 +908,42 @@ export function App(): React.JSX.Element {
     platformStatus.user?.username,
     platformStatus.user?.role,
   ]);
+  const recordsNative = recordAccess?.platform === recordsPlatform ? recordAccess.account : '';
+  const takeovers = recordAccess?.platform === recordsPlatform ? recordAccess.takeovers : [];
+  const recordsAccount = JSON.stringify([recordsPlatform, recordsNative]);
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let previous: string | undefined;
+    async function refreshRecordAccess() {
+      const account = await ipc.recordsAccount().catch(() => '');
+      if (stopped) return;
+      if (account !== previous) {
+        previous = account;
+        setRecordAccess({ platform: recordsPlatform, account, takeovers: [] });
+        if (account) {
+          const [status, rows] = await Promise.all([
+            ipc.runStatus().catch(() => null),
+            ipc.replyTakeoversList(account).catch(() => []),
+          ]);
+          const confirmed = await ipc.recordsAccount().catch(() => '');
+          if (stopped) return;
+          if (confirmed === account) {
+            setRecordAccess({ platform: recordsPlatform, account, takeovers: rows });
+            if (status?.records_account === account) {
+              setRunStatus((current) => normalizeRunStatus({ ...status }, current));
+            }
+          } else {
+            previous = undefined;
+            setRecordAccess({ platform: recordsPlatform, account: '', takeovers: [] });
+          }
+        }
+      }
+      timer = setTimeout(() => { void refreshRecordAccess(); }, 1000);
+    }
+    void refreshRecordAccess();
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [recordsPlatform]);
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -1113,6 +1146,7 @@ export function App(): React.JSX.Element {
 
         {activeTab === 'hosting' && (
           <HostingTab
+            recordsAccount={recordsNative}
             bossWindow={bossWindow}
             runStatus={runStatus}
             jobs={jobs}

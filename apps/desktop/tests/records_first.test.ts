@@ -49,3 +49,16 @@ test('puts the signed-in account strip and collapsed diagnostics in settings', (
   assert.doesNotMatch(source('components/HostingTab.tsx'), /className="log-stream"/);
   assert.doesNotMatch(source('components/ReplyTab.tsx'), /className="log-stream/);
 });
+
+test('invalidates hosting names and record views when the native account scope changes', () => {
+  const app = source('App.tsx');
+  const hosting = source('components/HostingTab.tsx');
+  assert.match(app, /ipc\.recordsAccount\(\)/);
+  assert.match(app, /ipc\.replyTakeoversList\(account\)/);
+  assert.match(app, /const recordsAccount = JSON\.stringify\(\[recordsPlatform, recordsNative\]\)/);
+  assert.match(app, /<GreetingTab\s+key=\{recordsAccount\}/);
+  assert.match(app, /<ReplyTab\s+key=\{recordsAccount\}/);
+  assert.match(hosting, /recordsAccount === runStatus\.records_account/);
+  assert.match(hosting, /const outcomeScope = JSON\.stringify\(\[outcomeAccount, recordsAccount, runStatus\.run_id, outcomeIds\]\)/);
+  assert.match(hosting, /outcomeNames\?\.scope === outcomeScope/);
+});

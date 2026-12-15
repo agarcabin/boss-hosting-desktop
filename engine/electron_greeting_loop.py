@@ -256,6 +256,8 @@ class LoopConfig:
     current_quota_account: Callable[[], str] | None = None
     quota_jobs: tuple[tuple[str, Path | None, dict[str, Any]], ...] = ()
     load_quota_profile: Callable[[dict[str, Any]], Path] | None = None
+    platform_record_owner: str | None = None
+    greeting_record_owner: Callable[[str], str] | None = None
     on_candidate_display_name: Callable[[str, str, str, str], None] | None = None
     auto_reply_enabled: bool = False
     reply_check_every_n: int = 3
@@ -1149,8 +1151,9 @@ class ElectronGreetingLoop:
         reason_clean = llm_client.redact_pii(str(reason or ""))[:240]
         reason_zh = format_decision_reason_zh(reason_clean, status)
         alias = _extract_candidate_alias(card, candidate_id, overlay=overlay)
+        account = self._read_display_name_account()
+        owner = self.config.greeting_record_owner(account) if self.config.greeting_record_owner else ""
         if display := self.config.on_candidate_display_name:
-            account = self._read_display_name_account()
             if overlay is not None and self._verified_outcome_identity:
                 observed_id, signature, observed_account, name, geek_id = self._verified_outcome_identity
                 if (observed_id, signature, observed_account) == (candidate_id, overlay.identity_signature(), account):
@@ -1253,10 +1256,18 @@ class ElectronGreetingLoop:
                     (digest, self.namespace, self._run_id, status, stamp, sent_at, stamp),
                 )
                 if reason_clean:
-                    db.execute(
+                    audit = db.execute(
                         "INSERT INTO run_audit(run_id, at, event, detail) VALUES (?, ?, ?, ?)",
                         (self._run_id, stamp, f"candidate_{status}", reason_clean),
                     )
+                    db.execute("INSERT INTO greeting_record_owners VALUES (?, ?, ?)",
+                               (self._run_id, f"audit:{audit.lastrowid}", owner))
+                previous = db.execute(
+                    "SELECT owner FROM greeting_record_owners WHERE run_id=? AND record_key=?",
+                    (self._run_id, digest),
+                ).fetchone()
+                if previous and previous[0] and previous[0] != owner:
+                    return
                 try:
                     db.execute(
                         """CREATE TABLE IF NOT EXISTS assessments (
@@ -1336,6 +1347,8 @@ class ElectronGreetingLoop:
                             stamp,
                         ),
                     )
+                    db.execute("INSERT OR REPLACE INTO greeting_record_owners VALUES (?, ?, ?)",
+                               (self._run_id, digest, owner))
                 except Exception:
                     pass
 

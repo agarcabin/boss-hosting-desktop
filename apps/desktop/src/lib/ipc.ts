@@ -1683,6 +1683,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         last_report: null,
       } satisfies ErrorReportStatusResult as T;
 
+    case 'records.account':
+      return '' as T;
     case 'run.recent_outcome_names':
       return {} as T;
     case 'run.greeting_records': {
@@ -1943,6 +1945,7 @@ export const ipc = {
   runStop: () => rpcCall<RunStatusResult>('run.stop'),
   runSwitchDisplay: (target?: 'primary' | 'secondary') =>
     rpcCall<RunStatusResult>('run.switch_display', target ? { target } : {}),
+  recordsAccount: () => rpcCall<string>('records.account', {}),
   runRecentOutcomeNames: (ids: string[]) => rpcCall<Record<string, string>>('run.recent_outcome_names', { ids }),
   runGreetingRecords: (options?: {
     run_id?: string;
@@ -1965,7 +1968,8 @@ export const ipc = {
   replyMappingsGet: () => rpcCall<ReplyMappingRow[]>('reply.mappings.get'),
   replyMappingsSave: (mappings: ReplyMappingRow[]) =>
     rpcCall<ReplyMappingRow[]>('reply.mappings.save', { mappings }),
-  replyTakeoversList: () => rpcCall<TakeoverItem[]>('reply.takeovers.list'),
+  replyTakeoversList: (recordsAccount?: string) =>
+    rpcCall<TakeoverItem[]>('reply.takeovers.list', recordsAccount === undefined ? {} : { records_account: recordsAccount }),
   replyRecordsList: (options?: { limit?: number; offset?: number; scope?: 'recent' | 'today' | 'all' }) =>
     rpcCall<ReplyRecordsResult>('reply.records.list', options ?? {}),
 

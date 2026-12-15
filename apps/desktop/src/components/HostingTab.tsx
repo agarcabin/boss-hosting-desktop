@@ -41,6 +41,7 @@ import { BossJobMappingPanel } from './BossJobMappingPanel';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 
 interface HostingTabProps {
+  recordsAccount: string;
   bossWindow: BossWindowEvent;
   runStatus: RunStatusResult;
   jobs: JobSummary[];
@@ -70,6 +71,7 @@ interface HostingTabProps {
 }
 
 export function HostingTab({
+  recordsAccount,
   bossWindow,
   runStatus,
   jobs,
@@ -101,12 +103,14 @@ export function HostingTab({
   const [selfCheck, setSelfCheck] = useState<SelfCheckResult | null>(null);
   const [offlineFallbackOpen, setOfflineFallbackOpen] = useState<boolean>(false);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
-  const outcomeIds = JSON.stringify((runStatus.recent_outcomes ?? []).slice(0, 3).map((row) => row.id));
+  const recentOutcomes = recordsAccount && recordsAccount === runStatus.records_account
+    ? runStatus.recent_outcomes : undefined;
+  const outcomeIds = JSON.stringify((recentOutcomes ?? []).slice(0, 3).map((row) => row.id));
   const outcomeAccount = JSON.stringify([
     platformStatus.base_url, platformStatus.user, platformStatus.authenticated, platformStatus.offline_mode,
   ]);
   const [outcomeNames, setOutcomeNames] = useState<{ scope: string; names: Record<string, string> }>();
-  const outcomeScope = outcomeAccount + outcomeIds;
+  const outcomeScope = JSON.stringify([outcomeAccount, recordsAccount, runStatus.run_id, outcomeIds]);
   useEffect(() => {
     let current = true;
     const ids: string[] = JSON.parse(outcomeIds);
@@ -118,7 +122,7 @@ export function HostingTab({
       });
     }
     return () => { current = false; };
-  }, [outcomeScope, outcomeIds, runStatus.recent_outcomes]);
+  }, [outcomeScope, outcomeIds, recentOutcomes]);
 
   const isRunning = runStatus.phase === 'running';
   const isPaused = runStatus.phase === 'paused';
@@ -1136,9 +1140,9 @@ export function HostingTab({
               </button>
             )}
           </div>
-          {runStatus.recent_outcomes && runStatus.recent_outcomes.length > 0 ? (
+          {recentOutcomes && recentOutcomes.length > 0 ? (
             <div className="recent-outcomes-list">
-              {runStatus.recent_outcomes.slice(0, 3).map((rec) => (
+              {recentOutcomes.slice(0, 3).map((rec) => (
                 <div key={rec.id} className="recent-outcome-row">
                   <span
                     className={`decision-pill ${

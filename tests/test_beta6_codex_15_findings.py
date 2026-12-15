@@ -1587,6 +1587,7 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                 cipher=cipher,
             )
             client1._access_token = "tok_ephemeral_memory_only"
+            client1._user = {"id": 1}
 
             def _offline_fail(*_args, **_kwargs):
                 raise pc.PlatformClientError("network_down", status_code=503, code="service_unavailable", retryable=True)
@@ -1631,6 +1632,7 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                 cipher=cipher,
             )
             client2._access_token = "tok_ephemeral_memory_only"
+            client2._user = {"id": 1}
             replayed: list[tuple[str, dict[str, Any]]] = []
 
             def _online_ok(method: str, path: str, *, body=None, **_kw):

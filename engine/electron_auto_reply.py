@@ -630,6 +630,7 @@ class ElectronAutoReplyController:
         record_id = f"reply-{uuid.uuid4().hex[:12]}"
         if name_source is not None:
             self._observe_chat_name(name_owner, name_source, record=record_id)
+        record_owner = self._business_record_owner(name_owner, name_source)
         display_name = None if name_source is not None else full_name(candidate_name) or None
         track_label = "公开轨 · 保底待核实" if needs_verification else "公开轨 (external)"
         try:
@@ -641,6 +642,7 @@ class ElectronAutoReplyController:
             sent_list.append(
                 {
                     "id": record_id,
+                    "record_owner": record_owner,
                     "run_id": run_id,
                     "timestamp": now_cn,
                     "sent_at": sent_at_iso,
@@ -683,6 +685,7 @@ class ElectronAutoReplyController:
             key = f"chat:{chat_key}" if chat_key else f"handoff-{uuid.uuid4().hex}"
             if not chat_key:
                 self._observe_chat_name(name_owner, name_source, record=key)
+        record_owner = self._business_record_owner(name_owner, name_source)
         try:
             store = self._open_store()
             with store.db() as db:
@@ -703,6 +706,7 @@ class ElectronAutoReplyController:
                         now_ts,
                     ),
                 )
+                db.execute("INSERT OR REPLACE INTO handoff_owners VALUES (?, ?)", (key, record_owner))
         except Exception:
             pass
 
@@ -721,20 +725,28 @@ class ElectronAutoReplyController:
             return str(self.boss.read_bound_native_account_id() or "")
         return ""
 
+    def _business_record_owner(self, owner, dialog) -> str:
+        account = str((dialog or {}).get("native_account_id") or "")
+        if not (owner and account and not dialog.get("identity_ambiguous")
+                and account == self._read_name_account() and owner == self._candidate_name_scope()):
+            return ""
+        return chat_archive_keys(owner, account, "")[0]
+
     def _dialog_display_name(self, owner, dialog):
-        if not owner or owner != self._candidate_name_scope():
+        account_key = self._business_record_owner(owner, dialog)
+        if not account_key:
             return ""
         linkage = sent_reply_chat_linkage(dialog, owner)
         if linkage["source_name_masked"] is not True and (name := full_name(linkage["candidate_name"])):
             return name
         store = getattr(self.platform_client, "candidate_names", None)
         if store and linkage["conversation_key"]:
-            return store.lookup(owner, f"chat:{linkage['conversation_key']}")
+            return store.lookup(owner, f"chat:{linkage['conversation_key']}", account_key=account_key)
         return ""
 
     def _observe_chat_name(self, owner, dialog, *, record=""):
         store = getattr(self.platform_client, "candidate_names", None)
-        if not store or not owner or owner != self._candidate_name_scope() or dialog.get("identity_ambiguous"):
+        if not store or not self._business_record_owner(owner, dialog):
             return ""
         account = str(dialog.get("native_account_id") or "")
         geek_id = str(dialog.get("native_geek_id") or "")

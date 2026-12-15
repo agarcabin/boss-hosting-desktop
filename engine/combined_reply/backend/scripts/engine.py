@@ -73,6 +73,8 @@ class Store:
               reason TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '',
               request TEXT NOT NULL DEFAULT '', created REAL NOT NULL,
               updated REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS handoff_owners(
+              conversation TEXT PRIMARY KEY, owner TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS unread_openings(
               id INTEGER PRIMARY KEY, account TEXT NOT NULL, conversation TEXT NOT NULL,
               candidate TEXT NOT NULL, job_title TEXT NOT NULL,
@@ -551,6 +553,7 @@ class Store:
                      json.dumps(payload, ensure_ascii=False), None,
                      'reply_current_requested', now, now))
             db.execute('DELETE FROM handoffs WHERE conversation=?', (cid,))
+            db.execute('DELETE FROM handoff_owners WHERE conversation=?', (cid,))
         return {'state': 'pending', 'request_id': request_id}
 
     @staticmethod
@@ -785,6 +788,7 @@ class Store:
 
     @staticmethod
     def write_handoff(db, conversation, question, reason, source, request_id, now):
+        db.execute('DELETE FROM handoff_owners WHERE conversation=?', (conversation,))
         db.execute(
             'INSERT INTO handoffs(conversation,question,reason,source,request,created,updated) '
             'VALUES(?,?,?,?,?,?,?) ON CONFLICT(conversation) DO UPDATE SET '

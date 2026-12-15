@@ -33,6 +33,9 @@ class CandidateNames:
                 owner TEXT NOT NULL, record TEXT NOT NULL, identity TEXT NOT NULL,
                 conflict INTEGER NOT NULL, name BLOB,
                 PRIMARY KEY(owner, record))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS name_accounts (
+                owner TEXT NOT NULL, record TEXT NOT NULL, account TEXT NOT NULL,
+                PRIMARY KEY(owner, record))""")
             db.execute("CREATE INDEX IF NOT EXISTS names_identity ON names(owner, identity)")
         except Exception:
             db.close()
@@ -53,6 +56,14 @@ class CandidateNames:
                 old = db.execute("SELECT identity, conflict, name FROM names WHERE owner=? AND record=?",
                                  (owner, record)).fetchone()
                 conflict = False
+                previous_account = db.execute(
+                    "SELECT account FROM name_accounts WHERE owner=? AND record=?", (owner, record),
+                ).fetchone()
+                account_key = archive_id("boss-account", owner, account) if account else ""
+                if old and ((previous_account and previous_account[0] != account_key)
+                            or (not previous_account and account_key and (not identity or old[0] != identity))):
+                    # An earlier observation for this record cannot establish ownership.
+                    return
                 if old:
                     old_identity, conflict, old_name = old
                     conflict = conflict or bool(identity and old_identity and identity != old_identity)
@@ -63,16 +74,21 @@ class CandidateNames:
                     ON CONFLICT(owner, record) DO UPDATE SET
                     identity=excluded.identity, conflict=excluded.conflict, name=excluded.name""",
                     (owner, record, identity, conflict, None if conflict else encrypted))
+                if account_key:
+                    db.execute("INSERT OR IGNORE INTO name_accounts VALUES (?, ?, ?)",
+                               (owner, record, account_key))
         except (OSError, ValueError, sqlite3.Error):
             return
 
-    def lookup(self, owner, record):
+    def lookup(self, owner, record, *, account_key=None):
         if not owner or not record or not self.path.is_file():
             return ""
         try:
             with contextlib.closing(self._connect()) as db:
-                row = db.execute("SELECT identity, conflict, name FROM names WHERE owner=? AND record=?",
-                                 (owner, record)).fetchone()
+                row = db.execute("""SELECT names.identity, names.conflict, names.name
+                    FROM names LEFT JOIN name_accounts USING (owner, record)
+                    WHERE names.owner=? AND names.record=? AND (? IS NULL OR account=?)""",
+                    (owner, record, account_key, account_key)).fetchone()
                 if not row or row[1]:
                     return ""
                 identity, _, encrypted = row
@@ -92,16 +108,19 @@ class CandidateNames:
         except (OSError, ValueError, sqlite3.Error):
             return ""
 
-    def conversation(self, owner, record):
+    def conversation(self, owner, record, *, account_key=None):
         if not owner or not record or not self.path.is_file():
             return ""
         try:
             with contextlib.closing(self._connect()) as db:
                 rows = db.execute("""SELECT chat.record FROM names AS item JOIN names AS chat
                     ON item.owner=chat.owner AND item.identity=chat.identity
+                    LEFT JOIN name_accounts AS bound
+                    ON bound.owner=item.owner AND bound.record=item.record
                     WHERE item.owner=? AND item.record=? AND item.identity <> ''
+                    AND (? IS NULL OR bound.account=?)
                     AND item.conflict=0 AND chat.conflict=0 AND chat.record LIKE 'chat:%'
-                    LIMIT 2""", (owner, record)).fetchall()
+                    LIMIT 2""", (owner, record, account_key, account_key)).fetchall()
                 return rows[0][0].removeprefix("chat:") if len(rows) == 1 else ""
         except (OSError, sqlite3.Error):
             return ""
