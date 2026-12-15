@@ -1,0 +1,129 @@
+"""Persistent daily greeting goals and dispatch receipts."""
+
+from contextlib import closing, contextmanager
+from datetime import date, datetime
+import hashlib
+import json
+import sqlite3
+from uuid import uuid4
+
+
+def account_key(base_url, user):
+    if not user:
+        return "local"
+    user_id = user.get("id")
+    identity = ("id", str(user_id)) if user_id not in (None, "") else ("username", user.get("username"))
+    if not identity[1]:
+        raise ValueError("quota_account_unavailable")
+    return hashlib.sha256(json.dumps([base_url, *identity], ensure_ascii=False).encode()).hexdigest()
+
+
+class GreetingQuotas:
+    def __init__(self, path, local_day=date.today):
+        self.path = path
+        self.local_day = local_day
+
+    @contextmanager
+    def transaction(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS goals (
+                    account TEXT, job TEXT, target INTEGER NOT NULL,
+                    PRIMARY KEY(account, job)
+                );
+                CREATE TABLE IF NOT EXISTS job_aliases (
+                    account TEXT, alias TEXT, publication TEXT, job TEXT NOT NULL,
+                    PRIMARY KEY(account, alias)
+                );
+                CREATE TABLE IF NOT EXISTS publication_keys (
+                    account TEXT, publication TEXT, job TEXT NOT NULL,
+                    PRIMARY KEY(account, publication)
+                );
+                CREATE TABLE IF NOT EXISTS receipts (
+                    token TEXT PRIMARY KEY, account TEXT, job TEXT, day TEXT,
+                    candidate TEXT, status TEXT NOT NULL, opened_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS receipt_scope
+                    ON receipts(account, day, job, status);
+            """)
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+
+    def job_key(self, account, alias, publication):
+        """Remember the native ID across restarts and retain any pre-discovery goal."""
+        with self.transaction() as db:
+            previous = db.execute(
+                "SELECT publication, job FROM job_aliases WHERE account=? AND alias=?", (account, alias),
+            ).fetchone()
+            if not publication or (previous and previous[0] == publication):
+                return previous[1] if previous else alias
+            known = db.execute(
+                "SELECT job FROM publication_keys WHERE account=? AND publication=?", (account, publication),
+            ).fetchone()
+            has_goal = db.execute(
+                "SELECT 1 FROM goals WHERE account=? AND job=?", (account, alias),
+            ).fetchone()
+            job = known[0] if known else alias if not previous and has_goal else publication
+            db.execute("INSERT OR IGNORE INTO publication_keys VALUES (?, ?, ?)", (account, publication, job))
+            db.execute("INSERT OR REPLACE INTO job_aliases VALUES (?, ?, ?, ?)", (account, alias, publication, job))
+            return job
+
+    @staticmethod
+    def _snapshot(db, account, job, day):
+        goal = db.execute("SELECT target FROM goals WHERE account=? AND job=?", (account, job)).fetchone()
+        completed = db.execute(
+            "SELECT count(*) FROM receipts WHERE account=? AND job=? AND day=? AND status='sent'",
+            (account, job, day),
+        ).fetchone()[0]
+        pending = db.execute(
+            "SELECT token, day, opened_at FROM receipts WHERE account=? AND status='pending' LIMIT 1", (account,),
+        ).fetchone()
+        target = goal[0] if goal else 0
+        return dict(target=target, completed=completed, remaining=max(0, target - completed), day=day,
+                    pending=dict(token=pending[0], day=pending[1], opened_at=pending[2]) if pending else None)
+
+    def snapshot(self, account, job):
+        with self.transaction() as db:
+            return self._snapshot(db, account, job, self.local_day().isoformat())
+
+    def set_target(self, account, job, target):
+        if type(target) is not int or not 0 <= target <= 500:
+            raise ValueError("invalid_daily_target")
+        with self.transaction() as db:
+            db.execute("INSERT INTO goals VALUES (?, ?, ?) ON CONFLICT(account, job) DO UPDATE SET target=excluded.target",
+                       (account, job, target))
+            return self._snapshot(db, account, job, self.local_day().isoformat())
+
+    def reserve(self, account, job, candidate_id):
+        candidate = hashlib.sha256(candidate_id.encode()).hexdigest()
+        with self.transaction() as db:
+            day = self.local_day().isoformat()
+            current = self._snapshot(db, account, job, day)
+            if current["pending"]:
+                return None, "greeting_receipt_pending"
+            if not current["remaining"]:
+                return None, "job_quota_reached"
+            if db.execute(
+                "SELECT 1 FROM receipts WHERE account=? AND job=? AND candidate=? AND status='sent'",
+                (account, job, candidate),
+            ).fetchone():
+                return None, "already_greeted"
+            token = uuid4().hex
+            db.execute(
+                "INSERT INTO receipts VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+                (token, account, job, day, candidate, datetime.now().astimezone().isoformat()),
+            )
+            return token, None
+
+    def resolve(self, account, token, status):
+        if status not in ("sent", "not-sent"):
+            raise ValueError("invalid_greeting_receipt")
+        with self.transaction() as db:
+            row = db.execute("SELECT status FROM receipts WHERE account=? AND token=?", (account, token)).fetchone()
+            if row is None or row[0] not in ("pending", status):
+                raise ValueError("greeting_receipt_conflict")
+            if row[0] == status:
+                return False
+            db.execute("UPDATE receipts SET status=? WHERE token=?", (status, token))
+            return True

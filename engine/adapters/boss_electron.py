@@ -753,6 +753,7 @@ class RecommendCard:
     texts: list[str]
     scroll_item_supported: bool = False
     open_target: Any = None
+    already_viewed: bool = False
 
     def to_summary(self) -> dict[str, Any]:
         return {
@@ -765,6 +766,7 @@ class RecommendCard:
             "text_count": len(self.texts),
             "scroll_item_supported": self.scroll_item_supported,
             "has_open_target": self.open_target is not None,
+            "already_viewed": self.already_viewed,
         }
 
 
@@ -1429,25 +1431,28 @@ def resolve_card_open_target(
     return None
 
 
-def dispatch_uia3_action(element: Any) -> dict[str, Any]:
+def dispatch_uia3_action(element: Any, *, retry_after_dispatch: bool = True) -> dict[str, Any]:
     """Dispatch UIA3 action with LegacyIAccessiblePattern (10018) first -> InvokePattern (10000)."""
     if element is None:
         raise BossElectronError("uia3_target_element_none")
     assert_safe_action_target(element)
 
     legacy_err = None
+    attempted = False
     try:
         pat = element.GetCurrentPattern(PAT_LEGACY)
         if pat is not None:
             # QueryInterface if real comtypes pointer, or call directly on mock/interface
-            if hasattr(pat, "DoDefaultAction"):
-                pat.DoDefaultAction()
-            else:
+            if not hasattr(pat, "DoDefaultAction"):
                 import comtypes.gen.UIAutomationClient as U
 
-                pat.QueryInterface(U.IUIAutomationLegacyIAccessiblePattern).DoDefaultAction()
+                pat = pat.QueryInterface(U.IUIAutomationLegacyIAccessiblePattern)
+            attempted = True
+            pat.DoDefaultAction()
             return {"ok": True, "pattern": "LegacyIAccessiblePattern", "pattern_id": PAT_LEGACY}
     except Exception as exc:
+        if attempted and not retry_after_dispatch:
+            raise BossElectronError("uia3_action_dispatch_failed:legacy") from exc
         legacy_err = str(exc)
 
     try:
@@ -2204,8 +2209,15 @@ def extract_recommend_cards(
             action_btn = None
             action_name = ""
             texts: list[str] = []
+            already_viewed = "has-viewed" in _element_class_name(group).split()
             for desc in iter_raw_descendants(group, walker=walker, max_nodes=300):
                 ct = _element_control_type(desc)
+                if not _element_is_offscreen(desc):
+                    classes = set(_element_class_name(desc).split())
+                    already_viewed |= (
+                        ("has-viewed" in classes and bool(classes & {"candidate-card-wrap", "card-inner"}))
+                        or (ct == CT_TEXT and _element_name(desc).strip() == "已查看")
+                    )
                 if ct == CT_IMAGE:
                     has_image = True
                 elif ct == CT_BUTTON:
@@ -2244,6 +2256,7 @@ def extract_recommend_cards(
                         texts=texts,
                         scroll_item_supported=_supports_scroll_item(group) or _supports_scroll_item(row),
                         open_target=open_target,
+                        already_viewed=already_viewed,
                     )
                 )
         row_index += 1
@@ -3872,7 +3885,7 @@ class Win32BossBackend:
         return texts
 
     def click_screen_point(self, hwnd: int, x: int, y: int) -> bool:
-        """Click a physical UIA screen coordinate only when BOSS owns the point."""
+        """Deliver a click to the visible render child of an already active BOSS."""
         if os.name != "nt":
             return False
         self._enable_dpi()
@@ -3882,26 +3895,65 @@ class Win32BossBackend:
         user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
         user32.GetAncestor.restype = wintypes.HWND
         user32.IsWindowEnabled.argtypes = (wintypes.HWND,)
-        user32.mouse_event.argtypes = (wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, ctypes.c_size_t)
 
         if not user32.IsWindowEnabled(hwnd):
             return False
+        if not self._foreground_input_ready(hwnd, user32):
+            raise BossElectronError("foreground_input_deferred")
         point = wintypes.POINT(x, y)
         hit = user32.WindowFromPoint(point)
-        if not hit or user32.GetAncestor(hit, 2) != hwnd:
+        if not hit or user32.GetAncestor(hit, 2) != hwnd or hit not in self.list_render_child_hwnds(hwnd):
             return False
-        if not user32.SetCursorPos(x, y):
+        user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+        if not user32.ScreenToClient(hit, ctypes.byref(point)):
             return False
-        actual = wintypes.POINT()
-        if not user32.GetCursorPos(ctypes.byref(actual)) or (actual.x, actual.y) != (x, y):
+        if not (0 <= point.x <= 32767 and 0 <= point.y <= 32767):
             return False
-        # A physical click can activate a visible background BOSS window. Confirm
-        # the point is still owned by BOSS after the cursor move.
-        hit = user32.WindowFromPoint(actual)
-        if not hit or user32.GetAncestor(hit, 2) != hwnd:
+        if user32.WindowFromPoint(wintypes.POINT(x, y)) != hit or not self._foreground_input_ready(hwnd, user32):
+            raise BossElectronError("foreground_input_deferred")
+        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        lparam = (point.y << 16) | point.x
+        if not user32.PostMessageW(hit, 0x0201, 1, lparam):
             return False
-        user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
-        user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+        # Once down was queued, inspect selection and never repeat an ambiguous click.
+        user32.PostMessageW(hit, 0x0202, 0, lparam)
+        return True
+
+    def _foreground_input_ready(self, hwnd: int, user32, *, editor: Any = None) -> bool:
+        import focus_guard
+
+        try:
+            if not focus_guard.foreground_input_ready(hwnd, user32, focused_editor=editor is not None):
+                return False
+            uia = self._get_uia()
+            focused = uia.GetFocusedElement()
+            if not focused.CurrentHasKeyboardFocus:
+                return False
+            if editor is not None:
+                return bool(uia.CompareElements(focused, editor))
+            # Groups and documents can host Chromium contenteditable and IME.
+            return int(focused.CurrentControlType) in (CT_BUTTON, CT_HYPERLINK, CT_LIST_ITEM, CT_TAB_ITEM)
+        except Exception:
+            return False
+
+    def write_focused_chat_editor(self, hwnd: int, editor: Any, text: str) -> bool:
+        """Queue Unicode only to a unique live renderer and the verified focused editor."""
+        if os.name != "nt":
+            return False
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        user32.GetAncestor.restype = wintypes.HWND
+        renderers = [child for child in self.list_render_child_hwnds(hwnd) if user32.GetAncestor(child, 2) == hwnd]
+        if len(renderers) != 1 or not self._foreground_input_ready(hwnd, user32, editor=editor):
+            raise BossElectronError("foreground_input_deferred")
+        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        units = text.encode("utf-16-le")
+        for offset in range(0, len(units), 2):
+            if not self._foreground_input_ready(hwnd, user32, editor=editor):
+                return False
+            value = int.from_bytes(units[offset:offset + 2], "little")
+            if not user32.PostMessageW(renderers[0], 0x0102, value, 1):
+                return False
         return True
 
     def wake_window(self, hwnd: int) -> bool:
@@ -4225,29 +4277,23 @@ class Win32BossBackend:
         return (int(wr.left), int(wr.top), int(wr.right), int(wr.bottom))
 
     def send_escape_key_message(self, hwnd: int) -> bool:
-        """Zero-focus WM_KEYDOWN/WM_KEYUP VK_ESCAPE fallback for stubborn modal overlays."""
+        """Dismiss via one active render child after the desktop input check."""
         if os.name != "nt" or not int(hwnd or 0):
             return False
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         WM_KEYDOWN = 0x0100
         WM_KEYUP = 0x0101
         VK_ESCAPE = 0x1B
-        targets = [int(hwnd)]
-        try:
-            for child in self.list_render_child_hwnds(int(hwnd)):
-                if int(child) not in targets:
-                    targets.insert(0, int(child))
-        except Exception:
-            pass
-        sent = False
-        for th in targets[:3]:
-            try:
-                user32.PostMessageW(int(th), WM_KEYDOWN, VK_ESCAPE, 0x00010001)
-                user32.PostMessageW(int(th), WM_KEYUP, VK_ESCAPE, 0xC0010001)
-                sent = True
-            except Exception:
-                continue
-        return sent
+        user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        user32.GetAncestor.restype = wintypes.HWND
+        targets = [child for child in self.list_render_child_hwnds(hwnd) if user32.GetAncestor(child, 2) == hwnd]
+        if len(targets) != 1 or not self._foreground_input_ready(hwnd, user32):
+            return False
+        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        queued = user32.PostMessageW(targets[0], WM_KEYDOWN, VK_ESCAPE, 0x00010001)
+        if queued:
+            user32.PostMessageW(targets[0], WM_KEYUP, VK_ESCAPE, 0xC0010001)
+        return bool(queued)
 
     def recall_window_to_primary(self, hwnd: int) -> dict[str, Any]:
         """Move BOSS window onto primary monitor work area, restore if iconic, and bring forward."""
@@ -5230,9 +5276,74 @@ class BossElectronAdapter:
             greeting_names=names,
         )
 
+    def read_resume_accessibility(self, overlay: ResumeOverlay) -> list[tuple[str, str, bool]]:
+        """Read only the scoped resume document, never sidebar controls."""
+        root = overlay.resume_doc_element
+        if not _is_live_element(root) or not BOSS_RESUME_URL_RE.match(overlay.resume_doc_url):
+            return []
+        samples = []
+        try:
+            pattern = root.GetCurrentPattern(PAT_TEXT)
+            if not hasattr(pattern, "DocumentRange"):
+                import comtypes.gen.UIAutomationClient as U
+                pattern = pattern.QueryInterface(U.IUIAutomationTextPattern)
+            limit = 50001
+            text = str(pattern.DocumentRange.GetText(limit) or "")
+            if text.strip():
+                samples.append(("uia_text", text[:limit - 1], len(text) < limit))
+        except Exception:
+            pass
+        nodes = iter_raw_descendants(root, walker=self._resolve_walker(), max_nodes=1200)
+        names, legacy = [], []
+        for node in nodes:
+            if _element_control_type(node) != CT_TEXT:
+                continue
+            name = _element_name(node).strip()
+            if name:
+                names.append(name)
+                legacy.append(name)
+                continue
+            try:
+                pattern = node.GetCurrentPattern(PAT_LEGACY)
+                if not hasattr(pattern, "CurrentName"):
+                    import comtypes.gen.UIAutomationClient as U
+                    pattern = pattern.QueryInterface(U.IUIAutomationLegacyIAccessiblePattern)
+                name = str(pattern.CurrentName or pattern.CurrentValue or "").strip()
+                if name:
+                    legacy.append(name)
+            except Exception:
+                continue
+        if names:
+            samples.append(("uia_name", "\n".join(names), False))
+        if legacy != names:
+            samples.append(("uia_name+msaa" if names else "msaa", "\n".join(legacy), False))
+        return samples
+
+    def resume_scroll_pattern(self, overlay: ResumeOverlay) -> Any:
+        root = overlay.resume_doc_element
+        if not _is_live_element(root) or not BOSS_RESUME_URL_RE.match(overlay.resume_doc_url):
+            return None
+        nodes = iter_raw_descendants(root, walker=self._resolve_walker(), max_nodes=500)
+        containers = [node for node in nodes if "resume-detail-wrap" in _element_class_name(node).split()]
+        patterns = []
+        for node in containers or [root]:
+            try:
+                pattern = node.GetCurrentPattern(PAT_SCROLL)
+                if not hasattr(pattern, "SetScrollPercent"):
+                    import comtypes.gen.UIAutomationClient as U
+                    pattern = pattern.QueryInterface(U.IUIAutomationScrollPattern)
+                if pattern.CurrentVerticallyScrollable:
+                    patterns.append(pattern)
+            except Exception:
+                continue
+        return patterns[0] if len(patterns) == 1 else None
+
     def dispatch_action(self, element: Any) -> dict[str, Any]:
         """Dispatch UIA3 action via LegacyIAccessiblePattern (10018) first -> InvokePattern (10000)."""
         return dispatch_uia3_action(element)
+
+    def dispatch_action_once(self, element: Any) -> dict[str, Any]:
+        return dispatch_uia3_action(element, retry_after_dispatch=False)
 
     def resolve_card_open_target(
         self,
@@ -6471,11 +6582,24 @@ class BossElectronAdapter:
                             control_types=(CT_LIST_ITEM, CT_GROUP, CT_BUTTON, CT_TEXT),
                         )
                         if _is_live_element(date_opt):
-                            self.dispatch_action(date_opt)
-                            date_selected = True
+                            self.dispatch_action_once(date_opt)
                             self._sleep(0.35)
+                            date_selected = _is_live_element(_find_clickable_node_matching(
+                                data_doc.element,
+                                lambda txt, _n: txt in (target_label, target_date),
+                                walker=walker,
+                                control_types=(CT_BUTTON,),
+                            ))
                     except Exception:
                         pass
+
+            if not date_selected:
+                return {
+                    "ok": False, "code": "performance_date_unconfirmed",
+                    "message": "无法核验 BOSS 数据页的目标日期",
+                    "stat_date": target_date, "date_label": target_label,
+                    "date_selected": False, "records": [],
+                }
 
             # 2) Extract「全部职位」summary across all 8 metrics
             all_parsed = extract_performance_metrics_from_document(data_doc.element, walker=walker)
@@ -7032,6 +7156,14 @@ class BossElectronAdapter:
         row = matches[0]["element"]
         if not _is_live_element(row) or _element_is_offscreen(row):
             return False, None
+        try:
+            self.dispatch_action_once(row)
+            return True, None
+        except BossElectronError as exc:
+            if str(exc).startswith("uia3_action_dispatch_failed"):
+                return True, None  # An invoked action may complete after the provider reports failure.
+            if not str(exc).startswith("uia3_no_supported_action_pattern"):
+                return False, None
         bounds = _element_bounds(row)
         if bounds["width"] <= 0 or bounds["height"] <= 0:
             return False, None
@@ -7055,9 +7187,8 @@ class BossElectronAdapter:
             ):
                 x, y = nx, ny
                 break
-        with contextlib.suppress(Exception):
-            return self.backend.click_screen_point(window.hwnd, x, y), (x, y)
-        return False, (x, y)
+        did_click = self.backend.click_screen_point(window.hwnd, x, y)
+        return did_click, (x, y) if did_click else None
 
     def open_chat_conversation(
         self,
@@ -7087,7 +7218,9 @@ class BossElectronAdapter:
         last_dialog: dict[str, Any] = {}
         reason = "conversation_row_not_clickable"
         phase_timeout = max(0.15, float(timeout_s) / 2)
-        for attempt in range(2):
+        attempt = 0
+        input_deadline = self._monotonic() + max(0.15, float(timeout_s))
+        while attempt < 2:
             cancel = cancel_check_fn() if cancel_check_fn is not None else None
             if cancel:
                 return {"ok": False, "reason": f"cancelled:{cancel}"}
@@ -7099,15 +7232,24 @@ class BossElectronAdapter:
             abort = _detect_state_chat_abort_reason(state)
             if abort is not None:
                 return {"ok": False, "reason": abort}
-            if not was_selected or attempt:
+            if not clicked and (not was_selected or attempt):
                 cancel = cancel_check_fn() if cancel_check_fn is not None else None
                 if cancel:
                     return {"ok": False, "reason": f"cancelled:{cancel}"}
-                did_click, point = self._click_chat_row(target, known_job_titles)
+                try:
+                    did_click, point = self._click_chat_row(target, known_job_titles)
+                except BossElectronError as exc:
+                    if str(exc) != "foreground_input_deferred":
+                        raise
+                    if self._monotonic() >= input_deadline:
+                        return {"ok": False, "reason": "foreground_input_deferred"}
+                    self._sleep(0.15)
+                    continue
                 if point is not None:
                     click_points.append(point)
                 clicked |= did_click
                 if not did_click:
+                    attempt += 1
                     continue
 
             deadline = self._monotonic() + phase_timeout
@@ -7147,6 +7289,7 @@ class BossElectronAdapter:
                 if remaining <= 0:
                     break
                 self._sleep(min(max(0.05, float(poll_interval_s)), remaining))
+            attempt += 1
 
         diagnostics = dict(last_dialog.get("chat_diagnostics") or {})
         diagnostics["click_points"] = click_points
@@ -7249,7 +7392,10 @@ class BossElectronAdapter:
                     }
             return None
 
-        for idx, text in enumerate(clean_segments):
+        idx = 0
+        foreground_deadline = None
+        while idx < len(clean_segments):
+            text = clean_segments[idx]
             gate = _check_abort_gates()
             if gate is not None:
                 return gate
@@ -7298,7 +7444,6 @@ class BossElectronAdapter:
                 return {"ok": False, "reason": "chat_send_button_not_found", "sent_texts": sent_texts}
 
             before_msgs = list(dialog.get("messages") or [])
-            before_msg_count = len(before_msgs)
             target_norm = _normalize_chat_editor_text(text)
             before_exact_recruiter = sum(
                 1
@@ -7308,13 +7453,22 @@ class BossElectronAdapter:
             )
 
             group_editor = _element_control_type(editor) == CT_GROUP
-            wrote = self._write_chat_editor_text(editor, text)
-            if not wrote and not group_editor:
-                return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": sent_texts}
-
-            # Chromium can replace the unnamed Group after writing and expose the
-            # draft on a fresh tree only. Wait for exact readback without retyping.
-            draft_deadline = monotonic_fn() + (1.5 if group_editor else 0)
+            try:
+                wrote = self._write_chat_editor_text(editor, text)
+            except BossElectronError as exc:
+                if str(exc) != "foreground_input_deferred":
+                    raise
+                now = monotonic_fn()
+                if foreground_deadline is None:
+                    foreground_deadline = now + 4.5
+                if now >= foreground_deadline:
+                    return {"ok": False, "reason": "foreground_input_deferred", "sent_texts": sent_texts}
+                sleep_fn(min(0.15, foreground_deadline - now))
+                continue  # Reread identity, draft, cancellation and risk before any write.
+            foreground_deadline = None
+            # The provider can refresh the editor after accepting the write.
+            # Always require exact readback from the newly validated dialog.
+            draft_deadline = monotonic_fn() + (1.5 if wrote or group_editor else 0)
             while True:
                 gate_before_submit = _check_abort_gates()
                 if gate_before_submit is not None:
@@ -7344,7 +7498,7 @@ class BossElectronAdapter:
                         "sent_texts": list(sent_texts),
                     }
 
-                if not group_editor or (
+                if (
                     _is_live_element(refreshed.get("send_button"))
                     and _normalize_chat_editor_text(str(refreshed.get("draft") or "")) == target_norm
                 ):
@@ -7354,78 +7508,87 @@ class BossElectronAdapter:
                     return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": sent_texts}
                 sleep_fn(min(0.1, remaining))
 
-            live_send_btn = refreshed.get("send_button") if _is_live_element(refreshed.get("send_button")) else send_btn
+            gate_before_submit = _check_abort_gates()
+            if gate_before_submit is not None:
+                return gate_before_submit
+            live_send_btn = refreshed["send_button"]
             try:
                 _invoke_chat_submit(live_send_btn)
-            except Exception as exc:
-                return {"ok": False, "reason": f"chat_submit_failed:{exc}", "sent_texts": sent_texts}
+            except BossElectronError as exc:
+                if not str(exc).startswith("uia3_action_dispatch_failed"):
+                    return {"ok": False, "reason": "chat_submit_unavailable", "sent_texts": sent_texts}
+                # A provider can report failure after sending. Only poll for a receipt.
 
             # Verify send receipt strictly: must observe same conversation + cleared draft + genuine new recruiter bubble
             deadline = monotonic_fn() + max(0.3, float(receipt_timeout_s))
             confirmed = False
-            while True:
-                sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.05, deadline - monotonic_fn())))
-                after = self.read_current_chat_dialog()
-                if after.get("ok"):
-                    matched_after, after_reason = _chat_dialog_matches_expected(
-                        after,
-                        expected_name=locked_name,
-                        expected_job=locked_job,
-                        expected_conv_id=locked_conv_id,
-                    )
-                    if not matched_after:
-                        return {
-                            "ok": False,
-                            "reason": "conversation_changed_during_send",
-                            "detail_reason": after_reason,
-                            "sent_texts": list(sent_texts),
-                        }
-                    draft_after = str(after.get("draft") or "").strip()
-                    msgs_after = list(after.get("messages") or [])
-                    after_exact_recruiter = sum(
-                        1
-                        for m in msgs_after
-                        if m.get("role") == "recruiter"
-                        and _normalize_chat_editor_text(str(m.get("text") or "")) == target_norm
-                    )
-                    new_tail_recruiter = len(msgs_after) > before_msg_count and any(
-                        m.get("role") == "recruiter"
-                        and (
-                            target_norm in _normalize_chat_editor_text(str(m.get("text") or ""))
-                            or (
-                                _normalize_chat_editor_text(str(m.get("text") or ""))
-                                and _normalize_chat_editor_text(str(m.get("text") or "")) in target_norm
-                            )
+            try:
+                while True:
+                    sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.05, deadline - monotonic_fn())))
+                    after = self.read_current_chat_dialog()
+                    if after.get("ok"):
+                        matched_after, after_reason = _chat_dialog_matches_expected(
+                            after,
+                            expected_name=locked_name,
+                            expected_job=locked_job,
+                            expected_conv_id=locked_conv_id,
                         )
-                        for m in msgs_after[before_msg_count:]
-                    )
-                    if not draft_after and (after_exact_recruiter > before_exact_recruiter or new_tail_recruiter):
-                        confirmed = True
-                        sent_texts.append(text)
-                        gate_after_confirm = _check_abort_gates()
-                        if gate_after_confirm is not None:
-                            return gate_after_confirm
-                        if on_archive_receipt is not None:
-                            before_ids = {
-                                m.get("native_id") for m in dialog.get("archive_messages", ())
+                        if not matched_after:
+                            return {
+                                "ok": False,
+                                "reason": "conversation_changed_during_send",
+                                "detail_reason": after_reason,
+                                "sent_texts": list(sent_texts),
+                                "pending_verification": True,
+                                "submit_unconfirmed": True,
                             }
-                            matching_ids = [
-                                m["native_id"] for m in after.get("archive_messages", ())
-                                if m.get("native_id") and m["native_id"] not in before_ids
-                                and m["role"] == "recruiter" and m["kind"] == "text"
-                                and _normalize_chat_editor_text(m["text"]) == target_norm
-                            ]
-                            on_archive_receipt(after, tuple(matching_ids) if len(matching_ids) == 1 else ())
-                        break
+                        draft_after = str(after.get("draft") or "").strip()
+                        msgs_after = list(after.get("messages") or [])
+                        after_exact_recruiter = sum(
+                            1
+                            for m in msgs_after
+                            if m.get("role") == "recruiter"
+                            and _normalize_chat_editor_text(str(m.get("text") or "")) == target_norm
+                        )
+                        if not draft_after and after_exact_recruiter > before_exact_recruiter:
+                            confirmed = True
+                            sent_texts.append(text)
+                            gate_after_confirm = _check_abort_gates()
+                            if gate_after_confirm is not None:
+                                return gate_after_confirm
+                            if on_archive_receipt is not None:
+                                before_ids = {
+                                    m.get("native_id") for m in dialog.get("archive_messages", ())
+                                }
+                                matching_ids = [
+                                    m["native_id"] for m in after.get("archive_messages", ())
+                                    if m.get("native_id") and m["native_id"] not in before_ids
+                                    and m["role"] == "recruiter" and m["kind"] == "text"
+                                    and _normalize_chat_editor_text(m["text"]) == target_norm
+                                ]
+                                on_archive_receipt(after, tuple(matching_ids) if len(matching_ids) == 1 else ())
+                            break
 
-                gate_poll = _check_abort_gates()
-                if gate_poll is not None:
-                    return gate_poll
-                if monotonic_fn() >= deadline:
-                    break
+                    gate_poll = _check_abort_gates()
+                    if gate_poll is not None:
+                        gate_poll["pending_verification"] = True
+                        gate_poll["submit_unconfirmed"] = True
+                        return gate_poll
+                    if monotonic_fn() >= deadline:
+                        break
+            except Exception:
+                return {
+                    "ok": False, "reason": "send_receipt_unconfirmed",
+                    "pending_verification": True, "submit_unconfirmed": True,
+                    "sent_texts": list(sent_texts),
+                }
 
             if not confirmed:
-                return {"ok": False, "reason": "send_receipt_unconfirmed", "sent_texts": list(sent_texts)}
+                return {
+                    "ok": False, "reason": "send_receipt_unconfirmed",
+                    "pending_verification": True, "submit_unconfirmed": True,
+                    "sent_texts": list(sent_texts),
+                }
             if idx + 1 < len(clean_segments):
                 pause_end = monotonic_fn() + 0.35
                 while monotonic_fn() < pause_end:
@@ -7442,6 +7605,7 @@ class BossElectronAdapter:
                     if rem <= 0:
                         break
                     sleep_fn(min(0.1, rem))
+            idx += 1
 
         return {
             "ok": True,
@@ -7457,68 +7621,33 @@ class BossElectronAdapter:
             return False
 
         group_editor = _element_control_type(editor) == CT_GROUP
-        walker = self._resolve_walker(None) if group_editor else None
 
-        # On an unnamed Chromium Group, Legacy.SetValue may insert text before
-        # that text is visible in UIA. A second writer would append it again.
+        # The unnamed Chromium Group is not a reliable SetValue target.
+        # Once any writer is called, only poll the fresh draft for confirmation.
         if not group_editor:
-            # Tier 1a: UIA ValuePattern (10002).SetValue — works zero-focus on both primary & virtual secondary display!
-            try:
-                vp = editor.GetCurrentPattern(PAT_VALUE)
-                if vp is not None:
-                    if hasattr(vp, "SetValue"):
-                        vp.SetValue(text)
-                    else:
+            for pattern_id in (PAT_VALUE, PAT_LEGACY):
+                try:
+                    pattern = editor.GetCurrentPattern(pattern_id)
+                    if not pattern:
+                        continue
+                    if not hasattr(pattern, "SetValue"):
                         import comtypes.gen.UIAutomationClient as U
 
-                        vp.QueryInterface(U.IUIAutomationValuePattern).SetValue(text)
-                    if _normalize_chat_editor_text(_read_chat_editor_raw(editor, walker=walker)) == target_norm:
-                        return True
-            except Exception:
-                pass
+                        interface = (U.IUIAutomationValuePattern if pattern_id == PAT_VALUE
+                                     else U.IUIAutomationLegacyIAccessiblePattern)
+                        pattern = pattern.QueryInterface(interface)
+                    if pattern_id == PAT_VALUE and getattr(pattern, "CurrentIsReadOnly", False):
+                        continue
+                    writer = pattern.SetValue
+                except Exception:
+                    continue
+                with contextlib.suppress(Exception):
+                    writer(text)
+                return True
 
-            # Tier 1b: UIA LegacyIAccessiblePattern (10018).SetValue
-            try:
-                lp = editor.GetCurrentPattern(PAT_LEGACY)
-                if lp is not None:
-                    if hasattr(lp, "SetValue"):
-                        lp.SetValue(text)
-                    else:
-                        import comtypes.gen.UIAutomationClient as U
-
-                        lp.QueryInterface(U.IUIAutomationLegacyIAccessiblePattern).SetValue(text)
-                    if _normalize_chat_editor_text(_read_chat_editor_raw(editor, walker=walker)) == target_norm:
-                        return True
-            except Exception:
-                pass
-
-        # Tier 2: Windows PostMessageW WM_CHAR directly to render child HWND (zero global focus theft!)
         win = getattr(self, "bound_window", None)
-        hwnd = int(win.hwnd) if win is not None and getattr(win, "hwnd", 0) else 0
-        if os.name == "nt" and hwnd:
-            try:
-                user32 = ctypes.WinDLL("user32", use_last_error=True)
-                render_hwnds = list(self.backend.list_render_child_hwnds(hwnd))
-                target_render = int(render_hwnds[0]) if render_hwnds else hwnd
-                b = _element_bounds(editor)
-                if b["width"] > 0 and b["height"] > 0:
-                    pt = wintypes.POINT(b["x"] + b["width"] // 2, b["y"] + b["height"] // 2)
-                    if user32.ScreenToClient(target_render, ctypes.byref(pt)):
-                        lparam = ((int(pt.y) & 0xFFFF) << 16) | (int(pt.x) & 0xFFFF)
-                        user32.PostMessageW(target_render, 0x0201, 1, lparam)  # WM_LBUTTONDOWN
-                        user32.PostMessageW(target_render, 0x0202, 0, lparam)  # WM_LBUTTONUP
-                        self._sleep(0.05)
-                WM_CHAR = 0x0102
-                units = text.encode("utf-16-le")
-                for i in range(0, len(units), 2):
-                    code_unit = int.from_bytes(units[i : i + 2], "little")
-                    user32.PostMessageW(target_render, WM_CHAR, code_unit, 1)
-                self._sleep(0.08)
-                if _normalize_chat_editor_text(_read_chat_editor_raw(editor, walker=walker)) == target_norm:
-                    return True
-            except Exception:
-                pass
-        return False
+        writer = getattr(getattr(self, "backend", None), "write_focused_chat_editor", None)
+        return bool(win and writer and writer(win.hwnd, editor, text))
 
 
 # ------------------------------------------------------------------ Pure Chat UIA Parsing Helpers
@@ -7588,20 +7717,22 @@ def _invoke_chat_submit(element: Any) -> dict[str, Any]:
     if element is None:
         raise BossElectronError("chat_submit_element_none")
     assert_safe_action_target(element)
-    inv_err = None
     try:
         pat = element.GetCurrentPattern(PAT_INVOKE)
-        if pat is not None:
-            if hasattr(pat, "Invoke"):
-                pat.Invoke()
-            else:
-                import comtypes.gen.UIAutomationClient as U
+        if pat and not hasattr(pat, "Invoke"):
+            import comtypes.gen.UIAutomationClient as U
 
-                pat.QueryInterface(U.IUIAutomationInvokePattern).Invoke()
-            return {"ok": True, "pattern": "InvokePattern"}
+            pat = pat.QueryInterface(U.IUIAutomationInvokePattern)
+        invoke = pat.Invoke if pat else None
+    except Exception:
+        invoke = None
+    if invoke is None:
+        return dispatch_uia3_action(element, retry_after_dispatch=False)
+    try:
+        invoke()
     except Exception as exc:
-        inv_err = str(exc)
-    return dispatch_uia3_action(element) if inv_err is None else dispatch_uia3_action(element)
+        raise BossElectronError("uia3_action_dispatch_failed:invoke") from exc
+    return {"ok": True, "pattern": "InvokePattern"}
 
 
 _PLACEHOLDER_CHAT_CANDIDATE_NAMES: frozenset[str] = frozenset({"当前候选人", "候选人", "未知候选人"})

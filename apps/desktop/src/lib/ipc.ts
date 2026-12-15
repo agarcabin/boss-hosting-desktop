@@ -23,6 +23,7 @@ import type {
   ErrorReportSubmitPayload,
   ErrorReportSubmitResult,
   ForceCurrentDialogReplyResult,
+  GreetingQuota,
   GreetingRecordItem,
   GreetingRecordsResult,
   HealthAlertEvent,
@@ -615,9 +616,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '0.0.1-beta.15',
+        app_version: '0.0.1-beta.16',
         release_channel: 'beta',
-        sidecar_version: '0.0.1-beta.15-preview',
+        sidecar_version: '0.0.1-beta.16-preview',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -1038,6 +1039,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return structuredClone(target ?? previewState.jobs[0]) as T;
     }
 
+    case 'run.greeting_quota':
+      return { target: 0, completed: 0, remaining: 0, day: '', pending: null } as T;
     case 'run.status':
       return structuredClone(previewState.runStatus) as T;
 
@@ -1646,7 +1649,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '0.0.1-beta.15',
+        current_version: '0.0.1-beta.16',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -1670,18 +1673,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '0.0.1-beta.15',
+        current_version: '0.0.1-beta.16',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '0.0.1-beta.15',
+        latest_version: '0.0.1-beta.16',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v0.0.1-beta.15（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v0.0.1-beta.16（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -1689,12 +1692,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '0.0.1-beta.15',
+        current_version: '0.0.1-beta.16',
         current_channel: 'beta',
         requested_channel: 'beta',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '0.0.1-beta.15',
+        latest_version: '0.0.1-beta.16',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -1704,7 +1707,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '0.0.1-beta.15',
+        version: '0.0.1-beta.16',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -1722,7 +1725,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '0.0.1-beta.15',
+        app_version: '0.0.1-beta.16',
         release_channel: 'beta',
         pending_count: 0,
         online_ready: true,
@@ -1937,10 +1940,17 @@ export const ipc = {
 
   // --- Run control ---
   runStatus: () => rpcCall<RunStatusResult>('run.status'),
+  greetingQuota: (jobId: string, title: string) =>
+    rpcCall<GreetingQuota>('run.greeting_quota', { job_id: jobId, boss_published_title: title }),
+  setGreetingQuota: (jobId: string, title: string, target: number) =>
+    rpcCall<GreetingQuota>('run.set_greeting_quota', { job_id: jobId, boss_published_title: title, target }),
+  resolveGreetingReceipt: (attempt: string, result: 'sent' | 'not-sent') =>
+    rpcCall<{ ok: boolean }>('run.resolve_greeting_receipt', { attempt, result }),
   runStart: (
     jobId: string,
-    targetCount: number,
+    targetCount: number | undefined,
     options?: {
+      boss_published_title?: string;
       auto_reply_enabled?: boolean;
       start_mode?: 'normal' | 'force_current_resume';
       clear_anomalies?: boolean;
@@ -1948,7 +1958,8 @@ export const ipc = {
   ) =>
     rpcCall<RunStatusResult>('run.start', {
       job_id: jobId,
-      target_count: targetCount,
+      ...(targetCount === undefined ? { daily_quota: true } : { target_count: targetCount }),
+      ...(options?.boss_published_title ? { boss_published_title: options.boss_published_title } : {}),
       ...(options?.auto_reply_enabled !== undefined
         ? { auto_reply_enabled: options.auto_reply_enabled }
         : {}),
@@ -1968,7 +1979,7 @@ export const ipc = {
       ...(options?.allow_auto_align_mapping !== undefined
         ? { allow_auto_align_mapping: options.allow_auto_align_mapping }
         : {}),
-      ...(options?.target_count !== undefined ? { target_count: options.target_count } : {}),
+      ...(options?.target_count !== undefined ? { target_count: options.target_count } : { daily_quota: true }),
       ...(options?.auto_reply_enabled !== undefined
         ? { auto_reply_enabled: options.auto_reply_enabled }
         : {}),
@@ -2368,7 +2379,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '0.0.1-beta.15',
+      app_version: '0.0.1-beta.16',
       release_channel: 'beta',
       sidecar_connected: true,
       legacy_conflicts: [],

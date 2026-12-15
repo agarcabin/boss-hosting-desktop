@@ -22,6 +22,7 @@ from collections import Counter, deque
 import contextlib
 from datetime import datetime, timedelta, timezone
 import inspect
+import hashlib
 import io
 import json
 import os
@@ -56,6 +57,7 @@ import electron_greeting_loop  # noqa: E402
 import error_reporter as error_reporter_mod  # noqa: E402
 from hosting_sidecar import protocol  # noqa: E402
 import ledger  # noqa: E402
+from greeting_quotas import GreetingQuotas, account_key  # noqa: E402
 import llm_client  # noqa: E402
 import platform_client as platform_mod  # noqa: E402
 import secrets_dpapi  # noqa: E402
@@ -122,6 +124,7 @@ class SidecarServer:
         self.boss = boss_adapter or BossElectronAdapter()
         self.platform_client = platform_client or platform_mod.PlatformClient()
         self.db_path = Path(db_path) if db_path is not None else state_paths.ledger_db_path()
+        self.greeting_quotas = GreetingQuotas(self.db_path.with_name("greeting-quotas.sqlite3"))
         self.reply_db_path = Path(reply_db_path) if reply_db_path is not None else state_paths.reply_db_path()
         self.reply_prefs_root = Path(reply_prefs_root) if reply_prefs_root is not None else None
         self._llm_factory = llm_factory
@@ -260,6 +263,9 @@ class SidecarServer:
             "jobs.get": self._rpc_jobs_get,
             "jobs.update_switches": self._rpc_jobs_update_switches,
             "run.status": self._rpc_run_status,
+            "run.greeting_quota": self._rpc_greeting_quota,
+            "run.set_greeting_quota": self._rpc_set_greeting_quota,
+            "run.resolve_greeting_receipt": self._rpc_resolve_greeting_receipt,
             "run.start": self._rpc_run_start,
             "run.force_start_from_current_resume": self._rpc_run_force_start_from_current_resume,
             "run.pause": self._rpc_run_pause,
@@ -2797,6 +2803,11 @@ class SidecarServer:
                     self._active_loop_config = None
             self.emit_event("event.run_state", summary)
             self.log("info", "run", f"run_finished run_id={run_id} state={loop_state} reason={stop_reason}")
+            cfg = getattr(loop, "config", None)
+            if stop_reason == "job_quotas_finished" and cfg is not None and cfg.auto_reply_enabled:
+                if not self.auto_reply_controller.is_standalone_active_or_stopping():
+                    with contextlib.suppress(Exception):
+                        self.auto_reply_controller.start_standalone()
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
             self.log("error", "electron_greeting_loop", f"loop_crashed run_id={run_id} error={err_msg}")
@@ -2932,6 +2943,110 @@ class SidecarServer:
             "display": self._display_side,
         }
 
+    def _quota_account(self) -> str:
+        client = self.platform_client
+        if client.offline_mode:
+            return account_key("", None)
+        if client.is_authenticated:
+            return account_key(client.base_url, client.user)
+        raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "quota_account_unavailable")
+
+    def _quota_mapping(self, ref: str, title: str) -> dict[str, Any]:
+        active = self.platform_client.active_mapping or {}
+        if ref == f"cloud:{active.get('job_id')}" and title == active.get("boss_published_title"):
+            return active
+        matches = [
+            mapping for mapping in self.platform_client.daily_mappings_list()
+            if ref == f"cloud:{mapping.get('job_id')}" and title == mapping.get("boss_published_title")
+        ]
+        if len(matches) != 1 or not title:
+            raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "quota_job_mapping_unavailable")
+        return matches[0]
+
+    def _quota_job(self, account: str, ref: str, title: str) -> str:
+        if not ref.startswith("cloud:"):
+            if not self.platform_client.offline_mode:
+                raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "quota_job_mapping_unavailable")
+            return str(self.provider.get_job(ref)["project_id"])
+        mapping = self._quota_mapping(ref, title)
+        with self._lock:
+            published = [job for job in self._published_jobs if title in self._published_job_titles(job)]
+        if len(published) > 1:
+            raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
+        native_id = published[0].get("boss_job_id") if published else None
+        label = str(mapping.get("boss_account_label") or "")
+        alias = hashlib.sha256(json.dumps([label, ref, title], ensure_ascii=False).encode()).hexdigest()
+        publication = (
+            hashlib.sha256(json.dumps([label, str(native_id)], ensure_ascii=False).encode()).hexdigest()
+            if native_id else None
+        )
+        return self.greeting_quotas.job_key(account, alias, publication)
+
+    def _quota_scope_from_params(self, params: dict[str, Any]) -> tuple[str, str]:
+        self._assert_not_guest_for_reply()
+        account = self._quota_account()
+        return account, self._quota_job(
+            account, str(params.get("job_id") or ""), str(params.get("boss_published_title") or ""),
+        )
+
+    def _rpc_greeting_quota(self, params: dict[str, Any]) -> dict[str, Any]:
+        account, job = self._quota_scope_from_params(params)
+        return self.greeting_quotas.snapshot(account, job)
+
+    def _rpc_set_greeting_quota(self, params: dict[str, Any]) -> dict[str, Any]:
+        account, job = self._quota_scope_from_params(params)
+        return self.greeting_quotas.set_target(account, job, params.get("target"))
+
+    def _rpc_resolve_greeting_receipt(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_guest_for_reply()
+        if not self._boss_ui_lock.acquire(blocking=False):
+            raise protocol.ProtocolError(protocol.CONFLICT, "greeting_attempt_in_progress")
+        try:
+            self.greeting_quotas.resolve(
+                self._quota_account(), str(params.get("attempt") or ""), str(params.get("result") or ""),
+            )
+        finally:
+            self._boss_ui_lock.release()
+        return {"ok": True}
+
+    def _quota_rotation_jobs(self, account, job, boss_title):
+        ref = str(job["project_id"])
+        primary = self._quota_job(account, ref, boss_title)
+        cloud = ref.startswith("cloud:")
+        mapping = self._quota_mapping(ref, boss_title) if cloud else {"boss_published_title": boss_title}
+        jobs = [(primary, Path(job["profile"]), mapping)]
+        seen = {primary}
+        if cloud:
+            for item in self.platform_client.daily_mappings_list():
+                title = str(item.get("boss_published_title") or "")
+                if not title or item.get("boss_account_label") != mapping.get("boss_account_label"):
+                    continue
+                if self._boss_job_recruiting_status(title) is False:
+                    continue
+                try:
+                    key = self._quota_job(account, f"cloud:{item.get('job_id')}", title)
+                except protocol.ProtocolError:
+                    continue
+                if key in seen or not self.greeting_quotas.snapshot(account, key)["target"]:
+                    continue
+                wb = self.platform_client.fetch_effective_wordbook_markdown(
+                    job_id=item["job_id"], wordbook_id=item.get("wordbook_id"), ensure_hr_format=True,
+                )
+                jobs.append((key, Path(wb["cache_path"]), item))
+                seen.add(key)
+        else:
+            catalog = self.provider.list_jobs()
+            for item in catalog.get("jobs", []):
+                key = str(item["project_id"])
+                if key in seen or not self.greeting_quotas.snapshot(account, key)["target"]:
+                    continue
+                title = str(item["position"])
+                if sum(entry.get("position") == title for entry in catalog["jobs"]) != 1:
+                    continue
+                jobs.append((key, Path(item["profile"]), {"boss_published_title": title}))
+                seen.add(key)
+        return tuple(jobs)
+
     def _rpc_run_status(self, params: dict[str, Any]) -> dict[str, Any]:
         run_id = params.get("run_id") or self._active_run_id
         if not run_id:
@@ -2980,6 +3095,9 @@ class SidecarServer:
         start_mode = str(params.get("start_mode") or "normal").strip() or "normal"
         if start_mode not in ("normal", "force_current_resume"):
             start_mode = "normal"
+        # Per-job daily quotas are opt-in via `daily_quota` (sent by the desktop UI). Legacy callers that
+        # pass an explicit single-run `target_count` keep their one-off target semantics untouched.
+        quota_managed = bool(params.get("daily_quota"))
         clear_anomalies = bool(params.get("clear_anomalies", start_mode == "force_current_resume"))
         replace_paused = bool(params.get("replace_paused", start_mode == "force_current_resume"))
 
@@ -3208,6 +3326,8 @@ class SidecarServer:
                 target_cloud_job_id = (
                     cloud_ref_job_id if cloud_ref_job_id is not None else mapping.get("job_id")
                 )
+                if quota_managed:
+                    mapping = self._quota_mapping(f"cloud:{target_cloud_job_id}", boss_published_title)
                 target_wordbook_id = (
                     mapping.get("wordbook_id")
                     if mapping and mapping.get("job_id") == target_cloud_job_id
@@ -3251,7 +3371,29 @@ class SidecarServer:
                         raise
             if job is None:
                 job = self.provider.get_job(str(ref))
-            target = int(params.get("target") or params.get("target_count") or 150)
+            quota_account = ""
+            quota_jobs = ()
+            if quota_managed:
+                quota_account = self._quota_account()
+                if not use_cloud_mapping:
+                    boss_published_title = str(job["position"])
+                    catalog = self.provider.list_jobs()
+                    if sum(item.get("position") == boss_published_title for item in catalog.get("jobs", [])) != 1:
+                        raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
+                quota_jobs = self._quota_rotation_jobs(quota_account, job, boss_published_title)
+                quotas = [self.greeting_quotas.snapshot(quota_account, entry[0]) for entry in quota_jobs]
+                if quotas[0]["pending"]:
+                    raise protocol.ProtocolError(protocol.CONFLICT, "greeting_receipt_pending")
+                target = sum(quota["remaining"] for quota in quotas)
+                if not target:
+                    if self._default_auto_reply_enabled(params):
+                        if not self.auto_reply_controller.is_standalone_active_or_stopping():
+                            self.auto_reply_controller.start_standalone()
+                    return {**self._idle_run_status(), "detail": "job_quotas_finished", "target_count": 0}
+                if start_mode == "force_current_resume" and not quotas[0]["remaining"]:
+                    raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "job_quota_reached")
+            else:
+                target = int(params.get("target") or params.get("target_count") or 150)
             max_views = int(params.get("max_views") or max(300, target))
             min_score = int(params.get("min_score") or 70)
             dry_run = bool(params.get("dry_run", False))
@@ -3327,6 +3469,10 @@ class SidecarServer:
                     boss_job_title=boss_published_title,
                     start_mode=start_mode,
                     auto_reply_enabled=auto_reply_enabled,
+                    quota_store=self.greeting_quotas if quota_managed else None,
+                    quota_account=quota_account,
+                    current_quota_account=self._quota_account if quota_managed else None,
+                    quota_jobs=quota_jobs,
                 )
                 try:
                     self._start_loop_thread(run_id, loop_config)
@@ -3419,6 +3565,14 @@ class SidecarServer:
                 f"anomaly_still_active:{alert['code']}",
                 {"active_alert": alert, "reason": "anomaly_still_active"},
             )
+        with self._lock:
+            cfg = self._active_loop_config
+        if cfg is not None and cfg.quota_store is not None:
+            account = self._quota_account()
+            if account != cfg.quota_account:
+                raise protocol.ProtocolError(protocol.CONFLICT, "quota_account_changed")
+            if cfg.quota_store.snapshot(account, cfg.quota_jobs[0][0])["pending"]:
+                raise protocol.ProtocolError(protocol.CONFLICT, "greeting_receipt_pending")
         return self._control_run(params, "resume")
 
     def _rpc_run_stop(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -4490,7 +4644,8 @@ class SidecarServer:
             active_loop = self._active_loop
             active_run_id = self._active_run_id
             active_cfg = self._active_loop_config
-        if active_loop is not None and wb_cache_path and hasattr(active_loop, "hot_swap_profile"):
+        if (active_loop is not None and wb_cache_path and hasattr(active_loop, "hot_swap_profile")
+                and not (active_cfg and active_cfg.quota_store is not None)):
             try:
                 active_loop.hot_swap_profile(
                     Path(wb_cache_path),

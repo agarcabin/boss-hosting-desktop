@@ -110,34 +110,147 @@ class GroupChatComposerTests(unittest.TestCase):
             self.assertEqual(result["sent_texts"], ["First", "Second"])
             self.assertEqual(send_action.call_count, 2)
 
+            def submit_with_provider_error(element):
+                submit(element)
+                raise be.BossElectronError("uia3_action_dispatch_failed:invoke")
+
+            send_action.side_effect = submit_with_provider_error
+            result = adapter.send_chat_reply_segments(["Verified despite delayed provider"])
+            self.assertTrue(result["ok"])
+            self.assertEqual(send_action.call_count, 3)
+
             adapter._write_chat_editor_text.side_effect = lambda *_args: True
             result = adapter.send_chat_reply_segments(["Unverified"])
             self.assertFalse(result["ok"])
             self.assertEqual(result["reason"], "chat_editor_write_failed")
-            self.assertEqual(send_action.call_count, 2)
+            self.assertEqual(send_action.call_count, 3)
 
     def test_group_editor_uses_single_native_writer(self):
-        adapter = be.BossElectronAdapter(
-            backend=SimpleNamespace(list_render_child_hwnds=lambda _hwnd: [2]),
-            sleep_fn=lambda _seconds: None,
-        )
+        backend = be.Win32BossBackend()
+        adapter = be.BossElectronAdapter(backend=backend, sleep_fn=lambda _seconds: None)
         adapter.bound_window = SimpleNamespace(hwnd=1)
         editor = _MockUiaNode(
             be.CT_GROUP, bounds={"x": 840, "y": 1340, "width": 980, "height": 112},
         )
         editor.GetCurrentPattern = Mock(side_effect=AssertionError("Group must skip SetValue"))
         api = Mock()
-        api.ScreenToClient.return_value = True
+        api.GetAncestor.return_value = 1
         with (
             patch.object(be.os, "name", "nt"),
             patch.object(be.ctypes, "WinDLL", return_value=api, create=True),
-            patch.object(adapter, "_resolve_walker", return_value=None),
-            patch.object(be, "_read_chat_editor_raw", return_value="Test"),
+            patch.object(backend, "list_render_child_hwnds", return_value=[2]),
+            patch.object(backend, "_foreground_input_ready", return_value=True),
         ):
-            self.assertTrue(adapter._write_chat_editor_text(editor, "Test"))
+            self.assertTrue(adapter._write_chat_editor_text(editor, "测试"))
         editor.GetCurrentPattern.assert_not_called()
         typed = [call.args[2] for call in api.PostMessageW.call_args_list if call.args[1] == 0x0102]
-        self.assertEqual(typed, list(map(ord, "Test")))
+        self.assertEqual(typed, list(map(ord, "测试")))
+        self.assertEqual(api.PostMessageW.call_count, 2)
+
+    def test_foreground_deferral_rereads_dialog_before_retry(self):
+        for change_identity in (False, True):
+            with self.subTest(change_identity=change_identity):
+                clock = _FakeClock()
+                adapter = be.BossElectronAdapter(
+                    backend=SimpleNamespace(), sleep_fn=clock.sleep, monotonic_fn=clock.monotonic,
+                )
+                editor = _MockUiaNode(be.CT_GROUP)
+                send = _MockUiaNode(be.CT_GROUP)
+                messages = []
+                state = {"draft": "", "name": "Fixture Person"}
+                reads = []
+                writes = []
+
+                def read_dialog():
+                    reads.append((state["name"], state["draft"]))
+                    return {
+                        "ok": True, "candidate_name": state["name"], "job_title": "Fixture Job",
+                        "conversation_id": "conv-fixture", "editor_element": editor, "send_button": send,
+                        "draft": state["draft"], "messages": list(messages),
+                    }
+
+                def write(_editor, text):
+                    writes.append(text)
+                    if len(writes) == 1:
+                        if change_identity:
+                            state["name"] = "Other Person"
+                        raise be.BossElectronError("foreground_input_deferred")
+                    state["draft"] = text
+                    return True
+
+                def submit(_element):
+                    messages.append({"role": "recruiter", "text": state["draft"]})
+                    state["draft"] = ""
+
+                with (
+                    patch.object(adapter, "detect_boss_app_error_window", return_value=None),
+                    patch.object(adapter, "detect_state", return_value={"state": "workbench_ready"}),
+                    patch.object(adapter, "read_current_chat_dialog", side_effect=read_dialog),
+                    patch.object(adapter, "_write_chat_editor_text", side_effect=write),
+                    patch.object(be, "_invoke_chat_submit", side_effect=submit) as send_action,
+                ):
+                    result = adapter.send_chat_reply_segments(["重试回复"])
+                    if change_identity:
+                        self.assertFalse(result["ok"])
+                        self.assertEqual(result["reason"], "conversation_changed_before_send")
+                        self.assertEqual(len(writes), 1)
+                        send_action.assert_not_called()
+                        self.assertGreaterEqual(len(reads), 2)
+                    else:
+                        self.assertTrue(result["ok"])
+                        self.assertEqual(writes, ["重试回复", "重试回复"])
+                        self.assertGreaterEqual(len(reads), 3)
+                        send_action.assert_called_once()
+
+    def test_receipt_requires_exact_new_text_and_marks_pending_verification(self):
+        for surname, receipt_text, expected in (
+            ("Fixture Person", "精确回复", None),
+            ("Other Person", "精确回复", "conversation_changed_during_send"),
+            ("Fixture Person", "前缀精确回复后缀", "send_receipt_unconfirmed"),
+        ):
+            with self.subTest(expected=expected, receipt_text=receipt_text):
+                clock = _FakeClock()
+                adapter = be.BossElectronAdapter(
+                    backend=SimpleNamespace(), sleep_fn=clock.sleep, monotonic_fn=clock.monotonic,
+                )
+                editor = _MockUiaNode(be.CT_GROUP)
+                send = _MockUiaNode(be.CT_GROUP)
+                messages = []
+                state = {"draft": "", "reads": 0}
+
+                def read_dialog():
+                    state["reads"] += 1
+                    current_name = surname if state["reads"] >= 3 else "Fixture Person"
+                    return {
+                        "ok": True, "candidate_name": current_name, "job_title": "Fixture Job",
+                        "conversation_id": "conv-fixture", "editor_element": editor, "send_button": send,
+                        "draft": state["draft"], "messages": list(messages),
+                    }
+
+                def write(_editor, text):
+                    state["draft"] = text
+                    return True
+
+                def submit(_element):
+                    state["draft"] = ""
+                    messages.append({"role": "recruiter", "text": receipt_text})
+
+                with (
+                    patch.object(adapter, "detect_boss_app_error_window", return_value=None),
+                    patch.object(adapter, "detect_state", return_value={"state": "workbench_ready"}),
+                    patch.object(adapter, "read_current_chat_dialog", side_effect=read_dialog),
+                    patch.object(adapter, "_write_chat_editor_text", side_effect=write),
+                    patch.object(be, "_invoke_chat_submit", side_effect=submit),
+                ):
+                    result = adapter.send_chat_reply_segments(["精确回复"])
+                    if expected is None:
+                        self.assertTrue(result["ok"])
+                        self.assertEqual(result["sent_texts"], ["精确回复"])
+                    else:
+                        self.assertFalse(result["ok"])
+                        self.assertEqual(result["reason"], expected)
+                        self.assertTrue(result["pending_verification"])
+                        self.assertTrue(result["submit_unconfirmed"])
 
     def test_right_header_matches_text_by_position_not_uia_walk_order(self):
         def item(control_type, name, x, y, width=80, height=25):
@@ -421,7 +534,8 @@ class _DialogAdapter(be.BossElectronAdapter):
         raise AssertionError("UIA action must not be used to open a chat row")
 
     def read_current_chat_dialog(self, **_kwargs):
-        return self.dialogs[min(len(self.clicks) - 1, len(self.dialogs) - 1)]
+        self.reads = getattr(self, "reads", 0) + 1
+        return self.dialogs[min(self.reads - 1, len(self.dialogs) - 1)]
 
 
 class DialogMouseClickTests(unittest.TestCase):
@@ -438,18 +552,18 @@ class DialogMouseClickTests(unittest.TestCase):
         clock = _FakeClock()
         return _DialogAdapter(sleep_fn=clock.sleep, monotonic_fn=clock.monotonic, **kwargs)
 
-    def test_old_header_retries_using_fresh_leaf_group_coordinates(self):
+    def test_late_header_is_verified_without_clicking_twice(self):
         adapter = self.adapter(dialogs=[self.dialog("候选人乙"), self.dialog()])
         self.assertTrue(adapter.open_chat_conversation(adapter.target, timeout_s=0.4)["ok"])
-        self.assertEqual(adapter.clicks, [(1, -240, 107), (1, -240, 157)])
+        self.assertEqual(adapter.clicks, [(1, -240, 107)])
 
-    def test_stale_header_is_blocked_after_one_retry(self):
+    def test_stale_header_is_blocked_without_repeating_click(self):
         adapter = self.adapter(dialogs=[self.dialog("测试姓名")])
         result = adapter.open_chat_conversation(adapter.target, timeout_s=0.4)
         self.assertFalse(result["ok"])
         self.assertEqual(result["detail_reason"], "conversation_candidate_mismatch")
         self.assertEqual(result["chat_diagnostics"]["header_name_masked"], "测***")
-        self.assertEqual(result["chat_diagnostics"]["click_points"], [(-240, 107), (-240, 157)])
+        self.assertEqual(result["chat_diagnostics"]["click_points"], [(-240, 107)])
         self.assertNotIn("测试姓名", repr(result))
 
     def test_missing_header_job_is_not_filled_from_stale_target(self):
@@ -483,28 +597,104 @@ class DialogMouseClickTests(unittest.TestCase):
         self.assertEqual(result["reason"], "cancelled:manual_pause")
         self.assertEqual(len(adapter.clicks), 1)
 
+    def test_focus_deferral_reacquires_row_and_dispatches_only_once(self):
+        adapter = self.adapter(dialogs=[self.dialog()])
+        adapter.backend.click_screen_point = Mock(side_effect=[
+            be.BossElectronError("foreground_input_deferred"), True,
+        ])
+        result = adapter.open_chat_conversation(adapter.target)
+        self.assertTrue(result["ok"])
+        self.assertEqual(adapter.scans, 2)
+        self.assertEqual(adapter.backend.click_screen_point.call_args.args, (1, -240, 157))
+
+    def test_background_row_action_precedes_foreground_fallback(self):
+        adapter = self.adapter(dialogs=[self.dialog()])
+        with patch.object(adapter, "dispatch_action_once") as native:
+            self.assertTrue(adapter.open_chat_conversation(adapter.target)["ok"])
+            native.assert_called_once()
+        self.assertEqual(adapter.clicks, [])
+
 
 class Win32MouseTests(unittest.TestCase):
-    def test_click_uses_screen_coordinates_and_blocks_other_windows(self):
-        def cursor_position(point):
-            point._obj.x, point._obj.y = -240, 107
+    def test_click_uses_secondary_screen_coordinates_without_moving_cursor(self):
+        def to_client(_hwnd, point):
+            self.assertEqual((point._obj.x, point._obj.y), (-240, 107))
+            point._obj.x, point._obj.y = 40, 107
             return True
 
         user32 = SimpleNamespace(
             IsWindowEnabled=Mock(return_value=True), WindowFromPoint=Mock(return_value=3),
-            GetAncestor=Mock(return_value=1), SetCursorPos=Mock(return_value=True),
-            GetCursorPos=Mock(side_effect=cursor_position), mouse_event=Mock(),
+            GetAncestor=Mock(return_value=1), ScreenToClient=Mock(side_effect=to_client),
+            PostMessageW=Mock(return_value=True), SetCursorPos=Mock(), mouse_event=Mock(),
         )
         backend = be.Win32BossBackend()
         with patch.object(be.os, "name", "nt"), patch.object(be.ctypes, "WinDLL", return_value=user32, create=True), \
-                patch.object(backend, "_enable_dpi"):
+                patch.object(backend, "_enable_dpi"), patch.object(backend, "list_render_child_hwnds", return_value=[3]), \
+                patch.object(backend, "_foreground_input_ready", return_value=True) as ready:
             self.assertTrue(backend.click_screen_point(1, -240, 107))
-            user32.SetCursorPos.assert_called_once_with(-240, 107)
-            self.assertEqual([call.args[0] for call in user32.mouse_event.call_args_list], [2, 4])
-            user32.mouse_event.reset_mock()
+            user32.SetCursorPos.assert_not_called()
+            user32.mouse_event.assert_not_called()
+            self.assertEqual([call.args[1] for call in user32.PostMessageW.call_args_list], [0x0201, 0x0202])
+            user32.PostMessageW.reset_mock()
+            ready.side_effect = [True, False]
+            with self.assertRaisesRegex(be.BossElectronError, "foreground_input_deferred"):
+                backend.click_screen_point(1, -240, 107)
+            ready.side_effect = None
+            ready.return_value = True
             user32.GetAncestor.return_value = 4
             self.assertFalse(backend.click_screen_point(1, -240, 107))
-            user32.mouse_event.assert_not_called()
+            user32.PostMessageW.assert_not_called()
+
+    def test_focused_editor_write_defers_without_unique_renderer_or_lost_focus(self):
+        backend = be.Win32BossBackend()
+        adapter = be.BossElectronAdapter(backend=backend, sleep_fn=lambda _seconds: None)
+        adapter.bound_window = SimpleNamespace(hwnd=1)
+        editor = _MockUiaNode(be.CT_GROUP)
+        api = Mock()
+        api.GetAncestor.return_value = 1
+        api.PostMessageW.return_value = True
+        with (
+            patch.object(be.os, "name", "nt"),
+            patch.object(be.ctypes, "WinDLL", return_value=api, create=True),
+            patch.object(backend, "list_render_child_hwnds", return_value=[2]),
+            patch.object(backend, "_foreground_input_ready", return_value=True) as ready,
+        ):
+            self.assertTrue(adapter._write_chat_editor_text(editor, "测试"))
+            typed = [call.args[2] for call in api.PostMessageW.call_args_list if call.args[1] == 0x0102]
+            self.assertEqual(typed, list(map(ord, "测试")))
+            self.assertEqual(api.PostMessageW.call_count, 2)
+            api.PostMessageW.reset_mock()
+            ready.side_effect = [True, True, False]
+            self.assertFalse(adapter._write_chat_editor_text(editor, "测试"))
+            self.assertEqual(api.PostMessageW.call_count, 1)
+        with (
+            patch.object(be.os, "name", "nt"),
+            patch.object(be.ctypes, "WinDLL", return_value=api, create=True),
+            patch.object(backend, "list_render_child_hwnds", return_value=[2, 3]),
+            patch.object(backend, "_foreground_input_ready", return_value=True),
+        ):
+            with self.assertRaisesRegex(be.BossElectronError, "foreground_input_deferred"):
+                adapter._write_chat_editor_text(editor, "测试")
+
+    def test_escape_key_requires_single_renderer_and_foreground(self):
+        backend = be.Win32BossBackend()
+        api = Mock()
+        api.GetAncestor.return_value = 1
+        api.PostMessageW.return_value = True
+        with (
+            patch.object(be.os, "name", "nt"),
+            patch.object(be.ctypes, "WinDLL", return_value=api, create=True),
+            patch.object(backend, "list_render_child_hwnds", return_value=[3]),
+            patch.object(backend, "_foreground_input_ready", return_value=True),
+        ):
+            self.assertTrue(backend.send_escape_key_message(1))
+            self.assertEqual(
+                [call.args[1] for call in api.PostMessageW.call_args_list], [0x0100, 0x0101],
+            )
+            api.PostMessageW.reset_mock()
+            with patch.object(backend, "list_render_child_hwnds", return_value=[3, 4]):
+                self.assertFalse(backend.send_escape_key_message(1))
+            api.PostMessageW.assert_not_called()
 
 
 class GreetingReplyLockTests(unittest.TestCase):
