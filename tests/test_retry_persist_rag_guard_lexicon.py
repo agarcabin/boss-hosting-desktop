@@ -309,7 +309,11 @@ class RetryPersistRagGuardLexiconTests(unittest.TestCase):
                 client1.ingest_daily_performance(
                     stat_date="2026-12-10",
                     boss_account_label="示例账号A",
-                    records=[{"scope_type": "all_jobs", "greeted_by_me": 12}],
+                    records=[{
+                        "scope_type": "all_jobs", "greeted_by_me": 12, "viewed_by_me": 20,
+                        "viewed_me": 14, "candidate_new_greetings": 0, "chatted_by_me": 6,
+                        "resumes_received": 0, "exchanged_contact": 0, "interview_accepted": 0,
+                    }],
                 )["queued"]
             )
             self.assertTrue(
