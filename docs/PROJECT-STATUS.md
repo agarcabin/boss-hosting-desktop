@@ -2,9 +2,9 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **当前代码版本**：`v0.0.1-beta.15`（`beta` 测试版通道，`main` 正式版为 `v0.0.1`，纪元 `epoch: 2`）
+- **当前代码版本**：`v0.0.1-beta.16`（`beta` 测试版通道，`main` 正式版为 `v0.0.1`，纪元 `epoch: 2`）
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
-- **更新日期**：`2026-12-14`
+- **更新日期**：`2026-12-15`
 
 ---
 
@@ -19,7 +19,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.15）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.0.1-beta.16）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -63,9 +63,9 @@ boss-hosting-desktop/
 │       │   ├── greeting_quota_contract.test.ts # 按岗位每日额度字段挂载、IPC 契约与浏览器只读预览单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.15）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.15）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.15）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.16）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.1-beta.16）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.1.16）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -76,7 +76,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.0.1-beta.15、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.0.1-beta.16、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -112,7 +112,7 @@ boss-hosting-desktop/
 ## 二、截至 v0.0.1 已完成能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。Beta 应用与内核统一为 `0.0.1-beta.15`，Windows 清单为 `0.0.1.15`，设置页显示完整版本与通道。
+- **同通道版本同步**。Beta 应用与内核统一为 `0.0.1-beta.16`，Windows 清单为 `0.0.1.16`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.0.1-x64.exe`、`BossHostingDesktop-0.0.1-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -145,7 +145,8 @@ boss-hosting-desktop/
 - **人机验证零绕过冻结告警**：检测到安全验证/验证码时立即冻结，提供一键召回主屏与人工完成后复查恢复机制。
 - **BOSS 自身错误弹窗环境异常冻结**：只读扫描 BOSS 进程窗口（`#32770` / 标题 `Error` / 文本含 `A JavaScript error occurred`、`Uncaught Exception`），命中即按 critical 冻结全部自动化、Windows 通知 + 侧边栏红色横幅，日志记录脱敏后的窗口标题/文本摘要，不再无限重试 `conversation_switch`；人工关闭弹窗或重启 BOSS 后可点「已处理，继续托管」经现有 anomaly acknowledge/复查恢复链路继续。
 - **会话切换加固与幂等唤醒**：点击会话行后必须命中目标 header 姓名；header 岗位标题缺失/`header_label` 截断时用行身份 + 已知标题交叉校验，仅在同名行岗位唯一且已知标题确认时放行，否则保持拦截并记录 `same_name_job_title_count` 等诊断。`system.wake_boss` 检测到已存在 `boss-zhipin.exe` 主进程时只恢复/置前现有窗口，不再启动第二个实例。
-- **电子简历结构化上报**：招呼循环以 UIA、卡片、WinRT OCR、同事沟通结果和规则分数生成 `resume_profile_json`。候选人决策与 OCR 文本通过 `POST /api/v1/telemetry/candidates/batch` 一起提交。列表阶段结束或画面不可用时使用已有字段，缺失文本与经历保留空值。
+- **电子简历结构化上报**：招呼循环以已确认的 UIA、卡片、WinRT OCR、同事沟通结果和规则分数生成 `resume_profile_json`。候选人决策与有效 OCR 文本沿用 `POST /api/v1/telemetry/candidates/batch`。D11/D12 将截图用于本地 OCR，身份无法确认的采集转本地复核。缺失文本与经历保留空值。
+- **D10 后台操作与输入保护**。主屏和已切换的副屏均优先使用 UIA 定位与原生控件动作。Windows 桌面共享焦点。会话行坐标和编辑器字符回退须确认 BOSS 已在前台、焦点目标明确、无可见输入法候选窗及近期用户输入。状态不明时暂缓，恢复前重读会话、草稿及风控。
 
 - **昨日业绩采集（D01/D02 本地修复）**。桌面端复读左上日期控件和概览内容，确认刷新后才读取八项指标。按北京时间固定采集日期，跨午夜或校验失败时重新采集。支持扩展协议的平台可接收部分观测与失败状态。旧平台只接收八项均已确认的记录。
 
@@ -163,8 +164,9 @@ boss-hosting-desktop/
 4. **Beta.7 本机只读复验**：本轮以合成 UIA 树、会话、时间边界和暂停竞争回归为验收证据。实机待核对 BOSS 当前版本是否暴露岗位 ID、历史展开控件和频控提示容器。云端支持发布 ID 前，同名岗位映射需人工核对。
 5. **结构化简历联调**：部署支持 `resume_profile_json` 与复核图片 TTL 的云端版本后，联调候选人详情展示、关键词高亮和附件自动过期。实际免传图比例按真实 OCR 置信度与复核比例统计。
 6. **Item 63 实机复现**。记录桌面端版本、复现时间、触发方式（自动轮询或强制当前会话）及 BOSS 版本。复现后立即从「设置 → 导出日志」取得运行日志，保留出错前后同一 `trace_id` 的全部 `reply_job_diagnostic` 行。重点保留 `stage`、`ok`、`reason`、`title_state`、`parser`、`source`、`match_count`、`candidates` 和请求与快照的岗位字段存在标记。若 `job_handoff` 显示 `mapping_attempted=false`，岗位标题在进入映射之前已缺失。反馈时仅分享诊断行和版本信息。
+7. **Items 93/94 实机验收**：本地合成回归与隐私门禁已通过，实机原生文本可用性、字段来源/覆盖率、滚动身份对照、主副屏焦点与输入法暂停恢复仍待主人在有 BOSS 登录态的空闲环境按 [D11/D12 报告](RESUME-ACQUISITION-D11-D12.md) 的只读步骤核对；不要保存候选人正文或窗口截图。
 
-7. **D01/D02 端云联调**。用实际 BOSS 客户端只读复核日期控件、概览加载信号、账号控件和岗位选项是否暴露原生 ID。只有 UIA 明确暴露的 ID 才发送。平台在没有 ID 时沿用显示标签键，同名或改名的旧行仍需核对。上线前验证部署入口可读 OpenAPI，特别是反向代理下的路径。PostgreSQL 实库验证待提供隔离实例。
+8. **D01/D02 端云联调**。用实际 BOSS 客户端只读复核日期控件、概览加载信号、账号控件和岗位选项是否暴露原生 ID。只有 UIA 明确暴露的 ID 才发送。平台在没有 ID 时沿用显示标签键，同名或改名的旧行仍需核对。上线前验证部署入口可读 OpenAPI，特别是反向代理下的路径。PostgreSQL 实库验证待提供隔离实例。
    - 实际接口为 POST /api/v1/performance/daily/ingest。顶层发送 stat_date、captured_stat_date、boss_account_label 和可用的 boss_account_id。每范围发送 collection_status（success、partial、failed）、metric_status 和可用的 boss_job_id。计数使用原有平铺字段，未观测值省略。实采日期未核实的失败报告使用 null 且不带计数。读取 results 逐范围接收回执。
    - 脱敏例（节选两个指标）。
 
@@ -185,11 +187,41 @@ boss-hosting-desktop/
      }
      ~~~
 
-8. **D05/D18 后续联调**。D16 继续负责识别可归因的 BOSS 频控和总额提示，额度层没有可用的 BOSS 总剩余数字接口。D19/21 接入时保留发送前岗位和额度复核、持久预留及未知回执冻结。D20 继续以观测统计为准，额度取自招呼回执。人工核销会更新额度账本，D20 如需纳入该事件须接入对应数据源。当前计划取启动时已配置的可用岗位及映射，新增轮转岗位或改绑词库后需重新启动。线上同名发布仅支持推荐页能安全辨认的绑定。
+9. **D05/D18 后续联调**。D16 继续负责识别可归因的 BOSS 频控和总额提示，额度层没有可用的 BOSS 总剩余数字接口。D19/21 接入时保留发送前岗位和额度复核、持久预留及未知回执冻结。D20 继续以观测统计为准，额度取自招呼回执。人工核销会更新额度账本，D20 如需纳入该事件须接入对应数据源。当前计划取启动时已配置的可用岗位及映射，新增轮转岗位或改绑词库后需重新启动。线上同名发布仅支持推荐页能安全辨认的绑定。
 
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.1-beta.16` — `2026-12-15`（合并 PR #10、PR #11 并发布 Windows Beta 预发布版）
+
+- **合并 PR #10（D05/D18 每岗独立招呼额度）**：提交 `da3d764`，合并提交 `0e72997`。按账号与岗位持久保存每日总目标与成功回执，发送前预留、确认回执才扣减，未知回执跨岗位、跨重启冻结并等待人工核对。
+- **合并 PR #11（Items 93/94 电子简历非截图读取与身份校验、后台优先与输入焦点保护）**：提交 `c1493ff`。合并前解决与 `beta` 的冲突并保持两侧语义：`engine/electron_greeting_loop.py` 将招呼回执的候选人身份复核与额度预留/核销流程合并，`docs/PROJECT-STATUS.md` 合并两侧开发记录；冲突解决合并提交 `c723118`，PR 合并提交 `0a1bbbd`。
+- **版本与发布**：全端统一升至 `0.0.1-beta.16`（`app.manifest: 0.0.1.16`，`channel: "beta"`，`epoch: 2`），推送标签 `v0.0.1-beta.16` 触发 Windows CI/Release 产出 NSIS 安装包、便携 ZIP、`.sha256` 与 `release-manifest.json`，GitHub Release 标记为 Pre-release；`main` 零改动。
+
+### D10 共享适配器本地加固（2026-12-14，基于 beta.15）
+
+| 动作 | 当前能力 |
+| --- | --- |
+| 切岗 | 沿用推荐页的原生下拉触发、岗位定位和切换后读回。 |
+| 看简历 | 沿用定向 MSAA 默认动作和 UIA Invoke。打开后等待同一新浮层连续两次稳定，并核验身份。 |
+| 翻页 | 简历内「下一位」在派发前重新确认身份。派发结果不明时只等新浮层。简历正文和推荐列表分别沿用 ScrollPattern、ScrollItemPattern。 |
+| 会话切换 | 重新定位唯一会话行，优先尝试原生动作。没有可用 Pattern 时，仅在 BOSS 已前台、焦点目标明确、无输入法候选窗且近期无用户输入时，对唯一渲染子窗口投递定向点击。输入焦点未就绪时先重新定位再尝试，实际点击只投递一次；已投递后仅观察姓名、岗位和会话身份。 |
+| 输入 | 编辑框优先使用 ValuePattern（只读时跳过）或 Legacy SetValue。Chromium Group 的字符回退只面向已聚焦的同一编辑器和唯一已绑定渲染子窗口，逐字符复核焦点。提交前从新的对话快照读取完全一致的草稿。 |
+| 发送 | 回复以清空草稿及同一会话新增的精确文本消息为回执。原生发送报错后进入回执观察；会话切换、中止门禁或回执异常标记待核对并防重。招呼保留当前简历身份和按钮状态回执。 |
+| 交换 | 当前路径只识别交换提示、历史记录和业绩指标。没有新增主动交换执行路径。 |
+| 日期切换 | UIA 选择后从日期按钮核验目标日期；目标未确认时返回空记录。 |
+
+副屏沿用显式切换入口。屏幕位置只影响可见性，前台回退仍使用同一输入门禁。回退无需移动全局鼠标、切换前台窗口或改写剪贴板。编排继续遵守人工暂停、异常冻结和招呼/回复共用锁；输入法候选窗持续可见超过焦点等待上限时暂停运行，清除后经人工恢复并重新通过安全门禁。
+
+验证限定在合成控件树与模拟 Windows API（指定 5 个测试模块 85 项通过，全量 529 项通过、1 项跳过；详见 D11/D12 报告）。实机中文输入法、跨屏焦点、Chromium Group 输入和原生动作的窗口激活行为仍待核验。2026-12-15 只读枚举进程与可见顶层窗口未发现运行中的 BOSS，未执行任何点击或写入；托管与回复空闲状态仍未确认，实机样本为 0。
+
+### D11/D12 本地实现（2026-12-15，基于 beta.15）
+
+- 简历优先读取授权 `/web/frame/c-resume` 文档内的 UIA TextPattern / UIA Name / LegacyIAccessible Name/Value。保留窗口 OCR 兜底，校验候选人身份、首尾锚点、滚动从 0% 到 100% 与相邻至少两行重叠。超时旧浮层、黑帧、身份改变、OCR 空文本或异常时停止采集并转复核/暂停；黑帧沿用异常冻结。
+- 有效内容判定要求姓名、至少两类正文信息且无空声明章节；字段只记录有值键和读取来源。确认身份后的原生文本或 OCR 文本统一写入候选人平台记录；未确认身份时丢弃正文、字段与规则结果，不调用评分也不写平台。
+- 本地按尝试和重试组统计可读状态、有效字段来源和错误阶段（`resume_attempts`）。10 份预检与 36 份合成矩阵通过（完整 12/36、部分 6/36、失败 12/36、未知 6/36），实机简历样本为 0。详见 [D11/D12 采集与复核](RESUME-ACQUISITION-D11-D12.md) 的实机验收步骤。
+- 与 D19/D21 做本地组合回归。灰色已查看卡片前置跳过，限次重试逐次记账，身份不一致转复核。此前 CUA 实机只定位到 BOSS 外层窗格，托管状态无法确认，未进入候选人详情；本轮只读复查未发现 BOSS 进程或窗口。
 
 ### 2026-12-14 · D01/D02 平台协议对接（本地）
 

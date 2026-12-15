@@ -27,6 +27,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -248,7 +249,7 @@ class _MockBossHarness:
                     greeted=cand.card_greeted,
                     is_offscreen=False,
                     bounds={"x": 10, "y": 10 + idx * 60, "width": 100, "height": 50},
-                    texts=list(cand.card_texts),
+                    texts=["样例甲", *cand.card_texts, f"合成工厂{cand.label}"],
                     scroll_item_supported=True,
                 )
             )
@@ -303,6 +304,9 @@ class _MockBossHarness:
             close_button=close_btn,
             coworker_tab=coworker_tab,
             coworker_tab_name="同事沟通进度" if coworker_tab else "",
+            candidate_name="样例甲",
+            body_anchors=[f"合成工厂{cand.label}"],
+            resume_anchor_id=f"fixture:{cand.label}",
             coworker_texts=list(cand.coworker_texts),
             sidebar_texts=list(cand.coworker_texts),
         )
@@ -383,7 +387,10 @@ class _MockBossHarness:
 
     def ocr_fn(self, _bgra: bytes, _w: int, _h: int) -> dict[str, Any]:
         assert self.active_candidate is not None
-        return {"ok": True, "text": self.active_candidate.ocr_text}
+        text = self.active_candidate.ocr_text
+        if text:
+            text = f"样例甲\n个人优势\n{text}\n工作经历\n公司: 合成工厂{self.active_candidate.label}\n牛人分析器"
+        return {"ok": True, "text": text}
 
 
 class _FakeConfigProvider:
@@ -462,6 +469,133 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         )
         loop_ref["loop"] = loop
         return loop
+
+    def test_native_text_read_skips_ocr_and_reports_verified_resume_text(self):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        candidate = _CandidateFixture("uianative", ["电子测试 3年"], "电子测试与产线检验经验。")
+        harness = _MockBossHarness([candidate])
+        uia_text = "\n".join((
+            "样例甲", "个人优势", candidate.ocr_text,
+            "工作经历", f"公司: 合成工厂{candidate.label}", "牛人分析器",
+        ))
+        harness.read_resume_accessibility = Mock(return_value=[("uia_text", uia_text, True)])
+        harness.ocr_fn = Mock(wraps=harness.ocr_fn)
+        loop = self._build_loop(profile, harness, dry_run=True)
+        reporter = Mock()
+        loop._platform_reporter = reporter
+        summary = loop.run()
+        self.assertEqual((summary.dry_run_eligible, harness.open_clicks), (1, 1))
+        harness.ocr_fn.assert_not_called()
+        reporter.report_candidate.assert_called_once()
+        record = reporter.report_candidate.call_args.args[0]
+        self.assertIn("电子测试与产线检验经验", record["ocr_text"])
+        self.assertIn(f"合成工厂{candidate.label}", record["ocr_text"])
+        self.assertNotIn("capture_frame", reporter.report_candidate.call_args.kwargs)
+
+    def test_focus_timeout_pauses_before_any_action_and_normal_focus_recovers(self):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        blocked_harness = _MockBossHarness([
+            _CandidateFixture("blocked", ["电子测试 3年"], "电子测试与产线检验经验。"),
+        ])
+        blocked = self._build_loop(profile, blocked_harness, composition_visible_fn=lambda: True)
+        blocked.config.focus_timeout_seconds = 0.3
+        paused = blocked.run()
+        self.assertEqual((paused.state, paused.stop_reason), ("paused", "focus_guard_timeout"))
+        self.assertEqual((blocked_harness.open_clicks, blocked_harness.greet_clicks), (0, 0))
+
+        clear_harness = _MockBossHarness([
+            _CandidateFixture("clear", ["电子测试 3年"], "电子测试与产线检验经验。"),
+        ])
+        clear = self._build_loop(profile, clear_harness, dry_run=True)
+        resumed = clear.run()
+        self.assertEqual(resumed.dry_run_eligible, 1)
+        self.assertEqual(clear_harness.open_clicks, 1)
+
+    def test_viewed_card_is_skipped_before_dispatch_and_acquisition(self):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        harness = _MockBossHarness([
+            _CandidateFixture("viewed", ["电子测试 3年"], "电子测试与产线检验经验。"),
+        ])
+        card = harness._cards[0]
+        fingerprint = egl.candidate_fingerprint(card)
+        card.already_viewed = True
+        card.texts.append("已查看")
+        self.assertEqual(egl.candidate_fingerprint(card), fingerprint)
+        loop = self._build_loop(profile, harness, dry_run=True)
+        loop._capture_and_ocr_resume = Mock()
+        result = loop.run()
+        self.assertEqual((result.viewed, result.electronic_opened, harness.open_clicks), (0, 0, 0))
+        loop._capture_and_ocr_resume.assert_not_called()
+        with contextlib.closing(ledger.connect(self.db_path)) as db:
+            self.assertEqual(sum(egl.resume_acquisition.attempt_counts(db).values()), 0)
+
+    def test_open_retry_keeps_distinct_attempts_in_one_group(self):
+        self._assert_open_retry_identity(change_identity=False)
+
+    def test_open_retry_changed_identity_stops_before_read_or_score(self):
+        self._assert_open_retry_identity(change_identity=True)
+
+    def test_open_failure_stops_after_two_dispatches_and_records_both(self):
+        self._assert_open_retry_identity(change_identity=False, fail_twice=True)
+
+    def test_card_that_turns_viewed_before_retry_has_no_second_attempt(self):
+        self._assert_open_retry_identity(change_identity=False, viewed_after_failure=True)
+
+    def _assert_open_retry_identity(
+        self, *, change_identity: bool, fail_twice: bool = False, viewed_after_failure: bool = False
+    ):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        candidate = _CandidateFixture("retry", ["电子测试 3年"], "电子测试与产线检验经验。")
+        harness = _MockBossHarness([candidate])
+        actions = []
+
+        def dispatch_once(target):
+            actions.append(target)
+            if len(actions) == 1 or fail_twice:
+                if viewed_after_failure:
+                    harness._cards[0].already_viewed = True
+                    harness._cards[0].texts.append("已查看")
+                raise be.BossElectronError("uia3_action_dispatch_failed:legacy")
+            result = harness.dispatch_action(target)
+            if change_identity:
+                harness.active_overlay.body_anchors = ["合成换人工厂"]
+            return result
+
+        harness.dispatch_action_once = dispatch_once
+        loop = self._build_loop(profile, harness, dry_run=True)
+        loop.config.open_overlay_timeout_s = 0.25
+        loop._capture_and_ocr_resume = Mock(wraps=loop._capture_and_ocr_resume)
+        loop._score_and_ai_review = Mock(wraps=loop._score_and_ai_review)
+        loop._report_candidate_to_platform = Mock()
+        result = loop.run()
+        self.assertEqual(len(actions), 1 if viewed_after_failure else 2)
+        self.assertEqual(harness.greet_clicks, 0)
+        with contextlib.closing(ledger.connect(self.db_path)) as db:
+            attempts = list(db.execute(
+                "SELECT attempt_id, retry_group_id, status, error_stage FROM resume_attempts ORDER BY rowid"
+            ))
+        self.assertEqual(len(attempts), len(actions))
+        self.assertEqual(tuple(attempts[0])[2:], ("failed", "open"))
+        if viewed_after_failure:
+            self.assertEqual((result.viewed, result.review, result.electronic_opened), (0, 0, 0))
+            loop._capture_and_ocr_resume.assert_not_called()
+            return
+        self.assertNotEqual(attempts[0][0], attempts[1][0])
+        self.assertEqual(attempts[0][1], attempts[1][1])
+        if fail_twice:
+            self.assertEqual(tuple(attempts[1])[2:], ("failed", "open"))
+            self.assertEqual(result.review, 1)
+            loop._capture_and_ocr_resume.assert_not_called()
+        elif change_identity:
+            self.assertEqual(tuple(attempts[1])[2:], ("unknown", "identity"))
+            self.assertEqual((result.review, result.dry_run_eligible), (1, 0))
+            loop._capture_and_ocr_resume.assert_not_called()
+            loop._score_and_ai_review.assert_not_called()
+            loop._report_candidate_to_platform.assert_not_called()
+        else:
+            self.assertEqual(tuple(attempts[1])[2:], ("complete", None))
+            self.assertEqual(result.dry_run_eligible, 1)
+            loop._capture_and_ocr_resume.assert_called_once()
 
     def test_list_prefilter_veto_and_already_greeted_skips_without_opening_resume(self):
         profile = _write_job_md(self.tmp_dir)
@@ -1034,7 +1168,7 @@ class ElectronGreetingLoopTests(unittest.TestCase):
                 greeted=False,
                 is_offscreen=False,
                 bounds={"x": 110, "y": 102, "width": 466, "height": 181},
-                texts=["电子测试 4年"],
+                texts=["样例甲", "电子测试 4年", f"合成工厂{cand.label}"],
                 scroll_item_supported=True,
                 open_target=None,  # Force runtime resolution via resolve_card_open_target
             )

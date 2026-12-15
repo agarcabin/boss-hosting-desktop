@@ -834,13 +834,13 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                             row_index=0, card_index=0, element=f"cardA_gen{gen}", action_button=self._btn_a,
                             action_name=self._btn_a.CurrentName, greeted=(self._btn_a.CurrentName != "打招呼"),
                             is_offscreen=False, bounds={"x": 100, "y": 150, "width": 800, "height": 120},
-                            texts=["候选人A", "28岁", "装配经验"], open_target=f"openA_gen{gen}",
+                            texts=["样例甲", "28岁", "装配经验", "合成甲工厂"], open_target=f"openA_gen{gen}",
                         ),
                         be.RecommendCard(
                             row_index=1, card_index=1, element=f"cardB_gen{gen}", action_button=self._btn_b,
                             action_name=self._btn_b.CurrentName, greeted=(self._btn_b.CurrentName != "打招呼"),
                             is_offscreen=False, bounds={"x": 100, "y": 300, "width": 800, "height": 120},
-                            texts=["候选人B", "30岁", "装配经验"], open_target=f"openB_gen{gen}",
+                            texts=["样例乙", "30岁", "装配经验", "合成乙工厂"], open_target=f"openB_gen{gen}",
                         ),
                     ]
 
@@ -855,7 +855,8 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                             dialog_bounds={"x": 100, "y": 60, "width": 1100, "height": 800},
                             resume_canvas_bounds={"x": 120, "y": 100, "width": 760, "height": 700},
                             greeting_button=self._btn_a, greeting_button_name="打招呼", greeted=False,
-                            close_button="close", candidate_name="候选人A", profile_facts=["28岁"],
+                            close_button="close", candidate_name="样例甲", profile_facts=["28岁"],
+                            body_anchors=["合成甲工厂"], resume_anchor_id="fixture:gen-a",
                         )
                     elif isinstance(target, str) and target.startswith("openB_gen"):
                         self.open_overlay = be.ResumeOverlay(
@@ -863,7 +864,8 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                             dialog_bounds={"x": 100, "y": 60, "width": 1100, "height": 800},
                             resume_canvas_bounds={"x": 120, "y": 100, "width": 760, "height": 700},
                             greeting_button=self._btn_b, greeting_button_name="打招呼", greeted=False,
-                            close_button="close", candidate_name="候选人B", profile_facts=["30岁"],
+                            close_button="close", candidate_name="样例乙", profile_facts=["30岁"],
+                            body_anchors=["合成乙工厂"], resume_anchor_id="fixture:gen-b",
                         )
                     elif target == "close":
                         self.open_overlay = None
@@ -929,7 +931,10 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                 boss_adapter=boss,
                 anomaly_monitor=monitor,
                 config_provider=provider,
-                ocr_fn=lambda _b, _w, _h: {"ok": True, "text": "3年装配经验"},
+                ocr_fn=lambda _b, _w, _h: {
+                    "ok": True,
+                    "text": f"{boss.open_overlay.candidate_name}\n个人优势\n3年装配经验\n工作经历\n公司: {boss.open_overlay.body_anchors[0]}\n牛人分析器",
+                },
                 auto_reply_handler=lambda trig, cancel_check_fn=None: reply_ctrl.process_unread_round(
                     trigger=trig, cancel_check_fn=cancel_check_fn
                 ),
@@ -1008,6 +1013,7 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                         greeting_button=self._b0, greeting_button_name="打招呼", greeted=False,
                         close_button="close", next_button=None,
                         candidate_name="张先生", header_texts=["张先生", "叉车司机"],
+                        body_anchors=["合成一号工厂"], resume_anchor_id="fixture:force-a",
                     )
 
                 def current_display_info(self):
@@ -1039,19 +1045,19 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                             row_index=0, card_index=0, element="c0", action_button=self._b0,
                             action_name=self._b0.CurrentName, greeted=(self._b0.CurrentName != "打招呼"),
                             is_offscreen=False, bounds={"x": 100, "y": 150, "width": 800, "height": 120},
-                            texts=["张先生", "叉车经验"], open_target="open0",
+                            texts=["张先生", "叉车经验", "合成一号工厂"], open_target="open0",
                         ),
                         be.RecommendCard(
                             row_index=1, card_index=1, element="c1", action_button=self._b1,
                             action_name=self._b1.CurrentName, greeted=(self._b1.CurrentName != "打招呼"),
                             is_offscreen=False, bounds={"x": 100, "y": 300, "width": 800, "height": 120},
-                            texts=["李女士", "叉车经验", "前主管张先生推荐"], open_target="open1",
+                            texts=["李女士", "叉车经验", "前主管张先生推荐", "合成二号工厂"], open_target="open1",
                         ),
                         be.RecommendCard(
                             row_index=2, card_index=2, element="c2", action_button=self._b2,
                             action_name=self._b2.CurrentName, greeted=(self._b2.CurrentName != "打招呼"),
                             is_offscreen=False, bounds={"x": 100, "y": 450, "width": 800, "height": 120},
-                            texts=["张先生", "重型叉车经验"], open_target="open2",
+                            texts=["张先生", "重型叉车经验", "合成三号工厂"], open_target="open2",
                         ),
                     ]
 
@@ -1065,6 +1071,7 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                             resume_canvas_bounds={"x": 120, "y": 100, "width": 760, "height": 700},
                             greeting_button=self._b1, greeting_button_name="打招呼", greeted=False,
                             close_button="close", candidate_name="李女士",
+                            body_anchors=["合成二号工厂"], resume_anchor_id="fixture:force-b",
                         )
                     elif target == "open2":
                         self.open_overlay = be.ResumeOverlay(
@@ -1073,6 +1080,7 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                             resume_canvas_bounds={"x": 120, "y": 100, "width": 760, "height": 700},
                             greeting_button=self._b2, greeting_button_name="打招呼", greeted=False,
                             close_button="close", candidate_name="张先生", profile_facts=["35岁"],
+                            body_anchors=["合成三号工厂"], resume_anchor_id="fixture:force-c",
                         )
                     elif target is self._b0:
                         self._b0.CurrentName = "继续沟通"
@@ -1139,7 +1147,10 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                 boss_adapter=boss,
                 anomaly_monitor=am.AnomalyMonitor(boss_adapter=boss, db_path=tmp_path / "cursor_ledger.sqlite3"),
                 config_provider=provider,
-                ocr_fn=lambda _b, _w, _h: {"ok": True, "text": "熟练叉车司机经验"},
+                ocr_fn=lambda _b, _w, _h: {
+                    "ok": True,
+                    "text": f"{boss.open_overlay.candidate_name}\n个人优势\n熟练叉车司机经验\n工作经历\n公司: {boss.open_overlay.body_anchors[0]}\n牛人分析器",
+                },
                 sleep_fn=lambda _s: None,
             )
             sum_cursor = loop.run()

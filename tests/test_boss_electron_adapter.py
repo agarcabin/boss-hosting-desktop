@@ -325,6 +325,22 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertEqual(res2["pattern_id"], be.PAT_INVOKE)
         self.assertEqual(called, ["invoke"])
 
+        class UncertainLegacyPat:
+            def DoDefaultAction(self):
+                called.append("legacy_uncertain")
+                raise RuntimeError("dispatch outcome unknown")
+
+        class UncertainLegacyElem(BothElem):
+            def GetCurrentPattern(self, pid):
+                if pid == be.PAT_LEGACY:
+                    return UncertainLegacyPat()
+                return super().GetCurrentPattern(pid)
+
+        called.clear()
+        with self.assertRaisesRegex(be.BossElectronError, "uia3_action_dispatch_failed:legacy"):
+            be.dispatch_uia3_action(UncertainLegacyElem(), retry_after_dispatch=False)
+        self.assertEqual(called, ["legacy_uncertain"])
+
     def test_screenshot_print_window_flag_and_blank_flat_frame_fail_closed(self):
         backend = _FakeBackend()
         backend.processes = [be.ProcessInfo(pid=300, exe="boss-zhipin.exe")]
@@ -559,6 +575,15 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertEqual((cards[1].row_index, cards[1].card_index, cards[1].greeted), (0, 1, True))
         self.assertEqual((cards[2].row_index, cards[2].card_index, cards[2].is_offscreen), (2, 0, True))
         self.assertTrue(cards[2].scroll_item_supported)
+
+        left_card.CurrentClassName = "candidate-card-wrap has-viewed"
+        right_card.raw_children.append(_MockUiaNode(be.CT_TEXT, name="已查看", is_offscreen=True))
+        refreshed = adapter.extract_recommend_cards(recommend_doc, walker=walker)
+        self.assertEqual([card.already_viewed for card in refreshed], [True, False, False])
+        left_card.CurrentClassName = "candidate-card-wrap"
+        right_card.raw_children.append(_MockUiaNode(be.CT_TEXT, name="已查看"))
+        refreshed = adapter.extract_recommend_cards(recommend_doc, walker=walker)
+        self.assertEqual([card.already_viewed for card in refreshed], [False, True, False])
 
         # Scroll offscreen card via Gate 0.5 default ScrollItemPattern (without ScrollPattern)
         scroll_res = adapter.scroll_into_view(cards[2].element)

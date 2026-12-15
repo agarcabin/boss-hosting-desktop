@@ -60,6 +60,7 @@ import ledger  # noqa: E402
 import llm_client  # noqa: E402
 import overall_review  # noqa: E402
 import powershell_host  # noqa: E402
+import resume_acquisition  # noqa: E402
 import resume_parser  # noqa: E402
 from resume_image import encode_bgra_to_png  # noqa: E402
 import run_admission  # noqa: E402
@@ -392,7 +393,8 @@ def run_windows_ocr_on_bgra(
 
 def candidate_fingerprint(card: be.RecommendCard) -> str:
     """Compute a deterministic, PII-free candidate ID from card text + layout."""
-    cleaned = [re.sub(r"\s+", " ", str(t or "")).strip() for t in card.texts if str(t or "").strip()]
+    cleaned = [re.sub(r"\s+", " ", str(t or "")).strip() for t in card.texts
+               if str(t or "").strip() and str(t).strip() != "已查看"]
     if cleaned:
         raw = "\x1f".join(cleaned)
     else:
@@ -424,61 +426,33 @@ def _extract_card_primary_name(card: be.RecommendCard) -> str:
     return ""
 
 
-def _build_overlay_cursor_anchor(
-    overlay: be.ResumeOverlay,
-    *,
-    pre_cards: list[be.RecommendCard] | None = None,
-) -> dict[str, Any]:
-    """Capture structured identity & optional exact pre-open card fingerprint for safe list cursor restore."""
-    cname = " ".join(str(getattr(overlay, "candidate_name", "") or "").split()).strip()
-    tokens, slots = overlay.stable_feature_tokens() if hasattr(overlay, "stable_feature_tokens") else ([], {})
-    anchor: dict[str, Any] = {
-        "name": cname,
-        "slots": slots,
-        "tokens": tokens,
-        "fingerprint": "",
-    }
-    if pre_cards and cname:
-        best_fp = ""
-        best_sc = 0
-        for c_it in pre_cards:
-            sc = _match_card_to_overlay_anchor(c_it, anchor)
-            if sc > best_sc:
-                best_sc = sc
-                best_fp = candidate_fingerprint(c_it)
-                if sc >= 100:
-                    break
-        if best_sc > 0 and len([c for c in pre_cards if _extract_card_primary_name(c) == cname]) == 1:
-            anchor["fingerprint"] = best_fp
-    return anchor
+def _confirmed_resume_identity(expected: be.ResumeOverlay, observed: be.ResumeOverlay | None) -> bool:
+    """Use the content signature only with a scoped anchor and distinguishing evidence."""
+    if observed is None or not expected.candidate_name or not expected.resume_anchor_id:
+        return False
+    if not any(_is_resume_identity_anchor(value) for value in expected.body_anchors + expected.header_texts):
+        return False
+    return expected.identity_signature() == observed.identity_signature() and (
+        expected.stable_feature_tokens() == observed.stable_feature_tokens()
+    )
 
 
-def _match_card_to_overlay_anchor(card: be.RecommendCard, anchor: dict[str, Any]) -> int:
-    """Score whether ``card`` represents the exact candidate in ``anchor`` (0 = mismatch)."""
-    fp = str(anchor.get("fingerprint") or "").strip()
-    if fp and candidate_fingerprint(card) == fp:
-        return 200
-    ov_name = str(anchor.get("name") or "").strip()
-    if not ov_name:
-        return 0
-    card_name = _extract_card_primary_name(card)
-    if card_name != ov_name:
-        return 0
-    ov_slots: dict[str, str] = dict(anchor.get("slots") or {})
-    card_slots = be._extract_demographic_slots(list(card.texts or ()))
-    for k in ("age", "edu", "exp"):
-        if k in ov_slots and k in card_slots and ov_slots[k] != card_slots[k]:
-            return 0
-    score = 60
-    for k in ("age", "edu", "exp"):
-        if k in ov_slots and k in card_slots and ov_slots[k] == card_slots[k]:
-            score += 20
-    joined_card = " ".join(str(t or "") for t in (card.texts or ()))
-    for tok in anchor.get("tokens") or ():
-        s_tok = str(tok or "").strip()
-        if s_tok and not s_tok.startswith(("age:", "edu:", "exp:")) and len(s_tok) >= 2 and s_tok in joined_card:
-            score += 15
-    return score
+def _is_resume_identity_anchor(value: str) -> bool:
+    return bool(be._BODY_ANCHOR_SPAN_RE.search(value) or (
+        len(value) >= 4 and any(word in value for word in be._BODY_ORG_KEYWORDS)
+    ))
+
+
+def _card_matches_resume(card: be.RecommendCard, overlay: be.ResumeOverlay) -> bool:
+    if not overlay.candidate_name or _extract_card_primary_name(card) != overlay.candidate_name:
+        return False
+    _, overlay_slots = overlay.stable_feature_tokens()
+    card_slots = be._extract_demographic_slots(card.texts)
+    if any(key in card_slots and card_slots[key] != value for key, value in overlay_slots.items()):
+        return False
+    card_lines = {line.strip() for line in card.texts}
+    return any(anchor in card_lines and _is_resume_identity_anchor(anchor)
+               for anchor in overlay.body_anchors + overlay.header_texts)
 
 
 _SPLIT_DATE_LINE_RE = re.compile(
@@ -768,7 +742,6 @@ class ElectronGreetingLoop:
             if platform_client is not None
             else getattr(platform_reporter, "client", None)
         )
-        self._last_capture_frame: tuple[bytes, int, int] | None = None
         self._composition_visible = composition_visible_fn or focus_guard.composition_visible
         self._foreground_window = foreground_window_fn or focus_guard.foreground_window
         self._sleep = sleep_fn
@@ -1308,7 +1281,6 @@ class ElectronGreetingLoop:
         """Politely wait while user is composing in IME / typing in another window without stealing focus."""
         if not focus_guard.ENABLED:
             return
-        bound_hwnd = self.boss.bound_window.hwnd if getattr(self.boss, "bound_window", None) else 0
         deadline = self._monotonic() + max(0.0, float(self.config.focus_timeout_seconds))
         waited = 0.0
         while True:
@@ -1319,14 +1291,10 @@ class ElectronGreetingLoop:
             ime_active = bool(self._composition_visible())
             if not ime_active:
                 return
-            fg = int(self._foreground_window() or 0)
-            if bound_hwnd and fg == bound_hwnd:
-                # Even if BOSS is foreground, yield while Chinese IME candidate window is visible
-                pass
             remaining = deadline - self._monotonic()
             if remaining <= 0:
                 self._emit_log("warning", "focus_guard_yield_timeout", waited_seconds=round(waited, 2))
-                return
+                raise _LoopHalt("focus_guard_timeout", state="paused")
             step = min(0.1, remaining)
             self._sleep(step)
             waited += step
@@ -1521,33 +1489,15 @@ class ElectronGreetingLoop:
         ai_reason: str,
         stage_timings: list[dict[str, Any]],
         ocr_text: str = "",
-        capture_frame: tuple[bytes, int, int] | None = None,
         overlay: be.ResumeOverlay | None = None,
         coworker_result: dict[str, Any] | None = None,
         captured_at: datetime | None = None,
-        capture_if_open: bool = False,
     ) -> None:
         if self._platform_reporter is None:
             return
         greet_status = final_status if final_status in ("sent", "skipped", "review", "unknown") else "skipped"
         detail = score_detail or {}
         report_at = self._clock()
-        pending_halt = None
-        if capture_if_open and overlay is not None and overlay.capture_bounds():
-            try:
-                self._pre_action_gate()
-                current = self.boss.extract_resume_overlay()
-                if current is not None and be.is_same_candidate_overlay(overlay, current):
-                    captured_at = self._clock()
-                    _, _, _, ocr_text = self._capture_and_ocr_resume(current, required=False)
-            except _LoopHalt as halt:
-                pending_halt = halt
-            except (OSError, ValueError, be.BossElectronError):
-                self._emit_log("warning", "resume_telemetry_capture_unavailable")
-            finally:
-                capture_frame = self._last_capture_frame
-                self._last_capture_frame = None
-
         hit_keywords = self._extract_keyword_names(detail.get("hits"))
         deduct_keywords = self._extract_keyword_names(detail.get("negative_hits"))
         rule_score = float(detail.get("score") or 0.0)
@@ -1585,11 +1535,9 @@ class ElectronGreetingLoop:
             "ocr_text": profile["ocr_text"],
         }
         try:
-            self._platform_reporter.report_candidate(record, capture_frame=capture_frame)
+            self._platform_reporter.report_candidate(record)
         except Exception:
             self._emit_log("warning", "resume_telemetry_enqueue_failed")
-        if pending_halt is not None:
-            raise pending_halt
 
     # ------------------------------------------------------------------ Overlay & Receipt Operations
 
@@ -1600,10 +1548,9 @@ class ElectronGreetingLoop:
         reject_overlay: be.ResumeOverlay | None = None,
     ) -> be.ResumeOverlay | None:
         deadline = self._monotonic() + max(0.2, float(self.config.open_overlay_timeout_s))
-        last_overlay: be.ResumeOverlay | None = None
-        last_fresh_overlay: be.ResumeOverlay | None = None
         last_fresh_sig: str = ""
-        transitioning = bool(reject_sig or reject_overlay is not None)
+        saw_previous = False
+        saw_fresh = False
         while True:
             self._pre_action_gate()
             self.boss.detect_state(ax_timeout_s=0.3)
@@ -1613,27 +1560,30 @@ class ElectronGreetingLoop:
                 or overlay.resume_doc_element is not None
                 or overlay.capture_bounds()
             ):
-                last_overlay = overlay
                 sig = overlay.identity_signature() if hasattr(overlay, "identity_signature") else ""
                 still_previous = bool(reject_sig and sig and sig == reject_sig) or (
                     reject_overlay is not None and be.is_same_candidate_overlay(reject_overlay, overlay)
                 )
-                content_ready = overlay.is_content_ready() if hasattr(overlay, "is_content_ready") else True
+                saw_previous |= still_previous
+                content_ready = overlay.is_content_ready()
                 if not still_previous and content_ready:
-                    is_live_uia_tree = hasattr(overlay.dialog_element, "CurrentControlType")
-                    if not transitioning or not is_live_uia_tree:
-                        return overlay
-                    # On live UIA transitions, confirm signature stabilizes across two consecutive polls
+                    saw_fresh = True
                     if sig and sig == last_fresh_sig:
                         return overlay
-                    last_fresh_overlay = overlay
                     last_fresh_sig = sig
+                else:
+                    last_fresh_sig = ""
+            else:
+                last_fresh_sig = ""
             remaining = deadline - self._monotonic()
             if remaining <= 0:
-                return last_fresh_overlay if last_fresh_overlay is not None else last_overlay
+                self._last_open_failure_reason = (
+                    "overlay_stuck_same_candidate" if saw_previous and not saw_fresh else "resume_overlay_open_timeout"
+                )
+                return None
             self._sleep(min(self.config.poll_interval_s, remaining))
 
-    def _open_resume_overlay(self, card: be.RecommendCard) -> be.ResumeOverlay | None:
+    def _open_resume_overlay(self, card: be.RecommendCard, *, retry: bool = False) -> be.ResumeOverlay | None:
         """Zero-focus click card open-target via LegacyIAccessible/Invoke and wait for resume overlay."""
         self._last_open_failure_reason = ""
         self._pre_action_gate()
@@ -1641,6 +1591,9 @@ class ElectronGreetingLoop:
         # Pre-open anti-stuck check: if previous candidate's modal overlay failed to close (e.g. mixed-DPI),
         # close it FIRST so clicking ``card`` never silently bounces off the backdrop onto a stale overlay!
         stale_overlay = self.boss.extract_resume_overlay()
+        if retry and stale_overlay is not None:
+            self._last_open_failure_reason = "resume_open_retry_overlay_present"
+            return None
         if stale_overlay is not None:
             _, disp_zh = self._current_display_info()
             self._emit_log("warning", f"[{disp_zh}] 打开下一张前检测到上一位简历浮层仍未关闭，正在强制关闭...")
@@ -1654,12 +1607,27 @@ class ElectronGreetingLoop:
             self._sleep(min(0.15, self.config.poll_interval_s))
             self._pre_action_gate()
 
+        dispatch_once = getattr(self.boss, "dispatch_action_once", None)
+        if retry or callable(dispatch_once):
+            self.boss.detect_state(ax_timeout_s=0.3)
+            expected = candidate_fingerprint(card)
+            matches = [current for current in self.boss.extract_recommend_cards()
+                       if candidate_fingerprint(current) == expected]
+            if len(matches) != 1:
+                self._last_open_failure_reason = "resume_card_reacquire_unverified"
+                return None
+            card = matches[0]
+            if card.already_viewed:
+                self._last_open_failure_reason = "already_viewed"
+                return None
+
         resolver = getattr(self.boss, "resolve_card_open_target", None)
         if callable(resolver):
             open_target = resolver(card)
         else:
             open_target = be.resolve_card_open_target(card)
         if open_target is None:
+            self._last_open_failure_reason = "resume_open_target_unavailable"
             return None
 
         # Hard safety guard: never click 打招呼 / 继续沟通 / 举报 / 不合适 when opening a card
@@ -1671,49 +1639,26 @@ class ElectronGreetingLoop:
             action_button=card.action_button,
             walker=walker,
         )
-        self.boss.dispatch_action(open_target)
+        self._pre_action_gate()
+        if retry and self.boss.extract_resume_overlay() is not None:
+            self._last_open_failure_reason = "resume_open_retry_overlay_present"
+            return None
+        failed_dispatch = False
+        try:
+            (dispatch_once or self.boss.dispatch_action)(open_target)
+        except be.BossElectronError as exc:
+            if not str(exc).startswith(("uia3_action_dispatch_failed", "uia3_no_supported_action_pattern")):
+                raise
+            failed_dispatch = True
         overlay = self._wait_for_overlay_ready(
             reject_sig=self._last_processed_overlay_sig,
             reject_overlay=self._last_processed_overlay,
         )
+        if (failed_dispatch and overlay is None
+                and self._last_open_failure_reason == "resume_overlay_open_timeout"
+                and self.boss.extract_resume_overlay() is None):
+            self._last_open_failure_reason = "resume_open_dispatch_failed"
 
-        # Anti-stuck same-candidate guard: if the newly opened overlay matches the previous candidate's
-        # identity (including async-node-appended variants), close, scroll card into view, and retry once.
-        if overlay is not None and (self._last_processed_overlay_sig or self._last_processed_overlay is not None):
-            sig = overlay.identity_signature() if hasattr(overlay, "identity_signature") else ""
-            stuck_same = bool(self._last_processed_overlay_sig and sig and sig == self._last_processed_overlay_sig) or (
-                self._last_processed_overlay is not None
-                and be.is_same_candidate_overlay(self._last_processed_overlay, overlay)
-            )
-            if stuck_same:
-                _, disp_zh = self._current_display_info()
-                self._emit_log(
-                    "warning",
-                    f"[{disp_zh}] 防卡死检测：浮层仍停留在上一位候选人，正在关闭浮层并滚动重试切换下一位...",
-                )
-                self._close_resume_overlay(overlay)
-                if card.scroll_item_supported:
-                    with contextlib.suppress(Exception):
-                        self.boss.scroll_into_view(card.element)
-                self._sleep(min(0.2, self.config.poll_interval_s))
-                self._pre_action_gate()
-                self.boss.dispatch_action(open_target)
-                overlay = self._wait_for_overlay_ready(
-                    reject_sig=self._last_processed_overlay_sig,
-                    reject_overlay=self._last_processed_overlay,
-                )
-                sig_retry = overlay.identity_signature() if (overlay is not None and hasattr(overlay, "identity_signature")) else ""
-                still_stuck = overlay is not None and (
-                    bool(self._last_processed_overlay_sig and sig_retry and sig_retry == self._last_processed_overlay_sig)
-                    or (
-                        self._last_processed_overlay is not None
-                        and be.is_same_candidate_overlay(self._last_processed_overlay, overlay)
-                    )
-                )
-                if still_stuck:
-                    self._last_open_failure_reason = "overlay_stuck_same_candidate"
-                    self._close_resume_overlay(overlay)
-                    return None
         return overlay
 
     def _close_resume_overlay(self, overlay: be.ResumeOverlay | None) -> bool:
@@ -1759,14 +1704,17 @@ class ElectronGreetingLoop:
 
     def _advance_overlay_to_next_candidate(self, current_overlay: be.ResumeOverlay) -> be.ResumeOverlay | None:
         """Advance directly to the next candidate inside an open resume overlay via ``下一位`` button."""
-        if current_overlay.next_button is None:
+        self._pre_action_gate()
+        current_overlay = self._refresh_resume_identity(current_overlay)
+        if current_overlay is None or current_overlay.next_button is None:
             return None
         prev_sig = current_overlay.identity_signature() if hasattr(current_overlay, "identity_signature") else ""
-        self._pre_action_gate()
+        dispatch_once = getattr(self.boss, "dispatch_action_once", None)
         try:
-            self.boss.dispatch_action(current_overlay.next_button)
-        except Exception:
-            return None
+            (dispatch_once or self.boss.dispatch_action)(current_overlay.next_button)
+        except be.BossElectronError as exc:
+            if not str(exc).startswith("uia3_action_dispatch_failed"):
+                return None
         next_ov = self._wait_for_overlay_ready(reject_sig=prev_sig, reject_overlay=current_overlay)
         if next_ov is None or not next_ov.capture_bounds():
             return None
@@ -1787,17 +1735,18 @@ class ElectronGreetingLoop:
             self._pre_action_gate()
             # Check original button object first (if live UIA node updated CurrentName in place)
             btn_name = be._element_name(overlay.greeting_button).strip() if overlay.greeting_button is not None else ""
-            if self.config.quota_store is None and btn_name in GREETED_CONFIRM_NAMES:
+            if getattr(self.config, "quota_store", None) is None and btn_name in GREETED_CONFIRM_NAMES:
                 return "sent", f"button_flipped_to:{btn_name}"
 
-            # Re-inspect refreshed overlay from adapter
+            # Re-inspect refreshed overlay from adapter and re-verify candidate identity
             self.boss.detect_state(ax_timeout_s=0.25)
             refreshed = self.boss.extract_resume_overlay()
-            if refreshed is not None and (
-                self.config.quota_store is None or be.is_same_candidate_overlay(overlay, refreshed)
-            ):
-                if btn_name in GREETED_CONFIRM_NAMES:
-                    return "sent", f"button_flipped_to:{btn_name}"
+            if refreshed is not None:
+                if not _confirmed_resume_identity(overlay, refreshed):
+                    return "unknown", "greeting_receipt_identity_unconfirmed"
+                refreshed_btn = be._element_name(refreshed.greeting_button).strip()
+                if refreshed_btn in GREETED_CONFIRM_NAMES:
+                    return "sent", f"button_flipped_to:{refreshed_btn}"
                 if refreshed.greeted or refreshed.greeting_button_name in GREETED_CONFIRM_NAMES:
                     return "sent", f"overlay_button_flipped_to:{refreshed.greeting_button_name}"
                 for txt in refreshed.sidebar_texts:
@@ -1914,54 +1863,151 @@ class ElectronGreetingLoop:
             res["pass_note"] = str(res.get("reason_zh") or "")
         return res
 
-    def _capture_and_ocr_resume(self, overlay: be.ResumeOverlay, *, required: bool = True) -> tuple[bool, str, str, str]:
-        """Capture ``AutomationId='resume'`` via PrintWindow(PW_RENDERFULLCONTENT=2) and run Windows OCR."""
-        bounds = overlay.capture_bounds()
-        cap = self.boss.capture_region_frame(bounds, flags=be.PW_RENDERFULLCONTENT)
-        if not cap.get("ok"):
-            if not required:
-                return False, "", "resume_telemetry_capture_unavailable", ""
-            # Immediately feed into AnomalyMonitor so ledger freezes & event.health_alert fires!
-            insp = self.anomaly_monitor.report_capture_failure(
-                cap,
-                boss_on_secondary_display=self.boss.is_on_secondary_display(),
-                run_id=self._run_id,
-            )
-            alert_dict = insp.alert.to_dict() if insp.alert is not None else None
-            if alert_dict and not insp.frozen:
-                self._freeze_run_with_reason(anomaly_mod.AnomalyCode.CAPTURE_BLACK_FRAME.value, alert_dict)
-            if not (self.anomaly_monitor._on_alert is not None and (insp.emitted or insp.deduplicated)):
-                self._ensure_alert_pushed(alert_dict)
-            raise _LoopHalt(
-                f"anomaly:{anomaly_mod.AnomalyCode.CAPTURE_BLACK_FRAME.value}",
-                state="paused",
-                alert=alert_dict,
+    def _record_resume_attempt(
+        self, candidate_id: str, attempt_id: str, evidence: resume_acquisition.Evidence
+    ) -> None:
+        group = hashlib.sha256(f"{self._run_id}:{candidate_id}".encode()).hexdigest()
+        with contextlib.closing(ledger.connect(self.db_path)) as db, db:
+            resume_acquisition.record_attempt(
+                db, attempt_id=attempt_id, retry_group_id=group, evidence=evidence,
             )
 
-        bgra = cap["bgra"]
-        width = int(cap["width"])
-        height = int(cap["height"])
-        if self._platform_reporter is not None:
-            self._last_capture_frame = (bgra, width, height)
-        try:
-            ocr_raw = self._ocr_fn(bgra, width, height)
-            if isinstance(ocr_raw, str):
-                text = ocr_raw.strip()
-                source_text = ocr_raw
-            elif isinstance(ocr_raw, dict):
-                source_text = str(ocr_raw.get("raw_text") or ocr_raw.get("text") or "")
-                if ocr_raw.get("ok") is False:
-                    return False, "", str(ocr_raw.get("reason") or "ocr_failed"), source_text
-                text = str(ocr_raw.get("text") or "").strip()
-            else:
-                text = ""
-                source_text = ""
-        except Exception as exc:
-            return False, "", f"ocr_exception:{type(exc).__name__}", ""
+    def _refresh_resume_identity(self, overlay: be.ResumeOverlay) -> be.ResumeOverlay | None:
+        self._pre_action_gate()
+        current = self.boss.extract_resume_overlay()
+        return current if _confirmed_resume_identity(overlay, current) else None
 
-        if not text:
-            return False, "", "ocr_empty_text", source_text
-        return True, text, "ok", source_text
+    def _review_unconfirmed_resume(self, candidate_id, card, summary, opened_at, attempt_id, reason):
+        self._record_resume_attempt(
+            candidate_id, attempt_id, resume_acquisition.Evidence("unknown", "identity", reason)
+        )
+        summary.review += 1
+        self._ledger_record_candidate(
+            candidate_id, status="review", reason=reason, card=card,
+            duration_seconds=self._monotonic() - opened_at,
+        )
+        summary.candidate_outcomes.append(
+            {"candidate_id": candidate_id, "status": "review", "reason": reason}
+        )
+        return "review"
+
+    def _capture_and_ocr_resume(self, overlay: be.ResumeOverlay) -> resume_acquisition.Evidence:
+        """Read accessibility first, then use checked local window OCR as needed."""
+        Evidence = resume_acquisition.Evidence
+        current = self._refresh_resume_identity(overlay)
+        if current is None:
+            return Evidence("unknown", "identity", "resume_identity_unconfirmed")
+        reader = getattr(self.boss, "read_resume_accessibility", None)
+        samples = reader(current) if callable(reader) else []
+        if self._refresh_resume_identity(overlay) is None:
+            return Evidence("unknown", "identity", "resume_identity_changed_after_uia")
+        best = Evidence("failed", "parse", "resume_fields_unreadable")
+        for source, text, full_range in samples:
+            _, footer = resume_acquisition.body_lines(text)
+            evidence = resume_acquisition.inspect_text(
+                text, source, covered=full_range and footer, candidate_name=overlay.candidate_name,
+            )
+            if evidence.status == "complete":
+                return evidence
+            if len(evidence.fields) > len(best.fields):
+                best = evidence
+
+        scroll_reader = getattr(self.boss, "resume_scroll_pattern", None)
+        scroll = scroll_reader(current) if callable(scroll_reader) else None
+        position = None
+        if scroll is not None:
+            try:
+                self._pre_action_gate()
+                scroll.SetScrollPercent(-1, 0)
+                self._interruptible_sleep(min(0.2, self.config.poll_interval_s))
+                position = float(scroll.CurrentVerticalScrollPercent)
+            except _LoopHalt:
+                raise
+            except Exception:
+                return Evidence(best.status, "capture", "resume_scroll_unavailable", best.fields, best.text)
+            if position != 0:
+                return Evidence(best.status, "capture", "resume_scroll_top_unconfirmed", best.fields, best.text)
+
+        pages: list[str] = []
+        for _ in range(16):
+            current = self._refresh_resume_identity(overlay)
+            if current is None:
+                return Evidence("unknown", "identity", "resume_identity_changed_before_capture")
+            bounds = current.capture_bounds()
+            cap = self.boss.capture_region_frame(bounds, flags=be.PW_RENDERFULLCONTENT)
+            if not cap.get("ok"):
+                insp = self.anomaly_monitor.report_capture_failure(
+                    cap, boss_on_secondary_display=self.boss.is_on_secondary_display(), run_id=self._run_id,
+                )
+                alert = insp.alert.to_dict() if insp.alert is not None else None
+                if alert and not insp.frozen:
+                    self._freeze_run_with_reason(anomaly_mod.AnomalyCode.CAPTURE_BLACK_FRAME.value, alert)
+                if not (self.anomaly_monitor._on_alert is not None and (insp.emitted or insp.deduplicated)):
+                    self._ensure_alert_pushed(alert)
+                raise _LoopHalt("anomaly:capture_black_frame", state="paused", alert=alert)
+
+            after = self._refresh_resume_identity(overlay)
+            if after is None:
+                return Evidence("unknown", "identity", "resume_identity_changed_after_capture")
+            if after.capture_bounds() != bounds:
+                return Evidence(best.status, "capture", "resume_capture_bounds_changed", best.fields, best.text)
+            try:
+                raw = self._ocr_fn(cap["bgra"], int(cap["width"]), int(cap["height"]))
+            except Exception:
+                return Evidence(best.status, "parse", "resume_ocr_failed", best.fields, best.text)
+            if isinstance(raw, dict) and raw.get("ok") is False:
+                return Evidence(
+                    best.status, "parse", str(raw.get("reason") or "ocr_empty_text"),
+                    best.fields, best.text,
+                )
+            text = raw if isinstance(raw, str) else str(raw.get("text") or "") if isinstance(raw, dict) else ""
+            lines, footer = resume_acquisition.body_lines(text)
+            if self._refresh_resume_identity(overlay) is None:
+                return Evidence("unknown", "identity", "resume_identity_changed_after_ocr")
+            if not lines:
+                return Evidence(best.status, "parse", "ocr_empty_text", best.fields, best.text)
+            merged = resume_acquisition.merge_pages(pages, lines) if pages else lines
+            if not merged:
+                return Evidence(best.status, "capture", "resume_page_overlap_unconfirmed", best.fields, best.text)
+            pages = merged
+            ocr_body = "\n".join(pages)
+            anchors = [
+                value for value in overlay.body_anchors + overlay.header_texts
+                if _is_resume_identity_anchor(value)
+            ]
+            identity_lines = {
+                re.sub(r"^(?:公司|企业|学校|院校|时间)\s*[:：]\s*", "", line) for line in pages
+            }
+            has_identity_anchor = any(anchor in identity_lines for anchor in anchors)
+            evidence = resume_acquisition.inspect_text(
+                ocr_body, "ocr",
+                covered=footer and position in (None, 100),
+                candidate_name=overlay.candidate_name,
+            )
+            if evidence.status == "complete" and has_identity_anchor:
+                return evidence
+            if has_identity_anchor and len(evidence.fields) >= len(best.fields) and evidence.fields:
+                best = evidence
+            if scroll is None or position == 100:
+                if evidence.fields and not has_identity_anchor and not best.fields:
+                    return Evidence("unknown", "identity", "resume_ocr_anchor_unconfirmed")
+                return best
+            try:
+                if float(scroll.CurrentVerticalScrollPercent) != position:
+                    return Evidence(best.status, "capture", "resume_scroll_position_changed", best.fields, best.text)
+                step = float(scroll.CurrentVerticalViewSize) * 0.55
+                self._pre_action_gate()
+                scroll.SetScrollPercent(-1, min(100, position + step))
+                self._interruptible_sleep(min(0.2, self.config.poll_interval_s))
+                next_position = float(scroll.CurrentVerticalScrollPercent)
+            except _LoopHalt:
+                raise
+            except Exception:
+                return Evidence(best.status, "capture", "resume_scroll_failed", best.fields, best.text)
+            if not position < next_position <= 100:
+                return Evidence(best.status, "capture", "resume_scroll_stalled", best.fields, best.text)
+            position = next_position
+        return Evidence(best.status, "capture", "resume_scroll_page_budget", best.fields, best.text)
 
     def _score_and_ai_review(
         self,
@@ -2058,16 +2104,20 @@ class ElectronGreetingLoop:
         stage_timings: list[dict[str, Any]],
         card_text: str = "",
         close_when_done: bool = True,
+        attempt_id: str | None = None,
     ) -> str:
         """Evaluate an already-open ``ResumeOverlay``, greet if eligible, record outcome, and optionally close."""
         summary.electronic_opened += 1
+        attempt_id = attempt_id or uuid.uuid4().hex
+        if (card is not None and not _card_matches_resume(card, overlay)) or self._refresh_resume_identity(overlay) is None:
+            return self._review_unconfirmed_resume(
+                candidate_id, card, summary, opened_at, attempt_id, "resume_identity_unconfirmed",
+            )
         self._last_processed_overlay = overlay
         ov_sig = overlay.identity_signature() if hasattr(overlay, "identity_signature") else ""
         if ov_sig:
             self._last_processed_overlay_sig = ov_sig
 
-        self._last_capture_frame = None
-        ocr_text = ""
         score_detail: dict[str, Any] | None = None
         coworker_checked = False
         card_decision = "eligible"
@@ -2082,6 +2132,9 @@ class ElectronGreetingLoop:
 
         # Guard if overlay button already shows greeted
         if overlay.greeted:
+            self._record_resume_attempt(
+                candidate_id, attempt_id, resume_acquisition.Evidence("unknown", reason="overlay_already_greeted"),
+            )
             summary.skipped += 1
             summary.already_greeted_skipped += 1
             self._ledger_record_candidate(
@@ -2108,7 +2161,6 @@ class ElectronGreetingLoop:
                 ai_decision="",
                 ai_reason="overlay_already_greeted",
                 stage_timings=stage_timings,
-                capture_if_open=True,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -2117,12 +2169,19 @@ class ElectronGreetingLoop:
         # 4. Coworker communication check
         coworker_checked = True
         coworker_res = self._evaluate_coworker(overlay)
+        if self._refresh_resume_identity(overlay) is None:
+            return self._review_unconfirmed_resume(
+                candidate_id, card, summary, opened_at, attempt_id, "resume_identity_changed_after_coworker",
+            )
         if coworker_res.get("skip"):
             reason = str(
                 coworker_res.get("detailed_reason") or coworker_res.get("reason") or "coworker_within_threshold"
             )
             summary.skipped += 1
             summary.coworker_skipped += 1
+            self._record_resume_attempt(
+                candidate_id, attempt_id, resume_acquisition.Evidence("unknown", reason="coworker_skip_before_read"),
+            )
             self._ledger_record_candidate(
                 candidate_id,
                 status="skipped",
@@ -2152,13 +2211,15 @@ class ElectronGreetingLoop:
                 ai_decision="",
                 ai_reason=reason,
                 stage_timings=stage_timings,
-                capture_if_open=True,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
             return "skipped"
         if not coworker_res.get("may_continue"):
             reason = str(coworker_res.get("reason") or "coworker_unreadable_review")
+            self._record_resume_attempt(
+                candidate_id, attempt_id, resume_acquisition.Evidence("unknown", reason="coworker_review_before_read"),
+            )
             summary.review += 1
             self._ledger_record_candidate(
                 candidate_id,
@@ -2185,7 +2246,6 @@ class ElectronGreetingLoop:
                 ai_decision="",
                 ai_reason=reason,
                 stage_timings=stage_timings,
-                capture_if_open=True,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -2201,8 +2261,13 @@ class ElectronGreetingLoop:
         ocr_started_mono = self._monotonic()
         ocr_started_dt = self._clock()
         try:
-            ocr_ok, ocr_text, ocr_reason, source_ocr_text = self._capture_and_ocr_resume(overlay)
-        except _LoopHalt:
+            evidence = self._capture_and_ocr_resume(overlay)
+        except _LoopHalt as halt:
+            failed = str(halt) == "anomaly:capture_black_frame"
+            reason = "capture_black_frame" if failed else "resume_acquisition_interrupted"
+            self._record_resume_attempt(candidate_id, attempt_id, resume_acquisition.Evidence(
+                "failed" if failed else "unknown", "capture", reason,
+            ))
             stage_timings.append(
                 self._make_stage_timing(candidate_id, "capture_ocr", ocr_started_mono, ocr_started_dt)
             )
@@ -2211,38 +2276,26 @@ class ElectronGreetingLoop:
                 candidate_id,
                 status="review",
                 electronic_opened=True,
-                reason="capture_black_frame",
+                reason=reason,
                 card=card,
-                overlay=overlay,
                 duration_seconds=self._monotonic() - opened_at,
             )
             summary.candidate_outcomes.append(
-                {"candidate_id": candidate_id, "status": "review", "reason": "capture_black_frame"}
+                {"candidate_id": candidate_id, "status": "review", "reason": reason}
             )
-            self._report_candidate_to_platform(
-                card=card,
-                overlay=overlay,
-                candidate_id=candidate_id,
-                card_decision=card_decision,
-                final_status="review",
-                resume_view_seconds=self._monotonic() - opened_at,
-                score_detail=None,
-                coworker_checked=coworker_checked,
-                coworker_result=coworker_res,
-                ai_decision="",
-                ai_reason="capture_black_frame",
-                stage_timings=stage_timings,
-                captured_at=ocr_started_dt,
-            )
-            self._last_capture_frame = None
             raise
         stage_timings.append(
             self._make_stage_timing(candidate_id, "capture_ocr", ocr_started_mono, ocr_started_dt)
         )
-        capture_frame = self._last_capture_frame
-        self._last_capture_frame = None
-
-        if not ocr_ok:
+        if evidence.status == "unknown" and evidence.stage == "identity":
+            return self._review_unconfirmed_resume(
+                candidate_id, card, summary, opened_at, attempt_id, evidence.reason,
+            )
+        # Report the verified resume text regardless of whether UIA/MSAA or local OCR supplied it.
+        source_ocr_text = evidence.text
+        if evidence.status != "complete":
+            self._record_resume_attempt(candidate_id, attempt_id, evidence)
+            ocr_reason = evidence.reason
             summary.review += 1
             self._ledger_record_candidate(
                 candidate_id,
@@ -2269,7 +2322,6 @@ class ElectronGreetingLoop:
                 ai_decision="",
                 ai_reason=ocr_reason,
                 stage_timings=stage_timings,
-                capture_frame=capture_frame,
                 captured_at=ocr_started_dt,
             )
             if close_when_done:
@@ -2280,12 +2332,13 @@ class ElectronGreetingLoop:
         try:
             decision, reason, score_detail = self._score_and_ai_review(
                 card_text=card_text,
-                ocr_text=ocr_text,
+                ocr_text=evidence.text,
                 summary=summary,
                 candidate_id=candidate_id,
                 stage_timings=stage_timings,
             )
         except _LoopHalt:
+            self._record_resume_attempt(candidate_id, attempt_id, evidence)
             summary.review += 1
             self._ledger_record_candidate(
                 candidate_id,
@@ -2315,7 +2368,6 @@ class ElectronGreetingLoop:
                 ai_reason="llm_auth_circuit_open",
                 stage_timings=stage_timings,
                 ocr_text=source_ocr_text,
-                capture_frame=capture_frame,
                 captured_at=ocr_started_dt,
             )
             raise
@@ -2335,6 +2387,17 @@ class ElectronGreetingLoop:
         elapsed_view = self._monotonic() - opened_at
         if min_view_s > elapsed_view:
             self._interruptible_sleep(min_view_s - elapsed_view)
+
+        fresh = self._refresh_resume_identity(overlay)
+        if fresh is None:
+            return self._review_unconfirmed_resume(
+                candidate_id, card, summary, opened_at, attempt_id, "resume_identity_changed_before_decision",
+            )
+        overlay = fresh
+        if decision != "greet" or self.config.dry_run or (
+            overlay.greeting_button is None or overlay.greeting_button_name != "打招呼"
+        ):
+            self._record_resume_attempt(candidate_id, attempt_id, evidence)
 
         if decision == "review":
             summary.review += 1
@@ -2371,7 +2434,6 @@ class ElectronGreetingLoop:
                 ai_reason=ai_reason,
                 stage_timings=stage_timings,
                 ocr_text=source_ocr_text,
-                capture_frame=capture_frame,
                 captured_at=ocr_started_dt,
             )
             if close_when_done:
@@ -2413,7 +2475,6 @@ class ElectronGreetingLoop:
                 ai_reason=ai_reason,
                 stage_timings=stage_timings,
                 ocr_text=source_ocr_text,
-                capture_frame=capture_frame,
                 captured_at=ocr_started_dt,
             )
             if close_when_done:
@@ -2456,7 +2517,6 @@ class ElectronGreetingLoop:
                 ai_reason=f"dry_run_eligible:{ai_reason}",
                 stage_timings=stage_timings,
                 ocr_text=source_ocr_text,
-                capture_frame=capture_frame,
                 captured_at=ocr_started_dt,
             )
             if close_when_done:
@@ -2493,54 +2553,67 @@ class ElectronGreetingLoop:
                 ai_reason="greeting_button_unavailable",
                 stage_timings=stage_timings,
                 ocr_text=source_ocr_text,
-                capture_frame=capture_frame,
                 captured_at=ocr_started_dt,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
             return "review"
 
-        self._pre_action_gate()
+        fresh = self._refresh_resume_identity(overlay)
+        if fresh is None or fresh.greeting_button is None or fresh.greeting_button_name != "打招呼":
+            return self._review_unconfirmed_resume(
+                candidate_id, card, summary, opened_at, attempt_id, "resume_identity_unconfirmed_before_greet",
+            )
+        overlay = fresh
         greet_started_mono = self._monotonic()
         greet_started_dt = self._clock()
         token = None
-        if self.config.quota_store is None:
-            self.boss.dispatch_action(overlay.greeting_button)
-        else:
-            store, account, job = self._quota_context()
-            read_title = getattr(self.boss, "read_current_recommend_job_title", None)
-            title = read_title() if callable(read_title) else ""
-            if be.match_recommend_job_title(title, self.boss_job_title) < 3:
-                raise _LoopHalt("recommend_job_mapping_mismatch")
-            dispatch = self._prepare_greeting_dispatch(overlay.greeting_button)
-            if dispatch is None:
-                summary.skipped += 1
-                self._ledger_record_candidate(
-                    candidate_id, status="not-sent", electronic_opened=True,
-                    reason="greeting_dispatch_unavailable", card=card, overlay=overlay,
-                )
-                if close_when_done:
-                    self._close_resume_overlay(overlay)
-                return "not-sent"
-            self._pre_action_gate()
-            self._quota_context()
-            token, blocked = store.reserve(account, job, candidate_id)
-            if blocked == "greeting_receipt_pending":
-                raise _LoopHalt(blocked)
-            if blocked:
-                if close_when_done:
-                    self._close_resume_overlay(overlay)
-                return blocked
-            if self._stop_event.is_set() or self._pause_event.is_set():
-                store.resolve(account, token, "not-sent")
+        try:
+            if self.config.quota_store is None:
+                dispatch_once = getattr(self.boss, "dispatch_action_once", None)
+                try:
+                    (dispatch_once or self.boss.dispatch_action)(overlay.greeting_button)
+                except be.BossElectronError as exc:
+                    if not str(exc).startswith("uia3_action_dispatch_failed"):
+                        raise
+                final_status, receipt_reason = self._verify_greeting_receipt(overlay)
+            else:
+                store, account, job = self._quota_context()
+                read_title = getattr(self.boss, "read_current_recommend_job_title", None)
+                title = read_title() if callable(read_title) else ""
+                if be.match_recommend_job_title(title, self.boss_job_title) < 3:
+                    raise _LoopHalt("recommend_job_mapping_mismatch")
+                dispatch = self._prepare_greeting_dispatch(overlay.greeting_button)
+                if dispatch is None:
+                    summary.skipped += 1
+                    self._ledger_record_candidate(
+                        candidate_id, status="not-sent", electronic_opened=True,
+                        reason="greeting_dispatch_unavailable", card=card, overlay=overlay,
+                    )
+                    if close_when_done:
+                        self._close_resume_overlay(overlay)
+                    return "not-sent"
                 self._pre_action_gate()
-            try:
-                dispatch()
-            except Exception as exc:
-                raise _LoopHalt("greeting_receipt_pending") from exc
-        final_status, receipt_reason = self._verify_greeting_receipt(overlay)
-        if token and final_status in ("sent", "not-sent"):
-            store.resolve(account, token, final_status)
+                self._quota_context()
+                token, blocked = store.reserve(account, job, candidate_id)
+                if blocked == "greeting_receipt_pending":
+                    raise _LoopHalt(blocked)
+                if blocked:
+                    if close_when_done:
+                        self._close_resume_overlay(overlay)
+                    return blocked
+                if self._stop_event.is_set() or self._pause_event.is_set():
+                    store.resolve(account, token, "not-sent")
+                    self._pre_action_gate()
+                try:
+                    dispatch()
+                except Exception as exc:
+                    raise _LoopHalt("greeting_receipt_pending") from exc
+                final_status, receipt_reason = self._verify_greeting_receipt(overlay)
+                if token and final_status in ("sent", "not-sent"):
+                    store.resolve(account, token, final_status)
+        finally:
+            self._record_resume_attempt(candidate_id, attempt_id, evidence)
         stage_timings.append(
             self._make_stage_timing(candidate_id, "greet_click_verify", greet_started_mono, greet_started_dt)
         )
@@ -2582,7 +2655,6 @@ class ElectronGreetingLoop:
             ai_reason=f"{ai_reason}|{receipt_reason}" if ai_reason else receipt_reason,
             stage_timings=stage_timings,
             ocr_text=source_ocr_text,
-            capture_frame=capture_frame,
             captured_at=ocr_started_dt,
         )
         if token and final_status not in ("sent", "not-sent"):
@@ -2598,6 +2670,8 @@ class ElectronGreetingLoop:
         summary: LoopSummary,
     ) -> str:
         """Process one candidate card end-to-end and return final status."""
+        if card.already_viewed:
+            return "skipped"
         summary.viewed += 1
         stage_timings: list[dict[str, Any]] = []
         card_decision = "eligible"
@@ -2664,12 +2738,34 @@ class ElectronGreetingLoop:
         # 3. Open electronic resume overlay (zero-focus LegacyIAccessible/Invoke)
         opened_at = self._monotonic()
         open_started_dt = self._clock()
-        overlay = self._open_resume_overlay(card)
+        for retry in (False, True):
+            attempt_id = uuid.uuid4().hex
+            try:
+                overlay = self._open_resume_overlay(card, retry=retry)
+            except _LoopHalt:
+                self._record_resume_attempt(
+                    candidate_id, attempt_id, resume_acquisition.Evidence("unknown", "open", "resume_open_interrupted"),
+                )
+                raise
+            if overlay is not None:
+                break
+            fail_reason = self._last_open_failure_reason or "resume_overlay_not_opened"
+            if fail_reason == "already_viewed":
+                summary.viewed -= 1
+                return "skipped"
+            if retry and fail_reason in (
+                "resume_open_retry_overlay_present", "resume_card_reacquire_unverified", "resume_open_target_unavailable",
+            ):
+                break
+            self._record_resume_attempt(
+                candidate_id, attempt_id, resume_acquisition.Evidence("failed", "open", fail_reason),
+            )
+            if fail_reason != "resume_open_dispatch_failed":
+                break
         stage_timings.append(
             self._make_stage_timing(candidate_id, "open_resume", opened_at, open_started_dt)
         )
-        if overlay is None or not overlay.capture_bounds():
-            fail_reason = self._last_open_failure_reason or "resume_overlay_not_opened"
+        if overlay is None:
             summary.review += 1
             self._ledger_record_candidate(
                 candidate_id,
@@ -2709,6 +2805,7 @@ class ElectronGreetingLoop:
             stage_timings=stage_timings,
             card_text=card_text,
             close_when_done=True,
+            attempt_id=attempt_id,
         )
 
     def _infer_active_module(self, state_info: dict[str, Any]) -> str:
@@ -2936,14 +3033,10 @@ class ElectronGreetingLoop:
                 or (live_rec_job and be.match_recommend_job_title(expected_boss_job, live_rec_job) > 0)
             )
             open_ov = self.boss.extract_resume_overlay()
-            pre_cards: list[be.RecommendCard] = []
-            if open_ov is not None:
-                with contextlib.suppress(Exception):
-                    pre_cards = list(self.boss.extract_recommend_cards() or [])
 
-        if open_ov is not None and open_ov.capture_bounds():
+        if open_ov is not None:
             cur_ov: be.ResumeOverlay | None = open_ov
-            processed_anchors: list[dict[str, Any]] = []
+            processed_overlays: list[be.ResumeOverlay] = []
             step_idx = 0
             while (
                 cur_ov is not None
@@ -2966,10 +3059,6 @@ class ElectronGreetingLoop:
                         cur_ov.header_texts
                         or ([cur_ov.candidate_name] if getattr(cur_ov, "candidate_name", "") else [])
                     )
-                    processed_anchors.append(
-                        _build_overlay_cursor_anchor(cur_ov, pre_cards=pre_cards if step_idx == 1 else None)
-                    )
-
                     outcome = self._evaluate_open_overlay(
                         cur_ov,
                         card=None,
@@ -2981,6 +3070,12 @@ class ElectronGreetingLoop:
                         close_when_done=False,
                     )
                     self._emit_progress(summary, stage="candidate_processed", detail=outcome)
+                    if self._refresh_resume_identity(cur_ov) is None:
+                        break
+                    if not str(summary.candidate_outcomes[-1].get("reason", "")).startswith(
+                        ("resume_identity_", "resume_ocr_anchor_unconfirmed")
+                    ):
+                        processed_overlays.append(cur_ov)
 
                     if self.config.quota_store is not None and outcome in ("sent", "job_quota_reached"):
                         if cur_ov is not None:
@@ -3033,44 +3128,15 @@ class ElectronGreetingLoop:
                     self._close_resume_overlay(cur_ov)
                     break
 
-            # Restore card-list cursor safely using exact card fingerprints / primary-name + demographic match
-            # (always picking the nearest/first exact match forward, NEVER substring-scanning to the tail or
-            # marking unprocessed intermediate candidates as seen!).
             with self._ui_lock:
                 cards_after = self.boss.extract_recommend_cards()
-                if cards_after:
-                    first_vis = next((i for i, c_it in enumerate(cards_after) if not c_it.is_offscreen), 0)
-                    for c_skip in cards_after[:first_vis]:
-                        seen_candidates.add(candidate_fingerprint(c_skip))
-
-                    search_cursor = first_vis
-                    for anchor in processed_anchors:
-                        best_idx = -1
-                        best_score = 0
-                        # Prefer exact/nearest match starting from search_cursor without sweeping to tail duplicates
-                        for idx_c in range(search_cursor, len(cards_after)):
-                            sc = _match_card_to_overlay_anchor(cards_after[idx_c], anchor)
-                            if sc >= 80:
-                                best_idx = idx_c
-                                best_score = sc
-                                break
-                            if sc > best_score:
-                                best_score = sc
-                                best_idx = idx_c
-                                # Stop at the first exact primary-name match unless demographic facts exist to disambiguate
-                                if not anchor.get("slots") and not anchor.get("tokens"):
-                                    break
-                        if best_idx < 0 and search_cursor > 0:
-                            # Fallback check above first_vis in case the card just scrolled slightly above top edge
-                            for idx_c in range(0, search_cursor):
-                                sc = _match_card_to_overlay_anchor(cards_after[idx_c], anchor)
-                                if sc > 0:
-                                    best_idx = idx_c
-                                    break
-                        if best_idx >= 0:
-                            seen_candidates.add(candidate_fingerprint(cards_after[best_idx]))
-                            if best_idx >= search_cursor:
-                                search_cursor = best_idx + 1
+                first_visible = next((idx for idx, card in enumerate(cards_after) if not card.is_offscreen), 0)
+                for card in cards_after[:first_visible]:
+                    seen_candidates.add(candidate_fingerprint(card))
+                for processed in processed_overlays:
+                    matches = [card for card in cards_after if _card_matches_resume(card, processed)]
+                    if len(matches) == 1:
+                        seen_candidates.add(candidate_fingerprint(matches[0]))
             return consecutive_greetings
 
         # No open overlay: start from the currently visible on-screen card at current scroll position (skip offscreen-above)
@@ -3224,7 +3290,7 @@ class ElectronGreetingLoop:
                 unseen: list[tuple[be.RecommendCard, str]] = []
                 for card in cards:
                     cid = candidate_fingerprint(card)
-                    if cid not in seen_candidates:
+                    if not card.already_viewed and cid not in seen_candidates:
                         unseen.append((card, cid))
 
                 if not unseen:

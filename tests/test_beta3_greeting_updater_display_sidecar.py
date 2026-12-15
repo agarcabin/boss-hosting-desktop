@@ -87,7 +87,7 @@ class _FakeBossForE2E:
                     greeted=False,
                     is_offscreen=False,
                     bounds={"left": 100, "top": 100 + idx * 120, "right": 900, "bottom": 200 + idx * 120},
-                    texts=list(card_texts),
+                    texts=[*card_texts, f"合成样本工厂{idx}"],
                     open_target=f"open_{idx}",
                 )
             )
@@ -115,6 +115,9 @@ class _FakeBossForE2E:
             dialog_automation_id="boss-dynamic-dialog-1",
             dialog_bounds={"left": 200, "top": 80, "right": 1100, "bottom": 900, "width": 900, "height": 820},
             resume_canvas_bounds={"left": 220, "top": 120, "right": 880, "bottom": 860, "width": 660, "height": 740},
+            candidate_name=_card_texts[0],
+            resume_anchor_id=f"fixture-resume-{self._open_idx}",
+            body_anchors=[f"合成样本工厂{self._open_idx}"],
             greeting_button=_FakeOverlayBtn("打招呼"),
             greeting_button_name="打招呼",
             greeted=False,
@@ -304,7 +307,10 @@ class TestBeta3Fixes(unittest.TestCase):
 
             def _fake_ocr(_bgra, _w, _h):
                 idx = boss._open_idx
-                return {"ok": True, "text": cards[idx][1]}
+                return {"ok": True, "text": "\n".join((
+                    cards[idx][0][0], "求职期望: 电子装配", "个人优势", cards[idx][1],
+                    "工作经历", f"公司: 合成样本工厂{idx}", "职位: 样件检查", "牛人分析器",
+                ))}
 
             def _fake_llm_http(_url, _headers, body, _timeout):
                 user_msg = body["messages"][-1]["content"]
