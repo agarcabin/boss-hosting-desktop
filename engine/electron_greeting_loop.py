@@ -54,6 +54,7 @@ import anomaly_monitor as anomaly_mod  # noqa: E402
 import config_provider as cfg_mod  # noqa: E402
 import coworker_progress  # noqa: E402
 import focus_guard  # noqa: E402
+from greeting_quotas import GreetingQuotas  # noqa: E402
 import hr_job  # noqa: E402
 import ledger  # noqa: E402
 import llm_client  # noqa: E402
@@ -247,6 +248,10 @@ class LoopConfig:
     recommend_ready_timeout_s: float = 8.0
     empty_cards_retry_rounds: int = 3
     start_mode: str = "normal"  # "normal" | "force_current_resume"
+    quota_store: GreetingQuotas | None = None
+    quota_account: str = ""
+    current_quota_account: Callable[[], str] | None = None
+    quota_jobs: tuple[tuple[str, Path, dict[str, Any]], ...] = ()
     auto_reply_enabled: bool = False
     reply_check_every_n: int = 3
     reply_backstop_seconds: float = 40.0
@@ -752,6 +757,13 @@ class ElectronGreetingLoop:
         self.boss_job_title: str = str(config.boss_job_title or "").strip()
         self._recommend_job_synced: bool = False
         self._pending_job_switch: bool = False
+        self._quota_job_index = 0
+        if config.quota_jobs:
+            self._active_mapping_context = dict(config.quota_jobs[0][2])
+        self._quota_exhausted: set[str] = set()
+        self._quota_seen: dict[str, set[str]] = {}
+        self._quota_rotate = False
+        self._quota_day = ""
         self._run_id: str = str(config.run_id or "")
         self._emitted_alert_codes: set[str] = set()
         self._last_processed_overlay_sig: str = ""
@@ -848,6 +860,74 @@ class ElectronGreetingLoop:
             "mapping": dict(self._active_mapping_context) if self._active_mapping_context else None,
             "wordbook_meta": dict(self._active_wordbook_meta) if self._active_wordbook_meta else None,
         }
+
+    def _quota_context(self) -> tuple[GreetingQuotas, str, str]:
+        store = self.config.quota_store
+        assert store is not None
+        account = self.config.quota_account
+        if self.config.current_quota_account:
+            try:
+                current_account = self.config.current_quota_account()
+            except Exception as exc:
+                raise _LoopHalt("quota_account_changed", state="stopped") from exc
+            if current_account != account:
+                raise _LoopHalt("quota_account_changed", state="stopped")
+        return store, account, self.config.quota_jobs[self._quota_job_index][0]
+
+    def _choose_quota_job(self) -> set[str]:
+        store, account, _ = self._quota_context()
+        jobs = self.config.quota_jobs
+        first = self._quota_job_index + int(self._quota_rotate)
+        self._quota_rotate = False
+        for offset in range(len(jobs)):
+            index = (first + offset) % len(jobs)
+            job, profile, mapping = jobs[index]
+            quota = store.snapshot(account, job)
+            if quota["day"] != self._quota_day:
+                self._quota_day = quota["day"]
+                self._quota_exhausted.clear()
+                self._quota_seen.clear()
+            if quota["pending"]:
+                raise _LoopHalt("greeting_receipt_pending")
+            if not quota["remaining"] or job in self._quota_exhausted:
+                continue
+            if index != self._quota_job_index:
+                self.hot_swap_profile(profile, mapping=mapping)
+                self._pending_job_switch = True
+                self._quota_job_index = index
+            return self._quota_seen.setdefault(job, set())
+        raise _LoopHalt("job_quotas_finished", state="completed")
+
+    def _exhaust_quota_job(self) -> bool:
+        if self.config.quota_store is None:
+            return False
+        self._quota_exhausted.add(self.config.quota_jobs[self._quota_job_index][0])
+        self._quota_rotate = True
+        return True
+
+    @staticmethod
+    def _prepare_greeting_dispatch(element: Any) -> Callable[[], Any] | None:
+        """Resolve a UIA action before reservation. Once invoked, never try a second pattern."""
+        be.assert_safe_action_target(element)
+        for pattern_id, method, interface in (
+            (be.PAT_LEGACY, "DoDefaultAction", "IUIAutomationLegacyIAccessiblePattern"),
+            (be.PAT_INVOKE, "Invoke", "IUIAutomationInvokePattern"),
+        ):
+            try:
+                pattern = element.GetCurrentPattern(pattern_id)
+                if not pattern:
+                    continue
+                if not hasattr(pattern, method):
+                    from comtypes.gen import UIAutomationClient
+
+                    pattern = pattern.QueryInterface(getattr(UIAutomationClient, interface))
+                return getattr(pattern, method)
+            except Exception:
+                continue
+        return None
+
+    def _run_target_reached(self, summary: LoopSummary) -> bool:
+        return self.config.quota_store is None and summary.sent >= self.config.target
 
     # ------------------------------------------------------------------ Events & Logging
 
@@ -1150,7 +1230,9 @@ class ElectronGreetingLoop:
                 except Exception:
                     pass
 
-    def _freeze_run_with_reason(self, pause_reason: str, alert: dict[str, Any] | None = None) -> None:
+    def _freeze_run_with_reason(
+        self, pause_reason: str, alert: dict[str, Any] | None = None, *, only_running: bool = False,
+    ) -> None:
         if not self._run_id or not self.db_path.exists():
             return
         at_iso = ledger.iso(self._clock())
@@ -1159,6 +1241,9 @@ class ElectronGreetingLoop:
                 with run_safety.action_lock(db):
                     db.execute("BEGIN IMMEDIATE")
                     try:
+                        if only_running and ledger.control_state(db, self._run_id) != "running":
+                            db.rollback()
+                            return
                         db.execute(
                             """INSERT INTO run_control
                                (run_id, state, updated_at, pause_reason, paused_at, paused_seconds)
@@ -1648,15 +1733,20 @@ class ElectronGreetingLoop:
         while True:
             # Check anomaly monitor first (clicking greet may trigger daily limit / CAPTCHA!)
             self._pre_action_gate()
-            # Re-inspect refreshed overlay from adapter
+            # Check original button object first (if live UIA node updated CurrentName in place)
+            btn_name = be._element_name(overlay.greeting_button).strip() if overlay.greeting_button is not None else ""
+            if getattr(self.config, "quota_store", None) is None and btn_name in GREETED_CONFIRM_NAMES:
+                return "sent", f"button_flipped_to:{btn_name}"
+
+            # Re-inspect refreshed overlay from adapter and re-verify candidate identity
             self.boss.detect_state(ax_timeout_s=0.25)
             refreshed = self.boss.extract_resume_overlay()
             if refreshed is not None:
                 if not _confirmed_resume_identity(overlay, refreshed):
                     return "unknown", "greeting_receipt_identity_unconfirmed"
-                btn_name = be._element_name(refreshed.greeting_button).strip()
-                if btn_name in GREETED_CONFIRM_NAMES:
-                    return "sent", f"button_flipped_to:{btn_name}"
+                refreshed_btn = be._element_name(refreshed.greeting_button).strip()
+                if refreshed_btn in GREETED_CONFIRM_NAMES:
+                    return "sent", f"button_flipped_to:{refreshed_btn}"
                 if refreshed.greeted or refreshed.greeting_button_name in GREETED_CONFIRM_NAMES:
                     return "sent", f"overlay_button_flipped_to:{refreshed.greeting_button_name}"
                 for txt in refreshed.sidebar_texts:
@@ -2477,14 +2567,51 @@ class ElectronGreetingLoop:
         overlay = fresh
         greet_started_mono = self._monotonic()
         greet_started_dt = self._clock()
+        token = None
         try:
-            dispatch_once = getattr(self.boss, "dispatch_action_once", None)
-            try:
-                (dispatch_once or self.boss.dispatch_action)(overlay.greeting_button)
-            except be.BossElectronError as exc:
-                if not str(exc).startswith("uia3_action_dispatch_failed"):
-                    raise
-            final_status, receipt_reason = self._verify_greeting_receipt(overlay)
+            if self.config.quota_store is None:
+                dispatch_once = getattr(self.boss, "dispatch_action_once", None)
+                try:
+                    (dispatch_once or self.boss.dispatch_action)(overlay.greeting_button)
+                except be.BossElectronError as exc:
+                    if not str(exc).startswith("uia3_action_dispatch_failed"):
+                        raise
+                final_status, receipt_reason = self._verify_greeting_receipt(overlay)
+            else:
+                store, account, job = self._quota_context()
+                read_title = getattr(self.boss, "read_current_recommend_job_title", None)
+                title = read_title() if callable(read_title) else ""
+                if be.match_recommend_job_title(title, self.boss_job_title) < 3:
+                    raise _LoopHalt("recommend_job_mapping_mismatch")
+                dispatch = self._prepare_greeting_dispatch(overlay.greeting_button)
+                if dispatch is None:
+                    summary.skipped += 1
+                    self._ledger_record_candidate(
+                        candidate_id, status="not-sent", electronic_opened=True,
+                        reason="greeting_dispatch_unavailable", card=card, overlay=overlay,
+                    )
+                    if close_when_done:
+                        self._close_resume_overlay(overlay)
+                    return "not-sent"
+                self._pre_action_gate()
+                self._quota_context()
+                token, blocked = store.reserve(account, job, candidate_id)
+                if blocked == "greeting_receipt_pending":
+                    raise _LoopHalt(blocked)
+                if blocked:
+                    if close_when_done:
+                        self._close_resume_overlay(overlay)
+                    return blocked
+                if self._stop_event.is_set() or self._pause_event.is_set():
+                    store.resolve(account, token, "not-sent")
+                    self._pre_action_gate()
+                try:
+                    dispatch()
+                except Exception as exc:
+                    raise _LoopHalt("greeting_receipt_pending") from exc
+                final_status, receipt_reason = self._verify_greeting_receipt(overlay)
+                if token and final_status in ("sent", "not-sent"):
+                    store.resolve(account, token, final_status)
         finally:
             self._record_resume_attempt(candidate_id, attempt_id, evidence)
         stage_timings.append(
@@ -2530,6 +2657,8 @@ class ElectronGreetingLoop:
             ocr_text=source_ocr_text,
             captured_at=ocr_started_dt,
         )
+        if token and final_status not in ("sent", "not-sent"):
+            raise _LoopHalt("greeting_receipt_pending")
         if close_when_done:
             self._close_resume_overlay(overlay)
         return final_status
@@ -2911,7 +3040,7 @@ class ElectronGreetingLoop:
             step_idx = 0
             while (
                 cur_ov is not None
-                and summary.sent < self.config.target
+                and not self._run_target_reached(summary)
                 and summary.viewed < self.config.max_views
             ):
                 should_rest = False
@@ -2948,9 +3077,15 @@ class ElectronGreetingLoop:
                     ):
                         processed_overlays.append(cur_ov)
 
+                    if self.config.quota_store is not None and outcome in ("sent", "job_quota_reached"):
+                        if cur_ov is not None:
+                            self._close_resume_overlay(cur_ov)
+                        self._quota_rotate = True
+                        return consecutive_greetings + int(outcome == "sent")
+
                     if outcome == "sent":
                         consecutive_greetings += 1
-                        if summary.sent >= self.config.target:
+                        if self._run_target_reached(summary):
                             self._close_resume_overlay(cur_ov)
                             summary.state = "completed"
                             summary.stop_reason = "target_reached"
@@ -3065,6 +3200,15 @@ class ElectronGreetingLoop:
 
         while True:
             try:
+                if self.config.quota_store is not None:
+                    seen_candidates = self._choose_quota_job()
+                    if force_entry_pending and self._quota_job_index != 0:
+                        force_entry_pending = False
+                        with self._ui_lock:
+                            self._pre_action_gate()
+                            overlay = self.boss.extract_resume_overlay()
+                            if overlay is not None:
+                                self._close_resume_overlay(overlay)
                 if force_entry_pending:
                     force_entry_pending = False
                     consecutive_greetings = self._run_force_current_resume_entry(
@@ -3076,8 +3220,10 @@ class ElectronGreetingLoop:
                     )
                     if summary.state == "completed":
                         break
+                    if self._quota_rotate:
+                        continue
 
-                if summary.sent >= self.config.target:
+                if self._run_target_reached(summary):
                     summary.state = "completed"
                     summary.stop_reason = "target_reached"
                     break
@@ -3112,7 +3258,8 @@ class ElectronGreetingLoop:
                         if pending_switch:
                             with self._config_lock:
                                 self._pending_job_switch = False
-                            seen_candidates.clear()
+                            if self.config.quota_store is None:
+                                seen_candidates.clear()
                             empty_scroll_rounds = 0
 
                     cards = self.boss.extract_recommend_cards()
@@ -3152,11 +3299,21 @@ class ElectronGreetingLoop:
                             self._emit_no_cards_diagnostic(state_info)
                         summary.state = "completed"
                         summary.stop_reason = "no_recommend_cards"
+                        if self._exhaust_quota_job():
+                            summary.state = "running"
+                            summary.stop_reason = ""
+                            empty_scroll_rounds = 0
+                            continue
                         break
                     empty_scroll_rounds += 1
                     if empty_scroll_rounds > self.config.max_scroll_rounds_without_new_cards:
                         summary.state = "completed"
                         summary.stop_reason = "cards_exhausted"
+                        if self._exhaust_quota_job():
+                            summary.state = "running"
+                            summary.stop_reason = ""
+                            empty_scroll_rounds = 0
+                            continue
                         break
                     # Scroll tail card into view via Gate 0.5 ScrollItemPattern to trigger lazy-load
                     with self._ui_lock:
@@ -3173,7 +3330,7 @@ class ElectronGreetingLoop:
 
                 empty_scroll_rounds = 0
                 for card, cid in unseen:
-                    if summary.sent >= self.config.target:
+                    if self._run_target_reached(summary):
                         summary.state = "completed"
                         summary.stop_reason = "target_reached"
                         break
@@ -3191,7 +3348,7 @@ class ElectronGreetingLoop:
 
                     if outcome == "sent":
                         consecutive_greetings += 1
-                        if summary.sent >= self.config.target:
+                        if self._run_target_reached(summary):
                             summary.state = "completed"
                             summary.stop_reason = "target_reached"
                             break
@@ -3207,6 +3364,9 @@ class ElectronGreetingLoop:
                             )
                             self._emit_progress(summary, stage="resting", detail=f"{rest_seconds}s")
                             self._interruptible_sleep(rest_seconds)
+                            if self.config.quota_store is not None:
+                                self._quota_rotate = True
+                                break
                             if nav_rest:
                                 # Recommend DOM was reloaded after visiting Chat: discard stale UIA cards immediately!
                                 break
@@ -3221,6 +3381,9 @@ class ElectronGreetingLoop:
                         trigger="every_n" if force_reply_scan else "after_candidate",
                         force_scan=force_reply_scan,
                     )
+                    if self.config.quota_store is not None and outcome in ("sent", "job_quota_reached"):
+                        self._quota_rotate = True
+                        break
                     if nav_after_cand:
                         # Recommend DOM was reloaded after visiting Chat: break immediately to fetch fresh UIA cards!
                         break
@@ -3233,6 +3396,8 @@ class ElectronGreetingLoop:
                 summary.stop_reason = halt.reason
                 summary.active_alert = halt.alert or self.anomaly_monitor.active_alert_dict()
                 if halt.state == "paused":
+                    if halt.reason in ("greeting_receipt_pending", "recommend_job_mapping_mismatch"):
+                        self._freeze_run_with_reason(halt.reason, only_running=True)
                     if halt.reason.startswith("anomaly:"):
                         summary.pause_reason = halt.reason.split(":", 1)[1]
                     else:

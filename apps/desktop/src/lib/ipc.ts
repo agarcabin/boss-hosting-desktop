@@ -23,6 +23,7 @@ import type {
   ErrorReportSubmitPayload,
   ErrorReportSubmitResult,
   ForceCurrentDialogReplyResult,
+  GreetingQuota,
   GreetingRecordItem,
   GreetingRecordsResult,
   HealthAlertEvent,
@@ -1038,6 +1039,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return structuredClone(target ?? previewState.jobs[0]) as T;
     }
 
+    case 'run.greeting_quota':
+      return { target: 0, completed: 0, remaining: 0, day: '', pending: null } as T;
     case 'run.status':
       return structuredClone(previewState.runStatus) as T;
 
@@ -1937,10 +1940,17 @@ export const ipc = {
 
   // --- Run control ---
   runStatus: () => rpcCall<RunStatusResult>('run.status'),
+  greetingQuota: (jobId: string, title: string) =>
+    rpcCall<GreetingQuota>('run.greeting_quota', { job_id: jobId, boss_published_title: title }),
+  setGreetingQuota: (jobId: string, title: string, target: number) =>
+    rpcCall<GreetingQuota>('run.set_greeting_quota', { job_id: jobId, boss_published_title: title, target }),
+  resolveGreetingReceipt: (attempt: string, result: 'sent' | 'not-sent') =>
+    rpcCall<{ ok: boolean }>('run.resolve_greeting_receipt', { attempt, result }),
   runStart: (
     jobId: string,
-    targetCount: number,
+    targetCount: number | undefined,
     options?: {
+      boss_published_title?: string;
       auto_reply_enabled?: boolean;
       start_mode?: 'normal' | 'force_current_resume';
       clear_anomalies?: boolean;
@@ -1948,7 +1958,8 @@ export const ipc = {
   ) =>
     rpcCall<RunStatusResult>('run.start', {
       job_id: jobId,
-      target_count: targetCount,
+      ...(targetCount === undefined ? { daily_quota: true } : { target_count: targetCount }),
+      ...(options?.boss_published_title ? { boss_published_title: options.boss_published_title } : {}),
       ...(options?.auto_reply_enabled !== undefined
         ? { auto_reply_enabled: options.auto_reply_enabled }
         : {}),
@@ -1968,7 +1979,7 @@ export const ipc = {
       ...(options?.allow_auto_align_mapping !== undefined
         ? { allow_auto_align_mapping: options.allow_auto_align_mapping }
         : {}),
-      ...(options?.target_count !== undefined ? { target_count: options.target_count } : {}),
+      ...(options?.target_count !== undefined ? { target_count: options.target_count } : { daily_quota: true }),
       ...(options?.auto_reply_enabled !== undefined
         ? { auto_reply_enabled: options.auto_reply_enabled }
         : {}),

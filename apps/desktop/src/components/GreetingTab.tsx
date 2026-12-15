@@ -268,8 +268,8 @@ export function GreetingTab({
                 <span className="kv-val kv-val--ok">严格仅检开放中岗位（自动跳过关闭岗位）</span>
               </div>
               <div className="kv-row">
-                <span className="kv-label">目标人数上限</span>
-                <span className="kv-val">{runStatus.target_count || 25} 人 / 轮（可在托管页实时调整）</span>
+                <span className="kv-label">每日招呼额度</span>
+                <span className="kv-val">在托管页按岗位查看和调整</span>
               </div>
               <div className="kv-row">
                 <span className="kv-label">AI 整体复盘</span>
