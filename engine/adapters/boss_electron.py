@@ -756,6 +756,8 @@ class RecommendCard:
     already_viewed: bool = False
     native_geek_id: str = ""
     source_candidate_name: str = ""
+    native_account_id: str = ""
+    native_identity_conflict: bool = False
 
     def to_summary(self) -> dict[str, Any]:
         return {
@@ -839,6 +841,8 @@ class ResumeOverlay:
     body_anchors: list[str] = field(default_factory=list)
     resume_anchor_id: str = ""
     native_geek_id: str = ""
+    native_account_id: str = ""
+    native_identity_conflict: bool = False
     coworker_texts: list[str] = field(default_factory=list)
     sidebar_texts: list[str] = field(default_factory=list)
     coworker_records_raw: list[list[str]] = field(default_factory=list)
@@ -886,7 +890,8 @@ class ResumeOverlay:
         if not is_live_uia_tree:
             return True
         has_identity = bool(
-            self.candidate_name.strip()
+            self.native_geek_id
+            or self.candidate_name.strip()
             or any(not _is_volatile_overlay_text(t) for t in self.header_texts)
             or self.profile_facts
             or self.body_anchors
@@ -900,6 +905,8 @@ class ResumeOverlay:
         the signature, while distinguishing two different candidates who share the same display name.
         """
         parts: list[str] = []
+        if self.native_geek_id:
+            parts.append(f"geek:{self.native_geek_id}")
         cname = " ".join(str(self.candidate_name or "").split()).strip()
         if cname:
             parts.append(f"name:{cname}")
@@ -939,6 +946,12 @@ def is_same_candidate_overlay(prev_ov: ResumeOverlay | None, cur_ov: ResumeOverl
     """Determine whether ``cur_ov`` still shows the same candidate as ``prev_ov`` (even with async DOM appends)."""
     if prev_ov is None or cur_ov is None:
         return False
+    if prev_ov.native_identity_conflict or cur_ov.native_identity_conflict:
+        return False
+    if prev_ov.native_account_id and prev_ov.native_account_id != cur_ov.native_account_id:
+        return False
+    if prev_ov.native_geek_id and cur_ov.native_geek_id:
+        return prev_ov.native_geek_id == cur_ov.native_geek_id
     prev_sig = prev_ov.identity_signature()
     cur_sig = cur_ov.identity_signature()
     if prev_sig and cur_sig and prev_sig == cur_sig:
@@ -2125,6 +2138,9 @@ def extract_resume_overlay(
                 resume_anchor_id = f"aid:{el_aid}"
                 break
 
+    geek_ids = _extract_geek_ids((
+        dialog_aid, found_resume_url, _element_value(found_resume_doc) if found_resume_doc is not None else "",
+    ))
     return ResumeOverlay(
         dialog_element=dialog,
         dialog_automation_id=dialog_aid,
@@ -2149,9 +2165,8 @@ def extract_resume_overlay(
         profile_facts=profile_facts,
         body_anchors=body_anchors,
         resume_anchor_id=resume_anchor_id,
-        native_geek_id=_unique_geek_id((
-            dialog_aid, found_resume_url, _element_value(found_resume_doc) if found_resume_doc is not None else "",
-        )),
+        native_geek_id=next(iter(geek_ids)) if len(geek_ids) == 1 else "",
+        native_identity_conflict=len(geek_ids) > 1,
         coworker_texts=coworker_texts,
         sidebar_texts=sidebar_texts,
         coworker_records_raw=coworker_records_raw,
@@ -2240,6 +2255,7 @@ def extract_recommend_cards(
                     if txt:
                         texts.append(txt)
             if has_image and action_btn is not None:
+                geek_ids = _extract_geek_ids(raw for raw, _ in _chat_native_id_sources(group, walker))
                 open_target = resolve_card_open_target(
                     group,
                     walker=walker,
@@ -2259,7 +2275,8 @@ def extract_recommend_cards(
                         scroll_item_supported=_supports_scroll_item(group) or _supports_scroll_item(row),
                         open_target=open_target,
                         already_viewed=already_viewed,
-                        native_geek_id=_unique_geek_id(raw for raw, _ in _chat_native_id_sources(group, walker)),
+                        native_geek_id=next(iter(geek_ids)) if len(geek_ids) == 1 else "",
+                        native_identity_conflict=len(geek_ids) > 1,
                         source_candidate_name=next(iter(candidate_names)) if len(candidate_names) == 1 else "",
                     )
                 )
@@ -5513,13 +5530,19 @@ class BossElectronAdapter:
             "resume_greeting_button", {}
         )
         names = tuple(sel.get("names") or GREETING_BUTTON_NAMES)
-        return extract_resume_overlay(
+        account = self.read_bound_native_account_id()
+        overlay = extract_resume_overlay(
             rec_root,
             res_root,
             walker=self._resolve_walker(walker),
             resume_doc_url=res_url,
             greeting_names=names,
         )
+        if overlay is not None:
+            if self.read_bound_native_account_id() != account:
+                return None
+            overlay.native_account_id = account
+        return overlay
 
     def read_resume_accessibility(self, overlay: ResumeOverlay) -> list[tuple[str, str, bool]]:
         """Read only the scoped resume document, never sidebar controls."""
@@ -5654,7 +5677,13 @@ class BossElectronAdapter:
             return []
         sel = (getattr(self, "selectors", None) or ELECTRON_SELECTORS).get("controls", {}).get("recommendation_card", {})
         names = tuple(sel.get("required_button_names") or GREETING_BUTTON_NAMES)
-        return extract_recommend_cards(root, walker=self._resolve_walker(walker), greeting_names=names)
+        account = self.read_bound_native_account_id()
+        cards = extract_recommend_cards(root, walker=self._resolve_walker(walker), greeting_names=names)
+        if cards and self.read_bound_native_account_id() != account:
+            return []
+        for card in cards:
+            card.native_account_id = account
+        return cards
 
     def extract_recommend_header(
         self,
@@ -7585,6 +7614,8 @@ class BossElectronAdapter:
                  or row.get("native_conversation_id") == target["native_conversation_id"])
             and (not target.get("native_candidate_id")
                  or row.get("native_candidate_id") == target["native_candidate_id"])
+            and (not target.get("native_geek_id") or row.get("native_geek_id") == target["native_geek_id"])
+            and not row.get("native_identity_conflict")
             and row.get("identity_collision_count", 1) == target.get("identity_collision_count", 1)
             and (not target.get("require_unread") or row.get("is_unread"))
         ]
@@ -7663,7 +7694,7 @@ class BossElectronAdapter:
         cancel_check_fn: Callable[[], str | None] | None = None,
     ) -> dict[str, Any]:
         """Open a row and verify the right pane before permitting any reply."""
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or item.get("native_identity_conflict"):
             return {"ok": False, "reason": "conversation_identity_incomplete"}
         expected_name = " ".join(str(item.get("candidate_name") or "").split())
         expected_job = " ".join(str(item.get("job_title") or "").split())
@@ -7691,7 +7722,7 @@ class BossElectronAdapter:
             diagnostics = dialog.get("chat_diagnostics") or {}
             if dialog.get("ok") and dialog.get("candidate_name") and dialog.get("job_title"):
                 return (dialog["candidate_name"], dialog["job_title"], dialog.get("selected_row_id"),
-                        dialog.get("native_conversation_id"), dialog.get("native_candidate_id"))
+                        *_chat_native_expectations(dialog).values())
             if (dialog.get("reason") == "no_open_chat_dialog"
                     and diagnostics.get("selected_row_count") == 0
                     and not diagnostics.get("has_header_name") and not diagnostics.get("has_header_title")):
@@ -7710,6 +7741,8 @@ class BossElectronAdapter:
                 abort = "chat_page_not_open"
             error = self.detect_boss_app_error_window()
             cancel = cancel or (cancel_check_fn() if cancel_check_fn is not None else None)
+            if target.get("native_account_id") and self.read_bound_native_account_id() != target["native_account_id"]:
+                abort = abort or "conversation_account_mismatch"
             if cancel or abort or error is not None:
                 fallback_block.update(ok=False, reason=f"cancelled:{cancel}" if cancel else abort or "boss_app_error")
                 if error is not None:
@@ -7781,14 +7814,15 @@ class BossElectronAdapter:
                 last_dialog = self.read_current_chat_dialog(known_job_titles=known_job_titles)
                 pane_unchanged &= baseline is not None and pane_identity(last_dialog) == baseline
                 reason = str(last_dialog.get("reason") or "conversation_not_opened")
+                if reason == "conversation_account_mismatch":
+                    return {"ok": False, "reason": "conversation_mismatch", "detail_reason": reason}
                 if last_dialog.get("ok"):
                     matched, reason = _chat_dialog_matches_expected(
                         last_dialog,
                         expected_name=expected_name,
                         expected_job=expected_job,
                         expected_conv_id=expected_id,
-                        expected_native_conv_id=str(item.get("native_conversation_id") or ""),
-                        expected_native_candidate_id=str(item.get("native_candidate_id") or ""),
+                        **_chat_native_expectations(target),
                     )
                     selected_id = last_dialog.get("selected_row_id")
                     # A present selection must be the exact target. When two visible rows
@@ -7801,6 +7835,10 @@ class BossElectronAdapter:
                         matched, reason = False, "conversation_id_mismatch"
                     if matched:
                         return last_dialog
+                    if reason == "conversation_account_mismatch" or (
+                        reason == "conversation_id_mismatch" and _chat_native_conflict(target, last_dialog)
+                    ):
+                        return {"ok": False, "reason": "conversation_mismatch", "detail_reason": reason}
                 remaining = deadline - self._monotonic()
                 if remaining <= 0:
                     break
@@ -7838,9 +7876,18 @@ class BossElectronAdapter:
                 "reason": "chat_page_not_open",
                 "message": "当前 BOSS 未处于「消息」聊天界面，请先在 BOSS 打开一个聊天对话框",
             }
-        return extract_current_chat_dialog(
+        account = self.read_bound_native_account_id()
+        dialog = extract_current_chat_dialog(
             root, walker=self._resolve_walker(walker), known_job_titles=known_job_titles,
         )
+        current_account = self.read_bound_native_account_id()
+        if account != current_account or (
+            account and dialog.get("native_account_id") not in (None, "", account)
+        ):
+            return {"ok": False, "reason": "conversation_account_mismatch"}
+        if account and dialog.get("ok"):
+            dialog["native_account_id"] = account
+        return dialog
 
     def send_chat_reply_segments(
         self,
@@ -7849,6 +7896,10 @@ class BossElectronAdapter:
         expected_candidate_name: str = "",
         expected_job_title: str = "",
         expected_conversation_id: str = "",
+        expected_native_conv_id: str = "",
+        expected_native_candidate_id: str = "",
+        expected_native_geek_id: str = "",
+        expected_native_account_id: str = "",
         safety_check_fn: Callable[[], dict[str, Any] | None] | None = None,
         cancel_check_fn: Callable[[], str | None] | None = None,
         on_archive_receipt: Callable[[dict[str, Any], tuple[str, ...]], None] | None = None,
@@ -7870,6 +7921,18 @@ class BossElectronAdapter:
         locked_name = " ".join(str(expected_candidate_name or "").split()).strip()
         locked_job = " ".join(str(expected_job_title or "").split()).strip()
         locked_conv_id = str(expected_conversation_id or "").strip()
+        native_identity = {
+            "expected_native_conv_id": expected_native_conv_id,
+            "expected_native_candidate_id": expected_native_candidate_id,
+            "expected_native_geek_id": expected_native_geek_id,
+            "expected_native_account_id": expected_native_account_id,
+        }
+
+        def verify_dialog(dialog: dict[str, Any]) -> tuple[bool, str]:
+            return _chat_dialog_matches_expected(
+                dialog, expected_name=locked_name, expected_job=locked_job,
+                expected_conv_id=locked_conv_id, require_native_ids=True, **native_identity,
+            )
 
         def _check_abort_gates() -> dict[str, Any] | None:
             if cancel_check_fn is not None:
@@ -7923,16 +7986,12 @@ class BossElectronAdapter:
             if dialog.get("closed"):
                 return {"ok": False, "reason": "conversation_closed", "sent_texts": sent_texts}
 
-            matched, m_reason = _chat_dialog_matches_expected(
-                dialog,
-                expected_name=locked_name,
-                expected_job=locked_job,
-                expected_conv_id=locked_conv_id,
-            )
+            matched, m_reason = verify_dialog(dialog)
             if not matched:
                 fail_code = (
                     "conversation_changed_before_send"
-                    if m_reason in ("conversation_candidate_mismatch", "conversation_job_mismatch", "conversation_id_mismatch")
+                    if m_reason in ("conversation_candidate_mismatch", "conversation_job_mismatch",
+                                    "conversation_id_mismatch", "conversation_account_mismatch")
                     else m_reason
                 )
                 return {
@@ -7949,6 +8008,9 @@ class BossElectronAdapter:
                 locked_job = " ".join(str(dialog.get("job_title") or "").split()).strip()
             if not locked_conv_id:
                 locked_conv_id = str(dialog.get("conversation_id") or "").strip()
+            for key, value in _chat_native_expectations(dialog).items():
+                if not native_identity[key]:
+                    native_identity[key] = value
 
             if str(dialog.get("draft") or "").strip():
                 return {"ok": False, "reason": "human_draft_present", "sent_texts": sent_texts}
@@ -8001,12 +8063,7 @@ class BossElectronAdapter:
                     }
                 if refreshed.get("closed"):
                     return {"ok": False, "reason": "conversation_closed", "sent_texts": list(sent_texts)}
-                matched_pre_submit, pre_submit_reason = _chat_dialog_matches_expected(
-                    refreshed,
-                    expected_name=locked_name,
-                    expected_job=locked_job,
-                    expected_conv_id=locked_conv_id,
-                )
+                matched_pre_submit, pre_submit_reason = verify_dialog(refreshed)
                 if not matched_pre_submit:
                     return {
                         "ok": False,
@@ -8028,6 +8085,15 @@ class BossElectronAdapter:
             gate_before_submit = _check_abort_gates()
             if gate_before_submit is not None:
                 return gate_before_submit
+            if any(native_identity.values()):
+                refreshed = self.read_current_chat_dialog()
+                matched, reason = verify_dialog(refreshed)
+                if not refreshed.get("ok") or not matched or refreshed.get("closed"):
+                    return {"ok": False, "reason": "conversation_changed_before_submit",
+                            "detail_reason": reason, "sent_texts": list(sent_texts)}
+                if (not _is_live_element(refreshed.get("send_button"))
+                        or _normalize_chat_editor_text(str(refreshed.get("draft") or "")) != target_norm):
+                    return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": list(sent_texts)}
             live_send_btn = refreshed["send_button"]
             try:
                 _invoke_chat_submit(live_send_btn)
@@ -8044,12 +8110,7 @@ class BossElectronAdapter:
                     sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.05, deadline - monotonic_fn())))
                     after = self.read_current_chat_dialog()
                     if after.get("ok"):
-                        matched_after, after_reason = _chat_dialog_matches_expected(
-                            after,
-                            expected_name=locked_name,
-                            expected_job=locked_job,
-                            expected_conv_id=locked_conv_id,
-                        )
+                        matched_after, after_reason = verify_dialog(after)
                         if not matched_after:
                             return {
                                 "ok": False,
@@ -8085,6 +8146,12 @@ class BossElectronAdapter:
                                 ]
                                 on_archive_receipt(after, tuple(matching_ids) if len(matching_ids) == 1 else ())
                             break
+                    elif after.get("reason") in ("conversation_account_mismatch", "conversation_selection_mismatch"):
+                        return {
+                            "ok": False, "reason": "conversation_changed_during_send",
+                            "detail_reason": after["reason"], "sent_texts": list(sent_texts),
+                            "pending_verification": True, "submit_unconfirmed": True,
+                        }
 
                     gate_poll = _check_abort_gates()
                     if gate_poll is not None:
@@ -8480,6 +8547,8 @@ def classify_boss_error_window(window: dict[str, Any] | None) -> dict[str, Any] 
 def _has_valid_chat_identity(dialog: dict[str, Any] | None) -> tuple[bool, str]:
     if not isinstance(dialog, dict):
         return False, "dialog_unavailable"
+    if dialog.get("native_identity_conflict"):
+        return False, "conversation_id_mismatch"
     cname = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
     if not cname or cname in _PLACEHOLDER_CHAT_CANDIDATE_NAMES:
         return False, "missing_candidate_identity"
@@ -8508,6 +8577,23 @@ def _chat_job_titles_compatible(expected_job: str, actual_job: str) -> bool:
     return False
 
 
+def _chat_native_expectations(dialog: dict[str, Any]) -> dict[str, str]:
+    return {
+        "expected_native_conv_id": str(dialog.get("native_conversation_id") or ""),
+        "expected_native_candidate_id": str(dialog.get("native_candidate_id") or ""),
+        "expected_native_geek_id": str(dialog.get("native_geek_id") or ""),
+        "expected_native_account_id": str(dialog.get("native_account_id") or ""),
+    }
+
+
+def _chat_native_conflict(expected: dict[str, Any], observed: dict[str, Any]) -> bool:
+    observed_ids = _chat_native_expectations(observed)
+    return bool(observed.get("native_identity_conflict")) or any(
+        value and observed_ids[key] and value != observed_ids[key]
+        for key, value in _chat_native_expectations(expected).items()
+    )
+
+
 def _chat_dialog_matches_expected(
     dialog: dict[str, Any] | None,
     *,
@@ -8516,11 +8602,16 @@ def _chat_dialog_matches_expected(
     expected_conv_id: str = "",
     expected_native_conv_id: str = "",
     expected_native_candidate_id: str = "",
+    expected_native_geek_id: str = "",
+    expected_native_account_id: str = "",
+    require_native_ids: bool = False,
 ) -> tuple[bool, str]:
     valid_id, id_reason = _has_valid_chat_identity(dialog)
     if not valid_id:
         return False, id_reason
     assert isinstance(dialog, dict)
+    if expected_native_account_id and dialog.get("native_account_id") != expected_native_account_id:
+        return False, "conversation_account_mismatch"
     cur_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
     cur_job = " ".join(str(dialog.get("job_title") or "").split()).strip()
     cur_cid = str(dialog.get("conversation_id") or "").strip()
@@ -8539,15 +8630,17 @@ def _chat_dialog_matches_expected(
         return False, "conversation_candidate_mismatch"
     if exp_job and not _chat_job_titles_compatible(exp_job, cur_job):
         return False, "conversation_job_mismatch"
-    dialog_candidate_id = str(dialog.get("native_candidate_id") or "").strip()
-    if expected_native_candidate_id and dialog_candidate_id and dialog_candidate_id != expected_native_candidate_id:
-        return False, "conversation_id_mismatch"
-    if exp_native:
-        if dialog_native and dialog_native != exp_native:
+    for key, expected_id in (
+        ("native_candidate_id", expected_native_candidate_id),
+        ("native_geek_id", expected_native_geek_id),
+    ):
+        observed_id = str(dialog.get(key) or "").strip()
+        if expected_id and (observed_id or require_native_ids) and observed_id != expected_id:
             return False, "conversation_id_mismatch"
-        # Native ids are authoritative when both sides expose them; when the
-        # right pane has no native row id, the verified name+job pair is the
-        # strongest available signal (same as the locked send gate).
+    if exp_native:
+        observed_native = dialog_native or (cur_cid if cur_cid.startswith("boss-conv-") else "")
+        if (observed_native or require_native_ids) and observed_native != exp_native:
+            return False, "conversation_id_mismatch"
         return True, "ok"
     if exp_cid and cur_cid and exp_cid != cur_cid:
         # A composite row id carries preview/date/position while the right
@@ -8736,10 +8829,10 @@ def _extract_chat_native_candidate_identity(row: Any, walker: Any = None) -> tup
     return "", ""
 
 
-def _unique_geek_id(values: Any) -> str:
+def _extract_geek_ids(values: Any) -> set[str]:
     # Only the same explicit namespace is comparable across resume and chat.
     # Bare UIA runtime IDs and friend/boss/uid tokens can collide with geek IDs.
-    ids = {
+    return {
         match.group(1)
         for value in values
         for match in re.finditer(
@@ -8747,6 +8840,10 @@ def _unique_geek_id(values: Any) -> str:
             value or "", re.I,
         )
     }
+
+
+def _unique_geek_id(values: Any) -> str:
+    ids = _extract_geek_ids(values)
     return next(iter(ids)) if len(ids) == 1 else ""
 
 
@@ -9237,7 +9334,8 @@ def extract_chat_conversations(
         native_token, native_source = _extract_chat_native_row_identity(row, walker)
         native_conv_id = _chat_native_conversation_id(native_token) if native_token else ""
         native_candidate_token, native_candidate_source = _extract_chat_native_candidate_identity(row, walker)
-        native_geek_id = _unique_geek_id(raw for raw, _ in _chat_native_id_sources(row, walker))
+        geek_ids = _extract_geek_ids(raw for raw, _ in _chat_native_id_sources(row, walker))
+        native_geek_id = next(iter(geek_ids)) if len(geek_ids) == 1 else ""
         name_norm = " ".join(str(parsed.get("candidate_name") or "").split()).strip()
         title_norm = " ".join(str(parsed.get("job_title") or "").split()).strip()
         date_norm = " ".join(str(parsed.get("date") or "").split()).strip()
@@ -9271,6 +9369,7 @@ def extract_chat_conversations(
             "native_conversation_id": native_conv_id,
             "native_candidate_id": native_candidate_token,
             "native_geek_id": native_geek_id,
+            "native_identity_conflict": len(geek_ids) > 1,
             "identity_source": identity_source,
             "identity_conflict_source": "",
             "identity_slot": 0,
@@ -9349,6 +9448,7 @@ def extract_current_chat_dialog(
     account_ids: set[str] = set()
     account_id_pattern = re.compile(r"(?:^|[?&#;])(?:bossAccountId|recruiterId)=([A-Za-z0-9_-]{4,128})(?=$|[&#;])", re.I)
     candidate_ids: set[str] = set()
+    pane_geek_ids: set[str] = set()
     class_msg_nodes: list[Any] = []
     right_lists: list[tuple[dict[str, int], Any]] = []
     right_texts: list[tuple[dict[str, int], str]] = []
@@ -9379,6 +9479,7 @@ def extract_current_chat_dialog(
                     continue
                 match_candidate = _CHAT_CANDIDATE_ID_TOKEN_RE.search(raw_candidate_source)
                 if match_candidate:
+                    pane_geek_ids.update(_extract_geek_ids((raw_candidate_source,)))
                     token_candidate = match_candidate.group(1).strip("_-")
                     if len(token_candidate) >= 4:
                         candidate_ids.add(token_candidate)
@@ -9791,6 +9892,8 @@ def extract_current_chat_dialog(
     selected_candidate_id = str((selected_conv or {}).get("native_candidate_id") or "").strip()
     if selected_candidate_id:
         candidate_ids.add(selected_candidate_id)
+    if selected_geek_id := str((selected_conv or {}).get("native_geek_id") or "").strip():
+        pane_geek_ids.add(selected_geek_id)
     native_candidate_id = next(iter(candidate_ids)) if len(candidate_ids) == 1 else ""
     row_id = str((selected_conv or {}).get("conversation_id") or "")
     row_base_id = str((selected_conv or {}).get("identity_base_id") or "")
@@ -9808,7 +9911,11 @@ def extract_current_chat_dialog(
         "native_conversation_id": native_conv_id,
         "native_account_id": next(iter(account_ids)) if len(account_ids) == 1 else "",
         "native_candidate_id": native_candidate_id,
-        "native_geek_id": str((selected_conv or {}).get("native_geek_id") or "") if len(candidate_ids) == 1 else "",
+        "native_identity_conflict": (
+            len(account_ids) > 1 or len(candidate_ids) > 1 or len(pane_geek_ids) > 1
+            or bool((selected_conv or {}).get("native_identity_conflict"))
+        ),
+        "native_geek_id": next(iter(pane_geek_ids)) if len(pane_geek_ids) == 1 else "",
         "archive_messages": archive_messages,
         "selected_row_id": row_id,
         "chat_diagnostics": diagnostics,

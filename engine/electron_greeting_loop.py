@@ -400,7 +400,9 @@ def candidate_fingerprint(card: be.RecommendCard) -> str:
     """Compute a deterministic, PII-free candidate ID from card text + layout."""
     cleaned = [re.sub(r"\s+", " ", str(t or "")).strip() for t in card.texts
                if str(t or "").strip() and str(t).strip() != "已查看"]
-    if cleaned:
+    if card.native_geek_id:
+        raw = f"geek\x1f{card.native_account_id}\x1f{card.native_geek_id}"
+    elif cleaned:
         raw = "\x1f".join(cleaned)
     else:
         raw = f"row={card.row_index}:col={card.card_index}:bounds={card.bounds}"
@@ -409,12 +411,19 @@ def candidate_fingerprint(card: be.RecommendCard) -> str:
 
 
 def _card_relocation_key(card: be.RecommendCard) -> tuple[str, tuple[str, ...]]:
+    if card.native_identity_conflict:
+        return "", ()
+    if card.native_geek_id:
+        return "geek", (card.native_account_id, card.native_geek_id)
     # Activity and view badges can change between the card scan and the next UIA traversal.
     facts = {
         " ".join(str(raw or "").split()) for raw in card.texts
         if not be._is_volatile_overlay_text(raw) and str(raw).strip() != "已查看"
     }
-    return _extract_card_primary_name(card), tuple(sorted(facts))
+    name = _extract_card_primary_name(card)
+    if not name or len(facts) < 2:
+        return "", ()
+    return name, (card.native_account_id, *sorted(facts))
 
 
 def _card_visit_key(card: be.RecommendCard) -> str:
@@ -429,10 +438,14 @@ _CARD_LEADING_NAME_SPLIT_RE = re.compile(r"[\s·|｜/、，,(\[（【]+")
 
 def _extract_card_primary_name(card: be.RecommendCard) -> str:
     """Extract the primary candidate display name from a RecommendCard's leading text node (never substring)."""
+    if card.source_candidate_name:
+        return " ".join(card.source_candidate_name.split())
     for raw in card.texts or ():
         s = " ".join(str(raw or "").split()).strip()
         if not s or be._is_volatile_overlay_text(s):
             continue
+        if re.fullmatch(r"[A-Za-z][A-Za-z'’.-]*(?: [A-Za-z][A-Za-z'’.-]*)*|[^\W\d_][*＊]+|[*＊]{2,}", s):
+            return s
         if (
             re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", s)
             or re.fullmatch(r"[\u4e00-\u9fa5](?:先生|女士|同学|师傅)", s)
@@ -444,12 +457,19 @@ def _extract_card_primary_name(card: be.RecommendCard) -> str:
             or re.fullmatch(r"[\u4e00-\u9fa5](?:先生|女士|同学|师傅)", head)
         ):
             return head
+        break
     return ""
 
 
 def _confirmed_resume_identity(expected: be.ResumeOverlay, observed: be.ResumeOverlay | None) -> bool:
     """Use the content signature only with a scoped anchor and distinguishing evidence."""
-    if observed is None or not expected.candidate_name or not expected.resume_anchor_id:
+    if observed is None or expected.native_identity_conflict or observed.native_identity_conflict:
+        return False
+    if expected.native_account_id and expected.native_account_id != observed.native_account_id:
+        return False
+    if expected.native_geek_id:
+        return expected.native_geek_id == observed.native_geek_id
+    if not expected.candidate_name or not expected.resume_anchor_id:
         return False
     if not any(_is_resume_identity_anchor(value) for value in expected.body_anchors + expected.header_texts):
         return False
@@ -465,6 +485,12 @@ def _is_resume_identity_anchor(value: str) -> bool:
 
 
 def _card_matches_resume(card: be.RecommendCard, overlay: be.ResumeOverlay) -> bool:
+    if card.native_identity_conflict or overlay.native_identity_conflict:
+        return False
+    if card.native_account_id and card.native_account_id != overlay.native_account_id:
+        return False
+    if card.native_geek_id and overlay.native_geek_id:
+        return card.native_geek_id == overlay.native_geek_id
     if not overlay.candidate_name or _extract_card_primary_name(card) != overlay.candidate_name:
         return False
     _, overlay_slots = overlay.stable_feature_tokens()
@@ -1177,10 +1203,10 @@ class ElectronGreetingLoop:
             "review": "转人工复核",
             "unknown": "回执待确认",
         }.get(status, status)
+        log_alias = alias if re.fullmatch(r"[\u4e00-\u9fa5]\*+", alias) else "候选人"
         self._emit_log(
             "info",
-            f"[{disp_zh}] 候选人 {alias} -> {status_label}：{reason_zh}",
-            candidate_alias=alias,
+            f"[{disp_zh}] {log_alias} -> {status_label}",
             display=disp_side,
             decision=status,
         )
@@ -1636,6 +1662,7 @@ class ElectronGreetingLoop:
         reject_sig: str = "",
         reject_overlay: be.ResumeOverlay | None = None,
         expected_card: be.RecommendCard | None = None,
+        expected_account: str = "",
     ) -> be.ResumeOverlay | None:
         deadline = self._monotonic() + max(0.2, float(self.config.open_overlay_timeout_s))
         last_fresh_sig: str = ""
@@ -1657,6 +1684,13 @@ class ElectronGreetingLoop:
                 )
                 saw_previous |= still_previous
                 content_ready = overlay.is_content_ready()
+                if overlay.native_identity_conflict or (expected_account and overlay.native_account_id != expected_account) or (
+                    not still_previous and expected_card is not None
+                    and expected_card.native_geek_id and overlay.native_geek_id
+                    and expected_card.native_geek_id != overlay.native_geek_id
+                ):
+                    self._last_open_failure_reason = "resume_overlay_identity_unverified"
+                    return None
                 matches_card = expected_card is None or _card_matches_resume(expected_card, overlay)
                 saw_unverified_identity |= not still_previous and content_ready and not matches_card
                 if not still_previous and content_ready and matches_card:
@@ -1682,6 +1716,11 @@ class ElectronGreetingLoop:
         """Zero-focus click card open-target via LegacyIAccessible/Invoke and wait for resume overlay."""
         self._last_open_failure_reason = ""
         self._pre_action_gate()
+        if card.native_identity_conflict or (
+            card.native_account_id and self._read_display_name_account() != card.native_account_id
+        ):
+            self._last_open_failure_reason = "resume_card_reacquire_unverified"
+            return None
 
         # Pre-open anti-stuck check: if previous candidate's modal overlay failed to close (e.g. mixed-DPI),
         # close it FIRST so clicking ``card`` never silently bounces off the backdrop onto a stale overlay!
@@ -1698,15 +1737,19 @@ class ElectronGreetingLoop:
                 return None
 
         dispatch_once = getattr(self.boss, "dispatch_action_once", None)
+        expected = _card_relocation_key(card)
+
+        def find_matches() -> list[be.RecommendCard]:
+            return [current for current in self.boss.extract_recommend_cards()
+                    if expected[0] and _card_relocation_key(current) == expected]
+
         if retry or callable(dispatch_once):
-            expected = _card_relocation_key(card)
             deadline = self._monotonic() + 0.6
             scrolled = False
             while True:
                 self._pre_action_gate()
                 self.boss.detect_state(ax_timeout_s=0.3)
-                matches = [current for current in self.boss.extract_recommend_cards()
-                           if expected[0] and _card_relocation_key(current) == expected]
+                matches = find_matches()
                 if len(matches) > 1:
                     self._last_open_failure_reason = "resume_card_reacquire_unverified"
                     return None
@@ -1729,6 +1772,19 @@ class ElectronGreetingLoop:
             self.boss.scroll_into_view(card.element)
             self._sleep(min(0.15, self.config.poll_interval_s))
 
+        self._pre_action_gate()
+        if self.boss.extract_resume_overlay() is not None:
+            self._last_open_failure_reason = "resume_open_retry_overlay_present"
+            return None
+        if retry or callable(dispatch_once):
+            matches = find_matches()
+            if len(matches) != 1 or matches[0].is_offscreen:
+                self._last_open_failure_reason = "resume_card_reacquire_unverified"
+                return None
+            card = matches[0]
+            if card.already_viewed:
+                self._last_open_failure_reason = "already_viewed"
+                return None
         resolver = getattr(self.boss, "resolve_card_open_target", None)
         if callable(resolver):
             open_target = resolver(card)
@@ -1748,8 +1804,8 @@ class ElectronGreetingLoop:
             walker=walker,
         )
         self._pre_action_gate()
-        if self.boss.extract_resume_overlay() is not None:
-            self._last_open_failure_reason = "resume_open_retry_overlay_present"
+        if card.native_account_id and self._read_display_name_account() != card.native_account_id:
+            self._last_open_failure_reason = "resume_card_reacquire_unverified"
             return None
         failed_dispatch = False
         try:
@@ -1771,6 +1827,7 @@ class ElectronGreetingLoop:
             reject_sig=self._last_processed_overlay_sig,
             reject_overlay=self._last_processed_overlay,
             expected_card=card if callable(dispatch_once) else None,
+            expected_account=card.native_account_id,
         )
         if (failed_dispatch and overlay is None
                 and self._last_open_failure_reason == "resume_overlay_open_timeout"
@@ -1790,6 +1847,7 @@ class ElectronGreetingLoop:
             return bool(expected.dialog_automation_id
                         and expected.dialog_automation_id == current.dialog_automation_id
                         and expected.dialog_bounds == current.dialog_bounds
+                        and expected.native_account_id == current.native_account_id
                         and expected.identity_signature() == current.identity_signature())
 
         if overlay is not None and not same_dialog(overlay, target_ov):
@@ -1834,7 +1892,10 @@ class ElectronGreetingLoop:
         except be.BossElectronError as exc:
             if not str(exc).startswith("uia3_action_dispatch_failed"):
                 return None
-        next_ov = self._wait_for_overlay_ready(reject_sig=prev_sig, reject_overlay=current_overlay)
+        next_ov = self._wait_for_overlay_ready(
+            reject_sig=prev_sig, reject_overlay=current_overlay,
+            expected_account=current_overlay.native_account_id,
+        )
         if next_ov is None or not next_ov.capture_bounds():
             return None
         next_sig = next_ov.identity_signature() if hasattr(next_ov, "identity_signature") else ""
@@ -1854,7 +1915,8 @@ class ElectronGreetingLoop:
             self._pre_action_gate()
             # Check original button object first (if live UIA node updated CurrentName in place)
             btn_name = be._element_name(overlay.greeting_button).strip() if overlay.greeting_button is not None else ""
-            if getattr(self.config, "quota_store", None) is None and btn_name in GREETED_CONFIRM_NAMES:
+            if (getattr(self.config, "quota_store", None) is None and not overlay.native_account_id
+                    and not overlay.native_geek_id and btn_name in GREETED_CONFIRM_NAMES):
                 return "sent", f"button_flipped_to:{btn_name}"
 
             # Re-inspect refreshed overlay from adapter and re-verify candidate identity
@@ -1870,7 +1932,7 @@ class ElectronGreetingLoop:
                     return "sent", f"overlay_button_flipped_to:{refreshed.greeting_button_name}"
                 for txt in refreshed.sidebar_texts:
                     if any(hint in txt for hint in SUCCESS_RECEIPT_HINTS):
-                        return "sent", f"overlay_success_hint:{txt}"
+                        return "sent", "overlay_success_hint"
 
             remaining = deadline - self._monotonic()
             if remaining <= 0:
@@ -1992,8 +2054,6 @@ class ElectronGreetingLoop:
             )
 
     def _read_display_name_account(self) -> str:
-        if not self.config.on_candidate_display_name:
-            return ""
         read_account = getattr(self.boss, "read_bound_native_account_id", None)
         if callable(read_account):
             with contextlib.suppress(Exception):
@@ -2389,8 +2449,7 @@ class ElectronGreetingLoop:
         coworker_pass_note = str(coworker_res.get("pass_note") or "").strip()
         if coworker_pass_note:
             _, disp_zh = self._current_display_info()
-            alias = _extract_candidate_alias(card, candidate_id, overlay=overlay)
-            self._emit_log("info", f"[{disp_zh}] 候选人 {alias}：{coworker_pass_note}")
+            self._emit_log("info", f"[{disp_zh}] 候选人：{coworker_pass_note}")
 
         # 5. Cropped PrintWindow(PW_RENDERFULLCONTENT=2) + anti-black/white assertion + Windows OCR
         ocr_started_mono = self._monotonic()
@@ -2750,6 +2809,18 @@ class ElectronGreetingLoop:
                     if close_when_done:
                         self._close_resume_overlay(overlay)
                     return blocked
+                # The reservation may take time. Send only against the same
+                # candidate and a freshly resolved control after authorization.
+                try:
+                    refreshed = self._refresh_resume_identity(overlay)
+                    if refreshed is None or refreshed.greeting_button_name != "打招呼":
+                        raise _LoopHalt("resume_identity_unconfirmed_before_greet")
+                    dispatch = self._prepare_greeting_dispatch(refreshed.greeting_button)
+                    if dispatch is None:
+                        raise _LoopHalt("greeting_dispatch_unavailable")
+                except Exception:
+                    store.resolve(account, token, "not-sent")
+                    raise
                 if self._stop_event.is_set() or self._pause_event.is_set():
                     store.resolve(account, token, "not-sent")
                     return "greeting_dispatch_revoked"
@@ -3202,9 +3273,8 @@ class ElectronGreetingLoop:
                     ov_sig = cur_ov.identity_signature() if hasattr(cur_ov, "identity_signature") else ""
                     cid = f"overlay-{ov_sig}" if ov_sig else f"current-resume-{step_idx}-{uuid.uuid4().hex[:8]}"
                     seen_candidates.add(cid)
-                    alias = _extract_candidate_alias(None, cid, overlay=cur_ov)
                     if step_idx == 1:
-                        self._emit_log("info", f"[{disp_zh}] 强制从当前开始打招呼：已定位当前打开简历（{alias}），直接评估推进")
+                        self._emit_log("info", f"[{disp_zh}] 强制从当前开始打招呼：已定位当前打开简历，直接评估推进")
                     summary.viewed += 1
                     opened_at = self._monotonic()
                     card_txt = "\n".join(

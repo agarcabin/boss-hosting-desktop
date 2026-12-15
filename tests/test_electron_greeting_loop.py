@@ -20,7 +20,7 @@ Covers (100% mocked, zero real BOSS clicks, zero network calls, zero PII):
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -1048,6 +1048,38 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         self.assertEqual(result.stop_reason, "job_quotas_finished")
         self.assertEqual(store.snapshot("account-a", "job-a")["completed"], 1)
         self.assertEqual(store.snapshot("account-a", "job-b")["completed"], 2)
+
+    def test_native_identity_switch_after_quota_authorization_cancels_dispatch(self):
+        for field in ("native_geek_id", "native_account_id"):
+            with self.subTest(field=field):
+                profile = _write_job_md(self.tmp_dir, min_view_s=0)
+                store = egl.GreetingQuotas(self.tmp_dir / f"quota-{field}.sqlite3")
+                store.set_target("account-a", "job-a", 1)
+                harness = _MockBossHarness([
+                    _CandidateFixture("quota-identity", ["电子测试 3年"], "电子测试与产线检验经验。"),
+                ])
+                loop = self._quota_loop(profile, harness, store, ["job-a"])
+                build_overlay = harness._build_overlay
+
+                def identified_overlay(candidate):
+                    overlay = build_overlay(candidate)
+                    overlay.native_geek_id = "fixture-geek"
+                    overlay.native_account_id = "fixture-native-account"
+                    return overlay
+
+                harness._build_overlay = identified_overlay
+                authorize = store.authorize_dispatch
+
+                def switch_after_authorization(account, token):
+                    result = authorize(account, token)
+                    harness.active_overlay = replace(harness.active_overlay, **{field: "replacement-id"})
+                    return result
+
+                store.authorize_dispatch = switch_after_authorization
+                result = loop.run()
+                self.assertEqual(result.stop_reason, "resume_identity_unconfirmed_before_greet")
+                self.assertEqual(harness.greet_clicks, 0)
+                self.assertIsNone(store.snapshot("account-a", "job-a")["pending"])
 
     def test_rotation_reloads_a_job_raised_from_zero_during_the_run(self):
         profile = _write_job_md(self.tmp_dir)

@@ -83,6 +83,7 @@ _CHAT_DIAGNOSTIC_REASONS = frozenset({
     "conversation_row_not_clickable", "conversation_not_opened", "conversation_switch_timeout",
     "foreground_input_deferred",
     "conversation_mismatch", "conversation_candidate_mismatch", "conversation_job_mismatch",
+    "conversation_account_mismatch",
     "conversation_id_mismatch", "missing_candidate_identity", "missing_job_identity",
     "missing_conversation_id", "anomaly:human_verification_required", "anomaly:login_expired",
     "boss_app_error", "anomaly:boss_app_error", "boss_error_dialog_blocks_chat_pane",
@@ -117,11 +118,11 @@ def mask_candidate_alias(raw_name: str) -> str:
     s = llm_client.redact_pii(str(raw_name or "").strip())
     if not s:
         return "候选人"
-    if re.fullmatch(r"[\u4e00-\u9fa5](?:先生|女士|同学|师傅)", s) or re.fullmatch(r"[\u4e00-\u9fa5]\*+", s):
+    if re.fullmatch(r"[\u4e00-\u9fa5]\*+", s):
         return s
     if re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", s):
         return f"{s[0]}{'*' * (len(s) - 1)}"
-    return s[:12]
+    return "候选人"
 
 
 def extract_latest_candidate_question(messages: list[dict[str, Any]], *, allow_fallback: bool = False) -> str:
@@ -809,7 +810,7 @@ class ElectronAutoReplyController:
                 name_source=name_source,
                 name_owner=name_owner,
             )
-            self._log("warning", f"会话 {alias}（{job_title}）重试已达上限，已转人工跟进：{reason}")
+            self._log("warning", f"会话 {alias}（{job_title}）重试已达上限，已转人工跟进")
 
     def _clear_pending_retry_conversation(self, conversation_id: str) -> None:
         cid = str(conversation_id or "").strip()
@@ -831,8 +832,14 @@ class ElectronAutoReplyController:
         archive_scope: str = "",
         name_owner: str = "",
         run_id: str | None = None,
+        target_row: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         valid_id, id_reason = be._has_valid_chat_identity(dialog)
+        native_identity = be._chat_native_expectations(dialog)
+        if target_row is not None:
+            for key, value in be._chat_native_expectations(target_row).items():
+                if value:
+                    native_identity[key] = value
         # The cloud request must carry the mapping resolved for this exact
         # conversation. Never let a partially populated mapping fall through to
         # the platform client's active-job context.
@@ -975,7 +982,7 @@ class ElectronAutoReplyController:
             except Exception as exc:
                 self._log_job_diagnostic(trace_id, "cloud_generate", ok=False, reason="cloud_generate_failed")
                 err_msg = f"云端知识库生成回复失败（{alias}）：{llm_client.redact_pii(str(exc))[:120]}"
-                self._log("error", err_msg)
+                self._log("error", "云端知识库生成回复失败")
                 return {
                     "ok": False,
                     "action": "error",
@@ -1010,7 +1017,7 @@ class ElectronAutoReplyController:
                 with self._state_lock:
                     self._stats["skipped"] += 1
                 self._replied_fingerprints.add(turn_fp)
-                self._log("info", f"会话 {alias} 无需自动追发（{skip_reason}）")
+                self._log("info", f"会话 {alias} 无需自动追发")
                 return {"ok": True, "action": "skipped", "reason": skip_reason, "candidate_alias": alias, "job_title": job_title}
 
             if action != "reply":
@@ -1028,7 +1035,7 @@ class ElectronAutoReplyController:
                         name_source=dialog,
                         name_owner=name_owner,
                     )
-                self._log("warning", f"已转人工接管 {alias}（{job_title}）：{handoff_reason}")
+                self._log("warning", f"已转人工接管 {alias}（{job_title}）")
                 return {
                     "ok": False,
                     "action": "manual",
@@ -1064,7 +1071,7 @@ class ElectronAutoReplyController:
             needs_verification = bool(gen_result.get("needs_verification", False))
 
             if preview_only:
-                self._log("info", f"[预览] 当前对话框 {alias}（{job_title}）拟回复：{full_reply_text}")
+                self._log("info", f"[预览] 已生成 {alias}（{job_title}）的回复")
                 return {
                     "ok": True,
                     "preview_only": True,
@@ -1122,6 +1129,7 @@ class ElectronAutoReplyController:
                 expected_candidate_name=candidate_name,
                 expected_job_title=job_title,
                 expected_conversation_id=conv_id,
+                **native_identity,
                 safety_check_fn=safety_check,
                 cancel_check_fn=cancel_check_fn,
                 **archive_args,
@@ -1186,7 +1194,7 @@ class ElectronAutoReplyController:
                         "message": msg,
                     }
                 msg = f"发送回复未确认成功（{alias}）：{err_reason}"
-                self._log("warning", msg)
+                self._log("warning", f"发送回复未确认成功（{alias}）：{_chat_diagnostic_reason(err_reason)}")
                 return {
                     "ok": False,
                     "action": "unconfirmed" if pending_verification else "error",
@@ -1303,7 +1311,7 @@ class ElectronAutoReplyController:
             nav_res = self.boss.ensure_chat_page()
             if not nav_res.get("ok"):
                 if trigger != "standalone_poll":
-                    self._log("warning", f"自动回复切换「消息」页未就绪：{nav_res.get('reason')}")
+                    self._log("warning", f"自动回复切换「消息」页未就绪：{_chat_diagnostic_reason(nav_res.get('reason'))}")
                 return {
                     "ok": False,
                     "reason": str(nav_res.get("reason") or "chat_page_unavailable"),
@@ -1313,15 +1321,15 @@ class ElectronAutoReplyController:
 
             navigated_chat = bool(nav_res.get("navigated")) or nav_res.get("previous_module") != "chat"
             known_titles = self._known_boss_job_titles()
-            name_account = self._read_name_account() if name_owner else ""
+            name_account = self._read_name_account()
             conversations = self.boss.scan_chat_conversations(
                 recover_unread_tab=(badge_count > 0), known_job_titles=known_titles,
             )
-            if name_account and name_account == self._read_name_account():
+            if name_account != self._read_name_account():
+                return {"ok": False, "reason": "conversation_account_mismatch", "replied_count": 0}
+            if name_account:
                 for row in conversations:
                     row["native_account_id"] = name_account
-            elif name_account:
-                name_owner = ""
             unread_items = [c for c in conversations if c.get("is_unread")]
 
             with self._state_lock:
@@ -1535,7 +1543,7 @@ class ElectronAutoReplyController:
                             "candidate_alias": alias, "job_title": row_job, "active_alert": alert, "message": msg,
                         })
                         break
-                    self._log("warning", f"未能打开目标会话 {alias}（已拦截防错发）：{open_reason}")
+                    self._log("warning", f"未能打开目标会话 {alias}（已拦截防错发）：{_chat_diagnostic_reason(open_reason)}")
                     outcomes.append(
                         {
                             "ok": False,
@@ -1553,7 +1561,7 @@ class ElectronAutoReplyController:
                     expected_name=cand_name,
                     expected_job=row_job,
                     expected_conv_id=row_conv_id,
-                    expected_native_conv_id=str(item.get("native_conversation_id") or ""),
+                    **be._chat_native_expectations(item),
                 )
                 dlg_job = " ".join(str(dialog.get("job_title") or "").split()).strip()
                 self._log_job_diagnostic(
@@ -1636,6 +1644,7 @@ class ElectronAutoReplyController:
                     archive_scope=archive_scope,
                     name_owner=name_owner,
                     run_id=run_id,
+                    target_row=item,
                 )
                 outcomes.append(res)
                 if res.get("ok") and res.get("action") == "replied":
@@ -1930,7 +1939,7 @@ class ElectronAutoReplyController:
                 except Exception as exc:
                     if run_cancel.is_set():
                         break
-                    self._log("warning", f"自动回复轮询异常：{type(exc).__name__}: {exc}")
+                    self._log("warning", f"自动回复轮询异常：{type(exc).__name__}")
                 if run_cancel.is_set():
                     break
                 self._wake_event.wait(timeout=self.poll_interval_s)
