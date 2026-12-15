@@ -25,11 +25,18 @@ class ReplyPlatformSessionTests(unittest.TestCase):
                 ("before_write", [], []),
                 ("before_submit", [101], []),
                 ("first_receipt", [101], [101]),
+                ("before_write_back", [], []),
+                ("before_submit_back", [101], []),
+                ("first_receipt_back", [101], [101]),
             ):
                 with self.subTest(monitor=monitor, timing=timing):
                     self._check_reply(monitor, timing, expected_writes, expected_submits)
+            for timing in ("unchanged", "first_receipt", "first_receipt_back"):
+                with self.subTest(monitor=monitor, timing=timing, clock_refresh=True):
+                    expected = [101, 101] if timing == "unchanged" else [101]
+                    self._check_reply(monitor, timing, expected, expected, clock_refresh=True)
 
-    def _check_reply(self, monitor, timing, expected_writes, expected_submits):
+    def _check_reply(self, monitor, timing, expected_writes, expected_submits, *, clock_refresh=False):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             client = PlatformClient(
@@ -43,6 +50,12 @@ class ReplyPlatformSessionTests(unittest.TestCase):
                 native_account_id="fixture-boss", editor_element=Node(be.CT_EDIT),
                 send_button=Node(be.CT_BUTTON),
             )
+            if clock_refresh:
+                boss.current.update(
+                    native_candidate_id="fixture-candidate",
+                    selected_row_native_candidate_id="fixture-candidate",
+                    chat_diagnostics={"same_header_identity_count": 1},
+                )
             boss.current["messages"][0]["text"] = "Synthetic question about shift duration?"
             if monitor:
                 boss.conversations = [dict(row, is_selected=True, is_unread=False, unread_count=0)]
@@ -70,7 +83,7 @@ class ReplyPlatformSessionTests(unittest.TestCase):
                     client.logout(revoke_remote=False)
                     return
                 client.login("fixture-b", "synthetic", remember_password=False)
-                if timing == "switch_back":
+                if timing.endswith("_back"):
                     client.login("fixture-a", "synthetic", remember_password=False)
 
             def http(req, **kwargs):
@@ -102,9 +115,9 @@ class ReplyPlatformSessionTests(unittest.TestCase):
                 if writes and not submits:
                     draft_reads += 1
                 if not switched and answer_read and (
-                    (timing == "before_write" and not writes)
-                    or (timing == "before_submit" and draft_reads == 2)
-                    or (timing == "first_receipt" and len(submits) == 1)
+                    (timing.startswith("before_write") and not writes)
+                    or (timing.startswith("before_submit") and draft_reads == 2)
+                    or (timing.startswith("first_receipt") and len(submits) == 1)
                 ):
                     change_session()
                 return dialog
@@ -124,6 +137,8 @@ class ReplyPlatformSessionTests(unittest.TestCase):
                     "role": "recruiter", "id": f"r{len(submits)}", "text": boss.current["draft"],
                 })
                 boss.current["draft"] = ""
+                if clock_refresh and len(submits) == 1:
+                    boss.current["selected_row_id"] = "conv-fixture-row-refreshed"
 
             adapter.read_current_chat_dialog = read_dialog
             mapping = {"mapped": True, "job_id": 1, "company_id": 2, "reply_enabled": True}
@@ -153,7 +168,7 @@ class ReplyPlatformSessionTests(unittest.TestCase):
                 self.assertEqual(result["action"], "cancelled")
                 self.assertEqual(result["reason"], "cancelled:platform_session_changed")
                 commit.assert_not_called()
-                if timing == "first_receipt":
+                if timing.startswith("first_receipt"):
                     self.assertEqual(result["sent_texts"], submitted_texts)
                     self.assertTrue(result["pending_verification"])
                     self.assertEqual(
