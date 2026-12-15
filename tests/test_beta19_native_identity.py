@@ -220,6 +220,8 @@ class NativeIdentityTests(unittest.TestCase):
                 for name in names:
                     boss = _IdentityReplyBoss([])
                     boss.open_chat_conversation(_row_item(candidate_name=name))
+                    boss.current["native_account_id"] = "boss-fixture"
+                    boss.read_bound_native_account_id = lambda: "boss-fixture"
                     platform = _FakePlatformForReply()
                     platform.candidate_name_scope = lambda: "synthetic-owner"
                     controller = ElectronAutoReplyController(
@@ -234,9 +236,12 @@ class NativeIdentityTests(unittest.TestCase):
                     })
                     with patch.object(controller, "_build_cloud_engine", return_value=(cloud, lambda: None)):
                         result = controller.force_reply_current_dialog(preview_only=True)
+                        boss.read_bound_native_account_id = lambda: "other-boss-fixture"
+                        other_account = controller.force_reply_current_dialog(preview_only=True)
                     self.assertTrue(result["ok"], result)
                     self.assertEqual(result["candidate_name"], name)
                     self.assertIn(name, result["reply_text"])
+                    self.assertEqual(other_account["candidate_name"], "")
                     self.assertEqual(boss.sent_batches, [])
                 event_text = json.dumps([call.args for call in events.call_args_list], ensure_ascii=False)
             copy_text = server._rpc_logs_copy_text({})["text"]
