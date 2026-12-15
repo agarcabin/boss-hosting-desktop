@@ -101,6 +101,9 @@ boss-hosting-desktop/
 │   ├── ledger.py                       # SQLite 运行台账与统计
 │   └── combined_reply/                 # 自动回复、静默队列与 RAG 问答子模块
 ├── scripts/
+│   ├── stage-windows-sidecar.ps1       # 暂存 NSIS 与便携包共用的内置 Python、依赖和引擎
+│   ├── test-windows-packages.ps1       # 在 Windows CI 中核对安装包与便携包的文件布局
+│   ├── test-bundled-sidecar.ps1        # 用隔离状态目录检查内置 Sidecar 启动与版本 RPC
 │   └── privacy_gate.py                 # 零凭据/零 PII/零内网私密路径门禁扫描脚本
 ├── tests/                              # Python 离线单元测试集（45+ 测试文件；含 test_structured_resume_telemetry.py 简历解析/复核 WebP/7 天清理）
 └── docs/
@@ -135,6 +138,8 @@ boss-hosting-desktop/
 - **离线持久化重试队列**：离线或未登录时将已脱敏报告写入 `%LOCALAPPDATA%\BossHostingDesktop\error_reports_queue.json`，登录后、一键自检时或手动点击「补传离线报告」自动补传。
 
 ### 4. 已验证核心业务能力（前期迭代与实机修补）
+- **Beta.19 运行与候选人身份**。额度授权后重新核对原生账号、候选人身份和招呼控件，再以新控件发起动作并核对同一候选人的回执。身份冲突撤销预留并记录人工复核。暂停或停止撤销预留，留下未发送记录，恢复后重新获取操作对象。自动回复在执行前重新核对原生会话与候选人身份。
+- **Windows 安装包 Sidecar**。NSIS 和便携包共用已暂存的内置 Python、依赖和引擎。Windows CI 检查两类产物的目录布局，并从产物内启动 Sidecar 读取版本。
 - **每岗每日招呼额度（D05/D18，本地实现）**。托管页为当前所选岗展示剩余、已完成和每日总目标，经 `run.greeting_quota` / `run.set_greeting_quota` / `run.resolve_greeting_receipt` 读写。修改总目标保留当天已完成量，设为 0 跳过该岗主动招呼。桌面端启动（`daily_quota: true`）使用已保存的目标与成功回执，按本机自然日计算；旧 API 显式传入 `target_count` 的单次目标语义保持不变。多岗轮转共用现有 BOSS 频控与异常冻结。
 - **独立居中登录窗 + 任务栏可见 + 动态贴合高度**：顶部标题精确为「招呼托管平台桌面端」，极简默认视图仅展示账号/密码、同行左侧「注册账号」外部浏览器跳转（`<platformBaseUrl>/?tab=register`）+ 右侧默认勾选「记住密码」、「立即登录」与默认收起的「高级设置」（展开收纳服务器地址、登录时打开 BOSS、DPAPI 加密说明与本机离线模式）；通过 `ResizeObserver` + `resize_standalone_auth_window` 紧密自适应高度无滚动条，且经 `set_skip_taskbar(false)` + `WS_EX_APPWINDOW` 常驻 Windows 任务栏；
 - **175% 高 DPI 纯物理像素伴生外挂与联合伪全屏**：
@@ -160,6 +165,8 @@ boss-hosting-desktop/
 ## 三、当前待办与端云联调注意事项
 
 **Beta.19 待审**。Rust 1.92.0 的 Windows GNU 全目标检查和 50 项宿主单测已在本机通过。本机缺少 MSVC `link.exe`，正式发布所用的 MSVC 编译、测试和打包仍待 Windows CI。Astra 审查及 item 108 实机验收仍待完成，覆盖托盘、原生最大化三种入口和 175% 多屏、真实姓名来源与时长上报。
+
+**Beta.19 本地集成待验**。运行、安装包和候选人身份三路已集成。平台账号隔离待追加，追加后重新执行全量回归、构建检查和隐私门禁。安装与升级仍需在 Windows CI 生成产物后验证。
 
 1. **云端 `/platform/api/v1/desktop/updates/latest` 历史 `v0.1.0` 已拦截 + Beta 发布记录补齐**：
    - 经 `2026-12-11` Wave 2-B 实测，线上 `GET /platform/api/v1/desktop/updates/latest`（`stable` 与 `beta`）已由服务端数据库基线接管（`source: database`，`latest_version: 0.0.1`），**不再返回历史归档 `v0.1.0`**；桌面端同时保留 Python/Rust 双侧防 `v0.1.0` 回退保护。
@@ -215,6 +222,11 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.2-beta.19` — `2026-12-15`（本地三路集成）
+
+- 整合运行撤销、登录检测及使用时长补报，安装和便携包的内置 Sidecar，以及招呼和回复的候选人身份复核。
+- 增加交叉回归，覆盖额度授权后原生候选人或账号变化、身份冲突及暂停撤销。检查无误点、额度回执落盘、候选人台账和恢复后重新授权。
 
 ### `v0.0.2-beta.19` — `2026-12-15`（本地待审，item 108）
 

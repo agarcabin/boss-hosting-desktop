@@ -1050,7 +1050,11 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         self.assertEqual(store.snapshot("account-a", "job-b")["completed"], 2)
 
     def test_native_identity_switch_after_quota_authorization_cancels_dispatch(self):
-        for field in ("native_geek_id", "native_account_id"):
+        for field, replacement in (
+            ("native_geek_id", "replacement-id"),
+            ("native_account_id", "replacement-id"),
+            ("native_identity_conflict", True),
+        ):
             with self.subTest(field=field):
                 profile = _write_job_md(self.tmp_dir, min_view_s=0)
                 store = egl.GreetingQuotas(self.tmp_dir / f"quota-{field}.sqlite3")
@@ -1072,14 +1076,22 @@ class ElectronGreetingLoopTests(unittest.TestCase):
 
                 def switch_after_authorization(account, token):
                     result = authorize(account, token)
-                    harness.active_overlay = replace(harness.active_overlay, **{field: "replacement-id"})
+                    harness.active_overlay = replace(harness.active_overlay, **{field: replacement})
                     return result
 
                 store.authorize_dispatch = switch_after_authorization
                 result = loop.run()
                 self.assertEqual(result.stop_reason, "resume_identity_unconfirmed_before_greet")
-                self.assertEqual(harness.greet_clicks, 0)
-                self.assertIsNone(store.snapshot("account-a", "job-a")["pending"])
+                self.assertEqual((harness.greet_clicks, harness.close_clicks), (0, 0))
+                snapshot = store.snapshot("account-a", "job-a")
+                self.assertEqual((snapshot["pending"], snapshot["completed"]), (None, 0))
+                with store.transaction() as db:
+                    self.assertEqual(db.execute("SELECT status FROM receipts").fetchall(), [("not-sent",)])
+                self.assertEqual(result.review, 1)
+                self.assertEqual(result.candidate_outcomes[0]["reason"], result.stop_reason)
+                with contextlib.closing(egl.ledger.connect(self.db_path)) as db:
+                    statuses = db.execute("SELECT status FROM candidates WHERE run_id=?", (result.run_id,))
+                    self.assertEqual([row[0] for row in statuses], ["review"])
 
     def test_rotation_reloads_a_job_raised_from_zero_during_the_run(self):
         profile = _write_job_md(self.tmp_dir)
@@ -1223,6 +1235,36 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         with store.transaction() as db:
             receipts = dict(db.execute("SELECT token, status FROM receipts"))
         self.assertEqual(receipts, {authorized[0]: "not-sent", authorized[1]: "sent"})
+        self.assertEqual([item["status"] for item in result.candidate_outcomes], ["not-sent", "sent"])
+        with contextlib.closing(egl.ledger.connect(self.db_path)) as db:
+            statuses = db.execute("SELECT status FROM candidates WHERE run_id=? ORDER BY rowid", (result.run_id,))
+            self.assertEqual([row[0] for row in statuses], ["not-sent", "sent"])
+
+    def test_force_current_pause_after_authorization_revokes_before_exit(self):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        store.set_target("account-a", "job-a", 1)
+        candidate = _CandidateFixture("fixture-current", ["电子测试 3年"], "电子测试与产线检验经验。")
+        harness = _MockBossHarness([candidate])
+        loop = self._quota_loop(profile, harness, store, ["job-a"])
+        loop.config.start_mode = "force_current_resume"
+        harness.active_candidate = candidate
+        harness.active_overlay = harness._build_overlay(candidate)
+        authorize = store.authorize_dispatch
+
+        def authorize_then_pause(account, token):
+            self.assertIsNone(authorize(account, token))
+            loop.request_pause()
+
+        store.authorize_dispatch = authorize_then_pause
+        result = loop.run()
+        self.assertEqual((result.state, result.stop_reason), ("paused", "manual_pause"))
+        self.assertEqual(harness.events_log, [])
+        self.assertEqual([item["status"] for item in result.candidate_outcomes], ["not-sent"])
+        snapshot = store.snapshot("account-a", "job-a")
+        self.assertEqual((snapshot["pending"], snapshot["completed"]), (None, 0))
+        with store.transaction() as db:
+            self.assertEqual(db.execute("SELECT status FROM receipts").fetchall(), [("not-sent",)])
 
     def test_platform_greeting_limit_stops_rotation_account_wide(self):
         profile = _write_job_md(self.tmp_dir)

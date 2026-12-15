@@ -804,6 +804,7 @@ class ElectronGreetingLoop:
 
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
+        self._pause_generation = 0
         self._wake_event = threading.Event()
         self._config_lock = threading.RLock()
         self._active_mapping_context: dict[str, Any] | None = None
@@ -859,6 +860,7 @@ class ElectronGreetingLoop:
 
     def request_pause(self, reason: str = "manual_pause") -> None:
         self._pause_event.set()
+        self._pause_generation += 1
         self._pause_duration(reason)
         self._wake_event.set()
 
@@ -2797,6 +2799,7 @@ class ElectronGreetingLoop:
                         self._close_resume_overlay(overlay)
                     return blocked
                 try:
+                    pause_generation = self._pause_generation
                     self._pre_action_gate()
                     self._quota_context()
                 except Exception:
@@ -2813,22 +2816,48 @@ class ElectronGreetingLoop:
                 # candidate and a freshly resolved control after authorization.
                 try:
                     refreshed = self._refresh_resume_identity(overlay)
-                    if refreshed is None or refreshed.greeting_button_name != "打招呼":
+                    if refreshed is None:
                         raise _LoopHalt("resume_identity_unconfirmed_before_greet")
+                    if refreshed.greeting_button is None or refreshed.greeting_button_name != "打招呼":
+                        raise _LoopHalt("greeting_dispatch_unavailable")
                     dispatch = self._prepare_greeting_dispatch(refreshed.greeting_button)
                     if dispatch is None:
                         raise _LoopHalt("greeting_dispatch_unavailable")
+                    self._quota_context()
+                    # A resume can clear the event while the UIA read is in flight.
+                    if (
+                        self._stop_event.is_set()
+                        or self._pause_event.is_set()
+                        or pause_generation != self._pause_generation
+                    ):
+                        raise _LoopHalt("greeting_dispatch_revoked")
+                except _LoopHalt as halt:
+                    store.resolve(account, token, "not-sent")
+                    revoked = halt.reason in ("manual_pause", "manual_stop", "greeting_dispatch_revoked")
+                    reason = "greeting_dispatch_revoked" if revoked else halt.reason
+                    status = "not-sent" if revoked else "review"
+                    if revoked:
+                        summary.skipped += 1
+                    else:
+                        summary.review += 1
+                    self._ledger_record_candidate(
+                        candidate_id, status=status, electronic_opened=True, reason=reason,
+                        duration_seconds=self._monotonic() - opened_at,
+                    )
+                    summary.candidate_outcomes.append(
+                        {"candidate_id": candidate_id, "status": status, "reason": reason}
+                    )
+                    if revoked:
+                        return reason
+                    raise
                 except Exception:
                     store.resolve(account, token, "not-sent")
                     raise
-                if self._stop_event.is_set() or self._pause_event.is_set():
-                    store.resolve(account, token, "not-sent")
-                    return "greeting_dispatch_revoked"
                 try:
                     dispatch()
                 except Exception as exc:
                     raise _LoopHalt("greeting_receipt_pending") from exc
-                final_status, receipt_reason = self._verify_greeting_receipt(overlay)
+                final_status, receipt_reason = self._verify_greeting_receipt(refreshed)
                 if token and final_status in ("sent", "not-sent"):
                     store.resolve(account, token, final_status)
         finally:
