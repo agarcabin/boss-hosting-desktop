@@ -401,6 +401,14 @@ export interface PlatformRetryQueueFlushResult {
   message?: string;
 }
 
+export interface GreetingQuota {
+  target: number;
+  completed: number;
+  remaining: number;
+  day: string;
+  pending: { token: string; day: string; opened_at: string } | null;
+}
+
 export interface RunStatusResult {
   ok?: boolean;
   code?: string;
