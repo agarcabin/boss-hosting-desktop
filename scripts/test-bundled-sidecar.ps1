@@ -1,0 +1,119 @@
+param(
+    [Parameter(Mandatory)] [string] $Bundle,
+    [Parameter(Mandatory)] [string] $State,
+    [Parameter(Mandatory)] [string] $Version,
+    [Parameter(Mandatory)] [string] $Channel
+)
+
+$ErrorActionPreference = 'Stop'
+$bundleRoot = (Resolve-Path -LiteralPath $Bundle).ProviderPath
+$stateRoot = (Resolve-Path -LiteralPath $State).ProviderPath
+$desktop = Join-Path $stateRoot 'desktop'
+$python = Join-Path $bundleRoot 'runtime/python/python.exe'
+$server = Join-Path $bundleRoot 'engine/hosting_sidecar/server.py'
+foreach ($file in @($python, $server)) {
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing bundled file $file" }
+}
+
+$pipeName = "BossHostingDesktop_${PID}_$([guid]::NewGuid().ToString('N'))"
+function New-BundledPythonProcess([string] $Arguments) {
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $python
+    $start.Arguments = $Arguments
+    $start.WorkingDirectory = $stateRoot
+    $start.UseShellExecute = $false
+    $start.RedirectStandardInput = $true
+    $start.EnvironmentVariables.Clear()
+    $start.EnvironmentVariables['SystemRoot'] = $env:SystemRoot
+    $start.EnvironmentVariables['windir'] = $env:windir
+    $start.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
+    $start.EnvironmentVariables['BOSS_HOSTING_DESKTOP_STATE_DIR'] = $stateRoot
+    $start.EnvironmentVariables['BOSS_DESKTOP_DIR'] = $desktop
+    $start.EnvironmentVariables['LOCALAPPDATA'] = $stateRoot
+    $start.EnvironmentVariables['APPDATA'] = $stateRoot
+    $start.EnvironmentVariables['USERPROFILE'] = $stateRoot
+    $start.EnvironmentVariables['TEMP'] = $stateRoot
+    $start.EnvironmentVariables['TMP'] = $stateRoot
+    $start.EnvironmentVariables['HTTP_PROXY'] = 'http://127.0.0.1:1'
+    $start.EnvironmentVariables['HTTPS_PROXY'] = 'http://127.0.0.1:1'
+    $start.EnvironmentVariables['NO_PROXY'] = ''
+    return [Diagnostics.Process]::Start($start)
+}
+
+function Wait-ForProcess($Process, [string] $Label) {
+    if (-not $Process.WaitForExit(30000)) {
+        $Process.Kill()
+        $Process.WaitForExit()
+        throw "$Label timed out"
+    }
+    if ($Process.ExitCode -ne 0) { throw "$Label exited with code $($Process.ExitCode)" }
+}
+
+$imports = New-BundledPythonProcess '-I -B -c "import shutil; assert shutil.which(''python.exe'') is None; import comtypes, cryptography, cv2, openpyxl, PIL, pypdf, sqlite3"'
+try { Wait-ForProcess $imports 'Bundled Python imports' } finally { $imports.Dispose() }
+
+$pipe = [IO.Pipes.NamedPipeServerStream]::new(
+    $pipeName, [IO.Pipes.PipeDirection]::InOut, 1,
+    [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous
+)
+$sidecar = $null
+try {
+    $connection = $pipe.WaitForConnectionAsync()
+    $sidecar = New-BundledPythonProcess "-I -B `"$server`" --pipe `"\\.\pipe\$pipeName`" --parent-pid $PID"
+    $random = [byte[]]::new(32)
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($random) } finally { $rng.Dispose() }
+    $nonce = [BitConverter]::ToString($random).Replace('-', '').ToLowerInvariant()
+    $sidecar.StandardInput.WriteLine($nonce)
+    $sidecar.StandardInput.Close()
+    if (-not $connection.Wait(15000)) { throw 'Bundled sidecar did not connect to the named pipe' }
+
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $writer = [IO.StreamWriter]::new($pipe, $utf8, 1024, $true)
+    $writer.AutoFlush = $true
+    $reader = [IO.StreamReader]::new($pipe, $utf8, $false, 1024, $true)
+
+    function Invoke-Sidecar([int] $Id, [string] $Method, [hashtable] $Params) {
+        $writer.WriteLine((@{ jsonrpc = '2.0'; id = $Id; method = $Method; params = $Params } |
+            ConvertTo-Json -Compress))
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        while ($deadline.ElapsedMilliseconds -lt 15000) {
+            $read = $reader.ReadLineAsync()
+            if (-not $read.Wait([Math]::Max(0, 15000 - [int]$deadline.ElapsedMilliseconds)) -or $null -eq $read.Result) {
+                throw "No sidecar reply for $Method"
+            }
+            $response = $read.Result | ConvertFrom-Json
+            if ($response.id -ne $Id) { continue } # Async sidecar notification
+            if ($response.error -or $response.jsonrpc -ne '2.0') { throw "RPC $Method failed" }
+            return $response.result
+        }
+        throw "Timed out waiting for $Method"
+    }
+
+    $hello = Invoke-Sidecar 1 'auth.hello' @{ token = $nonce; client = 'boss-hosting-desktop'; protocol = '2.0' }
+    $health = Invoke-Sidecar 2 'system.health' @{}
+    if (-not $hello.authenticated -or $hello.pid -ne $sidecar.Id -or
+        -not $health.ok -or $health.pid -ne $sidecar.Id -or
+        $health.engine.version -ne $Version -or $health.engine.channel -ne $Channel -or
+        $health.engine.epoch -ne 2 -or $health.state_dir -ne $stateRoot -or $health.boss_running) {
+        throw 'Bundled sidecar identity, health or state isolation check failed'
+    }
+    $greetings = Invoke-Sidecar 3 'run.greeting_records' @{ scope = 'all'; offset = 0; limit = 1 }
+    if (-not $greetings.ok -or $greetings.effective_scope -ne 'all' -or
+        $null -eq $greetings.items -or $greetings.items.Count -ne 0 -or
+        $null -eq $greetings.counts.all -or $greetings.counts.all -ne 0) {
+        throw 'Unexpected greeting record response for clean state'
+    }
+    $replies = Invoke-Sidecar 4 'reply.records.list' @{ scope = 'all'; offset = 0; limit = 1 }
+    if (-not $replies.ok -or $null -eq $replies.sent_records -or $replies.sent_records.Count -ne 0 -or
+        $null -eq $replies.total -or $replies.total -ne 0) {
+        throw 'Unexpected reply record response for clean state'
+    }
+    Write-Host "Bundled Python, named-pipe health and both record RPCs passed ($Version, $bundleRoot)"
+} finally {
+    $pipe.Dispose()
+    if ($sidecar) {
+        if (-not $sidecar.WaitForExit(5000)) { $sidecar.Kill(); $sidecar.WaitForExit() }
+        $sidecar.Dispose()
+    }
+}
