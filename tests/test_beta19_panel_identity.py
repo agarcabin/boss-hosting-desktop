@@ -20,6 +20,7 @@ from test_item92_chat_metadata import OBSERVED, _bubble, row_item
 
 class ChatFixture:
     def __init__(self, *, row_id="conversationId=thread-original", pane_id="thread-original"):
+        self.document_bounds = dict(x=0, y=0, width=1100, height=800)
         self.row = row_item(row_id)
         self.row.CurrentClassName = "selected"
         self.row._children[1].CurrentName = "合成甲"
@@ -58,7 +59,7 @@ class ChatFixture:
     def read(self, **_kwargs):
         walker = Walker()
         doc = walker.link(Node(
-            be.CT_DOCUMENT, bounds={"x": 0, "y": 0, "width": 1100, "height": 800},
+            be.CT_DOCUMENT, bounds=self.document_bounds,
             children=[
                 Node(be.CT_LIST, children=[self.row]),
                 Node(be.CT_GROUP, class_name="ui-dropmenu-label",
@@ -300,6 +301,102 @@ class PanelIdentityTests(unittest.TestCase):
                 _, messages, _, _, key = self.force_reply(fixture, lambda _: {"action": "manual"})
                 self.assertEqual(messages, [(key, text) for text in expected])
                 self.assertEqual((fixture.writes, fixture.submits), ([], []))
+
+    def test_visible_transcript_rows_near_header_are_read_and_archived(self):
+        expected = ["First synthetic question?", "Second synthetic question?"]
+        for scale in (1, 1.75):
+            for positioned in (False, True):
+                # The actual header ends at 120; 144 was the estimated cutoff at 100% DPI.
+                for bottom in (128, 141, 142, 143, 144, 145, 146, 190):
+                    with self.subTest(scale=scale, positioned=positioned, first_bottom=bottom):
+                        fixture = ChatFixture()
+                        fixture.wrap_name_text((be.CT_BUTTON, be.CT_PANE))
+                        fixture.editor._bounds = dict(x=480, y=620, width=450, height=48)
+                        rows = []
+                        if bottom in (128, 190):
+                            rows.append(Node(be.CT_LIST_ITEM, is_offscreen=True, name="Earlier offscreen message",
+                                             bounds=dict(x=480, y=60, width=320, height=20)))
+                        for seq, (y, body) in enumerate(zip((bottom - 20, 220), expected), 1):
+                            box = dict(x=480, y=y, width=320, height=20)
+                            rows.append(Node(be.CT_LIST_ITEM, bounds=box,
+                                             automation_id=f"messageId=fixture-{seq};msgSeq={seq}",
+                                             children=[Node(be.CT_TEXT, name=body, bounds=box)]))
+                        bounds = dict(x=480, y=120, width=460, height=465) if positioned else None
+                        fixture.bubbles[:] = [Node(be.CT_LIST, bounds=bounds, children=rows)]
+                        contacts = fixture.related_contacts()
+                        contacts._children[0].CurrentAutomationId = "messageId=related-001"
+                        fixture.header._children[0]._children.append(contacts)
+
+                        def scaled(box):
+                            return {k: round(v * scale) for k, v in box.items()}
+
+                        def scale_tree(node):
+                            node._bounds = scaled(node._bounds)
+                            for child in node._children:
+                                scale_tree(child)
+
+                        fixture.document_bounds = scaled(fixture.document_bounds)
+                        for node in (fixture.row, fixture.header, fixture.editor, *fixture.bubbles):
+                            scale_tree(node)
+                        dialog = fixture.read()
+                        _, archived, _, _, key = self.force_reply(fixture, lambda _: {"action": "manual"})
+                        self.assertEqual(([m["text"] for m in dialog["messages"]], archived),
+                                         (expected, [(key, text) for text in expected]))
+                        self.assertEqual((fixture.writes, fixture.submits), ([], []))
+
+    def test_separate_contact_list_cannot_replace_or_supply_messages(self):
+        for has_transcript in (False, True):
+            for owner in ("named_list", "aria_listbox", "sidebar", "row_preview", "embedded_collection", "in_message"):
+                with self.subTest(has_transcript=has_transcript, owner=owner):
+                    fixture = ChatFixture()
+                    fixture.editor._bounds = dict(x=480, y=620, width=450, height=48)
+                    box = dict(x=780, y=220, width=150, height=24)
+                    contacts = Node(be.CT_LIST, name="相关联系人", bounds=box, children=[
+                        Node(be.CT_LIST_ITEM, name="合成甲", automation_id=f"messageId=related-{n}",
+                             bounds=box, children=[Node(be.CT_TEXT, name="合成甲", bounds=box)]) for n in range(3)
+                    ])
+                    if owner == "aria_listbox":
+                        contacts.CurrentName = ""
+                        contacts.CurrentAriaRole = "listbox"
+                    if owner == "sidebar":
+                        contacts.CurrentName = ""
+                        contacts = Node(be.CT_GROUP, class_name="chat-sidebar", children=[contacts])
+                    if owner == "row_preview":
+                        fixture.row._children.append(_bubble("preview-001", 1, "item-friend", "List preview", y=150))
+                    rows = [_bubble(f"fixture-{n}", n, "", f"Synthetic question {n}", y=220 + 50 * n)
+                            for n in (1, 2)] if has_transcript else []
+                    for row in rows:
+                        row.CurrentClassName = ""
+                    if owner == "embedded_collection":
+                        rows.append(Node(be.CT_GROUP, class_name="related-contacts", bounds=box, children=[contacts]))
+                    if owner == "in_message" and rows:
+                        rows[0]._children.append(contacts)
+                    fixture.bubbles[:] = [Node(be.CT_LIST, children=rows)] if rows else []
+                    if owner not in ("row_preview", "embedded_collection", "in_message"):
+                        fixture.bubbles.insert(0 if owner == "named_list" else len(fixture.bubbles), contacts)
+                    expected = ["Synthetic question 1", "Synthetic question 2"] if has_transcript else []
+                    dialog = fixture.read()
+                    _, archived, _, _, key = self.force_reply(fixture, lambda _: {"action": "manual"})
+                    self.assertEqual(([m["text"] for m in dialog["messages"]], archived),
+                                     (expected, [(key, text) for text in expected]))
+                    self.assertEqual((fixture.writes, fixture.submits), ([], []))
+
+    def test_only_one_fallback_list_can_claim_the_transcript(self):
+        for competing_id in (False, True):
+            with self.subTest(competing_id=competing_id):
+                fixture = ChatFixture()
+                fixture.editor._bounds = dict(x=480, y=620, width=450, height=48)
+                actual = fixture.bubbles[0]
+                actual.CurrentClassName = ""
+                box = be._element_bounds(actual)
+                other = [Node(be.CT_TEXT, name="Separate list entry", bounds=box,
+                              automation_id=f"msgId=other-{i}" if competing_id else "") for i in range(3)]
+                fixture.bubbles[:] = [Node(be.CT_LIST, children=other), Node(be.CT_LIST, children=[actual])]
+                dialog = fixture.read()
+                _, archived, _, _, key = self.force_reply(fixture, lambda _: {"action": "manual"})
+                expected = [] if competing_id else ["Fixture A question?"]
+                self.assertEqual(([m["text"] for m in dialog["messages"]], archived),
+                                 (expected, [(key, text) for text in expected]))
 
     def test_selected_row_cannot_borrow_ids_from_nested_contacts(self):
         fixture = ChatFixture(row_id="", pane_id="")

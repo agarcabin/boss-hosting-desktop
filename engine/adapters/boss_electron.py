@@ -1761,14 +1761,21 @@ def iter_raw_children(element: Any, walker: Any = None) -> list[Any]:
     return []
 
 
-def iter_raw_descendants(root: Any, *, walker: Any = None, max_nodes: int = 4000) -> list[Any]:
+def iter_raw_descendants(
+    root: Any, *, walker: Any = None, max_nodes: int = 4000,
+    skip_subtree: Callable[[Any], bool] | None = None,
+) -> list[Any]:
     """Breadth-first RawView traversal under ``root`` (excluding ``root`` itself)."""
     if not _is_live_element(root):
         return []
     result: list[Any] = []
     q: deque[Any] = deque(iter_raw_children(root, walker))
-    while q and len(result) < max_nodes:
+    for _ in range(max_nodes):
+        if not q:
+            break
         node = q.popleft()
+        if skip_subtree is not None and skip_subtree(node):
+            continue
         result.append(node)
         for child in iter_raw_children(node, walker):
             q.append(child)
@@ -8810,6 +8817,8 @@ _CHAT_CANDIDATE_ID_TOKEN_RE = re.compile(
     r"\s*[=:_/?#-]\s*([A-Za-z0-9_-]{4,})",
     re.I,
 )
+_CHAT_MESSAGE_ID_RE = re.compile(r"(?:^|[?&#;])(?:messageId|msgId)=([A-Za-z0-9_-]{4,128})(?=$|[&#;])", re.I)
+_CHAT_MESSAGE_SEQ_RE = re.compile(r"(?:^|[?&#;])(?:messageSeq|msgSeq)=([0-9]{1,18})(?=$|[&#;])", re.I)
 # Kept as a compatibility alias for callers that only care about conversation ids.
 _CHAT_NATIVE_ID_TOKEN_RE = _CHAT_CONVERSATION_ID_TOKEN_RE
 _CHAT_NATIVE_OPAQUE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,}$")
@@ -9285,7 +9294,7 @@ def extract_chat_conversations(
         text_source = "descendant_text"
         lower_texts: list[str] = []
         row_nodes = list(_chat_scoped_descendants(row, walker, 40))
-        for sub, ct, classes, _ in row_nodes:
+        for sub, ct, classes, _, _ in row_nodes:
             s_cls = " ".join(classes).lower()
             if any(k in s_cls for k in ("badge-count", "red-point", "unread-dot", "badge-dot")):
                 has_unread_class = True
@@ -9457,7 +9466,7 @@ def extract_chat_conversations(
         if has_unread_class and not parsed["is_unread"]:
             parsed["is_unread"] = True
             parsed["unread_count"] = max(1, int(parsed["unread_count"] or 0))
-        sources = _chat_native_id_sources(row, (node for node, _, _, _ in row_nodes))
+        sources = _chat_native_id_sources(row, (node for node, _, _, _, _ in row_nodes))
         native_token, native_source = _extract_chat_native_row_identity(row, sources)
         native_conv_id = _chat_native_conversation_id(native_token) if native_token else ""
         native_candidate_token, native_candidate_source = _extract_chat_native_candidate_identity(sources)
@@ -9555,7 +9564,24 @@ _CHAT_COLLECTION_ARIA_ROLES = frozenset({
 _CHAT_CONTACT_COLLECTION_CLASSES = {
     "contact-list", "contacts-list", "related-contacts", "related-contact-list", "related-contacts-list",
 }
+_CHAT_CONTACT_LIST_NAMES = {"联系人", "相关联系人", "联系人列表", "contacts", "related contacts"}
+_CHAT_CONTACT_ROW_OR_LIST_CLASSES = _CHAT_CONTACT_COLLECTION_CLASSES | {"geek-item-wrap"}
+_CHAT_SIDEBAR_CLASS_RE = re.compile(r"(?:^|[-_])(?:sidebar|side[-_]panel)(?:$|[-_])")
 _CHAT_UNRELATED_CLASSES = _CHAT_CONTACT_COLLECTION_CLASSES | {"item-friend", "item-myself", "item-system"}
+
+
+def _auxiliary_chat_collection(node: Any, ct: int | None = None, classes: set[str] | None = None) -> bool:
+    if classes is None:
+        classes = set(_element_class_name(node).split())
+    if classes & _CHAT_CONTACT_ROW_OR_LIST_CLASSES or any(_CHAT_SIDEBAR_CLASS_RE.search(c) for c in classes):
+        return True
+    if ct is None:
+        ct = _element_control_type(node)
+    if ct in (CT_TEXT, CT_IMAGE):
+        return False
+    if ct == CT_LIST and _element_name(node).strip().casefold() in _CHAT_CONTACT_LIST_NAMES:
+        return True
+    return str(_element_prop(node, "CurrentAriaRole", "")).strip().lower() == "listbox"
 
 
 def _unrelated_chat_identity_subtree(node: Any, ct: int, classes: set[str]) -> bool:
@@ -9566,31 +9592,39 @@ def _unrelated_chat_identity_subtree(node: Any, ct: int, classes: set[str]) -> b
     ):
         return True
     # Chromium can expose an ARIA collection as a generic Group, Pane or Custom control.
-    role = str(_element_prop(node, "CurrentAriaRole", "")).strip().lower()
-    return role in _CHAT_COLLECTION_ARIA_ROLES
+    aria_role = str(_element_prop(node, "CurrentAriaRole", "")).strip().lower()
+    return aria_role in _CHAT_COLLECTION_ARIA_ROLES
 
 
 def _chat_scoped_descendants(
     root: Any, walker: Any, limit: int, *, include_unrelated: bool = False,
-) -> Iterator[tuple[Any, int, set[str], bool]]:
+) -> Iterator[tuple[Any, int, set[str], bool, bool]]:
     """Keep ancestry for identity reads while the dialog reader also visits message and editor nodes."""
-    pending = deque((node, True, False) for node in iter_raw_children(root, walker))
+    doc = _element_bounds(root) if include_unrelated else {}
+    pending = deque((node, True, False, include_unrelated) for node in iter_raw_children(root, walker))
     for _ in range(limit):
         if not pending:
             break
-        node, in_scope, in_title = pending.popleft()
+        node, in_scope, in_title, in_transcript = pending.popleft()
         visible = not _element_is_offscreen(node)
         ct = _element_control_type(node)
         classes = set(_element_class_name(node).split())
         in_title = in_title or bool(classes & _CHAT_TITLE_CLASSES)
+        # A sidebar or selection popup owns its rows, even when their preview
+        # exposes a native message ID or uses the same CSS as a chat bubble.
         if classes & _CHAT_CONTACT_COLLECTION_CLASSES:
             continue
+        if in_transcript and ct in (CT_LIST, CT_LIST_ITEM) and doc["width"] > 0:
+            box = _element_bounds(node)
+            if box["width"] > 0 and box["x"] + box["width"] / 2 < doc["x"] + doc["width"] * 0.30:
+                in_transcript = False
+        in_transcript = in_transcript and visible and not in_title and not _auxiliary_chat_collection(node, ct, classes)
         in_scope = in_scope and visible and not _unrelated_chat_identity_subtree(node, ct, classes)
         # Collections embedded in a title cannot provide transcript rows or composer controls either.
         if in_scope or (include_unrelated and not in_title):
-            pending.extend((child, in_scope, in_title) for child in iter_raw_children(node, walker))
+            pending.extend((child, in_scope, in_title, in_transcript) for child in iter_raw_children(node, walker))
             if visible:
-                yield node, ct, classes, in_scope
+                yield node, ct, classes, in_scope, in_transcript
 
 
 def _read_chat_name_field(
@@ -9695,7 +9729,7 @@ def _visible_chat_title_paths(document: Any, bounds: dict[str, int], *, walker: 
 
 def _read_chat_panel_header(
     document: Any, bounds: dict[str, int], *, walker: Any,
-) -> tuple[str, str, str, set[str]] | None:
+) -> tuple[str, str, str, set[str], int] | None:
     visible = list(_visible_chat_title_paths(document, bounds, walker=walker))
     text_nodes = [(path, box, label) for path, box, ct, _, label in visible if ct == CT_TEXT and label]
 
@@ -9755,12 +9789,14 @@ def _read_chat_panel_header(
     # Ancestors can identify the selected field. Siblings elsewhere in the
     # header (menus, separate panels) cannot vouch for the open conversation.
     title_bottom = bounds["y"] + bounds["height"] * 0.18
+    title_boxes = [box for path, box, _, _, _ in visible if path is name_path or path is job_path]
     scope = name_path
     for path, box, ct, classes, _ in visible:
         if len(path) >= len(name_path) or name_path[len(path) - 1] is not path[-1]:
             continue
         if "chat-header" in classes:
             scope = path
+            title_boxes.append(box)
             break
         if scope is name_path and ct == CT_GROUP and box["y"] + box["height"] <= title_bottom:
             scope = path
@@ -9778,7 +9814,44 @@ def _read_chat_panel_header(
                 token = match.group(1).strip("_-")
                 if len(token) >= 4:
                     ids.add(_chat_native_conversation_id(token))
-    return name, job, source, ids
+    header_bottom = max((box["y"] + box["height"] for box in title_boxes if box["height"] > 0),
+                        default=bounds["y"])
+    return name, job, source, ids, header_bottom
+
+
+def _fallback_chat_message_rows(
+    lists: list[tuple[dict[str, int], Any]], walker: Any, doc: dict[str, int],
+    header_bottom: int, editor: dict[str, int],
+) -> list[Any]:
+    """Choose one visible right-pane list, preferring native message evidence to layout alone."""
+    left = doc["x"] + doc["width"] * 0.30
+    right = doc["x"] + doc["width"]
+    bottom = editor["y"] if editor["height"] > 0 else doc["y"] + doc["height"]
+    native_lists: list[list[Any]] = []
+    layout_lists: list[list[Any]] = []
+    for box, node in lists:
+        rows = [child for child in iter_raw_children(node, walker)
+                if _element_control_type(child) in (CT_LIST_ITEM, CT_GROUP, CT_TEXT)
+                and not _element_is_offscreen(child) and not _auxiliary_chat_collection(child)]
+        if not rows:
+            continue
+        # A visible intersection anchors the list. Other visible rows may be
+        # partially scrolled behind the header; their position cannot veto it.
+        boxes = [box] if box["width"] > 0 and box["height"] > 0 else map(_element_bounds, rows)
+        if not any(b["width"] > 0 and b["height"] > 0 and left <= b["x"] < right
+                   and b["y"] < bottom and b["y"] + b["height"] > header_bottom for b in boxes):
+            continue
+        has_native_message = False
+        for row in rows:
+            aid = _element_automation_id(row)
+            if _CHAT_MESSAGE_ID_RE.search(aid) or _CHAT_MESSAGE_SEQ_RE.search(aid):
+                has_native_message = True
+            elif _CHAT_CONVERSATION_ID_TOKEN_RE.search(aid) or _CHAT_CANDIDATE_ID_TOKEN_RE.search(aid):
+                break
+        else:
+            (native_lists if has_native_message else layout_lists).append(rows)
+    candidates = native_lists or layout_lists
+    return candidates[0] if len(candidates) == 1 else []
 
 
 def extract_current_chat_dialog(
@@ -9811,7 +9884,7 @@ def extract_current_chat_dialog(
     header = _read_chat_panel_header(chat_doc_element, doc_b, walker=walker)
     if header is None:
         return {"ok": False, "reason": "conversation_identity_unverified"}
-    header_name, header_job, title_source, pane_conversation_ids = header
+    header_name, header_job, title_source, pane_conversation_ids, header_bottom = header
     gender = ""
     closed = False
     account_ids: set[str] = set()
@@ -9825,7 +9898,7 @@ def extract_current_chat_dialog(
     scan_order: dict[int, int] = {}
 
     nodes = _chat_scoped_descendants(chat_doc_element, walker, 1800, include_unrelated=True)
-    for scan_idx, (desc, ct, cls_tokens, in_scope) in enumerate(nodes):
+    for scan_idx, (desc, ct, cls_tokens, in_scope, in_transcript) in enumerate(nodes):
         scan_order[id(desc)] = scan_idx
         aid_scan = _element_automation_id(desc) if in_scope else ""
         if in_scope and "ui-dropmenu-label" in cls_tokens:
@@ -9866,10 +9939,10 @@ def extract_current_chat_dialog(
             elif ct == CT_GROUP and ("submit" in cls_tokens or "btn-send" in cls_tokens):
                 send_btn = desc
 
-        if "message-item" in cls_tokens or any(t in cls_tokens for t in ("item-friend", "item-myself", "item-system")):
+        if in_transcript and cls_tokens & {"message-item", "item-friend", "item-myself", "item-system"}:
             class_msg_nodes.append(desc)
 
-        if ct == CT_LIST and rel_x >= 0.30:
+        if in_transcript and ct == CT_LIST and rel_x >= 0.30:
             right_lists.append((b, desc))
 
         if ct == CT_TEXT and nm and rel_x >= 0.30:
@@ -9879,7 +9952,7 @@ def extract_current_chat_dialog(
                 gender = "male"
             elif nm in ("女", "女性", "性别：女"):
                 gender = "female"
-            if _is_chat_time_text(nm) and (not has_doc_bounds or rel_y > 0.18):
+            if in_transcript and _is_chat_time_text(nm) and (not has_doc_bounds or rel_y > 0.18):
                 time_text_nodes.append((b, nm, desc))
 
     if len(group_composers) == 1:
@@ -9938,7 +10011,6 @@ def extract_current_chat_dialog(
         }
 
     draft = _normalize_chat_editor_text(_read_chat_editor_raw(editor_el, walker=walker)) if _is_live_element(editor_el) else ""
-    editor_top = _element_bounds(editor_el)["y"] if _is_live_element(editor_el) else (doc_y + int(doc_h * 0.78))
 
     # Extract ordered transcript messages (CSS-class-first, RawView list/geometry fallback)
     messages: list[dict[str, Any]] = []
@@ -9949,33 +10021,8 @@ def extract_current_chat_dialog(
 
     raw_msg_containers: list[Any] = list(class_msg_nodes)
     if not raw_msg_containers and has_doc_bounds and right_lists:
-        # Pick the right-pane transcript List sitting above the editor
-        best_list = None
-        best_count = 0
-        transcript_left = doc_x + doc_w * 0.30
-        title_bottom = doc_y + doc_h * 0.18
-        for lb, l_el in right_lists:
-            if editor_top > 0 and lb["y"] >= editor_top:
-                continue
-            kids = [
-                c
-                for c in iter_raw_children(l_el, walker)
-                if _element_control_type(c) in (CT_LIST_ITEM, CT_GROUP, CT_TEXT)
-            ]
-            # An unpositioned left-hand contact list may also contain selectable rows.
-            # Require visible bounds for the list or its items in the transcript area.
-            boxes = [lb] if lb["width"] > 0 and lb["height"] > 0 else [
-                box for child in kids if (box := _element_bounds(child))["width"] > 0 and box["height"] > 0
-            ]
-            if not boxes or any(
-                box["x"] < transcript_left or box["y"] + box["height"] <= title_bottom for box in boxes
-            ):
-                continue
-            if len(kids) > best_count:
-                best_count = len(kids)
-                best_list = kids
-        if best_list:
-            raw_msg_containers = best_list
+        raw_msg_containers = _fallback_chat_message_rows(right_lists, walker, doc_b, header_bottom,
+                                                        _element_bounds(editor_el))
 
     archive_bounds: list[dict[str, int] | None] = []
     archive_scan_orders: list[int] = []
@@ -10011,7 +10058,7 @@ def extract_current_chat_dialog(
         has_delivery_tag = False
         text_bounds: list[dict[str, int]] = []
         possible_avatars: list[dict[str, int]] = []
-        for sub in iter_raw_descendants(m_node, walker=walker, max_nodes=60):
+        for sub in iter_raw_descendants(m_node, walker=walker, max_nodes=60, skip_subtree=_auxiliary_chat_collection):
             if _element_is_offscreen(sub):
                 continue
             kind = _element_control_type(sub)
@@ -10099,8 +10146,8 @@ def extract_current_chat_dialog(
             role = "candidate"
 
         aid = _element_automation_id(m_node)
-        native_id = re.search(r"(?:^|[?&#;])(?:messageId|msgId)=([A-Za-z0-9_-]{4,128})(?=$|[&#;])", aid, re.I)
-        sequence = re.search(r"(?:^|[?&#;])(?:messageSeq|msgSeq)=([0-9]{1,18})(?=$|[&#;])", aid, re.I)
+        native_id = _CHAT_MESSAGE_ID_RE.search(aid)
+        sequence = _CHAT_MESSAGE_SEQ_RE.search(aid)
         if role != "system" or attachment or exchange:
             internal_time_text = bubble_time_texts[0] if bubble_time_texts else ""
             parsed_internal = (
