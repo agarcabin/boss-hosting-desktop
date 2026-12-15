@@ -4110,7 +4110,7 @@ class SidecarServer:
             "ok": True,
             "sent_records": sent_records,
             "total": total,
-            "takeovers": self._flatten_takeovers(takeovers_data),
+            "takeovers": self._flatten_takeovers(takeovers_data, business_names=True),
             "quiet_queue": list(takeovers_data.get("quiet_queue") or []),
             "rag_channel": "external",
             "reply_status": status,
@@ -4238,10 +4238,10 @@ class SidecarServer:
                 )
         return rows
 
-    def _flatten_takeovers(self, raw: dict[str, Any]) -> list[dict[str, Any]]:
+    def _flatten_takeovers(self, raw: dict[str, Any], *, business_names: bool = False) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         seen_conv: set[str] = set()
-        name_store, owner = self._candidate_name_access()
+        name_store, owner = self._candidate_name_access() if business_names else (None, "")
         for idx, row in enumerate(raw.get("handoffs") or []):
             if not isinstance(row, dict):
                 continue

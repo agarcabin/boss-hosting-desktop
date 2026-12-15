@@ -1,6 +1,6 @@
 [package]
 name = "boss-hosting-desktop"
-version = "0.0.2-beta.18"
+version = "0.0.2-beta.19"
 description = "Independent Windows desktop companion for BOSS Zhipin hosting"
 authors = ["agarcabin"]
 edition = "2021"

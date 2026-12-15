@@ -450,15 +450,24 @@ class TestBeta3Fixes(unittest.TestCase):
         emitted: list[dict] = []
 
         class _ClosedCollector:
-            def collect(self, **_kwargs):
-                return am.BossSignalSnapshot(boss_state="tray_hidden")
+            boss_state = "tray_hidden"
 
-        # Idle state -> send_toast=False, play_sound=False
+            def collect(self, **_kwargs):
+                return am.BossSignalSnapshot(boss_state=self.boss_state)
+
+        collector = _ClosedCollector()
         mon_idle = am.AnomalyMonitor(
-            collector=_ClosedCollector(),
+            collector=collector,
             is_hosting_active=lambda: False,
             on_alert=emitted.append,
         )
+        self.assertFalse(mon_idle.inspect_once().anomaly_detected)
+        self.assertEqual(emitted, [])
+
+        # Losing a previously available window while idle emits a quiet alert.
+        collector.boss_state = "workbench_ready"
+        self.assertFalse(mon_idle.inspect_once().anomaly_detected)
+        collector.boss_state = "tray_hidden"
         res_idle = mon_idle.inspect_once()
         self.assertTrue(res_idle.anomaly_detected)
         self.assertEqual(len(emitted), 1)

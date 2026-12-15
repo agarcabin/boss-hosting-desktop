@@ -102,7 +102,9 @@ export function HostingTab({
   const [offlineFallbackOpen, setOfflineFallbackOpen] = useState<boolean>(false);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const outcomeIds = JSON.stringify((runStatus.recent_outcomes ?? []).slice(0, 3).map((row) => row.id));
-  const outcomeAccount = JSON.stringify([platformStatus.base_url, platformStatus.user, platformStatus.authenticated]);
+  const outcomeAccount = JSON.stringify([
+    platformStatus.base_url, platformStatus.user, platformStatus.authenticated, platformStatus.offline_mode,
+  ]);
   const [outcomeNames, setOutcomeNames] = useState<{ scope: string; names: Record<string, string> }>();
   const outcomeScope = outcomeAccount + outcomeIds;
   useEffect(() => {

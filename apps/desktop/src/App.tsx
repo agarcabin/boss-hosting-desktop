@@ -902,7 +902,15 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
-  const appVersion = hostInfo?.app_version ?? '0.0.2-beta.18';
+  const appVersion = hostInfo?.app_version ?? '0.0.2-beta.19';
+  const recordsAccount = JSON.stringify([
+    platformStatus.base_url,
+    platformStatus.authenticated,
+    platformStatus.offline_mode,
+    platformStatus.user?.id,
+    platformStatus.user?.username,
+    platformStatus.user?.role,
+  ]);
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -1133,6 +1141,7 @@ export function App(): React.JSX.Element {
 
         {activeTab === 'greeting' && (
           <GreetingTab
+            key={recordsAccount}
             initialSubTab={greetingSubTab}
             runStatus={runStatus}
             jobs={jobs}
@@ -1153,6 +1162,7 @@ export function App(): React.JSX.Element {
 
         {activeTab === 'reply' && (
           <ReplyTab
+            key={recordsAccount}
             mappings={mappings}
             jobs={jobs}
             replyQueue={replyQueue}

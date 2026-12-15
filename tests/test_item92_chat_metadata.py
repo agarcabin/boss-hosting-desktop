@@ -567,6 +567,10 @@ class ReplyRecordMetadataTests(unittest.TestCase):
             result = server._rpc_reply_records_list({})
             self.assertEqual(result["sent_records"][0]["candidate_name"], "示例甲")
             self.assertEqual(result["takeovers"][0]["candidate_name"], "示例甲")
+            summary = server._adapt_result_for_desktop(
+                "reply.takeovers.list", server.dispatch("reply.takeovers.list", {})
+            )
+            self.assertIsNone(summary[0]["candidate_name"])
             self.assertIsNone(controller._open_preferences().data["sent_replies"][-1]["candidate_name"])
             platform.candidate_name_scope = lambda: "different-owner"
             result = server._rpc_reply_records_list({})
