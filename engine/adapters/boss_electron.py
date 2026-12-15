@@ -7908,6 +7908,8 @@ class BossElectronAdapter:
         expected_candidate_name: str = "",
         expected_job_title: str = "",
         expected_conversation_id: str = "",
+        expected_selected_row_id: str = "",
+        expected_messages: tuple[tuple[str, str, str], ...] | None = None,
         expected_native_conv_id: str = "",
         expected_native_candidate_id: str = "",
         expected_native_geek_id: str = "",
@@ -7933,6 +7935,8 @@ class BossElectronAdapter:
         locked_name = " ".join(str(expected_candidate_name or "").split()).strip()
         locked_job = " ".join(str(expected_job_title or "").split()).strip()
         locked_conv_id = str(expected_conversation_id or "").strip()
+        locked_row_id = str(expected_selected_row_id or "").strip()
+        locked_messages = expected_messages
         native_identity = {
             "expected_native_conv_id": expected_native_conv_id,
             "expected_native_candidate_id": expected_native_candidate_id,
@@ -7940,11 +7944,27 @@ class BossElectronAdapter:
             "expected_native_account_id": expected_native_account_id,
         }
 
-        def verify_dialog(dialog: dict[str, Any]) -> tuple[bool, str]:
-            return _chat_dialog_matches_expected(
+        def verify_dialog(dialog: dict[str, Any], *, receipt: bool = False) -> tuple[bool, str]:
+            matched, reason = _chat_dialog_matches_expected(
                 dialog, expected_name=locked_name, expected_job=locked_job,
                 expected_conv_id=locked_conv_id, require_native_ids=True, **native_identity,
             )
+            if not matched:
+                return False, reason
+            if native_identity["expected_native_conv_id"] or locked_conv_id.startswith("boss-conv-"):
+                return True, "ok"
+            if (locked_row_id or locked_messages is not None) and (
+                not locked_row_id or dialog.get("selected_row_id") != locked_row_id
+            ):
+                return False, "conversation_id_mismatch"
+            if locked_messages is not None:
+                observed_messages = _chat_message_identity(dialog)
+                if receipt:
+                    # The submitted bubble can append to the transcript while the receipt is polled.
+                    observed_messages = observed_messages[:len(locked_messages)]
+                if observed_messages != locked_messages:
+                    return False, "conversation_id_mismatch"
+            return True, "ok"
 
         def _check_abort_gates() -> dict[str, Any] | None:
             if cancel_check_fn is not None:
@@ -8013,13 +8033,15 @@ class BossElectronAdapter:
                     "sent_texts": list(sent_texts),
                 }
 
-            # Lock all 3 verified identity fields from the first validated read so every subsequent check enforces all 3
+            # Keep the pane and row identities separate through submit and receipt checks.
             if not locked_name:
                 locked_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
             if not locked_job:
                 locked_job = " ".join(str(dialog.get("job_title") or "").split()).strip()
             if not locked_conv_id:
                 locked_conv_id = str(dialog.get("conversation_id") or "").strip()
+            if not locked_row_id:
+                locked_row_id = str(dialog.get("selected_row_id") or "").strip()
             for key, value in _chat_native_expectations(dialog).items():
                 if not native_identity[key]:
                     native_identity[key] = value
@@ -8097,7 +8119,7 @@ class BossElectronAdapter:
             gate_before_submit = _check_abort_gates()
             if gate_before_submit is not None:
                 return gate_before_submit
-            if any(native_identity.values()):
+            if locked_row_id or any(native_identity.values()):
                 refreshed = self.read_current_chat_dialog()
                 matched, reason = verify_dialog(refreshed)
                 if not refreshed.get("ok") or not matched or refreshed.get("closed"):
@@ -8122,7 +8144,7 @@ class BossElectronAdapter:
                     sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.05, deadline - monotonic_fn())))
                     after = self.read_current_chat_dialog()
                     if after.get("ok"):
-                        matched_after, after_reason = verify_dialog(after)
+                        matched_after, after_reason = verify_dialog(after, receipt=True)
                         if not matched_after:
                             return {
                                 "ok": False,
@@ -8141,6 +8163,8 @@ class BossElectronAdapter:
                             and _normalize_chat_editor_text(str(m.get("text") or "")) == target_norm
                         )
                         if not draft_after and after_exact_recruiter > before_exact_recruiter:
+                            if locked_messages is not None:
+                                locked_messages = _chat_message_identity(after)
                             confirmed = True
                             sent_texts.append(text)
                             gate_after_confirm = _check_abort_gates()
@@ -8158,7 +8182,7 @@ class BossElectronAdapter:
                                 ]
                                 on_archive_receipt(after, tuple(matching_ids) if len(matching_ids) == 1 else ())
                             break
-                    elif after.get("reason") in ("conversation_account_mismatch", "conversation_selection_mismatch"):
+                    elif str(after.get("reason") or "").startswith("conversation_"):
                         return {
                             "ok": False, "reason": "conversation_changed_during_send",
                             "detail_reason": after["reason"], "sent_texts": list(sent_texts),
@@ -8596,6 +8620,13 @@ def _chat_native_expectations(dialog: dict[str, Any]) -> dict[str, str]:
         "expected_native_geek_id": str(dialog.get("native_geek_id") or ""),
         "expected_native_account_id": str(dialog.get("native_account_id") or ""),
     }
+
+
+def _chat_message_identity(dialog: dict[str, Any]) -> tuple[tuple[str, str, str], ...]:
+    return tuple(
+        (str(message.get("id") or ""), str(message.get("role") or ""), str(message.get("text") or ""))
+        for message in dialog.get("messages") or ()
+    )
 
 
 def _chat_native_conflict(expected: dict[str, Any], observed: dict[str, Any]) -> bool:

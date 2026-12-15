@@ -37,7 +37,7 @@ for _p in (str(_ENGINE_ROOT), str(_REPLY_SCRIPTS)):
 
 from adapters import boss_electron as be  # noqa: E402
 import anomaly_monitor as anomaly_mod  # noqa: E402
-from chat_archive import chat_archive_keys, chat_candidate_uid  # noqa: E402
+from chat_archive import can_archive_chat_dialog, chat_archive_keys, chat_candidate_uid  # noqa: E402
 from candidate_names import full_name
 import config_provider as cfg_mod  # noqa: E402
 import focus_guard  # noqa: E402
@@ -727,7 +727,8 @@ class ElectronAutoReplyController:
 
     def _business_record_owner(self, owner, dialog) -> str:
         account = str((dialog or {}).get("native_account_id") or "")
-        if not (owner and account and not dialog.get("identity_ambiguous")
+        if not (owner and account and dialog.get("ok", True)
+                and not (dialog.get("identity_ambiguous") or dialog.get("native_identity_conflict"))
                 and account == self._read_name_account() and owner == self._candidate_name_scope()):
             return ""
         return chat_archive_keys(owner, account, "")[0]
@@ -760,7 +761,7 @@ class ElectronAutoReplyController:
         return conversation_key or ""
 
     def _capture_chat_archive(self, scope, dialog, *, cancel_check_fn=None, automatic_ids=()) -> None:
-        if not scope or not dialog.get("ok") or not dialog.get("native_account_id") or not dialog.get("native_conversation_id"):
+        if not scope or not can_archive_chat_dialog(dialog):
             return
         try:
             if (cancel_check_fn is not None and cancel_check_fn()) or self._safety_check() is not None:
@@ -867,8 +868,6 @@ class ElectronAutoReplyController:
                 "message": "当前会话未解析到明确岗位映射，已转人工处理",
             }
         candidate_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
-        if not preview_only:
-            self._observe_chat_name(name_owner, dialog)
         alias = mask_candidate_alias(candidate_name)
         job_title = " ".join(str(dialog.get("job_title") or "").split()).strip()
         # Same masked name + same job can legitimately appear twice on one screen;
@@ -884,6 +883,11 @@ class ElectronAutoReplyController:
             self._log("warning", msg)
             return {"ok": False, "action": "manual", "reason": id_reason, "message": msg}
 
+        if not preview_only:
+            self._observe_chat_name(name_owner, dialog)
+        selected_row_id = str(dialog.get("selected_row_id") or "").strip()
+        pane_conversation_id = str(dialog.get("conversation_id") or "").strip()
+        message_identity = be._chat_message_identity(dialog)
         messages = list(dialog.get("messages") or [])
         draft = str(dialog.get("draft") or "").strip()
 
@@ -1140,7 +1144,9 @@ class ElectronAutoReplyController:
                 segments,
                 expected_candidate_name=candidate_name,
                 expected_job_title=job_title,
-                expected_conversation_id=conv_id,
+                expected_conversation_id=pane_conversation_id,
+                expected_selected_row_id=selected_row_id,
+                expected_messages=message_identity,
                 **native_identity,
                 safety_check_fn=safety_check,
                 cancel_check_fn=cancel_check_fn,
@@ -1205,6 +1211,20 @@ class ElectronAutoReplyController:
                         "question_summary": llm_client.redact_pii(question)[:160],
                         "message": msg,
                     }
+                if not pending_verification and err_reason in (
+                    "conversation_changed_before_send", "conversation_changed_before_submit",
+                    "conversation_selection_mismatch", "conversation_account_mismatch",
+                    "conversation_identity_ambiguous",
+                ):
+                    msg = "发送前无法重新确认会话身份，已转人工处理"
+                    self._log("warning", msg)
+                    with self._state_lock:
+                        self._stats["handoffs"] += 1
+                    self._persist_handoff(
+                        conversation_id=conv_id, candidate_alias=alias, job_title=job_title,
+                        question_summary=question, reason=msg, name_source=dialog, name_owner=name_owner,
+                    )
+                    return {"ok": False, "action": "manual", "reason": err_reason, "message": msg}
                 msg = f"发送回复未确认成功（{alias}）：{err_reason}"
                 self._log("warning", f"发送回复未确认成功（{alias}）：{_chat_diagnostic_reason(err_reason)}")
                 return {
@@ -1381,7 +1401,9 @@ class ElectronAutoReplyController:
                 selected_rows = [row for row in conversations if row.get("is_selected")]
                 if len(selected_rows) == 1 and selected_rows[0].get("native_conversation_id") and self._safety_check() is None:
                     current = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
-                    if current.get("native_conversation_id") == selected_rows[0]["native_conversation_id"]:
+                    if (not selected_rows[0].get("native_identity_conflict")
+                            and current.get("native_conversation_id") == selected_rows[0]["native_conversation_id"]
+                            and not be._chat_native_conflict(selected_rows[0], current)):
                         self._capture_chat_archive(archive_scope, current, cancel_check_fn=cancel_check_fn)
                         if current.get("ok"):
                             self._observe_chat_name(name_owner, current)

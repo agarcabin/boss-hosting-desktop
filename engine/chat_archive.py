@@ -32,6 +32,13 @@ def archive_id(*parts) -> str:
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+def can_archive_chat_dialog(dialog) -> bool:
+    return bool(
+        dialog.get("ok") and not dialog.get("native_identity_conflict")
+        and dialog.get("native_account_id") and dialog.get("native_conversation_id")
+    )
+
+
 def chat_archive_keys(scope: str, native_account_id: str, native_conversation_id: str) -> tuple[str, str]:
     account_key = archive_id("boss-account", scope, native_account_id)
     conversation_key = archive_id("boss-conversation", account_key, native_conversation_id)
@@ -82,11 +89,9 @@ class ChatArchive:
         return db
 
     def capture(self, scope, dialog, *, automatic_ids=(), captured_at=None, metadata_enabled=True):
-        account = dialog.get("native_account_id")
-        conversation = dialog.get("native_conversation_id")
-        if not dialog.get("ok") or not account or not conversation:
+        if not can_archive_chat_dialog(dialog):
             return 0
-        account_key, conversation_key = chat_archive_keys(scope, account, conversation)
+        account_key, conversation_key = chat_archive_keys(scope, dialog["native_account_id"], dialog["native_conversation_id"])
         captured_iso = captured_at or _now_iso()
         bubbles = dialog.get("archive_messages") or []
         ids = [
@@ -136,11 +141,9 @@ class ChatArchive:
         return inserted
 
     def _build_metadata_record(self, scope, dialog, captured_at):
-        account = dialog.get("native_account_id")
-        conversation = dialog.get("native_conversation_id")
-        if not dialog.get("ok") or not account or not conversation:
+        if not can_archive_chat_dialog(dialog):
             return None
-        account_key, conversation_key = chat_archive_keys(scope, account, conversation)
+        account_key, conversation_key = chat_archive_keys(scope, dialog["native_account_id"], dialog["native_conversation_id"])
         if "source_candidate_name" in dialog:
             source_name = _clean_source_text(dialog.get("source_candidate_name"), 128)
         else:
