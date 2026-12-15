@@ -951,6 +951,7 @@ class ElectronAutoReplyController:
             else [{"id": "synthetic-force-0", "role": "candidate", "text": question or "您好，我想了解这个岗位", "kind": "text"}]
         )
         snapshot = {
+            "_candidate_owner": name_owner,
             "conversation_id": conv_id,
             "candidate_name": candidate_name,
             "candidate_uid": conv_id,

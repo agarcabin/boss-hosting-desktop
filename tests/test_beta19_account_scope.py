@@ -10,11 +10,142 @@ import ledger
 from candidate_names import CandidateNames
 from chat_archive import chat_archive_keys
 from hosting_sidecar.server import SidecarServer
-from platform_client import PlatformClient, PlatformTelemetryReporter
+from platform_client import PlatformClient, PlatformClientError, PlatformTelemetryReporter
 from secrets_dpapi import InMemoryMockCipher
 
 
 class AccountScopeTests(unittest.TestCase):
+    def test_knowledge_request_keeps_snapshot_owner_at_credential_selection(self):
+        import cloud
+
+        client = PlatformClient(in_memory=True, base_url="http://127.0.0.1:19011/platform")
+        client._access_token, client._user = "fixture-a", {"id": 101}
+        engine = cloud.Cloud({}, platform_client=client)
+        question = "Synthetic A question about shift duration?"
+        request = {
+            "platform_job_id": 1, "platform_company_id": 2, "defer_side_effects": True,
+            "snapshot": {"messages": [{"role": "candidate", "id": "fixture", "text": question}]},
+        }
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock()
+        response.read.return_value = b'{"reply":"Fixture answer","sources":[]}'
+        with patch("urllib.request.urlopen", return_value=response) as transport:
+            engine._generate_via_platform_knowledge(request)
+            sent = transport.call_args.args[0]
+            body = json.loads(sent.data)
+            self.assertTrue(sent.full_url.endswith("/knowledge/query"))
+            self.assertEqual(sent.get_header("Authorization"), "Bearer fixture-a")
+            self.assertEqual(body["question"], question)
+            self.assertEqual(body["conversation"][0]["text"], question)
+            transport.reset_mock()
+            send_request = client._request_json
+
+            def switch_before_credentials(*args, **kwargs):
+                client._access_token, client._user = "fixture-b", {"id": 102}
+                return send_request(*args, **kwargs)
+
+            with patch.object(client, "_request_json", side_effect=switch_before_credentials):
+                with self.assertRaisesRegex(PlatformClientError, "candidate_owner_changed"):
+                    engine._generate_via_platform_knowledge(request)
+            transport.assert_not_called()
+            request["snapshot"]["_candidate_owner"] = engine._candidate_owner
+            new_engine = cloud.Cloud({}, platform_client=client)
+            with self.assertRaisesRegex(PlatformClientError, "candidate_owner_changed"):
+                new_engine.generate(request)
+            transport.assert_not_called()
+
+    def test_legacy_knowledge_retry_rechecks_snapshot_owner(self):
+        import cloud
+
+        client = PlatformClient(in_memory=True)
+        client._access_token, client._user = "fixture-a", {"id": 101}
+        engine = cloud.Cloud({}, platform_client=client)
+        snapshot = {"_candidate_owner": client.candidate_name_scope()}
+
+        def switch_account(_delay):
+            client._access_token, client._user = "fixture-b", {"id": 102}
+
+        with (
+            patch.object(cloud, "load_key", return_value="fixture-key"),
+            patch.object(engine.opener, "open", side_effect=TimeoutError) as transport,
+            patch.object(cloud.time, "sleep", side_effect=switch_account),
+        ):
+            with self.assertRaisesRegex(PlatformClientError, "candidate_owner_changed"):
+                engine.request_knowledge("api/v1/reply", {"question": "Fixture question"}, snapshot, api=True)
+            transport.assert_called_once()
+            self.assertEqual(transport.call_args.args[0].get_header("X-api-key"), "fixture-key")
+        client._access_token, client._user = "fixture-a", {"id": 101}
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock()
+        response.read.return_value = b'{"ok":true}'
+        with (
+            patch.object(cloud, "load_key", return_value="fixture-key"),
+            patch.object(engine.opener, "open", side_effect=[TimeoutError, response]) as transport,
+            patch.object(cloud.time, "sleep"),
+        ):
+            result = engine.request_knowledge("api/v1/reply", {"question": "Fixture question"}, snapshot, api=True)
+            self.assertTrue(result["ok"])
+            self.assertEqual(transport.call_count, 2)
+
+    def test_run_summary_requires_current_run_owner(self):
+        from test_beta11_auto_reply_identity import _IdentityReplyBoss, _make_test_provider
+
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            client = PlatformClient(in_memory=True)
+            client._access_token, client._user = "fixture-a", {"id": 101}
+            boss = _IdentityReplyBoss([])
+            boss.read_current_native_account_id = lambda: "fixture-native"
+            server = SidecarServer(
+                bearer_token="f" * 64, platform_client=client, boss_adapter=boss,
+                provider=_make_test_provider(path), db_path=path / "ledger.db",
+                reply_db_path=path / "reply.db", reply_prefs_root=path,
+            )
+            account_a = server._rpc_records_account({})
+            with contextlib.closing(server._open_ledger()) as db:
+                db.execute("""
+                    INSERT INTO runs (run_id, started_at, deadline_at, target, profile_path, profile_hash, admission_build_id)
+                    VALUES ('run-a', 'fixture', '', 1, 'fixture-a.md', 'test',
+                            (SELECT build_id FROM installation_admission WHERE id=1))
+                """)
+                db.execute("INSERT INTO greeting_record_owners VALUES ('run-a', '', ?)", (account_a,))
+                db.execute("""
+                    INSERT INTO candidates (candidate_hash, project, run_id, status, created_at, updated_at)
+                    VALUES ('fixture', 'test', 'run-a', 'sent', 'fixture', 'fixture')
+                """)
+            server._active_run_id = "run-a"
+            server._active_job_owner = account_a
+            server._active_job_title = "Synthetic Job A"
+            server._active_wordbook_owner = account_a
+            server._active_wordbook_info = {"title": "Synthetic Wordbook A"}
+            own_status = server._rpc_run_status({})
+            self.assertEqual(own_status["active_job_title"], "Synthetic Job A")
+            self.assertEqual(own_status["active_wordbook"]["title"], "Synthetic Wordbook A")
+            self.assertEqual(own_status["completed_count"], 1)
+            self.assertEqual(own_status["stats"]["greeted"], 1)
+            client._access_token, client._user = "fixture-b", {"id": 102}
+            with patch.object(server, "emit_event") as events:
+                server._on_loop_progress("run-a", {
+                    "stage": "candidate_processed", "detail": "sent", "stats": {"sent": 9, "replied": 3},
+                })
+                method, pushed_status = events.call_args.args
+                self.assertEqual(method, "event.run_state")
+            for other_status in (server._rpc_run_status({}), server._rpc_run_status({"run_id": "run-a"}), pushed_status):
+                self.assertEqual(other_status["records_account"], server._rpc_records_account({}))
+                self.assertEqual(other_status["state"], own_status["state"])
+                self.assertEqual(other_status["completed_count"], 0)
+                self.assertEqual(other_status["stats"]["greeted"], 0)
+                self.assertEqual(other_status["stats"]["replied"], 0)
+                self.assertIsNone(other_status["active_job_title"])
+                self.assertIsNone(other_status["active_wordbook"])
+                self.assertIsNone(other_status.get("profile_path"))
+                self.assertEqual(other_status["recent_outcomes"], [])
+            server._active_run_id = None
+            self.assertIsNone(server._rpc_run_status({})["active_job_title"])
+            self.assertIsNone(server._rpc_run_status({})["active_wordbook"])
+
     def test_candidate_retry_survives_restart_and_waits_for_original_owner(self):
         with tempfile.TemporaryDirectory() as root:
             kwargs = dict(in_memory=True, retry_queue_path=Path(root) / "queue.json",

@@ -456,9 +456,10 @@ def enrich(request, cfg):
     snapshot = request['snapshot']
     question = '\n'.join(m['text'] for m in snapshot['messages'][-6:] if m['role'] == 'candidate')
     cloud = Cloud(cfg)
-    evidence = cloud.request('api/v1/reply', {'company': snapshot['job_id'],
+    snapshot = dict(snapshot, _candidate_owner=snapshot.get('_candidate_owner', ''))
+    evidence = cloud.request_knowledge('api/v1/reply', {'company': snapshot['job_id'],
         'position': snapshot['knowledge_position'], 'question': question,
-        'identity': 'pure-query', 'include_sources': True}, api=True).get('results', [])
+        'identity': 'pure-query', 'include_sources': True}, snapshot, api=True).get('results', [])
     return {**request, 'evidence': evidence, 'knowledge_source': cloud.base,
             'response_schema': {'request_id': request['request_id'], 'version': request['version'],
                                 'action': 'reply|manual', 'text': '一条回复', 'sources': []}}
@@ -728,6 +729,11 @@ def listen(send=False, session=None):
 
         selected_reader = CurrentConversationReader(native)
 
+        def bind_snapshot(snapshot):
+            if getattr(getattr(cloud, 'platform_client', None), 'candidate_name_scope', None):
+                snapshot.setdefault('_candidate_owner', cloud._candidate_owner)
+            return snapshot
+
         def finish_pending():
             if not store.status()['counts'].get('unknown'):
                 return
@@ -799,6 +805,7 @@ def listen(send=False, session=None):
             initial = ({} if store.next_unread_opening(account, in_progress=True)
                        else selected_reader.read(force=True))
             if initial.get('state') == 'snapshot':
+                bind_snapshot(initial['snapshot'])
                 remember(initial['snapshot'])
                 store.setting('overlay_current', overlay_label(initial['snapshot']))
                 store.ingest(initial['snapshot'], cfg['allowed_jobs'], cfg['max_rounds'])
@@ -865,7 +872,7 @@ def listen(send=False, session=None):
                     if store.setting('overlay_reply_current'):
                         continue
                     if current.get('state') == 'snapshot':
-                        snapshot = current['snapshot']
+                        snapshot = bind_snapshot(current['snapshot'])
                         remember(snapshot)
                         store.setting('overlay_current', overlay_label(snapshot))
                         current_cid = snapshot['conversation_id']
@@ -1016,7 +1023,7 @@ def listen(send=False, session=None):
                             if send and not accept_pending_exchange(native, store, fresh):
                                 wait_next()
                                 continue
-                            queued = store.queue_unread(fresh, cfg['allowed_jobs'], cfg['max_rounds'])
+                            queued = store.queue_unread(bind_snapshot(fresh), cfg['allowed_jobs'], cfg['max_rounds'])
                             opening_retries.pop(opening['id'], None)
                             store.finish_unread_opening(
                                 opening, queued['state'], queued.get('reason', ''),
@@ -1101,6 +1108,9 @@ def listen(send=False, session=None):
                                 store.setting('overlay_stage', '正在获取知识库推荐回复')
                                 worker_cloud = cloud
                                 if isinstance(cloud, Cloud):
+                                    snapshot = request['snapshot']
+                                    request = dict(request, snapshot=dict(
+                                        snapshot, _candidate_owner=snapshot.get('_candidate_owner', '')))
                                     worker_cloud = copy.copy(cloud)
                                     worker_cloud.cfg = copy.deepcopy(cfg)
                                     worker_cloud.request_attempts = 1
@@ -1164,7 +1174,7 @@ def listen(send=False, session=None):
                                                          'agent_handoff', r['id'])
                                     remember(expected)
                                     continue
-                            store.ingest(fresh, cfg['allowed_jobs'], cfg['max_rounds'])
+                            store.ingest(bind_snapshot(fresh), cfg['allowed_jobs'], cfg['max_rounds'])
                             selected_reader.invalidate()
                             if not accept_pending_exchange(native, store, fresh):
                                 break

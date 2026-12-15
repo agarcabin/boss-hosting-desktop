@@ -149,6 +149,8 @@ class SidecarServer:
         self._active_job_id: str | None = None
         self._active_job_title: str | None = None
         self._active_wordbook_info: dict[str, Any] | None = None
+        self._active_job_owner = ""
+        self._active_wordbook_owner = ""
         self._active_loop: Any | None = None
         self._loop_thread: threading.Thread | None = None
         self._loop_run_id: str | None = None
@@ -2546,6 +2548,30 @@ class SidecarServer:
         row = ledger.run_row(db, run_id)
         control = state_override or ledger.control_state(db, run_id)
         pause_reason = pause_reason_override if pause_reason_override is not None else ledger.pause_reason(db, run_id)
+        active_alert = active_alert_override if active_alert_override is not None else self.anomaly_monitor.active_alert_dict()
+        ui_phase = control if control in ("running", "paused", "stopping", "error") else "idle"
+        _, _, record_owner = self._business_record_access()
+        if not record_owner or not db.execute(
+            "SELECT 1 FROM greeting_record_owners WHERE run_id = ? AND record_key = '' AND owner = ?",
+            (run_id, record_owner),
+        ).fetchone():
+            return {
+                **self._idle_run_status(record_owner=record_owner, include_records=False),
+                "run_id": run_id,
+                "state": control,
+                "phase": ui_phase,
+                "pause_reason": pause_reason,
+                "active_alert": active_alert,
+                "current_step": self._phase_label(control, pause_reason),
+                "target": 0,
+                "target_count": 0,
+                "profile_path": None,
+                "started_at": None,
+                "active_seconds": 0,
+                "stop_reason": None,
+                "stage": None,
+                "detail": None,
+            }
         sent = int(
             db.execute("SELECT count(*) FROM candidates WHERE run_id=? AND status='sent'", (run_id,)).fetchone()[0]
         )
@@ -2564,28 +2590,26 @@ class SidecarServer:
             loop = self._active_loop if self._loop_run_id == run_id else None
         effective_override = stats_override or cached_stats
         replied = 0
-        if getattr(self, "auto_reply_controller", None) is not None:
-            with contextlib.suppress(Exception):
-                replied = int((self.auto_reply_controller.status().get("stats") or {}).get("replied") or 0)
+        with contextlib.suppress(Exception):
+            replied = sum(
+                item.get("record_owner") == record_owner and item.get("run_id") == run_id
+                for item in self._open_reply_preferences().data.get("sent_replies", [])
+                if isinstance(item, dict)
+            )
         if isinstance(effective_override, dict):
             sent = max(sent, int(effective_override.get("sent") or effective_override.get("greeted") or 0))
             viewed = max(viewed, int(effective_override.get("viewed") or effective_override.get("judged") or 0))
             skipped = max(skipped, int(effective_override.get("skipped") or 0))
             review = max(review, int(effective_override.get("review") or effective_override.get("takeover") or 0))
-            replied = max(replied, int(effective_override.get("replied") or 0))
 
-        ui_phase = (
-            "idle"
-            if control == "stopped"
-            else (control if control in ("idle", "running", "paused", "stopping", "error") else "idle")
-        )
         target_val = int(row["target"])
         profile_path = row["profile_path"]
-        active_job_id = self._active_job_id or (str(profile_path) if profile_path else None)
-        active_job_title = self._active_job_title or (Path(str(profile_path)).stem if profile_path else None)
-        active_alert = active_alert_override if active_alert_override is not None else self.anomaly_monitor.active_alert_dict()
+        with self._lock:
+            is_active = self._active_run_id == run_id
+            metadata = self._run_job_metadata(record_owner) if is_active else {}
+        active_job_id = metadata.get("active_job_id") or (str(profile_path) if profile_path else None)
+        active_job_title = metadata.get("active_job_title") or (Path(str(profile_path)).stem if profile_path else None)
         current_step = step_override or (cached_step if control in ("running", "paused") else None) or self._phase_label(control, pause_reason)
-        _, _, record_owner = self._business_record_access()
         payload: dict[str, Any] = {
             "run_id": run_id,
             "state": control,
@@ -2603,11 +2627,7 @@ class SidecarServer:
             "max_views": int(row["max_views"]) if "max_views" in row.keys() and row["max_views"] is not None else 300,
             "min_score": int(row["min_score"]),
             "profile_path": profile_path,
-            "active_wordbook": (
-                dict(self._active_wordbook_info)
-                if self._active_wordbook_info
-                else self.platform_client.active_wordbook
-            ),
+            "active_wordbook": metadata.get("active_wordbook"),
             "started_at": row["started_at"],
             "active_seconds": loop.active_seconds() if isinstance(loop, electron_greeting_loop.ElectronGreetingLoop) else 0,
             "stop_reason": row["stop_reason"] if "stop_reason" in row.keys() else None,
@@ -2627,7 +2647,7 @@ class SidecarServer:
         }
         if stage:
             payload["stage"] = stage
-        if detail:
+        if detail and stage != "auto_reply_interleaved":
             payload["detail"] = detail
         return payload
 
@@ -3013,19 +3033,26 @@ class SidecarServer:
         self.log("info", "run", f"run_stop run_id={run_id}")
         return summary
 
-    def _idle_run_status(self) -> dict[str, Any]:
-        _, _, record_owner = self._business_record_access()
+    def _run_job_metadata(self, record_owner: str) -> dict[str, Any]:
+        with self._lock:
+            own_job = record_owner and record_owner == self._active_job_owner
+            own_wordbook = record_owner and record_owner == self._active_wordbook_owner
+            return {
+                "active_job_id": self._active_job_id if own_job else None,
+                "active_job_title": self._active_job_title if own_job else None,
+                "active_wordbook": dict(self._active_wordbook_info) if own_wordbook and self._active_wordbook_info else None,
+            }
+
+    def _idle_run_status(
+        self, *, record_owner: str | None = None, include_records: bool = True,
+    ) -> dict[str, Any]:
+        if record_owner is None:
+            _, _, record_owner = self._business_record_access()
         return {
             "run_id": None,
             "state": "idle",
             "phase": "idle",
-            "active_job_id": self._active_job_id,
-            "active_job_title": self._active_job_title,
-            "active_wordbook": (
-                dict(self._active_wordbook_info)
-                if self._active_wordbook_info
-                else self.platform_client.active_wordbook
-            ),
+            **self._run_job_metadata(record_owner if include_records else ""),
             "target_count": 25,
             "completed_count": 0,
             "current_step": "待机中",
@@ -3044,7 +3071,7 @@ class SidecarServer:
                 "review": 0,
             },
             "records_account": record_owner,
-            "recent_outcomes": self._safe_recent_greeting_records(limit=3, record_owner=record_owner),
+            "recent_outcomes": self._safe_recent_greeting_records(limit=3, record_owner=record_owner) if include_records else [],
             "display": self._display_side,
         }
 
@@ -3590,6 +3617,8 @@ class SidecarServer:
                     self._active_job_id = str(job.get("project_id") or ref)
                     self._active_job_title = str(job.get("position") or job.get("display_name") or ref)
                     self._active_wordbook_info = wordbook_meta
+                    self._active_job_owner = record_owner
+                    self._active_wordbook_owner = record_owner
                     self._active_step = (
                         "强制从当前简历开始打招呼"
                         if start_mode == "force_current_resume"
@@ -3600,7 +3629,7 @@ class SidecarServer:
                 summary["start_mode"] = start_mode
                 if cleared_anomalies:
                     summary["cleared_anomalies"] = cleared_anomalies
-                if aligned_boss_job:
+                if aligned_boss_job and summary.get("profile_path"):
                     summary["aligned_boss_job"] = aligned_boss_job
 
             self.emit_event("event.run_state", summary)
@@ -3721,7 +3750,7 @@ class SidecarServer:
                 # Loop thread had previously exited in paused state; re-spawn it cleanly.
                 self._start_loop_thread(run_id_str, saved_cfg)
 
-        if isinstance(loop, electron_greeting_loop.ElectronGreetingLoop):
+        if summary.get("started_at") and isinstance(loop, electron_greeting_loop.ElectronGreetingLoop):
             summary["active_seconds"] = loop.active_seconds()
         self.emit_event("event.run_state", summary)
         self.log("info", "run", f"run_{action} run_id={run_id_str}")
@@ -4807,6 +4836,7 @@ class SidecarServer:
         return self.platform_client.get_daily_mappings(mapping_date=mapping_date)
 
     def _rpc_platform_confirm_mapping(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, _, record_owner = self._business_record_access()
         boss_account_label = str(params.get("boss_account_label") or "").strip() or "当前BOSS账号"
         boss_published_title = str(params.get("boss_published_title") or "").strip()
         raw_company_id = params.get("company_id")
@@ -4874,6 +4904,8 @@ class SidecarServer:
             wb_summary = {k: v for k, v in wb.items() if k != "markdown"}
             with self._lock:
                 self._active_wordbook_info = wb_summary
+                self._active_job_owner = record_owner
+                self._active_wordbook_owner = record_owner
                 self._active_job_id = f"cloud:{result.get('job_id')}"
                 self._active_job_title = str(
                     wb_summary.get("job_title")
@@ -4957,6 +4989,7 @@ class SidecarServer:
         return result
 
     def _rpc_platform_effective_wordbook(self, params: dict[str, Any]) -> dict[str, Any]:
+        _, _, record_owner = self._business_record_access()
         raw_job_id = params.get("job_id")
         raw_wb_id = params.get("wordbook_id")
         wb = self.platform_client.fetch_effective_wordbook_markdown(
@@ -4965,7 +4998,9 @@ class SidecarServer:
             ensure_hr_format=bool(params.get("ensure_hr_format", False)),
         )
         wb_summary = {k: v for k, v in wb.items() if k != "markdown"}
-        self._active_wordbook_info = wb_summary
+        with self._lock:
+            self._active_wordbook_info = wb_summary
+            self._active_wordbook_owner = record_owner
         if wb_summary.get("version_changed") or wb_summary.get("has_newer_team_version"):
             self.log(
                 "info",

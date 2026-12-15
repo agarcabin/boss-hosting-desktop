@@ -16,6 +16,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import nullcontext
 from difflib import SequenceMatcher
 from credentials import load_bundled_setting, load_key
 from segmentation import split_reply_text
@@ -204,9 +205,17 @@ class Cloud:
     def __init__(self, cfg, *, platform_client=None):
         self.cfg = cfg or {}
         self.platform_client = _resolve_platform_client(self.cfg, platform_client)
-        scope = getattr(self.platform_client, "candidate_name_scope", None)
-        self._candidate_owner = scope() if scope else ""
         self._hook_threads = []
+        with getattr(self.platform_client, '_lock', nullcontext()):
+            scope = getattr(self.platform_client, 'candidate_name_scope', None)
+            self._candidate_owner = scope() if scope else ''
+            self._configure_connection()
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(self.jar))
+        self.logged_at = 0
+        self.request_attempts = 4
+
+    def _configure_connection(self):
         self._legacy_configured = False
         if self.use_platform_knowledge():
             try:
@@ -223,10 +232,6 @@ class Cloud:
             self.console_base = resolve_console_url(self.cfg, self.base, platform_client=self.platform_client)
             self.username = resolve_cloud_username(self.cfg, platform_client=self.platform_client)
             self._legacy_configured = True
-        self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(self.jar))
-        self.logged_at = 0
-        self.request_attempts = 4
 
     def use_platform_knowledge(self):
         client = self.platform_client
@@ -259,25 +264,29 @@ class Cloud:
         thread.start()
         return thread
 
-    def request(self, route, payload=None, api=False, attempts=None):
+    def request(self, route, payload=None, api=False, attempts=None, *, candidate_owner=None):
         with timed_phase(self.cfg, 'cloud.request', route=route) as event:
-            result = self._request(route, payload, api, attempts)
+            result = self._request(route, payload, api, attempts, candidate_owner=candidate_owner)
             elapsed = result.get('elapsed_ms')
             if type(elapsed) in (int, float):
                 event['server_ms'] = elapsed
             return result
 
-    def _request(self, route, payload, api, attempts, *, base=None, timeout=45):
+    def _request(self, route, payload, api, attempts, *, base=None, timeout=45, candidate_owner=None):
         attempts = self.request_attempts if attempts is None else attempts
         data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode('utf-8')
         headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
-        if api:
-            token = load_key(self.cfg, platform_client=self.platform_client)
-            if not token:
-                raise ValueError('cloud_api_key_required')
-            headers['X-API-Key'] = token
+        client = self.platform_client
+        with (client._lock if candidate_owner is not None else nullcontext()):
+            self._check_legacy_owner(candidate_owner)
+            if api:
+                token = load_key(self.cfg, platform_client=client)
+                if not token:
+                    raise ValueError('cloud_api_key_required')
+                headers['X-API-Key'] = token
         req = urllib.request.Request((base or self.base) + route, data=data, headers=headers)
         for attempt in range(max(1, int(attempts))):
+            self._check_legacy_owner(candidate_owner)
             started = time.perf_counter()
             try:
                 with self.opener.open(req, timeout=timeout) as response:
@@ -302,6 +311,21 @@ class Cloud:
                     time.sleep(1.5 * (attempt + 1))
                     continue
                 raise ValueError('cloud_unavailable') from None
+
+    def _check_legacy_owner(self, owner):
+        if owner is not None:
+            if owner != self._candidate_owner:
+                raise ValueError('candidate_owner_changed')
+            self.platform_client._check_candidate_owner(owner)
+
+    def request_knowledge(self, route, payload, snapshot, *, api=False):
+        if getattr(self.platform_client, 'candidate_name_scope', None):
+            owner = self._snapshot_owner(snapshot)
+            return self.request(route, payload, api=api, candidate_owner=owner)
+        return self.request(route, payload, api=api)
+
+    def _snapshot_owner(self, snapshot):
+        return snapshot.get('_candidate_owner', self._candidate_owner) or ''
 
     def login(self):
         if time.monotonic() - self.logged_at < 21600 and self.logged_at:
@@ -380,7 +404,7 @@ class Cloud:
     def search(self, project, question):
         self._scope(project)
         self.login()
-        data = self.request('api/search', {'project': project, 'question': question[:2000], 'limit': 8})
+        data = self.request_knowledge('api/search', {'project': project, 'question': question[:2000], 'limit': 8}, {})
         # Existing search endpoint also returns internal records. Never feed them into candidate replies.
         return [s for s in data.get('results', [])
                 if s.get('visibility') == 'public' and s.get('project') == project]
@@ -447,6 +471,8 @@ class Cloud:
                 try:
                     return self._generate_via_platform_knowledge(request)
                 except Exception as exc:
+                    if getattr(exc, 'code', None) == 'candidate_owner_changed':
+                        raise
                     if not self._legacy_configured:
                         raise ValueError('cloud_unavailable') from exc
             caps = self.capabilities()
@@ -467,6 +493,8 @@ class Cloud:
             try:
                 return self._generate_via_platform_knowledge(request)
             except Exception as exc:
+                if getattr(exc, 'code', None) == 'candidate_owner_changed':
+                    raise
                 if not self._legacy_configured:
                     raise ValueError('cloud_unavailable') from exc
         result = self._generate(request)
@@ -547,7 +575,7 @@ class Cloud:
                 job_id=job_id,
                 job_title=job_title,
                 enqueue_on_failure=True,
-                candidate_owner=self._candidate_owner,
+                candidate_owner=self._snapshot_owner(snapshot),
             )
 
         self._spawn_platform_hook('platform-chat-ingest', _send)
@@ -576,7 +604,7 @@ class Cloud:
                 topic_category=str(topic_category or 'general').strip() or 'general',
                 context_messages=context_msgs,
                 enqueue_on_failure=True,
-                candidate_owner=self._candidate_owner,
+                candidate_owner=self._snapshot_owner(snapshot),
             )
 
         self._spawn_platform_hook('platform-unanswered-report', _send)
@@ -764,6 +792,7 @@ class Cloud:
             limit=6,
             channel='external',
             include_internal=False,
+            candidate_owner=self._snapshot_owner(snapshot),
         )
         raw_sources = resp.get('sources') if isinstance(resp.get('sources'), list) else []
         leaked_internal_count = int(resp.get('blocked_internal_sources') or 0)
@@ -1005,11 +1034,11 @@ class Cloud:
                    '一条消息包含多个问题时必须拆成多个独立问题回复。' + REPLY_GUIDANCE)[-6000:]
         raw_items, evidence = [], []
         if cloud_questions:
-            result = self.request('api/v1/reply', {
+            result = self.request_knowledge('api/v1/reply', {
                 'company': project, 'position': position, 'question': cloud_questions[-1]['text'],
                 'turn_messages': [m['text'] for m in cloud_questions], 'background_context': context,
                 'identity': self.cfg.get('reply_identity', 'hr-sim'), 'include_sources': True, 'limit': 8,
-            }, api=True)
+            }, snapshot, api=True)
             scope = result.get('scope') or {}
             if (result.get('ok') is not True or result.get('mode') != 'hr'
                     or scope.get('company') != project or scope.get('position') != position):
@@ -1248,17 +1277,17 @@ class Cloud:
             position = snapshot.get('knowledge_position')
             if not position:
                 raise ValueError('cloud_position_mapping_required')
-            result = self.request('api/v1/reply', {'company': project, 'position': position,
+            result = self.request_knowledge('api/v1/reply', {'company': project, 'position': position,
                 'question': question, 'conversation': context, 'identity': self.cfg.get('reply_identity', 'hr-sim'),
-                'include_sources': True, 'limit': 8}, api=True)
+                'include_sources': True, 'limit': 8}, snapshot, api=True)
             scope = result.get('scope', {})
             if (not result.get('ok') or result.get('mode') != 'hr' or
                     scope.get('company') != project or scope.get('position') != position):
                 raise ValueError('cloud_reply_target_mismatch')
         else:
             # Compatibility only for an explicitly capability-verified isolated legacy service.
-            result = self.request('api/hr-reply', {'project': project, 'question': question,
-                                  'conversation': context, 'stateless': True, 'limit': 8})
+            result = self.request_knowledge('api/hr-reply', {'project': project, 'question': question,
+                                  'conversation': context, 'stateless': True, 'limit': 8}, snapshot)
         if result.get('context_scope') != 'request' or result.get('conversation_saved') is not False:
             raise ValueError('cloud_context_isolation_not_confirmed')
         if result.get('needs_verification') is not False:

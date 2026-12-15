@@ -2458,6 +2458,7 @@ class PlatformClient:
         channel: str = "external",
         include_internal: bool = False,
         timeout_seconds: float | None = None,
+        candidate_owner: str | None = None,
     ) -> dict[str, Any]:
         """Query the Unified Recruiting Platform SQL Knowledge Base (``POST /api/v1/knowledge/query``).
 
@@ -2476,6 +2477,9 @@ class PlatformClient:
         resolved_include_internal = bool(include_internal) if resolved_channel == "internal" else False
 
         with self._lock:
+            if candidate_owner is None:
+                candidate_owner = self.candidate_name_scope()
+            self._check_candidate_owner(candidate_owner)
             active_map = dict(self._active_mapping) if self._active_mapping else {}
         resolved_job_id = int(job_id) if job_id is not None else (
             int(active_map["job_id"]) if active_map.get("job_id") is not None else None
@@ -2505,6 +2509,7 @@ class PlatformClient:
             body=body,
             auth_required=True,
             timeout_seconds=float(timeout_seconds or self.ai_timeout_seconds),
+            candidate_owner=candidate_owner,
         )
         raw_sources = resp.get("sources") if isinstance(resp.get("sources"), list) else []
         filtered_sources: list[dict[str, Any]] = []

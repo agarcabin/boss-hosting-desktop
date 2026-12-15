@@ -37,6 +37,9 @@ class _StubBossAdapter(be.BossElectronAdapter):
     def __init__(self) -> None:
         self.woke_calls = 0
 
+    def read_current_native_account_id(self):
+        return "fixture-native"
+
     def detect_state(self, *, ax_timeout_s: float = 0.2):
         return {
             "state": "workbench_ready",
@@ -131,6 +134,7 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
             rag_tester=lambda sec: {"ok": bool(sec.get("rag_api_key")), "latency_ms": 12.5},
             display_switcher=lambda db, run_id: {"state": "moved", "display": "副屏", "device": r"\\.\DISPLAY2"},
         )
+        self.server.platform_client.candidate_name_scope = lambda: "fixture-platform"
 
     def _restore_state_dir_env(self):
         if self._prev_state_dir is None:
@@ -961,6 +965,7 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
             loop_factory=lambda **kw: _ControlledMockLoop(**kw),
             loop_stop_timeout_seconds=3.0,
         )
+        server.platform_client.candidate_name_scope = lambda: "fixture-platform"
         srv_conn, cli = protocol.make_in_memory_pair()
         t = threading.Thread(target=server.serve_connection, args=(srv_conn,), daemon=True)
         t.start()
@@ -1219,6 +1224,7 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
             reply_prefs_root=self.root / "Desktop" / "自动招呼" / "04 回复配置",
             loop_factory=lambda **kw: _FastCompleteLoop(**kw),
         )
+        server.platform_client.candidate_name_scope = lambda: "fixture-platform"
         srv_conn, cli = protocol.make_in_memory_pair()
         t = threading.Thread(target=server.serve_connection, args=(srv_conn,), daemon=True)
         t.start()

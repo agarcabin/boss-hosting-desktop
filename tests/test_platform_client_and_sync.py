@@ -1829,6 +1829,7 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                     loop_factory=_FakeLoop,
                     auto_run_loop=True,
                 )
+                srv.boss.read_current_native_account_id = lambda: "fixture-native"
                 client_conn, server_conn = protocol.make_in_memory_pair()
                 t = threading.Thread(target=srv.serve_connection, args=(server_conn,), daemon=True)
                 t.start()
