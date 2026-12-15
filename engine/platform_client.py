@@ -43,6 +43,7 @@ import urllib.request
 import uuid
 
 import secrets_dpapi
+from chat_archive import ChatArchive, archive_id
 import state_paths
 from resume_image import encode_review_image
 from resume_parser import REVIEW_CONFIDENCE
@@ -408,7 +409,7 @@ def _normalize_user(raw: Any) -> dict[str, Any] | None:
     role = str(raw.get("role") or "recruiter").strip()
     if role not in PLATFORM_ROLES:
         role = "recruiter"
-    return {
+    user = {
         "id": raw.get("id"),
         "username": str(raw.get("username") or "").strip(),
         "display_name": str(raw.get("display_name") or raw.get("username") or "").strip(),
@@ -417,6 +418,9 @@ def _normalize_user(raw: Any) -> dict[str, Any] | None:
         "team_name": str(raw.get("team_name") or raw.get("team_id") or "未分组"),
         "is_active": bool(raw.get("is_active", True)),
     }
+    if raw.get("desktop_chat_sync_v1") is True:
+        user["desktop_chat_sync_v1"] = True
+    return user
 
 
 def _encode_multipart(
@@ -746,6 +750,12 @@ class PlatformClient:
             self._retry_queue_path = Path(session_path).resolve().parent / "platform_retry_queue.json"
         else:
             self._retry_queue_path = state_paths.platform_retry_queue_path()
+
+        self._chat_archive = (
+            ChatArchive(self._retry_queue_path.with_name("chat_archive.sqlite3"), self._retry_cipher)
+            if self._retry_queue_path is not None and self._retry_cipher is not None else None
+        )
+        self._chat_archive_flush_lock = threading.Lock()
 
         if wordbook_versions_path is not None:
             self._wordbook_versions_path: Path | None = Path(wordbook_versions_path)
@@ -1178,12 +1188,15 @@ class PlatformClient:
         auth_required: bool = True,
         base_url_override: str | None = None,
         timeout_seconds: float | None = None,
+        chat_archive_scope: str | None = None,
     ) -> dict[str, Any]:
-        url = self._build_url(api_path, base_url_override=base_url_override, query=query)
         headers: dict[str, str] = {"Accept": "application/json"}
+        with self._lock:
+            if chat_archive_scope is not None and chat_archive_scope != self.chat_archive_scope():
+                raise PlatformClientError("chat_archive_scope_changed", code="chat_archive_scope_changed")
+            url = self._build_url(api_path, base_url_override=base_url_override, query=query)
+            token = self._access_token if auth_required else ""
         if auth_required:
-            with self._lock:
-                token = self._access_token
             if not token:
                 raise PlatformClientError(
                     "尚未登录招聘一体化平台",
@@ -2757,6 +2770,36 @@ class PlatformClient:
                 )
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
+
+    def chat_archive_scope(self) -> str:
+        with self._lock:
+            user = self._user or {}
+            if (
+                not self._access_token or self._offline_mode or user.get("role") == "guest"
+                or not user.get("id") or user.get("desktop_chat_sync_v1") is not True
+            ):
+                return ""
+            return archive_id("platform-chat-owner", self._base_url, str(user["id"]))
+
+    def capture_chat_archive(self, scope, dialog, *, automatic_ids=()) -> int:
+        if not scope or self._chat_archive is None or scope != self.chat_archive_scope():
+            return 0
+        return self._chat_archive.capture(scope, dialog, automatic_ids=automatic_ids)
+
+    def flush_chat_archive(self) -> int:
+        scope = self.chat_archive_scope()
+        if not scope or self._chat_archive is None or not self._chat_archive_flush_lock.acquire(blocking=False):
+            return 0
+        try:
+            return self._chat_archive.flush(
+                scope,
+                lambda messages: self._request_json(
+                    "POST", "/desktop/chat-sync/v1/messages", body={"messages": messages},
+                    chat_archive_scope=scope, timeout_seconds=5,
+                ),
+            )
+        finally:
+            self._chat_archive_flush_lock.release()
 
     def ingest_chat(
         self,

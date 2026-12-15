@@ -79,6 +79,7 @@ boss-hosting-desktop/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
 │   ├── platform_client.py              # 云端 /platform/ 客户端、DPAPI 会话存储与离线重试队列
+│   ├── chat_archive.py                 # D06 独立逐气泡归档、DPAPI 加密出队和逐条确认
 │   ├── resume_parser.py                # 电子简历结构化字段、OCR 原文、规则结果与解析置信度
 │   ├── resume_image.py                 # 本机 OCR PNG 与复核截图 WebP 内存编码
 │   ├── updater.py                      # 双通道自动更新、防 v0.1.0 回退、SHA-256 校验与便携版热替换脚本
@@ -139,6 +140,7 @@ boss-hosting-desktop/
 - **自动回复会话身份与岗位标题诊断**。会话行身份按「原生 row id / 会话 href → 组合键（脱敏姓名 + 职位标题 + 时间 + 末条消息预览 + 行位置槽）」分级识别；同一屏两个同名「陈**」按位置槽得到唯一会话 ID，同一行重复抓取则稳定合并。`timestamp_first + positioned_header` 布局下从行头第二行恢复职位标题（已知发布标题优先），诊断行记录 `identity_source` / `identity_conflict_source` / `title_source` / `title_state`。职位标题、会话身份或唯一映射无法确认时维持人工处理，绝不静默回退默认岗位。
 - **虚拟副屏（Parsec VDD）只检不切 + 托盘主副屏切换 + 退出安全收尾**：安装虚拟副屏与一键自检仅检测驱动与副屏就绪状态，绝不自动将 BOSS 或桌面端拉往副屏；系统托盘右键菜单提供「切到主屏」「切到副屏」即时切换（单屏给出友好提示）；应用退出时严格按顺序先将 BOSS 与本应用切回主屏可见工作区、再仅关闭虚拟副屏（不影响真实物理副屏）、最后优雅终止 Sidecar；
 - **人机验证零绕过冻结告警**：检测到安全验证/验证码时立即冻结，提供一键召回主屏与人工完成后复查恢复机制。
+- **D06 逐条归档（本地实现）**。平台为登录用户下发 `desktop_chat_sync_v1: true` 后，托管轮询双重校验当前选中会话，或复用既有未读会话的安全打开路径，同步可见气泡。显式操作「强制从当前对话框开始回复」也可归档当前会话，预览保持只读。归档发生在生成回复前，已确认的自动发送分段也可独立入队。模型仍可合并候选人连续提问，旧平台继续使用原有问答归档。
 - **BOSS 自身错误弹窗环境异常冻结**：只读扫描 BOSS 进程窗口（`#32770` / 标题 `Error` / 文本含 `A JavaScript error occurred`、`Uncaught Exception`），命中即按 critical 冻结全部自动化、Windows 通知 + 侧边栏红色横幅，日志记录脱敏后的窗口标题/文本摘要，不再无限重试 `conversation_switch`；人工关闭弹窗或重启 BOSS 后可点「已处理，继续托管」经现有 anomaly acknowledge/复查恢复链路继续。
 - **会话切换加固与幂等唤醒**：点击会话行后必须命中目标 header 姓名；header 岗位标题缺失/`header_label` 截断时用行身份 + 已知标题交叉校验，仅在同名行岗位唯一且已知标题确认时放行，否则保持拦截并记录 `same_name_job_title_count` 等诊断。`system.wake_boss` 检测到已存在 `boss-zhipin.exe` 主进程时只恢复/置前现有窗口，不再启动第二个实例。
 - **电子简历结构化上报**：招呼循环以 UIA、卡片、WinRT OCR、同事沟通结果和规则分数生成 `resume_profile_json`。候选人决策与 OCR 文本通过 `POST /api/v1/telemetry/candidates/batch` 一起提交。列表阶段结束或画面不可用时使用已有字段，缺失文本与经历保留空值。
@@ -158,9 +160,20 @@ boss-hosting-desktop/
 5. **结构化简历联调**：部署支持 `resume_profile_json` 与复核图片 TTL 的云端版本后，联调候选人详情展示、关键词高亮和附件自动过期。实际免传图比例按真实 OCR 置信度与复核比例统计。
 6. **Item 63 实机复现**。记录桌面端版本、复现时间、触发方式（自动轮询或强制当前会话）及 BOSS 版本。复现后立即从「设置 → 导出日志」取得运行日志，保留出错前后同一 `trace_id` 的全部 `reply_job_diagnostic` 行。重点保留 `stage`、`ok`、`reason`、`title_state`、`parser`、`source`、`match_count`、`candidates` 和请求与快照的岗位字段存在标记。若 `job_handoff` 显示 `mapping_attempted=false`，岗位标题在进入映射之前已缺失。反馈时仅分享诊断行和版本信息。
 
+### D06 平台接口约定与待验
+
+- 在测试环境实现 `POST /platform/api/v1/desktop/chat-sync/v1/messages` 后，按参与用户启用登录用户对象的 `desktop_chat_sync_v1: true`。Bearer 确定写入用户与租户。请求为 `{"messages": [...]}`，每批至多 50 条。每条携带 `account_key`、`conversation_key`、全局幂等键 `client_message_id`，以及 `direction`（candidate/recruiter/system）、`kind`（text/attachment/contact_exchange）和 `source`（auto/observed）。`observed` 表示 UI 已显示，人工发送和来源不明的历史消息均属此类。文本携带 `content`。附件和交换事件只携带类型及方向，详情页应能在无正文时展示事件。
+- 用签入用户、账号键和会话键关联详情，展示名、岗位变更或同名候选人都不参与查重。平台提交后返回 `{"acknowledged_client_message_ids": [...]}`，已提交的幂等重放也逐条确认。相同键属于不同租户、会话或不可变消息内容时拒绝确认。无确认、部分确认和错误均保留对应待传记录，按退避重传。SQLite 仅落盘 DPAPI 密文和待传索引，成功后只留幂等记录。旧聚合记录应标为历史聚合数据，回填时不从拼接问答推导气泡身份。
+- 详情优先使用有定义的 `source_sequence`，该字段可空。缺源序号时用 `previous_client_message_id` 和 `next_client_message_id` 恢复已观测的局部顺序，允许邻接目标延迟到达。相互无连边的历史窗口顺序未知，平台需要标为片段。接收时间不代表 BOSS 发送时间。`history_scope=visible_window` 表示本次 UIA 可见窗口内的逐条观测，不表示完整历史；已授权会话可由人工滚动并在已有轮询中持续观测，桌面端没有主动翻历史。
+- 实机待验项包括 BOSS 账号与会话原生 ID 的可见性、消息 ID 与顺序元数据在滚动及重启后的稳定性、附件和交换卡片选择器以及跨页窗口覆盖率。选择器尚只经合成 UIA 验证，缺可验证的账号、会话或气泡 ID 时跳过归档，避免误并或重复。平台鉴权、幂等回执、详情排序、旧聚合切换与生产隐私审查仍待平台侧联调。
+
 ---
 
 ## 四、变更记录（倒序）
+
+### D06 本地改动 — `2026-12-14`
+
+- 基于远端 `beta` 的 `cb6302c` 实现按气泡采集和独立加密补传。未读目标点击前重新确认红点，已读重试仅复用当前选中会话。增加 13 轮合成源、采集、模拟确认对照，以及丢回执、跨账号与重启回归。
 
 ### v0.0.1-beta.15 (release candidate)
 

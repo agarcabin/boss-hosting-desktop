@@ -379,6 +379,12 @@ class SidecarServer:
 
     def _retry_flush_loop(self) -> None:
         while not self._retry_flush_stop.wait(self._retry_flush_interval_seconds):
+            flush_chat = getattr(self.platform_client, "flush_chat_archive", None)
+            if flush_chat is not None:
+                try:
+                    flush_chat()
+                except Exception:
+                    self.log("warning", "platform", "chat_archive_flush_failed")
             self._flush_platform_retry_queue_safe(trigger="periodic", max_items=20, ignore_backoff=False)
             if (
                 self.platform_client.is_authenticated

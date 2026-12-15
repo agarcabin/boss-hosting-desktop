@@ -7024,6 +7024,7 @@ class BossElectronAdapter:
             and row.get("candidate_name") == target["candidate_name"]
             and row.get("job_title") == target["job_title"]
             and row.get("identity_collision_count", 1) == target.get("identity_collision_count", 1)
+            and (not target.get("require_unread") or row.get("is_unread"))
         ]
         window = self.bound_window
         if len(matches) != 1 or window is None:
@@ -7190,6 +7191,7 @@ class BossElectronAdapter:
         expected_conversation_id: str = "",
         safety_check_fn: Callable[[], dict[str, Any] | None] | None = None,
         cancel_check_fn: Callable[[], str | None] | None = None,
+        on_archive_receipt: Callable[[dict[str, Any], tuple[str, ...]], None] | None = None,
         receipt_timeout_s: float = 3.2,
         poll_interval_s: float = 0.25,
     ) -> dict[str, Any]:
@@ -7403,6 +7405,17 @@ class BossElectronAdapter:
                         gate_after_confirm = _check_abort_gates()
                         if gate_after_confirm is not None:
                             return gate_after_confirm
+                        if on_archive_receipt is not None:
+                            before_ids = {
+                                m.get("native_id") for m in dialog.get("archive_messages", ())
+                            }
+                            matching_ids = [
+                                m["native_id"] for m in after.get("archive_messages", ())
+                                if m.get("native_id") and m["native_id"] not in before_ids
+                                and m["role"] == "recruiter" and m["kind"] == "text"
+                                and _normalize_chat_editor_text(m["text"]) == target_norm
+                            ]
+                            on_archive_receipt(after, tuple(matching_ids) if len(matching_ids) == 1 else ())
                         break
 
                 gate_poll = _check_abort_gates()
@@ -8428,6 +8441,8 @@ def extract_current_chat_dialog(
     title_source = "none"
     gender = ""
     closed = False
+    account_ids: set[str] = set()
+    account_id_pattern = re.compile(r"(?:^|[?&#;])(?:bossAccountId|recruiterId)=([A-Za-z0-9_-]{4,128})(?=$|[&#;])", re.I)
     class_msg_nodes: list[Any] = []
     right_lists: list[tuple[dict[str, int], Any]] = []
     right_texts: list[tuple[dict[str, int], str]] = []
@@ -8439,6 +8454,10 @@ def extract_current_chat_dialog(
         ct = _element_control_type(desc)
         cls = _element_class_name(desc)
         cls_tokens = set(cls.split())
+        if "ui-dropmenu-label" in cls_tokens:
+            account_id = account_id_pattern.search(_element_automation_id(desc))
+            if account_id:
+                account_ids.add(account_id[1])
         nm = " ".join(_element_name(desc).split()).strip()
         b = _element_bounds(desc)
         has_b = b["width"] > 0 and b["height"] > 0
@@ -8594,6 +8613,7 @@ def extract_current_chat_dialog(
 
     # Extract ordered transcript messages (CSS-class-first, RawView list/geometry fallback)
     messages: list[dict[str, Any]] = []
+    archive_messages: list[dict[str, Any]] = []
     pane_left = doc_x + int(doc_w * 0.33) if has_doc_bounds else 0
     pane_right = doc_x + doc_w if has_doc_bounds else 1000
     pane_mid = (pane_left + pane_right) / 2.0
@@ -8627,6 +8647,7 @@ def extract_current_chat_dialog(
         all_cls = m_cls | child_classes
 
         sub_texts: list[str] = []
+        archive_texts: list[str] = []
         has_delivery_tag = False
         text_bounds: list[dict[str, int]] = []
         possible_avatars: list[dict[str, int]] = []
@@ -8640,7 +8661,8 @@ def extract_current_chat_dialog(
                 if 0 < w <= (pane_right - pane_left) * 0.12 and w * 0.8 <= h <= w * 1.25:
                     possible_avatars.append(image_bounds)
             if kind == CT_TEXT:
-                val = " ".join(_element_name(sub).split()).strip()
+                raw_text = _element_name(sub).strip()
+                val = " ".join(raw_text.split())
                 if not val:
                     continue
                 if val in _CHAT_DELIVERY_META:
@@ -8652,19 +8674,24 @@ def extract_current_chat_dialog(
                 if m_pos:
                     continue
                 sub_texts.append(val)
+                archive_texts.append(raw_text)
                 sb = _element_bounds(sub)
                 if sb["width"] > 0:
                     text_bounds.append(sb)
 
         if not sub_texts:
-            own_t = " ".join(_element_name(m_node).split()).strip()
+            own_raw = _element_name(m_node).strip()
+            own_t = " ".join(own_raw.split())
             if own_t and own_t not in _CHAT_DELIVERY_META and not _CHAT_PURE_CLOCK_RE.fullmatch(own_t):
                 sub_texts = [own_t]
+                archive_texts = [own_raw]
                 mb = _element_bounds(m_node)
                 if mb["width"] > 0:
                     text_bounds.append(mb)
         body = "\n".join(sub_texts).strip()
-        if not body:
+        attachment = bool(all_cls & {"attachment-card", "resume-card", "file-card"})
+        exchange = bool(all_cls & {"exchange-card", "exchange-contact-card", "contact-exchange-card"})
+        if not body and not (attachment or exchange):
             continue
 
         # Determine role: system vs candidate vs recruiter
@@ -8697,10 +8724,20 @@ def extract_current_chat_dialog(
         else:
             role = "candidate"
 
-        if role == "system":
+        aid = _element_automation_id(m_node)
+        native_id = re.search(r"(?:^|[?&#;])(?:messageId|msgId)=([A-Za-z0-9_-]{4,128})(?=$|[&#;])", aid, re.I)
+        sequence = re.search(r"(?:^|[?&#;])(?:messageSeq|msgSeq)=([0-9]{1,18})(?=$|[&#;])", aid, re.I)
+        if role != "system" or attachment or exchange:
+            archive_messages.append({
+                "native_id": native_id[1] if native_id else None,
+                "source_sequence": int(sequence[1]) if sequence else None,
+                "role": role,
+                "kind": "contact_exchange" if exchange else "attachment" if attachment else "text",
+                "text": "\n".join(archive_texts) if not (attachment or exchange) else "",
+            })
+        if role == "system" or not body:
             continue
 
-        aid = _element_automation_id(m_node)
         msg_id = f"aid:{aid}" if aid else f"msg-{idx_m}-{hashlib.sha256(f'{role}:{body}'.encode('utf-8')).hexdigest()[:12]}"
         messages.append(
             {
@@ -8727,6 +8764,8 @@ def extract_current_chat_dialog(
         "reason": "ok",
         "conversation_id": conv_id,
         "native_conversation_id": native_conv_id,
+        "native_account_id": next(iter(account_ids)) if len(account_ids) == 1 else "",
+        "archive_messages": archive_messages,
         "selected_row_id": row_id,
         "chat_diagnostics": diagnostics,
         "candidate_name": candidate_name,
