@@ -49,6 +49,7 @@ _CHAT_DIAGNOSTIC_REASONS = frozenset({
     "ok", "chat_document_missing", "chat_page_not_open", "no_open_chat_dialog", "dialog_unavailable",
     "conversation_identity_ambiguous", "conversation_identity_incomplete", "conversation_selection_mismatch",
     "conversation_row_not_clickable", "conversation_not_opened", "conversation_switch_timeout",
+    "foreground_input_deferred",
     "conversation_mismatch", "conversation_candidate_mismatch", "conversation_job_mismatch",
     "conversation_id_mismatch", "missing_candidate_identity", "missing_job_identity",
     "missing_conversation_id", "anomaly:human_verification_required", "anomaly:login_expired",
@@ -994,7 +995,13 @@ class ElectronAutoReplyController:
             if not send_res.get("ok"):
                 err_reason = str(send_res.get("reason") or "send_failed")
                 partial_sent = list(send_res.get("sent_texts") or [])
-                if err_reason == "send_receipt_unconfirmed" or partial_sent:
+                pending_verification = (
+                    bool(send_res.get("pending_verification"))
+                    or bool(send_res.get("submit_unconfirmed"))
+                    or err_reason == "send_receipt_unconfirmed"
+                    or bool(partial_sent)
+                )
+                if pending_verification:
                     with self._state_lock:
                         self._unconfirmed_turns[turn_fp] = {
                             "conversation_id": conv_id,
@@ -1022,6 +1029,7 @@ class ElectronAutoReplyController:
                         "reason": err_reason,
                         "active_alert": active_al,
                         "sent_texts": partial_sent,
+                        "pending_verification": pending_verification,
                         "candidate_alias": alias,
                         "job_title": job_title,
                         "question_summary": llm_client.redact_pii(question)[:160],
@@ -1035,6 +1043,7 @@ class ElectronAutoReplyController:
                         "action": "cancelled",
                         "reason": err_reason,
                         "sent_texts": partial_sent,
+                        "pending_verification": pending_verification,
                         "candidate_alias": alias,
                         "job_title": job_title,
                         "question_summary": llm_client.redact_pii(question)[:160],
@@ -1044,10 +1053,10 @@ class ElectronAutoReplyController:
                 self._log("warning", msg)
                 return {
                     "ok": False,
-                    "action": "unconfirmed" if err_reason == "send_receipt_unconfirmed" else "error",
+                    "action": "unconfirmed" if pending_verification else "error",
                     "reason": err_reason,
                     "sent_texts": partial_sent,
-                    "pending_verification": err_reason == "send_receipt_unconfirmed" or bool(partial_sent),
+                    "pending_verification": pending_verification,
                     "candidate_alias": alias,
                     "job_title": job_title,
                     "question_summary": llm_client.redact_pii(question)[:160],

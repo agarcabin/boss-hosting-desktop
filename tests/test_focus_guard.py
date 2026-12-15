@@ -1,14 +1,60 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import capture_control
 import focus_guard
 import foreground_activity
-import workflow_runner
 import workflow_windows
+
+try:  # Optional in minimal cryptography-only test environments.
+    import workflow_runner
+except ModuleNotFoundError:  # pragma: no cover - exercised only without requirements.txt
+    workflow_runner = None
 
 
 class FocusGuardTests(unittest.TestCase):
+    def test_foreground_fallback_checks_ime_input_caret_and_focus_race(self):
+        def gui_info(_thread, info):
+            info._obj.active = 200
+            info._obj.focus = 201
+            info._obj.caret = caret
+            return known
+
+        api = SimpleNamespace(GetGUIThreadInfo=gui_info, GetLastInputInfo=lambda _info: True)
+        kernel = SimpleNamespace(GetTickCount=lambda: ticks)
+        for fg, ime, ticks, caret, known, ready in (
+            ([200, 200], False, 4000, None, True, True),
+            ([200], True, 4000, None, True, False),
+            ([200], False, 20, None, True, False),
+            ([200], False, 4000, 201, True, False),
+            ([100], False, 4000, None, True, False),
+            ([200], False, 4000, None, False, False),
+            ([200, 100], False, 4000, None, True, False),
+        ):
+            with self.subTest(fg=fg, ime=ime, ticks=ticks, caret=caret, known=known):
+                with patch.object(focus_guard, "_kernel32", kernel), \
+                        patch.object(focus_guard, "foreground_window", side_effect=fg), \
+                        patch.object(focus_guard, "composition_visible", return_value=ime):
+                    self.assertEqual(focus_guard.foreground_input_ready(200, api), ready)
+
+    def test_foreground_input_allows_verified_editor_caret_and_unknown_ime_defers(self):
+        def gui_info(_thread, info):
+            info._obj.active = 200
+            info._obj.focus = 201
+            info._obj.caret = 201
+            return True
+
+        api = SimpleNamespace(GetGUIThreadInfo=gui_info, GetLastInputInfo=lambda _info: True)
+        kernel = SimpleNamespace(GetTickCount=lambda: 4000)
+        with patch.object(focus_guard, "_kernel32", kernel), \
+                patch.object(focus_guard, "foreground_window", side_effect=[200, 200]), \
+                patch.object(focus_guard, "composition_visible", return_value=False):
+            self.assertTrue(focus_guard.foreground_input_ready(200, api, focused_editor=True))
+        with patch.object(focus_guard, "_user32", SimpleNamespace(EnumWindows=lambda _cb, _lp: 0)):
+            with self.assertRaisesRegex(focus_guard.UserTyping, "foreground_ime_state_unknown"):
+                focus_guard.composition_visible(strict=True)
+
     def test_resume_scroll_defers_until_composition_closes(self):
         with patch.object(focus_guard, "composition_visible", side_effect=(True, False)):
             with self.assertRaises(focus_guard.ResumeScrollDeferred):
@@ -16,6 +62,8 @@ class FocusGuardTests(unittest.TestCase):
             focus_guard.require_resume_scroll_ready()
 
     def test_resume_retry_waits_for_a_fresh_quiet_interval(self):
+        if workflow_runner is None:
+            self.skipTest("workflow_runner requires engine/requirements.txt dependencies")
         runner = workflow_runner.Runner.__new__(workflow_runner.Runner)
         runner.data = {"resume_ime_pending": True, "scheduler_state": focus_guard.RESUME_IME_WAIT,
                        "phase_started_elapsed": 60, "candidate": {"candidate_id": "same"}}

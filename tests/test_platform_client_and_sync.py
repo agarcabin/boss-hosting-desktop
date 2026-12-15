@@ -809,7 +809,7 @@ class _MockBossForTelemetry:
             row_index=0,
             card_index=0,
             bounds=(10, 10, 400, 160),
-            texts=["示例候选人 · 5年数控车床经验 · 苏州"],
+            texts=["示例甲 · 5年数控车床经验 · 苏州", "合成样本工厂"],
             action_button=self._card_greet_btn,
             action_name="打招呼",
             greeted=self._greeted,
@@ -834,6 +834,8 @@ class _MockBossForTelemetry:
             greeted=self._greeted,
             close_button=self._overlay_close_btn,
             candidate_name="示例甲",
+            resume_anchor_id="fixture-resume",
+            body_anchors=["合成样本工厂"],
             header_texts=["男 · 28岁 · 5年 · 大专"],
             coworker_tab=None,
             coworker_texts=[],
@@ -1206,7 +1208,11 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 anomaly_monitor=monitor,
                 ocr_fn=lambda _bgra, _w, _h: {
                     "ok": True,
-                    "text": "熟悉数控车床操作与换模调试，能看懂图纸并使用量具在产线完成检验，5年经验",
+                    "text": (
+                        "示例甲\n求职期望: 数控车床操作工\n个人优势\n"
+                        "熟悉数控车床操作与换模调试，能看懂图纸并使用量具在产线完成检验，5年经验\n"
+                        "工作经历\n公司: 合成样本工厂\n职位: 数控车床操作工\n牛人分析器"
+                    ),
                     "raw_text": "熟 悉 数 控 车 床 操 作与换模调试，能看懂图纸并使用量具在产线完成检验，5年经验",
                 },
                 platform_reporter=reporter,
@@ -1238,7 +1244,7 @@ class PlatformClientAndSyncTests(unittest.TestCase):
         self.assertEqual(profile["decision"], "sent")
         self.assertEqual(profile["age"], 28)
         self.assertEqual(profile["ocr_text"], uploaded_rec["ocr_text"])
-        self.assertTrue(profile["ocr_text"].startswith("熟 悉 数 控"))
+        self.assertIn("熟悉数控车床操作与换模调试", profile["ocr_text"])
         self.assertGreaterEqual(profile["parse_confidence"], 0.55)
         self.assertEqual(self.state.assets, [])
         self.assertEqual(self.state.review_upload_attempts, 0)
