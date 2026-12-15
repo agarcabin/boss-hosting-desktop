@@ -1240,6 +1240,42 @@ class ElectronGreetingLoopTests(unittest.TestCase):
             statuses = db.execute("SELECT status FROM candidates WHERE run_id=? ORDER BY rowid", (result.run_id,))
             self.assertEqual([row[0] for row in statuses], ["not-sent", "sent"])
 
+    def test_pause_resume_before_reserve_returns_revalidates_target(self):
+        for paused_during_reserve in (False, True):
+            with self.subTest(paused_during_reserve=paused_during_reserve):
+                profile = _write_job_md(self.tmp_dir, min_view_s=0)
+                store = egl.GreetingQuotas(self.tmp_dir / f"reserve-{paused_during_reserve}.sqlite3")
+                store.set_target("account-a", "job-a", 1)
+                harness = _MockBossHarness([
+                    _CandidateFixture(f"fixture-{i}", ["电子测试 3年"], "电子测试与产线检验经验。")
+                    for i in (1, 2)
+                ])
+                loop = self._quota_loop(profile, harness, store, ["job-a"])
+                reserve = store.reserve
+                tokens = []
+
+                def reserve_then_pause(*args, **kwargs):
+                    token, blocked = reserve(*args, **kwargs)
+                    tokens.append(token)
+                    if paused_during_reserve and len(tokens) == 1:
+                        self.assertIsNotNone(token)
+                        loop.request_pause()
+                        loop.request_resume()
+                    return token, blocked
+
+                store.reserve = reserve_then_pause
+                result = loop.run()
+                self.assertEqual((harness.greet_clicks, result.sent), (1, 1), result.to_dict())
+                self.assertEqual(harness.open_clicks, 2 if paused_during_reserve else 1)
+                self.assertEqual(len(set(tokens)), 2 if paused_during_reserve else 1)
+                expected = {tokens[-1]: "sent"}
+                if paused_during_reserve:
+                    expected[tokens[0]] = "not-sent"
+                with store.transaction() as db:
+                    self.assertEqual(dict(db.execute("SELECT token, status FROM receipts")), expected)
+                target = "fixture-2" if paused_during_reserve else "fixture-1"
+                self.assertEqual([event for event in harness.events_log if event.startswith("greet:")], [f"greet:{target}"])
+
     def test_force_current_pause_after_authorization_revokes_before_exit(self):
         profile = _write_job_md(self.tmp_dir, min_view_s=0)
         store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")

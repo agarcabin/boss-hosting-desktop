@@ -160,6 +160,11 @@ class BossSignalSnapshot:
     screenshot_result: dict[str, Any] | None = None
     selector_check_ok: bool | None = None
     selector_mismatch_detail: str = ""
+    login_document_urls: list[str] | None = None
+
+    def login_route_match(self) -> re.Match[str] | None:
+        urls = self.document_urls if self.login_document_urls is None else self.login_document_urls
+        return next((match for url in urls if (match := LOGIN_EXPIRED_URL_RE.search(str(url or "")))), None)
 
 
 @dataclass
@@ -356,9 +361,9 @@ def detect_anomaly_from_snapshot(
             matched_signal="#/login",
             detected_at=detected_at,
         )
-    for url in snapshot.document_urls:
-        m = LOGIN_EXPIRED_URL_RE.search(str(url or ""))
-        if expect_authenticated and m:
+    if expect_authenticated:
+        m = snapshot.login_route_match()
+        if m:
             return build_alert(
                 AnomalyCode.LOGIN_EXPIRED,
                 f"检测到登录路由跳转（{m.group(0)}），登录态已失效，请重新登录。",
@@ -544,12 +549,19 @@ class BossElectronSignalCollector:
         webview_texts: list[str] = []
         platform_notice_texts: list[str] = []
         popup_windows: list[dict[str, Any]] = []
+        # State detection returns the documents discovered for the selected window,
+        # including its render children. Cached documents and popup routes still
+        # feed other anomaly checks, but cannot establish a login transition.
+        current_documents = state_info.get("documents") or []
         document_ids = {
             (d.get("source_hwnd"), tuple(d.get("runtime_id") or ()))
-            for d in state_info.get("documents") or [] if not d.get("is_offscreen")
+            for d in current_documents if not d.get("is_offscreen")
         }
+        login_document_urls = [
+            str(d["url"]) for d in current_documents if d.get("url") and not d.get("is_offscreen")
+        ]
 
-        for d in state_info.get("documents") or []:
+        for d in current_documents:
             if d.get("url"):
                 doc_urls.append(str(d["url"]))
             if d.get("name"):
@@ -669,6 +681,7 @@ class BossElectronSignalCollector:
             screenshot_result=screenshot_result,
             selector_check_ok=selector_check_ok,
             selector_mismatch_detail=selector_mismatch_detail,
+            login_document_urls=login_document_urls,
         )
 
 
@@ -915,9 +928,7 @@ class AnomalyMonitor:
         alert = detect_anomaly_from_snapshot(
             snapshot, detected_at=now_iso, expect_authenticated=expect_authenticated,
         )
-        if snapshot.boss_state == "workbench_ready" and alert is None and not any(
-            LOGIN_EXPIRED_URL_RE.search(str(url or "")) for url in snapshot.document_urls
-        ):
+        if snapshot.boss_state == "workbench_ready" and alert is None and snapshot.login_route_match() is None:
             with self._lock:
                 self._seen_workbench = True
         if alert is not None and alert.code == AnomalyCode.RATE_LIMITED:

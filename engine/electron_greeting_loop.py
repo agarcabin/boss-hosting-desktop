@@ -2310,6 +2310,7 @@ class ElectronGreetingLoop:
         attempt_id: str | None = None,
     ) -> str:
         """Evaluate an already-open ``ResumeOverlay``, greet if eligible, record outcome, and optionally close."""
+        pause_generation = self._pause_generation
         summary.electronic_opened += 1
         attempt_id = attempt_id or uuid.uuid4().hex
         self._verified_outcome_identity = None
@@ -2812,13 +2813,14 @@ class ElectronGreetingLoop:
                         self._close_resume_overlay(overlay)
                     return blocked
                 try:
-                    pause_generation = self._pause_generation
                     self._pre_action_gate()
                     self._quota_context()
                 except Exception:
                     store.resolve(account, token, "not-sent")
                     raise
-                blocked = store.authorize_dispatch(account, token)
+                revoked_before_authorization = pause_generation != self._pause_generation
+                if not revoked_before_authorization:
+                    blocked = store.authorize_dispatch(account, token)
                 if blocked == "greeting_receipt_pending":
                     raise _LoopHalt(blocked)
                 if blocked:
@@ -2828,6 +2830,8 @@ class ElectronGreetingLoop:
                 # The reservation may take time. Send only against the same
                 # candidate and a freshly resolved control after authorization.
                 try:
+                    if revoked_before_authorization:
+                        raise _LoopHalt("greeting_dispatch_revoked")
                     refreshed = self._refresh_resume_identity(overlay)
                     if refreshed is None:
                         raise _LoopHalt("resume_identity_unconfirmed_before_greet")

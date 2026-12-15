@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import io
 from pathlib import Path
@@ -97,6 +98,34 @@ class _FakeBossBackendForMonitor:
 
 
 class AnomalyMonitorTests(unittest.TestCase):
+    def test_hidden_login_document_does_not_expire_visible_workbench(self):
+        backend = _FakeBossBackendForMonitor()
+        hwnd = backend.windows[0].hwnd
+        workbench = be.DocumentInfo(
+            runtime_id=(1,), url="https://www.zhipin.com/web/client/recommend", source_hwnd=hwnd,
+        )
+        login = be.DocumentInfo(
+            runtime_id=(2,), url="https://www.zhipin.com/web/user/passport",
+            source_hwnd=hwnd, is_offscreen=True,
+        )
+        docs = backend.docs_by_hwnd[hwnd] = [workbench]
+        boss = be.BossElectronAdapter(backend=backend)
+        collector = am.BossElectronSignalCollector(boss)
+        monitor = am.AnomalyMonitor(collector=collector, is_hosting_active=lambda: False)
+
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+        docs.append(login)
+        self.assertEqual(collector.collect().boss_state, "workbench_ready")
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+
+        popup = replace(backend.windows[0], hwnd=hwnd + 1, title="Fixture popup")
+        backend.windows.append(popup)
+        backend.docs_by_hwnd[popup.hwnd] = [replace(login, source_hwnd=popup.hwnd, is_offscreen=False)]
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+
+        login.is_offscreen = False
+        self.assertEqual(monitor.inspect_once().alert.code, am.AnomalyCode.LOGIN_EXPIRED)
+
     def test_web_login_route_never_counts_as_first_workbench(self):
         def snapshot(*urls):
             docs = [be.DocumentInfo(runtime_id=(i,), url=url, source_hwnd=1) for i, url in enumerate(urls)]
