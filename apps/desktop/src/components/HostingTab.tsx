@@ -39,7 +39,7 @@ import type {
 } from '../types/ipc';
 import { ipc, normalizeRunStatus } from '../lib/ipc';
 import { copyTextToClipboard, formatLogEntriesForCopy } from '../lib/logTools';
-import { FocusSafeInput } from './FocusSafeField';
+import { GreetingQuotaField } from './GreetingQuotaField';
 import { BossJobMappingPanel } from './BossJobMappingPanel';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 
@@ -101,7 +101,6 @@ export function HostingTab({
   onClearStaleAlert,
   onNotify,
 }: HostingTabProps): React.JSX.Element {
-  const [targetCount, setTargetCount] = useState<number>(runStatus.target_count || 25);
   const [autoReplyEnabled, setAutoReplyEnabled] = useState<boolean>(
     platformStatus.active_mapping?.reply_enabled !== false,
   );
@@ -191,6 +190,10 @@ export function HostingTab({
       (platformStatus.is_guest || platformStatus.user?.role === 'guest'),
   );
   const activeMapping = platformStatus.active_mapping;
+  const quotaJobId = isPlatformOnline
+    ? (activeMapping ? `cloud:${activeMapping.job_id}` : '')
+    : (isOfflineMode ? selectedJobId || jobs[0]?.id || '' : '');
+  const quotaJobTitle = isPlatformOnline ? activeMapping?.boss_published_title || '' : '';
   useEffect(() => {
     if (activeMapping && typeof activeMapping.reply_enabled === 'boolean') {
       setAutoReplyEnabled(activeMapping.reply_enabled);
@@ -495,7 +498,8 @@ export function HostingTab({
         onNotify(`检测到旧版进程冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
         return;
       }
-      const next = await ipc.runStart(jobId, Math.max(1, targetCount), {
+      const next = await ipc.runStart(jobId, undefined, {
+        boss_published_title: quotaJobTitle || undefined,
         auto_reply_enabled: autoReplyEnabled,
       });
       onRunStatusChange(
@@ -507,7 +511,7 @@ export function HostingTab({
       onNotify(
         next.active_wordbook
           ? `托管任务已启动（已加载${next.active_wordbook.display_label}${autoReplyEnabled ? ' · 已联动自动回复' : ''}）`
-          : '托管任务已启动',
+          : (next.phase === 'idle' && next.target_count === 0 ? '当前轮转岗位均无剩余招呼额度' : '托管任务已启动'),
         'info',
       );
     } catch (err) {
@@ -532,7 +536,6 @@ export function HostingTab({
         job_id: jobId,
         boss_published_title: activeMapping?.boss_published_title || undefined,
         allow_auto_align_mapping: true,
-        target_count: Math.max(1, targetCount),
         auto_reply_enabled: autoReplyEnabled,
       });
       const normalized = normalizeRunStatus(
@@ -550,8 +553,11 @@ export function HostingTab({
       const alignedHint = next.aligned_boss_job
         ? `（已自动对齐 BOSS 当前推荐岗位「${next.aligned_boss_job}」词库）`
         : '';
+      const quotaEmpty = next.phase === 'idle' && next.target_count === 0;
       onNotify(
-        `已强制从当前候选人简历开始评估打招呼并顺着往下一位推进${alignedHint}${clearedHint}`,
+        quotaEmpty
+          ? '当前岗位或轮转岗位均无剩余招呼额度，未开始强制招呼'
+          : `已强制从当前候选人简历开始评估打招呼并顺着往下一位推进${alignedHint}${clearedHint}`,
         'info',
       );
     } catch (err) {
@@ -954,21 +960,12 @@ export function HostingTab({
         )}
 
         <div className="field-row">
-          <div className="field-group flex-1">
-            <label className="field-label" htmlFor="hosting-target-count">
-              目标打招呼人数
-            </label>
-            <FocusSafeInput
-              id="hosting-target-count"
-              type="number"
-              min={1}
-              max={500}
-              className="text-input"
-              value={targetCount}
-              disabled={isRunning}
-              onChange={(e) => setTargetCount(Math.max(1, Number(e.target.value) || 1))}
-            />
-          </div>
+          <GreetingQuotaField
+            key={JSON.stringify([platformStatus.base_url, platformStatus.user?.id, platformStatus.user?.username, platformStatus.offline_mode, quotaJobId, quotaJobTitle])}
+            jobId={isGuestOnline ? '' : quotaJobId}
+            jobTitle={quotaJobTitle}
+            onNotify={onNotify}
+          />
           <div className="field-group flex-1">
             <div className="field-label">当前阶段</div>
             <div className="phase-pill" title={runStatus.current_step}>

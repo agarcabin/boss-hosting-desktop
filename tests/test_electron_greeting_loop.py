@@ -806,6 +806,137 @@ class ElectronGreetingLoopTests(unittest.TestCase):
             ).fetchone()[0]
             self.assertEqual(sent_rows, 10)
 
+    def _quota_loop(self, profile, harness, store, jobs, **kwargs):
+        loop = self._build_loop(profile, harness, **kwargs)
+        loop.config.quota_store = store
+        loop.config.quota_account = "account-a"
+        loop.config.quota_jobs = tuple((key, profile, {"boss_published_title": key}) for key in jobs)
+        loop.boss_job_title = jobs[0]
+        loop.config.boss_job_title = jobs[0]
+        harness.read_current_recommend_job_title = lambda: loop.boss_job_title
+        build_overlay = harness._build_overlay
+
+        def identified_overlay(candidate):
+            overlay = build_overlay(candidate)
+            overlay.resume_anchor_id = candidate.label
+            return overlay
+
+        harness._build_overlay = identified_overlay
+        return loop
+
+    def test_daily_quota_rotates_and_rechecks_zero_before_dispatch(self):
+        profile = _write_job_md(self.tmp_dir)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        for job in ("job-a", "job-b"):
+            store.set_target("account-a", job, 2)
+        harness = _MockBossHarness([
+            _CandidateFixture(
+                f"fixture-{i}",
+                [f"电子测试工程师 第{i}号 5年经验"],
+                "五年电子测试与产线检验经验，熟练操作万用表、示波器执行检验标准。",
+            )
+            for i in range(1, 6)
+        ])
+        loop = self._quota_loop(profile, harness, store, ["job-a", "job-b"])
+        cards = harness.extract_recommend_cards()
+        harness.extract_recommend_cards = lambda: cards[:2] if loop.boss_job_title == "job-a" else cards[2:]
+        observed = []
+        original = loop._on_progress
+
+        def progress(payload):
+            if payload.get("detail") == "sent":
+                observed.append(loop.boss_job_title)
+                if loop.boss_job_title == "job-a":
+                    store.set_target("account-a", "job-a", 0)
+            original(payload)
+
+        loop._on_progress = progress
+        result = loop.run()
+        self.assertEqual(observed, ["job-a", "job-b", "job-b"], result.to_dict())
+        self.assertEqual(result.stop_reason, "job_quotas_finished")
+        self.assertEqual(store.snapshot("account-a", "job-a")["completed"], 1)
+        self.assertEqual(store.snapshot("account-a", "job-b")["completed"], 2)
+
+    def test_daily_quota_unknown_blocks_restart_and_other_jobs(self):
+        profile = _write_job_md(self.tmp_dir)
+        path = self.tmp_dir / "quota.sqlite3"
+        store = egl.GreetingQuotas(path)
+        for job in ("job-a", "job-b"):
+            store.set_target("account-a", job, 2)
+        harness = _MockBossHarness([
+            _CandidateFixture(
+                "fixture-unknown",
+                ["电子测试工程师 第1号 5年经验"],
+                "五年电子测试与产线检验经验，熟练操作万用表、示波器执行检验标准。",
+                flip_receipt_on_greet=False,
+            ),
+        ])
+        first = self._quota_loop(profile, harness, store, ["job-a", "job-b"]).run()
+        restarted = egl.GreetingQuotas(path)
+        snapshot = restarted.snapshot("account-a", "job-a")
+        self.assertEqual(first.pause_reason, "greeting_receipt_pending")
+        self.assertEqual(snapshot["completed"], 0)
+        self.assertIsNotNone(snapshot["pending"])
+        second_harness = _MockBossHarness([])
+        loop = self._quota_loop(profile, second_harness, restarted, ["job-b"])
+        with self.assertRaisesRegex(egl._LoopHalt, "greeting_receipt_pending"):
+            loop._choose_quota_job()
+        self.assertEqual(harness.greet_clicks, 1)
+        self.assertEqual(second_harness.greet_clicks, 0)
+
+    def test_daily_quota_checks_edit_between_resume_open_and_dispatch(self):
+        profile = _write_job_md(self.tmp_dir)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        store.set_target("account-a", "job-a", 3)
+        harness = _MockBossHarness([
+            _CandidateFixture(
+                "fixture-1", ["电子测试工程师 5年经验"],
+                "五年电子测试与产线检验经验，熟练操作万用表、示波器执行检验标准。",
+            ),
+        ])
+
+        def inspect(_calls, adapter):
+            if adapter.active_overlay and store.snapshot("account-a", "job-a")["target"]:
+                store.set_target("account-a", "job-a", 0)
+
+        harness.on_inspect_hook = inspect
+        summary = self._quota_loop(profile, harness, store, ["job-a"]).run()
+        self.assertEqual(summary.stop_reason, "job_quotas_finished")
+        self.assertEqual(harness.open_clicks, 1)
+        self.assertEqual(harness.greet_clicks, 0)
+
+    def test_platform_greeting_limit_stops_rotation_account_wide(self):
+        profile = _write_job_md(self.tmp_dir)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        for job in ("job-a", "job-b"):
+            store.set_target("account-a", job, 2)
+        harness = _MockBossHarness([
+            _CandidateFixture(
+                "fixture-1", ["电子测试工程师 5年经验"],
+                "五年电子测试与产线检验经验，熟练操作万用表、示波器执行检验标准。",
+            ),
+        ])
+        loop = self._quota_loop(profile, harness, store, ["job-a", "job-b"])
+
+        def progress(payload):
+            if payload.get("detail") == "sent":
+                harness.anomaly_snapshot.platform_notice_texts = ["今日打招呼次数已达上限"]
+
+        loop._on_progress = progress
+        summary = loop.run()
+        self.assertEqual(summary.pause_reason, "rate_limited")
+        self.assertEqual(harness.greet_clicks, 1)
+        self.assertEqual(store.snapshot("account-a", "job-b")["remaining"], 2)
+
+    def test_daily_quota_zero_stops_before_opening_candidates(self):
+        profile = _write_job_md(self.tmp_dir)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        harness = _MockBossHarness([])
+        summary = self._quota_loop(profile, harness, store, ["job-a", "job-b"]).run()
+        self.assertEqual(summary.stop_reason, "job_quotas_finished")
+        self.assertEqual(harness.open_clicks, 0)
+        self.assertEqual(harness.greet_clicks, 0)
+
     def test_dry_run_mode_never_clicks_greet_and_png_encoder_valid(self):
         profile = _write_job_md(self.tmp_dir, min_view_s=0)
         harness = _MockBossHarness(
