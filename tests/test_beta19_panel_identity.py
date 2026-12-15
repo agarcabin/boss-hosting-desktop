@@ -398,6 +398,122 @@ class PanelIdentityTests(unittest.TestCase):
                 self.assertEqual(([m["text"] for m in dialog["messages"]], archived),
                                  (expected, [(key, text) for text in expected]))
 
+    def test_foreign_previews_never_supply_or_displace_transcript_rows(self):
+        foreign = "conversationId=thread-other;geekId=geek-other"
+        # Reuse the first genuine message ID to catch preview contamination before de-duplication.
+        msg = "messageId=fixture-real-1;msgSeq=1"
+        for owner, identity in (
+            ("row", foreign + ";" + msg), ("row", msg + ";" + foreign),
+            ("row", "conversationId=thread-other;" + msg), ("row", "geekId=geek-other;msgSeq=1"),
+            ("row", foreign), ("row", msg), ("combo", msg), ("combo", ""),
+            ("list", foreign), ("panel", foreign), ("row_child", foreign), ("row_link", foreign),
+            ("embedded", foreign), ("embedded_group", foreign),
+        ):
+            for count in (0, 1, 2):
+                for preview_first in (True, False):
+                    with self.subTest(owner=owner, identity=identity, count=count, first=preview_first):
+                        fixture = ChatFixture(row_id="conversationId=thread-original;geekId=geek-original")
+                        fixture.editor._bounds = dict(x=480, y=620, width=450, height=48)
+                        box = dict(x=780, y=218, width=180, height=90)
+                        label = Node(be.CT_TEXT, name="合成甲", bounds=box)
+                        preview = Node(be.CT_LIST_ITEM, name="合成甲", bounds=box, children=[
+                            label, Node(be.CT_TEXT, name="Synthetic contact preview", bounds=box),
+                        ])
+                        container = Node(be.CT_LIST, children=[preview], bounds=box if preview_first else None)
+                        if owner == "combo":
+                            container = Node(50003, name="相关联系人", children=[container])
+                        if owner == "panel":
+                            container = Node(be.CT_PANE, children=[Node(be.CT_GROUP, children=[container])])
+                        if owner in ("list", "panel"):
+                            container.CurrentAutomationId = identity
+                            preview.CurrentAutomationId = msg
+                        elif owner in ("row_child", "row_link", "embedded_group"):
+                            if owner == "row_link":
+                                label.CurrentControlType = be.CT_HYPERLINK
+                            else:
+                                preview.CurrentName = ""
+                            label.CurrentAutomationId = identity
+                            if owner == "embedded_group":
+                                preview.CurrentControlType = be.CT_GROUP
+                            else:
+                                preview.CurrentClassName = "item-friend"
+                            preview.CurrentAutomationId = msg
+                        else:
+                            preview.CurrentAutomationId = identity
+                        expected = [f"Current thread question {n}" for n in range(1, count + 1)]
+                        rows = [_bubble(f"fixture-real-{n}", n, "", text, y=220 + 50 * n)
+                                for n, text in enumerate(expected, 1)]
+                        for row in rows:
+                            row.CurrentClassName = ""
+                            row.CurrentAutomationId += ";conversationId=thread-original;geekId=geek-original"
+                        history = Node(be.CT_LIST, name="Message history", children=rows)
+                        fixture.bubbles[:] = [history]
+                        if owner in ("embedded", "embedded_group") and rows:
+                            rows[0]._children.insert(0 if preview_first else len(rows[0]._children), container)
+                        else:
+                            fixture.bubbles.insert(0 if preview_first else 1, container)
+
+                        dialog = fixture.read()
+                        self.assertTrue(dialog["ok"])
+                        self.assertFalse(dialog["native_identity_conflict"])
+                        _, archived, _, _, key = self.force_reply(fixture, lambda _: {"action": "manual"})
+                        self.assertEqual(([m["text"] for m in dialog["messages"]], archived),
+                                         (expected, [(key, text) for text in expected]))
+                        self.assertEqual((fixture.writes, fixture.submits), ([], []))
+
+    def test_scoped_history_wins_over_standalone_preview_bubbles_and_their_timestamps(self):
+        for marker in ("list_name", "list_class", "current_thread", "current_panel", "mixed_rows"):
+            for count in (1, 2):
+                with self.subTest(marker=marker, count=count):
+                    fixture = ChatFixture()
+                    fixture.editor._bounds = dict(x=480, y=620, width=450, height=48)
+                    expected = [f"Current thread question {n}" for n in range(1, count + 1)]
+                    rows = [_bubble(f"fixture-real-{n}", n, "", text, y=220 + 50 * n)
+                            for n, text in enumerate(expected, 1)]
+                    for row in rows:
+                        row.CurrentClassName = ""
+                    history = Node(be.CT_LIST, children=rows)
+                    if marker == "list_name":
+                        history.CurrentName = "Message history"
+                    elif marker == "list_class":
+                        history.CurrentClassName = "chat-message-list"
+                    elif marker == "current_thread":
+                        history.CurrentAutomationId = "conversationId=thread-original"
+                    elif marker == "current_panel":
+                        history = Node(be.CT_PANE, automation_id="conversationId=thread-original", children=[history])
+                    else:
+                        rows[0].CurrentClassName = "item-friend"
+                        history.CurrentClassName = "chat-message-list"
+                    # The preview reuses the same message ID. Only the current list owns the text.
+                    preview = _bubble("fixture-real-1", 1, "item-friend", "Synthetic preview", y=195)
+                    stamp = Node(be.CT_TEXT, name="昨天 13:15", bounds=dict(x=500, y=170, width=100, height=18))
+                    fixture.bubbles[:] = [Node(be.CT_LIST, children=[stamp, preview]), history]
+                    dialog = fixture.read()
+                    _, archived, _, _, key = self.force_reply(fixture, lambda _: {"action": "manual"})
+                    self.assertEqual(([m["text"] for m in dialog["messages"]], archived),
+                                     (expected, [(key, text) for text in expected]))
+                    self.assertEqual([m["sent_time_state"] for m in dialog["archive_messages"]],
+                                     ["observed_only"] * count)
+                    self.assertEqual((fixture.writes, fixture.submits), ([], []))
+
+    def test_one_message_with_current_owner_and_a_contact_link_survives(self):
+        for evidence in ("matching_thread", "matching_header_candidate"):
+            with self.subTest(evidence=evidence):
+                fixture = ChatFixture()
+                fixture.header.CurrentAutomationId += ";geekId=geek-original"
+                row = _bubble("chatId-real-single", 1, "", "合成甲", y=220, time_text="昨天 12:45")
+                row.CurrentClassName = ""
+                row.CurrentControlType = be.CT_LIST_ITEM
+                row.CurrentName = "合成甲"
+                owner = "conversationId=thread-original" if evidence == "matching_thread" else "geekId=geek-original"
+                row.CurrentAutomationId += ";" + owner
+                row._children.append(Node(be.CT_HYPERLINK, automation_id="conversationId=thread-other"))
+                fixture.bubbles[:] = [Node(be.CT_LIST, children=[row])]
+                dialog = fixture.read()
+                _, archived, _, _, key = self.force_reply(fixture, lambda _: {"action": "manual"})
+                self.assertEqual(([m["text"] for m in dialog["messages"]], archived),
+                                 (["合成甲"], [(key, "合成甲")]))
+
     def test_selected_row_cannot_borrow_ids_from_nested_contacts(self):
         fixture = ChatFixture(row_id="", pane_id="")
         fixture.row._children.append(fixture.related_contacts())
