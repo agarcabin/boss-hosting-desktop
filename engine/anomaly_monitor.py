@@ -115,8 +115,7 @@ HUMAN_VERIFICATION_URL_RE = re.compile(
 )
 
 LOGIN_EXPIRED_URL_RE = re.compile(
-    r"#/login(?:[/?]|$)|/web/user/(?:login|passport)(?:[/?#]|$)",
-    re.I,
+    rf"{be.LOGIN_ROUTE_RE.pattern}|{be.WEB_LOGIN_ROUTE_RE.pattern}", re.I,
 )
 LOGIN_EXPIRED_TEXT_RE = re.compile(
     r"登录失效|登录已过期|登录状态已失效|请重新登录|账号已下线|"
@@ -916,8 +915,8 @@ class AnomalyMonitor:
         alert = detect_anomaly_from_snapshot(
             snapshot, detected_at=now_iso, expect_authenticated=expect_authenticated,
         )
-        if snapshot.boss_state == "workbench_ready" and (
-            alert is None or alert.code != AnomalyCode.LOGIN_EXPIRED
+        if snapshot.boss_state == "workbench_ready" and alert is None and not any(
+            LOGIN_EXPIRED_URL_RE.search(str(url or "")) for url in snapshot.document_urls
         ):
             with self._lock:
                 self._seen_workbench = True

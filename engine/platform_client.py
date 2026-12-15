@@ -813,8 +813,13 @@ class PlatformClient:
             self._retry_queue_path.with_name("run_telemetry.sqlite3")
             if self._retry_queue_path is not None else None
         )
+        self._telemetry_pending_path = (
+            self._telemetry_db.with_suffix(".pending.json") if self._telemetry_db is not None else None
+        )
         self._telemetry_events: deque[dict[str, Any]] = deque()
         self._telemetry_flush_lock = threading.Lock()
+        self._telemetry_write_lock = threading.Lock()
+        self._telemetry_pending_writes: deque[dict[str, Any]] = deque()
         self._telemetry_session: tuple[str, str, int] | None = None
 
         self._load_persisted_session()
@@ -2591,11 +2596,15 @@ class PlatformClient:
         assert self._telemetry_db is not None
         self._telemetry_db.parent.mkdir(parents=True, exist_ok=True)
         db = sqlite3.connect(self._telemetry_db, timeout=2)
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
-            "owner TEXT NOT NULL, body TEXT NOT NULL)"
-        )
-        db.execute("CREATE INDEX IF NOT EXISTS events_owner ON events(owner, seq)")
+        try:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "owner TEXT NOT NULL, body TEXT NOT NULL)"
+            )
+            db.execute("CREATE INDEX IF NOT EXISTS events_owner ON events(owner, seq)")
+        except sqlite3.Error:
+            db.close()
+            raise
         return db
 
     def _queue_run_telemetry(self, payload: dict[str, Any]) -> None:
@@ -2603,24 +2612,66 @@ class PlatformClient:
             with self._lock:
                 self._telemetry_events.append(payload)
             return
-        with closing(self._connect_telemetry()) as db, db:
-            db.execute("INSERT INTO events(owner, body) VALUES (?, ?)", (payload["owner"], json.dumps(payload)))
+        with self._telemetry_write_lock:
+            self._telemetry_pending_writes.append(payload)
+            try:
+                self._persist_run_telemetry_locked()
+            except (sqlite3.Error, OSError):
+                # The next event or periodic flush retries the captured payloads in order.
+                pass
+
+    def _persist_run_telemetry_locked(self) -> None:
+        path = self._telemetry_pending_path
+        if path is None:
+            return
+        pending = self._telemetry_pending_writes
+        try:
+            spilled = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            spilled = []
+        if not spilled and not pending:
+            return
+
+        # A previous commit may have succeeded before the spill file was removed.
+        # Keep its original event IDs and order on either side of that boundary.
+        events = {item["event"]["client_event_id"]: item for item in (*spilled, *pending)}
+        rows = [(item["owner"], json.dumps(item)) for item in events.values()]
+        try:
+            with closing(self._connect_telemetry()) as db, db:
+                if spilled:
+                    db.executemany(
+                        "INSERT INTO events(owner, body) SELECT ?, ? "
+                        "WHERE NOT EXISTS (SELECT 1 FROM events WHERE owner=? AND body=?)",
+                        [(*row, *row) for row in rows],
+                    )
+                else:
+                    db.executemany("INSERT INTO events(owner, body) VALUES (?, ?)", rows)
+        except (sqlite3.Error, OSError):
+            if pending:
+                _atomic_write_json_bytes(path, json.dumps(list(events.values())).encode("utf-8"))
+                pending.clear()
+            raise
+        if spilled:
+            path.unlink()
+        pending.clear()
 
     def flush_run_telemetry(self, *, max_items: int = 20) -> None:
-        owner = self._performance_owner()
-        if not owner or self.offline_mode:
-            return
-        if self._telemetry_db is not None and not self._telemetry_db.is_file():
-            return
         with self._telemetry_flush_lock:
-            if self._telemetry_db is None:
-                with self._lock:
-                    rows = [(None, item) for item in self._telemetry_events if item["owner"] == owner][:max_items]
-            else:
-                with closing(self._connect_telemetry()) as db:
-                    rows = [(row[0], json.loads(row[1])) for row in db.execute(
-                        "SELECT seq, body FROM events WHERE owner=? ORDER BY seq LIMIT ?", (owner, max_items),
-                    )]
+            with self._telemetry_write_lock:
+                self._persist_run_telemetry_locked()
+                owner = self._performance_owner()
+                if not owner or self.offline_mode:
+                    return
+                if self._telemetry_db is None:
+                    with self._lock:
+                        rows = [(None, item) for item in self._telemetry_events if item["owner"] == owner][:max_items]
+                elif self._telemetry_db.is_file():
+                    with closing(self._connect_telemetry()) as db:
+                        rows = [(row[0], json.loads(row[1])) for row in db.execute(
+                            "SELECT seq, body FROM events WHERE owner=? ORDER BY seq LIMIT ?", (owner, max_items),
+                        )]
+                else:
+                    return
             for seq, payload in rows:
                 self._post_run_telemetry(payload)
                 # Keep an unacknowledged event in sequence with its original client_event_id.
@@ -3641,14 +3692,14 @@ class PlatformTelemetryReporter:
                 return
             total = self._fractional_seconds + (max(0.0, now - since) if since is not None else 0.0)
             seconds = int(total)
-            self.report_event(
-                event_type, duration_delta_seconds=seconds,
-                payload={"pause_reason": reason} if reason else None,
-            )
             self._whole_seconds += seconds
             self._fractional_seconds = total - seconds
             self._running_since = now if event_type == "heartbeat" else None
             self._stopped = event_type == "stop"
+            self.report_event(
+                event_type, duration_delta_seconds=seconds,
+                payload={"pause_reason": reason} if reason else None,
+            )
 
     def active_seconds(self, now: float) -> int:
         with self._clock_lock:

@@ -2752,7 +2752,7 @@ class ElectronGreetingLoop:
                     return blocked
                 if self._stop_event.is_set() or self._pause_event.is_set():
                     store.resolve(account, token, "not-sent")
-                    self._pre_action_gate()
+                    return "greeting_dispatch_revoked"
                 try:
                     dispatch()
                 except Exception as exc:
@@ -3222,6 +3222,8 @@ class ElectronGreetingLoop:
                         close_when_done=False,
                     )
                     self._emit_progress(summary, stage="candidate_processed", detail=outcome)
+                    if outcome == "greeting_dispatch_revoked":
+                        return consecutive_greetings
                     if self.config.quota_store is not None and outcome in ("job_quota_reached", "quota_day_changed"):
                         self._close_resume_overlay(cur_ov)
                         self._quota_rotate = True
@@ -3530,6 +3532,9 @@ class ElectronGreetingLoop:
                         self._pre_action_gate()
                         seen_candidates.add(visit_key)
                         outcome = self._process_single_card(card, candidate_fingerprint(card), summary)
+                    if outcome == "greeting_dispatch_revoked":
+                        # Re-enter the loop through its pause/stop checks and fetch fresh cards.
+                        break
                     self._emit_progress(summary, stage="candidate_processed", detail=outcome)
                     candidates_since_reply_check += 1
 

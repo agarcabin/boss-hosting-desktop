@@ -1148,6 +1148,50 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         self.assertEqual(harness.open_clicks, 1)
         self.assertEqual(harness.greet_clicks, 0)
 
+    def test_resume_during_revocation_requires_fresh_greeting_receipt(self):
+        profile = _write_job_md(self.tmp_dir)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        store.set_target("account-a", "job-a", 1)
+        harness = _MockBossHarness([
+            _CandidateFixture(
+                f"fixture-{i}", [f"电子测试工程师 第{i}号 5年经验"],
+                "五年电子测试与产线检验经验，熟练操作万用表，执行质量判定。",
+            )
+            for i in (1, 2)
+        ])
+        loop = self._quota_loop(profile, harness, store, ["job-a"])
+        authorize = store.authorize_dispatch
+        resolve = store.resolve
+        authorized = []
+        revoked = []
+
+        def authorize_then_pause(account, token):
+            blocked = authorize(account, token)
+            if blocked is None:
+                authorized.append(token)
+                if len(authorized) == 1:
+                    loop.request_pause()
+            return blocked
+
+        def resolve_then_resume(account, token, status):
+            resolve(account, token, status)
+            if status == "not-sent":
+                revoked.append(token)
+                self.assertEqual(harness.greet_clicks, 0)
+                loop.request_resume()
+
+        store.authorize_dispatch = authorize_then_pause
+        store.resolve = resolve_then_resume
+        result = loop.run()
+        self.assertEqual(harness.open_clicks, 2)
+        self.assertEqual((harness.greet_clicks, result.sent), (1, 1), result.to_dict())
+        self.assertEqual(len(set(authorized)), 2)
+        self.assertEqual(revoked, authorized[:1])
+        self.assertEqual([event for event in harness.events_log if event.startswith("greet:")], ["greet:fixture-2"])
+        with store.transaction() as db:
+            receipts = dict(db.execute("SELECT token, status FROM receipts"))
+        self.assertEqual(receipts, {authorized[0]: "not-sent", authorized[1]: "sent"})
+
     def test_platform_greeting_limit_stops_rotation_account_wide(self):
         profile = _write_job_md(self.tmp_dir)
         store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")

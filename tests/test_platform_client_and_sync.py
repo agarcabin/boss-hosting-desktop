@@ -1210,6 +1210,78 @@ class PlatformClientAndSyncTests(unittest.TestCase):
         self.assertEqual(len(self.state.chats), 1)
         self.assertEqual(len(self.state.unanswered), 1)
 
+    def test_usage_duration_retries_locked_sqlite_in_capture_order(self) -> None:
+        import sqlite3
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            retry_path = Path(tmp) / "retry.json"
+            client = pc.PlatformClient(self.base_url, in_memory=True, retry_queue_path=retry_path)
+            client.login("demo_lead", "demo-password-123")
+            self.state.telemetry_fail_status = 503
+            reporter = pc.PlatformTelemetryReporter(client, device_id="fixture")
+            self.addCleanup(reporter.close)
+            reporter.start_session(run_id="locked-fixture-run", now=100)
+            connect = sqlite3.connect
+
+            def connect_without_wait(path, *args, **kwargs):
+                return connect(path, timeout=0)
+
+            locker = connect(retry_path.with_name("run_telemetry.sqlite3"))
+            try:
+                locker.execute("BEGIN IMMEDIATE")
+                with patch.object(pc.sqlite3, "connect", connect_without_wait):
+                    reporter.update_duration(110, "pause", reason="manual_pause")
+                    self.assertEqual(reporter.active_seconds(310), 10)
+                    reporter.update_duration(310, "resume")
+                    reporter.finish_session(now=320)
+                    self.assertEqual(reporter.active_seconds(600), 20)
+            finally:
+                locker.close()
+            # Restart before any retry can transfer the spilled events to SQLite.
+            restarted = pc.PlatformClient(self.base_url, in_memory=True, retry_queue_path=retry_path)
+            restarted.login("demo_lead", "demo-password-123")
+            spill_path = retry_path.with_name("run_telemetry.pending.json")
+            spilled_ids = [
+                item["event"]["client_event_id"]
+                for item in json.loads(spill_path.read_text(encoding="utf-8"))
+            ]
+            self.assertEqual(len(spilled_ids), 3)
+            unlink = Path.unlink
+
+            def postpone_spill_removal(path, *args, **kwargs):
+                if path == spill_path:
+                    raise PermissionError("fixture spill cleanup failure")
+                return unlink(path, *args, **kwargs)
+
+            # Simulate a restart after SQLite commits the spill but before cleanup.
+            with patch.object(Path, "unlink", postpone_spill_removal):
+                with self.assertRaises(PermissionError):
+                    restarted.flush_run_telemetry()
+            replay = pc.PlatformClient(self.base_url, in_memory=True, retry_queue_path=retry_path)
+            replay.login("demo_lead", "demo-password-123")
+            with self.assertRaises(pc.PlatformClientError):
+                replay.flush_run_telemetry()
+            db = connect(retry_path.with_name("run_telemetry.sqlite3"))
+            try:
+                local_ids = [
+                    json.loads(row[0])["event"]["client_event_id"]
+                    for row in db.execute("SELECT body FROM events ORDER BY seq")
+                ]
+            finally:
+                db.close()
+            self.assertEqual(local_ids[1:], spilled_ids)
+            self.state.telemetry_fail_status = None
+            replay.flush_run_telemetry()
+            replay.flush_run_telemetry()
+            self.assertFalse(spill_path.exists())
+            self.assertEqual([event["client_event_id"] for event in self.state.events[1:]], spilled_ids)
+            events = self.state.events
+            self.assertEqual([(event["event_type"], event["duration_delta_seconds"]) for event in events], [
+                ("start", 0), ("pause", 10), ("resume", 0), ("stop", 10),
+            ])
+            self.assertEqual(len({event["client_event_id"] for event in events}), 4)
+
     def test_usage_duration_replays_once_after_lost_ack_and_restart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             retry_path = Path(tmp) / "retry.json"

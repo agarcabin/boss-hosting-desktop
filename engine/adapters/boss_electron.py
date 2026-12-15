@@ -142,6 +142,7 @@ MIN_UNIQUE_LUMA_BUCKETS = 3  # fail-closed when <= 2
 
 # Gate 0.5 three-layer Document URL classification patterns
 LOGIN_ROUTE_RE = re.compile(r"#/login(?:[/?]|$)", re.I)
+WEB_LOGIN_ROUTE_RE = re.compile(r"/web/user/(?:login|passport)(?:[/?#]|$)", re.I)
 WORKBENCH_SHELL_RE = re.compile(r"#/main/webview(?:[/?]|$)", re.I)
 BOSS_CLIENT_HOST_URL_RE = re.compile(r"^https://www\.zhipin\.com/web/client(?:/|$)", re.I)
 BOSS_BUSINESS_URL_RE = re.compile(r"^https://www\.zhipin\.com(?:/|$)", re.I)
@@ -4935,14 +4936,18 @@ class BossElectronAdapter:
     @staticmethod
     def classify_documents(docs: list[DocumentInfo]) -> str:
         """Distinguish ``login_page`` vs ``workbench_ready`` from discovered UIA3 documents."""
-        urls = [d.url or "" for d in docs]
-        if any(WORKBENCH_SHELL_RE.search(u) or BOSS_BUSINESS_URL_RE.match(u) for u in urls):
-            # If workbench shell or real zhipin.com page is active, it's workbench_ready
-            if not any(LOGIN_ROUTE_RE.search(u) for u in urls):
-                return "workbench_ready"
-        if any(LOGIN_ROUTE_RE.search(u) for u in urls):
+        urls = [d.url or "" for d in docs if not d.is_offscreen]
+        if any(LOGIN_ROUTE_RE.search(url) or WEB_LOGIN_ROUTE_RE.search(url) for url in urls):
             return "login_page"
-        if any(BOSS_BUSINESS_URL_RE.match(u) for u in urls):
+        if any(
+            WORKBENCH_SHELL_RE.search(url)
+            or BOSS_CLIENT_HOST_URL_RE.match(url)
+            or BOSS_RECOMMEND_URL_RE.match(url)
+            or BOSS_CHAT_URL_RE.match(url)
+            or BOSS_JOB_LIST_URL_RE.match(url)
+            or BOSS_DATA_RECRUIT_URL_RE.match(url)
+            for url in urls
+        ):
             return "workbench_ready"
         # Visible window with shell loaded but unknown route defaults conservatively to login_page
         return "login_page"

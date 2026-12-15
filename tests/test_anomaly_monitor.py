@@ -97,6 +97,40 @@ class _FakeBossBackendForMonitor:
 
 
 class AnomalyMonitorTests(unittest.TestCase):
+    def test_web_login_route_never_counts_as_first_workbench(self):
+        def snapshot(*urls):
+            docs = [be.DocumentInfo(runtime_id=(i,), url=url, source_hwnd=1) for i, url in enumerate(urls)]
+            return am.BossSignalSnapshot(
+                boss_state=be.BossElectronAdapter.classify_documents(docs),
+                document_urls=list(urls),
+            )
+
+        shell = "file:///fixture/index.html#/main/webview"
+        login = snapshot("https://www.zhipin.com/web/user/passport?fixture=1")
+        self.assertEqual(login.boss_state, "login_page")
+        self.assertEqual(snapshot(shell, *login.document_urls).boss_state, "login_page")
+        collector = _StubCollector(login)
+        alerts = []
+        monitor = am.AnomalyMonitor(collector=collector, is_hosting_active=lambda: False, on_alert=alerts.append)
+        for _ in range(2):
+            self.assertFalse(monitor.inspect_once().anomaly_detected)
+        collector.snapshot = snapshot("https://www.zhipin.com/")
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+        collector.snapshot = login
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+        collector.snapshot = snapshot(shell, "https://www.zhipin.com/web/client/recommend")
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+        collector.snapshot = login
+        self.assertEqual(monitor.inspect_once().alert.code, am.AnomalyCode.LOGIN_EXPIRED)
+        self.assertTrue(monitor.inspect_once().deduplicated)
+        self.assertEqual(len(alerts), 1)
+
+        collector.snapshot = snapshot(
+            shell, *login.document_urls, "https://www.zhipin.com/web/user/safe/verify",
+        )
+        first_login = am.AnomalyMonitor(collector=collector, is_hosting_active=lambda: False)
+        self.assertEqual(first_login.inspect_once().alert.code, am.AnomalyCode.HUMAN_VERIFICATION_REQUIRED)
+
     def test_first_login_is_quiet_and_later_logout_is_immediate(self):
         login = am.BossSignalSnapshot(
             boss_state="login_page",
