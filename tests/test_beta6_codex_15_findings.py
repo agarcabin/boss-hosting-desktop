@@ -1095,6 +1095,7 @@ class TestBeta6Codex15Findings(unittest.TestCase):
             platform = _FakePlatform()
             platform.wordbook_md_by_job[223] = md_assembly
             platform.wordbook_md_by_job[224] = md_forklift
+            platform.candidate_name_scope = lambda: "fixture-platform-owner"
 
             class _ForceJobBoss:
                 def __init__(self) -> None:
@@ -1115,6 +1116,9 @@ class TestBeta6Codex15Findings(unittest.TestCase):
 
                 def current_display_info(self):
                     return "primary", "主屏"
+
+                def read_current_native_account_id(self):
+                    return "fixture-native-account"
 
                 def read_current_recommend_job_title(self) -> str:
                     return self.live_rec_job
