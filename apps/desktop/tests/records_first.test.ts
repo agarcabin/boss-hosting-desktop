@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { buildPlatformHomeUrl } from '../src/lib/authLinks.ts';
+import { formatRecordReason } from '../src/lib/recordReasons.ts';
+
+const source = (name: string) => readFileSync(new URL('../src/' + name, import.meta.url), 'utf8');
+
+test('opens the applied platform root without credentials or query parameters', () => {
+  assert.equal(
+    buildPlatformHomeUrl(' https://example.test/platform?tab=register#form '),
+    'https://example.test/platform/',
+  );
+  assert.equal(
+    buildPlatformHomeUrl('https://user@example.test/platform', 'http://127.0.0.1/platform/'),
+    'http://127.0.0.1/platform/',
+  );
+  assert.equal(buildPlatformHomeUrl('javascript:void(0)'), buildPlatformHomeUrl());
+});
+
+test('translates reason codes and preserves Chinese business context', () => {
+  assert.equal(formatRecordReason('cloud_generate_failed:internal detail', '待人工处理'), '云端生成回复失败');
+  assert.equal(formatRecordReason('发送回执待人工核对（send_failed）', '待人工处理'), '发送回执待人工核对（回复发送失败）');
+  assert.equal(formatRecordReason('岗位未绑定云端映射', '待人工处理'), '岗位未绑定云端映射');
+  assert.equal(formatRecordReason('new_reason_code', '待人工处理'), '待人工处理');
+});
+
+test('defaults both tabs to records, with filtering, scope and expandable details', () => {
+  const app = source('App.tsx');
+  const greeting = source('components/GreetingTab.tsx');
+  const reply = source('components/ReplyTab.tsx');
+  assert.match(app, /useState<GreetingSubTab>\('records'\)/);
+  assert.match(greeting, /initialSubTab = 'records'/);
+  assert.match(reply, /useState<ReplySubTab>\('records'\)/);
+  for (const page of [greeting, reply]) {
+    assert.match(page, /<RecordScopeTabs/);
+    assert.match(page, /aria-pressed=/);
+    assert.match(page, /<details className="record-details">/);
+  }
+});
+
+test('puts the signed-in account strip and collapsed diagnostics in settings', () => {
+  const app = source('App.tsx');
+  const settings = source('components/SettingsTab.tsx');
+  assert.doesNotMatch(app, /<PlatformStatusBar/);
+  assert.match(settings, /<PlatformStatusBar/);
+  assert.match(settings, /ipc\.openExternalUrl\(buildPlatformHomeUrl\(platformStatus\.base_url/);
+  assert.match(settings, /<details className="card settings-diagnostics">/);
+  assert.doesNotMatch(source('components/HostingTab.tsx'), /className="log-stream"/);
+  assert.doesNotMatch(source('components/ReplyTab.tsx'), /className="log-stream/);
+});

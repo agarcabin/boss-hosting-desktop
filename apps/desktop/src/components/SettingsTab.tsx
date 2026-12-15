@@ -10,7 +10,7 @@ import {
   Database,
   Download,
   FileUp,
-  LogIn,
+  ExternalLink,
   MonitorUp,
   RefreshCw,
   RotateCcw,
@@ -24,15 +24,19 @@ import {
 import type {
   AppConfigResult,
   HostInfo,
+  LogEntry,
   PlatformStatusResult,
   UpdateCheckResult,
 } from '../types/ipc';
 import { DEFAULT_PLATFORM_BASE_URL, ipc } from '../lib/ipc';
-import { copyTextToClipboard } from '../lib/logTools';
+import { copyTextToClipboard, formatLogEntriesForCopy } from '../lib/logTools';
+import { buildPlatformHomeUrl } from '../lib/authLinks';
+import { PlatformStatusBar } from './PlatformAuthGate';
 import { FocusSafeInput } from './FocusSafeField';
 
 interface SettingsTabProps {
   config: AppConfigResult;
+  logs: LogEntry[];
   platformStatus: PlatformStatusResult;
   hostInfo: HostInfo | null;
   updateState: UpdateCheckResult | null;
@@ -42,6 +46,8 @@ interface SettingsTabProps {
   onUpdateStateChange: (next: UpdateCheckResult | null) => void;
   onErrorPendingChange: (count: number) => void;
   onOpenAuthGate: () => void;
+  onRefreshPermissions: () => Promise<PlatformStatusResult>;
+  onLogout: () => void;
   onOpenErrorReport: () => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
@@ -51,6 +57,7 @@ const DEEPSEEK_MODEL = 'deepseek-flash';
 
 export function SettingsTab({
   config,
+  logs,
   platformStatus,
   hostInfo,
   updateState,
@@ -60,6 +67,8 @@ export function SettingsTab({
   onUpdateStateChange,
   onErrorPendingChange,
   onOpenAuthGate,
+  onRefreshPermissions,
+  onLogout,
   onOpenErrorReport,
   onNotify,
 }: SettingsTabProps): React.JSX.Element {
@@ -321,19 +330,24 @@ export function SettingsTab({
   const handleCopyLogs = async () => {
     setBusy('copy_logs');
     try {
-      const res = await ipc.logsCopyText(500);
-      if (!res.text) {
+      const result = await ipc.logsCopyText(500).catch((error) => {
+        if (logs.length === 0) throw error;
+        return null;
+      });
+      const fallbackLogs = logs.slice(-500);
+      const text = result?.text || formatLogEntriesForCopy(fallbackLogs);
+      if (!text) {
         onNotify('当前暂无可复制的运行日志', 'warn');
         return;
       }
-      const ok = await copyTextToClipboard(res.text);
+      const ok = await copyTextToClipboard(text);
       if (!ok) {
         onNotify('写入系统剪贴板失败，请改用「导出日志」', 'warn');
         return;
       }
       setLogsCopied(true);
       window.setTimeout(() => setLogsCopied(false), 2000);
-      onNotify(`已复制 ${res.count} 条脱敏运行日志到剪贴板`, 'info');
+      onNotify(`已复制 ${result?.text ? result.count : fallbackLogs.length} 条脱敏运行日志到剪贴板`, 'info');
     } catch (err) {
       onNotify(`复制日志失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
@@ -490,9 +504,31 @@ export function SettingsTab({
     }
   };
 
+  const handleOpenPlatform = async () => {
+    try {
+      await ipc.openExternalUrl(buildPlatformHomeUrl(platformStatus.base_url, defaultPlatformUrl));
+    } catch {
+      onNotify('无法打开网页平台，请检查默认浏览器或平台地址。', 'warn');
+    }
+  };
+
   return (
-    <div className="tab-stack">
-      {/* Top-Level Platform Default Cloud RAG & AI Engine Readiness Card */}
+    <div className="tab-stack settings-stack">
+      <section className="card settings-account" aria-label="平台账号">
+        <div className="card-row">
+          <div className="card-header-mini">平台账号</div>
+          <button type="button" className="btn btn-secondary btn-xs" onClick={() => void handleOpenPlatform()}>
+            <ExternalLink size={12} />
+            打开网页平台
+          </button>
+        </div>
+        <PlatformStatusBar
+          status={platformStatus}
+          onOpenAuthGate={onOpenAuthGate}
+          onRefreshPermissions={onRefreshPermissions}
+          onLogout={onLogout}
+        />
+      </section>
       <section
         className={`card settings-cloud-card ${
           bothCloudReady
@@ -509,19 +545,8 @@ export function SettingsTab({
           </div>
           <div className="settings-cloud-card__heading">
             <div className="settings-cloud-card__title">
-              {isPlatformOnline
-                ? '云端 RAG 知识库与 AI 引擎已由平台默认就绪（一般无需手动修改）'
-                : '云端 RAG 知识库与 AI 引擎由平台默认配置（一般无需手动修改）'}
+              知识库与 AI 引擎
             </div>
-            <p className="settings-cloud-card__desc">
-              {bothCloudReady
-                ? '已登录云端一体化平台，自动优先使用平台下发的默认云端 RAG 与 DeepSeek 引擎，无需手动维护底层地址或密钥。'
-                : isPlatformOnline
-                  ? '云端 RAG 知识库已由平台默认就绪；DeepSeek 密钥待平台绑定，可在下方「高级设置」补充本机备用密钥。'
-                  : config.configured
-                    ? '当前为本机离线模式，正在使用本机加密配置；登录云端一体化平台后将自动优先切换为平台默认配置。'
-                    : '登录云端一体化平台后即自动就绪默认云端 RAG 与 DeepSeek 引擎，普通招聘专员无需手动配置复杂参数。'}
-            </p>
           </div>
         </div>
 
@@ -568,40 +593,28 @@ export function SettingsTab({
           </div>
         </div>
 
-        <div className="settings-cloud-card__actions">
-          {isPlatformOnline ? (
-            <>
-              <button
-                type="button"
-                className="btn btn-secondary btn-xs"
-                disabled={busy !== null}
-                onClick={() => void handleRefreshPlatformDefaults()}
-              >
-                <RefreshCw size={11} className={busy === 'refresh_platform' ? 'spin' : ''} />
-                刷新平台配置
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-xs"
-                disabled={busy !== null}
-                onClick={() => void handleQuickCloudCheck()}
-              >
-                <Wifi size={11} />
-                {busy === 'quick_check' ? '检测中...' : '一键连通检测'}
-              </button>
-            </>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-primary btn-sm full-width"
-              disabled={busy !== null}
-              onClick={onOpenAuthGate}
-            >
-              <LogIn size={13} />
-              登录云端一体化平台（自动启用默认 RAG 与 AI）
-            </button>
-          )}
-        </div>
+        {isPlatformOnline && (
+          <div className="settings-cloud-card__actions">
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            disabled={busy !== null}
+            onClick={() => void handleRefreshPlatformDefaults()}
+          >
+            <RefreshCw size={11} className={busy === 'refresh_platform' ? 'spin' : ''} />
+            刷新平台配置
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            disabled={busy !== null}
+            onClick={() => void handleQuickCloudCheck()}
+          >
+            <Wifi size={11} />
+            {busy === 'quick_check' ? '检测中...' : '一键连通检测'}
+          </button>
+          </div>
+        )}
       </section>
 
       {/* Safety & Interaction Toggles (Daily Recruiter Settings) */}
@@ -971,7 +984,7 @@ export function SettingsTab({
       {/* Diagnostics, Error Reporting & Dual-Channel Auto-Updater */}
       <section className="card">
         <div className="card-row">
-          <div className="card-header-mini">版本更新与错误上报</div>
+          <div className="card-header-mini">版本更新</div>
           <span
             className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}
           >
@@ -1040,16 +1053,33 @@ export function SettingsTab({
           </div>
         )}
 
-        <div className="btn-split">
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={busy !== null}
-            onClick={() => void handleCheckUpdate()}
-          >
-            <ShieldCheck size={13} />
-            {busy === 'check_update' ? '检测中...' : '检查更新'}
-          </button>
+        <button
+          type="button"
+          className="btn btn-secondary"
+          disabled={busy !== null}
+          onClick={() => void handleCheckUpdate()}
+        >
+          <ShieldCheck size={13} />
+          {busy === 'check_update' ? '检测中...' : '检查更新'}
+        </button>
+      </section>
+
+      <details className="card settings-diagnostics">
+        <summary>诊断与错误报告</summary>
+        <div className="settings-diagnostics__body">
+          <div className="log-stream" aria-label="实时阶段日志">
+            {logs.length === 0 ? (
+              <div className="empty-hint">暂无运行日志</div>
+            ) : (
+              logs.slice(-40).map((entry) => (
+                <div key={entry.id} className={'log-line log-line--' + entry.level}>
+                  <span className="log-time">{entry.timestamp}</span>
+                  <span className="log-stage">[{entry.stage}]</span>
+                  <span className="log-msg">{entry.message}</span>
+                </div>
+              ))
+            )}
+          </div>
           <button
             type="button"
             className="btn btn-secondary"
@@ -1059,62 +1089,62 @@ export function SettingsTab({
             <Bug size={13} />
             提交错误报告
           </button>
-        </div>
 
-        <div className="btn-split">
-          <button
-            type="button"
-            className={`btn btn-secondary ${logsCopied ? 'btn-copied' : ''}`}
-            disabled={busy !== null}
-            onClick={() => void handleCopyLogs()}
-          >
-            {logsCopied ? <Check size={13} /> : <Copy size={13} />}
-            {logsCopied ? '已复制' : '复制日志'}
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={busy !== null}
-            onClick={() => void handleExportLogs()}
-          >
-            <Download size={13} />
-            {busy === 'export_logs' ? '导出中...' : '导出日志'}
-          </button>
-        </div>
-
-        {lastLogExportPath && (
-          <div className="log-export-banner" title={lastLogExportPath}>
-            <span>最近导出：{lastLogExportPath}</span>
-          </div>
-        )}
-
-        <div className="btn-split">
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={busy !== null}
-            onClick={() => void handleExportDiagnostics()}
-          >
-            <Download size={13} />
-            导出脱敏诊断包
-          </button>
-          {errorReportsPending > 0 && (
+          <div className="btn-split">
+            <button
+              type="button"
+              className={`btn btn-secondary ${logsCopied ? 'btn-copied' : ''}`}
+              disabled={busy !== null}
+              onClick={() => void handleCopyLogs()}
+            >
+              {logsCopied ? <Check size={13} /> : <Copy size={13} />}
+              {logsCopied ? '已复制' : '复制日志'}
+            </button>
             <button
               type="button"
               className="btn btn-secondary"
               disabled={busy !== null}
-              onClick={() => void handleFlushErrorQueue()}
+              onClick={() => void handleExportLogs()}
             >
-              <Send size={13} />
-              补传离线报告 ({errorReportsPending})
+              <Download size={13} />
+              {busy === 'export_logs' ? '导出中...' : '导出日志'}
             </button>
-          )}
-        </div>
+          </div>
 
-        <div className="version-meta">
-          v{appVersion} ({releaseChannel}) · 仅允许当前用户 Named Pipe 访问 · SHA-256 安全校验
+          {lastLogExportPath && (
+            <div className="log-export-banner" title={lastLogExportPath}>
+              <span>最近导出：{lastLogExportPath}</span>
+            </div>
+          )}
+
+          <div className="btn-split">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busy !== null}
+              onClick={() => void handleExportDiagnostics()}
+            >
+              <Download size={13} />
+              导出脱敏诊断包
+            </button>
+            {errorReportsPending > 0 && (
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busy !== null}
+                onClick={() => void handleFlushErrorQueue()}
+              >
+                <Send size={13} />
+                补传离线报告 ({errorReportsPending})
+              </button>
+            )}
+          </div>
+
+          <div className="version-meta">
+            v{appVersion} ({releaseChannel}) · 仅允许当前用户 Named Pipe 访问 · SHA-256 安全校验
+          </div>
         </div>
-      </section>
+      </details>
     </div>
   );
 }

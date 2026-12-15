@@ -10,7 +10,6 @@ import {
   FolderOpen,
   RefreshCw,
   Sliders,
-  Sparkles,
   UserCheck,
   AlertTriangle,
   SkipForward,
@@ -27,6 +26,7 @@ import type {
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
 import { copyTextToClipboard, formatGreetingRecordsSummary } from '../lib/logTools';
+import { formatRecordReason } from '../lib/recordReasons';
 import { greetingRecordView } from '../lib/recordMeta';
 import { JobsTab } from './JobsTab';
 import { WordbookVersionNotice } from './WordbookVersionNotice';
@@ -55,7 +55,7 @@ function formatRecordTime(raw: string): string {
   if (!raw) return '--:--:--';
   const d = new Date(raw);
   if (!Number.isNaN(d.getTime())) {
-    return d.toLocaleTimeString('zh-CN', { hour12: false });
+    return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
   }
   const m = raw.match(/\d{2}:\d{2}:\d{2}/);
   return m ? m[0] : raw.slice(-8);
@@ -77,7 +77,7 @@ function decisionBadgeMeta(decision: string): { label: string; cls: string } {
 }
 
 export function GreetingTab({
-  initialSubTab = 'settings',
+  initialSubTab = 'records',
   runStatus,
   jobs,
   selectedJobId,
@@ -205,16 +205,6 @@ export function GreetingTab({
         <button
           type="button"
           role="tab"
-          aria-selected={subTab === 'settings'}
-          className={`subtab-btn ${subTab === 'settings' ? 'is-active' : ''}`}
-          onClick={() => setSubTab('settings')}
-        >
-          <Sliders size={12} />
-          <span>招呼设置</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
           aria-selected={subTab === 'records'}
           className={`subtab-btn ${subTab === 'records' ? 'is-active' : ''}`}
           onClick={() => setSubTab('records')}
@@ -226,6 +216,16 @@ export function GreetingTab({
               {counts.review}
             </span>
           )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'settings'}
+          className={`subtab-btn ${subTab === 'settings' ? 'is-active' : ''}`}
+          onClick={() => setSubTab('settings')}
+        >
+          <Sliders size={12} />
+          <span>招呼设置</span>
         </button>
       </div>
 
@@ -282,15 +282,6 @@ export function GreetingTab({
               <div className="kv-row">
                 <span className="kv-label">每日招呼额度</span>
                 <span className="kv-val">在托管页按岗位查看和调整</span>
-              </div>
-              <div className="kv-row">
-                <span className="kv-label">AI 整体复盘</span>
-                <span className="kv-val">
-                  <Sparkles size={11} className="inline-icon" />{' '}
-                  {platformStatus.cloud_ai_ready
-                    ? '云端 DeepSeek 复盘已就绪（按词库规则自动触发）'
-                    : '使用本机配置或登录后自动启用'}
-                </span>
               </div>
               <div className="kv-row">
                 <span className="kv-label">托管节奏与避重</span>
@@ -401,6 +392,7 @@ export function GreetingTab({
               <button
                 key={opt.key}
                 type="button"
+                aria-pressed={filter === opt.key}
                 className={`filter-pill ${filter === opt.key ? 'is-active' : ''} ${
                   opt.key === 'review' && opt.count > 0 ? 'filter-pill--warn' : ''
                 }`}
@@ -462,24 +454,27 @@ export function GreetingTab({
                       <div className="record-card__job">岗位：{item.job_title}</div>
                     )}
 
-                    <div className="record-card__reason">{item.reason_zh}</div>
+                    <div className="record-card__reason">{formatRecordReason(item.reason_zh, badge.label)}</div>
 
-                    <div className="record-card__job">{view.chatLinkLabel}</div>
+                    <details className="record-details">
+                      <summary>判定详情</summary>
+                      <div className="record-card__job">{view.chatLinkLabel}</div>
 
-                    {(item.hits.length > 0 || item.negative_hits.length > 0) && (
-                      <div className="record-card__chips">
-                        {item.hits.map((w) => (
-                          <span key={`pos-${w}`} className="kw-chip kw-chip--pos">
-                            +{w}
-                          </span>
-                        ))}
-                        {item.negative_hits.map((w) => (
-                          <span key={`neg-${w}`} className="kw-chip kw-chip--neg">
-                            -{w}
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                      {(item.hits.length > 0 || item.negative_hits.length > 0) && (
+                        <div className="record-card__chips">
+                          {item.hits.map((w) => (
+                            <span key={`pos-${w}`} className="kw-chip kw-chip--pos">
+                              +{w}
+                            </span>
+                          ))}
+                          {item.negative_hits.map((w) => (
+                            <span key={`neg-${w}`} className="kw-chip kw-chip--neg">
+                              -{w}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </details>
                   </article>
                 );
               })}

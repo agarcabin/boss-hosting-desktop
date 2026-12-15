@@ -4412,3 +4412,84 @@ body.is-hud-window #root {
 .reply-log-mini {
   max-height: 132px;
 }
+
+/* Record summaries and account actions must fit the available drawer width. */
+.scope-toggle-row,
+.record-card__top,
+.record-card__who,
+.takeover-top,
+.settings-stack .card-row,
+.settings-stack .btn-inline,
+.settings-account .platform-strip,
+.settings-account .platform-strip__row,
+.settings-account .btn-inline,
+.settings-status-row {
+  flex-wrap: wrap;
+}
+
+.record-card__who,
+.takeover-title,
+.settings-account .platform-strip__info {
+  min-width: 0;
+}
+
+.record-card,
+.takeover-card,
+.settings-account,
+.settings-diagnostics {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.record-list {
+  max-height: none;
+  overflow: visible;
+  padding-right: 0;
+}
+
+.record-details > summary,
+.settings-diagnostics > summary {
+  color: var(--text-primary);
+  cursor: pointer;
+  padding-block: 5px;
+  font-weight: 600;
+}
+
+.record-details > summary {
+  font-size: 11.5px;
+}
+
+.record-details[open] > :not(summary) {
+  margin-top: 4px;
+}
+
+.settings-diagnostics__body {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.settings-diagnostics .btn-split {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.settings-diagnostics .log-msg {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 340px) {
+  .settings-stack .kv-row {
+    flex-wrap: wrap;
+  }
+
+  .record-card__top,
+  .takeover-top {
+    align-items: flex-start;
+    justify-content: flex-start;
+  }
+
+  .settings-account .platform-strip__info {
+    flex-basis: 100%;
+  }
+}

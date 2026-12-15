@@ -19,7 +19,6 @@ import {
 import type {
   ForceCurrentDialogReplyResult,
   JobSummary,
-  LogEntry,
   ReplyHostingStatus,
   ReplyMappingRow,
   ReplyQueueEvent,
@@ -27,15 +26,17 @@ import type {
   TakeoverItem,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
+import { formatRecordReason } from '../lib/recordReasons';
 import { replyRecordView } from '../lib/recordMeta';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 
 type ReplySubTab = 'settings' | 'records';
+const REPLY_FILTERS = { all: '全部', sent: '已回复', handoff: '待人工' } as const;
+type ReplyFilter = keyof typeof REPLY_FILTERS;
 
 interface ReplyTabProps {
   mappings: ReplyMappingRow[];
   jobs: JobSummary[];
-  logs?: LogEntry[];
   replyQueue: ReplyQueueEvent;
   takeovers: TakeoverItem[];
   isGuestOnline?: boolean;
@@ -47,7 +48,6 @@ interface ReplyTabProps {
 export function ReplyTab({
   mappings,
   jobs,
-  logs = [],
   replyQueue,
   takeovers,
   isGuestOnline = false,
@@ -55,8 +55,10 @@ export function ReplyTab({
   onMappingsChange,
   onNotify,
 }: ReplyTabProps): React.JSX.Element {
-  const [subTab, setSubTab] = useState<ReplySubTab>('settings');
+  const [subTab, setSubTab] = useState<ReplySubTab>('records');
   const [saving, setSaving] = useState(false);
+  const [filter, setFilter] = useState<ReplyFilter>('all');
+  const [recordsFailed, setRecordsFailed] = useState(false);
   const [scope, setScope] = useState<RecordScope>('recent');
   const [page, setPage] = useState(0);
   const recordsRequest = useRef(0);
@@ -94,11 +96,12 @@ export function ReplyTab({
       if (request !== recordsRequest.current) return;
       if (page > 0 && page * RECORDS_PAGE_SIZE >= res.total) setPage(0);
       setRecords(res);
+      setRecordsFailed(false);
       if (res.reply_status) {
         setReplyStatus(res.reply_status);
       }
     } catch {
-      // Fall back cleanly to live props
+      if (request === recordsRequest.current) setRecordsFailed(true);
     } finally {
       if (request === recordsRequest.current) setLoadingRecords(false);
     }
@@ -117,7 +120,7 @@ export function ReplyTab({
 
   const handleReplyControl = async (action: 'start' | 'pause' | 'resume' | 'stop') => {
     if (isGuestOnline && (action === 'start' || action === 'resume')) {
-      onNotify('当前为游客身份（仅可浏览），无法开启自动回复托管', 'warn');
+      onNotify('当前账号无法开启自动回复托管', 'warn');
       return;
     }
     setBusyAction(action);
@@ -147,7 +150,7 @@ export function ReplyTab({
 
   const handleForceCurrentDialog = async (previewOnly = false) => {
     if (isGuestOnline) {
-      onNotify('当前为游客身份（仅可浏览），无法执行回复操作', 'warn');
+      onNotify('当前账号无法执行回复操作', 'warn');
       return;
     }
     setBusyAction(previewOnly ? 'force_preview' : 'force_reply');
@@ -212,14 +215,6 @@ export function ReplyTab({
   const sentRecords = records?.sent_records ?? [];
   const effectivePhase = replyStatus?.state ?? replyQueue.state ?? 'idle';
   const repliedTotal = replyStatus?.stats?.replied ?? replyQueue.stats?.replied ?? sentRecords.length;
-  const replyLogs = useMemo(
-    () =>
-      logs
-        .filter((e) => e.stage === 'auto_reply' || e.message.includes('[auto_reply]'))
-        .slice(-10),
-    [logs],
-  );
-
   const phaseBadgeText =
     effectivePhase === 'combined'
       ? '联动打招呼自动回复中'
@@ -231,142 +226,8 @@ export function ReplyTab({
 
   return (
     <div className="tab-stack">
-      {/* Always-visible Top Control Card: Force Current Dialog Reply + Standalone Reply Hosting */}
-      <section className="card reply-control-card" aria-label="自动回复实操控制区">
-        <div className="card-row">
-          <div className="card-header-mini">自动回复控制中心</div>
-          <span
-            className={`cloud-pill ${
-              effectivePhase === 'running' || effectivePhase === 'combined'
-                ? 'cloud-pill--ok'
-                : 'badge--neutral'
-            }`}
-          >
-            {phaseBadgeText} · 已回复 {repliedTotal}
-          </span>
-        </div>
-
-        <div className="force-action-row">
-          <button
-            type="button"
-            className="btn btn-sm flex-1 btn-force"
-            disabled={busyAction !== null || isGuestOnline}
-            title="自动清理残留异常状态，不切换会话、不要求未读红点，直接读取当前正打开的 BOSS 聊天对话框并结合云端公开轨知识库立即生成发送回复"
-            onClick={() => void handleForceCurrentDialog(false)}
-          >
-            <Zap size={13} />
-            {busyAction === 'force_reply'
-              ? '正在读取并回复当前对话...'
-              : '强制从当前对话框开始回复'}
-          </button>
-          <button
-            type="button"
-            className="btn btn-sm btn-secondary"
-            disabled={busyAction !== null || isGuestOnline}
-            title="仅预览当前打开对话框的云端知识库拟回复话术，不执行点击发送"
-            onClick={() => void handleForceCurrentDialog(true)}
-          >
-            <Eye size={13} />
-            {busyAction === 'force_preview' ? '预览中...' : '预览'}
-          </button>
-        </div>
-
-        <div className="control-grid">
-          {effectivePhase !== 'running' && effectivePhase !== 'paused' ? (
-            <button
-              type="button"
-              className="btn btn-primary btn-xs"
-              disabled={busyAction !== null || isGuestOnline || effectivePhase === 'combined'}
-              onClick={() => void handleReplyControl('start')}
-            >
-              <Play size={12} />
-              {effectivePhase === 'combined' ? '联动自动回复中' : '开始自动回复'}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-warning btn-xs"
-              disabled={busyAction !== null}
-              onClick={() =>
-                void handleReplyControl(effectivePhase === 'paused' ? 'resume' : 'pause')
-              }
-            >
-              {effectivePhase === 'paused' ? <Play size={12} /> : <Pause size={12} />}
-              {effectivePhase === 'paused' ? '继续回复' : '暂停'}
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn btn-danger btn-xs"
-            disabled={
-              busyAction !== null ||
-              (effectivePhase !== 'running' && effectivePhase !== 'paused')
-            }
-            onClick={() => void handleReplyControl('stop')}
-          >
-            <Square size={11} />
-            终止
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-xs"
-            disabled={loadingRecords || busyAction !== null}
-            onClick={() => {
-              void refreshReplyStatus();
-              void loadReplyRecords();
-            }}
-          >
-            <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
-            刷新记录
-          </button>
-        </div>
-
-        {forceResult && (
-          <div
-            className={`reply-force-result ${
-              forceResult.ok ? 'reply-force-result--ok' : 'reply-force-result--warn'
-            }`}
-            role="status"
-          >
-            <div className="reply-force-result__head">
-              <span>
-                {forceResult.preview_only ? '当前对话拟回复预览' : '当前对话执行结果'}
-                {forceResult.candidate_alias ? ` · ${forceResult.candidate_alias}` : ''}
-                {forceResult.job_title ? `（${forceResult.job_title}）` : ''}
-              </span>
-              <span>{forceResult.ok ? (forceResult.preview_only ? '未发送' : '已发送') : '待处理'}</span>
-            </div>
-            {forceResult.question_summary && (
-              <div className="record-card__q">候选人：{forceResult.question_summary}</div>
-            )}
-            <div>{forceResult.reply_text || forceResult.message}</div>
-          </div>
-        )}
-
-        {replyLogs.length > 0 && (
-          <div className="log-stream reply-log-mini" aria-label="自动回复实时日志">
-            {replyLogs.map((entry) => (
-              <div key={entry.id} className={`log-line log-line--${entry.level}`}>
-                <span className="log-time">{entry.timestamp}</span>
-                <span className="log-msg">{entry.message}</span>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
       {/* Sub-navigation: 回复设置 / 回复记录 */}
       <div className="subtab-bar" role="tablist" aria-label="回复子功能切换">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'settings'}
-          className={`subtab-btn ${subTab === 'settings' ? 'is-active' : ''}`}
-          onClick={() => setSubTab('settings')}
-        >
-          <Sliders size={12} />
-          <span>回复设置</span>
-        </button>
         <button
           type="button"
           role="tab"
@@ -382,23 +243,145 @@ export function ReplyTab({
             </span>
           )}
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'settings'}
+          className={`subtab-btn ${subTab === 'settings' ? 'is-active' : ''}`}
+          onClick={() => setSubTab('settings')}
+        >
+          <Sliders size={12} />
+          <span>回复设置</span>
+        </button>
       </div>
 
       {subTab === 'settings' ? (
         <>
+          <section className="card reply-control-card" aria-label="自动回复实操控制区">
+            <div className="card-row">
+              <div className="card-header-mini">自动回复控制中心</div>
+              <span
+                className={`cloud-pill ${
+                  effectivePhase === 'running' || effectivePhase === 'combined'
+                    ? 'cloud-pill--ok'
+                    : 'badge--neutral'
+                }`}
+              >
+                {phaseBadgeText} · 已回复 {repliedTotal}
+              </span>
+            </div>
+
+            <div className="force-action-row">
+              <button
+                type="button"
+                className="btn btn-sm flex-1 btn-force"
+                disabled={busyAction !== null || isGuestOnline}
+                title="自动清理残留异常状态，不切换会话、不要求未读红点，直接读取当前正打开的 BOSS 聊天对话框并结合云端公开轨知识库立即生成发送回复"
+                onClick={() => void handleForceCurrentDialog(false)}
+              >
+                <Zap size={13} />
+                {busyAction === 'force_reply'
+                  ? '正在读取并回复当前对话...'
+                  : '强制从当前对话框开始回复'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-secondary"
+                disabled={busyAction !== null || isGuestOnline}
+                title="仅预览当前打开对话框的云端知识库拟回复话术，不执行点击发送"
+                onClick={() => void handleForceCurrentDialog(true)}
+              >
+                <Eye size={13} />
+                {busyAction === 'force_preview' ? '预览中...' : '预览'}
+              </button>
+            </div>
+
+            <div className="control-grid">
+              {effectivePhase !== 'running' && effectivePhase !== 'paused' ? (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-xs"
+                  disabled={busyAction !== null || isGuestOnline || effectivePhase === 'combined'}
+                  onClick={() => void handleReplyControl('start')}
+                >
+                  <Play size={12} />
+                  {effectivePhase === 'combined' ? '联动自动回复中' : '开始自动回复'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-warning btn-xs"
+                  disabled={busyAction !== null}
+                  onClick={() =>
+                    void handleReplyControl(effectivePhase === 'paused' ? 'resume' : 'pause')
+                  }
+                >
+                  {effectivePhase === 'paused' ? <Play size={12} /> : <Pause size={12} />}
+                  {effectivePhase === 'paused' ? '继续回复' : '暂停'}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-danger btn-xs"
+                disabled={
+                  busyAction !== null ||
+                  (effectivePhase !== 'running' && effectivePhase !== 'paused')
+                }
+                onClick={() => void handleReplyControl('stop')}
+              >
+                <Square size={11} />
+                终止
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={loadingRecords || busyAction !== null}
+                onClick={() => {
+                  void refreshReplyStatus();
+                  void loadReplyRecords();
+                }}
+              >
+                <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
+                刷新记录
+              </button>
+            </div>
+
+            {forceResult && (
+              <div
+                className={`reply-force-result ${
+                  forceResult.ok ? 'reply-force-result--ok' : 'reply-force-result--warn'
+                }`}
+                role="status"
+              >
+                <div className="reply-force-result__head">
+                  <span>
+                    {forceResult.preview_only ? '当前对话拟回复预览' : '当前对话执行结果'}
+                    {forceResult.candidate_alias ? ` · ${forceResult.candidate_alias}` : ''}
+                    {forceResult.job_title ? `（${forceResult.job_title}）` : ''}
+                  </span>
+                  <span>{forceResult.ok ? (forceResult.preview_only ? '未发送' : '已发送') : '待处理'}</span>
+                </div>
+                {forceResult.question_summary && (
+                  <div className="record-card__q">候选人：{forceResult.question_summary}</div>
+                )}
+                <div>{forceResult.reply_text || formatRecordReason(forceResult.message || forceResult.reason, '需要人工检查当前会话')}</div>
+              </div>
+            )}
+
+          </section>
           {/* Cloud Three-Track External RAG Guard & Reply Policy */}
           <section className="card">
             <div className="card-row">
               <div className="card-header-mini">云端三轨 RAG 与回复策略</div>
               <span className="cloud-pill cloud-pill--ok">
                 <ShieldCheck size={11} />
-                公开轨已锁死
+                仅使用公开轨
               </span>
             </div>
             <div className="kv-list">
               <div className="kv-row">
                 <span className="kv-label">知识库轨道隔离</span>
-                <span className="kv-val kv-val--ok">仅检索公开轨（channel=external），严禁外泄内部机密</span>
+                <span className="kv-val kv-val--ok">仅检索公开知识库</span>
               </div>
               <div className="kv-row">
                 <span className="kv-label">未命中知识兜底</span>
@@ -468,132 +451,155 @@ export function ReplyTab({
         </>
       ) : (
         <>
-          {/* Pending Reply Queue & Silence Countdown */}
-          <section className="card">
-            <div className="card-row">
-              <div className="card-header-mini">静默等待队列</div>
-              <div className="btn-inline">
-                <span className="badge badge--neutral">待处理 {replyQueue.pending_count}</span>
+          <div className="filter-pill-row" role="group" aria-label="按结果筛选回复记录">
+            {(Object.keys(REPLY_FILTERS) as ReplyFilter[]).map((value) => (
+              <button key={value} type="button" aria-pressed={filter === value}
+                className={filter === value ? 'filter-pill is-active' : 'filter-pill'}
+                onClick={() => setFilter(value)}>
+                {REPLY_FILTERS[value]}
+              </button>
+            ))}
+          </div>
+          {filter !== 'handoff' && (
+            <section className="card card-grow">
+              <div className="card-row">
+                <div className="card-header-mini">已发送自动回复明细 ({records?.total ?? 0})</div>
+                <button type="button" className="btn btn-secondary btn-xs" disabled={loadingRecords}
+                  onClick={() => void loadReplyRecords()}>
+                  <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
+                  刷新记录
+                </button>
+              </div>
+
+              <RecordScopeTabs value={scope} onChange={(next) => {
+                if (next === scope) return;
+                ++recordsRequest.current;
+                setRecords(null);
+                setRecordsFailed(false);
+                setPage(0);
+                setScope(next);
+              }} />
+              {recordsFailed && <div className="empty-hint" role="status">读取回复记录失败，请刷新重试。</div>}
+              {sentRecords.length === 0 && !recordsFailed ? (
+                <div className="empty-hint">
+                  {loadingRecords ? '正在读取回复记录…' : '当前范围暂无已发送的自动回复记录。'}
+                </div>
+              ) : sentRecords.length > 0 ? (
+                <div className="record-list">
+                  {sentRecords.map((rec) => {
+                    const view = replyRecordView(rec);
+                    return (
+                      <article key={rec.id} className="record-card">
+                        <div className="record-card__top">
+                          <div className="record-card__who">
+                            <span className="decision-pill decision-pill--sent">已回复</span>
+                            <span className="record-card__alias">{view.displayName}</span>
+                            {view.maskedSource && (
+                              <span className="badge badge--neutral">来源已脱敏</span>
+                            )}
+                            {view.legacyMissing && (
+                              <span className="badge badge--neutral">历史记录未含完整姓名/会话标识</span>
+                            )}
+                          </div>
+                          <span className="record-card__time">{view.timeText}</span>
+                        </div>
+                        {rec.job_title && (
+                          <div className="record-card__job">
+                            岗位：{rec.job_title}
+                          </div>
+                        )}
+                        <details className="record-details">
+                          <summary>查看问答</summary>
+                          {rec.question_summary && (
+                            <div className="record-card__q">问：{rec.question_summary}</div>
+                          )}
+                          <div className="record-card__reason">答：{rec.reply_text || '历史记录未保留回复内容'}</div>
+                          <div className="record-card__job">知识库：公开轨</div>
+                        </details>
+                      </article>
+                    );
+                  })}
+                </div>
+              ) : null}
+              <RecordPagination page={page} total={records?.total ?? 0} loading={loadingRecords} onChange={setPage} />
+            </section>
+          )}
+          {filter !== 'sent' && (
+            <section className="card">
+              <div className="card-row">
+                <div className="card-header-mini">当前待人工 ({effectiveTakeovers.length})</div>
                 <button
                   type="button"
                   className="btn btn-secondary btn-xs"
-                  disabled={loadingRecords}
-                  onClick={() => void loadReplyRecords()}
+                  onClick={() => void handleOpenReplyReport()}
                 >
-                  <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
-                  刷新
+                  <FolderOpen size={12} />
+                  打开沟通报告
                 </button>
               </div>
-            </div>
 
-            <div className="silence-box">
-              <div className="silence-meta">
-                <Clock size={13} />
-                <span>
-                  {replyQueue.silence_remaining_sec > 0
-                    ? `静默等待 ${replyQueue.silence_remaining_sec}s / ${replyQueue.silence_total_sec || 30}s`
-                    : '当前无静默等待会话'}
-                </span>
-              </div>
-              {replyQueue.active_candidate_label && (
-                <div className="silence-sub">当前会话：{replyQueue.active_candidate_label}</div>
-              )}
-              <div className="progress-track">
-                <div className="progress-fill" style={{ width: `${silencePct}%` }} />
-              </div>
-            </div>
-          </section>
-
-          {/* Manual Takeover Alerts */}
-          <section className="card">
-            <div className="card-row">
-              <div className="card-header-mini">人工接管待处理 ({effectiveTakeovers.length})</div>
-              <button
-                type="button"
-                className="btn btn-secondary btn-xs"
-                onClick={() => void handleOpenReplyReport()}
-              >
-                <FolderOpen size={12} />
-                打开沟通报告
-              </button>
-            </div>
-
-            {effectiveTakeovers.length === 0 ? (
-              <div className="empty-hint empty-hint--ok">
-                <UserCheck size={14} />
-                <span>暂无待人工接管会话</span>
-              </div>
-            ) : (
-              <div className="takeover-list">
-                {effectiveTakeovers.map((item) => (
-                  <div key={item.id} className="takeover-card">
-                    <div className="takeover-top">
-                      <MessageSquareWarning size={14} className="text-warn" />
-                      <span className="takeover-title">
-                        {item.candidate_alias} · {item.job_title}
-                      </span>
-                      <span className="takeover-time">{item.created_at}</span>
-                    </div>
-                    <div className="takeover-reason">{item.reason}</div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          {/* Sent Auto-Reply Records */}
-          <section className="card card-grow">
-            <div className="card-row">
-              <div className="card-header-mini">已发送自动回复明细 ({records?.total ?? 0})</div>
-              <span className="badge badge--neutral">公开轨 external</span>
-            </div>
-
-            <RecordScopeTabs value={scope} onChange={(next) => {
-              if (next === scope) return;
-              ++recordsRequest.current;
-              setRecords(null);
-              setPage(0);
-              setScope(next);
-            }} />
-            {sentRecords.length === 0 ? (
-              <div className="empty-hint">
-                {loadingRecords ? '正在读取回复记录…' : '当前范围暂无已发送的自动回复记录。'}
-              </div>
-            ) : (
-              <div className="record-list">
-                {sentRecords.map((rec) => {
-                  const view = replyRecordView(rec);
-                  return (
-                    <article key={rec.id} className="record-card">
-                      <div className="record-card__top">
-                        <div className="record-card__who">
-                          <span className="decision-pill decision-pill--sent">已回复</span>
-                          <span className="record-card__alias">{view.displayName}</span>
-                          {view.maskedSource && (
-                            <span className="badge badge--neutral">来源已脱敏</span>
-                          )}
-                          {view.legacyMissing && (
-                            <span className="badge badge--neutral">历史记录未含完整姓名/会话标识</span>
-                          )}
-                        </div>
-                        <span className="record-card__time">{view.timeText}</span>
+              {effectiveTakeovers.length === 0 ? (
+                <div className="empty-hint empty-hint--ok">
+                  <UserCheck size={14} />
+                  <span>暂无待人工接管会话</span>
+                </div>
+              ) : (
+                <div className="takeover-list">
+                  {effectiveTakeovers.map((item) => (
+                    <div key={item.id} className="takeover-card">
+                      <div className="takeover-top">
+                        <MessageSquareWarning size={14} className="text-warn" />
+                        <span className="takeover-title">
+                          {item.candidate_alias}
+                        </span>
+                        <span className="takeover-time">{item.created_at}</span>
                       </div>
-                      {rec.job_title && (
-                        <div className="record-card__job">
-                          岗位：{rec.job_title} · 命中：{rec.knowledge_track}
-                        </div>
-                      )}
-                      {rec.question_summary && (
-                        <div className="record-card__q">问：{rec.question_summary}</div>
-                      )}
-                      <div className="record-card__reason">答：{rec.reply_text}</div>
-                    </article>
-                  );
-                })}
+                      <details className="record-details">
+                        <summary>{formatRecordReason(item.reason, '待人工处理')}</summary>
+                        <div className="record-card__job">岗位：{item.job_title || '未知'}</div>
+                      </details>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          )}
+          {filter === 'all' && (
+            <section className="card">
+              <div className="card-row">
+                <div className="card-header-mini">静默等待队列</div>
+                <div className="btn-inline">
+                  <span className="badge badge--neutral">待处理 {replyQueue.pending_count}</span>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    disabled={loadingRecords}
+                    onClick={() => void loadReplyRecords()}
+                  >
+                    <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
+                    刷新
+                  </button>
+                </div>
               </div>
-            )}
-            <RecordPagination page={page} total={records?.total ?? 0} loading={loadingRecords} onChange={setPage} />
-          </section>
+
+              <div className="silence-box">
+                <div className="silence-meta">
+                  <Clock size={13} />
+                  <span>
+                    {replyQueue.silence_remaining_sec > 0
+                      ? `静默等待 ${replyQueue.silence_remaining_sec}s / ${replyQueue.silence_total_sec || 30}s`
+                      : '当前无静默等待会话'}
+                  </span>
+                </div>
+                {replyQueue.active_candidate_label && (
+                  <div className="silence-sub">当前会话：{replyQueue.active_candidate_label}</div>
+                )}
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${silencePct}%` }} />
+                </div>
+              </div>
+            </section>
+          )}
         </>
       )}
     </div>

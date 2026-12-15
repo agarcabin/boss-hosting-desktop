@@ -14,7 +14,6 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldCheck,
-  Sparkles,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -267,6 +266,7 @@ export function PlatformAuthGate({
         onNotify('当前仍为游客身份，请联系管理员在平台升级为正式角色后再刷新', 'warn');
       } else {
         onAuthenticated(next, { autoLaunchBoss });
+      onNotify('云端平台登录成功', 'info');
         onNotify(
           `权限已升级为「${next.user ? ROLE_LABELS[next.user.role] ?? next.user.role : '正式成员'}」，已解锁全部托管功能`,
           'info',
@@ -323,16 +323,6 @@ export function PlatformAuthGate({
       });
       setPassword('');
       onAuthenticated(next, { autoLaunchBoss });
-      const isGuestResp = Boolean(next.is_guest || next.user?.role === 'guest');
-      onNotify(
-        next.message ||
-          (isGuestResp
-            ? '当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限'
-            : next.cloud_ai_ready
-              ? '云端登录成功，已自动匹配专属 DeepSeek AI 引擎'
-              : '云端平台登录成功'),
-        isGuestResp ? 'warn' : 'info',
-      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMsg(msg);
@@ -710,7 +700,7 @@ interface PlatformStatusBarProps {
 }
 
 /**
- * Compact status bar displayed in the drawer when authenticated or in local offline mode.
+ * Account and permission controls for Settings.
  */
 export function PlatformStatusBar({
   status,
@@ -740,7 +730,6 @@ export function PlatformStatusBar({
   const user = status.user;
   const isGuest = Boolean(status.is_guest || user?.role === 'guest');
   const roleLabel = user ? ROLE_LABELS[user.role] ?? user.role : '';
-  const keyMasked = status.ai_profile?.key_masked || status.ai_profile?.masked_key || '';
 
   return (
     <div className="platform-strip platform-strip--online">
@@ -756,29 +745,13 @@ export function PlatformStatusBar({
           </span>
           {roleLabel && <span className="platform-role-tag">{roleLabel}</span>}
         </div>
-        <div className="platform-strip__row">
-          {isGuest ? (
-            <span className="platform-ai-pill platform-ai-pill--fallback">
-              游客仅可浏览 · 升级正式角色后可托管
-            </span>
-          ) : status.cloud_ai_ready ? (
-            <span
-              className="platform-ai-pill platform-ai-pill--ready"
-              title={keyMasked ? `已自动匹配云端 DeepSeek 密钥：${keyMasked}` : '已自动匹配云端 DeepSeek 引擎'}
-            >
-              <Sparkles size={11} />
-              云端 DeepSeek 已就绪{keyMasked ? ` (${keyMasked})` : ''}
-            </span>
-          ) : (
-            <span className="platform-ai-pill platform-ai-pill--fallback">
-              云端 Key 未绑定 · 回退本机模型
-            </span>
-          )}
-        </div>
+        {isGuest && (
+          <div className="platform-strip__row">游客仅可浏览 · 升级正式角色后可托管</div>
+        )}
       </div>
 
       <div className="btn-inline">
-        {isGuest && onRefreshPermissions && (
+        {onRefreshPermissions && (
           <button
             type="button"
             className="btn btn-secondary btn-xs"
@@ -790,12 +763,13 @@ export function PlatformStatusBar({
         )}
         <button
           type="button"
-          className="icon-btn"
+          className="btn btn-secondary btn-xs"
           title="退出云端登录（保留已记住账号密码，返回登录窗）"
           aria-label="退出登录"
           onClick={onLogout}
         >
           <LogOut size={13} />
+          退出登录
         </button>
       </div>
     </div>

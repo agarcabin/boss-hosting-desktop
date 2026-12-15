@@ -29,3 +29,24 @@ export function buildPlatformRegisterUrl(
     return `${safeFallback}/?tab=register`;
   }
 }
+
+/** Open the configured platform root without carrying query parameters or credentials. */
+export function buildPlatformHomeUrl(
+  baseUrl?: string | null,
+  fallbackBaseUrl: string = DEFAULT_WEB_PLATFORM_BASE_URL,
+): string {
+  for (const candidate of [baseUrl, fallbackBaseUrl, DEFAULT_WEB_PLATFORM_BASE_URL]) {
+    if (!candidate?.trim()) continue;
+    try {
+      const url = new URL(candidate.trim());
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) continue;
+      url.pathname = url.pathname.replace(/\/+$/, '') + '/';
+      url.search = '';
+      url.hash = '';
+      return url.href;
+    } catch {
+      // Try the next configured fallback.
+    }
+  }
+  return DEFAULT_WEB_PLATFORM_BASE_URL + '/';
+}

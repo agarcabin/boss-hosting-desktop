@@ -4,12 +4,10 @@ import {
   AlertTriangle,
   ArrowUpCircle,
   BookOpen,
-  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Clock,
-  Copy,
   Download,
   ExternalLink,
   FolderOpen,
@@ -29,7 +27,6 @@ import type {
   BossWindowEvent,
   DailyMappingResult,
   JobSummary,
-  LogEntry,
   PerformanceSyncStatus,
   PlatformStatusResult,
   RunStatusResult,
@@ -38,7 +35,7 @@ import type {
   SelfCheckResult,
 } from '../types/ipc';
 import { ipc, normalizeRunStatus } from '../lib/ipc';
-import { copyTextToClipboard, formatLogEntriesForCopy } from '../lib/logTools';
+import { formatRecordReason } from '../lib/recordReasons';
 import { GreetingQuotaField } from './GreetingQuotaField';
 import { BossJobMappingPanel } from './BossJobMappingPanel';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
@@ -47,7 +44,6 @@ interface HostingTabProps {
   bossWindow: BossWindowEvent;
   runStatus: RunStatusResult;
   jobs: JobSummary[];
-  logs: LogEntry[];
   selectedJobId: string;
   platformStatus: PlatformStatusResult;
   selectorCatalog: SelectorCatalogResult | null;
@@ -67,7 +63,6 @@ interface HostingTabProps {
   onRunStatusChange: (next: RunStatusResult) => void;
   onRefreshSelectorCatalog: () => Promise<void>;
   onRefreshEffectiveWordbook?: () => Promise<void>;
-  onRefreshPermissions?: () => Promise<PlatformStatusResult>;
   onMappingConfirmed: (mapping: DailyMappingResult) => void;
   onOpenAuthGate: () => void;
   onClearStaleAlert?: () => void;
@@ -78,7 +73,6 @@ export function HostingTab({
   bossWindow,
   runStatus,
   jobs,
-  logs,
   selectedJobId,
   platformStatus,
   selectorCatalog,
@@ -95,7 +89,6 @@ export function HostingTab({
   onRunStatusChange,
   onRefreshSelectorCatalog,
   onRefreshEffectiveWordbook,
-  onRefreshPermissions,
   onMappingConfirmed,
   onOpenAuthGate,
   onClearStaleAlert,
@@ -108,56 +101,6 @@ export function HostingTab({
   const [selfCheck, setSelfCheck] = useState<SelfCheckResult | null>(null);
   const [offlineFallbackOpen, setOfflineFallbackOpen] = useState<boolean>(false);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
-  const [logsCopied, setLogsCopied] = useState<boolean>(false);
-  const [exportingLogs, setExportingLogs] = useState<boolean>(false);
-  const [lastExportPath, setLastExportPath] = useState<string>('');
-
-  const handleCopyLogs = async () => {
-    try {
-      let text = '';
-      let count = 0;
-      try {
-        const res = await ipc.logsCopyText(500);
-        text = res.text || '';
-        count = res.count || 0;
-      } catch {
-        // Fallback to client-side sanitized formatting if Sidecar RPC is unavailable
-      }
-      if (!text && logs.length > 0) {
-        text = formatLogEntriesForCopy(logs);
-        count = logs.length;
-      }
-      if (!text) {
-        onNotify('当前暂无可复制的运行日志', 'warn');
-        return;
-      }
-      const ok = await copyTextToClipboard(text);
-      if (!ok) {
-        onNotify('写入系统剪贴板失败，请改用「导出日志」', 'warn');
-        return;
-      }
-      setLogsCopied(true);
-      window.setTimeout(() => setLogsCopied(false), 2000);
-      onNotify(`已复制 ${count || logs.length} 条脱敏运行日志到剪贴板`, 'info');
-    } catch (err) {
-      onNotify(`复制日志失败：${err instanceof Error ? err.message : String(err)}`, 'error');
-    }
-  };
-
-  const handleExportLogs = async () => {
-    setExportingLogs(true);
-    try {
-      const res = await ipc.logsExport({ limit: 500, prefer_desktop: true });
-      const savedPath = res.output_path || res.path;
-      setLastExportPath(savedPath);
-      onNotify(`已导出 ${res.line_count} 条脱敏日志：${savedPath}`, 'info');
-    } catch (err) {
-      onNotify(`导出日志失败：${err instanceof Error ? err.message : String(err)}`, 'error');
-    } finally {
-      setExportingLogs(false);
-    }
-  };
-
   const outcomeIds = JSON.stringify((runStatus.recent_outcomes ?? []).slice(0, 3).map((row) => row.id));
   const outcomeAccount = JSON.stringify([platformStatus.base_url, platformStatus.user, platformStatus.authenticated]);
   const [outcomeNames, setOutcomeNames] = useState<{ scope: string; names: Record<string, string> }>();
@@ -471,7 +414,7 @@ export function HostingTab({
   const resolveEffectiveJobId = (allowActiveFallback = false): string | null => {
     if (isGuestOnline) {
       onNotify(
-        '当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限',
+        '当前账号无法启动托管，请在设置中查看账号权限',
         'warn',
       );
       return null;
@@ -942,31 +885,6 @@ export function HostingTab({
         )
       )}
 
-      {isGuestOnline && (
-        <section className="wordbook-live-banner wordbook-live-banner--unmapped" role="alert">
-          <div className="wordbook-live-banner__info">
-            <AlertTriangle size={14} />
-            <div>
-              <div className="wordbook-live-banner__title">游客身份无法启动托管</div>
-              <div className="wordbook-live-banner__sub">
-                当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限。
-              </div>
-            </div>
-          </div>
-          {onRefreshPermissions && (
-            <button
-              type="button"
-              className="btn btn-primary btn-xs"
-              disabled={busyAction !== null}
-              onClick={() => void onRefreshPermissions()}
-            >
-              <RefreshCw size={11} />
-              刷新权限状态
-            </button>
-          )}
-        </section>
-      )}
-
       {/* Hosting Target & Run Controls */}
       <section className="card">
         {isPlatformOnline && activeMapping && (
@@ -1236,8 +1154,8 @@ export function HostingTab({
                         : '已跳过'}
                   </span>
                   <span className="recent-outcome-alias">{(outcomeNames?.scope === outcomeScope && outcomeNames.names[rec.id]) || rec.candidate_alias}</span>
-                  <span className="recent-outcome-reason" title={rec.reason_zh}>
-                    {rec.reason_zh}
+                  <span className="recent-outcome-reason" title={formatRecordReason(rec.reason_zh, '判定已记录')}>
+                    {formatRecordReason(rec.reason_zh, '判定已记录')}
                   </span>
                 </div>
               ))}
@@ -1248,54 +1166,6 @@ export function HostingTab({
         </div>
       </section>
 
-      {/* Live Phase Log Stream */}
-      <section className="card card-grow">
-        <div className="card-row log-panel-header">
-          <div className="card-header-mini">
-            实时阶段日志{logs.length > 0 ? ` (${logs.length})` : ''}
-          </div>
-          <div className="log-actions">
-            <button
-              type="button"
-              className={`btn btn-secondary btn-xs ${logsCopied ? 'btn-copied' : ''}`}
-              disabled={logs.length === 0 && !logsCopied}
-              title="将脱敏后的完整运行日志复制到系统剪贴板"
-              onClick={() => void handleCopyLogs()}
-            >
-              {logsCopied ? <Check size={11} /> : <Copy size={11} />}
-              {logsCopied ? '已复制' : '复制日志'}
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary btn-xs"
-              disabled={exportingLogs}
-              title="导出严格脱敏的 UTF-8 .log 日志文件到桌面或日志目录"
-              onClick={() => void handleExportLogs()}
-            >
-              <Download size={11} className={exportingLogs ? 'spin' : ''} />
-              {exportingLogs ? '导出中...' : '导出日志'}
-            </button>
-          </div>
-        </div>
-        {lastExportPath && (
-          <div className="log-export-banner" title={lastExportPath}>
-            <span>已导出至：{lastExportPath}</span>
-          </div>
-        )}
-        <div className="log-stream">
-          {logs.length === 0 ? (
-            <div className="empty-hint">暂无运行日志，启动托管或执行自检后实时更新。</div>
-          ) : (
-            logs.slice(-40).map((entry) => (
-              <div key={entry.id} className={`log-line log-line--${entry.level}`}>
-                <span className="log-time">{entry.timestamp}</span>
-                <span className="log-stage">[{entry.stage}]</span>
-                <span className="log-msg">{entry.message}</span>
-              </div>
-            ))
-          )}
-        </div>
-      </section>
     </div>
   );
 }

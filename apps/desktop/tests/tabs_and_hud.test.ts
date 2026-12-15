@@ -30,7 +30,7 @@ describe('0.0.1-beta.3 four-tab layout and top floating HUD bar contract', () =>
     assert.match(replySrc, /<span>回复设置<\/span>/);
     assert.match(replySrc, /<span>回复记录<\/span>/);
     assert.match(replySrc, /replyRecordsList/);
-    assert.match(replySrc, /channel=external/);
+    assert.match(replySrc, /仅检索公开知识库/);
   });
 
   it('wires the top floating HUD bar window across main.tsx, HudBarApp.tsx, and tauri.conf.json', () => {

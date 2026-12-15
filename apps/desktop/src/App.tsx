@@ -41,7 +41,7 @@ import { resolveAlertAfterClearEvent } from './lib/alertProtocol';
 import { EdgeStrip } from './components/EdgeStrip';
 import { AnomalyAlertBanner, type AlertBusyAction } from './components/AnomalyAlertBanner';
 import { OnboardingBanner } from './components/OnboardingBanner';
-import { PlatformAuthGate, PlatformStatusBar } from './components/PlatformAuthGate';
+import { PlatformAuthGate } from './components/PlatformAuthGate';
 import { HostingTab } from './components/HostingTab';
 import { GreetingTab, type GreetingSubTab } from './components/GreetingTab';
 import { ReplyTab } from './components/ReplyTab';
@@ -139,7 +139,7 @@ const DEFAULT_PLATFORM_STATUS: PlatformStatusResult = {
 
 export function App(): React.JSX.Element {
   const [activeTab, setActiveTab] = useState<TabKey>('hosting');
-  const [greetingSubTab, setGreetingSubTab] = useState<GreetingSubTab>('settings');
+  const [greetingSubTab, setGreetingSubTab] = useState<GreetingSubTab>('records');
   const [hudVisible, setHudVisible] = useState<boolean>(false);
   const [bossWindow, setBossWindow] = useState<BossWindowEvent>(DEFAULT_BOSS_WINDOW);
   const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
@@ -1099,13 +1099,6 @@ export function App(): React.JSX.Element {
 
       {/* Main Scrollable Content */}
       <main className="drawer-body">
-        <PlatformStatusBar
-          status={platformStatus}
-          onOpenAuthGate={() => setShowAuthGateOverride(true)}
-          onRefreshPermissions={handleRefreshPlatformPermissions}
-          onLogout={() => void handlePlatformLogout()}
-        />
-
         {!effectiveConfigured && activeTab !== 'settings' && (
           <OnboardingBanner onGoToSettings={() => setActiveTab('settings')} />
         )}
@@ -1115,7 +1108,6 @@ export function App(): React.JSX.Element {
             bossWindow={bossWindow}
             runStatus={runStatus}
             jobs={jobs}
-            logs={logs}
             selectedJobId={selectedJobId}
             platformStatus={platformStatus}
             selectorCatalog={selectorCatalog}
@@ -1132,7 +1124,6 @@ export function App(): React.JSX.Element {
             onRunStatusChange={setRunStatus}
             onRefreshSelectorCatalog={refreshSelectorCatalog}
             onRefreshEffectiveWordbook={handleRefreshEffectiveWordbook}
-            onRefreshPermissions={handleRefreshPlatformPermissions}
             onMappingConfirmed={handleMappingConfirmed}
             onOpenAuthGate={() => setShowAuthGateOverride(true)}
             onClearStaleAlert={() => setActiveAlert(null)}
@@ -1164,7 +1155,6 @@ export function App(): React.JSX.Element {
           <ReplyTab
             mappings={mappings}
             jobs={jobs}
-            logs={logs}
             replyQueue={replyQueue}
             takeovers={takeovers}
             isGuestOnline={Boolean(
@@ -1181,6 +1171,7 @@ export function App(): React.JSX.Element {
         {activeTab === 'settings' && (
           <SettingsTab
             config={config}
+            logs={logs}
             platformStatus={platformStatus}
             hostInfo={hostInfo}
             updateState={updateState}
@@ -1191,6 +1182,8 @@ export function App(): React.JSX.Element {
             onErrorPendingChange={setErrorReportsPending}
             onOpenAuthGate={() => setShowAuthGateOverride(true)}
             onOpenErrorReport={() => openErrorReport()}
+            onRefreshPermissions={handleRefreshPlatformPermissions}
+            onLogout={() => void handlePlatformLogout()}
             onNotify={notify}
           />
         )}
