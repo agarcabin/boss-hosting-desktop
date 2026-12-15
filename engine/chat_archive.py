@@ -1,8 +1,9 @@
-"""Account-scoped, encrypted outbox for observed BOSS chat bubbles."""
+"""Account-scoped, encrypted outbox for observed BOSS chat bubbles and metadata."""
 from __future__ import annotations
 
 from collections import Counter
 from contextlib import closing
+from datetime import datetime
 import hashlib
 import json
 from pathlib import Path
@@ -10,8 +11,50 @@ import sqlite3
 import time
 
 
+LEGACY_MESSAGE_FIELDS = (
+    "client_message_id",
+    "account_key",
+    "conversation_key",
+    "direction",
+    "kind",
+    "source",
+    "history_scope",
+    "source_sequence",
+    "previous_client_message_id",
+    "next_client_message_id",
+    "content",
+)
+_PLACEHOLDER_NAMES = frozenset({"当前候选人", "候选人", "未知候选人"})
+_PLACEHOLDER_JOB_TITLES = frozenset({"当前岗位", "未知岗位", "未映射岗位"})
+
+
 def archive_id(*parts) -> str:
     return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def chat_archive_keys(scope: str, native_account_id: str, native_conversation_id: str) -> tuple[str, str]:
+    account_key = archive_id("boss-account", scope, native_account_id)
+    conversation_key = archive_id("boss-conversation", account_key, native_conversation_id)
+    return account_key, conversation_key
+
+
+def chat_candidate_uid(account_key: str, native_candidate_token: str) -> str:
+    return archive_id("boss-candidate", account_key, native_candidate_token)
+
+
+def _clean_source_text(raw, limit: int) -> str | None:
+    if raw is None:
+        return None
+    text = str(raw).replace("\x00", " ")
+    text = "".join(ch if (ch >= " " and ch != "\x7f") else " " for ch in text)
+    text = " ".join(text.split()).strip()
+    if not text:
+        return None
+    return text[:limit].strip() or None
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().replace(microsecond=0).isoformat()
 
 
 class ChatArchive:
@@ -27,15 +70,24 @@ class ChatArchive:
             attempts INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL DEFAULT 0
         )""")
         db.execute("CREATE INDEX IF NOT EXISTS bubbles_due ON bubbles(scope, due) WHERE payload IS NOT NULL")
+        db.execute("""CREATE TABLE IF NOT EXISTS conversations (
+            scope TEXT NOT NULL, id TEXT NOT NULL, payload BLOB, digest TEXT,
+            attempts INTEGER NOT NULL DEFAULT 0, due REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (scope, id)
+        )""")
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS conversations_due ON conversations(scope, due) "
+            "WHERE payload IS NOT NULL"
+        )
         return db
 
-    def capture(self, scope, dialog, *, automatic_ids=()):
+    def capture(self, scope, dialog, *, automatic_ids=(), captured_at=None, metadata_enabled=True):
         account = dialog.get("native_account_id")
         conversation = dialog.get("native_conversation_id")
         if not dialog.get("ok") or not account or not conversation:
             return 0
-        account_key = archive_id("boss-account", scope, account)
-        conversation_key = archive_id("boss-conversation", account_key, conversation)
+        account_key, conversation_key = chat_archive_keys(scope, account, conversation)
+        captured_iso = captured_at or _now_iso()
         bubbles = dialog.get("archive_messages") or []
         ids = [
             archive_id("boss-bubble", conversation_key, m["native_id"]) if m.get("native_id") else None
@@ -45,11 +97,14 @@ class ChatArchive:
         counts = Counter(ids)
         ids = [msg_id if counts[msg_id] == 1 else None for msg_id in ids]
         if not any(ids):
+            if metadata_enabled:
+                self.capture_metadata(scope, dialog, captured_at=captured_iso)
             return 0
         records = []
         for index, (bubble, msg_id) in enumerate(zip(bubbles, ids)):
             if msg_id is None:
                 continue
+            observed_at = bubble.get("observed_at") or captured_iso
             record = {
                 "client_message_id": msg_id,
                 "account_key": account_key,
@@ -61,6 +116,12 @@ class ChatArchive:
                 "source_sequence": bubble.get("source_sequence"),
                 "previous_client_message_id": ids[index - 1] if index else None,
                 "next_client_message_id": ids[index + 1] if index + 1 < len(ids) else None,
+                "sent_at_text": bubble.get("sent_at_text"),
+                "sent_at": bubble.get("sent_at"),
+                "sent_at_precision": bubble.get("sent_at_precision") or "unknown",
+                "sent_time_state": bubble.get("sent_time_state")
+                or ("observed_only" if observed_at else "unknown"),
+                "observed_at": observed_at,
             }
             if record["kind"] == "text":
                 record["content"] = bubble["text"]
@@ -69,9 +130,80 @@ class ChatArchive:
         with closing(self._connect()) as db, db:
             before = db.total_changes
             db.executemany("INSERT OR IGNORE INTO bubbles(scope, id, payload) VALUES (?, ?, ?)", records)
-            return db.total_changes - before
+            inserted = db.total_changes - before
+        if metadata_enabled:
+            self.capture_metadata(scope, dialog, captured_at=captured_iso)
+        return inserted
 
-    def flush(self, scope, upload, *, now=None, limit=50):
+    def _build_metadata_record(self, scope, dialog, captured_at):
+        account = dialog.get("native_account_id")
+        conversation = dialog.get("native_conversation_id")
+        if not dialog.get("ok") or not account or not conversation:
+            return None
+        account_key, conversation_key = chat_archive_keys(scope, account, conversation)
+        if "source_candidate_name" in dialog:
+            source_name = _clean_source_text(dialog.get("source_candidate_name"), 128)
+        else:
+            source_name = _clean_source_text(dialog.get("candidate_name"), 128)
+        if source_name in _PLACEHOLDER_NAMES:
+            source_name = None
+        if source_name is None:
+            source_name_masked = None
+        elif "source_name_masked" in dialog:
+            raw_masked = dialog.get("source_name_masked")
+            source_name_masked = raw_masked if isinstance(raw_masked, bool) else None
+        else:
+            source_name_masked = ("*" in source_name or "＊" in source_name)
+        if "source_job_title" in dialog:
+            source_job = _clean_source_text(dialog.get("source_job_title"), 160)
+        else:
+            source_job = _clean_source_text(dialog.get("job_title"), 160)
+        if source_job in _PLACEHOLDER_JOB_TITLES:
+            source_job = None
+        native_candidate = str(dialog.get("native_candidate_id") or "").strip()
+        if native_candidate:
+            candidate_uid = chat_candidate_uid(account_key, native_candidate)
+        else:
+            explicit_uid = dialog.get("candidate_uid")
+            explicit_uid = explicit_uid.strip() if isinstance(explicit_uid, str) else ""
+            candidate_uid = explicit_uid if 2 <= len(explicit_uid) <= 96 else None
+        return {
+            "account_key": account_key,
+            "conversation_key": conversation_key,
+            "source_candidate_name": source_name,
+            "source_name_masked": source_name_masked,
+            "source_job_title": source_job,
+            "candidate_uid": candidate_uid,
+            "history_scope": "visible_window",
+            "captured_at": captured_at or _now_iso(),
+        }
+
+    def capture_metadata(self, scope, dialog, *, captured_at=None):
+        record = self._build_metadata_record(scope, dialog, captured_at)
+        if record is None:
+            return 0
+        semantic = {k: v for k, v in record.items() if k != "captured_at"}
+        digest = hashlib.sha256(
+            json.dumps(semantic, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        conversation_key = record["conversation_key"]
+        with closing(self._connect()) as db, db:
+            row = db.execute(
+                "SELECT digest FROM conversations WHERE scope=? AND id=?", (scope, conversation_key),
+            ).fetchone()
+            if row is not None and row[0] == digest:
+                return 0
+            blob = self.cipher.protect(json.dumps(record, ensure_ascii=False).encode("utf-8"))
+            db.execute(
+                """INSERT INTO conversations(scope, id, payload, digest, attempts, due)
+                   VALUES (?, ?, ?, ?, 0, 0)
+                   ON CONFLICT(scope, id) DO UPDATE SET
+                       payload=excluded.payload, digest=excluded.digest, attempts=0, due=0""",
+                (scope, conversation_key, blob, digest),
+            )
+            return 1
+
+    def flush(self, scope, upload, *, now=None, limit=50, include_metadata=True):
         if not self.path.exists():
             return 0
         now = time.time() if now is None else now
@@ -83,7 +215,12 @@ class ChatArchive:
             ).fetchall()
             if not rows:
                 return 0
-            messages = [json.loads(self.cipher.unprotect(blob)) for _, blob, _ in rows]
+            messages = []
+            for _, blob, _ in rows:
+                record = json.loads(self.cipher.unprotect(blob))
+                if not include_metadata:
+                    record = {key: record[key] for key in LEGACY_MESSAGE_FIELDS if key in record}
+                messages.append(record)
             try:
                 response = upload(messages)
                 accepted = response.get("acknowledged_client_message_ids")
@@ -102,5 +239,42 @@ class ChatArchive:
                         db.execute(
                             "UPDATE bubbles SET attempts=?, due=? WHERE scope=? AND id=? AND payload IS NOT NULL",
                             (attempts + 1, now + min(600, 5 * 2 ** min(attempts, 7)), scope, msg_id),
+                        )
+            return delivered
+
+    def flush_metadata(self, scope, upload, *, now=None, limit=50):
+        if not self.path.exists():
+            return 0
+        now = time.time() if now is None else now
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                """SELECT id, payload, attempts FROM conversations
+                   WHERE scope=? AND payload IS NOT NULL AND due<=?
+                   ORDER BY due, rowid LIMIT ?""", (scope, now, limit),
+            ).fetchall()
+            if not rows:
+                return 0
+            conversations = [json.loads(self.cipher.unprotect(blob)) for _, blob, _ in rows]
+            try:
+                response = upload(conversations)
+                accepted = response.get("acknowledged_conversation_keys")
+                acknowledged = set(accepted) if isinstance(accepted, list) and all(
+                    isinstance(item, str) for item in accepted
+                ) else set()
+            except Exception:
+                acknowledged = set()
+            delivered = 0
+            with db:
+                for conv_id, _, attempts in rows:
+                    if conv_id in acknowledged:
+                        db.execute(
+                            "UPDATE conversations SET payload=NULL WHERE scope=? AND id=?", (scope, conv_id),
+                        )
+                        delivered += 1
+                    else:
+                        db.execute(
+                            "UPDATE conversations SET attempts=?, due=? "
+                            "WHERE scope=? AND id=? AND payload IS NOT NULL",
+                            (attempts + 1, now + min(600, 5 * 2 ** min(attempts, 7)), scope, conv_id),
                         )
             return delivered

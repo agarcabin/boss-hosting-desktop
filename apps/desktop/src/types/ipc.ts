@@ -298,6 +298,8 @@ export interface GreetingRecordItem {
   run_id: string;
   timestamp: string;
   candidate_name?: string;
+  candidate_name_state?: 'source_full' | 'source_masked' | 'missing' | string;
+  chat_link_state?: 'linked' | 'unlinked' | string;
   candidate_alias: string;
   job_title: string;
   decision: 'sent' | 'skipped' | 'review' | 'unknown' | string;
@@ -331,7 +333,13 @@ export interface GreetingRecordsResult {
 export interface SentReplyRecordItem {
   id: string;
   timestamp: string;
+  sent_at?: string | null;
   candidate_alias: string;
+  candidate_name?: string | null;
+  source_name_masked?: boolean | null;
+  account_key?: string | null;
+  conversation_key?: string | null;
+  candidate_uid?: string | null;
   job_title: string;
   question_summary: string;
   reply_text: string;

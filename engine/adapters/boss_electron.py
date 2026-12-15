@@ -7684,6 +7684,188 @@ _CHAT_POSITION_CARD_RE = re.compile(r"(?:(?:\d{4}年)?\d{1,2}月\d{1,2}日\s*)?�
 _CHAT_PURE_CLOCK_RE = re.compile(
     r"^(?:(?:今天|昨天|前天|\d{2,4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}月\d{1,2}日)\s*)?\d{1,2}:\d{2}(?::\d{2})?$"
 )
+_CHAT_TIME_FULL_DATE_RE = re.compile(
+    r"^(?P<year>\d{4})[-/.年](?P<month>\d{1,2})[-/.月](?P<day>\d{1,2})日?"
+    r"(?:\s+(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?)?$"
+)
+_CHAT_TIME_REL_DAY_RE = re.compile(
+    r"^(?P<day>今天|昨天|前天)(?:\s*(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?)?$"
+)
+_CHAT_TIME_MONTH_DAY_RE = re.compile(
+    r"^(?P<month>\d{1,2})[-/.月](?P<day>\d{1,2})日?"
+    r"(?:\s+(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?)?$"
+)
+_CHAT_TIME_CLOCK_RE = re.compile(r"^(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?$")
+_CHAT_TIME_JUST_NOW_RE = re.compile(r"^刚刚$")
+_CHAT_TIME_MINUTES_AGO_RE = re.compile(r"^(?P<value>\d{1,4})分钟前$")
+_CHAT_TIME_HOURS_AGO_RE = re.compile(r"^(?P<value>\d{1,3})小时前$")
+_CHAT_TIME_DAYS_AGO_RE = re.compile(r"^(?P<value>\d{1,3})天前$")
+_FULLWIDTH_CHAT_TRANSLATION = str.maketrans("０１２３４５６７８９：", "0123456789:")
+
+
+def _normalize_chat_time_text(raw: str) -> str:
+    text = str(raw or "").translate(_FULLWIDTH_CHAT_TRANSLATION)
+    text = re.sub(r"[\u200b\u200c\u200d\ufeff]", "", text)
+    return " ".join(text.split()).strip()
+
+
+def _is_chat_time_text(raw: str) -> bool:
+    clean = _normalize_chat_time_text(raw)
+    if not clean:
+        return False
+    if _CHAT_PURE_CLOCK_RE.fullmatch(clean) or _CHAT_CONTACT_DATE_RE.fullmatch(clean):
+        return True
+    return any(
+        pattern.fullmatch(clean)
+        for pattern in (
+            _CHAT_TIME_FULL_DATE_RE,
+            _CHAT_TIME_REL_DAY_RE,
+            _CHAT_TIME_MONTH_DAY_RE,
+            _CHAT_TIME_CLOCK_RE,
+            _CHAT_TIME_JUST_NOW_RE,
+            _CHAT_TIME_MINUTES_AGO_RE,
+            _CHAT_TIME_HOURS_AGO_RE,
+            _CHAT_TIME_DAYS_AGO_RE,
+        )
+    )
+
+
+def _chat_observed_datetime(observed_at: datetime | None = None) -> datetime:
+    if observed_at is None:
+        return datetime.now().astimezone().replace(microsecond=0)
+    if observed_at.tzinfo is None:
+        observed_at = observed_at.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return observed_at.replace(microsecond=0)
+
+
+def _parse_chat_sent_time(raw: str, observed_dt: datetime) -> dict[str, Any]:
+    """Parse a visible BOSS timestamp using the desktop observation time as anchor.
+
+    Never invents an absolute send time for ambiguous text such as ``刚刚`` or a
+    pure clock more than 12 hours away from the observation instant.
+    """
+    text = _normalize_chat_time_text(raw)
+    result: dict[str, Any] = {
+        "sent_at": None,
+        "sent_at_text": text or None,
+        "sent_at_precision": "unknown",
+        "recognized": False,
+    }
+    if not text:
+        return result
+    tz = observed_dt.tzinfo
+
+    def _make(year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0) -> datetime | None:
+        try:
+            return datetime(year, month, day, hour, minute, second, tzinfo=tz)
+        except (ValueError, TypeError):
+            return None
+
+    def _accept(dt: datetime | None, precision: str) -> dict[str, Any]:
+        result["recognized"] = True
+        result["sent_at_precision"] = precision
+        if dt is not None:
+            result["sent_at"] = dt.replace(microsecond=0).isoformat()
+        return result
+
+    match = _CHAT_TIME_FULL_DATE_RE.fullmatch(text)
+    if match:
+        has_time = match.group("hour") is not None
+        dt = _make(
+            int(match["year"]), int(match["month"]), int(match["day"]),
+            int(match["hour"] or 0), int(match["minute"] or 0), int(match["second"] or 0),
+        )
+        if dt is None:
+            return result
+        return _accept(dt, "minute" if has_time else "day")
+
+    match = _CHAT_TIME_REL_DAY_RE.fullmatch(text)
+    if match:
+        offset = {"今天": 0, "昨天": 1, "前天": 2}[match["day"]]
+        has_time = match.group("hour") is not None
+        base_date = (observed_dt - timedelta(days=offset)).date()
+        dt = _make(
+            base_date.year, base_date.month, base_date.day,
+            int(match["hour"] or 0), int(match["minute"] or 0), int(match["second"] or 0),
+        )
+        if dt is None:
+            return result
+        return _accept(dt, "minute" if has_time else "day")
+
+    match = _CHAT_TIME_MONTH_DAY_RE.fullmatch(text)
+    if match:
+        has_time = match.group("hour") is not None
+        month, day = int(match["month"]), int(match["day"])
+        year = observed_dt.year
+        probe = _make(year, month, day)
+        if probe is None:
+            probe = _make(year - 1, month, day)
+            if probe is None:
+                return result
+            year -= 1
+        elif probe.date() > observed_dt.date():
+            year -= 1
+        dt = _make(
+            year, month, day,
+            int(match["hour"] or 0), int(match["minute"] or 0), int(match["second"] or 0),
+        )
+        if dt is None:
+            return result
+        return _accept(dt, "minute" if has_time else "day")
+
+    match = _CHAT_TIME_CLOCK_RE.fullmatch(text)
+    if match:
+        hour, minute = int(match["hour"]), int(match["minute"])
+        second = int(match["second"] or 0)
+        if hour > 23 or minute > 59 or second > 59:
+            return result
+        candidate = datetime(
+            observed_dt.year, observed_dt.month, observed_dt.day, hour, minute, second, tzinfo=tz,
+        )
+        if candidate > observed_dt + timedelta(minutes=2):
+            candidate -= timedelta(days=1)
+        delta_seconds = (observed_dt - candidate).total_seconds()
+        if -120 <= delta_seconds <= 12 * 3600:
+            return _accept(candidate, "minute")
+        result["recognized"] = True
+        result["sent_at_precision"] = "minute"
+        return result
+
+    if _CHAT_TIME_JUST_NOW_RE.fullmatch(text):
+        result["recognized"] = True
+        return result
+
+    match = _CHAT_TIME_MINUTES_AGO_RE.fullmatch(text)
+    if match:
+        value = int(match["value"])
+        result["recognized"] = True
+        if value <= 720:
+            result["sent_at"] = (observed_dt - timedelta(minutes=value)).replace(microsecond=0).isoformat()
+            result["sent_at_precision"] = "minute"
+        return result
+
+    match = _CHAT_TIME_HOURS_AGO_RE.fullmatch(text)
+    if match:
+        value = int(match["value"])
+        result["recognized"] = True
+        if value <= 12:
+            result["sent_at"] = (observed_dt - timedelta(hours=value)).replace(microsecond=0).isoformat()
+            result["sent_at_precision"] = "minute"
+        return result
+
+    match = _CHAT_TIME_DAYS_AGO_RE.fullmatch(text)
+    if match:
+        value = int(match["value"])
+        result["recognized"] = True
+        if value <= 366:
+            base_date = (observed_dt - timedelta(days=value)).date()
+            dt = _make(base_date.year, base_date.month, base_date.day)
+            if dt is not None:
+                result["sent_at"] = dt.isoformat()
+                result["sent_at_precision"] = "day"
+        return result
+
+    return result
 
 
 def _normalize_chat_editor_text(raw: str) -> str:
@@ -7885,13 +8067,41 @@ _CHAT_TITLE_KEYWORDS = (
 )
 _CHAT_TITLE_SUFFIX_RE = re.compile(r"(?:员|师|长|工|管|主任|经理|主管|总监|助理|专员|顾问|代表|文员|秘书)$")
 _CHAT_MASKED_NAME_PREFIX_RE = re.compile(r"^([\u4e00-\u9fa5A-Za-z]{1,3}(?:\*{1,4}|＊{1,4}))(.+)$")
-_CHAT_NATIVE_ID_TOKEN_RE = re.compile(
-    r"(?:conversation[_-]?id|conversationid|chat[_-]?id|chatid|session[_-]?id|sessionid|"
-    r"friend[_-]?id|friendid|boss[_-]?id|bossid|geek[_-]?id|geekid|uid)"
+_CHAT_CONVERSATION_ID_TOKEN_RE = re.compile(
+    r"(?:conversation[_-]?id|conversationid|chat[_-]?id|chatid|session[_-]?id|sessionid)"
     r"\s*[=:_/?#-]\s*([A-Za-z0-9_-]{4,})",
     re.I,
 )
+_CHAT_CANDIDATE_ID_TOKEN_RE = re.compile(
+    r"(?:friend[_-]?id|friendid|boss[_-]?id|bossid|geek[_-]?id|geekid|uid)"
+    r"\s*[=:_/?#-]\s*([A-Za-z0-9_-]{4,})",
+    re.I,
+)
+# Kept as a compatibility alias for callers that only care about conversation ids.
+_CHAT_NATIVE_ID_TOKEN_RE = _CHAT_CONVERSATION_ID_TOKEN_RE
 _CHAT_NATIVE_OPAQUE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,}$")
+
+
+def _clean_chat_source_text(raw: Any, max_length: int) -> str:
+    text = str(raw or "").replace("\x00", " ")
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", text)
+    text = " ".join(text.split()).strip()
+    return text[:max_length].strip()
+
+
+def _chat_source_name_metadata(candidate_name: Any) -> tuple[str | None, bool | None]:
+    name = _clean_chat_source_text(candidate_name, 128)
+    if not name or name in _PLACEHOLDER_CHAT_CANDIDATE_NAMES:
+        return None, None
+    masked = ("*" in name or "＊" in name or bool(_CHAT_MASKED_NAME_PREFIX_RE.fullmatch(name)))
+    return name, masked
+
+
+def _chat_source_job_metadata(job_title: Any) -> tuple[str | None, bool | None]:
+    title = _clean_chat_source_text(job_title, 160)
+    if not title or title in _PLACEHOLDER_CHAT_JOB_TITLES:
+        return None, None
+    return title, title.endswith(("...", "…"))
 
 
 def _normalize_known_chat_job_titles(known_job_titles: Any) -> tuple[str, ...]:
@@ -7954,8 +8164,7 @@ def _split_combined_chat_header(text: str, known_titles: tuple[str, ...] = ()) -
     return None
 
 
-def _extract_chat_native_row_identity(row: Any, walker: Any = None) -> tuple[str, str]:
-    """Read a stable native conversation id if BOSS exposes one (id / href / data attr)."""
+def _chat_native_id_sources(row: Any, walker: Any = None) -> list[tuple[str, str]]:
     candidates: list[tuple[str, str]] = []
     own_aid = _element_automation_id(row).strip()
     if own_aid:
@@ -7971,8 +8180,18 @@ def _extract_chat_native_row_identity(row: Any, walker: Any = None) -> tuple[str
             href = _element_value(sub).strip()
             if href:
                 candidates.append((href, "descendant_href"))
-    for raw, source in candidates:
-        match = _CHAT_NATIVE_ID_TOKEN_RE.search(raw)
+    return candidates
+
+
+def _extract_chat_native_row_identity(row: Any, walker: Any = None) -> tuple[str, str]:
+    """Read a stable native conversation id if BOSS exposes one (id / href / data attr).
+
+    Candidate-level ids (geekId/friendId/bossId/uid) are deliberately excluded:
+    only conversation/chat/session tokens may define a conversation identity.
+    """
+    own_aid = _element_automation_id(row).strip()
+    for raw, source in _chat_native_id_sources(row, walker):
+        match = _CHAT_CONVERSATION_ID_TOKEN_RE.search(raw)
         if match:
             token = match.group(1).strip("_-")
             if len(token) >= 4:
@@ -7982,6 +8201,17 @@ def _extract_chat_native_row_identity(row: Any, walker: Any = None) -> tuple[str
     # so generic labels such as "geek-item" are never treated as identities.
     if own_aid and _CHAT_NATIVE_OPAQUE_ID_RE.fullmatch(own_aid) and any(ch.isdigit() for ch in own_aid):
         return own_aid, "row_automation_id"
+    return "", ""
+
+
+def _extract_chat_native_candidate_identity(row: Any, walker: Any = None) -> tuple[str, str]:
+    """Read a verified candidate-level native token kept separate from conversation ids."""
+    for raw, source in _chat_native_id_sources(row, walker):
+        match = _CHAT_CANDIDATE_ID_TOKEN_RE.search(raw)
+        if match:
+            token = match.group(1).strip("_-")
+            if len(token) >= 4:
+                return token, source
     return "", ""
 
 
@@ -8471,6 +8701,7 @@ def extract_chat_conversations(
             parsed["unread_count"] = max(1, int(parsed["unread_count"] or 0))
         native_token, native_source = _extract_chat_native_row_identity(row, walker)
         native_conv_id = _chat_native_conversation_id(native_token) if native_token else ""
+        native_candidate_token, native_candidate_source = _extract_chat_native_candidate_identity(row, walker)
         name_norm = " ".join(str(parsed.get("candidate_name") or "").split()).strip()
         title_norm = " ".join(str(parsed.get("job_title") or "").split()).strip()
         date_norm = " ".join(str(parsed.get("date") or "").split()).strip()
@@ -8489,6 +8720,8 @@ def extract_chat_conversations(
             text_source=text_source,
             has_native_row_id=bool(native_conv_id),
             native_id_source=native_source,
+            has_native_candidate_id=bool(native_candidate_token),
+            native_candidate_id_source=native_candidate_source,
             title_source=parsed["chat_diagnostics"].get("title_source") or "none",
             title_conflict=title_conflict,
             identity_source=identity_source,
@@ -8500,6 +8733,7 @@ def extract_chat_conversations(
             "conversation_id": conv_id,
             "identity_base_id": identity_base_id,
             "native_conversation_id": native_conv_id,
+            "native_candidate_id": native_candidate_token,
             "identity_source": identity_source,
             "identity_conflict_source": "",
             "identity_slot": 0,
@@ -8548,10 +8782,13 @@ def extract_current_chat_dialog(
     *,
     walker: Any = None,
     known_job_titles: Any = (),
+    observed_at: datetime | None = None,
 ) -> dict[str, Any]:
     """Extract the currently open right-hand conversation dialog in BOSS Chat page."""
     if not _is_live_element(chat_doc_element):
         return {"ok": False, "reason": "chat_document_missing"}
+    observed_dt = _chat_observed_datetime(observed_at)
+    observed_iso = observed_dt.isoformat()
 
     doc_b = _element_bounds(chat_doc_element)
     doc_x, doc_y = doc_b["x"], doc_b["y"]
@@ -8574,19 +8811,24 @@ def extract_current_chat_dialog(
     closed = False
     account_ids: set[str] = set()
     account_id_pattern = re.compile(r"(?:^|[?&#;])(?:bossAccountId|recruiterId)=([A-Za-z0-9_-]{4,128})(?=$|[&#;])", re.I)
+    candidate_ids: set[str] = set()
     class_msg_nodes: list[Any] = []
     right_lists: list[tuple[dict[str, int], Any]] = []
     right_texts: list[tuple[dict[str, int], str]] = []
     group_composers: list[tuple[Any, Any]] = []
+    time_text_nodes: list[tuple[dict[str, int], str, Any]] = []
+    scan_order: dict[int, int] = {}
 
-    for desc in iter_raw_descendants(chat_doc_element, walker=walker, max_nodes=1800):
+    for scan_idx, desc in enumerate(iter_raw_descendants(chat_doc_element, walker=walker, max_nodes=1800)):
         if _element_is_offscreen(desc):
             continue
+        scan_order[id(desc)] = scan_idx
         ct = _element_control_type(desc)
         cls = _element_class_name(desc)
         cls_tokens = set(cls.split())
+        aid_scan = _element_automation_id(desc)
         if "ui-dropmenu-label" in cls_tokens:
-            account_id = account_id_pattern.search(_element_automation_id(desc))
+            account_id = account_id_pattern.search(aid_scan)
             if account_id:
                 account_ids.add(account_id[1])
         nm = " ".join(_element_name(desc).split()).strip()
@@ -8594,6 +8836,15 @@ def extract_current_chat_dialog(
         has_b = b["width"] > 0 and b["height"] > 0
         rel_x = ((b["x"] - doc_x) / doc_w) if (has_doc_bounds and has_b) else 0.55
         rel_y = ((b["y"] - doc_y) / doc_h) if (has_doc_bounds and has_b) else 0.5
+        if rel_x >= 0.28:
+            for raw_candidate_source in (aid_scan, _element_value(desc) if ct == CT_HYPERLINK else ""):
+                if not raw_candidate_source:
+                    continue
+                match_candidate = _CHAT_CANDIDATE_ID_TOKEN_RE.search(raw_candidate_source)
+                if match_candidate:
+                    token_candidate = match_candidate.group(1).strip("_-")
+                    if len(token_candidate) >= 4:
+                        candidate_ids.add(token_candidate)
 
         if ct == CT_EDIT:
             if "boss-chat-editor-input" in cls_tokens:
@@ -8650,6 +8901,8 @@ def extract_current_chat_dialog(
                 gender = "male"
             elif nm in ("女", "女性", "性别：女"):
                 gender = "female"
+            if _is_chat_time_text(nm) and (not has_doc_bounds or rel_y > 0.18):
+                time_text_nodes.append((b, nm, desc))
             right_texts.append((b, nm))
 
     if len(group_composers) == 1:
@@ -8768,6 +9021,25 @@ def extract_current_chat_dialog(
         if best_list:
             raw_msg_containers = best_list
 
+    archive_bounds: list[dict[str, int] | None] = []
+    archive_scan_orders: list[int] = []
+    bubble_time_ids: set[int] = set()
+    separator_candidates: list[dict[str, Any]] = []
+
+    def _bounds_available(box: dict[str, int] | None) -> bool:
+        return bool(box and box.get("width", 0) > 0 and box.get("height", 0) > 0)
+
+    def _bounds_contains(outer: dict[str, int], inner: dict[str, int]) -> bool:
+        if not (_bounds_available(outer) and _bounds_available(inner)):
+            return False
+        margin = 2
+        return (
+            inner["x"] >= outer["x"] - margin
+            and inner["y"] >= outer["y"] - margin
+            and inner["x"] + inner["width"] <= outer["x"] + outer["width"] + margin
+            and inner["y"] + inner["height"] <= outer["y"] + outer["height"] + margin
+        )
+
     for idx_m, m_node in enumerate(raw_msg_containers):
         if _element_is_offscreen(m_node):
             continue
@@ -8779,6 +9051,7 @@ def extract_current_chat_dialog(
 
         sub_texts: list[str] = []
         archive_texts: list[str] = []
+        bubble_time_texts: list[str] = []
         has_delivery_tag = False
         text_bounds: list[dict[str, int]] = []
         possible_avatars: list[dict[str, int]] = []
@@ -8799,7 +9072,9 @@ def extract_current_chat_dialog(
                 if val in _CHAT_DELIVERY_META:
                     has_delivery_tag = True
                     continue
-                if _CHAT_PURE_CLOCK_RE.fullmatch(val):
+                if _is_chat_time_text(val):
+                    bubble_time_texts.append(val)
+                    bubble_time_ids.add(id(sub))
                     continue
                 m_pos = _CHAT_POSITION_CARD_RE.fullmatch(val)
                 if m_pos:
@@ -8813,16 +9088,28 @@ def extract_current_chat_dialog(
         if not sub_texts:
             own_raw = _element_name(m_node).strip()
             own_t = " ".join(own_raw.split())
-            if own_t and own_t not in _CHAT_DELIVERY_META and not _CHAT_PURE_CLOCK_RE.fullmatch(own_t):
-                sub_texts = [own_t]
-                archive_texts = [own_raw]
-                mb = _element_bounds(m_node)
-                if mb["width"] > 0:
-                    text_bounds.append(mb)
+            if own_t and own_t not in _CHAT_DELIVERY_META:
+                if _is_chat_time_text(own_t):
+                    bubble_time_texts.append(own_t)
+                    bubble_time_ids.add(id(m_node))
+                else:
+                    sub_texts = [own_t]
+                    archive_texts = [own_raw]
+                    mb = _element_bounds(m_node)
+                    if mb["width"] > 0:
+                        text_bounds.append(mb)
         body = "\n".join(sub_texts).strip()
         attachment = bool(all_cls & {"attachment-card", "resume-card", "file-card"})
         exchange = bool(all_cls & {"exchange-card", "exchange-contact-card", "contact-exchange-card"})
+        m_bounds = _element_bounds(m_node)
+        container_order = scan_order.get(id(m_node), 10**9)
         if not body and not (attachment or exchange):
+            if bubble_time_texts:
+                separator_candidates.append({
+                    "text": bubble_time_texts[0],
+                    "bounds": m_bounds,
+                    "order": container_order,
+                })
             continue
 
         # Determine role: system vs candidate vs recruiter
@@ -8859,13 +9146,30 @@ def extract_current_chat_dialog(
         native_id = re.search(r"(?:^|[?&#;])(?:messageId|msgId)=([A-Za-z0-9_-]{4,128})(?=$|[&#;])", aid, re.I)
         sequence = re.search(r"(?:^|[?&#;])(?:messageSeq|msgSeq)=([0-9]{1,18})(?=$|[&#;])", aid, re.I)
         if role != "system" or attachment or exchange:
+            internal_time_text = bubble_time_texts[0] if bubble_time_texts else ""
+            parsed_internal = (
+                _parse_chat_sent_time(internal_time_text, observed_dt) if internal_time_text else None
+            )
+            if parsed_internal is None:
+                sent_state = "observed_only"
+            elif parsed_internal["recognized"]:
+                sent_state = "source_message"
+            else:
+                sent_state = "unknown"
             archive_messages.append({
                 "native_id": native_id[1] if native_id else None,
                 "source_sequence": int(sequence[1]) if sequence else None,
                 "role": role,
                 "kind": "contact_exchange" if exchange else "attachment" if attachment else "text",
                 "text": "\n".join(archive_texts) if not (attachment or exchange) else "",
+                "sent_at_text": parsed_internal["sent_at_text"] if parsed_internal else None,
+                "sent_at": parsed_internal["sent_at"] if parsed_internal else None,
+                "sent_at_precision": parsed_internal["sent_at_precision"] if parsed_internal else "unknown",
+                "sent_time_state": sent_state,
+                "observed_at": observed_iso,
             })
+            archive_bounds.append(m_bounds if _bounds_available(m_bounds) else None)
+            archive_scan_orders.append(container_order)
         if role == "system" or not body:
             continue
 
@@ -8879,8 +9183,78 @@ def extract_current_chat_dialog(
             }
         )
 
+    # Time nodes sitting between bubbles (or in a time-only container) form a
+    # separator bucket that governs subsequent bubbles in visual order.
+    separators: list[dict[str, Any]] = list(separator_candidates)
+    known_separator_keys = {
+        (sep["text"], sep["bounds"].get("x", 0), sep["bounds"].get("y", 0))
+        for sep in separators
+        if isinstance(sep.get("bounds"), dict)
+    }
+    bubble_boxes = [box for box in archive_bounds if box is not None]
+    for tb, time_text, time_node in time_text_nodes:
+        if id(time_node) in bubble_time_ids:
+            continue
+        if any(_bounds_contains(box, tb) for box in bubble_boxes):
+            continue
+        key = (time_text, tb.get("x", 0), tb.get("y", 0))
+        if key in known_separator_keys:
+            continue
+        known_separator_keys.add(key)
+        separators.append({
+            "text": time_text,
+            "bounds": tb,
+            "order": scan_order.get(id(time_node), 10**9),
+        })
+    separators.sort(
+        key=lambda sep: (
+            sep["bounds"]["y"] if _bounds_available(sep.get("bounds")) else 10**9,
+            sep["bounds"]["x"] if _bounds_available(sep.get("bounds")) else 10**9,
+            int(sep.get("order") or 0),
+        )
+    )
+    for entry, mb, m_order in zip(archive_messages, archive_bounds, archive_scan_orders):
+        if entry.get("sent_time_state") != "observed_only":
+            continue
+        chosen: dict[str, Any] | None = None
+        if _bounds_available(mb):
+            preceding = [
+                sep for sep in separators
+                if _bounds_available(sep.get("bounds")) and sep["bounds"]["y"] <= mb["y"]
+            ]
+            if not preceding:
+                preceding = [
+                    sep for sep in separators
+                    if not _bounds_available(sep.get("bounds")) and int(sep.get("order") or 0) < m_order
+                ]
+            if preceding:
+                chosen = max(
+                    preceding,
+                    key=lambda sep: (
+                        sep["bounds"]["y"] if _bounds_available(sep.get("bounds")) else -1,
+                        int(sep.get("order") or 0),
+                    ),
+                )
+        else:
+            preceding = [sep for sep in separators if int(sep.get("order") or 0) < m_order]
+            if preceding:
+                chosen = max(preceding, key=lambda sep: int(sep.get("order") or 0))
+        if chosen is None:
+            continue
+        parsed_separator = _parse_chat_sent_time(chosen["text"], observed_dt)
+        entry["sent_at_text"] = parsed_separator["sent_at_text"]
+        entry["sent_at"] = parsed_separator["sent_at"]
+        entry["sent_at_precision"] = parsed_separator["sent_at_precision"]
+        entry["sent_time_state"] = "source_separator" if parsed_separator["recognized"] else "unknown"
+
     candidate_name = " ".join(header_name.split()).strip()
     job_title = " ".join(header_job.split()).strip()
+    source_candidate_name, source_name_masked = _chat_source_name_metadata(candidate_name)
+    source_job_title, job_title_truncated = _chat_source_job_metadata(job_title)
+    selected_candidate_id = str((selected_conv or {}).get("native_candidate_id") or "").strip()
+    if selected_candidate_id:
+        candidate_ids.add(selected_candidate_id)
+    native_candidate_id = next(iter(candidate_ids)) if len(candidate_ids) == 1 else ""
     row_id = str((selected_conv or {}).get("conversation_id") or "")
     row_base_id = str((selected_conv or {}).get("identity_base_id") or "")
     native_conv_id = str((selected_conv or {}).get("native_conversation_id") or "")
@@ -8896,12 +9270,18 @@ def extract_current_chat_dialog(
         "conversation_id": conv_id,
         "native_conversation_id": native_conv_id,
         "native_account_id": next(iter(account_ids)) if len(account_ids) == 1 else "",
+        "native_candidate_id": native_candidate_id,
         "archive_messages": archive_messages,
         "selected_row_id": row_id,
         "chat_diagnostics": diagnostics,
         "candidate_name": candidate_name,
+        "source_candidate_name": source_candidate_name,
+        "source_name_masked": source_name_masked,
         "candidate_gender": gender,
         "job_title": job_title,
+        "source_job_title": source_job_title,
+        "job_title_truncated": job_title_truncated,
+        "observed_at": observed_iso,
         "closed": closed,
         "draft": draft,
         "messages": messages,

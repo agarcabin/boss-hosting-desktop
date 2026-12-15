@@ -420,6 +420,8 @@ def _normalize_user(raw: Any) -> dict[str, Any] | None:
     }
     if raw.get("desktop_chat_sync_v1") is True:
         user["desktop_chat_sync_v1"] = True
+    if raw.get("desktop_chat_metadata_v1") is True:
+        user["desktop_chat_metadata_v1"] = True
     return user
 
 
@@ -2781,22 +2783,47 @@ class PlatformClient:
                 return ""
             return archive_id("platform-chat-owner", self._base_url, str(user["id"]))
 
+    def chat_metadata_enabled(self) -> bool:
+        with self._lock:
+            user = self._user or {}
+            return (
+                bool(self._access_token)
+                and not self._offline_mode
+                and user.get("role") != "guest"
+                and bool(user.get("id"))
+                and user.get("desktop_chat_sync_v1") is True
+                and user.get("desktop_chat_metadata_v1") is True
+            )
+
     def capture_chat_archive(self, scope, dialog, *, automatic_ids=()) -> int:
         if not scope or self._chat_archive is None or scope != self.chat_archive_scope():
             return 0
-        return self._chat_archive.capture(scope, dialog, automatic_ids=automatic_ids)
+        return self._chat_archive.capture(
+            scope, dialog, automatic_ids=automatic_ids, metadata_enabled=self.chat_metadata_enabled(),
+        )
 
     def flush_chat_archive(self) -> int:
         scope = self.chat_archive_scope()
         if not scope or self._chat_archive is None or not self._chat_archive_flush_lock.acquire(blocking=False):
             return 0
+        metadata_enabled = self.chat_metadata_enabled()
         try:
+            if metadata_enabled:
+                self._chat_archive.flush_metadata(
+                    scope,
+                    lambda conversations: self._request_json(
+                        "POST", "/desktop/chat-sync/v1/conversations",
+                        body={"conversations": conversations},
+                        chat_archive_scope=scope, timeout_seconds=5,
+                    ),
+                )
             return self._chat_archive.flush(
                 scope,
                 lambda messages: self._request_json(
                     "POST", "/desktop/chat-sync/v1/messages", body={"messages": messages},
                     chat_archive_scope=scope, timeout_seconds=5,
                 ),
+                include_metadata=metadata_enabled,
             )
         finally:
             self._chat_archive_flush_lock.release()

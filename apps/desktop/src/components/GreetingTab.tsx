@@ -26,6 +26,7 @@ import type {
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
 import { copyTextToClipboard, formatGreetingRecordsSummary } from '../lib/logTools';
+import { greetingRecordView } from '../lib/recordMeta';
 import { JobsTab } from './JobsTab';
 import { WordbookVersionNotice } from './WordbookVersionNotice';
 
@@ -429,6 +430,7 @@ export function GreetingTab({
             <div className="record-list" aria-label="自动招呼明细列表">
               {items.map((item) => {
                 const badge = decisionBadgeMeta(item.decision);
+                const view = greetingRecordView(item);
                 return (
                   <article key={item.id} className="record-card">
                     <div className="record-card__top">
@@ -439,7 +441,13 @@ export function GreetingTab({
                           {item.decision === 'review' && <AlertTriangle size={10} />}
                           {badge.label}
                         </span>
-                        <span className="record-card__alias">{item.candidate_name || item.candidate_alias}</span>
+                        <span className="record-card__alias">{view.displayName}</span>
+                        {view.maskedSource && (
+                          <span className="badge badge--neutral">来源已脱敏</span>
+                        )}
+                        {view.missingNameHint && (
+                          <span className="badge badge--neutral">历史仅含脱敏</span>
+                        )}
                         {item.score !== null && (
                           <span className="record-card__score">{item.score}分</span>
                         )}
@@ -456,6 +464,8 @@ export function GreetingTab({
                     )}
 
                     <div className="record-card__reason">{item.reason_zh}</div>
+
+                    <div className="record-card__job">{view.chatLinkLabel}</div>
 
                     {(item.hits.length > 0 || item.negative_hits.length > 0) && (
                       <div className="record-card__chips">

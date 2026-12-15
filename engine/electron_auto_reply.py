@@ -37,6 +37,7 @@ for _p in (str(_ENGINE_ROOT), str(_REPLY_SCRIPTS)):
 
 from adapters import boss_electron as be  # noqa: E402
 import anomaly_monitor as anomaly_mod  # noqa: E402
+from chat_archive import chat_archive_keys, chat_candidate_uid  # noqa: E402
 import config_provider as cfg_mod  # noqa: E402
 import focus_guard  # noqa: E402
 import llm_client  # noqa: E402
@@ -44,6 +45,36 @@ import state_paths  # noqa: E402
 import updater  # noqa: E402
 
 CN_TZ = timezone(timedelta(hours=8))
+
+
+def sent_reply_chat_linkage(dialog: dict[str, Any], archive_scope: str) -> dict[str, Any]:
+    """Derive stable chat linkage fields for a locally persisted sent reply."""
+    source_candidate_name = dialog.get("source_candidate_name")
+    if not isinstance(source_candidate_name, str) or not source_candidate_name.strip():
+        source_candidate_name = dialog.get("candidate_name")
+    source_name_masked = dialog.get("source_name_masked")
+    if not isinstance(source_name_masked, bool):
+        source_name_masked = None
+    account_key = ""
+    conversation_key = ""
+    candidate_uid = ""
+    native_account_id = str(dialog.get("native_account_id") or "").strip()
+    native_conversation_id = str(dialog.get("native_conversation_id") or "").strip()
+    if archive_scope and native_account_id and native_conversation_id:
+        account_key, conversation_key = chat_archive_keys(
+            archive_scope, native_account_id, native_conversation_id,
+        )
+        native_candidate_id = str(dialog.get("native_candidate_id") or "").strip()
+        if native_candidate_id:
+            candidate_uid = chat_candidate_uid(account_key, native_candidate_id)
+    return {
+        "candidate_name": str(source_candidate_name or "").strip()[:128] or None,
+        "source_name_masked": source_name_masked,
+        "account_key": account_key or None,
+        "conversation_key": conversation_key or None,
+        "candidate_uid": candidate_uid or None,
+    }
+
 
 _CHAT_DIAGNOSTIC_REASONS = frozenset({
     "ok", "chat_document_missing", "chat_page_not_open", "no_open_chat_dialog", "dialog_unavailable",
@@ -581,8 +612,16 @@ class ElectronAutoReplyController:
         reply_text: str,
         needs_verification: bool,
         turn_fingerprint: str,
+        candidate_name: str | None = None,
+        source_name_masked: bool | None = None,
+        account_key: str | None = None,
+        conversation_key: str | None = None,
+        candidate_uid: str | None = None,
     ) -> None:
-        now_cn = self._clock().astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        now_dt = self._clock().astimezone()
+        now_cn = now_dt.astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        sent_at_iso = now_dt.replace(microsecond=0).isoformat()
+        display_name = " ".join(str(candidate_name or "").split()).strip()[:128] or None
         track_label = "公开轨 · 保底待核实" if needs_verification else "公开轨 (external)"
         try:
             prefs = self._open_preferences()
@@ -594,7 +633,13 @@ class ElectronAutoReplyController:
                 {
                     "id": f"reply-{uuid.uuid4().hex[:12]}",
                     "timestamp": now_cn,
+                    "sent_at": sent_at_iso,
                     "candidate_alias": llm_client.redact_pii(candidate_alias),
+                    "candidate_name": display_name,
+                    "source_name_masked": source_name_masked if isinstance(source_name_masked, bool) else None,
+                    "account_key": account_key or None,
+                    "conversation_key": conversation_key or None,
+                    "candidate_uid": candidate_uid or None,
                     "job_title": str(job_title or ""),
                     "question_summary": llm_client.redact_pii(question_summary)[:160],
                     "reply_text": llm_client.redact_pii(reply_text)[:260],
@@ -1113,8 +1158,14 @@ class ElectronAutoReplyController:
             self._stats["replied"] += 1
             if needs_verification:
                 self._stats["fallback_replied"] += 1
+        linkage = sent_reply_chat_linkage(dialog, archive_scope)
         self._persist_sent_reply(
             candidate_alias=alias,
+            candidate_name=linkage["candidate_name"],
+            source_name_masked=linkage["source_name_masked"],
+            account_key=linkage["account_key"],
+            conversation_key=linkage["conversation_key"],
+            candidate_uid=linkage["candidate_uid"],
             job_title=job_title,
             question_summary=question,
             reply_text=full_reply_text,
