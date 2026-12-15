@@ -290,7 +290,6 @@ impl DockManager {
                         boss_target_rect: None,
                         boss_adjust_rect: None,
                         folded_inward: false,
-                        should_restore_boss_before_move: false,
                         dock_side: DockSide::RightExternal,
                         is_pinned: false,
                         is_fullscreen_embedded: false,
@@ -618,7 +617,8 @@ mod win_imp {
         SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
         CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
         EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-        EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP, HWND_TOPMOST, MSG,
+        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP,
+        HWND_TOPMOST, MSG,
         OBJID_WINDOW,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE,
         SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT,
@@ -683,6 +683,7 @@ mod win_imp {
                 let hook_ranges = [
                     (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                     (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+                    (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
                     (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
                     (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
                     (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
@@ -1171,69 +1172,56 @@ mod win_imp {
 
             let effective_sb_rect = placement.sidebar_rect;
 
-            // Joint pseudo-fullscreen / PinnedSplit: restore maximized state first, re-measure
-            // Win11 invisible DWM borders, and position BOSS using DWM-compensated outer coords
-            // so BOSS's visible frame aligns with sidebar_rect with 0px gap and 0px overlap.
+            // Keep Windows' maximized state so its caption button, double-click, and
+            // drag-to-restore use the original restore bounds. Move only the displayed frame.
             if let Some(boss_visible_target) = placement.boss_target_rect {
-                let mut active_insets = boss_snap.dwm_insets;
-                if placement.should_restore_boss_before_move {
-                    let _ = ShowWindow(boss_hwnd, SW_RESTORE);
-                    if let Some((_, restored_insets)) = read_window_frame_and_insets(boss_hwnd) {
-                        active_insets = restored_insets;
-                    }
+                let Some((current_frame, insets)) = read_window_frame_and_insets(boss_hwnd) else {
+                    return;
+                };
+                if IsIconic(boss_hwnd).as_bool()
+                    || IsZoomed(boss_hwnd).as_bool() != boss_snap.is_zoomed
+                    || (current_frame != boss_snap.frame_rect && current_frame != boss_visible_target)
+                {
+                    signal_reconcile_now();
+                    return;
                 }
-                if boss_snap.is_zoomed || boss_snap.frame_rect != boss_visible_target {
-                    let boss_outer = active_insets.expand_visible_rect(boss_visible_target);
-                    let _ = SetWindowPos(
+                if current_frame != boss_visible_target {
+                    let boss_outer = insets.expand_visible_rect(boss_visible_target);
+                    if SetWindowPos(
                         boss_hwnd,
                         HWND::default(),
                         boss_outer.left,
                         boss_outer.top,
                         boss_outer.width(),
                         boss_outer.height(),
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                    ).is_err() {
+                        return;
+                    }
                 }
             }
 
             if let Some(sb_rect) = effective_sb_rect {
-                // Keep sidebar immediately above BOSS in Z-order without ever using HWND_TOPMOST.
-                let prev_above_boss = GetWindow(boss_hwnd, GW_HWNDPREV).ok();
-                match prev_above_boss {
-                    Some(prev) if prev == sidebar_hwnd => {
-                        let _ = SetWindowPos(
-                            sidebar_hwnd,
-                            HWND::default(),
-                            sb_rect.left,
-                            sb_rect.top,
-                            sb_rect.width(),
-                            sb_rect.height(),
-                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                        );
-                    }
-                    Some(prev) if !prev.is_invalid() => {
-                        let _ = SetWindowPos(
-                            sidebar_hwnd,
-                            prev,
-                            sb_rect.left,
-                            sb_rect.top,
-                            sb_rect.width(),
-                            sb_rect.height(),
-                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                        );
-                    }
-                    _ => {
-                        let _ = SetWindowPos(
-                            sidebar_hwnd,
-                            HWND_TOP,
-                            sb_rect.left,
-                            sb_rect.top,
-                            sb_rect.width(),
-                            sb_rect.height(),
-                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                        );
-                    }
+                // In windowed mode BOSS gets the first hit on its caption and resize
+                // border even when a DPI change leaves the sidebar briefly overlapping it.
+                let insert_after = if placement.is_fullscreen_embedded {
+                    GetWindow(boss_hwnd, GW_HWNDPREV).unwrap_or(HWND_TOP)
+                } else {
+                    boss_hwnd
+                };
+                let mut flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+                if insert_after == sidebar_hwnd {
+                    flags |= SWP_NOZORDER;
                 }
+                let _ = SetWindowPos(
+                    sidebar_hwnd,
+                    insert_after,
+                    sb_rect.left,
+                    sb_rect.top,
+                    sb_rect.width(),
+                    sb_rect.height(),
+                    flags,
+                );
 
                 // Verify actual HWND width after SetWindowPos: if Windows WM_GETMINMAXINFO /
                 // SM_CXMINTRACK clamped the collapsed strip wider than `10 * scale` (creating a
@@ -1361,6 +1349,9 @@ mod win_imp {
         unsafe {
             if !IsWindow(boss_hwnd).as_bool() {
                 return;
+            }
+            if IsZoomed(boss_hwnd).as_bool() {
+                let _ = ShowWindow(boss_hwnd, SW_RESTORE);
             }
             if restore.was_zoomed {
                 let _ = ShowWindow(boss_hwnd, SW_MAXIMIZE);

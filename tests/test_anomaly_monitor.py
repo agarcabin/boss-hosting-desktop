@@ -97,6 +97,64 @@ class _FakeBossBackendForMonitor:
 
 
 class AnomalyMonitorTests(unittest.TestCase):
+    def test_first_login_is_quiet_and_later_logout_is_immediate(self):
+        login = am.BossSignalSnapshot(
+            boss_state="login_page",
+            document_urls=["file:///<path>/index.html#/login"],
+            webview_texts=["扫码登录", "发送验证码"],
+        )
+        alerts = []
+        collector = _StubCollector()
+        monitor = am.AnomalyMonitor(
+            collector=collector,
+            is_hosting_active=lambda: False,
+            on_alert=alerts.append,
+        )
+        for snapshot in (
+            am.BossSignalSnapshot(boss_state="not_running"),
+            login,
+            am.BossSignalSnapshot(boss_state="workbench_ready"),
+        ):
+            collector.snapshot = snapshot
+            self.assertFalse(monitor.inspect_once().anomaly_detected)
+        self.assertEqual(alerts, [])
+        collector.snapshot = login
+        self.assertEqual(monitor.inspect_once().alert.code, am.AnomalyCode.LOGIN_EXPIRED)
+        self.assertEqual(len(alerts), 1)
+
+    def test_verification_on_first_login_freezes_immediately_and_latches(self):
+        alerts = []
+        freezes = []
+        collector = _StubCollector(
+            am.BossSignalSnapshot(boss_state="login_page", webview_texts=["拖动滑块"]),
+        )
+        hosting = False
+        monitor = am.AnomalyMonitor(
+            collector=collector,
+            is_hosting_active=lambda: hosting,
+            on_alert=alerts.append,
+            on_freeze=lambda alert, run_id: freezes.append(alert),
+        )
+        alert = monitor.inspect_once().alert
+        self.assertEqual(alert.code, am.AnomalyCode.HUMAN_VERIFICATION_REQUIRED)
+        hosting = True
+        collector.snapshot = am.BossSignalSnapshot(boss_state="not_running")
+        self.assertIs(monitor.inspect_once().alert, alert)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(len(freezes), 1)
+
+    def test_first_observation_can_still_detect_explicit_logout_or_block_preflight(self):
+        logout = am.BossSignalSnapshot(boss_state="login_page", webview_texts=["账号已下线"])
+        monitor = am.AnomalyMonitor(
+            collector=_StubCollector(logout), is_hosting_active=lambda: False,
+        )
+        self.assertEqual(monitor.inspect_once().alert.code, am.AnomalyCode.LOGIN_EXPIRED)
+        monitor = am.AnomalyMonitor(
+            collector=_StubCollector(am.BossSignalSnapshot(boss_state="login_page")),
+            is_hosting_active=lambda: False,
+        )
+        self.assertFalse(monitor.check_before_resume()["can_resume"])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

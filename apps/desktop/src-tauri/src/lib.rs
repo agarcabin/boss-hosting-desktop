@@ -603,7 +603,9 @@ pub fn run() {
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
-            tray::setup_tray(&handle)?;
+            if let Err(error) = tray::setup_tray(&handle) {
+                eprintln!("System tray icon registration failed: {error}");
+            }
 
             let state = app.state::<AppState>();
 
@@ -644,7 +646,11 @@ pub fn run() {
         .expect("error while building Boss Hosting Desktop");
 
     app.run(|app_handle, event| match event {
-        RunEvent::ExitRequested { .. } | RunEvent::Exit => {
+        RunEvent::ExitRequested { .. } => {
+            run_exit_cleanup(app_handle);
+        }
+        RunEvent::Exit => {
+            tray::remove_tray();
             run_exit_cleanup(app_handle);
         }
         _ => {}

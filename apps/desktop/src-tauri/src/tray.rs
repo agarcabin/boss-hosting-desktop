@@ -1,8 +1,10 @@
 //! System tray integration for Boss Hosting Desktop.
 
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use std::cell::RefCell;
+
 use tauri::{AppHandle, Emitter, Manager, Runtime};
+use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::dock_geometry::DockMode;
 use crate::{open_desktop_config_directory, perform_safe_exit, AppState};
@@ -50,231 +52,222 @@ pub fn format_tray_switch_failure(target: &str, code: &str, detail: &str) -> Str
     "切换主屏暂未完成，请确认 BOSS 客户端已启动后重试".to_string()
 }
 
-pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
-    let wake_boss = MenuItem::with_id(app, MENU_WAKE_BOSS, "唤起 BOSS 客户端", true, None::<&str>)?;
-    let toggle_sidebar = MenuItem::with_id(
-        app,
-        MENU_TOGGLE_SIDEBAR,
-        "展开 / 收起侧边栏",
-        true,
-        None::<&str>,
-    )?;
-    let switch_primary = MenuItem::with_id(app, MENU_SWITCH_PRIMARY, "切到主屏", true, None::<&str>)?;
-    let switch_secondary =
-        MenuItem::with_id(app, MENU_SWITCH_SECONDARY, "切到副屏", true, None::<&str>)?;
-    let pause_hosting = MenuItem::with_id(app, MENU_PAUSE_HOSTING, "暂停托管", true, None::<&str>)?;
-    let open_config = MenuItem::with_id(
-        app,
-        MENU_OPEN_CONFIG_DIR,
-        "打开桌面配置目录",
-        true,
-        None::<&str>,
-    )?;
-    let sep_display = PredefinedMenuItem::separator(app)?;
-    let sep = PredefinedMenuItem::separator(app)?;
-    let safe_exit = MenuItem::with_id(app, MENU_SAFE_EXIT, "安全退出", true, None::<&str>)?;
+const TRAY_ID: &str = "boss-hosting-tray";
 
-    let menu = Menu::with_items(
-        app,
-        &[
-            &wake_boss,
-            &toggle_sidebar,
-            &sep_display,
-            &switch_primary,
-            &switch_secondary,
-            &pause_hosting,
-            &open_config,
-            &sep,
-            &safe_exit,
-        ],
-    )?;
+thread_local! {
+    // The icon and its menu belong to the Tauri UI thread.
+    static TRAY: RefCell<Option<TrayIcon>> = const { RefCell::new(None) };
+}
 
-    let mut builder = TrayIconBuilder::<R>::with_id("boss-hosting-tray")
-        .menu(&menu)
-        .tooltip("招呼托管平台桌面端")
-        .show_menu_on_left_click(false)
-        .on_menu_event(|app, event| {
-            let state = app.state::<AppState>();
-            match event.id().as_ref() {
-                MENU_WAKE_BOSS => {
-                    let _ = state.dock.wake_boss_client();
+#[cfg(windows)]
+fn tray_guid(executable_path: &str) -> u128 {
+    use sha2::{Digest, Sha256};
+
+    // Explorer binds a GUID to its executable path. Keep one stable identity per installation
+    // so replacing a binary preserves promotion while separate portable locations can register.
+    let mut hash = Sha256::new();
+    hash.update(b"com.agarcabin.boss-hosting-desktop/tray/v1\0");
+    hash.update(executable_path.to_lowercase());
+    let digest = hash.finalize();
+    u128::from_be_bytes(digest[..16].try_into().expect("SHA-256 contains 16 bytes"))
+}
+
+pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn std::error::Error>> {
+    let menu = Menu::new();
+    for (id, label) in tray_menu_spec() {
+        if matches!(id, MENU_SWITCH_PRIMARY | MENU_SAFE_EXIT) {
+            menu.append(&PredefinedMenuItem::separator())?;
+        }
+        menu.append(&MenuItem::with_id(id, label, true, None))?;
+    }
+
+    let image = tauri::include_image!("icons/32x32.png");
+    let icon = Icon::from_rgba(image.rgba().to_vec(), image.width(), image.height())?;
+    let builder = TrayIconBuilder::new()
+        .with_id(TRAY_ID)
+        .with_menu(Box::new(menu))
+        .with_tooltip("招呼托管平台桌面端")
+        .with_menu_on_left_click(false)
+        .with_icon(icon);
+    #[cfg(windows)]
+    let builder = builder.with_guid(tray_guid(&std::env::current_exe()?.to_string_lossy()));
+
+    let tray = builder.build()?;
+    TRAY.with(|slot| slot.replace(Some(tray)));
+
+    app.on_menu_event(|app, event| handle_menu_event(app, event.id().as_ref()));
+    let handle = app.clone();
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            let app = handle.clone();
+            let _ = handle.run_on_main_thread(move || handle_menu_event(&app, MENU_TOGGLE_SIDEBAR));
+        }
+    }));
+    Ok(())
+}
+
+pub fn remove_tray() {
+    TRAY.with(|slot| slot.borrow_mut().take());
+}
+
+fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
+    let state = app.state::<AppState>();
+    match menu_id {
+        MENU_WAKE_BOSS => {
+            let _ = state.dock.wake_boss_client();
+        }
+        MENU_TOGGLE_SIDEBAR => {
+            if state.dock.is_standalone_auth() {
+                if let Ok(ev) = state.dock.set_standalone_auth_mode(true) {
+                    crate::sync_window_taskbar_visibility(app, true);
+                    let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
                 }
-                MENU_TOGGLE_SIDEBAR => {
-                    if state.dock.is_standalone_auth() {
-                        if let Ok(ev) = state.dock.set_standalone_auth_mode(true) {
-                            crate::sync_window_taskbar_visibility(app, true);
-                            let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
-                        }
-                        return;
-                    }
-                    let current = state.dock.current_mode();
-                    let next = match current {
-                        DockMode::DockedDrawer | DockMode::PinnedSplit => DockMode::DockedStrip,
-                        _ => DockMode::DockedDrawer,
-                    };
-                    if let Ok(ev) = state.dock.set_mode(next) {
-                        let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
-                    }
-                }
-                MENU_SWITCH_PRIMARY | MENU_SWITCH_SECONDARY => {
-                    if let Some(target) = resolve_display_switch_target(event.id().as_ref()) {
-                        let sidecar = state.sidecar.clone();
-                        let app_handle = app.clone();
-                        std::thread::spawn(move || {
-                            let res = sidecar.call_rpc(
-                                "run.switch_display",
-                                serde_json::json!({ "target": target }),
-                            );
-                            match res {
-                                Ok(val) => {
-                                    let ok = val
-                                        .get("ok")
+                return;
+            }
+            let current = state.dock.current_mode();
+            let next = match current {
+                DockMode::DockedDrawer | DockMode::PinnedSplit => DockMode::DockedStrip,
+                _ => DockMode::DockedDrawer,
+            };
+            if let Ok(ev) = state.dock.set_mode(next) {
+                let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
+            }
+        }
+        MENU_SWITCH_PRIMARY | MENU_SWITCH_SECONDARY => {
+            if let Some(target) = resolve_display_switch_target(menu_id) {
+                let sidecar = state.sidecar.clone();
+                let app_handle = app.clone();
+                std::thread::spawn(move || {
+                    let res = sidecar.call_rpc(
+                        "run.switch_display",
+                        serde_json::json!({ "target": target }),
+                    );
+                    match res {
+                        Ok(val) => {
+                            let ok = val
+                                .get("ok")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                            if ok {
+                                let on_sec = target == "secondary"
+                                    || val
+                                        .get("on_secondary_display")
                                         .and_then(|v| v.as_bool())
                                         .unwrap_or(false);
-                                    if ok {
-                                        let on_sec = target == "secondary"
-                                            || val
-                                                .get("on_secondary_display")
-                                                .and_then(|v| v.as_bool())
-                                                .unwrap_or(false);
-                                        let _ = crate::set_hud_bar_visible_inner(&app_handle, on_sec);
-                                        let st = app_handle.state::<AppState>();
-                                        st.dock.signal_reconcile();
-                                        std::thread::sleep(std::time::Duration::from_millis(160));
-                                        st.dock.signal_reconcile();
-                                    } else {
-                                        let code = val
-                                            .get("code")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("tray_switch_display_failed");
-                                        let raw_msg = val
-                                            .get("message")
-                                            .and_then(|v| v.as_str())
-                                            .unwrap_or("");
-                                        let friendly =
-                                            format_tray_switch_failure(target, code, raw_msg);
-                                        let title = if target == "secondary" {
-                                            "切到副屏提示"
-                                        } else {
-                                            "切到主屏提示"
-                                        };
-                                        crate::alerts::spawn_windows_toast(title, &friendly);
-                                        let _ = app_handle.emit(
-                                            crate::TAURI_EVENT_HEALTH_ALERT,
-                                            serde_json::json!({
-                                                "level": "warning",
-                                                "severity": "warning",
-                                                "code": code,
-                                                "title": title,
-                                                "detail": friendly,
-                                                "message": friendly,
-                                                "requires_manual_resume": false
-                                            }),
-                                        );
-                                    }
-                                }
-                                Err(err) => {
-                                    if target == "primary" {
-                                        let st = app_handle.state::<AppState>();
-                                        if st.dock.move_boss_to_primary_fallback().is_ok() {
-                                            return;
-                                        }
-                                    }
-                                    let title = if target == "secondary" {
-                                        "切到副屏提示"
-                                    } else {
-                                        "切到主屏提示"
-                                    };
-                                    let friendly = format_tray_switch_failure(
-                                        target,
-                                        "sidecar_unavailable",
-                                        &format!("切屏请求未送达：{err}"),
-                                    );
-                                    crate::alerts::spawn_windows_toast(title, &friendly);
-                                    let _ = app_handle.emit(
-                                        crate::TAURI_EVENT_HEALTH_ALERT,
-                                        serde_json::json!({
-                                            "level": "warning",
-                                            "severity": "warning",
-                                            "code": "tray_switch_display_failed",
-                                            "title": title,
-                                            "detail": friendly,
-                                            "message": friendly,
-                                            "requires_manual_resume": false
-                                        }),
-                                    );
+                                let _ = crate::set_hud_bar_visible_inner(&app_handle, on_sec);
+                                let st = app_handle.state::<AppState>();
+                                st.dock.signal_reconcile();
+                                std::thread::sleep(std::time::Duration::from_millis(160));
+                                st.dock.signal_reconcile();
+                            } else {
+                                let code = val
+                                    .get("code")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("tray_switch_display_failed");
+                                let raw_msg = val
+                                    .get("message")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let friendly =
+                                    format_tray_switch_failure(target, code, raw_msg);
+                                let title = if target == "secondary" {
+                                    "切到副屏提示"
+                                } else {
+                                    "切到主屏提示"
+                                };
+                                crate::alerts::spawn_windows_toast(title, &friendly);
+                                let _ = app_handle.emit(
+                                    crate::TAURI_EVENT_HEALTH_ALERT,
+                                    serde_json::json!({
+                                        "level": "warning",
+                                        "severity": "warning",
+                                        "code": code,
+                                        "title": title,
+                                        "detail": friendly,
+                                        "message": friendly,
+                                        "requires_manual_resume": false
+                                    }),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if target == "primary" {
+                                let st = app_handle.state::<AppState>();
+                                if st.dock.move_boss_to_primary_fallback().is_ok() {
+                                    return;
                                 }
                             }
-                        });
-                    }
-                }
-                MENU_PAUSE_HOSTING => {
-                    let sidecar = state.sidecar.clone();
-                    let app_handle = app.clone();
-                    std::thread::spawn(move || {
-                        let res = sidecar.call_rpc("run.pause", serde_json::json!({}));
-                        if let Err(err) = res {
+                            let title = if target == "secondary" {
+                                "切到副屏提示"
+                            } else {
+                                "切到主屏提示"
+                            };
+                            let friendly = format_tray_switch_failure(
+                                target,
+                                "sidecar_unavailable",
+                                &format!("切屏请求未送达：{err}"),
+                            );
+                            crate::alerts::spawn_windows_toast(title, &friendly);
                             let _ = app_handle.emit(
                                 crate::TAURI_EVENT_HEALTH_ALERT,
                                 serde_json::json!({
                                     "level": "warning",
-                                    "code": "tray_pause_failed",
-                                    "message": format!("暂停托管请求未送达：{err}")
+                                    "severity": "warning",
+                                    "code": "tray_switch_display_failed",
+                                    "title": title,
+                                    "detail": friendly,
+                                    "message": friendly,
+                                    "requires_manual_resume": false
                                 }),
                             );
                         }
-                    });
-                }
-                MENU_OPEN_CONFIG_DIR => {
-                    let _ = open_desktop_config_directory(Some("02 招呼配置"));
-                }
-                MENU_SAFE_EXIT => {
-                    perform_safe_exit(app);
-                }
-                _ => {}
-            }
-        })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
-            {
-                let app = tray.app_handle();
-                let state = app.state::<AppState>();
-                if state.dock.is_standalone_auth() {
-                    if let Ok(ev) = state.dock.set_standalone_auth_mode(true) {
-                        crate::sync_window_taskbar_visibility(app, true);
-                        let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
                     }
-                    return;
-                }
-                let current = state.dock.current_mode();
-                let next = if current == DockMode::DockedDrawer {
-                    DockMode::DockedStrip
-                } else {
-                    DockMode::DockedDrawer
-                };
-                if let Ok(ev) = state.dock.set_mode(next) {
-                    let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
-                }
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                }
+                });
             }
-        });
-
-    let tray_icon = tauri::include_image!("icons/32x32.png");
-    builder = builder.icon(tray_icon);
-
-    let _tray = builder.build(app)?;
-    Ok(())
+        }
+        MENU_PAUSE_HOSTING => {
+            let sidecar = state.sidecar.clone();
+            let app_handle = app.clone();
+            std::thread::spawn(move || {
+                let res = sidecar.call_rpc("run.pause", serde_json::json!({}));
+                if let Err(err) = res {
+                    let _ = app_handle.emit(
+                        crate::TAURI_EVENT_HEALTH_ALERT,
+                        serde_json::json!({
+                            "level": "warning",
+                            "code": "tray_pause_failed",
+                            "message": format!("暂停托管请求未送达：{err}")
+                        }),
+                    );
+                }
+            });
+        }
+        MENU_OPEN_CONFIG_DIR => {
+            let _ = open_desktop_config_directory(Some("02 招呼配置"));
+        }
+        MENU_SAFE_EXIT => {
+            perform_safe_exit(app);
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_identity_is_stable_per_installation_path() {
+        let installed = tray_guid(r"C:\DesktopApp\desktop.exe");
+        assert_eq!(installed, tray_guid(r"c:\desktopapp\DESKTOP.EXE"));
+        assert_ne!(installed, tray_guid(r"C:\Portable\desktop.exe"));
+    }
 
     #[test]
     fn test_tray_menu_contains_primary_and_secondary_display_switch_items() {

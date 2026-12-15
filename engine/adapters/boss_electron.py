@@ -4961,12 +4961,20 @@ class BossElectronAdapter:
 
         eligible = self.find_main_windows(procs)
         if not eligible:
+            recoverable = self.find_recoverable_boss_windows(procs)
+            if any(w.is_iconic for w in recoverable):
+                window_unavailable_reason = "minimized"
+            elif any(not w.is_visible for w in recoverable):
+                window_unavailable_reason = "hidden"
+            else:
+                window_unavailable_reason = "main_window_missing"
             self.bound_window = None
             self.bound_state = "tray_hidden"
             self.bound_documents = []
             self.bound_layers = DocumentLayers()
             return {
                 "state": "tray_hidden",
+                "window_unavailable_reason": window_unavailable_reason,
                 "main_process_count": len(main_procs),
                 "daemon_process_count": len(daemon_procs),
                 "window": None,
@@ -6479,10 +6487,15 @@ class BossElectronAdapter:
                 "fetched_at": time.strftime("%H:%M:%S"),
             }
         if state_name == "tray_hidden":
+            reason = state_info.get("window_unavailable_reason")
+            message = {
+                "minimized": "BOSS 主窗口已最小化，请点击「唤起 BOSS」还原窗口后重试",
+                "hidden": "BOSS 主窗口已隐藏，请点击「唤起 BOSS」显示窗口后重试",
+            }.get(reason, "检测到 BOSS 进程，但主窗口尚不可用，请点击「唤起 BOSS」后重试")
             return {
                 "ok": False,
                 "code": "boss_tray_hidden",
-                "message": "BOSS 客户端隐藏在系统托盘中，请先点击「唤起 BOSS」显示窗口后重试",
+                "message": message,
                 "action_hint": "wake_boss",
                 "source": "none",
                 "account_label": "",

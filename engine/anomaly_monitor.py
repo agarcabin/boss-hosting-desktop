@@ -119,8 +119,8 @@ LOGIN_EXPIRED_URL_RE = re.compile(
     re.I,
 )
 LOGIN_EXPIRED_TEXT_RE = re.compile(
-    r"扫码登录|登录失效|登录已过期|登录状态已失效|请重新登录|账号已下线|"
-    r"已在其他设备登录|重新扫码登录|会话已失效",
+    r"登录失效|登录已过期|登录状态已失效|请重新登录|账号已下线|"
+    r"已在其他设备登录|会话已失效",
     re.I,
 )
 
@@ -272,6 +272,7 @@ def detect_anomaly_from_snapshot(
     snapshot: BossSignalSnapshot,
     *,
     detected_at: str | None = None,
+    expect_authenticated: bool = True,
 ) -> AnomalyAlert | None:
     """Pure deterministic classifier mapping a read-only snapshot to the highest-priority anomaly."""
     secondary = bool(snapshot.boss_on_secondary_display)
@@ -302,13 +303,6 @@ def detect_anomaly_from_snapshot(
                     matched_signal=m.group(0),
                     detected_at=detected_at,
                 )
-
-    signature = snapshot.boss_app_error or next(
-        (match for popup in snapshot.popup_windows if (match := be.classify_boss_error_window(popup)) is not None),
-        None,
-    )
-    if signature is not None:
-        return _build_boss_app_error_alert(signature, secondary=secondary, detected_at=detected_at)
 
     for url in snapshot.document_urls:
         m = HUMAN_VERIFICATION_URL_RE.search(str(url or ""))
@@ -346,8 +340,15 @@ def detect_anomaly_from_snapshot(
                 detected_at=detected_at,
             )
 
-    # Priority 2: Login expired / bounced back to #/login
-    if snapshot.boss_state == "login_page":
+    signature = snapshot.boss_app_error or next(
+        (match for popup in snapshot.popup_windows if (match := be.classify_boss_error_window(popup)) is not None),
+        None,
+    )
+    if signature is not None:
+        return _build_boss_app_error_alert(signature, secondary=secondary, detected_at=detected_at)
+
+    # Login navigation only implies expiry when a session was expected.
+    if expect_authenticated and snapshot.boss_state == "login_page":
         return build_alert(
             AnomalyCode.LOGIN_EXPIRED,
             "BOSS 客户端已回退至登录页（#/login），请重新扫码登录后再恢复托管。",
@@ -358,7 +359,7 @@ def detect_anomaly_from_snapshot(
         )
     for url in snapshot.document_urls:
         m = LOGIN_EXPIRED_URL_RE.search(str(url or ""))
-        if m:
+        if expect_authenticated and m:
             return build_alert(
                 AnomalyCode.LOGIN_EXPIRED,
                 f"检测到登录路由跳转（{m.group(0)}），登录态已失效，请重新登录。",
@@ -423,11 +424,11 @@ def detect_anomaly_from_snapshot(
             )
 
     # Priority 4: BOSS window closed / hidden / disconnected
-    if snapshot.boss_state in ("not_running", "tray_hidden"):
+    if expect_authenticated and snapshot.boss_state in ("not_running", "tray_hidden"):
         detail = (
             "未检测到 boss-zhipin.exe 进程，BOSS 客户端可能已关闭。"
             if snapshot.boss_state == "not_running"
-            else "BOSS 客户端窗口当前处于隐藏/托盘状态，已暂停托管等待唤起。"
+            else "检测到 BOSS 客户端进程，但当前没有可用的主窗口。请唤起 BOSS 后重试。"
         )
         return build_alert(
             AnomalyCode.WINDOW_LOST,
@@ -784,6 +785,7 @@ class AnomalyMonitor:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_checked_at: str | None = None
+        self._seen_workbench = False
 
     @property
     def active_alert(self) -> AnomalyAlert | None:
@@ -851,9 +853,10 @@ class AnomalyMonitor:
 
         with self._lock:
             existing = self._active_alert
-            if (alert.code == AnomalyCode.RATE_LIMITED and existing is not None and existing.code in (
-                AnomalyCode.HUMAN_VERIFICATION_REQUIRED, AnomalyCode.LOGIN_EXPIRED,
-            )):
+            if existing is not None and (
+                existing.code == AnomalyCode.HUMAN_VERIFICATION_REQUIRED
+                or (alert.code == AnomalyCode.RATE_LIMITED and existing.code == AnomalyCode.LOGIN_EXPIRED)
+            ) and alert.code != existing.code:
                 return InspectionResult(True, existing, deduplicated=True, frozen=frozen)
             if existing is not None and existing.code == alert.code:
                 # Same unresolved anomaly: update secondary-display status silently, do NOT spam alerts
@@ -908,7 +911,16 @@ class AnomalyMonitor:
             check_screenshot=check_screenshot,
             check_selectors=check_selectors,
         )
-        alert = detect_anomaly_from_snapshot(snapshot, detected_at=now_iso)
+        with self._lock:
+            expect_authenticated = self._seen_workbench or active_at_start or preflight
+        alert = detect_anomaly_from_snapshot(
+            snapshot, detected_at=now_iso, expect_authenticated=expect_authenticated,
+        )
+        if snapshot.boss_state == "workbench_ready" and (
+            alert is None or alert.code != AnomalyCode.LOGIN_EXPIRED
+        ):
+            with self._lock:
+                self._seen_workbench = True
         if alert is not None and alert.code == AnomalyCode.RATE_LIMITED:
             with self._rate_lock:
                 if rate_epoch != self._rate_epoch or resolved_run_id != self._resolve_run_id(run_id):
