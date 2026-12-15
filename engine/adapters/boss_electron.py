@@ -7937,6 +7937,7 @@ class BossElectronAdapter:
         locked_conv_id = str(expected_conversation_id or "").strip()
         locked_row_id = str(expected_selected_row_id or "").strip()
         locked_messages = expected_messages
+        last_receipt_dialog: dict[str, Any] | None = None
         native_identity = {
             "expected_native_conv_id": expected_native_conv_id,
             "expected_native_candidate_id": expected_native_candidate_id,
@@ -7944,7 +7945,9 @@ class BossElectronAdapter:
             "expected_native_account_id": expected_native_account_id,
         }
 
-        def verify_dialog(dialog: dict[str, Any], *, receipt: bool = False) -> tuple[bool, str]:
+        def verify_dialog(
+            dialog: dict[str, Any], *, receipt: bool = False, allow_row_refresh: bool = False,
+        ) -> tuple[bool, str]:
             matched, reason = _chat_dialog_matches_expected(
                 dialog, expected_name=locked_name, expected_job=locked_job,
                 expected_conv_id=locked_conv_id, require_native_ids=True, **native_identity,
@@ -7955,7 +7958,7 @@ class BossElectronAdapter:
                 return True, "ok"
             if (locked_row_id or locked_messages is not None) and (
                 not locked_row_id or dialog.get("selected_row_id") != locked_row_id
-            ):
+            ) and not allow_row_refresh:
                 return False, "conversation_id_mismatch"
             if locked_messages is not None:
                 observed_messages = _chat_message_identity(dialog)
@@ -7965,6 +7968,24 @@ class BossElectronAdapter:
                 if observed_messages != locked_messages:
                     return False, "conversation_id_mismatch"
             return True, "ok"
+
+        def can_refresh_selected_row(before: dict[str, Any], after: dict[str, Any]) -> bool:
+            # A derived row key includes the preview and clock. Rebind it only
+            # around a verified receipt, with a stable native account and row candidate.
+            row_id = str(after.get("selected_row_id") or "")
+            candidate_id = native_identity["expected_native_candidate_id"]
+            return bool(
+                locked_row_id.startswith("conv-") and row_id.startswith("conv-")
+                and row_id != locked_row_id
+                and locked_messages is not None
+                and native_identity["expected_native_account_id"] and candidate_id
+                and before.get("selected_row_native_candidate_id") == candidate_id
+                and after.get("selected_row_native_candidate_id") == candidate_id
+                and all(
+                    snapshot.get("chat_diagnostics", {}).get("same_header_identity_count") == 1
+                    for snapshot in (before, after)
+                )
+            )
 
         def _check_cancel() -> dict[str, Any] | None:
             if cancel_check_fn is not None:
@@ -8024,7 +8045,11 @@ class BossElectronAdapter:
             if dialog.get("closed"):
                 return {"ok": False, "reason": "conversation_closed", "sent_texts": sent_texts}
 
-            matched, m_reason = verify_dialog(dialog)
+            late_row_refresh = (
+                last_receipt_dialog is not None
+                and can_refresh_selected_row(last_receipt_dialog, dialog)
+            )
+            matched, m_reason = verify_dialog(dialog, allow_row_refresh=late_row_refresh)
             if not matched:
                 fail_code = (
                     "conversation_changed_before_send"
@@ -8038,6 +8063,10 @@ class BossElectronAdapter:
                     "detail_reason": m_reason,
                     "sent_texts": list(sent_texts),
                 }
+
+            if late_row_refresh:
+                locked_row_id = dialog["selected_row_id"]
+            last_receipt_dialog = None
 
             # Keep the pane and row identities separate through submit and receipt checks.
             if not locked_name:
@@ -8138,6 +8167,7 @@ class BossElectronAdapter:
                         or _normalize_chat_editor_text(str(refreshed.get("draft") or "")) != target_norm):
                     return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": list(sent_texts)}
             live_send_btn = refreshed["send_button"]
+            submitted_messages = _chat_message_identity(refreshed)
             cancelled = _check_cancel()
             if cancelled is not None:
                 return cancelled
@@ -8156,7 +8186,14 @@ class BossElectronAdapter:
                     sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.05, deadline - monotonic_fn())))
                     after = self.read_current_chat_dialog()
                     if after.get("ok"):
-                        matched_after, after_reason = verify_dialog(after, receipt=True)
+                        observed_messages = _chat_message_identity(after)
+                        row_refresh = (
+                            can_refresh_selected_row(refreshed, after)
+                            and observed_messages[:len(submitted_messages)] == submitted_messages
+                        )
+                        matched_after, after_reason = verify_dialog(
+                            after, receipt=True, allow_row_refresh=row_refresh,
+                        )
                         if not matched_after:
                             return {
                                 "ok": False,
@@ -8175,8 +8212,30 @@ class BossElectronAdapter:
                             and _normalize_chat_editor_text(str(m.get("text") or "")) == target_norm
                         )
                         if not draft_after and after_exact_recruiter > before_exact_recruiter:
+                            prior_ids = {message_id for message_id, _, _ in submitted_messages}
+                            has_appended_receipt = (
+                                observed_messages[:len(submitted_messages)] == submitted_messages
+                                and any(
+                                    message_id and message_id not in prior_ids and role == "recruiter"
+                                    and _normalize_chat_editor_text(body) == target_norm
+                                    for message_id, role, body in observed_messages[len(submitted_messages):]
+                                )
+                            )
+                            if row_refresh:
+                                if not has_appended_receipt:
+                                    return {
+                                        "ok": False, "reason": "send_receipt_unconfirmed",
+                                        "pending_verification": True, "submit_unconfirmed": True,
+                                        "sent_texts": list(sent_texts),
+                                    }
+                                locked_row_id = after["selected_row_id"]
+                            elif has_appended_receipt and refreshed.get("selected_row_native_candidate_id") == after.get(
+                                "selected_row_native_candidate_id"
+                            ):
+                                # The list can repaint after the bubble has already been confirmed.
+                                last_receipt_dialog = after
                             if locked_messages is not None:
-                                locked_messages = _chat_message_identity(after)
+                                locked_messages = observed_messages
                             confirmed = True
                             sent_texts.append(text)
                             gate_after_confirm = _check_abort_gates()
@@ -9498,6 +9557,7 @@ def extract_current_chat_dialog(
     account_id_pattern = re.compile(r"(?:^|[?&#;])(?:bossAccountId|recruiterId)=([A-Za-z0-9_-]{4,128})(?=$|[&#;])", re.I)
     candidate_ids: set[str] = set()
     pane_geek_ids: set[str] = set()
+    pane_conversation_ids: set[str] = set()
     class_msg_nodes: list[Any] = []
     right_lists: list[tuple[dict[str, int], Any]] = []
     right_texts: list[tuple[dict[str, int], str]] = []
@@ -9552,6 +9612,16 @@ def extract_current_chat_dialog(
                 send_btn = desc
 
         in_header = has_doc_bounds and has_b and rel_x >= 0.30 and rel_y <= 0.18
+        if in_header and cls_tokens.intersection(
+            ("chat-header", "name-box", "geek-name", "name-text", "position-name", "source-job")
+        ):
+            # Only explicit IDs attached to the right-pane header are evidence
+            # about the open conversation. The transcript may link to other chats.
+            for raw in (aid_scan, _element_value(desc) if ct == CT_HYPERLINK else ""):
+                for match in _CHAT_CONVERSATION_ID_TOKEN_RE.finditer(raw):
+                    token = match.group(1).strip("_-")
+                    if len(token) >= 4:
+                        pane_conversation_ids.add(_chat_native_conversation_id(token))
         if in_header and not header_name and any(t in cls_tokens for t in ("name-box", "geek-name", "name-text")):
             sub_txts = [
                 " ".join(_element_name(s).split()).strip()
@@ -9947,6 +10017,8 @@ def extract_current_chat_dialog(
     row_id = str((selected_conv or {}).get("conversation_id") or "")
     row_base_id = str((selected_conv or {}).get("identity_base_id") or "")
     native_conv_id = str((selected_conv or {}).get("native_conversation_id") or "")
+    if native_conv_id:
+        pane_conversation_ids.add(native_conv_id)
     conv_id = ""
     if candidate_name and job_title:
         if row_id.startswith("boss-conv-"):
@@ -9962,11 +10034,13 @@ def extract_current_chat_dialog(
         "native_candidate_id": native_candidate_id,
         "native_identity_conflict": (
             len(account_ids) > 1 or len(candidate_ids) > 1 or len(pane_geek_ids) > 1
+            or len(pane_conversation_ids) > 1
             or bool((selected_conv or {}).get("native_identity_conflict"))
         ),
         "native_geek_id": next(iter(pane_geek_ids)) if len(pane_geek_ids) == 1 else "",
         "archive_messages": archive_messages,
         "selected_row_id": row_id,
+        "selected_row_native_candidate_id": selected_candidate_id,
         "chat_diagnostics": diagnostics,
         "candidate_name": candidate_name,
         "source_candidate_name": source_candidate_name,
