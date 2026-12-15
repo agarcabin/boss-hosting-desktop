@@ -96,6 +96,16 @@ class ChatFixture:
             child = Node(role, name=name_box.CurrentName, bounds=be._element_bounds(name_box), children=[child])
         name_box._children[:] = [child]
 
+    def related_contacts(self):
+        area = be._element_bounds(self.header._children[0])
+        bounds = dict(x=area["x"] + 60, y=area["y"], width=65, height=area["height"])
+        return Node(be.CT_LIST, name="相关联系人", bounds=bounds, children=[
+            Node(be.CT_LIST_ITEM, name="合成甲", bounds=bounds, children=[
+                Node(be.CT_TEXT, name="合成甲", bounds=bounds,
+                     automation_id="conversationId=thread-related;geekId=geek-related"),
+            ]),
+        ])
+
     def write(self, editor, text):
         self.writes.append(text)
         self.draft = text
@@ -181,6 +191,140 @@ class PanelIdentityTests(unittest.TestCase):
                     self.assertEqual(messages, expected_messages)
                     self.assertEqual(metadata, [] if case == "before_generation" else [key])
                     self.assertEqual(name or "", "" if case == "before_generation" else "合成甲")
+
+    def test_related_contacts_do_not_override_or_supply_current_identity(self):
+        for placement in ("header", "name"):
+            for case in ("same", "no_ids", "conflict", "switch"):
+                with self.subTest(placement=placement, case=case):
+                    has_ids = case != "no_ids"
+                    fixture = ChatFixture(
+                        row_id="conversationId=thread-original;geekId=geek-original" if has_ids else "",
+                        pane_id="thread-original" if has_ids else "",
+                    )
+                    fixture.wrap_name_text((be.CT_BUTTON, 59999, be.CT_PANE))
+                    field = fixture.header._children[0]
+                    fixture.pane_identity_node._bounds = dict(x=524, y=43, width=44, height=24)
+                    parent = field if placement == "name" else fixture.header
+                    parent._children.insert(0, fixture.related_contacts())
+                    if case == "conflict":
+                        fixture.replace_pane()
+                    dialog = fixture.read()
+                    pane_token = "thread-replacement" if case == "conflict" else "thread-original"
+                    self.assertEqual(dialog["pane_native_conversation_id"],
+                                     be._chat_native_conversation_id(pane_token) if has_ids else "")
+                    self.assertEqual(dialog["native_identity_conflict"], case == "conflict")
+                    self.assertEqual(dialog["native_candidate_id"], "geek-original" if has_ids else "")
+                    self.assertEqual(dialog["native_geek_id"], "geek-original" if has_ids else "")
+
+                    def generate(_):
+                        self.assertNotEqual(case, "conflict")
+                        if case == "switch":
+                            fixture.replace_pane()
+                        return {"action": "reply", "text": "Fixture reply"}
+
+                    result, messages, metadata, name, key = self.force_reply(fixture, generate)
+                    send = case in ("same", "no_ids")
+                    self.assertEqual(result["action"], "replied" if send else "manual")
+                    self.assertEqual(fixture.writes, ["Fixture reply"] if send else [])
+                    self.assertEqual(fixture.submits, fixture.writes)
+                    expected = [(key, "Fixture A question?")] if case in ("same", "switch") else []
+                    if case == "same":
+                        expected.append((key, "Fixture reply"))
+                    self.assertEqual(messages, expected)
+                    self.assertEqual(metadata, [key] if expected else [])
+                    self.assertEqual(name or "", "合成甲" if expected else "")
+
+    def test_collection_roles_are_excluded_even_when_marked_as_title_fields(self):
+        # Native UIA roles and Chromium providers exposing the equivalent ARIA role.
+        for role, aria in (
+            (be.CT_LIST, ""), (be.CT_LIST_ITEM, ""), (50003, ""), (50009, ""),  # combo box, menu
+            (50011, ""), (50023, ""), (50024, ""),  # menu item, tree, tree item
+            (50028, ""), (50029, ""), (50036, ""), (be.CT_TAB_ITEM, ""),  # data grid, data item, table
+            (be.CT_PANE, "listbox"), (be.CT_GROUP, "option"), (59999, "grid"),
+        ):
+            for placement in ("header", "name"):
+                with self.subTest(role=role, aria=aria, placement=placement):
+                    fixture = ChatFixture()
+                    fixture.wrap_name_text((be.CT_PANE, be.CT_BUTTON))
+                    field = fixture.header._children[0]
+                    container = fixture.related_contacts()
+                    container.CurrentControlType = role
+                    container.CurrentAriaRole = aria
+                    container.CurrentClassName = "name-box"
+                    container.CurrentAutomationId = "conversationId=thread-related"
+                    # The collection and its different visible name must not win title selection.
+                    container._children[0]._children[0].CurrentName = "合成乙"
+                    parent = fixture.header if placement == "header" else field
+                    parent._children.insert(0, container)
+                    dialog = fixture.read()
+                    self.assertTrue(dialog["ok"], dialog.get("reason"))
+                    self.assertEqual(dialog["candidate_name"], "合成甲")
+                    self.assertFalse(dialog["native_identity_conflict"])
+                    self.assertEqual(dialog["native_candidate_id"], "")
+                    self.assertEqual(dialog["pane_native_conversation_id"],
+                                     be._chat_native_conversation_id("thread-original"))
+
+    def test_explicit_contact_list_class_on_generic_layout(self):
+        fixture = ChatFixture(row_id="", pane_id="")
+        fixture.wrap_name_text((be.CT_BUTTON, be.CT_PANE))
+        field = fixture.header._children[0]
+        contacts = fixture.related_contacts()
+        contacts.CurrentControlType = be.CT_GROUP
+        contacts.CurrentClassName = "related-contact-list"
+        contacts._children[0].CurrentControlType = be.CT_PANE
+        field._children.append(contacts)
+        dialog = fixture.read()
+        self.assertEqual(dialog["pane_native_conversation_id"], "")
+        self.assertEqual(dialog["native_candidate_id"], "")
+        self.assertEqual(dialog["candidate_name"], "合成甲")
+
+    def test_contacts_in_title_cannot_replace_the_fallback_transcript(self):
+        for layout in ("contacts_only", "positioned_transcript", "positioned_messages"):
+            with self.subTest(layout=layout):
+                fixture = ChatFixture()
+                contacts = fixture.related_contacts()
+                contacts._children.append(fixture.related_contacts()._children[0])
+                for n, item in enumerate(contacts._children, 1):
+                    item.CurrentAutomationId = f"messageId=related-{n:03};msgSeq={n}"
+                fixture.header._children[0]._children.append(contacts)
+                fixture.editor._bounds = dict(x=480, y=620, width=450, height=48)
+                actual = fixture.bubbles[0]
+                actual.CurrentClassName = ""
+                fixture.bubbles.clear()
+                if layout != "contacts_only":
+                    bounds = be._element_bounds(actual) if layout == "positioned_transcript" else None
+                    fixture.bubbles.append(Node(be.CT_LIST, bounds=bounds, children=[actual]))
+                dialog = fixture.read()
+                expected = [] if layout == "contacts_only" else ["Fixture A question?"]
+                self.assertEqual([msg["text"] for msg in dialog["messages"]], expected)
+                _, messages, _, _, key = self.force_reply(fixture, lambda _: {"action": "manual"})
+                self.assertEqual(messages, [(key, text) for text in expected])
+                self.assertEqual((fixture.writes, fixture.submits), ([], []))
+
+    def test_selected_row_cannot_borrow_ids_from_nested_contacts(self):
+        fixture = ChatFixture(row_id="", pane_id="")
+        fixture.row._children.append(fixture.related_contacts())
+        dialog = fixture.read()
+        self.assertTrue(dialog["selected_row_id"])
+        for key in ("native_conversation_id", "native_candidate_id", "native_geek_id"):
+            self.assertEqual(dialog[key], "", key)
+
+    def test_selected_item_in_related_contacts_is_not_a_conversation_row(self):
+        for location in ("header", "name", "row"):
+            with self.subTest(location=location):
+                fixture = ChatFixture()
+                fixture.wrap_name_text((be.CT_BUTTON, be.CT_PANE))
+                contacts = fixture.related_contacts()
+                related = row_item("conversationId=thread-related")
+                related.CurrentClassName = "geek-item-wrap selected"
+                related._children[1].CurrentName = "合成甲"
+                related._bounds = be._element_bounds(contacts)
+                contacts._children[:] = [related]
+                parent = {"header": fixture.header, "name": fixture.header._children[0], "row": fixture.row}[location]
+                parent._children.append(contacts)
+                dialog = fixture.read()
+                self.assertEqual(dialog["native_conversation_id"], be._chat_native_conversation_id("thread-original"))
+                self.assertFalse(dialog["native_identity_conflict"])
 
     def test_only_visible_name_evidence_and_header_ancestors_contribute_ids(self):
         fixture = ChatFixture(row_id="")
