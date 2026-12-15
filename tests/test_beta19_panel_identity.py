@@ -598,6 +598,88 @@ class PanelIdentityTests(unittest.TestCase):
                     fixture.bubbles[:] = [Node(be.CT_LIST, class_name="chat-message-list", children=[row])]
                     self.assert_transcript(fixture, [body])
 
+    def test_single_history_wrapper_chain_preserves_messages_and_archive_order(self):
+        current = "conversationId=thread-original;geekId=geek-original"
+        foreign = "conversationId=thread-other;geekId=geek-other"
+        bodies = ["First synthetic A message", "Second synthetic A message"]
+        wrappers = (
+            (), ((be.CT_GROUP, "消息记录"),), ((be.CT_GROUP, ""),),
+            ((be.CT_LIST, "版面"), (be.CT_PANE, "内容"), (be.CT_GROUP, "消息记录")),
+            ((be.CT_PANE, "区域"), (be.CT_LIST, "Message history")) * 4,
+        )
+        for layers in wrappers:
+            for dates in (False, True):
+                for coexist in (False, True):
+                    with self.subTest(layers=layers, dates=dates, coexist=coexist):
+                        fixture = ChatFixture(row_id=current)
+                        rows = []
+                        for i, body in enumerate(bodies, 1):
+                            row = _bubble(f"fixture-A-{i}", i, "item-friend", body, y=180 + i * 80)
+                            row.CurrentAutomationId += ";" + current
+                            if dates:
+                                row = Node(be.CT_LIST, name=("昨天", "今天")[i-1], children=[row])
+                            rows.append(row)
+                        history = Node(be.CT_LIST, class_name="chat-message-list",
+                                       automation_id=current, children=rows)
+                        for level, (kind, label) in enumerate(layers):
+                            # The structural path also survives a neutral intermediate wrapper.
+                            history = Node(kind, name=label, automation_id="" if level % 2 else current,
+                                           children=[history])
+                        fixture.bubbles[:] = [history]
+                        if coexist:
+                            box = dict(x=775, y=240, width=200, height=70)
+                            link = Node(be.CT_HYPERLINK, name="合成乙", automation_id=foreign, bounds=box)
+                            preview = Node(be.CT_LIST_ITEM, automation_id="messageId=fixture-A-1", bounds=box,
+                                           children=[link, Node(be.CT_TEXT, name="Synthetic B preview", bounds=box)])
+                            fixture.bubbles.insert(0, Node(be.CT_LIST, bounds=box, children=[preview]))
+                            fixture.bubbles.append(Node(be.CT_LIST, name="消息记录", automation_id=foreign,
+                                                        children=[_bubble("fixture-A-2", 2, "item-friend",
+                                                                          "Synthetic B history", y=320)]))
+                        self.assert_transcript(fixture, bodies)
+
+    def test_nested_history_respects_owner_conflicts_and_record_boundaries(self):
+        current = "conversationId=thread-original;geekId=geek-original"
+        for boundary in ("other_thread", "other_candidate", "quote", "contact", "message", "peer_histories"):
+            with self.subTest(boundary=boundary):
+                fixture = ChatFixture(row_id=current)
+                body = _bubble("fixture-private", 1, "item-friend", "Unrelated synthetic text", y=240)
+                inner = Node(be.CT_LIST, class_name="chat-message-list", automation_id=current, children=[body])
+                middle = Node(be.CT_GROUP, name="布局", children=[inner])
+                outer = Node(be.CT_GROUP, name="消息记录", automation_id=current, children=[middle])
+                expected = []
+                if boundary == "other_thread":
+                    middle.CurrentAutomationId = "conversationId=thread-other"
+                elif boundary == "other_candidate":
+                    middle.CurrentAutomationId = "geekId=geek-other"
+                elif boundary == "quote":
+                    middle.CurrentClassName = "quoted-message"
+                elif boundary == "contact":
+                    middle.CurrentName = "相关联系人"
+                elif boundary == "message":
+                    middle = _bubble("fixture-real", 1, "item-friend", "Current synthetic message", y=220)
+                    middle._children.append(inner)
+                    outer._children[:] = [middle]
+                    expected = ["Current synthetic message"]
+                else:
+                    sibling = Node(be.CT_LIST, name="消息记录", automation_id=current, children=[
+                        _bubble("fixture-peer", 2, "item-friend", "Independent synthetic text", y=300)])
+                    outer._children.append(Node(be.CT_PANE, children=[sibling]))
+                fixture.bubbles[:] = [outer]
+                self.assert_transcript(fixture, expected)
+
+    def test_nested_history_cannot_override_a_conflicting_header(self):
+        current = "conversationId=thread-original;geekId=geek-original"
+        fixture = ChatFixture(row_id=current, pane_id="thread-other")
+        history = Node(be.CT_LIST, class_name="chat-message-list", automation_id=current, children=fixture.bubbles[:])
+        fixture.bubbles[:] = [Node(be.CT_GROUP, name="消息记录", automation_id=current, children=[history])]
+        self.assertTrue(fixture.read()["native_identity_conflict"])
+        calls = []
+        result, archived, metadata, name, _ = self.force_reply(
+            fixture, lambda request: calls.append(request) or {"action": "manual"})
+        self.assertEqual(result["action"], "manual")
+        self.assertEqual((calls, archived, metadata, name or "", fixture.writes, fixture.submits),
+                         ([], [], [], "", [], []))
+
     def test_independent_histories_never_merge_even_with_same_name_and_date(self):
         for other_owner in ("thread-original", "thread-other", ""):
             for first in (True, False):

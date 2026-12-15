@@ -9626,6 +9626,7 @@ class _TranscriptBranch:
     row_parent: bool = False
     in_date: bool = False
     in_record: bool = False
+    single_history_chain: bool = False
 
 
 class _ChatTranscriptScope:
@@ -9665,10 +9666,30 @@ class _ChatTranscriptScope:
         bubble = bool(classes & _CHAT_BUBBLE_CLASSES)
         if _auxiliary_chat_collection(node, ct, classes) or self.foreign_owner(node) or _chat_record_boundary(node):
             return None
-        bound = parent.bound or bool(_CHAT_CONVERSATION_ID_TOKEN_RE.search(_CHAT_MESSAGE_ID_RE.sub("", aid)))
+        thread_marker = bool(_CHAT_CONVERSATION_ID_TOKEN_RE.search(_CHAT_MESSAGE_ID_RE.sub("", aid)))
+        bound = parent.bound or thread_marker
         declared = layout and _declared_chat_history(node)
         structured = bool(owner and owner.owns_sections)
         label = _element_name(node).strip()
+        # A collection and its sole layout child can expose the same history twice
+        # (e.g. an accessible region around a message list). Follow that chain as
+        # one source. A fork, date partition or message ends this permission.
+        if (parent.single_history_chain and only_layout and layout and not (native_row or bubble)
+                and not _is_chat_time_text(label)):
+            visible = [child for child in children if not _element_is_offscreen(child)]
+            layout_children = bool(visible) and all(
+                _element_control_type(child) in (*_CHAT_LAYOUT_TYPES, CT_LIST_ITEM) for child in visible)
+            wraps_layout = len(visible) == 1 and _element_control_type(visible[0]) in _CHAT_LAYOUT_TYPES
+            if wraps_layout:
+                child_aid = _element_automation_id(visible[0])
+                wraps_layout = not (_CHAT_MESSAGE_ID_RE.search(child_aid) or _CHAT_MESSAGE_SEQ_RE.search(child_aid)
+                                    or _CHAT_BUBBLE_CLASSES.intersection(_element_class_name(visible[0]).split()))
+            if declared or (thread_marker and (ct == CT_LIST or layout_children)) or wraps_layout:
+                owner.bound_to_thread |= bound
+                owner.owns_sections |= declared or bound
+                if declared:
+                    owner.node = node
+                return _TranscriptBranch(owner, bound, row_parent=True, single_history_chain=True)
         section = False
         wrapper = False
         if structured and (layout or ct == CT_LIST_ITEM) and not (parent.in_record or bubble or native_row):
@@ -9695,7 +9716,7 @@ class _ChatTranscriptScope:
         elif ct == CT_LIST or declared or (not owner and nested_dates and not parent.in_record):
             owner = _ChatMessageList(node, bound, declared or bound)
             self.lists.append(owner)
-            return _TranscriptBranch(owner, bound, row_parent=True)
+            return _TranscriptBranch(owner, bound, row_parent=True, single_history_chain=True)
         if not section and self.excludes_row(node, ct, classes, parent.row_parent, structured):
             return None
         if structured and (section or wrapper):
@@ -9833,6 +9854,8 @@ def _chat_scoped_descendants(
         if in_scope or (transcript and not in_title):
             # A date section may wrap its records in one anonymous list after its heading.
             only_child = len(children) == 1
+            if branch and branch.single_history_chain and len(children) > 1:
+                only_child = sum(not _element_is_offscreen(child) for child in children) == 1
             if branch and branch.in_date and not only_child:
                 only_child = sum(1 for child in children if not _element_is_offscreen(child)
                                  and not (_element_control_type(child) == CT_TEXT
