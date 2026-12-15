@@ -650,7 +650,7 @@ class _FakeChatAndGreetingBoss:
                 greeted=(self._greet_btn.CurrentName != "打招呼"),
                 is_offscreen=False,
                 bounds={"x": 200, "y": 180, "width": 900, "height": 140},
-                texts=["赵女士", "3年电子装配质检经验"],
+                texts=["赵女士", "3年电子装配质检经验", "合成装配工厂"],
                 open_target="open_0",
             )
         ]
@@ -668,6 +668,8 @@ class _FakeChatAndGreetingBoss:
                 close_button="close_btn",
                 candidate_name="赵女士",
                 header_texts=["赵女士", "装配工"],
+                body_anchors=["合成装配工厂"],
+                resume_anchor_id="fixture:card",
             )
             return {"ok": True}
         if target == "close_btn":
@@ -691,6 +693,8 @@ class _FakeChatAndGreetingBoss:
                 next_button=None,
                 candidate_name="孙先生",
                 header_texts=["孙先生", "质检员"],
+                body_anchors=["合成质检工厂"],
+                resume_anchor_id="fixture:next",
             )
             return {"ok": True}
         return {"ok": True}
@@ -990,7 +994,9 @@ class TestBeta5AutoReplyClosedLoopAndForceControls(unittest.TestCase):
                 boss_adapter=boss,
                 anomaly_monitor=monitor,
                 config_provider=provider,
-                ocr_fn=lambda _bgra, _w, _h: {"ok": True, "text": "赵女士 3年电子装配与质检经验"},
+                ocr_fn=lambda _bgra, _w, _h: {
+                    "ok": True, "text": "赵女士\n个人优势\n3年电子装配与质检经验\n工作经历\n公司: 合成装配工厂\n牛人分析器",
+                },
                 auto_reply_handler=lambda trig: reply_ctrl.process_unread_round(trigger=trig),
                 sleep_fn=lambda _s: None,
             )
@@ -1087,6 +1093,8 @@ class TestBeta5AutoReplyClosedLoopAndForceControls(unittest.TestCase):
                 next_button="next_btn",
                 candidate_name="当前周先生",
                 header_texts=["当前周先生", "装配工"],
+                body_anchors=["合成当前工厂"],
+                resume_anchor_id="fixture:current",
             )
             boss._greet_btn = first_btn
 
@@ -1104,7 +1112,10 @@ class TestBeta5AutoReplyClosedLoopAndForceControls(unittest.TestCase):
                     boss_adapter=boss,
                     anomaly_monitor=server.anomaly_monitor,
                     config_provider=provider,
-                    ocr_fn=lambda _bgra, _w, _h: {"ok": True, "text": "3年装配与质检经验"},
+                    ocr_fn=lambda _bgra, _w, _h: {
+                        "ok": True,
+                        "text": f"{boss.open_overlay.candidate_name}\n个人优势\n3年装配与质检经验\n工作经历\n公司: {boss.open_overlay.body_anchors[0]}\n牛人分析器",
+                    },
                     on_progress=lambda payload: server._on_loop_progress(run_id, payload),
                     on_health_alert=lambda alert: server._on_loop_health_alert(run_id, alert),
                     on_log=lambda entry: server._on_loop_log(run_id, entry),
