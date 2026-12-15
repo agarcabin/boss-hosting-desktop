@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "../../../dist/windows-stage/engine/": "engine/",
+      "../../../dist/windows-stage/runtime/python/": "runtime/python/"
+    }
+  }
+}
