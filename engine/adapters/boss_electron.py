@@ -9597,9 +9597,35 @@ def _auxiliary_chat_collection(node: Any, ct: int | None = None, classes: set[st
 class _ChatMessageList:
     node: Any
     bound_to_thread: bool = False
+    owns_sections: bool = False
     rows: list[Any] = field(default_factory=list)
     bubbles: list[Any] = field(default_factory=list)
     timestamps: list[tuple[dict[str, int], str, Any]] = field(default_factory=list)
+
+
+def _declared_chat_history(node: Any) -> bool:
+    return ("chat-message-list" in _element_class_name(node).split()
+            or _element_name(node).strip().casefold() in {"message history", "消息记录", "聊天记录"}
+            or _element_prop(node, "CurrentAriaRole", "") == "log")
+
+
+_CHAT_LAYOUT_TYPES = (CT_LIST, CT_GROUP, CT_PANE)
+_CHAT_REFERENCE_CLASS_RE = re.compile(r"(?:^|[-_])(?:quote|quoted|blockquote|reference)(?:$|[-_])")
+
+
+def _chat_record_boundary(node: Any) -> bool:
+    classes = _element_class_name(node).split()
+    return (any(_CHAT_REFERENCE_CLASS_RE.search(cls) for cls in classes)
+            or _element_prop(node, "CurrentAriaRole", "") == "blockquote")
+
+
+@dataclass(frozen=True)
+class _TranscriptBranch:
+    owner: _ChatMessageList | None = None
+    bound: bool = False
+    row_parent: bool = False
+    in_date: bool = False
+    in_record: bool = False
 
 
 class _ChatTranscriptScope:
@@ -9612,6 +9638,7 @@ class _ChatTranscriptScope:
         self.candidate_id = candidate_id
         self.lists: list[_ChatMessageList] = []
         self.bubbles: list[Any] = []
+        self.order: dict[int, tuple[int, ...]] = {}
 
     def foreign_owner(self, node: Any) -> bool:
         sources = [_element_automation_id(node)]
@@ -9629,52 +9656,113 @@ class _ChatTranscriptScope:
                     return True
         return False
 
-    def collect(self, node: Any, ct: int, classes: set[str], owner: _ChatMessageList | None,
-                list_child: bool, bound_to_thread: bool) -> _ChatMessageList | None:
-        if ct == CT_LIST:
-            owner = _ChatMessageList(node, bound_to_thread)
+    def visit(self, node: Any, ct: int, classes: set[str], parent: _TranscriptBranch,
+              children: list[Any], path: tuple[int, ...], only_layout: bool) -> _TranscriptBranch | None:
+        owner = parent.owner
+        layout = ct in _CHAT_LAYOUT_TYPES
+        aid = _element_automation_id(node)
+        native_row = bool(_CHAT_MESSAGE_ID_RE.search(aid) or _CHAT_MESSAGE_SEQ_RE.search(aid))
+        bubble = bool(classes & _CHAT_BUBBLE_CLASSES)
+        if _auxiliary_chat_collection(node, ct, classes) or self.foreign_owner(node) or _chat_record_boundary(node):
+            return None
+        bound = parent.bound or bool(_CHAT_CONVERSATION_ID_TOKEN_RE.search(_CHAT_MESSAGE_ID_RE.sub("", aid)))
+        declared = layout and _declared_chat_history(node)
+        structured = bool(owner and owner.owns_sections)
+        label = _element_name(node).strip()
+        section = False
+        wrapper = False
+        if structured and (layout or ct == CT_LIST_ITEM) and not (parent.in_record or bubble or native_row):
+            # A date belongs to its history only along a layout path. Separators inside
+            # messages, references and nested independent collections cannot establish it.
+            section = layout and _is_chat_time_text(label)
+            if not label and children:
+                visible = [child for child in children if not _element_is_offscreen(child)]
+                records = [child for child in visible if not (_element_control_type(child) == CT_TEXT
+                           and _is_chat_time_text(_element_name(child)))]
+                wrapper = bool(records) and all(_element_control_type(child) in (*_CHAT_LAYOUT_TYPES, CT_LIST_ITEM)
+                                                for child in records)
+                section = wrapper and len(records) != len(visible)
+        nested_dates = (layout and (bound or structured) and children and not (native_row or bubble) and (not owner or only_layout)
+                        and all(_element_control_type(child) in _CHAT_LAYOUT_TYPES
+                                and _is_chat_time_text(_element_name(child)) for child in children))
+        if parent.in_record and (ct == CT_LIST or declared):
+            return None
+        if structured and declared:
+            return None
+        if structured and ct == CT_LIST:
+            if not (section or (only_layout and wrapper and (parent.in_date or nested_dates))):
+                return None
+        elif ct == CT_LIST or declared or (not owner and nested_dates and not parent.in_record):
+            owner = _ChatMessageList(node, bound, declared or bound)
             self.lists.append(owner)
-        else:
-            if list_child and owner and ct in (CT_LIST_ITEM, CT_GROUP, CT_TEXT):
-                owner.rows.append(node)
-                owner.bound_to_thread |= bound_to_thread
-            if classes & _CHAT_BUBBLE_CLASSES:
-                (owner.bubbles if owner else self.bubbles).append(node)
-        return owner
+            return _TranscriptBranch(owner, bound, row_parent=True)
+        if not section and self.excludes_row(node, ct, classes, parent.row_parent, structured):
+            return None
+        if structured and (section or wrapper):
+            return _TranscriptBranch(owner, bound, row_parent=True, in_date=section or parent.in_date)
 
-    def excludes(self, node: Any, *, list_child: bool = False) -> bool:
-        ct = _element_control_type(node)
-        classes = set(_element_class_name(node).split())
-        if _auxiliary_chat_collection(node, ct, classes) or self.foreign_owner(node):
-            return True
+        self.order[id(node)] = path
+        row = bool(owner and parent.row_parent and ct in (CT_LIST_ITEM, CT_GROUP, CT_TEXT))
+        if row:
+            owner.rows.append(node)
+            owner.bound_to_thread |= bound
+        if bubble and not (structured and parent.in_record):
+            (owner.bubbles if owner else self.bubbles).append(node)
+        return _TranscriptBranch(owner, bound, in_record=parent.in_record or bubble or (row and (structured or native_row)))
+
+    def excludes_row(self, node: Any, ct: int, classes: set[str], list_child: bool, history: bool) -> bool:
         if not (ct == CT_LIST_ITEM or classes & _CHAT_BUBBLE_CLASSES or (list_child and ct == CT_GROUP)):
             return False
-        named_row = bool(self.name and _element_name(node).strip() == self.name)
-        # A preview can split its message ID, record identity and text across siblings.
-        # Links and nested records have their own targets, independent of the enclosing row.
-        def separate(child: Any) -> bool:
-            kind = _element_control_type(child)
-            separate_action = kind in (CT_HYPERLINK, CT_BUTTON) and not (
-                named_row and _element_name(child).strip() == self.name
-            )
-            return (kind in (CT_LIST, CT_LIST_ITEM) or separate_action
-                    or bool(set(_element_class_name(child).split()) & _CHAT_BUBBLE_CLASSES)
-                    or _element_is_offscreen(child)
-                    or _auxiliary_chat_collection(child))
+        name = _element_name(node).strip()
+        named_row = bool(self.name and name == self.name)
+        aid = _CHAT_MESSAGE_ID_RE.sub("", _element_automation_id(node))
+        identified = bool(_CHAT_CONVERSATION_ID_TOKEN_RE.search(aid) or _CHAT_CANDIDATE_ID_TOKEN_RE.search(aid))
+        contact_layout = (named_row or not (classes & _CHAT_BUBBLE_CLASSES)
+                          or (not history and (list_child or ct == CT_LIST_ITEM)))
+        labels: set[str] = set()
+        foreign_name = False
 
-        labels = set()
+        def separate(child: Any) -> bool:
+            nonlocal foreign_name
+            kind = _element_control_type(child)
+            child_classes = set(_element_class_name(child).split())
+            if (kind in (CT_LIST, CT_LIST_ITEM) or child_classes & _CHAT_BUBBLE_CLASSES
+                    or _element_is_offscreen(child) or _auxiliary_chat_collection(child)
+                    or _chat_record_boundary(child)
+                    or child_classes & {"message-content", "bubble-content", "rich-text"}):
+                return True
+            if kind not in (CT_HYPERLINK, CT_BUTTON):
+                # Native rows nested inside a layout group own their own fields.
+                child_aid = _element_automation_id(child)
+                return kind in _CHAT_LAYOUT_TYPES and bool(
+                    _CHAT_MESSAGE_ID_RE.search(child_aid) or _CHAT_MESSAGE_SEQ_RE.search(child_aid))
+            # The name action and preview text can be in either order, under
+            # different layout wrappers. Links in a message body or quote belong
+            # to that content, and an identified message already has its own owner.
+            if contact_layout and not identified:
+                label = _element_name(child).strip()
+                foreign_name |= self.foreign_owner(child)
+                if named_row and label == name:
+                    labels.add(label)
+            return True
+
         for child in iter_raw_descendants(node, walker=self.walker, max_nodes=60, skip_subtree=separate):
             if self.foreign_owner(child):
                 return True
-            if named_row and _element_control_type(child) in (CT_TEXT, CT_HYPERLINK, CT_BUTTON):
+            if _element_control_type(child) == CT_TEXT:
                 label = _element_name(child).strip()
                 if label and label not in _CHAT_DELIVERY_META and not _is_chat_time_text(label):
                     labels.add(label)
-        return named_row and self.name in labels and len(labels) > 1
+        return foreign_name or (not identified and named_row and name in labels and len(labels) > 1)
 
     def message_descendants(self, row: Any) -> Iterator[Any]:
         def skip(parent: Any, node: Any) -> bool:
-            return _element_is_offscreen(node) or self.excludes(node, list_child=_element_control_type(parent) == CT_LIST)
+            ct = _element_control_type(node)
+            return (ct in (CT_LIST, CT_LIST_ITEM) or _element_is_offscreen(node)
+                    or (ct in _CHAT_LAYOUT_TYPES and _declared_chat_history(node))
+                    or _auxiliary_chat_collection(node) or self.foreign_owner(node)
+                    or self.excludes_row(node, ct, set(_element_class_name(node).split()),
+                                         _element_control_type(parent) == CT_LIST, True))
 
         return _walk_raw_descendants(row, self.walker, 60, skip)
 
@@ -9695,6 +9783,8 @@ def _wraps_chat_list(children: list[Any], walker: Any) -> bool:
 def _unrelated_chat_identity_subtree(node: Any, ct: int, classes: set[str]) -> bool:
     if ct in _CHAT_COLLECTION_TYPES or ct in (CT_DOCUMENT, CT_EDIT, CT_WINDOW):
         return True
+    if ct in _CHAT_LAYOUT_TYPES and _declared_chat_history(node):
+        return True
     if classes & _CHAT_UNRELATED_CLASSES or any(
         _CHAT_NON_TITLE_CLASS_RE.search(cls) for cls in classes
     ):
@@ -9709,11 +9799,13 @@ def _chat_scoped_descendants(
 ) -> Iterator[tuple[Any, int, set[str], bool, bool, _ChatMessageList | None]]:
     """Keep ancestry for identity reads while the dialog reader also visits message and editor nodes."""
     doc = _element_bounds(root) if transcript else {}
-    pending = deque((node, True, False, bool(transcript), None, False, False) for node in iter_raw_children(root, walker))
+    initial = _TranscriptBranch() if transcript else None
+    pending = deque((node, True, False, initial, (i,), False)
+                    for i, node in enumerate(iter_raw_children(root, walker)))
     for _ in range(limit):
         if not pending:
             break
-        node, in_scope, in_title, in_transcript, owner, list_child, bound_to_thread = pending.popleft()
+        node, in_scope, in_title, branch, path, only_layout = pending.popleft()
         visible = not _element_is_offscreen(node)
         ct = _element_control_type(node)
         classes = set(_element_class_name(node).split())
@@ -9722,28 +9814,33 @@ def _chat_scoped_descendants(
         # exposes a native message ID or uses the same CSS as a chat bubble.
         if classes & _CHAT_CONTACT_COLLECTION_CLASSES:
             continue
-        if in_transcript and ct in (CT_LIST, CT_LIST_ITEM) and doc["width"] > 0:
+        if branch and ct in (CT_LIST, CT_LIST_ITEM) and doc["width"] > 0:
             box = _element_bounds(node)
             if box["width"] > 0 and box["x"] + box["width"] / 2 < doc["x"] + doc["width"] * 0.30:
-                in_transcript = False
-        if in_transcript and transcript:
-            in_transcript = visible and not in_title and not transcript.excludes(node, list_child=list_child)
-            if in_transcript:
-                # The scope has already rejected foreign IDs. A matching panel may own an unnamed list.
-                aid = _CHAT_MESSAGE_ID_RE.sub("", _element_automation_id(node))
-                bound_to_thread = bound_to_thread or bool(_CHAT_CONVERSATION_ID_TOKEN_RE.search(aid))
-                owner = transcript.collect(node, ct, classes, owner, list_child, bound_to_thread)
+                branch = None
         in_scope = in_scope and visible and not _unrelated_chat_identity_subtree(node, ct, classes)
         children = iter_raw_children(node, walker) if in_scope or (transcript and not in_title) else []
+        if branch and transcript:
+            branch = transcript.visit(node, ct, classes, branch, children, path, only_layout) if visible and not in_title else None
+            if branch and branch.owner and branch.owner.owns_sections:
+                # Date partitions expose participant IDs just like message rows.
+                # A history rendered as a Group or Pane cannot supply title identity.
+                in_scope = False
         if (transcript and in_scope and not in_title and ct in (CT_PANE, CT_GROUP)
                 and _CHAT_CANDIDATE_ID_TOKEN_RE.search(_element_automation_id(node))):
             in_scope = not _wraps_chat_list(children, walker)
         # Collections embedded in a title cannot provide transcript rows or composer controls either.
         if in_scope or (transcript and not in_title):
-            pending.extend((child, in_scope, in_title, in_transcript, owner, ct == CT_LIST, bound_to_thread)
-                           for child in children)
+            # A date section may wrap its records in one anonymous list after its heading.
+            only_child = len(children) == 1
+            if branch and branch.in_date and not only_child:
+                only_child = sum(1 for child in children if not _element_is_offscreen(child)
+                                 and not (_element_control_type(child) == CT_TEXT
+                                          and _is_chat_time_text(_element_name(child)))) == 1
+            pending.extend((child, in_scope, in_title, branch, path + (i,), only_child)
+                           for i, child in enumerate(children))
             if visible:
-                yield node, ct, classes, in_scope, in_transcript, owner
+                yield node, ct, classes, in_scope, bool(branch), branch.owner if branch else None
 
 
 def _read_chat_name_field(
@@ -9961,9 +10058,7 @@ def _chat_message_rows(
                 rows = [row for row in collection.rows if id(row) in bubble_ids
                         or _CHAT_MESSAGE_ID_RE.search(_element_automation_id(row))
                         or _CHAT_MESSAGE_SEQ_RE.search(_element_automation_id(row))]
-        declared_history = ("chat-message-list" in _element_class_name(node).split()
-                            or _element_name(node).strip().casefold() in {"message history", "消息记录", "聊天记录"}
-                            or _element_prop(node, "CurrentAriaRole", "") == "log")
+        declared_history = _declared_chat_history(node)
         # A visible intersection anchors the list. Other visible rows may be
         # partially scrolled behind the header; their position cannot veto it.
         boxes = [box] if box["width"] > 0 and box["height"] > 0 else map(_element_bounds, rows)
@@ -9974,11 +10069,14 @@ def _chat_message_rows(
         ids = [_element_automation_id(row) for row in rows]
         has_native_message = any(_CHAT_MESSAGE_ID_RE.search(aid) or _CHAT_MESSAGE_SEQ_RE.search(aid) for aid in ids)
         if rows or declared_history:
-            rank = (declared_history or collection.bound_to_thread, bool(collection.bubbles), has_native_message)
+            rank = (2 if collection.bound_to_thread else int(declared_history), bool(collection.bubbles), has_native_message)
             candidates.append((rank, rows, collection.timestamps))
     best = max((rank for rank, _, _ in candidates), default=None)
     winners = [(rows, timestamps) for rank, rows, timestamps in candidates if rank == best]
-    return winners[0] if len(winners) == 1 else ([], [])
+    if len(winners) != 1:
+        return [], []
+    rows, timestamps = winners[0]
+    return sorted(rows, key=lambda row: transcript.order[id(row)]), timestamps
 
 
 def extract_current_chat_dialog(
@@ -10020,7 +10118,6 @@ def extract_current_chat_dialog(
     pane_geek_ids: set[str] = set()
     group_composers: list[tuple[Any, Any]] = []
     time_text_nodes: list[tuple[dict[str, int], str, Any]] = []
-    scan_order: dict[int, int] = {}
 
     transcript = _ChatTranscriptScope(
         walker, header_name,
@@ -10030,8 +10127,7 @@ def extract_current_chat_dialog(
         or (next(iter(header_candidate_ids)) if len(header_candidate_ids) == 1 else ""),
     )
     nodes = _chat_scoped_descendants(chat_doc_element, walker, 1800, transcript=transcript)
-    for scan_idx, (desc, ct, cls_tokens, in_scope, in_transcript, owner) in enumerate(nodes):
-        scan_order[id(desc)] = scan_idx
+    for desc, ct, cls_tokens, in_scope, in_transcript, owner in nodes:
         aid_scan = _element_automation_id(desc) if in_scope else ""
         if in_scope and "ui-dropmenu-label" in cls_tokens:
             account_id = account_id_pattern.search(aid_scan)
@@ -10147,6 +10243,7 @@ def extract_current_chat_dialog(
 
     raw_msg_containers, list_timestamps = _chat_message_rows(transcript, doc_b, header_bottom, _element_bounds(editor_el))
     time_text_nodes.extend(list_timestamps)
+    scan_order = {node_id: i for i, node_id in enumerate(sorted(transcript.order, key=transcript.order.__getitem__))}
 
     archive_bounds: list[dict[str, int] | None] = []
     archive_scan_orders: list[int] = []

@@ -514,6 +514,157 @@ class PanelIdentityTests(unittest.TestCase):
                 self.assertEqual(([m["text"] for m in dialog["messages"]], archived),
                                  (["合成甲"], [(key, "合成甲")]))
 
+    def assert_transcript(self, fixture, expected):
+        dialog = fixture.read()
+        self.assertTrue(dialog["ok"])
+        self.assertFalse(dialog["native_identity_conflict"])
+        _, archived, _, _, key = self.force_reply(fixture, lambda _: {"action": "manual"})
+        self.assertEqual(([m["text"] for m in dialog["messages"]], archived),
+                         (expected, [(key, text) for text in expected]))
+        self.assertEqual((fixture.writes, fixture.submits), ([], []))
+
+    def test_contact_row_owns_name_link_and_sibling_preview(self):
+        for row_name in ("", "合成甲"):
+            for identity_at in ("row", "link", "wrapped_link"):
+                for count in (0, 1, 2):
+                    with self.subTest(row_name=row_name, identity_at=identity_at, count=count):
+                        fixture = ChatFixture(row_id="conversationId=thread-original;geekId=geek-original")
+                        box = dict(x=770, y=220, width=180, height=90)
+                        link = Node(be.CT_HYPERLINK, name="合成甲", bounds=box,
+                                    children=[Node(be.CT_TEXT, name="合成甲", bounds=box)])
+                        field = Node(be.CT_GROUP, children=[link]) if identity_at == "wrapped_link" else link
+                        preview = Node(be.CT_LIST_ITEM, name=row_name, automation_id="messageId=fixture-real-1",
+                                       children=[field, Node(be.CT_TEXT, name="Foreign contact preview", bounds=box)],
+                                       bounds=box)
+                        (preview if identity_at == "row" else link).CurrentAutomationId += (
+                            ";conversationId=thread-other;geekId=geek-other")
+                        fixture.bubbles[:] = [Node(be.CT_LIST, name="消息记录" if count else "",
+                                                   children=[preview], bounds=box)]
+                        expected = [f"Current A message {i}" for i in range(1, count + 1)]
+                        if count:
+                            rows = [_bubble(f"fixture-real-{i}", i, "item-friend", body, y=210+i*50)
+                                    for i, body in enumerate(expected, 1)]
+                            fixture.bubbles.append(Node(be.CT_LIST, name="消息记录",
+                                                        automation_id="conversationId=thread-original", children=rows))
+                        self.assert_transcript(fixture, expected)
+
+    def test_owned_date_sections_keep_tree_order_and_exclude_independent_records(self):
+        expected = ["Current A message 1", "Current A message 2"]
+        for roles in ((be.CT_LIST, be.CT_LIST), (be.CT_LIST, be.CT_GROUP), (be.CT_GROUP, be.CT_LIST)):
+            for layout in ("direct", "wrapped", "nested_list", "date_heading"):
+                for native_bubble in (True, False):
+                    with self.subTest(roles=roles, layout=layout, bubble=native_bubble):
+                        fixture = ChatFixture()
+                        history = Node(be.CT_LIST, name="消息记录", class_name="chat-message-list",
+                                       automation_id="conversationId=thread-original")
+                        for i, (role, day, body) in enumerate(zip(roles, ("昨天", "今天"), expected), 1):
+                            row = _bubble(f"fixture-real-{i}", i, "item-friend", body, y=110 if i == 1 else 260)
+                            if not native_bubble:
+                                row.CurrentClassName = ""
+                            row.CurrentAutomationId += ";conversationId=thread-original"
+                            section = Node(role, name=day, children=[row])
+                            if i == 1:
+                                if layout == "wrapped":
+                                    section = Node(be.CT_GROUP, children=[Node(be.CT_PANE, children=[section])])
+                                if layout == "nested_list":
+                                    section._children[:] = [Node(be.CT_GROUP, children=[Node(be.CT_LIST, children=[row])])]
+                                if layout == "date_heading":
+                                    section.CurrentName = ""
+                                    section._children.insert(0, Node(be.CT_TEXT, name=day))
+                            history._children.append(section)
+                        foreign = _bubble("fixture-foreign", 9, "item-friend", "Foreign history", y=320)
+                        history._children.append(Node(be.CT_LIST, name="昨天", automation_id="conversationId=thread-other",
+                                                      children=[foreign]))
+                        history._children.append(Node(be.CT_LIST, name="独立列表", children=[foreign]))
+                        fixture.bubbles[:] = [history]
+                        self.assert_transcript(fixture, expected)
+
+    def test_message_links_and_quotes_do_not_claim_the_containing_row(self):
+        for current_owner in (False, True):
+            for embedded in ("link", "quote", "content_link"):
+                with self.subTest(current_owner=current_owner, embedded=embedded):
+                    fixture = ChatFixture()
+                    body = "Current A message"
+                    row = _bubble("fixture-real-1", 1, "item-friend", body, y=230)
+                    if current_owner:
+                        row.CurrentAutomationId += ";conversationId=thread-original"
+                    target = Node(be.CT_HYPERLINK, name="合成甲", automation_id="conversationId=thread-other;geekId=geek-other")
+                    if embedded == "quote":
+                        target = Node(be.CT_GROUP, class_name="quoted-message", automation_id="geekId=geek-other",
+                                      children=[target])
+                    if embedded == "content_link":
+                        target = Node(be.CT_GROUP, class_name="message-content", children=[target])
+                    row._children.insert(0, target)
+                    fixture.bubbles[:] = [Node(be.CT_LIST, class_name="chat-message-list", children=[row])]
+                    self.assert_transcript(fixture, [body])
+
+    def test_independent_histories_never_merge_even_with_same_name_and_date(self):
+        for other_owner in ("thread-original", "thread-other", ""):
+            for first in (True, False):
+                with self.subTest(other=other_owner, first=first):
+                    fixture = ChatFixture()
+                    def history(owner, msg, text):
+                        row = _bubble(msg, 1, "item-friend", text, y=225)
+                        return Node(be.CT_LIST, name="消息记录",
+                                    automation_id=f"conversationId={owner}" if owner else "",
+                                    children=[Node(be.CT_LIST, name="今天", children=[row])])
+                    actual = history("thread-original", "fixture-real", "Current A message")
+                    other = history(other_owner, "fixture-other", "Independent entry")
+                    fixture.bubbles[:] = [other, actual] if first else [actual, other]
+                    self.assert_transcript(fixture, [] if other_owner == "thread-original" else ["Current A message"])
+
+    def test_bound_pane_preserves_nested_dates_but_keeps_other_lists_separate(self):
+        for outer in (be.CT_GROUP, be.CT_PANE, be.CT_LIST):
+            for wrapped in (False, True):
+                with self.subTest(outer=outer, wrapped=wrapped):
+                    fixture = ChatFixture()
+                    expected = ["First current message", "Second current message"]
+                    parts = [Node(be.CT_GROUP if i == 1 else be.CT_LIST, name=day, children=[
+                        _bubble(f"fixture-current-{i}", i, "item-friend", body, y=170+i*50)
+                    ]) for i, (day, body) in enumerate(zip(("昨天", "今天"), expected), 1)]
+                    parts.append(Node(be.CT_GROUP, name="前天", automation_id="conversationId=thread-other;geekId=geek-other",
+                                      children=[_bubble("fixture-other", 3, "item-friend", "Foreign entry", y=320)]))
+                    fixture.row.CurrentAutomationId += ";geekId=geek-original"
+                    history = Node(outer, automation_id="conversationId=thread-original",
+                                   children=[Node(be.CT_LIST, children=parts)] if wrapped else parts)
+                    fixture.bubbles[:] = [history]
+                    self.assert_transcript(fixture, expected)
+
+    def test_native_bubbles_inside_presentational_list_items_keep_archive_ids(self):
+        for count in (1, 2):
+            with self.subTest(count=count):
+                fixture = ChatFixture()
+                expected = [f"Current nested message {i}" for i in range(1, count + 1)]
+                rows = [Node(be.CT_LIST_ITEM, children=[
+                    _bubble(f"fixture-nested-{i}", i, "item-friend", body, y=190+i*60)
+                ]) for i, body in enumerate(expected, 1)]
+                fixture.bubbles[:] = [Node(be.CT_LIST, name="消息记录", children=rows)]
+                self.assert_transcript(fixture, expected)
+
+    def test_profile_links_have_record_scope_only_in_the_contact_name_field(self):
+        foreign = "geekId=geek-other;conversationId=thread-other"
+        for other_name in ("合成甲", "合成乙"):
+            for kind in ("preview", "reversed_preview", "wrapped_preview", "ordinary_link", "inside_message", "current_row"):
+                with self.subTest(other_name=other_name, kind=kind):
+                    fixture = ChatFixture()
+                    box = dict(x=480, y=220, width=320, height=48)
+                    profile = Node(be.CT_HYPERLINK, name=other_name, automation_id=foreign)
+                    body = Node(be.CT_TEXT, name="Synthetic row content", bounds=box)
+                    owner = ";conversationId=thread-original" if kind == "current_row" else ""
+                    row = Node(be.CT_LIST_ITEM, automation_id="messageId=fixture-real" + owner,
+                               bounds=box, children=[profile, body])
+                    if kind == "inside_message":
+                        row._children[:] = [Node(be.CT_GROUP, class_name="message-content", children=[profile, body])]
+                    if kind == "wrapped_preview":
+                        row._children[:] = [Node(be.CT_GROUP, children=list(row._children))]
+                    if kind == "ordinary_link":
+                        profile.CurrentAutomationId = ""
+                    if kind == "reversed_preview":
+                        row._children.reverse()
+                    fixture.bubbles[:] = [Node(be.CT_LIST, bounds=box, children=[row])]
+                    expected = [] if kind in ("preview", "reversed_preview", "wrapped_preview") else ["Synthetic row content"]
+                    self.assert_transcript(fixture, expected)
+
     def test_selected_row_cannot_borrow_ids_from_nested_contacts(self):
         fixture = ChatFixture(row_id="", pane_id="")
         fixture.row._children.append(fixture.related_contacts())
