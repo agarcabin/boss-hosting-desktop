@@ -244,6 +244,7 @@ class ElectronAutoReplyController:
         self.boss_job_title_is_ambiguous: Callable[[str], bool] = lambda _title: False
         self.boss_job_recruiting_status: Callable[[str], bool | None] = lambda _title: None
         self.platform_client = platform_client
+        self._latest_run_id: str | None = None
         self.provider = config_provider
         self.reply_db_path = Path(reply_db_path) if reply_db_path is not None else state_paths.reply_db_path()
         self.reply_prefs_root = Path(reply_prefs_root) if reply_prefs_root is not None else None
@@ -617,6 +618,7 @@ class ElectronAutoReplyController:
         account_key: str | None = None,
         conversation_key: str | None = None,
         candidate_uid: str | None = None,
+        run_id: str | None = None,
     ) -> None:
         now_dt = self._clock().astimezone()
         now_cn = now_dt.astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -632,6 +634,7 @@ class ElectronAutoReplyController:
             sent_list.append(
                 {
                     "id": f"reply-{uuid.uuid4().hex[:12]}",
+                    "run_id": run_id,
                     "timestamp": now_cn,
                     "sent_at": sent_at_iso,
                     "candidate_alias": llm_client.redact_pii(candidate_alias),
@@ -772,6 +775,7 @@ class ElectronAutoReplyController:
         cancel_check_fn: Callable[[], str | None] | None = None,
         trace_id: str = "",
         archive_scope: str = "",
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         valid_id, id_reason = be._has_valid_chat_identity(dialog)
         # The cloud request must carry the mapping resolved for this exact
@@ -1171,6 +1175,7 @@ class ElectronAutoReplyController:
             reply_text=full_reply_text,
             needs_verification=needs_verification,
             turn_fingerprint=turn_fp,
+            run_id=run_id,
         )
         self._emit_queue_event(pending_count=0, candidate_label=None)
 
@@ -1199,6 +1204,7 @@ class ElectronAutoReplyController:
         self,
         *,
         trigger: str = "poll",
+        run_id: str | None = None,
         max_conversations: int = 6,
         cancel_check_fn: Callable[[], str | None] | None = None,
     ) -> dict[str, Any]:
@@ -1545,6 +1551,7 @@ class ElectronAutoReplyController:
                     cancel_check_fn=cancel_check_fn,
                     trace_id=trace_id,
                     archive_scope=archive_scope,
+                    run_id=run_id,
                 )
                 outcomes.append(res)
                 if res.get("ok") and res.get("action") == "replied":
@@ -1682,6 +1689,10 @@ class ElectronAutoReplyController:
         with self._state_lock:
             return bool(self._standalone_state != "idle" or (self._thread is not None and self._thread.is_alive()))
 
+    def note_combined_run(self, run_id: str) -> None:
+        with self._state_lock:
+            self._latest_run_id = run_id
+
     def status(self, *, combined_active: bool = False) -> dict[str, Any]:
         with self._state_lock:
             st = self._standalone_state
@@ -1690,6 +1701,7 @@ class ElectronAutoReplyController:
             return {
                 "ok": True,
                 "state": effective_state,
+                "latest_run_id": self._latest_run_id,
                 "standalone_state": st,
                 "stopping": stopping,
                 "combined_active": bool(combined_active),
@@ -1737,13 +1749,14 @@ class ElectronAutoReplyController:
 
             # Allocate a brand-new per-run cancellation event (NEVER clear() an old run's Event!)
             run_cancel = threading.Event()
+            self._latest_run_id = uuid.uuid4().hex
             self._run_cancel_event = run_cancel
             self._pause_event.clear()
             self._wake_event.clear()
             self._standalone_state = "running"
             t = threading.Thread(
                 target=self._standalone_worker,
-                args=(run_cancel,),
+                args=(run_cancel, self._latest_run_id),
                 name="electron-auto-reply-loop",
                 daemon=True,
             )
@@ -1786,7 +1799,7 @@ class ElectronAutoReplyController:
         self._emit_queue_event(pending_count=0, candidate_label=None)
         return self.status()
 
-    def _standalone_worker(self, run_cancel: threading.Event) -> None:
+    def _standalone_worker(self, run_cancel: threading.Event, run_id: str) -> None:
         current = threading.current_thread()
 
         def _check_cancel() -> str | None:
@@ -1812,6 +1825,7 @@ class ElectronAutoReplyController:
                 try:
                     res = self.process_unread_round(
                         trigger="standalone_poll",
+                        run_id=run_id,
                         cancel_check_fn=_check_cancel,
                     )
                     if run_cancel.is_set():

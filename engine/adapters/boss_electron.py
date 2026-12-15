@@ -339,7 +339,6 @@ def is_coworker_more_label(text: str) -> bool:
 _OVERLAY_CLOSE_NAMES: frozenset[str] = frozenset({"关闭", "×", "✕", "✖", "╳", "close", "Close"})
 _OVERLAY_NEXT_NAMES: frozenset[str] = frozenset({"下一位", "下一个", "下一份", ">", "›", "》", "next", "Next"})
 _OVERLAY_PREV_NAMES: frozenset[str] = frozenset({"上一位", "上一个", "上一份", "<", "‹", "《", "prev", "Prev"})
-_OVERLAY_CLICK_ACTIONS: frozenset[str] = frozenset({"点击", "按", "click", "press", "打开", "open"})
 COWORKER_EMPTY_HINTS: tuple[str, ...] = (
     "暂无同事沟通记录",
     "暂无同事沟通进度",
@@ -1431,11 +1430,25 @@ def resolve_card_open_target(
     return None
 
 
-def dispatch_uia3_action(element: Any, *, retry_after_dispatch: bool = True) -> dict[str, Any]:
+def _resolve_invoke_action(element: Any) -> Callable[[], Any] | None:
+    try:
+        pattern = element.GetCurrentPattern(PAT_INVOKE)
+        if not pattern:
+            return None
+        if not hasattr(pattern, "Invoke"):
+            from comtypes.gen.UIAutomationClient import IUIAutomationInvokePattern
+
+            pattern = pattern.QueryInterface(IUIAutomationInvokePattern)
+        return pattern.Invoke
+    except Exception:
+        return None
+
+
+def dispatch_uia3_action(element: Any, *, retry_after_dispatch: bool = True, walker: Any = None) -> dict[str, Any]:
     """Dispatch UIA3 action with LegacyIAccessiblePattern (10018) first -> InvokePattern (10000)."""
     if element is None:
         raise BossElectronError("uia3_target_element_none")
-    assert_safe_action_target(element)
+    assert_safe_action_target(element, walker=walker)
 
     legacy_err = None
     attempted = False
@@ -1829,12 +1842,7 @@ def extract_resume_overlay(
     resume_canvas_group = None
     greeting_btn = None
     greeting_name = ""
-    close_btn = None
-    next_btn = None
-    prev_btn = None
-    close_geom_candidate = None
-    next_geom_candidate = None
-    prev_geom_candidate = None
+    navigation: dict[str, list[Any]] = {"close": [], "next": [], "prev": []}
     coworker_tab = None
     coworker_tab_name = ""
     coworker_tab_bounds: dict[str, int] = {}
@@ -1883,16 +1891,16 @@ def extract_resume_overlay(
             elif ct == CT_GROUP and resume_canvas_group is None:
                 resume_canvas_group = desc
 
-        if ct in (CT_BUTTON, CT_HYPERLINK):
+        if not off and ct in (CT_BUTTON, CT_HYPERLINK):
             if ct == CT_BUTTON and name in allowed_greeting and greeting_btn is None:
                 greeting_btn = desc
                 greeting_name = name
-            elif name in _OVERLAY_CLOSE_NAMES and close_btn is None:
-                close_btn = desc
-            elif name in _OVERLAY_NEXT_NAMES and next_btn is None:
-                next_btn = desc
-            elif name in _OVERLAY_PREV_NAMES and prev_btn is None:
-                prev_btn = desc
+            elif name in _OVERLAY_CLOSE_NAMES:
+                navigation["close"].append(desc)
+            elif name in _OVERLAY_NEXT_NAMES:
+                navigation["next"].append(desc)
+            elif name in _OVERLAY_PREV_NAMES:
+                navigation["prev"].append(desc)
 
         # Track right-sidebar List containers for structured coworker record extraction
         if ct == CT_LIST and not off and _is_within_dialog(b):
@@ -1953,29 +1961,9 @@ def extract_resume_overlay(
                     ) and name not in body_anchors and len(body_anchors) < 8:
                         body_anchors.append(name)
 
-        # Multi-DPI safe relative-geometry detection for close (top-right) / next (mid-right) / prev (mid-left).
-        # Supports 100% DPI virtual secondary displays (Parsec VDD: 12-20px icons) up to 250% DPI primary displays.
-        if (
-            ct in (CT_GROUP, CT_BUTTON, CT_HYPERLINK, CT_IMAGE, CT_TEXT)
-            and not off
-            and _is_within_dialog(b)
-            and (not name or name in _OVERLAY_CLOSE_NAMES or name in _OVERLAY_NEXT_NAMES or name in _OVERLAY_PREV_NAMES)
-        ):
-            action = _element_legacy_default_action(desc).strip().lower()
-            clickable = (action in _OVERLAY_CLICK_ACTIONS) or _supports_invoke(desc)
-            if clickable:
-                rel_x = (b["x"] - dx) / dw
-                rel_y = (b["y"] - dy) / dh
-                bw, bh = b["width"], b["height"]
-                if 8 <= bw <= 120 and 8 <= bh <= 120 and rel_x >= 0.85 and -0.08 <= rel_y <= 0.15:
-                    if close_geom_candidate is None:
-                        close_geom_candidate = desc
-                elif 8 <= bw <= 140 and 8 <= bh <= 140 and rel_x >= 0.85 and 0.28 <= rel_y <= 0.72:
-                    if next_geom_candidate is None:
-                        next_geom_candidate = desc
-                elif 8 <= bw <= 140 and 8 <= bh <= 140 and rel_x <= 0.14 and 0.28 <= rel_y <= 0.72:
-                    if prev_geom_candidate is None:
-                        prev_geom_candidate = desc
+    close_btn, next_btn, prev_btn = (
+        nodes[0] if len(nodes) == 1 else None for nodes in navigation.values()
+    )
 
     # Structured coworker record extraction from right-sidebar List -> ListItem groups
     # Preserves pairing between "向Ta发起沟通" text and its sibling timestamp Text node (e.g. "2026-12-10 10:58").
@@ -2141,9 +2129,9 @@ def extract_resume_overlay(
         greeting_button=greeting_btn,
         greeting_button_name=greeting_name,
         greeted=bool(greeting_name and greeting_name != "打招呼"),
-        close_button=close_btn if close_btn is not None else close_geom_candidate,
-        next_button=next_btn if next_btn is not None else next_geom_candidate,
-        prev_button=prev_btn if prev_btn is not None else prev_geom_candidate,
+        close_button=close_btn,
+        next_button=next_btn,
+        prev_button=prev_btn,
         coworker_tab=coworker_tab,
         coworker_tab_name=coworker_tab_name,
         my_progress_tab=my_progress_tab,
@@ -3483,6 +3471,10 @@ def extract_published_jobs_from_document(
     return merge_boss_published_jobs(jobs, [])
 
 
+def _parse_performance_count(raw: str) -> int | None:
+    return None if raw in ("-", "--", "—", "暂无") else _parse_boss_metric_int(raw)
+
+
 def parse_boss_performance_metrics(tokens: list[str]) -> dict[str, Any]:
     """Parse the 8 BOSS Data-Recruit「数据概览」KPI metrics from ordered UIA3 text tokens.
 
@@ -3494,11 +3486,8 @@ def parse_boss_performance_metrics(tokens: list[str]) -> dict[str, Any]:
     aliases = {alias: key for key, names in PERFORMANCE_METRIC_ALIASES for alias in names}
     ordered_aliases = sorted(aliases, key=len, reverse=True)
 
-    def count(raw: str) -> int | None:
-        return None if raw in ("-", "--", "—", "暂无") else _parse_boss_metric_int(raw)
-
     first_label = next((i for i, value in enumerate(values) if value in aliases), 0)
-    offset = -1 if first_label and count(values[first_label - 1]) is not None else 1
+    offset = -1 if first_label and _parse_performance_count(values[first_label - 1]) is not None else 1
     metrics: dict[str, int] = {}
     raw_metrics: dict[str, str] = {}
     seen: set[str] = set()
@@ -3513,10 +3502,10 @@ def parse_boss_performance_metrics(tokens: list[str]) -> dict[str, Any]:
             if not alias:
                 continue
             raw = value[len(alias):].lstrip(" :：")
-            if count(raw) is None:
+            if _parse_performance_count(raw) is None:
                 continue
             key = aliases[alias]
-        parsed = count(raw)
+        parsed = _parse_performance_count(raw)
         if key in seen:
             duplicate.add(key)
         elif parsed is not None:
@@ -3538,16 +3527,18 @@ def parse_boss_performance_metrics(tokens: list[str]) -> dict[str, Any]:
     }
 
 
-_OVERVIEW_DATE_RE = re.compile(r"(?:回查\s*)?(\d{4}-\d{2}-\d{2})")
+_OVERVIEW_DATE_RE = re.compile(r"(?:回查\s*)?(\d{4}-\d{2}-\d{2})(?:\s*数据)?")
 _OVERVIEW_RELATIVE_DATES = ("今日", "今日数据", "昨日", "昨日数据", "昨天", "近7天", "近30天")
 
 
-def _overview_filter(doc: Any, walker: Any, *, date_filter: bool) -> Any | None:
-    """Read the unique header control's own name, excluding descendants of option lists."""
+def _overview_filters(doc: Any, walker: Any) -> tuple[Any, Any]:
+    """Locate both header controls in one walk, excluding descendants of option lists."""
     bounds = _element_bounds(doc)
     if not bounds["width"] or not bounds["height"]:
-        return None
-    matches: list[Any] = []
+        return None, None
+    date_matches: list[Any] = []
+    scope_matches: list[Any] = []
+    explicit_scope_matches: list[Any] = []
     stack = list(iter_raw_children(doc, walker))
     for _ in range(1800):
         if not stack:
@@ -3562,22 +3553,55 @@ def _overview_filter(doc: Any, walker: Any, *, date_filter: bool) -> Any | None:
         rect = _element_bounds(node)
         x = rect["x"] + rect["width"] / 2 - bounds["x"]
         y = rect["y"] + rect["height"] / 2 - bounds["y"]
-        left = x < bounds["width"] / 2
         filter_role = ct in (CT_BUTTON, 50003) or (ct == CT_GROUP and "ui-select" in classes)
-        if (filter_role and rect["width"] and rect["height"]
-                and 0 <= x < bounds["width"] and 0 <= y <= min(180, bounds["height"] / 3)
-                and left == date_filter):
-            label = _element_name(node).strip()
-            is_date = label in _OVERVIEW_RELATIVE_DATES or bool(_OVERVIEW_DATE_RE.fullmatch(label))
-            if label and is_date == date_filter:
-                matches.append(node)
+        # The Electron RawView can omit CSS classes and expose the selector as
+        # an unnamed Group with a text label and a separate dropdown arrow.
+        header_band = (rect["width"] > 0 and rect["height"] > 0
+                       and 0 <= x < bounds["width"] and 0 <= y <= bounds["height"] / 3)
+        compact_group = (
+            header_band and ct == CT_GROUP and not _element_name(node).strip()
+            and 0 < rect["height"] <= bounds["height"] / 10
+            and len(children := iter_raw_children(node, walker)) == 2
+            and sum(_element_control_type(child) == CT_TEXT for child in children) == 1
+        )
+        label = _overview_filter_label(node, walker) if filter_role or compact_group else ""
+        is_date = label in _OVERVIEW_RELATIVE_DATES or bool(_OVERVIEW_DATE_RE.fullmatch(label))
+        compact_scope = compact_group and x >= bounds["width"] / 2 and y <= bounds["height"] / 8
+        if header_band and label and (filter_role or (compact_group and is_date) or compact_scope):
+            if is_date:
+                date_matches.append(node)
+                continue
+            if x >= bounds["width"] / 2 or label == "全部职位" or "ui-select" in classes:
+                scope_matches.append(node)
+                if label == "全部职位" or "ui-select" in classes or compact_scope:
+                    explicit_scope_matches.append(node)
                 continue
         stack.extend(iter_raw_children(node, walker))
-    return matches[0] if len(matches) == 1 else None
+    scope_matches = explicit_scope_matches or scope_matches
+    return (
+        date_matches[0] if len(date_matches) == 1 else None,
+        scope_matches[0] if len(scope_matches) == 1 else None,
+    )
 
 
-def _overview_selected_date(node: Any, yesterday: str) -> str:
+def _overview_filter(doc: Any, walker: Any, *, date_filter: bool) -> Any | None:
+    return _overview_filters(doc, walker)[0 if date_filter else 1]
+
+
+def _overview_filter_label(node: Any, walker: Any) -> str:
     label = _element_name(node).strip()
+    if label:
+        return label
+    labels = [
+        _element_name(child).strip() for child in iter_raw_children(node, walker)
+        if _element_control_type(child) == CT_TEXT and not _element_is_offscreen(child)
+        and _element_name(child).strip()
+    ]
+    return labels[0] if len(labels) == 1 else ""
+
+
+def _overview_selected_date(node: Any, yesterday: str, walker: Any = None) -> str:
+    label = _overview_filter_label(node, walker)
     if label in ("昨日", "昨日数据", "昨天"):
         return yesterday
     if label in ("今日", "今日数据"):
@@ -3586,9 +3610,50 @@ def _overview_selected_date(node: Any, yesterday: str) -> str:
     return match[1] if match else ""
 
 
+def _overview_metric_card_value(label: Any, walker: Any, metric_labels: set[str]) -> str | None:
+    """Use the value between a card's label and its comparison row on screen."""
+    parent_element = getattr(walker, "GetParentElement", None)
+    if parent_element is None:
+        return None
+    label_bounds = _element_bounds(label)
+    if label_bounds["height"] <= 0:
+        return None
+    parent = label
+    for _ in range(3):
+        try:
+            parent = parent_element(parent)
+        except Exception:
+            return None
+        if not _is_live_element(parent):
+            return None
+        texts = [
+            (text, _element_bounds(node))
+            for node in iter_raw_descendants(parent, walker=walker, max_nodes=25)
+            if _element_control_type(node) == CT_TEXT and not _element_is_offscreen(node)
+            and (text := _element_name(node).strip())
+        ]
+        if sum(text in metric_labels for text, _ in texts) != 1:
+            return None
+        comparison = [
+            rect["y"] for text, rect in texts
+            if text.startswith(("较昨日", "较前日", "较上一日")) and rect["height"] > 0
+        ]
+        if len(comparison) == 1:
+            values = [
+                text for text, rect in texts
+                if rect["height"] > 0 and label_bounds["y"] < rect["y"] < comparison[0]
+                and abs(rect["x"] - label_bounds["x"]) <= label_bounds["height"]
+                and _parse_performance_count(text) is not None
+            ]
+            return values[0] if len(values) == 1 else ""
+    return None
+
+
 def extract_performance_metrics_from_document(doc_element: Any, *, walker: Any = None) -> dict[str, Any]:
     """Read metrics in the overview section and retain any date exposed by its heading."""
     tokens: list[str] = []
+    metric_labels = {label for _, labels in PERFORMANCE_METRIC_ALIASES for label in labels}
+    card_values: dict[str, list[str | None]] = {}
     headings: list[str] = []
     closed = False
     busy = False
@@ -3614,8 +3679,30 @@ def extract_performance_metrics_from_document(doc_element: Any, *, walker: Any =
             busy = True
         if ct == CT_TEXT and txt:
             tokens.append(txt)
-    parsed = parse_boss_performance_metrics(tokens if len(headings) == 1 and not busy else [])
+            if txt in metric_labels:
+                value = _overview_metric_card_value(desc, walker, metric_labels)
+                card_values.setdefault(txt, []).append(value)
+    visible = parse_boss_performance_metrics(tokens if len(headings) == 1 else [])
+    if len(headings) == 1:
+        for key, labels in PERFORMANCE_METRIC_ALIASES:
+            values = [value for label in labels for value in card_values.get(label, ())]
+            if not any(value is not None for value in values):
+                continue
+            raw = values[0] if len(values) == 1 else ""
+            count = _parse_performance_count(raw or "")
+            if count is None:
+                visible["metrics"].pop(key, None)
+                visible["raw_metrics"].pop(key, None)
+                visible["metric_status"][key] = "unreadable"
+            else:
+                visible["metrics"][key] = count
+                visible["raw_metrics"][key] = raw
+                visible["metric_status"][key] = "observed"
+        visible["found_count"] = len(visible["metrics"])
+        visible["matched_keys"] = sorted(visible["metrics"])
+    parsed = parse_boss_performance_metrics([]) if busy else visible
     parsed["busy"] = busy
+    parsed["metrics_cleared_while_loading"] = busy and len(headings) == 1 and not visible["found_count"]
     match = re.search(r"\d{4}-\d{2}-\d{2}", headings[0]) if len(headings) == 1 else None
     parsed["content_date"] = match.group() if match else ""
     return parsed
@@ -3682,10 +3769,18 @@ def _extract_data_recruit_dropdown_elements(
             if _element_control_type(n) in (CT_TEXT, CT_HYPERLINK) and _element_name(n).strip()
         ]
         cand = name or " ".join(child_texts)
-        if not cand or cand in ("全部职位", "全部", "今日数据", "昨日数据") or cand.startswith("回查"):
+        if not cand or cand in ("全部职位", "全部", *_OVERVIEW_RELATIVE_DATES) or _OVERVIEW_DATE_RE.fullmatch(cand):
             continue
         if not include_closed and is_closed_job_title(cand):
             continue
+        # Unnamed Electron options can contain separate title, badge, city and
+        # salary text nodes. Joining them invents a second title for the same job.
+        if (not name and len(child_texts) >= 4
+                and all(label in ("集", "竞") for label in child_texts[1:-2])
+                and re.fullmatch(r"[\u4e00-\u9fff]{2,8}", child_texts[-2])
+                and (any(c.isdigit() for c in child_texts[-1]) or child_texts[-1] == "面议")
+                and not is_closed_job_title(cand) and not _NON_OPEN_JOB_TITLE_TAG_RE.search(cand)):
+            cand = " ".join(child_texts[:-2])
         parsed = parse_boss_job_dropdown_option(
             cand,
             child_texts if name else None,
@@ -3948,7 +4043,9 @@ class Win32BossBackend:
             pass
         return texts
 
-    def click_screen_point(self, hwnd: int, x: int, y: int) -> bool:
+    def click_screen_point(
+        self, hwnd: int, x: int, y: int, *, verify_target: Callable[[], bool] | None = None,
+    ) -> bool:
         """Deliver a click to the visible render child of an already active BOSS."""
         if os.name != "nt":
             return False
@@ -3973,6 +4070,8 @@ class Win32BossBackend:
             return False
         if not (0 <= point.x <= 32767 and 0 <= point.y <= 32767):
             return False
+        if verify_target is not None and not verify_target():
+            return False
         if user32.WindowFromPoint(wintypes.POINT(x, y)) != hit or not self._foreground_input_ready(hwnd, user32):
             raise BossElectronError("foreground_input_deferred")
         user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
@@ -3982,6 +4081,52 @@ class Win32BossBackend:
         # Once down was queued, inspect selection and never repeat an ambiguous click.
         user32.PostMessageW(hit, 0x0202, 0, lparam)
         return True
+
+    def click_element_point(self, hwnd: int, element: Any, point: tuple[int, int] | None = None) -> bool:
+        """Require the physical hit to resolve to the same UIA subtree before posting input."""
+        if os.name != "nt" or not _is_live_element(element) or _element_is_offscreen(element):
+            return False
+        self._enable_dpi()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        if not self._foreground_input_ready(hwnd, user32):
+            raise BossElectronError("foreground_input_deferred")
+        bounds = _element_bounds(element)
+        if bounds["width"] <= 0 or bounds["height"] <= 0:
+            return False
+        x, y = point or (bounds["x"] + bounds["width"] // 2, bounds["y"] + bounds["height"] // 2)
+        if not (bounds["x"] <= x < bounds["x"] + bounds["width"]
+                and bounds["y"] <= y < bounds["y"] + bounds["height"]):
+            return False
+        user32.GetDpiForWindow.argtypes = (wintypes.HWND,)
+        dpi = user32.GetDpiForWindow(hwnd)
+        window_rect = self.get_window_rect(hwnd)
+
+        def verify_target() -> bool:
+            try:
+                if (not dpi or user32.GetDpiForWindow(hwnd) != dpi or not window_rect
+                        or self.get_window_rect(hwnd) != window_rect
+                        or _element_is_offscreen(element) or _element_bounds(element) != bounds):
+                    return False
+                uia = self._get_uia()
+                import comtypes.gen.UIAutomationClient as U
+
+                walker = uia.RawViewWalker
+                assert_safe_action_target(element, walker=walker)
+                hit = uia.ElementFromPoint(U.tagPOINT(x, y))
+                for _ in range(24):
+                    if not hit:
+                        return False
+                    if uia.CompareElements(hit, element):
+                        return True
+                    if (_element_control_type(hit) == CT_BUTTON
+                            or _element_name(hit).strip() in (*GREETING_BUTTON_NAMES, *FORBIDDEN_DESTRUCTIVE_NAMES)):
+                        return False
+                    hit = walker.GetParentElement(hit)
+            except Exception:
+                return False
+            return False
+
+        return self.click_screen_point(hwnd, x, y, verify_target=verify_target)
 
     def _foreground_input_ready(self, hwnd: int, user32, *, editor: Any = None) -> bool:
         import focus_guard
@@ -5308,6 +5453,14 @@ class BossElectronAdapter:
             "bgra": cropped,
         }
 
+    def read_bound_native_account_id(self) -> str:
+        """Resolve the signed-in account control in the already bound BOSS workbench."""
+        layers = getattr(self, "bound_layers", None)
+        if layers is None:
+            return ""
+        docs = [doc for doc in (layers.client_host, layers.shell) if doc is not None]
+        return _extract_boss_account_id(docs, self._resolve_walker()) if docs else ""
+
     def extract_resume_overlay(
         self,
         recommend_doc: DocumentInfo | Any | None = None,
@@ -5404,10 +5557,10 @@ class BossElectronAdapter:
 
     def dispatch_action(self, element: Any) -> dict[str, Any]:
         """Dispatch UIA3 action via LegacyIAccessiblePattern (10018) first -> InvokePattern (10000)."""
-        return dispatch_uia3_action(element)
+        return dispatch_uia3_action(element, walker=self._resolve_walker(None))
 
     def dispatch_action_once(self, element: Any) -> dict[str, Any]:
-        return dispatch_uia3_action(element, retry_after_dispatch=False)
+        return dispatch_uia3_action(element, retry_after_dispatch=False, walker=self._resolve_walker(None))
 
     def resolve_card_open_target(
         self,
@@ -5425,6 +5578,20 @@ class BossElectronAdapter:
             walker=self._resolve_walker(walker),
             greeting_names=names,
         )
+
+    def click_resume_open_target(self, card: RecommendCard, target: Any) -> bool:
+        walker = self._resolve_walker()
+        assert_safe_card_open_target(target, card_root=card.element, action_button=card.action_button, walker=walker)
+        # The whole card can contain a greeting button. Only its isolated body is a physical target.
+        if target is card.element or any(
+            _element_control_type(child) == CT_BUTTON
+            for child in iter_raw_descendants(target, walker=walker, max_nodes=200)
+        ):
+            return False
+        click = getattr(self.backend, "click_element_point", None)
+        window = self.bound_window
+        return bool(window is not None and callable(click)
+                    and not self.has_resume_rejection_prompt() and click(window.hwnd, target))
 
     def scroll_into_view(self, element: Any, *, fallback_scroller: Any = None) -> dict[str, Any]:
         """Scroll card/element into view via Gate 0.5 default ScrollItemPattern (10017)."""
@@ -5942,22 +6109,44 @@ class BossElectronAdapter:
             return "secondary", "副屏"
         return "primary", "主屏"
 
-    def dismiss_resume_overlay_fallback(self, overlay: ResumeOverlay | None = None) -> bool:
-        """Fallback modal dismissal when primary close button dispatch did not close the dialog."""
-        if overlay is not None and overlay.close_button is not None:
-            try:
-                pat = overlay.close_button.GetCurrentPattern(PAT_INVOKE)
-                if pat is not None and hasattr(pat, "Invoke"):
-                    pat.Invoke()
+    def has_resume_rejection_prompt(self) -> bool:
+        """Identify the BOSS reason prompt without touching any of its controls."""
+        layers = getattr(self, "bound_layers", None)
+        if layers is None:
+            return False
+        walker = self._resolve_walker(None)
+        for doc in (layers.recommend_frame, layers.client_host, layers.resume_frame):
+            if doc is None or doc.is_offscreen or not _is_live_element(doc.element):
+                continue
+            labels = {
+                re.sub(r"[\s，,。]", "", _element_name(node))
+                for node in iter_raw_descendants(doc.element, walker=walker, max_nodes=2200)
+                if _element_control_type(node) in (CT_TEXT, CT_GROUP) and not _element_is_offscreen(node)
+            }
+            for subtitle in ("推荐更合适牛人", "推荐更合适的牛人"):
+                if f"选择原因{subtitle}" in labels or {"选择原因", subtitle} <= labels:
                     return True
-            except Exception:
-                pass
-        win = getattr(self, "bound_window", None)
-        hwnd = int(win.hwnd) if win is not None and getattr(win, "hwnd", 0) else 0
+        return False
+
+    def dismiss_resume_overlay_fallback(self, overlay: ResumeOverlay | None = None) -> bool:
+        """Try Escape for the same live resume and renderer, with no pointer fallback."""
+        previous = self.bound_window
+        if overlay is None or previous is None:
+            return False
+        state = self.detect_state(ax_timeout_s=0.25)
+        current = self.extract_resume_overlay()
+        win = self.bound_window
+        if (win is None or win.hwnd != previous.hwnd or win.rect != previous.rect
+                or state.get("active_module") != "recommend" or _detect_state_chat_abort_reason(state)
+                or self.detect_boss_app_error_window() or self.has_resume_rejection_prompt()
+                or current is None or current.dialog_automation_id != overlay.dialog_automation_id
+                or current.dialog_bounds != overlay.dialog_bounds
+                or not overlay.identity_signature() or current.identity_signature() != overlay.identity_signature()):
+            return False
         esc_fn = getattr(self.backend, "send_escape_key_message", None)
-        if hwnd and callable(esc_fn):
+        if callable(esc_fn):
             try:
-                return bool(esc_fn(hwnd))
+                return bool(esc_fn(win.hwnd))
             except Exception:
                 return False
         return False
@@ -6503,9 +6692,9 @@ class BossElectronAdapter:
         *,
         stat_date: str | None = None,
         collect_per_job: bool = True,
-        per_job_timeout_s: float = 2.5,
+        per_job_timeout_s: float = 5.0,
         max_jobs: int = 20,
-        wait_seconds: float = 2.5,
+        wait_seconds: float = 5.0,
         allow_navigation: bool = True,
     ) -> dict[str, Any]:
         """Collect yesterday's 8 recruiter performance KPIs from BOSS「数据」→「数据概览」.
@@ -6580,7 +6769,15 @@ class BossElectronAdapter:
                 nav_data = left_nav.get("nav_data")
                 if _is_live_element(nav_data):
                     try:
-                        self.dispatch_action(nav_data)
+                        invoke = _resolve_invoke_action(nav_data)
+                        if invoke is None:
+                            self.dispatch_action(nav_data)
+                        else:
+                            assert_safe_action_target(nav_data, walker=walker)
+                            try:
+                                invoke()
+                            except Exception:
+                                pass  # Check for the data document before treating dispatch as failed.
                         navigated = True
                         deadline = self._monotonic() + max(0.3, float(wait_seconds))
                         while self._monotonic() < deadline:
@@ -6621,7 +6818,8 @@ class BossElectronAdapter:
                     return None
                 fresh_docs = self.discover_documents(win.hwnd, timeout_s=0.25) if win and backend else []
                 blocked = bool(
-                    _detect_state_chat_abort_reason({"documents": fresh_docs})
+                    self.detect_boss_app_error_window()
+                    or _detect_state_chat_abort_reason({"documents": fresh_docs})
                     or any(LOGIN_ROUTE_RE.search(doc.url or "") for doc in fresh_docs)
                 )
                 if blocked:
@@ -6634,16 +6832,30 @@ class BossElectronAdapter:
                 return matches[0] if len(matches) == 1 else None
 
             def snapshot(doc: Any) -> tuple[str, str, dict[str, Any]]:
+                date_control, scope_control = _overview_filters(doc, walker)
+
                 def filters() -> tuple[str, str]:
+                    if (date_control is None or scope_control is None
+                            or _element_is_offscreen(date_control) or _element_is_offscreen(scope_control)):
+                        return "", ""
                     return (
-                        _overview_selected_date(_overview_filter(doc, walker, date_filter=True), start_yesterday),
-                        _element_name(_overview_filter(doc, walker, date_filter=False)).strip(),
+                        _overview_selected_date(date_control, start_yesterday, walker),
+                        _overview_filter_label(scope_control, walker),
                     )
 
+                original_bounds = (_element_bounds(date_control), _element_bounds(scope_control))
                 selected = filters()
                 parsed = extract_performance_metrics_from_document(doc, walker=walker)
-                actual_date, scope = selected if selected == filters() else ("", "")
+                final_bounds = (_element_bounds(date_control), _element_bounds(scope_control))
+                actual_date, scope = selected if original_bounds == final_bounds and selected == filters() else ("", "")
                 return actual_date, scope, parsed
+
+            def current_filters() -> tuple[str, str]:
+                date_control, scope_control = _overview_filters(read_document(), walker)
+                return (
+                    _overview_selected_date(date_control, start_yesterday, walker),
+                    _overview_filter_label(scope_control, walker),
+                )
 
             def wait_for_snapshot(
                 expected_date: str, scope: str, before: dict[str, Any], timeout: float, *, switched: bool,
@@ -6652,6 +6864,7 @@ class BossElectronAdapter:
                 last = None
                 stable_since = 0.0
                 observed_busy = False
+                observed_cleared = False
                 result: dict[str, Any] = {}
                 verified_partial: dict[str, Any] = {}
                 while self._monotonic() < deadline and not blocked and yesterday_china_iso() == start_yesterday:
@@ -6659,10 +6872,17 @@ class BossElectronAdapter:
                     if actual_date == expected_date and current_scope == scope:
                         result = parsed
                         observed_busy |= parsed["busy"]
+                        observed_cleared |= parsed["metrics_cleared_while_loading"]
                         content_date = parsed["content_date"]
                         changed = parsed["metrics"] != before["metrics"]
                         new_content_date = content_date == expected_date and content_date != before["content_date"]
-                        refreshed = (new_content_date and (changed or observed_busy)) or (observed_busy and changed)
+                        # Some responses replace the data before UIA ever exposes a spinner.
+                        complete_change = changed and (
+                            parsed["found_count"] == before["found_count"] == len(_PERFORMANCE_METRIC_KEYS)
+                        )
+                        refreshed = new_content_date or (
+                            observed_busy and (changed or observed_cleared or content_date == expected_date)
+                        ) or complete_change
                         fresh = refreshed if switched else content_date == expected_date
                         if fresh and not parsed["busy"] and content_date in ("", expected_date):
                             signature = (parsed["raw_metrics"], parsed["metric_status"])
@@ -6684,40 +6904,92 @@ class BossElectronAdapter:
                     self._sleep(0.125)
                 return verified_partial or result
 
-            def dispatch(node: Any, *, once: bool = False) -> bool:
+            def dispatch(
+                node: Any, *, once: bool = False, option: bool = False, prefer_invoke: bool = False,
+            ) -> bool:
                 if node is None or blocked or yesterday_china_iso() != start_yesterday:
                     return False
+                invoke = _resolve_invoke_action(node) if prefer_invoke else None
+                if invoke is not None:
+                    try:
+                        assert_safe_action_target(node, walker=walker)
+                    except BossElectronError:
+                        return False
+                    try:
+                        invoke()
+                    except Exception:
+                        pass  # Verify the UI before deciding whether the action took effect.
+                    return True
                 try:
                     action = self.dispatch_action_once if once else self.dispatch_action
                     return bool(action(node).get("ok"))
-                except BossElectronError:
+                except BossElectronError as exc:
+                    if once and str(exc).startswith("uia3_action_dispatch_failed"):
+                        return True  # The provider may have scheduled the action before raising.
+                    if option and str(exc).startswith("uia3_no_supported_action_pattern"):
+                        try:
+                            pattern = node.GetCurrentPattern(PAT_SELECTION_ITEM)
+                            if pattern is None:
+                                return False
+                            if not hasattr(pattern, "Select"):
+                                import comtypes.gen.UIAutomationClient as U
+
+                                pattern = pattern.QueryInterface(U.IUIAutomationSelectionItemPattern)
+                        except Exception:
+                            return False
+                        try:
+                            pattern.Select()
+                        except Exception:
+                            pass  # Wait for verified selection even if the provider raised.
+                        return True
                     return False
 
-            def select_filter(matches: Callable[[str], bool], *, date_filter: bool) -> bool:
+            def select_filter(matches: Callable[[str], bool], *, date_filter: bool, pending_date: str = "") -> bool:
                 def matching_options(doc: Any) -> list[Any]:
                     return [
                         node for node in iter_raw_descendants(doc, walker=walker, max_nodes=1800)
                         if (_element_control_type(node) == CT_LIST_ITEM
                             or "ui-select-item" in _element_class_name(node).split())
                         and not _element_is_offscreen(node)
-                        and matches(_element_name(node).strip())
+                        and matches(_overview_filter_label(node, walker))
                     ]
 
                 doc = read_document()
-                if matching_options(doc) or not dispatch(_overview_filter(doc, walker, date_filter=date_filter)):
+                if pending_date:
+                    # Only retry while the same date menu is still visibly open on the original date.
+                    selector = _overview_filter(doc, walker, date_filter=True)
+                    options = matching_options(doc)
+                    click = getattr(backend, "click_element_point", None)
+                    if (win is None or not callable(click) or len(options) != 1
+                            or _overview_selected_date(selector, start_yesterday, walker) != pending_date
+                            or _overview_filter_label(_overview_filter(doc, walker, date_filter=False), walker) != "全部职位"
+                            or yesterday_china_iso() != start_yesterday):
+                        return False
+                    try:
+                        return click(win.hwnd, options[0])
+                    except BossElectronError:
+                        return False
+                opened_here = not matching_options(doc)
+                if opened_here and not dispatch(
+                    _overview_filter(doc, walker, date_filter=date_filter), once=True, prefer_invoke=True,
+                ):
                     return False
-                deadline = self._monotonic() + 0.65
+                deadline = self._monotonic() + min(2.5, max(0.65, float(wait_seconds)))
                 while self._monotonic() < deadline and not blocked and yesterday_china_iso() == start_yesterday:
                     doc = read_document()
                     options = matching_options(doc)
                     if len(options) == 1:
-                        if dispatch(options[0], once=True):
+                        if dispatch(options[0], once=True, option=True, prefer_invoke=True):
                             return True
                         break
                     if options:
                         break
                     self._sleep(0.125)
-                dispatch(_overview_filter(read_document(), walker, date_filter=date_filter))
+                if opened_here:
+                    dispatch(
+                        _overview_filter(read_document(), walker, date_filter=date_filter),
+                        once=True, prefer_invoke=True,
+                    )
                 return False
 
             def record(parsed: dict[str, Any], job_title: str = "", job_id: str = "") -> dict[str, Any]:
@@ -6740,6 +7012,11 @@ class BossElectronAdapter:
                 return item
 
             actual_date, scope, before = snapshot(read_document())
+            baseline_deadline = self._monotonic() + max(0.75, float(wait_seconds))
+            while (not blocked and not (actual_date and scope and before["found_count"])
+                   and self._monotonic() < baseline_deadline and yesterday_china_iso() == start_yesterday):
+                self._sleep(0.125)
+                actual_date, scope, before = snapshot(read_document())
             summary: dict[str, Any] = {}
             failure_code = "performance_date_unverified"
             if actual_date and scope and yesterday_china_iso() == start_yesterday:
@@ -6760,13 +7037,17 @@ class BossElectronAdapter:
                         actual_date = today if before.get("verified") else ""
                     if actual_date:
                         switched = actual_date != target_date
-                        if not switched or select_filter(
-                            lambda label: label in (target_label, target_date)
-                            or (target_date == start_yesterday and label in ("昨日", "昨日数据", "昨天")),
-                            date_filter=True,
-                        ):
+                        def target_option(label: str) -> bool:
+                            return label in (target_label, target_date) or (
+                                target_date == start_yesterday and label in ("昨日", "昨日数据", "昨天")
+                            )
+
+                        if not switched or select_filter(target_option, date_filter=True):
                             summary = wait_for_snapshot(target_date, scope, before, wait_seconds, switched=switched)
-                    if snapshot(read_document())[0] == target_date:
+                        if (switched and not summary.get("verified")
+                                and select_filter(target_option, date_filter=True, pending_date=actual_date)):
+                            summary = wait_for_snapshot(target_date, scope, before, wait_seconds, switched=True)
+                    if current_filters()[0] == target_date:
                         failure_code = ("performance_metrics_incomplete" if 0 < summary.get("found_count", 0)
                                         < len(_PERFORMANCE_METRIC_KEYS) else "performance_refresh_unverified")
 
@@ -6774,7 +7055,9 @@ class BossElectronAdapter:
                 all_metrics = dict(summary["metrics"])
                 records.append(record(summary))
 
-            if records and collect_per_job and dispatch(_overview_filter(read_document(), walker, date_filter=False)):
+            if records and collect_per_job and dispatch(
+                _overview_filter(read_document(), walker, date_filter=False), prefer_invoke=True,
+            ):
                 self._sleep(0.125)
                 pairs = _extract_data_recruit_dropdown_elements(read_document(), walker=walker, include_closed=False)
                 discovered_titles = [job["title"] for job, _ in pairs if is_open_boss_job(job)]
@@ -6788,7 +7071,7 @@ class BossElectronAdapter:
                         skipped_jobs.append(title)
                         continue
                     if not menu_open:
-                        if not dispatch(_overview_filter(read_document(), walker, date_filter=False)):
+                        if not dispatch(_overview_filter(read_document(), walker, date_filter=False), prefer_invoke=True):
                             skipped_jobs.append(title)
                             break
                         self._sleep(0.125)
@@ -6797,7 +7080,7 @@ class BossElectronAdapter:
                         read_document(), walker=walker, include_closed=False,
                     )
                     options = [node for item, node in current_pairs if item["key"] == job["key"]]
-                    if len(options) != 1 or not dispatch(options[0], once=True):
+                    if len(options) != 1 or not dispatch(options[0], once=True, option=True, prefer_invoke=True):
                         records.append(record({}, title, job.get("boss_job_id", "")))
                         skipped_jobs.append(title)
                         break
@@ -6808,14 +7091,14 @@ class BossElectronAdapter:
                     else:
                         records.append(record(parsed, title, job.get("boss_job_id", "")))
                         skipped_jobs.append(title)
-                    previous = snapshot(read_document())[2]
+                    previous = parsed if parsed.get("verified") else snapshot(read_document())[2]
 
                 if menu_open:
-                    dispatch(_overview_filter(read_document(), walker, date_filter=False))
-                if snapshot(read_document())[1] != "全部职位":
+                    dispatch(_overview_filter(read_document(), walker, date_filter=False), prefer_invoke=True)
+                if current_filters()[1] != "全部职位":
                     select_filter(lambda label: label == "全部职位", date_filter=False)
 
-            captured_date, _, _ = snapshot(read_document())
+            captured_date, _ = current_filters()
             day_changed = yesterday_china_iso() != start_yesterday
             if day_changed or captured_date != target_date:
                 records.clear()
@@ -7255,44 +7538,73 @@ class BossElectronAdapter:
                             return switched_items
         return items
 
-    def _click_chat_row(self, target: dict[str, Any], known_job_titles: Any) -> tuple[bool, tuple[int, int] | None]:
+    def _click_chat_row(
+        self, target: dict[str, Any], known_job_titles: Any, *,
+        coordinate_only: bool = False, before_action: Callable[[], bool] | None = None,
+    ) -> tuple[bool, tuple[int, int] | None]:
         """Reacquire the target row by identity before using its current physical bounds."""
         matches = [
             row for row in self.scan_chat_conversations(known_job_titles=known_job_titles)
             if row.get("conversation_id") == target["conversation_id"]
             and row.get("candidate_name") == target["candidate_name"]
             and row.get("job_title") == target["job_title"]
+            and (not target.get("native_conversation_id")
+                 or row.get("native_conversation_id") == target["native_conversation_id"])
+            and (not target.get("native_candidate_id")
+                 or row.get("native_candidate_id") == target["native_candidate_id"])
             and row.get("identity_collision_count", 1) == target.get("identity_collision_count", 1)
             and (not target.get("require_unread") or row.get("is_unread"))
         ]
         window = self.bound_window
         if len(matches) != 1 or window is None:
             return False, None
+        if matches[0].get("is_selected") is not False or matches[0].get("identity_ambiguous"):
+            return False, None
         row = matches[0]["element"]
         if not _is_live_element(row) or _element_is_offscreen(row):
             return False, None
-        try:
-            self.dispatch_action_once(row)
-            return True, None
-        except BossElectronError as exc:
-            if str(exc).startswith("uia3_action_dispatch_failed"):
-                return True, None  # An invoked action may complete after the provider reports failure.
-            if not str(exc).startswith("uia3_no_supported_action_pattern"):
+        walker = self._resolve_walker(None)
+        name_nodes = [
+            child for child in iter_raw_descendants(row, walker=walker, max_nodes=40)
+            if _element_control_type(child) == CT_GROUP and not _element_is_offscreen(child)
+            and " ".join(_element_name(child).split()) == target["candidate_name"]
+            and not iter_raw_children(child, walker)
+        ]
+        name_node = name_nodes[0] if len(name_nodes) == 1 else None
+        if not coordinate_only:
+            # Chromium exposes a working Invoke on the name even when the row's
+            # Legacy default action fails. Resolve the pattern before the final guard.
+            name_invoke = None
+            if name_node is not None:
+                try:
+                    assert_safe_action_target(name_node, walker=walker)
+                    name_invoke = _resolve_invoke_action(name_node)
+                except BossElectronError:
+                    pass
+            if before_action is not None and not before_action():
                 return False, None
+            if name_invoke is not None:
+                try:
+                    name_invoke()
+                except Exception:
+                    # The provider may deliver the action before reporting an error.
+                    pass
+                return True, None
+            try:
+                self.dispatch_action_once(row)
+                return True, None
+            except BossElectronError as exc:
+                if str(exc).startswith("uia3_action_dispatch_failed"):
+                    return True, None  # An invoked action may complete after the provider reports failure.
+                if not str(exc).startswith("uia3_no_supported_action_pattern"):
+                    return False, None
         bounds = _element_bounds(row)
         if bounds["width"] <= 0 or bounds["height"] <= 0:
             return False, None
         x = bounds["x"] + bounds["width"] // 2
         y = bounds["y"] + bounds["height"] // 2
-        walker = self._resolve_walker(None)
-        for child in iter_raw_descendants(row, walker=walker, max_nodes=40):
-            if (
-                _element_control_type(child) != CT_GROUP or _element_is_offscreen(child)
-                or " ".join(_element_name(child).split()) != target["candidate_name"]
-                or iter_raw_children(child, walker)
-            ):
-                continue
-            name_bounds = _element_bounds(child)
+        if name_node is not None:
+            name_bounds = _element_bounds(name_node)
             nx = name_bounds["x"] + name_bounds["width"] // 2
             ny = name_bounds["y"] + name_bounds["height"] // 2
             if (
@@ -7301,8 +7613,11 @@ class BossElectronAdapter:
                 and bounds["y"] <= ny < bounds["y"] + bounds["height"]
             ):
                 x, y = nx, ny
-                break
-        did_click = self.backend.click_screen_point(window.hwnd, x, y)
+        if before_action is not None and not before_action():
+            return False, None
+        click_element = getattr(self.backend, "click_element_point", None)
+        did_click = (click_element(window.hwnd, row, (x, y)) if callable(click_element)
+                     else self.backend.click_screen_point(window.hwnd, x, y))
         return did_click, (x, y) if did_click else None
 
     def open_chat_conversation(
@@ -7329,11 +7644,46 @@ class BossElectronAdapter:
         target = dict(item, candidate_name=expected_name, job_title=expected_job, conversation_id=expected_id)
         was_selected = bool(item.get("is_selected"))
         clicked = False
+        uia_action_dispatched = False
         click_points: list[tuple[int, int]] = []
         last_dialog: dict[str, Any] = {}
         reason = "conversation_row_not_clickable"
         phase_timeout = max(0.15, float(timeout_s) / 2)
         attempt = 0
+        baseline: tuple[Any, ...] | None = None
+        pane_unchanged = True
+        fallback_block: dict[str, Any] = {}
+
+        def pane_identity(dialog: dict[str, Any]) -> tuple[Any, ...] | None:
+            diagnostics = dialog.get("chat_diagnostics") or {}
+            if dialog.get("ok") and dialog.get("candidate_name") and dialog.get("job_title"):
+                return (dialog["candidate_name"], dialog["job_title"], dialog.get("selected_row_id"),
+                        dialog.get("native_conversation_id"), dialog.get("native_candidate_id"))
+            if (dialog.get("reason") == "no_open_chat_dialog"
+                    and diagnostics.get("selected_row_count") == 0
+                    and not diagnostics.get("has_header_name") and not diagnostics.get("has_header_title")):
+                return ("empty",)
+            return None
+
+        def before_action(*, verify_unchanged: bool) -> bool:
+            if verify_unchanged:
+                current = self.read_current_chat_dialog(known_job_titles=known_job_titles)
+                if baseline is None or pane_identity(current) != baseline:
+                    return False
+            cancel = cancel_check_fn() if cancel_check_fn is not None else None
+            state = self.detect_state(ax_timeout_s=0.3)
+            abort = _detect_state_chat_abort_reason(state)
+            if not abort and state.get("active_module") not in (None, "", "unknown", "chat"):
+                abort = "chat_page_not_open"
+            error = self.detect_boss_app_error_window()
+            cancel = cancel or (cancel_check_fn() if cancel_check_fn is not None else None)
+            if cancel or abort or error is not None:
+                fallback_block.update(ok=False, reason=f"cancelled:{cancel}" if cancel else abort or "boss_app_error")
+                if error is not None:
+                    fallback_block["boss_error"] = error
+                return False
+            return True
+
         input_deadline = self._monotonic() + max(0.15, float(timeout_s))
         while attempt < 2:
             cancel = cancel_check_fn() if cancel_check_fn is not None else None
@@ -7347,26 +7697,42 @@ class BossElectronAdapter:
             abort = _detect_state_chat_abort_reason(state)
             if abort is not None:
                 return {"ok": False, "reason": abort}
-            if not clicked and (not was_selected or attempt):
+            retry_coordinate = bool(attempt and clicked and not click_points and pane_unchanged
+                                    and not was_selected)
+            if retry_coordinate or (not clicked and not was_selected):
                 cancel = cancel_check_fn() if cancel_check_fn is not None else None
                 if cancel:
                     return {"ok": False, "reason": f"cancelled:{cancel}"}
                 try:
-                    did_click, point = self._click_chat_row(target, known_job_titles)
+                    if not attempt:
+                        initial = self.read_current_chat_dialog(known_job_titles=known_job_titles)
+                        baseline = pane_identity(initial)
+                        if initial.get("selected_row_id") == expected_id:
+                            was_selected = True
+                    did_click, point = (False, None) if was_selected else self._click_chat_row(
+                        target, known_job_titles, coordinate_only=retry_coordinate,
+                        before_action=lambda: before_action(verify_unchanged=retry_coordinate),
+                    )
                 except BossElectronError as exc:
                     if str(exc) != "foreground_input_deferred":
                         raise
-                    if self._monotonic() >= input_deadline:
+                    if retry_coordinate or self._monotonic() >= input_deadline:
                         return {"ok": False, "reason": "foreground_input_deferred"}
                     self._sleep(0.15)
                     continue
+                if did_click and point is None:
+                    uia_action_dispatched = True
                 if point is not None:
                     click_points.append(point)
+                if fallback_block:
+                    return fallback_block
                 clicked |= did_click
-                if not did_click:
+                if not did_click and not was_selected and not retry_coordinate:
                     attempt += 1
                     continue
 
+            # UIA discovery and the baseline read can outlast the verification
+            # interval. Budget each verification phase from the dispatch.
             deadline = self._monotonic() + phase_timeout
             while True:
                 cancel = cancel_check_fn() if cancel_check_fn is not None else None
@@ -7380,6 +7746,7 @@ class BossElectronAdapter:
                 if abort is not None:
                     return {"ok": False, "reason": abort}
                 last_dialog = self.read_current_chat_dialog(known_job_titles=known_job_titles)
+                pane_unchanged &= baseline is not None and pane_identity(last_dialog) == baseline
                 reason = str(last_dialog.get("reason") or "conversation_not_opened")
                 if last_dialog.get("ok"):
                     matched, reason = _chat_dialog_matches_expected(
@@ -7388,6 +7755,7 @@ class BossElectronAdapter:
                         expected_job=expected_job,
                         expected_conv_id=expected_id,
                         expected_native_conv_id=str(item.get("native_conversation_id") or ""),
+                        expected_native_candidate_id=str(item.get("native_candidate_id") or ""),
                     )
                     selected_id = last_dialog.get("selected_row_id")
                     # A present selection must be the exact target. When two visible rows
@@ -7408,6 +7776,7 @@ class BossElectronAdapter:
 
         diagnostics = dict(last_dialog.get("chat_diagnostics") or {})
         diagnostics["click_points"] = click_points
+        diagnostics["uia_action_dispatched"] = uia_action_dispatched
         return {
             "ok": False,
             "reason": "conversation_switch_timeout" if clicked else (
@@ -8113,6 +8482,7 @@ def _chat_dialog_matches_expected(
     expected_job: str = "",
     expected_conv_id: str = "",
     expected_native_conv_id: str = "",
+    expected_native_candidate_id: str = "",
 ) -> tuple[bool, str]:
     valid_id, id_reason = _has_valid_chat_identity(dialog)
     if not valid_id:
@@ -8136,6 +8506,9 @@ def _chat_dialog_matches_expected(
         return False, "conversation_candidate_mismatch"
     if exp_job and not _chat_job_titles_compatible(exp_job, cur_job):
         return False, "conversation_job_mismatch"
+    dialog_candidate_id = str(dialog.get("native_candidate_id") or "").strip()
+    if expected_native_candidate_id and dialog_candidate_id and dialog_candidate_id != expected_native_candidate_id:
+        return False, "conversation_id_mismatch"
     if exp_native:
         if dialog_native and dialog_native != exp_native:
             return False, "conversation_id_mismatch"

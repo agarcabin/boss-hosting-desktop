@@ -97,17 +97,23 @@ class _TreeWalker:
 
     def __init__(self, root: _Node) -> None:
         self._next: dict[int, _Node | None] = {}
+        self._parent: dict[int, _Node] = {}
         self._index(root)
 
     def _index(self, node: _Node) -> None:
         kids = getattr(node, "children", []) or []
         for idx, child in enumerate(kids):
             self._next[id(child)] = kids[idx + 1] if idx + 1 < len(kids) else None
+            self._parent[id(child)] = node
             self._index(child)
 
     def refresh(self, root: _Node) -> None:
         self._next.clear()
+        self._parent.clear()
         self._index(root)
+
+    def GetParentElement(self, el: _Node):
+        return self._parent.get(id(el))
 
     def GetFirstChildElement(self, el: _Node):
         kids = getattr(el, "children", []) or []
@@ -507,6 +513,12 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
 
         for case, expect in (
             ("today_default", "ok"),
+            ("classless_dropdown", "ok"),
+            ("expanded_high_dpi", "ok"),
+            ("adjacent_same_metrics", "ok"),
+            ("adjacent_same_after_loading", "ok"),
+            ("changed_without_spinner", "ok"),
+            ("guarded_option_fallback", "ok"),
             ("already_selected", "ok"),
             ("ineffective_click", "performance_date_unverified"),
             ("asynchronous_old_metrics", "ok"),
@@ -518,7 +530,7 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
             with self.subTest(case=case):
                 clock = _FakeClock()
                 backend = _FakeBackend()
-                bounds = {"x": 0, "y": 0, "width": 800, "height": 600}
+                bounds = {"x": 0, "y": 0, "width": 800, "height": 900}
                 root = _Node(be.CT_DOCUMENT, bounds=bounds)
                 walker = _TreeWalker(root)
                 backend.walker = walker
@@ -527,7 +539,7 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
                     url="https://www.zhipin.com/web/client/data-recruit",
                 )]
                 selected = case == "already_selected"
-                menu_open = False
+                menu_open = case == "expanded_high_dpi"
                 clicked = 0
                 started = clock.now if selected else None
                 finished = clock.now if selected else None
@@ -548,13 +560,27 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
                     menu_open = not menu_open
                     rebuild()
 
+                if case == "guarded_option_fallback":
+                    def click_option(_hwnd, option):
+                        self.assertTrue(menu_open)
+                        self.assertEqual(option.CurrentName, f"回查{target}")
+                        select()
+                        return True
+
+                    backend.click_element_point = click_option
+
                 def rebuild() -> None:
                     new_content = finished is not None and clock.now >= finished
+                    cleared = case == "adjacent_same_after_loading" and started is not None and not new_content
                     nodes = [
                         _Node(be.CT_BUTTON, cls="ui-dropmenu-label", aid="bossAccountId:sample-account"),
-                        _Node(be.CT_TEXT, name=f"数据概览 {target}" if new_content else "数据概览"),
+                        _Node(be.CT_TEXT, name=f"数据概览 {target}"
+                              if new_content and case not in ("adjacent_same_after_loading", "changed_without_spinner")
+                              else "数据概览"),
                         _Node(be.CT_BUTTON, name=f"回查{target}" if selected else "今日数据",
-                              bounds={"x": 24, "y": 38, "width": 140, "height": 26}, on_invoke=toggle),
+                              bounds={"x": 440, "y": 210, "width": 140, "height": 46}
+                              if case == "expanded_high_dpi"
+                              else {"x": 24, "y": 38, "width": 140, "height": 26}, on_invoke=toggle),
                         _Node(be.CT_BUTTON, name="全部职位",
                               bounds={"x": 624, "y": 38, "width": 140, "height": 26}),
                         # Exact target text outside the filter must never count as selected.
@@ -564,16 +590,37 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
                             bounds={"x": 24, "y": 38, "width": 140, "height": 26},
                         )]),
                     ]
+                    if case == "classless_dropdown":
+                        nodes[2] = _Node(
+                            be.CT_GROUP,
+                            bounds={"x": 158, "y": 218, "width": 140, "height": 32},
+                            children=[
+                                _Node(be.CT_TEXT, name=f"{target}数据" if selected else "今日数据"),
+                                _Node(be.CT_GROUP),
+                            ],
+                            on_invoke=toggle,
+                        )
+                        nodes[3] = _Node(
+                            be.CT_GROUP,
+                            bounds={"x": 620, "y": 25, "width": 160, "height": 32},
+                            children=[_Node(be.CT_TEXT, name="全部职位"), _Node(be.CT_GROUP)],
+                        )
                     if menu_open:
-                        nodes.append(_Node(be.CT_LIST_ITEM, name=f"回查{target}", on_invoke=select))
-                    if case == "all_zero" and started is not None and not new_content:
+                        nodes.append(_Node(
+                            be.CT_LIST_ITEM,
+                            name="" if case == "classless_dropdown" else f"回查{target}",
+                            children=[_Node(be.CT_TEXT, name=f"回查{target}")] if case == "classless_dropdown" else [],
+                            on_invoke=(lambda: None) if case == "guarded_option_fallback" else select,
+                        ))
+                    if cleared or (case == "all_zero" and started is not None and not new_content):
                         nodes.append(_Node(be.CT_TEXT, name="加载中"))
                     for index, label in enumerate(labels):
                         if case == "partial" and new_content and index == 2:
                             continue
                         nodes.append(_Node(be.CT_TEXT, name=label))
-                        if case != "partial" or not new_content or index != 0:
-                            value = 0 if case == "all_zero" else 7 if new_content else 99
+                        if not cleared and (case != "partial" or not new_content or index != 0):
+                            same_metrics = case in ("adjacent_same_metrics", "adjacent_same_after_loading")
+                            value = 0 if case == "all_zero" else (7 if new_content or same_metrics else 99)
                             nodes.append(_Node(be.CT_TEXT, name=str(value)))
                     root.children = nodes
                     walker.refresh(root)
@@ -623,6 +670,37 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
         self.assertEqual(parsed["metric_status"]["viewed_by_me"], "unreadable")
         self.assertEqual(parsed["metric_status"]["chatted_by_me"], "unreadable")
         self.assertEqual(parsed["metric_status"]["resumes_received"], "missing")
+
+    def test_metric_card_uses_value_above_comparison_instead_of_tree_order(self) -> None:
+        def text(name: str, y: int, x: int = 20) -> _Node:
+            return _Node(be.CT_TEXT, name=name, bounds={"x": x, "y": y, "width": 32, "height": 20})
+
+        card = _Node(be.CT_GROUP, children=[
+            _Node(be.CT_GROUP, children=[text("我看过", 20), text("说明", 20, 70)]),
+            text("较昨日", 125),
+            text("12", 125, 80),
+            text("0", 63),
+        ])
+        root = _Node(be.CT_DOCUMENT, children=[text("数据概览", 0), card])
+        parsed = be.extract_performance_metrics_from_document(root, walker=_TreeWalker(root))
+        self.assertEqual(parsed["metrics"], {"viewed_by_me": 0})
+        self.assertEqual(parsed["metric_status"]["viewed_by_me"], "observed")
+
+    def test_data_job_option_keeps_title_separate_from_metadata(self) -> None:
+        option = _Node(be.CT_LIST_ITEM, children=[
+            _Node(be.CT_TEXT, name="装配岗/7-8K"),
+            _Node(be.CT_TEXT, name="集"),
+            _Node(be.CT_TEXT, name="示例市"),
+            _Node(be.CT_TEXT, name="7000元起"),
+        ])
+        date_option = _Node(be.CT_LIST_ITEM, children=[_Node(be.CT_TEXT, name="2026-12-10数据")])
+        root = _Node(be.CT_DOCUMENT, children=[option, date_option])
+        rows = be._extract_data_recruit_dropdown_elements(root, walker=_TreeWalker(root))
+        self.assertEqual([(job["title"], node) for job, node in rows], [("装配岗/7-8K", option)])
+        self.assertTrue(rows[0][0]["is_collective"])
+        self.assertEqual(len(be.merge_boss_published_jobs(
+            [{"title": "装配岗/7-8K", "city": "示例市", "status": "active"}], [rows[0][0]],
+        )), 1)
 
     def test_end_to_end_collect_yesterday_performance_ingest_and_mapping_metrics_sync(self) -> None:
         _PlatformStubHandler.state = {

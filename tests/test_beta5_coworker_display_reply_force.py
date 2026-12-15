@@ -440,8 +440,7 @@ class _FakeSecondaryStuckBoss:
 
 
 class TestBeta5SecondaryDisplayDpiAndAntiStuck(unittest.TestCase):
-    def test_100pct_dpi_secondary_monitor_small_close_and_next_buttons_extracted(self):
-        """At 100% DPI on secondary monitor (`x=2560`), `16x16` close `×` and `20x20` next `>` must be recognized."""
+    def test_secondary_monitor_requires_semantic_resume_navigation(self):
         walker = _MockWalker()
         close_node = _MockUiaNode(
             be.CT_GROUP, name="", legacy_action="点击", bounds={"x": 4148, "y": 72, "width": 16, "height": 16}
@@ -470,8 +469,14 @@ class TestBeta5SecondaryDisplayDpiAndAntiStuck(unittest.TestCase):
         ov = be.extract_resume_overlay(root, walker=walker)
         self.assertIsNotNone(ov)
         assert ov is not None
-        self.assertIs(ov.close_button, close_node, "16x16 unnamed close button on 100% DPI secondary monitor must be detected")
-        self.assertIs(ov.next_button, next_node, "20x20 unnamed next button on 100% DPI secondary monitor must be detected")
+        self.assertIsNone(ov.close_button)
+        self.assertIsNone(ov.next_button)
+        close_node.CurrentControlType = be.CT_BUTTON
+        close_node.CurrentName = "关闭"
+        next_node.CurrentName = "下一位"
+        verified = be.extract_resume_overlay(root, walker=walker)
+        self.assertIs(verified.close_button, close_node)
+        self.assertIs(verified.next_button, next_node)
         self.assertEqual(ov.candidate_name, "王女士")
         other_ov = be.ResumeOverlay(
             dialog_element="dlg",

@@ -83,19 +83,6 @@ def _resolve_platform_client(cfg, explicit_client=None):
         return explicit_client
     if isinstance(cfg, dict) and cfg.get('platform_client') is not None:
         return cfg['platform_client']
-    if isinstance(cfg, dict) and cfg.get('disable_platform_knowledge'):
-        return None
-    try:
-        import platform_client as pc_mod
-        import state_paths
-
-        if not state_paths.platform_session_path().is_file():
-            return None
-        client = pc_mod.PlatformClient()
-        if client.is_authenticated and not client.offline_mode and not client.is_guest:
-            return client
-    except Exception:
-        return None
     return None
 
 
@@ -172,11 +159,11 @@ def validate_cloud_url(value):
     return raw.rstrip('/') + '/'
 
 
-def resolve_cloud_url(cfg):
+def resolve_cloud_url(cfg, *, platform_client=None):
     raw = (
         (cfg or {}).get('cloud_url')
         or os.environ.get('BOSS_KB_URL')
-        or load_bundled_setting('rag_base_url', 'cloud_url', 'base_url')
+        or load_bundled_setting('rag_base_url', 'cloud_url', 'base_url', platform_client=platform_client)
     )
     url = validate_cloud_url(raw)
     if not url:
@@ -186,24 +173,24 @@ def resolve_cloud_url(cfg):
     return url
 
 
-def resolve_console_url(cfg, base_url=None):
+def resolve_console_url(cfg, base_url=None, *, platform_client=None):
     raw = (
         (cfg or {}).get('cloud_console_url')
         or os.environ.get('BOSS_KB_CONSOLE_URL')
-        or load_bundled_setting('rag_console_url', 'cloud_console_url', 'console_url')
+        or load_bundled_setting('rag_console_url', 'cloud_console_url', 'console_url', platform_client=platform_client)
     )
     if raw:
         return validate_cloud_url(raw)
-    base = base_url or resolve_cloud_url(cfg)
+    base = base_url or resolve_cloud_url(cfg, platform_client=platform_client)
     parsed = urllib.parse.urlparse(base)
     return f'{parsed.scheme}://{parsed.netloc}/console/'
 
 
-def resolve_cloud_username(cfg):
+def resolve_cloud_username(cfg, *, platform_client=None):
     username = str(
         (cfg or {}).get('cloud_username')
         or os.environ.get('BOSS_KB_USERNAME')
-        or load_bundled_setting('rag_username', 'cloud_username', 'username')
+        or load_bundled_setting('rag_username', 'cloud_username', 'username', platform_client=platform_client)
         or ''
     ).strip()
     if not username:
@@ -221,18 +208,18 @@ class Cloud:
         self._legacy_configured = False
         if self.use_platform_knowledge():
             try:
-                self.base = resolve_cloud_url(self.cfg)
-                self.console_base = resolve_console_url(self.cfg, self.base)
-                self.username = resolve_cloud_username(self.cfg)
+                self.base = resolve_cloud_url(self.cfg, platform_client=self.platform_client)
+                self.console_base = resolve_console_url(self.cfg, self.base, platform_client=self.platform_client)
+                self.username = resolve_cloud_username(self.cfg, platform_client=self.platform_client)
                 self._legacy_configured = True
             except ValueError:
                 self.base = self.platform_client.base_url.rstrip('/') + '/'
                 self.console_base = self.base
                 self.username = str((self.platform_client.user or {}).get('username') or 'platform')
         else:
-            self.base = resolve_cloud_url(self.cfg)
-            self.console_base = resolve_console_url(self.cfg, self.base)
-            self.username = resolve_cloud_username(self.cfg)
+            self.base = resolve_cloud_url(self.cfg, platform_client=self.platform_client)
+            self.console_base = resolve_console_url(self.cfg, self.base, platform_client=self.platform_client)
+            self.username = resolve_cloud_username(self.cfg, platform_client=self.platform_client)
             self._legacy_configured = True
         self.jar = http.cookiejar.CookieJar()
         self.opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(self.jar))
@@ -283,7 +270,7 @@ class Cloud:
         data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode('utf-8')
         headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
         if api:
-            token = load_key(self.cfg)
+            token = load_key(self.cfg, platform_client=self.platform_client)
             if not token:
                 raise ValueError('cloud_api_key_required')
             headers['X-API-Key'] = token

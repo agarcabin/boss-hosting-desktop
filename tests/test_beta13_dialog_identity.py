@@ -535,7 +535,10 @@ class _DialogAdapter(be.BossElectronAdapter):
 
     def read_current_chat_dialog(self, **_kwargs):
         self.reads = getattr(self, "reads", 0) + 1
-        return self.dialogs[min(self.reads - 1, len(self.dialogs) - 1)]
+        if self.reads == 1 or not self.dialogs:
+            return {"ok": False, "reason": "no_open_chat_dialog",
+                    "chat_diagnostics": {"selected_row_count": 0}}
+        return self.dialogs[min(self.reads - 2, len(self.dialogs) - 1)]
 
 
 class DialogMouseClickTests(unittest.TestCase):
@@ -641,6 +644,8 @@ class Win32MouseTests(unittest.TestCase):
                 backend.click_screen_point(1, -240, 107)
             ready.side_effect = None
             ready.return_value = True
+            self.assertFalse(backend.click_screen_point(1, -240, 107, verify_target=lambda: False))
+            user32.PostMessageW.assert_not_called()
             user32.GetAncestor.return_value = 4
             self.assertFalse(backend.click_screen_point(1, -240, 107))
             user32.PostMessageW.assert_not_called()

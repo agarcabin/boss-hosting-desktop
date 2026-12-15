@@ -700,6 +700,13 @@ class _RetryTask:
     last_error: str = ""
 
 
+_LEGACY_PLATFORM_SESSION_FIELDS = (
+    "platform_access_token", "platform_user_json", "platform_ai_profile_json",
+    "platform_rag_profile_json", "platform_rag_runtime_json", "platform_auto_login",
+    "platform_offline_mode",
+)
+
+
 class PlatformClient:
     """Thread-safe stdlib HTTP client for the Unified Recruiting Platform."""
 
@@ -793,9 +800,7 @@ class PlatformClient:
         self._saved_username: str = ""
         self._saved_password: str = ""
         self._remember_password: bool = True
-        self._auto_login: bool = True
         self._auto_launch_boss: bool = True
-        self._auto_login_paused: bool = False
         self._retry_queue: deque[_RetryTask] = deque(maxlen=self._max_retry_queue)
 
         self._load_persisted_session()
@@ -812,16 +817,6 @@ class PlatformClient:
             data = self._store.load()
         except Exception:
             data = {}
-        self._access_token = str(data.get("platform_access_token") or "").strip()
-        self._user = _normalize_user(_safe_json_loads(data.get("platform_user_json", "")))
-        self._ai_profile = _normalize_ai_profile(_safe_json_loads(data.get("platform_ai_profile_json", "")))
-        self._rag_profile = _normalize_rag_profile(_safe_json_loads(data.get("platform_rag_profile_json", "")))
-        raw_runtime = _safe_json_loads(data.get("platform_rag_runtime_json", ""))
-        self._rag_runtime = (
-            {str(k): str(v) for k, v in raw_runtime.items() if isinstance(k, str) and v}
-            if isinstance(raw_runtime, dict)
-            else None
-        )
         raw_mapping = _safe_json_loads(data.get("platform_active_mapping_json", ""))
         self._active_mapping = dict(raw_mapping) if isinstance(raw_mapping, dict) and raw_mapping else None
         raw_daily_map = _safe_json_loads(data.get("platform_daily_mappings_json", ""))
@@ -838,23 +833,15 @@ class PlatformClient:
             title_key = str(self._active_mapping["boss_published_title"]).strip()
             if title_key and title_key not in self._daily_mappings:
                 self._daily_mappings[title_key] = dict(self._active_mapping)
-        self._offline_mode = str(data.get("platform_offline_mode") or "").strip() == "1"
         self._saved_username = str(data.get("platform_saved_username") or "").strip()
         self._saved_password = str(data.get("platform_saved_password") or "")
         self._remember_password = _parse_dpapi_bool(data.get("platform_remember_password"), default=True)
-        self._auto_login = _parse_dpapi_bool(data.get("platform_auto_login"), default=True)
         self._auto_launch_boss = _parse_dpapi_bool(data.get("platform_auto_launch_boss"), default=True)
         if not self._remember_password:
             self._saved_password = ""
-            self._auto_login = False
-        # Older clients persisted live tokens regardless of the startup option.
-        if not self._auto_login:
-            self._access_token = ""
-            self._user = self._ai_profile = self._rag_profile = self._rag_runtime = None
-
         raw_url = str(data.get("platform_base_url") or "").strip()
         custom_flag = str(data.get("platform_base_url_custom") or "").strip() == "1"
-        has_active_session = bool(self._access_token and self._user)
+        was_bound_to_legacy_session = bool(data.get("platform_access_token") and data.get("platform_user_json"))
         migrated_legacy_default = False
 
         if raw_url:
@@ -865,9 +852,9 @@ class PlatformClient:
             if not normalized:
                 self._base_url = DEFAULT_PLATFORM_BASE_URL
                 self._base_url_custom = False
-            elif is_legacy_default_base_url(normalized) and not has_active_session and not custom_flag:
+            elif is_legacy_default_base_url(normalized) and not was_bound_to_legacy_session and not custom_flag:
                 # Smoothly migrate legacy 127.0.0.1:8095 / localhost:8095 defaults to cloud /platform
-                # while keeping logged-in sessions and explicitly customized local dev URLs intact.
+                # while keeping previously bound servers and explicitly customized local dev URLs intact.
                 self._base_url = DEFAULT_PLATFORM_BASE_URL
                 self._base_url_custom = False
                 migrated_legacy_default = True
@@ -878,7 +865,8 @@ class PlatformClient:
             self._base_url = DEFAULT_PLATFORM_BASE_URL
             self._base_url_custom = False
 
-        if migrated_legacy_default:
+        # Clear obsolete platform session fields without touching other stored credentials.
+        if migrated_legacy_default or any(data.get(key) for key in _LEGACY_PLATFORM_SESSION_FIELDS):
             try:
                 self._persist_session()
             except Exception:
@@ -886,24 +874,18 @@ class PlatformClient:
 
     def _persist_session(self) -> None:
         patch = {
+            **dict.fromkeys(_LEGACY_PLATFORM_SESSION_FIELDS, ""),
             "platform_base_url": self._base_url,
             "platform_base_url_custom": "1" if self._base_url_custom else "",
-            "platform_access_token": self._access_token if self._auto_login else "",
-            "platform_user_json": json.dumps(self._user, ensure_ascii=False) if self._user else "",
-            "platform_ai_profile_json": json.dumps(self._ai_profile, ensure_ascii=False) if self._ai_profile else "",
-            "platform_rag_profile_json": json.dumps(self._rag_profile, ensure_ascii=False) if self._rag_profile else "",
-            "platform_rag_runtime_json": json.dumps(self._rag_runtime, ensure_ascii=False) if self._rag_runtime else "",
             "platform_active_mapping_json": (
                 json.dumps(self._active_mapping, ensure_ascii=False) if self._active_mapping else ""
             ),
             "platform_daily_mappings_json": (
                 json.dumps(self._daily_mappings, ensure_ascii=False) if self._daily_mappings else ""
             ),
-            "platform_offline_mode": "1" if self._offline_mode else "",
             "platform_saved_username": self._saved_username,
             "platform_saved_password": self._saved_password if self._remember_password else "",
             "platform_remember_password": "1" if self._remember_password else "0",
-            "platform_auto_login": "1" if self._auto_login else "0",
             "platform_auto_launch_boss": "1" if self._auto_launch_boss else "0",
         }
         self._store.update(patch)
@@ -1057,18 +1039,15 @@ class PlatformClient:
         with self._lock:
             return {
                 "remember_password": bool(self._remember_password),
-                "auto_login": bool(self._auto_login),
                 "auto_launch_boss": bool(self._auto_launch_boss),
                 "saved_username": self._saved_username,
                 "has_saved_password": bool(self._remember_password and self._saved_username and self._saved_password),
-                "auto_login_paused": bool(self._auto_login_paused),
             }
 
     def update_login_prefs(
         self,
         *,
         remember_password: bool | None = None,
-        auto_login: bool | None = None,
         auto_launch_boss: bool | None = None,
         clear_saved_password: bool = False,
     ) -> dict[str, Any]:
@@ -1077,11 +1056,6 @@ class PlatformClient:
                 self._remember_password = bool(remember_password)
                 if not self._remember_password:
                     self._saved_password = ""
-                    self._auto_login = False
-            if auto_login is not None:
-                self._auto_login = bool(auto_login)
-                if self._auto_login:
-                    self._remember_password = True
             if auto_launch_boss is not None:
                 self._auto_launch_boss = bool(auto_launch_boss)
             if clear_saved_password:
@@ -1323,7 +1297,6 @@ class PlatformClient:
         base_url: str | None = None,
         client_type: str = "desktop",
         remember_password: bool | None = None,
-        auto_login: bool | None = None,
         auto_launch_boss: bool | None = None,
         use_saved_password: bool = False,
     ) -> dict[str, Any]:
@@ -1378,11 +1351,8 @@ class PlatformClient:
             self._rag_profile = rag_obj
             self._rag_runtime = rag_rt
             self._offline_mode = False
-            self._auto_login_paused = False
             if remember_password is not None:
                 self._remember_password = bool(remember_password)
-            if auto_login is not None:
-                self._auto_login = bool(auto_login) and self._remember_password
             if auto_launch_boss is not None:
                 self._auto_launch_boss = bool(auto_launch_boss)
             self._saved_username = uname
@@ -1403,68 +1373,6 @@ class PlatformClient:
             )
         return out
 
-    def auto_login(self, *, base_url: str | None = None) -> dict[str, Any]:
-        """Silently authenticate using DPAPI-encrypted saved credentials when auto-login is enabled."""
-        with self._lock:
-            if self._offline_mode:
-                out = self.status()
-                out.update({"ok": False, "auto_logged_in": False, "skipped": True, "reason": "offline_mode"})
-                return out
-            if not self._auto_login or (base_url and normalize_base_url(base_url) != self._base_url):
-                out = self.status()
-                out.update({"ok": False, "auto_logged_in": False, "skipped": True, "reason": "auto_login_disabled"})
-                return out
-            if self._auto_login_paused:
-                out = self.status()
-                out.update({"ok": False, "auto_logged_in": False, "skipped": True, "reason": "paused_after_logout"})
-                return out
-            already_authed = self.is_authenticated
-            can_rel = bool(self._auto_login and self._remember_password and self._saved_username and self._saved_password)
-            saved_user = self._saved_username
-            saved_pwd = self._saved_password
-
-        if already_authed:
-            try:
-                refreshed = self.me()
-                refreshed.update({"ok": True, "auto_logged_in": True, "skipped": False, "reason": "session_restored"})
-                return refreshed
-            except PlatformClientError as exc:
-                if exc.status_code not in (401, 403):
-                    # Transient network issue: keep existing session or report error without clearing saved creds.
-                    out = self.status()
-                    out.update({
-                        "ok": True,
-                        "auto_logged_in": True,
-                        "skipped": False,
-                        "reason": "session_cached_offline_check",
-                        "refresh_error": str(exc),
-                    })
-                    return out
-                with self._lock:
-                    self._access_token = ""
-                    self._user = None
-                    self._persist_session()
-                # Access token expired -> fall through to re-login with DPAPI saved credentials if available.
-
-        if not can_rel:
-            out = self.status()
-            reason = "auto_login_disabled" if not self._auto_login else "no_saved_credentials"
-            out.update({"ok": False, "auto_logged_in": False, "skipped": True, "reason": reason})
-            return out
-
-        res = self.login(
-            saved_user,
-            saved_pwd,
-            base_url=base_url,
-            remember_password=self._remember_password,
-            auto_login=self._auto_login,
-            auto_launch_boss=self._auto_launch_boss,
-        )
-        res["auto_logged_in"] = True
-        res["skipped"] = False
-        res["reason"] = "credentials_auto_login"
-        return res
-
     def register(
         self,
         username: str,
@@ -1476,7 +1384,6 @@ class PlatformClient:
         base_url: str | None = None,
         client_type: str = "desktop",
         remember_password: bool | None = None,
-        auto_login: bool | None = None,
         auto_launch_boss: bool | None = None,
         **extra_fields: Any,
     ) -> dict[str, Any]:
@@ -1533,11 +1440,8 @@ class PlatformClient:
             self._rag_profile = rag_obj
             self._rag_runtime = rag_rt
             self._offline_mode = False
-            self._auto_login_paused = False
             if remember_password is not None:
                 self._remember_password = bool(remember_password)
-            if auto_login is not None:
-                self._auto_login = bool(auto_login) and self._remember_password
             if auto_launch_boss is not None:
                 self._auto_launch_boss = bool(auto_launch_boss)
             self._saved_username = uname
@@ -1591,9 +1495,6 @@ class PlatformClient:
             self._rag_runtime = None
             self._active_mapping = None
             self._active_wordbook = None
-            # Pause auto-login for this app session only so manual logout returns cleanly
-            # to the login box without entering a relogin loop while preserving DPAPI creds.
-            self._auto_login_paused = True
             if clear_saved_password:
                 self._saved_password = ""
             self._persist_session()
@@ -1698,6 +1599,32 @@ class PlatformClient:
             auth_required=True,
         )
         items = resp.get("items") if isinstance(resp.get("items"), list) else []
+        # The selector describes team publications. Resolve the current actor's
+        # effective source by exact wordbook ID, independently of catalog order.
+        try:
+            effective = self._request_json("GET", "/wordbooks/effective", auth_required=True)
+        except PlatformClientError:
+            effective = {}
+        by_id = {
+            row["wordbook_id"]: row for row in (effective.get("items") or [])
+            if isinstance(row, dict) and row.get("wordbook_id") is not None
+        }
+        for company in items:
+            if not isinstance(company, dict):
+                continue
+            for job in company.get("jobs") or []:
+                book = job.get("wordbook") if isinstance(job, dict) else None
+                if not isinstance(book, dict):
+                    continue
+                info = by_id.get(book.get("id"), {})
+                source = info.get("effective_source")
+                if source in ("local_override", "personal_override") or info.get("has_my_override"):
+                    book["effective_source"] = "personal_override"
+                elif source == "team_published":
+                    book["effective_source"] = source
+                    label = info.get("published_version_label") or info.get("version_label")
+                    if isinstance(label, str) and label.strip():
+                        book["version_label"] = label
         job_count = sum(len(comp.get("jobs") or []) for comp in items if isinstance(comp, dict))
         return {
             "items": items,
@@ -3413,6 +3340,14 @@ class PlatformClient:
 
         with self._lock:
             initial_len = len(self._retry_queue)
+            if not self._access_token:
+                return {
+                    "succeeded": 0,
+                    "requeued": 0,
+                    "dropped": 0,
+                    "deferred": initial_len,
+                    "remaining": initial_len,
+                }
         limit = initial_len if max_items is None else min(initial_len, max(0, int(max_items)))
         if limit <= 0:
             return {

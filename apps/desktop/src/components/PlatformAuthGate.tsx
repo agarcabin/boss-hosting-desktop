@@ -39,6 +39,7 @@ const ROLE_LABELS: Record<PlatformRole, string> = {
 interface PlatformAuthGateProps {
   status: PlatformStatusResult;
   standalone?: boolean;
+  connectionPending?: boolean;
   appVersion?: string;
   releaseChannel?: 'stable' | 'beta';
   onAuthenticated: (
@@ -53,12 +54,12 @@ interface PlatformAuthGateProps {
 
 /**
  * Standalone centered desktop login & whitelist registration window (and guest gate).
- * Includes 3 default-checked startup options persisted via Windows DPAPI (never plaintext):
- * 1) Remember Password, 2) Auto Login, 3) Launch BOSS on Login.
+ * Windows DPAPI stores the remembered password and launch preferences.
  */
 export function PlatformAuthGate({
   status,
   standalone = false,
+  connectionPending = false,
   appVersion = '0.0.2-beta.18',
   releaseChannel = 'beta',
   onAuthenticated,
@@ -79,18 +80,15 @@ export function PlatformAuthGate({
     Boolean(prefs?.has_saved_password),
   );
 
-  // Three startup options — ALL checked (true) by default per spec!
   const [rememberPassword, setRememberPassword] = useState<boolean>(
     prefs ? prefs.remember_password : true,
-  );
-  const [autoLogin, setAutoLogin] = useState<boolean>(
-    prefs ? prefs.auto_login : true,
   );
   const [autoLaunchBoss, setAutoLaunchBoss] = useState<boolean>(
     prefs ? prefs.auto_launch_boss : true,
   );
 
   const [busy, setBusy] = useState<boolean>(false);
+  const formDisabled = busy || connectionPending;
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [needsScroll, setNeedsScroll] = useState<boolean>(false);
 
@@ -118,7 +116,6 @@ export function PlatformAuthGate({
   useEffect(() => {
     if (!prefs) return;
     setRememberPassword(prefs.remember_password);
-    setAutoLogin(prefs.auto_login);
     setAutoLaunchBoss(prefs.auto_launch_boss);
     if (prefs.saved_username) {
       setUsername((prev) => prev || prefs.saved_username);
@@ -130,7 +127,6 @@ export function PlatformAuthGate({
     }
   }, [
     prefs?.remember_password,
-    prefs?.auto_login,
     prefs?.auto_launch_boss,
     prefs?.saved_username,
     prefs?.has_saved_password,
@@ -253,16 +249,7 @@ export function PlatformAuthGate({
     persistPrefs({ remember_password: checked });
     setRememberPassword(checked);
     if (!checked) {
-      setAutoLogin(false);
       setUseSavedPassword(false);
-    }
-  };
-
-  const handleToggleAutoLogin = (checked: boolean) => {
-    persistPrefs({ auto_login: checked });
-    setAutoLogin(checked);
-    if (checked) {
-      setRememberPassword(true);
     }
   };
 
@@ -295,6 +282,7 @@ export function PlatformAuthGate({
 
   const handleOpenExternalRegister = async (e: React.MouseEvent<HTMLAnchorElement>) => {
     e.preventDefault();
+    if (connectionPending) return;
     try {
       await ipc.openExternalUrl(registerUrl);
     } catch (err) {
@@ -305,6 +293,7 @@ export function PlatformAuthGate({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (formDisabled) return;
     setErrorMsg(null);
     const trimmedUrl = baseUrl.trim() || (advancedOpen ? '' : defaultUrl);
     const trimmedUser = username.trim();
@@ -329,7 +318,6 @@ export function PlatformAuthGate({
         username: trimmedUser,
         password,
         remember_password: rememberPassword,
-        auto_login: autoLogin,
         auto_launch_boss: autoLaunchBoss,
         use_saved_password: savedCredReadyForCurrentUser,
       });
@@ -521,7 +509,7 @@ export function PlatformAuthGate({
                 className="text-input text-input--auth"
                 placeholder="请输入平台用户名"
                 value={username}
-                disabled={busy}
+                disabled={formDisabled}
                 autoComplete="username"
                 onChange={(e) => {
                   const val = e.target.value;
@@ -557,7 +545,7 @@ export function PlatformAuthGate({
                       : '请输入密码'
                   }
                   value={password}
-                  disabled={busy}
+                  disabled={formDisabled}
                   autoComplete="current-password"
                   onChange={(e) => {
                     setPassword(e.target.value);
@@ -582,7 +570,8 @@ export function PlatformAuthGate({
             {/* Same-row left/right: Register web hyperlink on left, Remember Password on right */}
             <div className="auth-inline-row">
               <a
-                href={registerUrl}
+                href={connectionPending ? undefined : registerUrl}
+                aria-disabled={connectionPending}
                 className="auth-register-link"
                 title={`在浏览器中打开网页端注册页面（${registerUrl}）`}
                 onClick={(e) => void handleOpenExternalRegister(e)}
@@ -598,7 +587,7 @@ export function PlatformAuthGate({
                 <input
                   type="checkbox"
                   checked={rememberPassword}
-                  disabled={busy}
+                  disabled={formDisabled}
                   onChange={(e) => handleToggleRemember(e.target.checked)}
                 />
                 <span>记住密码</span>
@@ -612,10 +601,12 @@ export function PlatformAuthGate({
               </div>
             )}
 
+            {connectionPending && <div role="status">正在连接托管内核…</div>}
+
             <button
               type="submit"
               className="btn btn-primary btn-auth-submit full-width"
-              disabled={busy}
+              disabled={formDisabled}
             >
               <LogIn size={15} />
               {busy ? '正在安全登录...' : '立即登录'}
@@ -628,7 +619,7 @@ export function PlatformAuthGate({
                 className="auth-advanced-toggle"
                 aria-expanded={advancedOpen}
                 aria-controls="platform-login-advanced"
-                disabled={busy}
+                disabled={formDisabled}
                 onClick={() => setAdvancedOpen((prev) => !prev)}
               >
                 <span>高级设置</span>
@@ -669,19 +660,6 @@ export function PlatformAuthGate({
                   </div>
 
                   <div className="auth-advanced-options" role="group" aria-label="高级启动选项">
-                    <label
-                      className="auth-checkbox"
-                      title="下次打开应用时自动静默登录进入主工作区"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={autoLogin}
-                        disabled={busy}
-                        onChange={(e) => handleToggleAutoLogin(e.target.checked)}
-                      />
-                      <span>自动登录</span>
-                    </label>
-
                     <label
                       className="auth-checkbox"
                       title="登录成功后自动启动 BOSS 官方客户端并平滑磁吸"

@@ -1,3 +1,4 @@
+import { mappingWordbookLabel } from '../lib/wordbookNotice';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
@@ -678,9 +679,7 @@ export function BossJobMappingPanel({
                         }`}
                       >
                         <BookOpen size={10} />
-                        {selectedCloudJob.wordbook
-                          ? `词库 v${selectedCloudJob.wordbook.version}`
-                          : '无词库'}
+                        {mappingWordbookLabel(selectedCloudJob.wordbook)}
                         {selectedCloudJob.rag_sync.rag_ready ? ' · RAG 就绪' : ''}
                       </span>
                     )}

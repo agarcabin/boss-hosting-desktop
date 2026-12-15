@@ -158,6 +158,23 @@ export function HostingTab({
     }
   };
 
+  const outcomeIds = JSON.stringify((runStatus.recent_outcomes ?? []).slice(0, 3).map((row) => row.id));
+  const outcomeAccount = JSON.stringify([platformStatus.base_url, platformStatus.user, platformStatus.authenticated]);
+  const [outcomeNames, setOutcomeNames] = useState<{ scope: string; names: Record<string, string> }>();
+  const outcomeScope = outcomeAccount + outcomeIds;
+  useEffect(() => {
+    let current = true;
+    const ids: string[] = JSON.parse(outcomeIds);
+    if (ids.length) {
+      void ipc.runRecentOutcomeNames(ids).then((names) => {
+        if (current) setOutcomeNames({ scope: outcomeScope, names });
+      }).catch(() => {
+        if (current) setOutcomeNames(undefined);
+      });
+    }
+    return () => { current = false; };
+  }, [outcomeScope, outcomeIds, runStatus.recent_outcomes]);
+
   const isRunning = runStatus.phase === 'running';
   const isPaused = runStatus.phase === 'paused';
 
@@ -1216,7 +1233,7 @@ export function HostingTab({
                         ? '转人工'
                         : '已跳过'}
                   </span>
-                  <span className="recent-outcome-alias">{rec.candidate_name || rec.candidate_alias}</span>
+                  <span className="recent-outcome-alias">{(outcomeNames?.scope === outcomeScope && outcomeNames.names[rec.id]) || rec.candidate_alias}</span>
                   <span className="recent-outcome-reason" title={rec.reason_zh}>
                     {rec.reason_zh}
                   </span>

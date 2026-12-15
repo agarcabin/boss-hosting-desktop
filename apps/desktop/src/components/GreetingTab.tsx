@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RECORD_SCOPES, RECORDS_PAGE_SIZE, RecordPagination, RecordScopeTabs, type RecordScope } from './RecordScopeControls';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Check,
@@ -32,7 +33,7 @@ import { WordbookVersionNotice } from './WordbookVersionNotice';
 
 export type GreetingSubTab = 'settings' | 'records';
 type DecisionFilter = 'all' | 'sent' | 'skipped' | 'review';
-type RecordsScope = 'recent' | 'all';
+
 
 interface GreetingTabProps {
   initialSubTab?: GreetingSubTab;
@@ -92,7 +93,9 @@ export function GreetingTab({
 }: GreetingTabProps): React.JSX.Element {
   const [subTab, setSubTab] = useState<GreetingSubTab>(initialSubTab);
   const [filter, setFilter] = useState<DecisionFilter>('all');
-  const [scope, setScope] = useState<RecordsScope>('recent');
+  const [scope, setScope] = useState<RecordScope>('recent');
+  const [page, setPage] = useState(0);
+  const recordsRequest = useRef(0);
   const [recordsData, setRecordsData] = useState<GreetingRecordsResult | null>(null);
   const [loadingRecords, setLoadingRecords] = useState<boolean>(false);
   const [summaryCopied, setSummaryCopied] = useState<boolean>(false);
@@ -113,37 +116,45 @@ export function GreetingTab({
     null;
 
   const loadRecords = useCallback(
-    async (dec: DecisionFilter = filter, targetScope: RecordsScope = scope) => {
+    async (dec: DecisionFilter = filter, targetScope: RecordScope = scope) => {
+      const request = ++recordsRequest.current;
       setLoadingRecords(true);
       try {
         const res = await ipc.runGreetingRecords({
           decision: dec,
           scope: targetScope,
-          limit: 120,
+          limit: RECORDS_PAGE_SIZE,
+          offset: page * RECORDS_PAGE_SIZE,
         });
+        if (request !== recordsRequest.current) return;
         setRecordsData(res);
+        if (page > 0 && page * RECORDS_PAGE_SIZE >= (res.counts[dec] ?? 0)) setPage(0);
       } catch (err) {
+        if (request !== recordsRequest.current) return;
         onNotify(
           `读取招呼记录失败：${err instanceof Error ? err.message : String(err)}`,
           'warn',
         );
       } finally {
-        setLoadingRecords(false);
+        if (request === recordsRequest.current) setLoadingRecords(false);
       }
     },
-    [filter, scope, onNotify],
+    [filter, scope, page, onNotify],
   );
 
   useEffect(() => {
+    if (subTab !== 'records') return;
     void loadRecords(filter, scope);
-  }, [filter, scope, loadRecords, runStatus.stats.viewed, runStatus.stats.greeted, runStatus.stats.review]);
+    const timer = setInterval(() => void loadRecords(filter, scope), 5000);
+    return () => { clearInterval(timer); ++recordsRequest.current; };
+  }, [subTab, filter, scope, loadRecords, runStatus.run_id, runStatus.stats.viewed, runStatus.stats.greeted, runStatus.stats.review]);
 
   const handleCopySummary = async () => {
     if (items.length === 0) {
       onNotify('当前筛选条件下暂无可复制的决策明细', 'warn');
       return;
     }
-    const label = recordsData?.scope_label || (scope === 'recent' ? '本次/今日' : '全部历史');
+    const label = recordsData?.scope_label || RECORD_SCOPES[scope];
     const summary = formatGreetingRecordsSummary(items, label);
     const ok = await copyTextToClipboard(summary);
     if (!ok) {
@@ -369,31 +380,13 @@ export function GreetingTab({
             </div>
           </div>
 
-          {/* Scope Toggle: 仅看本次/今日 | 全部历史 */}
-          <div className="scope-toggle-row" role="group" aria-label="记录时间范围切换">
-            <div className="scope-segmented">
-              <button
-                type="button"
-                className={`scope-btn ${scope === 'recent' ? 'is-active' : ''}`}
-                onClick={() => setScope('recent')}
-              >
-                仅看本次/今日
-              </button>
-              <button
-                type="button"
-                className={`scope-btn ${scope === 'all' ? 'is-active' : ''}`}
-                onClick={() => setScope('all')}
-              >
-                全部历史
-                {typeof recordsData?.total_history === 'number' && recordsData.total_history > 0
-                  ? ` (${recordsData.total_history})`
-                  : ''}
-              </button>
-            </div>
-            {recordsData?.scope_label && scope === 'recent' && (
-              <span className="scope-hint-tag">{recordsData.scope_label}</span>
-            )}
-          </div>
+          <RecordScopeTabs value={scope} onChange={(next) => {
+            if (next === scope) return;
+            ++recordsRequest.current;
+            setRecordsData(null);
+            setPage(0);
+            setScope(next);
+          }} />
 
           {/* Filter Pills */}
           <div className="filter-pill-row" role="group" aria-label="按决策筛选招呼记录">
@@ -411,7 +404,13 @@ export function GreetingTab({
                 className={`filter-pill ${filter === opt.key ? 'is-active' : ''} ${
                   opt.key === 'review' && opt.count > 0 ? 'filter-pill--warn' : ''
                 }`}
-                onClick={() => setFilter(opt.key)}
+                onClick={() => {
+                  if (filter === opt.key) return;
+                  ++recordsRequest.current;
+                  setRecordsData(null);
+                  setPage(0);
+                  setFilter(opt.key);
+                }}
               >
                 <Filter size={10} />
                 <span>{opt.label}</span>
@@ -486,6 +485,8 @@ export function GreetingTab({
               })}
             </div>
           )}
+
+          <RecordPagination page={page} total={counts[filter]} loading={loadingRecords} onChange={setPage} />
 
           {items.length > 0 && (
             <div className="record-footer-hint">

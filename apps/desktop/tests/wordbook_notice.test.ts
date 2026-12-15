@@ -137,3 +137,14 @@ describe('cloud wordbook version-change notice helper & UI wiring', () => {
     assert.ok(selectorCard.includes('<WordbookVersionNotice'));
   });
 });
+
+import { mappingWordbookLabel } from '../src/lib/wordbookNotice.ts';
+
+it('displays the selected publication label and keeps personal drafts separate', () => {
+  const first = { id: 1, code: 'sample-1', title: '岗位甲', version: 2 };
+  const second = { id: 2, code: 'sample-2', title: '岗位乙', version: 2 };
+  assert.equal(mappingWordbookLabel({ ...first, version_label: 'v1.2' }), '词库 v1.2');
+  assert.equal(mappingWordbookLabel({ ...second, version_label: 'v1.4@示例' }), '词库 v1.4@示例');
+  assert.equal(mappingWordbookLabel({ ...first, effective_source: 'personal_override', version_label: 'v1.2' }), '词库 · 个人草稿');
+  assert.equal(mappingWordbookLabel(first), '词库就绪');
+});

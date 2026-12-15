@@ -153,6 +153,7 @@ class SidecarServer:
         self._stopping_run_ids: set[str] = set()
         self._active_step: str | None = None
         self._active_loop_stats: dict[str, int] | None = None
+        self._verified_name_run: tuple[str, str, dict[str, tuple[str, str, str] | None]] | None = None
         self._active_loop_config: electron_greeting_loop.LoopConfig | None = None
         self._started_at = time.time()
         self._health_alerts: list[dict[str, Any]] = []
@@ -264,6 +265,7 @@ class SidecarServer:
             "jobs.get": self._rpc_jobs_get,
             "jobs.update_switches": self._rpc_jobs_update_switches,
             "run.status": self._rpc_run_status,
+            "run.recent_outcome_names": self._rpc_run_recent_outcome_names,
             "run.greeting_quota": self._rpc_greeting_quota,
             "run.set_greeting_quota": self._rpc_set_greeting_quota,
             "run.resolve_greeting_receipt": self._rpc_resolve_greeting_receipt,
@@ -290,7 +292,6 @@ class SidecarServer:
             "diagnostics.export": self._rpc_diagnostics_export,
             "platform.status": self._rpc_platform_status,
             "platform.login": self._rpc_platform_login,
-            "platform.auto_login": self._rpc_platform_auto_login,
             "platform.login_prefs.save": self._rpc_platform_login_prefs_save,
             "platform.register": self._rpc_platform_register,
             "platform.logout": self._rpc_platform_logout,
@@ -2760,6 +2761,7 @@ class SidecarServer:
             kwargs["auto_reply_handler"] = (
                 lambda trig, cancel_check_fn=None: self.auto_reply_controller.process_unread_round(
                     trigger=trig,
+                    run_id=run_id,
                     cancel_check_fn=cancel_check_fn,
                 )
             )
@@ -2784,6 +2786,8 @@ class SidecarServer:
             self._loop_thread = thread
             self._loop_run_id = run_id
             self._active_loop_config = loop_config
+            if loop_config.auto_reply_enabled:
+                self.auto_reply_controller.note_combined_run(run_id)
         thread.start()
         return thread
 
@@ -3107,18 +3111,16 @@ class SidecarServer:
                     key = self._quota_job(account, f"cloud:{item.get('job_id')}", title)
                 except protocol.ProtocolError:
                     continue
-                if key in seen or not self.greeting_quotas.snapshot(account, key)["target"]:
+                if key in seen:
                     continue
-                wb = self.platform_client.fetch_effective_wordbook_markdown(
-                    job_id=item["job_id"], wordbook_id=item.get("wordbook_id"), ensure_hr_format=True,
-                )
-                jobs.append((key, Path(wb["cache_path"]), item))
+                profile = self._load_quota_profile(item) if self.greeting_quotas.snapshot(account, key)["remaining"] else None
+                jobs.append((key, profile, item))
                 seen.add(key)
         else:
             catalog = self.provider.list_jobs()
             for item in catalog.get("jobs", []):
                 key = str(item["project_id"])
-                if key in seen or not self.greeting_quotas.snapshot(account, key)["target"]:
+                if key in seen:
                     continue
                 title = str(item["position"])
                 if sum(entry.get("position") == title for entry in catalog["jobs"]) != 1:
@@ -3126,6 +3128,57 @@ class SidecarServer:
                 jobs.append((key, Path(item["profile"]), {"boss_published_title": title}))
                 seen.add(key)
         return tuple(jobs)
+
+    def _load_quota_profile(self, mapping: dict[str, Any]) -> Path:
+        wb = self.platform_client.fetch_effective_wordbook_markdown(
+            job_id=mapping["job_id"], wordbook_id=mapping.get("wordbook_id"), ensure_hr_format=True,
+        )
+        return Path(wb["cache_path"])
+
+    def _remember_run_candidate_name(
+        self, run_id: str, account: str, candidate_id: str, identity: str, name: str | None,
+    ) -> None:
+        # This display-only cache belongs to a single authenticated desktop run.
+        # The persisted item 92 name/alias fields remain untouched.
+        if not self.platform_client.is_authenticated or self.platform_client.offline_mode:
+            return
+        try:
+            if self._quota_account() != account:
+                return
+        except protocol.ProtocolError:
+            return
+        with self._lock:
+            context = self._verified_name_run
+            if not context or context[:2] != (run_id, account):
+                return
+            records = context[2]
+            digest = hashlib.sha256(f"{run_id}\x00{candidate_id}".encode()).hexdigest()
+            key = f"{run_id}:{digest[:12]}"
+            value = (candidate_id, identity, name) if name and identity else None
+            if key in records and records[key] != value:
+                value = None
+            records[key] = value
+            if len(records) > 32:
+                records.pop(next(iter(records)))
+
+    def _rpc_run_recent_outcome_names(self, params: dict[str, Any]) -> dict[str, str]:
+        if not self.platform_client.is_authenticated or self.platform_client.offline_mode:
+            return {}
+        try:
+            account = self._quota_account()
+        except protocol.ProtocolError:
+            return {}
+        ids = params.get("ids")
+        if not isinstance(ids, list):
+            return {}
+        with self._lock:
+            context = self._verified_name_run
+            if not context or context[1] != account:
+                return {}
+            return {
+                key: context[2][key][2] for key in ids[:3]
+                if isinstance(key, str) and context[2].get(key) is not None
+            }
 
     def _rpc_run_status(self, params: dict[str, Any]) -> dict[str, Any]:
         run_id = params.get("run_id") or self._active_run_id
@@ -3506,6 +3559,11 @@ class SidecarServer:
                 run_id = created["run_id"]
                 with self._lock:
                     self._active_run_id = run_id
+                    self._verified_name_run = (
+                        (run_id, quota_account, {})
+                        if quota_account and self.platform_client.is_authenticated and not self.platform_client.offline_mode
+                        else None
+                    )
                     self._active_job_id = str(job.get("project_id") or ref)
                     self._active_job_title = str(job.get("position") or job.get("display_name") or ref)
                     self._active_wordbook_info = wordbook_meta
@@ -3553,6 +3611,12 @@ class SidecarServer:
                     quota_account=quota_account,
                     current_quota_account=self._quota_account if quota_managed else None,
                     quota_jobs=quota_jobs,
+                    load_quota_profile=self._load_quota_profile,
+                    on_verified_candidate_name=(
+                        lambda candidate, identity, name: self._remember_run_candidate_name(
+                            run_id, quota_account, candidate, identity, name,
+                        )
+                    ) if quota_account else None,
                 )
                 try:
                     self._start_loop_thread(run_id, loop_config)
@@ -3767,42 +3831,60 @@ class SidecarServer:
             )
         return merged
 
+    def _greeting_record_source(self, db: Any) -> str:
+        has_assessments = db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='assessments'"
+        ).fetchone()
+        modern = """
+            SELECT a.run_id, a.candidate_hash, a.candidate_name,
+                   COALESCE(a.assessed_at, a.updated_at) AS assessed_at, a.updated_at,
+                   a.electronic_score, a.overall_score, COALESCE(NULLIF(a.decision, ''), 'review') AS decision,
+                   a.pros, a.cons, a.electronic_evidence, ri.position AS run_position,
+                   NULL AS audit_id, NULL AS detail, a.rowid AS ordinal
+            FROM assessments a LEFT JOIN run_identity ri ON ri.run_id = a.run_id
+        """
+        exclude_assessed = (
+            "AND NOT EXISTS (SELECT 1 FROM assessments a WHERE a.run_id = ra.run_id)"
+            if has_assessments else ""
+        )
+        legacy = f"""
+            SELECT ra.run_id, NULL, '', ra.at, ra.at, NULL, NULL, SUBSTR(ra.event, 11),
+                   NULL, NULL, NULL, ri.position, ra.id, ra.detail, ra.id
+            FROM run_audit ra LEFT JOIN run_identity ri ON ri.run_id = ra.run_id
+            WHERE ra.event IN ('candidate_sent', 'candidate_skipped', 'candidate_review', 'candidate_unknown')
+            {exclude_assessed}
+        """
+        if has_assessments:
+            return modern + " UNION ALL " + legacy
+        return """SELECT run_id, NULL AS candidate_hash, '' AS candidate_name,
+                  assessed_at, assessed_at AS updated_at, NULL AS electronic_score,
+                  NULL AS overall_score, decision, NULL AS pros, NULL AS cons,
+                  NULL AS electronic_evidence, run_position, audit_id, detail, audit_id AS ordinal
+                  FROM (SELECT ra.run_id, ra.at AS assessed_at, SUBSTR(ra.event, 11) AS decision,
+                        ri.position AS run_position, ra.id AS audit_id, ra.detail
+                        FROM run_audit ra LEFT JOIN run_identity ri ON ri.run_id = ra.run_id
+                        WHERE ra.event IN ('candidate_sent', 'candidate_skipped', 'candidate_review', 'candidate_unknown'))"""
+
     def _query_greeting_records(
-        self,
-        db: Any,
-        *,
-        run_id: str | None = None,
-        decision: str | None = None,
-        limit: int = 100,
+        self, db: Any, *, run_id: str | None = None, decision: str | None = None,
+        limit: int = 100, offset: int = 0, day: str | None = None, empty: bool = False,
+        source: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Read PII-safe candidate greeting decision records from SQLite ledger."""
-        cap = max(1, min(300, int(limit or 100)))
-        norm_dec = str(decision or "").strip().lower()
-        if norm_dec in ("", "all"):
-            norm_dec = ""
+        if empty:
+            return []
+        where, args = self._greeting_scope_filter(run_id, day)
+        if decision and decision != "all":
+            where += " AND decision = ?"
+            args.append(decision)
+        rows = db.execute(
+            f"""SELECT * FROM ({source or self._greeting_record_source(db)}) WHERE {where}
+                ORDER BY COALESCE(JULIANDAY(assessed_at), 0) DESC, assessed_at DESC,
+                         audit_id IS NULL DESC, ordinal DESC LIMIT ? OFFSET ?""",
+            (*args, limit, offset),
+        )
         records: list[dict[str, Any]] = []
-        try:
-            where = []
-            args: list[Any] = []
-            if run_id:
-                where.append("a.run_id = ?")
-                args.append(str(run_id))
-            if norm_dec:
-                where.append("a.decision = ?")
-                args.append(norm_dec)
-            clause = ("WHERE " + " AND ".join(where)) if where else ""
-            rows = db.execute(
-                f"""SELECT a.run_id, a.candidate_hash, a.candidate_name, a.assessed_at, a.updated_at,
-                           a.electronic_score, a.overall_score, a.decision, a.pros, a.cons,
-                           a.electronic_evidence, ri.position AS run_position
-                    FROM assessments a
-                    LEFT JOIN run_identity ri ON ri.run_id = a.run_id
-                    {clause}
-                    ORDER BY COALESCE(a.assessed_at, a.updated_at) DESC, a.rowid DESC
-                    LIMIT ?""",
-                (*args, cap),
-            ).fetchall()
-            for r in rows:
+        for r in rows:
+            if r["audit_id"] is None:
                 ev: dict[str, Any] = {}
                 raw_ev = r["electronic_evidence"]
                 if isinstance(raw_ev, str) and raw_ev.strip().startswith("{"):
@@ -3828,6 +3910,10 @@ class SidecarServer:
                     name_state = "source_masked"
                 else:
                     name_state = "source_full"
+                fallback_alias = f"候选人#{str(r['candidate_hash'])[:6]}"
+                alias = str(ev.get("candidate_alias") or "").strip()
+                if not alias or (name_state == "source_full" and alias == stored_name):
+                    alias = stored_name if name_state == "source_masked" else fallback_alias
                 records.append(
                     {
                         "id": f"{r['run_id']}:{r['candidate_hash'][:12]}",
@@ -3838,7 +3924,7 @@ class SidecarServer:
                         "candidate_name": stored_name,
                         "candidate_name_state": name_state,
                         "chat_link_state": "unlinked",
-                        "candidate_alias": llm_client.redact_pii(str(ev.get("candidate_alias") or r["candidate_name"] or f"候选人#{str(r['candidate_hash'])[:6]}")),
+                        "candidate_alias": llm_client.redact_pii(alias),
                         "job_title": str(ev.get("job_title") or r["run_position"] or self._active_job_title or ""),
                         "decision": dec,
                         "score": (
@@ -3856,63 +3942,30 @@ class SidecarServer:
                         "display_label": str(ev.get("display_label") or ""),
                     }
                 )
-        except Exception:
-            records = []
-
-        # Backfill from run_audit + candidates when older runs have no assessments rows yet
-        if len(records) < cap:
-            try:
-                remaining = cap - len(records)
-                seen_keys = {rec["id"] for rec in records}
-                assessed_run_ids = {str(rec.get("run_id") or "") for rec in records if rec.get("run_id")}
-                where = ["ra.event IN ('candidate_sent', 'candidate_skipped', 'candidate_review', 'candidate_unknown')"]
-                args = []
-                if run_id:
-                    where.append("ra.run_id = ?")
-                    args.append(str(run_id))
-                if norm_dec:
-                    where.append("ra.event = ?")
-                    args.append(f"candidate_{norm_dec}")
-                audit_rows = db.execute(
-                    f"""SELECT ra.id, ra.run_id, ra.at, ra.event, ra.detail, ri.position AS run_position
-                        FROM run_audit ra
-                        LEFT JOIN run_identity ri ON ri.run_id = ra.run_id
-                        WHERE {' AND '.join(where)}
-                        ORDER BY ra.id DESC
-                        LIMIT ?""",
-                    (*args, remaining),
-                ).fetchall()
-                for ar in audit_rows:
-                    if str(ar["run_id"] or "") in assessed_run_ids:
-                        continue
-                    rec_id = f"audit-{ar['id']}"
-                    if rec_id in seen_keys:
-                        continue
-                    dec = str(ar["event"] or "").replace("candidate_", "") or "review"
-                    raw_reason = str(ar["detail"] or "")
-                    records.append(
-                        {
-                            "id": rec_id,
-                            "run_id": str(ar["run_id"] or ""),
-                            "timestamp": str(ar["at"] or ""),
-                            "candidate_name": "",
-                            "candidate_name_state": "missing",
-                            "chat_link_state": "unlinked",
-                            "candidate_alias": f"历史记录#{ar['id']}",
-                            "job_title": str(ar["run_position"] or self._active_job_title or ""),
-                            "decision": dec,
-                            "score": None,
-                            "hits": [],
-                            "negative_hits": [],
-                            "reason_code": raw_reason,
-                            "reason_zh": electron_greeting_loop.format_decision_reason_zh(raw_reason, dec),
-                            "duration_seconds": None,
-                            "ai_decision": "",
-                        }
-                    )
-            except Exception:
-                pass
-        return records[:cap]
+            else:
+                dec = r["decision"]
+                raw_reason = str(r["detail"] or "")
+                records.append(
+                    {
+                        "id": f"audit-{r['audit_id']}",
+                        "run_id": str(r["run_id"] or ""),
+                        "timestamp": str(r["assessed_at"] or ""),
+                        "candidate_name": "",
+                        "candidate_name_state": "missing",
+                        "chat_link_state": "unlinked",
+                        "candidate_alias": f"历史记录#{r['audit_id']}",
+                        "job_title": str(r["run_position"] or self._active_job_title or ""),
+                        "decision": dec,
+                        "score": None,
+                        "hits": [],
+                        "negative_hits": [],
+                        "reason_code": raw_reason,
+                        "reason_zh": electron_greeting_loop.format_decision_reason_zh(raw_reason, dec),
+                        "duration_seconds": None,
+                        "ai_decision": "",
+                    }
+                )
+        return records
 
     def _safe_recent_greeting_records(self, *, limit: int = 3) -> list[dict[str, Any]]:
         try:
@@ -3922,132 +3975,142 @@ class SidecarServer:
             return []
 
     @staticmethod
-    def _timestamp_to_cn_date(raw: str) -> str:
-        text = str(raw or "").strip()
-        if not text:
-            return ""
+    def _record_timestamp(raw: str) -> datetime | None:
+        cn_tz = timezone(timedelta(hours=8))
         try:
-            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-            cn_tz = timezone(timedelta(hours=8))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=cn_tz)
-            return dt.astimezone(cn_tz).strftime("%Y-%m-%d")
+            dt = datetime.fromisoformat(str(raw or "").strip().replace("Z", "+00:00"))
         except ValueError:
-            return text[:10] if len(text) >= 10 and text[4] == "-" and text[7] == "-" else ""
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=cn_tz)
+        return dt.astimezone(cn_tz)
+
+    @staticmethod
+    def _timestamp_to_cn_date(raw: str) -> str:
+        dt = SidecarServer._record_timestamp(raw)
+        return dt.date().isoformat() if dt is not None else ""
+
+    @staticmethod
+    def _records_scope(params: dict[str, Any]) -> str:
+        scope = str(params.get("scope") or "all").strip().lower()
+        return scope if scope in ("all", "recent", "today") else "all"
+
+    @staticmethod
+    def _records_today() -> str:
+        return datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+
+    @staticmethod
+    def _greeting_scope_filter(run_id: str | None, day: str | None) -> tuple[str, list[str]]:
+        if run_id:
+            return "run_id = ?", [run_id]
+        if day:
+            return "record_business_date(assessed_at) = ?", [day]
+        return "1 = 1", []
 
     def _rpc_run_greeting_records(self, params: dict[str, Any]) -> dict[str, Any]:
-        run_id = str(params.get("run_id") or "").strip() or None
+        requested_run = str(params.get("run_id") or "").strip() or None
         decision = str(params.get("decision") or "all").strip().lower()
-        scope = str(params.get("scope") or "all").strip().lower()
-        if scope not in ("all", "recent", "today"):
-            scope = "all"
+        scope = self._records_scope(params)
         limit = max(1, min(300, int(params.get("limit") or 100)))
+        offset = max(0, int(params.get("offset") or 0))
+        counts = {"all": 0, "sent": 0, "skipped": 0, "review": 0, "unknown": 0}
         with contextlib.closing(self._open_ledger()) as db:
-            all_unscoped = self._query_greeting_records(db, run_id=run_id, decision="all", limit=300)
-
-        latest_run_id: str | None = None
-        active_run_id = str(getattr(self, "_active_run_id", "") or "").strip() or None
-        if active_run_id:
-            latest_run_id = active_run_id
-        elif all_unscoped:
-            latest_run_id = str(all_unscoped[0].get("run_id") or "").strip() or None
-
-        today_cn = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
-        effective_scope = scope
-        scope_label = "全部历史"
-
-        if run_id:
-            scoped_all = all_unscoped
-            effective_scope = "run"
-            scope_label = "指定运行"
-        elif scope in ("recent", "today"):
-            today_items = [
-                it
-                for it in all_unscoped
-                if (active_run_id and it.get("run_id") == active_run_id)
-                or self._timestamp_to_cn_date(str(it.get("timestamp") or "")) == today_cn
-            ]
-            if today_items or scope == "today":
-                scoped_all = today_items
-                effective_scope = "today"
-                scope_label = "本次/今日"
-            elif latest_run_id:
-                scoped_all = [it for it in all_unscoped if it.get("run_id") == latest_run_id]
-                effective_scope = "latest_run"
-                scope_label = "最近一次运行"
-            else:
-                scoped_all = []
-                effective_scope = "today"
-                scope_label = "本次/今日"
-        else:
-            scoped_all = all_unscoped
-
-        counts = {"all": len(scoped_all), "sent": 0, "skipped": 0, "review": 0, "unknown": 0}
-        for it in scoped_all:
-            d = str(it.get("decision") or "")
-            if d in counts:
-                counts[d] += 1
-
-        if decision in ("", "all"):
-            filtered = scoped_all[:limit]
-        else:
-            filtered = [it for it in scoped_all if str(it.get("decision") or "") == decision][:limit]
-
+            db.create_function("record_business_date", 1, self._timestamp_to_cn_date)
+            db.execute("BEGIN")
+            recent = db.execute("SELECT run_id FROM runs ORDER BY started_at DESC, rowid DESC LIMIT 1").fetchone()
+            latest_run_id = getattr(self, "_active_run_id", None) or (recent[0] if recent else None)
+            run_id = requested_run or (latest_run_id if scope == "recent" else None)
+            day = self._records_today() if scope == "today" and not requested_run else None
+            empty = scope == "recent" and not run_id
+            source = self._greeting_record_source(db)
+            where, args = self._greeting_scope_filter(run_id, day)
+            total_history = db.execute(f"SELECT COUNT(*) FROM ({source})").fetchone()[0]
+            if not empty:
+                for key, count in db.execute(f"SELECT decision, COUNT(*) FROM ({source}) WHERE {where} GROUP BY decision", args):
+                    counts["all"] += count
+                    if key in counts and key != "all":
+                        counts[key] = count
+            items = self._query_greeting_records(
+                db, run_id=run_id, decision=decision, limit=limit, offset=offset, day=day, empty=empty, source=source,
+            )
+        effective_scope = "run" if requested_run else scope
         return {
-            "ok": True,
-            "items": filtered,
-            "counts": counts,
-            "filter": decision,
-            "scope": scope,
-            "effective_scope": effective_scope,
-            "scope_label": scope_label,
-            "latest_run_id": latest_run_id,
-            "total_history": len(all_unscoped),
+            "ok": True, "items": items, "counts": counts, "filter": decision,
+            "scope": scope, "effective_scope": effective_scope,
+            "scope_label": {"run": "指定运行", "recent": "本次", "today": "今日", "all": "累计"}[effective_scope],
+            "latest_run_id": latest_run_id, "total_history": total_history,
         }
 
     def _rpc_reply_records_list(self, params: dict[str, Any]) -> dict[str, Any]:
         """Return sent auto-reply records + quiet queue + handoff takeovers for the Reply Records view."""
         limit = max(1, min(200, int(params.get("limit") or 80)))
+        scope = self._records_scope(params)
+        offset = max(0, int(params.get("offset") or 0))
+        today = self._records_today()
+        status = self.auto_reply_controller.status(combined_active=self._is_combined_reply_active())
+        recent_run_id = getattr(self, "_active_run_id", None) if status.get("combined_active") else status.get("latest_run_id")
         takeovers_data = self._rpc_reply_takeovers_list(params)
+        total = 0
         sent_records: list[dict[str, Any]] = []
         try:
             prefs = self._open_reply_preferences()
-            raw_history = prefs.data.get("sent_replies") or prefs.data.get("reply_records") or []
-            if isinstance(raw_history, list):
-                for idx, row in enumerate(reversed(raw_history[-limit:])):
+            # Keep imported legacy records after the first new reply. Prefer
+            # the richer current row when an import repeats its stable ID.
+            rows = []
+            seen = set()
+            for storage_key in ("sent_replies", "reply_records"):
+                history = prefs.data.get(storage_key)
+                if not isinstance(history, list):
+                    continue
+                for idx, row in reversed(list(enumerate(history))):
                     if not isinstance(row, dict):
                         continue
-                    sent_records.append(
-                        {
-                            "id": str(row.get("id") or f"reply-{idx}"),
-                            "timestamp": str(row.get("timestamp") or row.get("sent_at") or ""),
-                            "sent_at": str(row.get("sent_at") or "") or None,
-                            "candidate_alias": llm_client.redact_pii(str(row.get("candidate_alias") or row.get("candidate") or "候选人")),
-                            "candidate_name": (
-                                str(row.get("candidate_name") or "").strip() or None
-                            ),
-                            "source_name_masked": (
-                                row.get("source_name_masked")
-                                if isinstance(row.get("source_name_masked"), bool) else None
-                            ),
-                            "account_key": str(row.get("account_key") or "") or None,
-                            "conversation_key": str(row.get("conversation_key") or "") or None,
-                            "candidate_uid": str(row.get("candidate_uid") or "") or None,
-                            "job_title": str(row.get("job_title") or row.get("job") or ""),
-                            "question_summary": llm_client.redact_pii(str(row.get("question_summary") or row.get("question") or ""))[:160],
-                            "reply_text": llm_client.redact_pii(str(row.get("reply_text") or row.get("reply") or ""))[:240],
-                            "knowledge_track": str(row.get("knowledge_track") or "公开轨 (external)"),
-                        }
-                    )
+                    record_id = str(row.get("id") or f"{storage_key}-{idx}")
+                    if record_id in seen:
+                        continue
+                    seen.add(record_id)
+                    dt = self._record_timestamp(row.get("sent_at") or row.get("timestamp") or "")
+                    if scope == "recent" and (not recent_run_id or row.get("run_id") != recent_run_id):
+                        continue
+                    if scope == "today" and (dt is None or dt.date().isoformat() != today):
+                        continue
+                    rows.append((dt.timestamp() if dt is not None else float("-inf"), record_id, row))
+            rows.sort(key=lambda entry: entry[0], reverse=True)
+            total = len(rows)
+            for _, record_id, row in rows[offset:offset + limit]:
+                sent_records.append(
+                    {
+                        "id": record_id,
+                        "run_id": str(row.get("run_id") or "") or None,
+                        "timestamp": str(row.get("timestamp") or row.get("sent_at") or ""),
+                        "sent_at": str(row.get("sent_at") or "") or None,
+                        "candidate_alias": llm_client.redact_pii(str(row.get("candidate_alias") or row.get("candidate") or "候选人")),
+                        "candidate_name": (
+                            str(row.get("candidate_name") or "").strip() or None
+                        ),
+                        "source_name_masked": (
+                            row.get("source_name_masked")
+                            if isinstance(row.get("source_name_masked"), bool) else None
+                        ),
+                        "account_key": str(row.get("account_key") or "") or None,
+                        "conversation_key": str(row.get("conversation_key") or "") or None,
+                        "candidate_uid": str(row.get("candidate_uid") or "") or None,
+                        "job_title": str(row.get("job_title") or row.get("job") or ""),
+                        "question_summary": llm_client.redact_pii(str(row.get("question_summary") or row.get("question") or ""))[:160],
+                        "reply_text": llm_client.redact_pii(str(row.get("reply_text") or row.get("reply") or ""))[:240],
+                        "knowledge_track": str(row.get("knowledge_track") or "公开轨 (external)"),
+                    }
+                )
         except Exception:
             pass
         return {
             "ok": True,
             "sent_records": sent_records,
+            "total": total,
             "takeovers": self._flatten_takeovers(takeovers_data),
             "quiet_queue": list(takeovers_data.get("quiet_queue") or []),
             "rag_channel": "external",
-            "reply_status": self.auto_reply_controller.status(combined_active=self._is_combined_reply_active()),
+            "reply_status": status,
         }
 
     # ------------------------------------------------------------------ RPC: reply.*
@@ -4499,7 +4562,6 @@ class SidecarServer:
         remember_password = (
             bool(params["remember_password"]) if "remember_password" in params else None
         )
-        auto_login = bool(params["auto_login"]) if "auto_login" in params else None
         auto_launch_boss = (
             bool(params["auto_launch_boss"]) if "auto_launch_boss" in params else None
         )
@@ -4509,7 +4571,6 @@ class SidecarServer:
             password,
             base_url=base_url,
             remember_password=remember_password,
-            auto_login=auto_login,
             auto_launch_boss=auto_launch_boss,
             use_saved_password=use_saved_password,
         )
@@ -4535,34 +4596,9 @@ class SidecarServer:
                     pass
         return result
 
-    def _rpc_platform_auto_login(self, params: dict[str, Any]) -> dict[str, Any]:
-        base_url = str(params.get("base_url") or "").strip() or None
-        result = self.platform_client.auto_login(base_url=base_url)
-        self.log(
-            "info",
-            "platform",
-            f"platform_auto_login ok={result.get('ok')} auto_logged_in={result.get('auto_logged_in')} reason={result.get('reason', '')}",
-        )
-        if result.get("authenticated"):
-            flushed = self._flush_platform_retry_queue_safe(
-                trigger="auto_login",
-                max_items=20,
-                ignore_backoff=True,
-            )
-            if flushed is not None:
-                result["retry_queue_flushed"] = flushed
-                result["pending_queue_size"] = self.platform_client.pending_queue_size
-            if self.error_reporter.pending_count > 0:
-                try:
-                    self.error_reporter.flush_queue(max_items=10)
-                except Exception:
-                    pass
-        return result
-
     def _rpc_platform_login_prefs_save(self, params: dict[str, Any]) -> dict[str, Any]:
         prefs = self.platform_client.update_login_prefs(
             remember_password=bool(params["remember_password"]) if "remember_password" in params else None,
-            auto_login=bool(params["auto_login"]) if "auto_login" in params else None,
             auto_launch_boss=bool(params["auto_launch_boss"]) if "auto_launch_boss" in params else None,
             clear_saved_password=bool(params.get("clear_saved_password", False)),
         )
@@ -4578,7 +4614,6 @@ class SidecarServer:
         remember_password = (
             bool(params["remember_password"]) if "remember_password" in params else None
         )
-        auto_login = bool(params["auto_login"]) if "auto_login" in params else None
         auto_launch_boss = (
             bool(params["auto_launch_boss"]) if "auto_launch_boss" in params else None
         )
@@ -4603,7 +4638,6 @@ class SidecarServer:
             full_name=full_name,
             base_url=base_url,
             remember_password=remember_password,
-            auto_login=auto_login,
             auto_launch_boss=auto_launch_boss,
             **extra,
         )
@@ -4625,6 +4659,8 @@ class SidecarServer:
         return result
 
     def _rpc_platform_logout(self, params: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self._verified_name_run = None
         revoke_remote = bool(params.get("revoke_remote", True))
         clear_saved = bool(params.get("clear_saved_password", False))
         result = self.platform_client.logout(

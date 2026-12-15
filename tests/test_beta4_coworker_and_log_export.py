@@ -474,15 +474,57 @@ class TestBeta4LogCopyExportAndGreetingScope(unittest.TestCase):
                 )
                 db.commit()
 
-            recent = server._rpc_run_greeting_records({"scope": "recent", "decision": "all"})
+            # Imported audit rows alone have no verified desktop run.
+            self.assertEqual(server._rpc_run_greeting_records({"scope": "recent"})["items"], [])
+            with contextlib.closing(server._open_ledger()) as db:
+                for run_id, started in (("run_old", old_iso), ("run_today", today_iso), ("empty_run", today_iso)):
+                    db.execute(
+                        """INSERT INTO runs(run_id, started_at, deadline_at, target, profile_path, profile_hash, min_score, max_views, admission_build_id)
+                           VALUES (?, ?, '', 1, '', '', 0, 1, (SELECT build_id FROM installation_admission WHERE id=1))""",
+                        (run_id, started),
+                    )
+                db.execute(
+                    "INSERT INTO run_audit(run_id, at, event, detail) VALUES (?, ?, ?, ?)",
+                    ("run_today", old_iso, "candidate_review", "before_midnight"),
+                )
+                db.commit()
+
+            self.assertEqual(server._rpc_run_greeting_records({"scope": "recent"})["items"], [])
+            server._active_run_id = "run_today"
+            recent = server._rpc_run_greeting_records({"scope": "recent", "decision": "all", "limit": 1})
             self.assertEqual(len(recent["items"]), 1)
             self.assertEqual(recent["items"][0]["run_id"], "run_today")
-            self.assertEqual(recent["total_history"], 2)
+            self.assertEqual(recent["counts"]["all"], 2)
             self.assertEqual(recent["counts"]["sent"], 1)
+            today = server._rpc_run_greeting_records({"scope": "today"})
+            self.assertEqual(today["counts"]["all"], 1)
+            all_res = server._rpc_run_greeting_records({"scope": "all", "offset": 1, "limit": 1})
+            self.assertEqual(len(all_res["items"]), 1)
+            self.assertEqual(all_res["counts"]["all"], 3)
+            self.assertEqual(all_res["total_history"], 3)
 
-            all_res = server._rpc_run_greeting_records({"scope": "all", "decision": "all"})
-            self.assertEqual(len(all_res["items"]), 2)
-            self.assertEqual(all_res["counts"]["all"], 2)
+    def test_recent_names_require_same_account_and_unambiguous_resume(self):
+        from types import SimpleNamespace
+        from hashlib import sha256
+        with tempfile.TemporaryDirectory() as tmp:
+            server = SidecarServer(
+                bearer_token="b" * 64, auto_start_monitor=False,
+                db_path=Path(tmp) / "ledger.sqlite3",
+            )
+            server.platform_client = SimpleNamespace(is_authenticated=True, offline_mode=False)
+            server._quota_account = lambda: "synthetic-account"
+            server._verified_name_run = ("run-a", "synthetic-account", {})
+            digest = sha256(b"run-a\x00synthetic-candidate").hexdigest()[:12]
+            item = f"run-a:{digest}"
+            server._remember_run_candidate_name("run-b", "synthetic-account", "synthetic-candidate", "resume-a", "合成甲")
+            self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {})
+            server._remember_run_candidate_name("run-a", "synthetic-account", "synthetic-candidate", "resume-a", "合成甲")
+            self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {item: "合成甲"})
+            server._quota_account = lambda: "other-account"
+            self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {})
+            server._quota_account = lambda: "synthetic-account"
+            server._remember_run_candidate_name("run-a", "synthetic-account", "synthetic-candidate", "resume-b", "合成甲")
+            self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {})
 
     def test_unified_emerald_cloud_icon_assets_contract(self):
         icons_dir = REPO_ROOT / "apps" / "desktop" / "src-tauri" / "icons"

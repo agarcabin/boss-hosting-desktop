@@ -1,3 +1,11 @@
+import type { SelectorWordbookInfo } from '../types/ipc';
+
+export function mappingWordbookLabel(book: SelectorWordbookInfo | null): string {
+  if (!book) return '无词库';
+  if (book.effective_source === 'personal_override') return '词库 · 个人草稿';
+  return book.version_label?.trim() ? `词库 ${book.version_label}` : '词库就绪';
+}
+
 import type { EffectiveWordbookInfo, SyncedWordbookItem } from '../types/ipc';
 import { DEFAULT_WEB_PLATFORM_BASE_URL } from './authLinks.ts';
 

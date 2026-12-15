@@ -629,6 +629,29 @@ class ReplyRecordMetadataTests(unittest.TestCase):
             self.assertEqual(new_item["candidate_name"], "示例甲")
             self.assertEqual(new_item["conversation_key"], conversation_key)
             self.assertEqual(new_item["candidate_uid"], chat_candidate_uid(account_key, "sample-geek"))
+            with unittest.mock.patch.object(srv, "_records_today", return_value="2026-12-15"):
+                prefs = srv._open_reply_preferences()
+                prefs.data["sent_replies"].extend([
+                    {"id": "before", "run_id": "latest", "sent_at": "2026-12-14T15:59:59Z"},
+                    {"id": "after", "run_id": "latest", "sent_at": "2026-12-14T16:00:00Z"},
+                    {"id": "other-run", "run_id": "earlier", "sent_at": "2026-12-14T16:00:01Z"},
+                ])
+                prefs.data["reply_records"] = [
+                    {"id": "imported", "timestamp": "2026-12-15 08:00:00"},
+                    {"id": "after", "timestamp": "2026-12-15 09:00:00"},
+                ]
+                prefs.flush()
+                self.assertEqual(srv._rpc_reply_records_list({"scope": "recent"})["sent_records"], [])
+                srv.auto_reply_controller.note_combined_run("latest")
+                recent = srv._rpc_reply_records_list({"scope": "recent", "limit": 1, "offset": 1})
+                self.assertEqual(recent["total"], 2)
+                self.assertEqual([row["id"] for row in recent["sent_records"]], ["before"])
+                today = srv._rpc_reply_records_list({"scope": "today"})
+                today_ids = {row["id"] for row in today["sent_records"]}
+                self.assertTrue({"after", "other-run", "imported"} <= today_ids)
+                self.assertNotIn("before", today_ids)
+                self.assertEqual(srv._rpc_reply_records_list({"scope": "all", "limit": 1})["total"], 6)
+
             self.assertEqual(new_item["source_name_masked"], False)
             self.assertEqual(new_item["sent_at"], stored["sent_at"])
 

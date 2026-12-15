@@ -36,7 +36,6 @@ import type {
   LogsCopyTextResult,
   LogsExportResult,
   PerformanceSyncStatus,
-  PlatformAutoLoginResult,
   PlatformDailyMappingsResult,
   PlatformLoginPayload,
   PlatformLoginPrefs,
@@ -441,11 +440,9 @@ const previewState: {
     pending_queue_size: 0,
     login_prefs: {
       remember_password: true,
-      auto_login: true,
       auto_launch_boss: true,
       saved_username: '',
       has_saved_password: false,
-      auto_login_paused: false,
     },
   },
   selectorCatalog: {
@@ -1286,7 +1283,6 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const username = String(params.username ?? '').trim() || 'demo_recruiter';
       const password = String(params.password ?? '');
       const rememberPwd = params.remember_password !== false;
-      const autoLogin = params.auto_login !== false && rememberPwd;
       const autoLaunchBoss = params.auto_launch_boss !== false;
       const baseUrl =
         String(params.base_url ?? previewState.platformStatus.base_url)
@@ -1357,11 +1353,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         cloud_rag_ready: !isGuest,
         login_prefs: {
           remember_password: rememberPwd,
-          auto_login: autoLogin,
           auto_launch_boss: autoLaunchBoss,
           saved_username: username,
           has_saved_password: Boolean(rememberPwd && previewState.savedPasswordInMemory),
-          auto_login_paused: false,
         },
         message: isGuest
           ? '当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限'
@@ -1370,55 +1364,17 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return structuredClone(previewState.platformStatus) as T;
     }
 
-    case 'platform.auto_login': {
-      const prefs = previewState.platformStatus.login_prefs;
-      if (
-        !prefs ||
-        prefs.auto_login_paused ||
-        !prefs.auto_login ||
-        !prefs.has_saved_password ||
-        !prefs.saved_username
-      ) {
-        return {
-          ...structuredClone(previewState.platformStatus),
-          ok: false,
-          auto_logged_in: false,
-          skipped: true,
-          reason: prefs?.auto_login_paused ? 'paused_after_logout' : 'no_saved_credentials',
-        } satisfies PlatformAutoLoginResult as T;
-      }
-      const logged = previewRpc<PlatformStatusResult>('platform.login', {
-        username: prefs.saved_username,
-        use_saved_password: true,
-        remember_password: prefs.remember_password,
-        auto_login: prefs.auto_login,
-        auto_launch_boss: prefs.auto_launch_boss,
-      });
-      return {
-        ...logged,
-        auto_logged_in: true,
-        skipped: false,
-        reason: 'credentials_auto_login',
-      } satisfies PlatformAutoLoginResult as T;
-    }
-
     case 'platform.login_prefs.save': {
       const prev = previewState.platformStatus.login_prefs ?? {
         remember_password: true,
-        auto_login: true,
         auto_launch_boss: true,
         saved_username: '',
         has_saved_password: false,
-        auto_login_paused: false,
       };
       const nextRemember =
         typeof params.remember_password === 'boolean'
           ? params.remember_password
           : prev.remember_password;
-      const nextAuto =
-        typeof params.auto_login === 'boolean'
-          ? params.auto_login && nextRemember
-          : prev.auto_login && nextRemember;
       const nextBoss =
         typeof params.auto_launch_boss === 'boolean'
           ? params.auto_launch_boss
@@ -1429,7 +1385,6 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const updated: PlatformLoginPrefs = {
         ...prev,
         remember_password: nextRemember,
-        auto_login: nextAuto,
         auto_launch_boss: nextBoss,
         has_saved_password: Boolean(nextRemember && previewState.savedPasswordInMemory),
       };
@@ -1509,16 +1464,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         rag_profile: null,
         cloud_rag_ready: false,
         active_mapping: null,
-        login_prefs: prevPrefs
-          ? { ...prevPrefs, auto_login_paused: true }
-          : {
-              remember_password: true,
-              auto_login: true,
-              auto_launch_boss: true,
-              saved_username: '',
-              has_saved_password: false,
-              auto_login_paused: true,
-            },
+        login_prefs: prevPrefs ?? {
+          remember_password: true,
+          auto_launch_boss: true,
+          saved_username: '',
+          has_saved_password: false,
+        },
       };
       return structuredClone(previewState.platformStatus) as T;
     }
@@ -1732,6 +1683,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         last_report: null,
       } satisfies ErrorReportStatusResult as T;
 
+    case 'run.recent_outcome_names':
+      return {} as T;
     case 'run.greeting_records': {
       const dec = String(params.decision || 'all');
       const sample: GreetingRecordItem[] = [
@@ -1770,12 +1723,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const filtered = dec === 'all' ? sample : sample.filter((x) => x.decision === dec);
       return {
         ok: true,
-        items: filtered,
+        items: filtered.slice(Number(params.offset || 0), Number(params.offset || 0) + Number(params.limit || 100)),
         counts: { all: sample.length, sent: 1, skipped: 1, review: 0, unknown: 0 },
         filter: dec,
         scope: scope === 'recent' || scope === 'today' ? scope : 'all',
-        effective_scope: scope === 'recent' || scope === 'today' ? 'today' : 'all',
-        scope_label: scope === 'recent' || scope === 'today' ? '本次/今日' : '全部历史',
+        effective_scope: scope,
+        scope_label: scope === 'recent' ? '本次' : scope === 'today' ? '今日' : '累计',
         latest_run_id: 'preview-run',
         total_history: sample.length,
       } satisfies GreetingRecordsResult as T;
@@ -1785,6 +1738,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         sent_records: [],
+        total: 0,
         takeovers: structuredClone(previewState.takeovers),
         quiet_queue: [],
         rag_channel: 'external',
@@ -1989,18 +1943,14 @@ export const ipc = {
   runStop: () => rpcCall<RunStatusResult>('run.stop'),
   runSwitchDisplay: (target?: 'primary' | 'secondary') =>
     rpcCall<RunStatusResult>('run.switch_display', target ? { target } : {}),
+  runRecentOutcomeNames: (ids: string[]) => rpcCall<Record<string, string>>('run.recent_outcome_names', { ids }),
   runGreetingRecords: (options?: {
     run_id?: string;
     decision?: string;
     scope?: 'recent' | 'today' | 'all';
     limit?: number;
-  }) =>
-    rpcCall<GreetingRecordsResult>('run.greeting_records', {
-      ...(options?.run_id ? { run_id: options.run_id } : {}),
-      ...(options?.decision ? { decision: options.decision } : {}),
-      ...(options?.scope ? { scope: options.scope } : {}),
-      ...(options?.limit !== undefined ? { limit: options.limit } : {}),
-    }),
+    offset?: number;
+  }) => rpcCall<GreetingRecordsResult>('run.greeting_records', options ?? {}),
 
   // --- Reply hosting, force-current dialog, mappings, takeovers & records ---
   replyStatus: () => rpcCall<ReplyHostingStatus>('reply.status'),
@@ -2016,11 +1966,8 @@ export const ipc = {
   replyMappingsSave: (mappings: ReplyMappingRow[]) =>
     rpcCall<ReplyMappingRow[]>('reply.mappings.save', { mappings }),
   replyTakeoversList: () => rpcCall<TakeoverItem[]>('reply.takeovers.list'),
-  replyRecordsList: (options?: { limit?: number }) =>
-    rpcCall<ReplyRecordsResult>(
-      'reply.records.list',
-      options?.limit !== undefined ? { limit: options.limit } : {},
-    ),
+  replyRecordsList: (options?: { limit?: number; offset?: number; scope?: 'recent' | 'today' | 'all' }) =>
+    rpcCall<ReplyRecordsResult>('reply.records.list', options ?? {}),
 
   // --- Logs, diagnostics, auto-updater & error reports ---
   logsRecent: (limit = 80) => rpcCall<LogEntry[]>('logs.recent', { limit }),
@@ -2079,14 +2026,8 @@ export const ipc = {
       'platform.login',
       payload as unknown as Record<string, unknown>,
     ),
-  platformAutoLogin: (options?: { base_url?: string }) =>
-    rpcCall<PlatformAutoLoginResult>(
-      'platform.auto_login',
-      options?.base_url ? { base_url: options.base_url } : {},
-    ),
   platformSaveLoginPrefs: (prefs: {
     remember_password?: boolean;
-    auto_login?: boolean;
     auto_launch_boss?: boolean;
     clear_saved_password?: boolean;
   }) =>

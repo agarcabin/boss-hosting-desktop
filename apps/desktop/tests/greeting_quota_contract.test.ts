@@ -19,8 +19,10 @@ describe('per-job daily greeting quota contracts', () => {
     );
 
     const fieldSrc = readFileSync(resolve(process.cwd(), 'src/components/GreetingQuotaField.tsx'), 'utf-8');
-    assert.ok(fieldSrc.includes('今日剩余招呼人数'), 'Quota field must show remaining greetings');
-    assert.ok(fieldSrc.includes('已完成 {quota.completed} / 总目标 {quota.target}'));
+    assert.ok(fieldSrc.includes('今日剩余 {quota.remaining} 人 · 已完成 {quota.completed} 人'));
+    assert.ok(fieldSrc.includes('String(quota.target)'));
+    assert.ok(!fieldSrc.includes('修改总目标'));
+    assert.ok(fieldSrc.includes("event.key === 'Enter' && validTarget"));
     assert.ok(fieldSrc.includes('设为 0 后，本岗位停止发起新的招呼'));
     assert.ok(fieldSrc.includes('ipc.resolveGreetingReceipt'));
   });

@@ -148,7 +148,7 @@ export function App(): React.JSX.Element {
     DEFAULT_PLATFORM_STATUS,
   );
   const [platformHydrated, setPlatformHydrated] = useState<boolean>(false);
-  const [autoLoggingIn, setAutoLoggingIn] = useState<boolean>(false);
+  const [platformStatusReady, setPlatformStatusReady] = useState<boolean>(false);
   const [showAuthGateOverride, setShowAuthGateOverride] = useState<boolean>(false);
   const [selectorCatalog, setSelectorCatalog] = useState<SelectorCatalogResult | null>(null);
   const [publishedJobs, setPublishedJobs] = useState<BossPublishedJob[]>([]);
@@ -359,63 +359,43 @@ export function App(): React.JSX.Element {
         if (prepared) setUpdateState(prepared);
       }
       if (cfgRes.status === 'fulfilled') setConfig(cfgRes.value);
-      if (platRes.status === 'fulfilled') {
-        let resolvedPlat = platRes.value;
-        const lp = resolvedPlat.login_prefs;
-        const shouldTryAutoLogin = Boolean(
-          !resolvedPlat.offline_mode &&
-            lp?.auto_login &&
-            (resolvedPlat.authenticated || lp?.has_saved_password) &&
-            !lp?.auto_login_paused,
-        );
-
-        if (shouldTryAutoLogin) {
-          setAutoLoggingIn(true);
-          try {
-            const autoRes = await ipc.platformAutoLogin();
-            if (!active) return;
-            resolvedPlat = autoRes;
-            if (autoRes.auto_logged_in && autoRes.authenticated) {
-              const autoGuest = Boolean(autoRes.is_guest || autoRes.user?.role === 'guest');
-              if (!autoGuest && (autoRes.login_prefs?.auto_launch_boss ?? true)) {
-                void ensureBossLaunchedAfterLogin();
-              }
+      let resolvedPlat = platRes.status === 'fulfilled' ? platRes.value : null;
+      if (!resolvedPlat) {
+        // Show the login window even if the sidecar exceeds the startup wait.
+        setPlatformHydrated(true);
+        while (active && !resolvedPlat) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1000));
+          if (!active) return;
+          resolvedPlat = await ipc.platformStatus().catch(() => null);
+        }
+      }
+      if (!active || !resolvedPlat) return;
+      setPlatformStatus(resolvedPlat);
+      setPlatformStatusReady(true);
+      const hydratedGuest = resolvedPlat.is_guest || resolvedPlat.user?.role === 'guest';
+      if (resolvedPlat.authenticated && !hydratedGuest) {
+        void ipc
+          .platformSelectorCatalog()
+          .then((cat) => {
+            if (active) setSelectorCatalog(cat);
+          })
+          .catch(() => {
+            // Keep UI responsive even if catalog fetch fails transiently.
+          });
+        void ipc
+          .platformDailyMappings()
+          .then((dm) => {
+            if (active && dm.items.length > 0) {
+              setPlatformStatus((prev) => ({
+                ...prev,
+                daily_mappings: dm.items,
+                active_mapping: dm.active_mapping ?? prev.active_mapping,
+              }));
             }
-          } catch {
-            // A rejected/expired token must not unlock the workspace.
-            resolvedPlat = { ...resolvedPlat, authenticated: false, user: null };
-          } finally {
-            if (active) setAutoLoggingIn(false);
-          }
-        }
-
-        setPlatformStatus(resolvedPlat);
-        const hydratedGuest =
-          resolvedPlat.is_guest || resolvedPlat.user?.role === 'guest';
-        if (resolvedPlat.authenticated && !hydratedGuest) {
-          void ipc
-            .platformSelectorCatalog()
-            .then((cat) => {
-              if (active) setSelectorCatalog(cat);
-            })
-            .catch(() => {
-              // Keep UI responsive even if catalog fetch fails transiently.
-            });
-          void ipc
-            .platformDailyMappings()
-            .then((dm) => {
-              if (active && dm.items.length > 0) {
-                setPlatformStatus((prev) => ({
-                  ...prev,
-                  daily_mappings: dm.items,
-                  active_mapping: dm.active_mapping ?? prev.active_mapping,
-                }));
-              }
-            })
-            .catch(() => {
-              // Ignore transient mapping sync errors on bootstrap.
-            });
-        }
+          })
+          .catch(() => {
+            // Ignore transient mapping sync errors on bootstrap.
+          });
       }
       setPlatformHydrated(true);
       if (jobsRes.status === 'fulfilled') {
@@ -856,14 +836,13 @@ export function App(): React.JSX.Element {
     Boolean(platformStatus.cloud_rag_ready);
   const shouldShowAuthGate =
     platformHydrated &&
-    !autoLoggingIn &&
     ((!platformStatus.authenticated && !platformStatus.offline_mode) ||
       isGuestOnline ||
       showAuthGateOverride);
 
   // Sync Tauri window geometry between centered standalone login window and docked BOSS sidebar.
   useEffect(() => {
-    if (!platformHydrated || autoLoggingIn) return;
+    if (!platformHydrated) return;
     if (lastStandaloneSyncRef.current === shouldShowAuthGate) return;
     lastStandaloneSyncRef.current = shouldShowAuthGate;
     void ipc
@@ -872,7 +851,7 @@ export function App(): React.JSX.Element {
       .catch(() => {
         // Ignore transient host errors in browser preview.
       });
-  }, [platformHydrated, autoLoggingIn, shouldShowAuthGate]);
+  }, [platformHydrated, shouldShowAuthGate]);
 
   const handleToggleHudBar = useCallback(
     async (visible: boolean) => {
@@ -927,12 +906,12 @@ export function App(): React.JSX.Element {
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
-  if (autoLoggingIn || !platformHydrated) {
+  if (!platformHydrated) {
     return (
       <div className="shell-root shell-root--auth">
         <div className="auth-splash" role="status" aria-live="polite">
           <div className="auth-splash__spinner" />
-          <div className="auth-splash__title">{autoLoggingIn ? '正在安全自动登录...' : '正在读取登录设置...'}</div>
+          <div className="auth-splash__title">正在读取登录设置...</div>
           <div className="auth-splash__sub">正在校验 DPAPI 加密凭据并同步云端引擎</div>
         </div>
       </div>
@@ -945,8 +924,10 @@ export function App(): React.JSX.Element {
     return (
       <div className="shell-root shell-root--auth">
         <PlatformAuthGate
+          key={platformStatusReady ? 'ready' : 'connecting'}
           standalone
           status={platformStatus}
+          connectionPending={!platformStatusReady}
           appVersion={appVersion}
           releaseChannel={releaseChannel}
           onAuthenticated={handlePlatformAuthenticated}

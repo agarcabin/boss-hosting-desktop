@@ -39,8 +39,9 @@ export function GreetingQuotaField({ jobId, jobTitle, onNotify }: Props): React.
     };
   }, [jobId, jobTitle, busy]);
 
+  const validTarget = draft !== null && /^\d{1,3}$/.test(draft) && Number(draft) <= 500;
   const saveTarget = async () => {
-    if (draft === null || !/^\d{1,3}$/.test(draft) || Number(draft) > 500) {
+    if (!validTarget || busy || unavailable || !quota || !isTauriRuntime()) {
       onNotify('请输入 0 至 500 的整数', 'error');
       return;
     }
@@ -72,32 +73,33 @@ export function GreetingQuotaField({ jobId, jobTitle, onNotify }: Props): React.
   return (
     <div className="field-group flex-1">
       <label className="field-label" htmlFor="hosting-target-count">
-        {draft === null ? '今日剩余招呼人数' : '每日总目标'}
+        每日总目标
       </label>
       <FocusSafeInput
         id="hosting-target-count"
         type="text"
         inputMode="numeric"
         className="text-input"
-        value={draft ?? (!unavailable && quota ? String(quota.remaining) : '')}
+        value={draft ?? (!unavailable && quota ? String(quota.target) : '')}
         placeholder={unavailable ? '额度暂不可用' : undefined}
-        readOnly={draft === null}
-        disabled={busy}
+        disabled={busy || unavailable || !quota || !isTauriRuntime()}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && validTarget) void saveTarget();
+          if (event.key === 'Escape') setDraft(null);
+        }}
         onChange={(event) => setDraft(event.target.value)}
       />
       {!unavailable && quota && (
         <>
-          <small>已完成 {quota.completed} / 总目标 {quota.target}</small>
+          <small>今日剩余 {quota.remaining} 人 · 已完成 {quota.completed} 人</small>
           <small>有剩余额度的已配置岗位会轮转。</small>
         </>
       )}
-      {draft === null ? (
-        <button type="button" className="btn" disabled={!quota || unavailable || !isTauriRuntime()}
-          onClick={() => setDraft(String(quota?.target ?? 0))}>修改总目标</button>
-      ) : (
+      {draft !== null && (
         <>
           <small>保存后保留今日已完成数。设为 0 后，本岗位停止发起新的招呼。</small>
-          <button type="button" className="btn" disabled={busy} onClick={saveTarget}>保存</button>
+          {!validTarget && <small role="status">请输入 0 至 500 的整数。</small>}
+          <button type="button" className="btn" disabled={busy || !validTarget} onClick={saveTarget}>保存</button>
           <button type="button" className="btn" disabled={busy} onClick={() => setDraft(null)}>取消</button>
         </>
       )}

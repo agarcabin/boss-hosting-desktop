@@ -331,6 +331,7 @@ export interface GreetingRecordsResult {
 }
 
 export interface SentReplyRecordItem {
+  run_id?: string | null;
   id: string;
   timestamp: string;
   sent_at?: string | null;
@@ -390,6 +391,7 @@ export interface ForceCurrentDialogReplyResult {
 export interface ReplyRecordsResult {
   ok: boolean;
   sent_records: SentReplyRecordItem[];
+  total: number;
   takeovers: TakeoverItem[];
   quiet_queue: Array<Record<string, unknown>>;
   rag_channel: string;
@@ -632,11 +634,9 @@ export interface PlatformRagProfile {
 
 export interface PlatformLoginPrefs {
   remember_password: boolean;
-  auto_login: boolean;
   auto_launch_boss: boolean;
   saved_username: string;
   has_saved_password: boolean;
-  auto_login_paused: boolean;
 }
 
 export interface DailyMappingResult {
@@ -688,12 +688,6 @@ export interface PlatformStatusResult {
   refreshed?: boolean;
 }
 
-export interface PlatformAutoLoginResult extends PlatformStatusResult {
-  auto_logged_in: boolean;
-  skipped?: boolean;
-  reason?: string;
-}
-
 export interface PlatformDailyMappingsResult {
   ok: boolean;
   source: string;
@@ -708,7 +702,6 @@ export interface PlatformLoginPayload {
   username: string;
   password: string;
   remember_password?: boolean;
-  auto_login?: boolean;
   auto_launch_boss?: boolean;
   use_saved_password?: boolean;
 }
@@ -720,7 +713,6 @@ export interface PlatformRegisterPayload {
   username: string;
   password: string;
   remember_password?: boolean;
-  auto_login?: boolean;
   auto_launch_boss?: boolean;
 }
 
@@ -731,6 +723,8 @@ export interface PlatformRuntimeAiResult extends PlatformAiProfile {
 }
 
 export interface SelectorWordbookInfo {
+  version_label?: string | null;
+  effective_source?: "personal_override" | "team_published";
   id: number;
   code: string;
   title: string;

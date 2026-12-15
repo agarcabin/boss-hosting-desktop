@@ -972,20 +972,20 @@ class PlatformClientAndSyncTests(unittest.TestCase):
             self.assertEqual(dup_ctx.exception.status_code, 409)
             self.assertEqual(dup_ctx.exception.code, "already_registered")
 
-            # Reloading a fresh PlatformClient from the same DPAPI file restores session
+            # A new client loads preferences and requires manual sign-in.
             reloaded = pc.PlatformClient(session_path=session_file, cipher=cipher)
-            self.assertTrue(reloaded.is_authenticated)
-            self.assertTrue(reloaded.can_use_cloud_ai())
-            self.assertEqual(reloaded.user["username"], "recruiter_a")
+            self.assertFalse(reloaded.is_authenticated)
+            self.assertFalse(reloaded.can_use_cloud_ai())
+            self.assertTrue(reloaded.login_prefs()["has_saved_password"])
 
-            me_status = reloaded.me()
+            me_status = client.me()
             self.assertEqual(me_status["user"]["display_name"], "示例专员甲")
-            ai_cfg = reloaded.get_runtime_ai_config()
+            ai_cfg = client.get_runtime_ai_config()
             self.assertTrue(ai_cfg["configured"])
             self.assertEqual(ai_cfg["key_masked"], "ds****8899")
 
-            # Logout clears DPAPI credentials and revokes server token
-            out = reloaded.logout()
+            # Logout clears the active session and revokes its server token.
+            out = client.logout()
             self.assertTrue(out["ok"])
             self.assertFalse(out["authenticated"])
             self.assertFalse(out["cloud_ai_ready"])
@@ -1082,6 +1082,26 @@ class PlatformClientAndSyncTests(unittest.TestCase):
         self.assertTrue(offline_out.ok)
         self.assertEqual(len(self.state.ai_calls), before_cloud_calls)
         self.assertEqual(len(local_calls), 2)
+
+    def test_catalog_maps_authoritative_versions_and_drafts_by_wordbook_id(self):
+        from unittest.mock import patch
+        client = pc.PlatformClient(self.base_url, in_memory=True)
+        jobs = [
+            {"wordbook": {"id": 12, "version": 2, "version_label": "v1.2"}, "rag_sync": {"rag_ready": True}},
+            {"wordbook": {"id": 45, "version": 2}},
+            {"wordbook": {"id": 56, "version": 2}},
+        ]
+        effective = {"items": [
+            {"wordbook_id": 45, "effective_source": "local_override", "published_version_label": "v1.3"},
+            {"wordbook_id": 12, "effective_source": "team_published", "published_version_label": "v1.2"},
+        ]}
+        with patch.object(client, "_request_json", side_effect=[{"items": [{"jobs": jobs}]}, effective]):
+            result = client.get_selector_catalog()
+        mapped = result["items"][0]["jobs"]
+        self.assertEqual(mapped[0]["wordbook"]["version_label"], "v1.2")
+        self.assertTrue(mapped[0]["rag_sync"]["rag_ready"])
+        self.assertEqual(mapped[1]["wordbook"]["effective_source"], "personal_override")
+        self.assertNotIn("version_label", mapped[2]["wordbook"])
 
     def test_selector_mapping_wordbooks_and_retry_queue(self) -> None:
         client = pc.PlatformClient(self.base_url, in_memory=True)
@@ -1526,12 +1546,13 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 os.environ["BOSS_HOSTING_DESKTOP_STATE_DIR"] = str(root)
                 try:
                     if os.name == "nt":
-                        self.assertEqual(credentials.load_key({}), platform_rag_key)
+                        self.assertEqual(credentials.load_key({}), local_rag_key)
+                        self.assertEqual(credentials.load_key({}, platform_client=p_client), platform_rag_key)
                         self.assertEqual(
-                            credentials.load_bundled_setting("cloud_url"),
+                            credentials.load_bundled_setting("cloud_url", platform_client=p_client),
                             "https://kb-platform.example.test/rag/",
                         )
-                        self.assertEqual(credentials.load_bundled_setting("cloud_username"), "platform_rag_user")
+                        self.assertEqual(credentials.load_bundled_setting("cloud_username", platform_client=p_client), "platform_rag_user")
                 finally:
                     if old_state_env is None:
                         os.environ.pop("BOSS_HOSTING_DESKTOP_STATE_DIR", None)
@@ -1896,7 +1917,7 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 self.assertTrue(migrated.status()["using_default_base_url"])
                 self.assertEqual(store.load().get("platform_base_url"), pc.DEFAULT_PLATFORM_BASE_URL)
 
-            # 3. Authenticated legacy localhost session is NOT disrupted on startup
+            # 3. The previously used localhost server survives removal of the old session
             authed_path = Path(tmp) / "authed_legacy.dpapi"
             authed_store = secrets_dpapi.SecretsStore(authed_path, cipher=cipher)
             authed_store.update(
@@ -1907,7 +1928,7 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 }
             )
             authed_client = pc.PlatformClient(session_path=authed_path, cipher=cipher)
-            self.assertTrue(authed_client.is_authenticated)
+            self.assertFalse(authed_client.is_authenticated)
             self.assertEqual(authed_client.base_url, "http://127.0.0.1:8095")
             self.assertFalse(authed_client.status()["using_default_base_url"])
 

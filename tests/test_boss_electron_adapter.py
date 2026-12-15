@@ -191,6 +191,23 @@ class _MockRawViewWalker:
 
 
 class BossElectronAdapterTests(unittest.TestCase):
+    def test_reject_wrapper_and_reason_prompt_are_observed_without_dispatch(self):
+        walker = _MockRawViewWalker()
+        reject = _MockUiaNode(
+            be.CT_GROUP, legacy_action="点击", children=[_MockUiaNode(be.CT_TEXT, name="不合适")],
+        )
+        root = _MockUiaNode(be.CT_DOCUMENT, children=[reject])
+        adapter = be.BossElectronAdapter(backend=_FakeBackend())
+        adapter._resolve_walker = lambda *_: walker
+        adapter.bound_layers = be.DocumentLayers(
+            recommend_frame=be.DocumentInfo(runtime_id=(1,), url="", source_hwnd=1, element=root),
+        )
+        with self.assertRaisesRegex(be.BossElectronError, "forbidden_destructive_control"):
+            adapter.dispatch_action(reject)
+        self.assertFalse(adapter.has_resume_rejection_prompt())
+        root.raw_children.append(_MockUiaNode(be.CT_TEXT, name="选择原因，推荐更合适牛人"))
+        self.assertTrue(adapter.has_resume_rejection_prompt())
+
     def test_four_states_and_seamless_login_to_workbench_rebind(self):
         clock = _FakeClock()
         backend = _FakeBackend()
@@ -747,9 +764,9 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertIs(overlay.greeting_button, greet_btn)
         self.assertEqual(overlay.greeting_button_name, "打招呼")
         self.assertFalse(overlay.greeted)
-        self.assertIs(overlay.close_button, close_group)
-        self.assertIs(overlay.next_button, next_group)
-        self.assertIs(overlay.prev_button, prev_group)
+        self.assertIsNone(overlay.close_button)
+        self.assertIsNone(overlay.next_button)
+        self.assertIsNone(overlay.prev_button)
         self.assertIs(overlay.coworker_tab, coworker_tab)
         self.assertEqual(overlay.coworker_tab_name, "同事沟通进度")
         self.assertIn("2026-12-09 10:30 同事向Ta发起沟通", overlay.coworker_texts)

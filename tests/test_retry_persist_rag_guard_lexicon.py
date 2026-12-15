@@ -335,8 +335,14 @@ class RetryPersistRagGuardLexiconTests(unittest.TestCase):
                 cipher=cipher,
             )
             self.assertEqual(client2.pending_queue_size, 5)
+            self.assertFalse(client2.is_authenticated)
+            unsigned = client2.flush_retry_queue(ignore_backoff=True)
+            self.assertEqual(unsigned["deferred"], 5)
+            self.assertEqual(unsigned["remaining"], 5)
+            self.assertEqual(unsigned["dropped"], 0)
+            client2.login("demo_user", use_saved_password=True)
 
-            # First flush while still offline -> backoff requeue written to disk
+            # First flush after signing in while uploads still return errors -> backoff requeue written to disk
             still_out = client2.flush_retry_queue()
             self.assertEqual(still_out["succeeded"], 0)
             self.assertEqual(still_out["requeued"], 5)

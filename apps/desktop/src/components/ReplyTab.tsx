@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { RECORDS_PAGE_SIZE, RecordPagination, RecordScopeTabs, type RecordScope } from './RecordScopeControls';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Clock,
   Eye,
@@ -56,6 +57,9 @@ export function ReplyTab({
 }: ReplyTabProps): React.JSX.Element {
   const [subTab, setSubTab] = useState<ReplySubTab>('settings');
   const [saving, setSaving] = useState(false);
+  const [scope, setScope] = useState<RecordScope>('recent');
+  const [page, setPage] = useState(0);
+  const recordsRequest = useRef(0);
   const [records, setRecords] = useState<ReplyRecordsResult | null>(null);
   const [loadingRecords, setLoadingRecords] = useState(false);
   const [replyStatus, setReplyStatus] = useState<ReplyHostingStatus | null>(null);
@@ -83,9 +87,12 @@ export function ReplyTab({
   }, []);
 
   const loadReplyRecords = useCallback(async () => {
+    const request = ++recordsRequest.current;
     setLoadingRecords(true);
     try {
-      const res = await ipc.replyRecordsList({ limit: 80 });
+      const res = await ipc.replyRecordsList({ scope, limit: RECORDS_PAGE_SIZE, offset: page * RECORDS_PAGE_SIZE });
+      if (request !== recordsRequest.current) return;
+      if (page > 0 && page * RECORDS_PAGE_SIZE >= res.total) setPage(0);
       setRecords(res);
       if (res.reply_status) {
         setReplyStatus(res.reply_status);
@@ -93,19 +100,20 @@ export function ReplyTab({
     } catch {
       // Fall back cleanly to live props
     } finally {
-      setLoadingRecords(false);
+      if (request === recordsRequest.current) setLoadingRecords(false);
     }
-  }, []);
+  }, [scope, page]);
 
   useEffect(() => {
     void refreshReplyStatus();
   }, [refreshReplyStatus, replyQueue.state, replyQueue.pending_count]);
 
   useEffect(() => {
-    if (subTab === 'records') {
-      void loadReplyRecords();
-    }
-  }, [subTab, loadReplyRecords]);
+    if (subTab !== 'records') return;
+    void loadReplyRecords();
+    const timer = setInterval(() => void loadReplyRecords(), 5000);
+    return () => { clearInterval(timer); ++recordsRequest.current; };
+  }, [subTab, loadReplyRecords, replyQueue.stats?.replied]);
 
   const handleReplyControl = async (action: 'start' | 'pause' | 'resume' | 'stop') => {
     if (isGuestOnline && (action === 'start' || action === 'resume')) {
@@ -536,13 +544,20 @@ export function ReplyTab({
           {/* Sent Auto-Reply Records */}
           <section className="card card-grow">
             <div className="card-row">
-              <div className="card-header-mini">已发送自动回复明细 ({sentRecords.length})</div>
+              <div className="card-header-mini">已发送自动回复明细 ({records?.total ?? 0})</div>
               <span className="badge badge--neutral">公开轨 external</span>
             </div>
 
+            <RecordScopeTabs value={scope} onChange={(next) => {
+              if (next === scope) return;
+              ++recordsRequest.current;
+              setRecords(null);
+              setPage(0);
+              setScope(next);
+            }} />
             {sentRecords.length === 0 ? (
               <div className="empty-hint">
-                暂无已发送的自动回复记录，开启岗位自动回复并进入消息监听后将在此实时记录。
+                {loadingRecords ? '正在读取回复记录…' : '当前范围暂无已发送的自动回复记录。'}
               </div>
             ) : (
               <div className="record-list">
@@ -577,6 +592,7 @@ export function ReplyTab({
                 })}
               </div>
             )}
+            <RecordPagination page={page} total={records?.total ?? 0} loading={loadingRecords} onChange={setPage} />
           </section>
         </>
       )}

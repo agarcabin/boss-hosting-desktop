@@ -432,6 +432,103 @@ def _build_live_chat_adapter(
 
 
 class TestBeta6Codex15Findings(unittest.TestCase):
+    def test_failed_uia_chat_dispatch_has_one_guarded_coordinate_attempt(self):
+        for mode in (
+            "stuck", "fallback_opens", "slow_fallback", "delayed", "selected", "guarded",
+            "challenge", "challenge_during_fallback_read", "wrong_native_candidate", "stopped",
+        ):
+            with self.subTest(mode=mode):
+                adapter, state, _, _, _ = _build_live_chat_adapter(
+                    active_candidate="候选人甲", active_job="示例职位",
+                )
+                actions = []
+
+                def invoke(*_args):
+                    actions.append("uia")
+                    if mode == "challenge":
+                        state["security_hits"] = ["安全验证"]
+
+                row = _MockUiaNode(
+                    be.CT_LIST_ITEM, bounds={"x": 90, "y": 240, "width": 280, "height": 74},
+                    on_invoke=invoke,
+                )
+                target = {
+                    "candidate_name": "候选人乙", "job_title": "示例职位",
+                    "conversation_id": "sample-dialog", "native_candidate_id": "sample-candidate",
+                    "is_selected": False, "element": row,
+                }
+                reads_after_action = 0
+
+                def read(**_kwargs):
+                    nonlocal reads_after_action
+                    if mode == "slow_fallback":
+                        adapter._sleep(0.8)
+                    reads_after_action += bool(actions)
+                    if mode == "challenge_during_fallback_read" and reads_after_action == 3:
+                        state["security_hits"] = ["安全验证"]
+                    if mode == "wrong_native_candidate" and actions:
+                        return {
+                            "ok": True, "candidate_name": target["candidate_name"],
+                            "job_title": target["job_title"], "conversation_id": "sample-dialog",
+                            "selected_row_id": "sample-dialog", "native_candidate_id": "different-candidate",
+                        }
+                    if ((mode == "delayed" and reads_after_action >= 2)
+                            or (mode in ("fallback_opens", "slow_fallback") and "coordinate" in actions)):
+                        return {"ok": True, **{key: target[key] for key in (
+                            "candidate_name", "job_title", "conversation_id",
+                        )}, "selected_row_id": "sample-dialog"}
+                    return {"ok": False, "reason": "no_open_chat_dialog",
+                            "chat_diagnostics": {"selected_row_count": 0}}
+
+                def scan(**_kwargs):
+                    return [dict(target, is_selected=bool(actions) and mode == "selected")]
+
+                def click(*_args):
+                    actions.append("coordinate")
+                    if mode == "guarded":
+                        raise be.BossElectronError("foreground_input_deferred")
+                    return True
+
+                adapter.scan_chat_conversations = scan
+                adapter.read_current_chat_dialog = read
+                adapter.backend.click_screen_point = click
+                result = adapter.open_chat_conversation(
+                    target, timeout_s=0.6, poll_interval_s=0.15,
+                    cancel_check_fn=lambda: "manual_stop" if actions and mode == "stopped" else None,
+                )
+                expected = ["uia", "coordinate"] if mode in ("stuck", "fallback_opens", "slow_fallback", "guarded") else ["uia"]
+                self.assertEqual(actions, expected)
+                self.assertEqual(result["ok"], mode in ("delayed", "fallback_opens", "slow_fallback"), result)
+                if mode == "guarded":
+                    self.assertEqual(result["reason"], "foreground_input_deferred")
+                if mode == "stopped":
+                    self.assertEqual(result["reason"], "cancelled:manual_stop")
+                if mode in ("challenge", "challenge_during_fallback_read"):
+                    self.assertEqual(result["reason"], "anomaly:human_verification_required")
+                if mode == "wrong_native_candidate":
+                    self.assertEqual(result["detail_reason"], "conversation_id_mismatch")
+
+    def test_chat_row_uses_unique_candidate_label_invoke(self):
+        adapter, _, _, _, _ = _build_live_chat_adapter(
+            active_candidate="候选人甲", active_job="示例职位",
+        )
+        actions = []
+        label = _MockUiaNode(be.CT_GROUP, name="候选人乙", on_invoke=lambda: actions.append("label"))
+        row = _MockUiaNode(be.CT_LIST_ITEM, children=[label], on_invoke=lambda *_: actions.append("row"))
+        target = {
+            "candidate_name": "候选人乙", "job_title": "示例职位",
+            "conversation_id": "sample-dialog", "is_selected": False, "element": row,
+        }
+        adapter.scan_chat_conversations = lambda **_: [target]
+        self.assertEqual(adapter._click_chat_row(target, ()), (True, None))
+        self.assertEqual(actions, ["label"])
+
+        actions.clear()
+        row._children.append(_MockUiaNode(be.CT_GROUP, name="候选人乙"))
+        _MockWalker().link(row)
+        self.assertEqual(adapter._click_chat_row(target, ()), (True, None))
+        self.assertEqual(actions, ["row"])
+
     # ==========================================================================
     # P0-1: Wrong-conversation send guard
     # ==========================================================================
