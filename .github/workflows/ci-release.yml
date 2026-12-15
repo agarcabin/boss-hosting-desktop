@@ -110,11 +110,16 @@ jobs:
           $pkg = Get-Content "apps/desktop/package.json" -Raw | ConvertFrom-Json
           $ref = "$env:GITHUB_REF"
           $refName = "$env:GITHUB_REF_NAME"
+          $baseVersion = if ($refName -match '^v(.+)$') { $Matches[1] } else { [string]$pkg.version }
+          # A manually packaged integration branch must expect the bundled Sidecar's channel.
+          $isManualValidationBranch = $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and
+            $ref.StartsWith('refs/heads/') -and $ref -ne 'refs/heads/main'
+          $isPrereleaseVersion = $baseVersion -match '^\s*v?\d+\.\d+\.\d+-[0-9A-Za-z.-]+(?:\+[0-9A-Za-z.-]+)?\s*$'
           $channel = "stable"
-          if ($ref -eq "refs/heads/beta" -or $refName -match '-(?:beta|alpha|rc)') {
+          if ($ref -eq "refs/heads/beta" -or $refName -match '-(?:beta|alpha|rc)' -or
+              ($isManualValidationBranch -and $isPrereleaseVersion)) {
             $channel = "beta"
           }
-          $baseVersion = if ($refName -match '^v(.+)$') { $Matches[1] } else { [string]$pkg.version }
           $artifactVersion = if ($channel -eq "beta" -and $baseVersion -notmatch '-') { "$baseVersion-beta" } else { $baseVersion }
           $artifactName = if ($channel -eq "beta" -and $ref -eq "refs/heads/beta") { "boss-hosting-desktop-windows-x64-beta" } else { "boss-hosting-desktop-windows-x64" }
           "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
