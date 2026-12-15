@@ -143,6 +143,8 @@ boss-hosting-desktop/
 - **会话切换加固与幂等唤醒**：点击会话行后必须命中目标 header 姓名；header 岗位标题缺失/`header_label` 截断时用行身份 + 已知标题交叉校验，仅在同名行岗位唯一且已知标题确认时放行，否则保持拦截并记录 `same_name_job_title_count` 等诊断。`system.wake_boss` 检测到已存在 `boss-zhipin.exe` 主进程时只恢复/置前现有窗口，不再启动第二个实例。
 - **电子简历结构化上报**：招呼循环以 UIA、卡片、WinRT OCR、同事沟通结果和规则分数生成 `resume_profile_json`。候选人决策与 OCR 文本通过 `POST /api/v1/telemetry/candidates/batch` 一起提交。列表阶段结束或画面不可用时使用已有字段，缺失文本与经历保留空值。
 
+- **昨日业绩采集（D01/D02 本地修复）**。桌面端复读左上日期控件和概览内容，确认刷新后才读取八项指标。按北京时间固定采集日期，跨午夜或校验失败时重新采集。支持扩展协议的平台可接收部分观测与失败状态。旧平台只接收八项均已确认的记录。
+
 ---
 
 ## 三、当前待办与端云联调注意事项
@@ -158,9 +160,41 @@ boss-hosting-desktop/
 5. **结构化简历联调**：部署支持 `resume_profile_json` 与复核图片 TTL 的云端版本后，联调候选人详情展示、关键词高亮和附件自动过期。实际免传图比例按真实 OCR 置信度与复核比例统计。
 6. **Item 63 实机复现**。记录桌面端版本、复现时间、触发方式（自动轮询或强制当前会话）及 BOSS 版本。复现后立即从「设置 → 导出日志」取得运行日志，保留出错前后同一 `trace_id` 的全部 `reply_job_diagnostic` 行。重点保留 `stage`、`ok`、`reason`、`title_state`、`parser`、`source`、`match_count`、`candidates` 和请求与快照的岗位字段存在标记。若 `job_handoff` 显示 `mapping_attempted=false`，岗位标题在进入映射之前已缺失。反馈时仅分享诊断行和版本信息。
 
+7. **D01/D02 端云联调**。用实际 BOSS 客户端只读复核日期控件、概览加载信号、账号控件和岗位选项是否暴露原生 ID。只有 UIA 明确暴露的 ID 才发送。平台在没有 ID 时沿用显示标签键，同名或改名的旧行仍需核对。上线前验证部署入口可读 OpenAPI，特别是反向代理下的路径。PostgreSQL 实库验证待提供隔离实例。
+   - 实际接口为 POST /api/v1/performance/daily/ingest。顶层发送 stat_date、captured_stat_date、boss_account_label 和可用的 boss_account_id。每范围发送 collection_status（success、partial、failed）、metric_status 和可用的 boss_job_id。计数使用原有平铺字段，未观测值省略。实采日期未核实的失败报告使用 null 且不带计数。读取 results 逐范围接收回执。
+   - 脱敏例（节选两个指标）。
+
+     ~~~json
+     {
+       "stat_date": "2026-12-13",
+       "captured_stat_date": "2026-12-13",
+       "boss_account_label": "Sample recruiter",
+       "boss_account_id": "sample-account",
+       "records": [
+         {
+           "scope_type": "all_jobs",
+           "collection_status": "partial",
+           "viewed_me": 0,
+           "metric_status": {"viewed_me": "observed", "resumes_received": "unreadable"}
+         }
+       ]
+     }
+     ~~~
+
 ---
 
 ## 四、变更记录（倒序）
+
+### 2026-12-14 · D01/D02 平台协议对接（本地）
+
+- 按 hind 实际接口发送实采日期、逐范围状态、逐指标状态及可验证的原生标识。重试保留原始请求，并读取逐范围回执。能力未知时通过 OpenAPI 确认扩展协议（兼容带部署前缀的路由路径），旧接口仅收到完整记录。
+- 使用桌面实际 HTTP 请求序列化和 hind 隔离 SQLite 验证部分数据、显式零、错日拒绝、失败保留旧值、跨客户端重放及失败补传。
+
+### 2026-12-14 · D01/D02 昨日业绩（本地，基于 beta.15）
+
+- 日期选择器限定在概览左上方，读取控件当前值。选项点击后等待目标日期、当前统计范围与刷新信号一致，采集前后复读日期。选中目标日期但概览缺少独立日期时，先建立当天基线再切回目标日期。校验失败或跨午夜时按最新北京时间重采一次，仍不通过才上报失败报告。
+- 区分指标标签缺失、数值读取失败和显式零。完整总览才进入旧平台上传路径，单岗只提交已核验且完整的记录。旧版无法验证的补传任务会丢弃，重试沿用原始日期和已核验快照。按平台账号及范围保留本机成功回执，抑制重复补采覆盖。
+- 本地以合成 UIA 树、可控时钟和回环 HTTP 模拟验证。BOSS 实机控件形态、平台入库与跨设备去重仍待联调。
 
 ### v0.0.1-beta.15 (release candidate)
 

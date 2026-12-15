@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "engine"
@@ -46,6 +47,7 @@ class _Node:
         cls: str = "",
         aid: str = "",
         offscreen: bool = False,
+        bounds: dict | None = None,
         legacy_action: str = "",
         children: list[_Node] | None = None,
         on_invoke=None,
@@ -55,6 +57,7 @@ class _Node:
         self.CurrentClassName = cls
         self.CurrentAutomationId = aid
         self.CurrentIsOffscreen = offscreen
+        self.CurrentBoundingRectangle = bounds
         self._value = value
         self._legacy_action = legacy_action
         self.children = list(children or [])
@@ -498,6 +501,129 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
         self.assertEqual(be.yesterday_china_iso(ref), "2026-12-10")
         self.assertEqual(be.format_boss_backcheck_date_label("2026-12-10"), "回查2026-12-10")
 
+    def test_overview_date_and_refresh_gate(self) -> None:
+        target = "2026-12-10"
+        labels = [aliases[0] for _, aliases in be.PERFORMANCE_METRIC_ALIASES]
+
+        for case, expect in (
+            ("today_default", "ok"),
+            ("already_selected", "ok"),
+            ("ineffective_click", "performance_date_unverified"),
+            ("asynchronous_old_metrics", "ok"),
+            ("never_refreshed", "performance_refresh_unverified"),
+            ("partial", "performance_metrics_incomplete"),
+            ("all_zero", "ok"),
+            ("midnight", "performance_day_changed"),
+        ):
+            with self.subTest(case=case):
+                clock = _FakeClock()
+                backend = _FakeBackend()
+                bounds = {"x": 0, "y": 0, "width": 800, "height": 600}
+                root = _Node(be.CT_DOCUMENT, bounds=bounds)
+                walker = _TreeWalker(root)
+                backend.walker = walker
+                backend.docs_by_hwnd[0x6100] = [be.DocumentInfo(
+                    runtime_id=(4, 1), source_hwnd=0x6100, element=root,
+                    url="https://www.zhipin.com/web/client/data-recruit",
+                )]
+                selected = case == "already_selected"
+                menu_open = False
+                clicked = 0
+                started = clock.now if selected else None
+                finished = clock.now if selected else None
+
+                def select() -> None:
+                    nonlocal selected, menu_open, clicked, started, finished
+                    clicked += 1
+                    menu_open = False
+                    if case != "ineffective_click":
+                        selected = True
+                        started = clock.now
+                        delay = 1.0 if case == "asynchronous_old_metrics" else 0.25
+                        finished = clock.now + delay if case != "never_refreshed" else None
+                    rebuild()
+
+                def toggle() -> None:
+                    nonlocal menu_open
+                    menu_open = not menu_open
+                    rebuild()
+
+                def rebuild() -> None:
+                    new_content = finished is not None and clock.now >= finished
+                    nodes = [
+                        _Node(be.CT_BUTTON, cls="ui-dropmenu-label", aid="bossAccountId:sample-account"),
+                        _Node(be.CT_TEXT, name=f"数据概览 {target}" if new_content else "数据概览"),
+                        _Node(be.CT_BUTTON, name=f"回查{target}" if selected else "今日数据",
+                              bounds={"x": 24, "y": 38, "width": 140, "height": 26}, on_invoke=toggle),
+                        _Node(be.CT_BUTTON, name="全部职位",
+                              bounds={"x": 624, "y": 38, "width": 140, "height": 26}),
+                        # Exact target text outside the filter must never count as selected.
+                        _Node(be.CT_TEXT, name=f"回查{target}"),
+                        _Node(be.CT_LIST, children=[_Node(
+                            be.CT_BUTTON, name=f"回查{target}",
+                            bounds={"x": 24, "y": 38, "width": 140, "height": 26},
+                        )]),
+                    ]
+                    if menu_open:
+                        nodes.append(_Node(be.CT_LIST_ITEM, name=f"回查{target}", on_invoke=select))
+                    if case == "all_zero" and started is not None and not new_content:
+                        nodes.append(_Node(be.CT_TEXT, name="加载中"))
+                    for index, label in enumerate(labels):
+                        if case == "partial" and new_content and index == 2:
+                            continue
+                        nodes.append(_Node(be.CT_TEXT, name=label))
+                        if case != "partial" or not new_content or index != 0:
+                            value = 0 if case == "all_zero" else 7 if new_content else 99
+                            nodes.append(_Node(be.CT_TEXT, name=str(value)))
+                    root.children = nodes
+                    walker.refresh(root)
+
+                def sleep(seconds: float) -> None:
+                    clock.sleep(seconds)
+                    rebuild()
+
+                def yesterday() -> str:
+                    if case == "midnight":
+                        return "2026-12-11" if started is not None and clock.now >= started + 0.25 else target
+                    return target
+
+                rebuild()
+                adapter = be.BossElectronAdapter(backend=backend, sleep_fn=sleep, monotonic_fn=clock.monotonic)
+                with patch.object(be, "yesterday_china_iso", side_effect=yesterday):
+                    result = adapter.collect_daily_performance(
+                        stat_date=target, collect_per_job=False, allow_navigation=False,
+                    )
+                self.assertEqual(result["code"], expect, result)
+                self.assertEqual(clicked, 0 if case == "already_selected" else 1)
+                if expect == "ok":
+                    self.assertEqual(result["boss_account_id"], "sample-account")
+                    self.assertEqual(result["captured_stat_date"], target)
+                    self.assertEqual(set(result["all_jobs_metrics"].values()), {0 if case == "all_zero" else 7})
+                elif case != "partial":
+                    self.assertEqual(result["records"], [])
+                if case == "partial":
+                    self.assertEqual(result["captured_stat_date"], target)
+                    self.assertEqual(result["records"][0]["collection_status"], "partial")
+                    self.assertNotIn("viewed_by_me", result["records"][0])
+                    self.assertEqual(result["metric_status"]["viewed_by_me"], "unreadable")
+                    self.assertEqual(result["metric_status"]["greeted_by_me"], "missing")
+                if case == "ineffective_click":
+                    case = "today_default"
+                    with patch.object(be, "yesterday_china_iso", return_value=target):
+                        retried = adapter.collect_daily_performance(
+                            stat_date=target, collect_per_job=False, allow_navigation=False,
+                        )
+                    self.assertTrue(retried["ok"], retried)
+                    self.assertEqual(clicked, 2)
+
+    def test_metric_labels_placeholders_and_explicit_zero(self) -> None:
+        parsed = be.parse_boss_performance_metrics(["我看过", "看过我", "0", "我沟通", "—", "接受面试"])
+        self.assertEqual(parsed["metrics"], {"viewed_me": 0})
+        self.assertEqual(parsed["raw_metrics"], {"viewed_me": "0"})
+        self.assertEqual(parsed["metric_status"]["viewed_by_me"], "unreadable")
+        self.assertEqual(parsed["metric_status"]["chatted_by_me"], "unreadable")
+        self.assertEqual(parsed["metric_status"]["resumes_received"], "missing")
+
     def test_end_to_end_collect_yesterday_performance_ingest_and_mapping_metrics_sync(self) -> None:
         _PlatformStubHandler.state = {
             "mapping_posts": [],
@@ -522,6 +648,8 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
             "selected_date": "今日数据",
             "selected_job": "全部职位",
             "restored_recommend": False,
+            "job_loading_until": 0.0,
+            "closed_job_clicked": False,
         }
 
         metrics_table = {
@@ -530,7 +658,7 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
             ("今日数据", "全部职位"): [10, 2, 5, 1, 1, 0, 0, 0],
         }
 
-        data_doc_root = _Node(be.CT_DOCUMENT)
+        data_doc_root = _Node(be.CT_DOCUMENT, bounds={"x": 0, "y": 0, "width": 800, "height": 600})
         walker = _TreeWalker(data_doc_root)
         backend.walker = walker
 
@@ -550,9 +678,12 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
                 "接受面试",
             ]
             children: list[_Node] = [
-                _Node(be.CT_TEXT, name="数据概览"),
+                _Node(be.CT_TEXT, name=(
+                    "数据概览 2026-12-10" if ui_state["selected_date"] == "回查2026-12-10" else "数据概览"
+                )),
                 _Node(
                     be.CT_BUTTON,
+                    bounds={"x": 20, "y": 25, "width": 100, "height": 24},
                     name=ui_state["selected_date"],
                     legacy_action="点击",
                     on_invoke=lambda: (
@@ -563,6 +694,7 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
                 _Node(
                     be.CT_BUTTON,
                     name=ui_state["selected_job"],
+                    bounds={"x": 640, "y": 25, "width": 120, "height": 24},
                     legacy_action="点击",
                     on_invoke=lambda: (
                         ui_state.__setitem__("job_menu_open", not ui_state["job_menu_open"]),
@@ -586,6 +718,7 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
             if ui_state["job_menu_open"]:
                 def _select_job(title: str) -> None:
                     ui_state["selected_job"] = title
+                    ui_state["job_loading_until"] = clock.now + 0.25
                     ui_state["job_menu_open"] = False
                     _rebuild_data_doc()
 
@@ -612,8 +745,16 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
                             legacy_action="点击",
                             on_invoke=_fail_job,
                         ),
+                        _Node(
+                            be.CT_LIST_ITEM,
+                            name="已停用岗位（关闭）",
+                            legacy_action="点击",
+                            on_invoke=lambda: ui_state.__setitem__("closed_job_clicked", True),
+                        ),
                     ]
                 )
+            if clock.now < ui_state["job_loading_until"]:
+                children.append(_Node(be.CT_TEXT, name="加载中"))
             for lbl, val in zip(labels, nums):
                 children.append(_Node(be.CT_TEXT, name=lbl))
                 children.append(_Node(be.CT_TEXT, name=str(val)))
@@ -622,6 +763,13 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
             walker.refresh(data_doc_root)
 
         _rebuild_data_doc()
+        original_sleep = clock.sleep
+
+        def sleep_and_rebuild(seconds: float) -> None:
+            original_sleep(seconds)
+            _rebuild_data_doc()
+
+        clock.sleep = sleep_and_rebuild
 
         def _enter_data_page() -> None:
             backend.docs_by_hwnd[0x6100] = [
@@ -694,6 +842,7 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
             )
             client = pc.PlatformClient(
                 base_url,
+                retry_queue_path=state_dir / "retry.json",
                 secrets_store=secrets_dpapi.SecretsStore(
                     state_dir / "platform_session.dpapi",
                     cipher=_MemoryCipher(),
@@ -745,13 +894,14 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
                 "boss.sync_yesterday_performance",
                 {"stat_date": "2026-12-10", "force": True, "collect_per_job": True},
             )
-            self.assertTrue(perf_res["ok"])
+            self.assertTrue(perf_res["ok"], perf_res)
             self.assertTrue(perf_res["synced"])
             self.assertTrue(perf_res["uploaded"])
             self.assertEqual(perf_res["stat_date"], "2026-12-10")
             self.assertEqual(perf_res["records_count"], 2)
             self.assertIn("故障岗位测试项", perf_res["skipped_jobs"])
             self.assertTrue(ui_state["restored_recommend"])
+            self.assertFalse(ui_state["closed_job_clicked"])
 
             ingests = _PlatformStubHandler.state["perf_ingests"]
             self.assertEqual(len(ingests), 1)
@@ -785,6 +935,24 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
             self.assertTrue(cached_res["skipped_cached"])
             self.assertEqual(len(_PlatformStubHandler.state["perf_ingests"]), 1)
 
+            changed = {**all_rec, "viewed_by_me": 999}
+            duplicate = client.ingest_daily_performance(
+                stat_date="2026-12-10", boss_account_label="当前BOSS账号", records=[changed],
+            )
+            self.assertTrue(duplicate["skipped_duplicate"])
+            self.assertEqual(len(_PlatformStubHandler.state["perf_ingests"]), 1)
+            partial = client.ingest_daily_performance(
+                stat_date="2026-12-10", boss_account_label="当前BOSS账号",
+                records=[{"scope_type": "all_jobs", "viewed_by_me": 0}],
+            )
+            self.assertEqual(partial["code"], "performance_metrics_incomplete")
+            with patch.object(adapter, "collect_daily_performance", return_value={
+                "ok": True, "date_selected": True, "captured_stat_date": "2026-12-11", "records": [all_rec],
+            }):
+                wrong_date = srv.dispatch("boss.sync_yesterday_performance", {"stat_date": "2026-12-10"})
+            self.assertEqual(wrong_date["code"], "performance_date_unverified")
+            self.assertEqual(len(_PlatformStubHandler.state["perf_ingests"]), 1)
+
             # 4) Transient 503 on ingest queues retry and flush_retry_queue replays cleanly
             _PlatformStubHandler.state["fail_next_ingest_503"] = True
             queued_res = client.ingest_daily_performance(
@@ -795,9 +963,16 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
             )
             self.assertFalse(queued_res["ok"])
             self.assertTrue(queued_res["queued"])
+            repeated = client.ingest_daily_performance(
+                stat_date="2026-12-09", boss_account_label="示例招聘号", records=[changed],
+            )
+            self.assertEqual(repeated["code"], "performance_retry_pending")
+            client._enqueue_retry("performance_daily_ingest", {"stat_date": "2026-12-08", "records": [all_rec]}, "")
             flushed = client.flush_retry_queue()
+            self.assertEqual(flushed["dropped"], 1)
             self.assertEqual(flushed["succeeded"], 1)
             self.assertEqual(len(_PlatformStubHandler.state["perf_ingests"]), 2)
+            self.assertEqual(_PlatformStubHandler.state["perf_ingests"][-1]["records"][0]["viewed_by_me"], 128)
 
             # 5) Batch mapping metrics sync hits POST /api/v1/mappings/batch
             batch_res = client.sync_daily_mappings_batch(
@@ -822,6 +997,152 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
             self.assertEqual(b_item["viewed_me_count"], 55)
             self.assertEqual(b_item["chatted_count"], 18)
             self.assertEqual(b_item["interested_count"], 4)
+
+
+class PerformanceCollectionRetryTests(unittest.TestCase):
+    def _advance_server(self, collect_results: list[dict], dates: list[str]):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            configs = root / "configs"
+            configs.mkdir(parents=True)
+            state_dir = root / "state"
+            state_dir.mkdir(parents=True)
+            provider = config_provider.LocalDesktopConfigProvider(
+                configs_root=configs,
+                secrets_store=secrets_dpapi.SecretsStore(
+                    state_dir / "secrets.dpapi",
+                    cipher=_MemoryCipher(),
+                ),
+            )
+            client = pc.PlatformClient("http://127.0.0.1:9", in_memory=True)
+            client._user = {"id": 7, "username": "recruiter_demo"}
+            client._access_token = "tok_test_perf_retry_123456"
+            ingests: list[dict] = []
+
+            def fake_ingest(**kwargs):
+                ingests.append(kwargs)
+                return {
+                    "ok": True,
+                    "results": [
+                        {"scope_type": item["scope_type"], "result": "written"}
+                        for item in kwargs["records"]
+                    ],
+                }
+
+            client.ingest_daily_performance = fake_ingest
+
+            class _Boss:
+                def __init__(self) -> None:
+                    self.calls: list[dict] = []
+
+                def collect_daily_performance(self, **kwargs):
+                    self.calls.append(dict(kwargs))
+                    return dict(collect_results[len(self.calls) - 1])
+
+            boss = _Boss()
+            srv = server.SidecarServer(
+                bearer_token=protocol.generate_bearer_token(),
+                provider=provider,
+                boss_adapter=boss,
+                platform_client=client,
+                db_path=state_dir / "ledger.db",
+                reply_db_path=state_dir / "reply.db",
+            )
+            date_iter = iter(dates)
+
+            def fake_today() -> str:
+                return next(date_iter, dates[-1])
+
+            with patch.object(pc, "_china_today_iso", side_effect=fake_today):
+                result = srv.dispatch("boss.sync_yesterday_performance", {"force": True, "collect_per_job": False})
+            return result, boss.calls, ingests
+
+    def _complete_record(self, date: str) -> dict:
+        metrics = {key: 1 for key in pc._PERFORMANCE_COUNTS}
+        metrics["viewed_me"] = 0
+        return {
+            "ok": True,
+            "code": "ok",
+            "date_selected": True,
+            "captured_stat_date": date,
+            "boss_account_label": "示例招聘号",
+            "boss_account_id": "sample-account",
+            "records": [{
+                "scope_type": "all_jobs",
+                "boss_job_title": "",
+                "collection_status": "success",
+                **metrics,
+                "metric_status": {key: "observed" for key in pc._PERFORMANCE_COUNTS},
+            }],
+            "all_jobs_metrics": metrics,
+            "per_job_count": 0,
+            "skipped_jobs": [],
+            "metric_status": {key: "observed" for key in pc._PERFORMANCE_COUNTS},
+        }
+
+    def test_midnight_rollover_recollects_new_yesterday(self) -> None:
+        result, calls, ingests = self._advance_server(
+            [
+                {
+                    "ok": False,
+                    "code": "performance_day_changed",
+                    "date_selected": False,
+                    "captured_stat_date": None,
+                    "records": [],
+                    "boss_account_label": "示例招聘号",
+                    "metric_status": {},
+                },
+                self._complete_record("2026-12-11"),
+            ],
+            ["2026-12-11", "2026-12-12", "2026-12-12", "2026-12-12"],
+        )
+        self.assertEqual([c["stat_date"] for c in calls], ["2026-12-10", "2026-12-11"])
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["synced"])
+        self.assertTrue(result["uploaded"])
+        self.assertEqual(result["stat_date"], "2026-12-11")
+        self.assertEqual(result["synced_on_date"], "2026-12-12")
+        self.assertEqual(result["captured_stat_date"], "2026-12-11")
+        self.assertEqual(len(ingests), 1)
+        self.assertEqual(ingests[0]["captured_stat_date"], "2026-12-11")
+        self.assertEqual(ingests[0]["records"][0]["viewed_me"], 0)
+
+    def test_unverified_selection_recollects_before_failure(self) -> None:
+        wrong = self._complete_record("2026-12-09")
+        result, calls, ingests = self._advance_server(
+            [
+                wrong,
+                self._complete_record("2026-12-10"),
+            ],
+            ["2026-12-11", "2026-12-11", "2026-12-11", "2026-12-11"],
+        )
+        self.assertEqual([c["stat_date"] for c in calls], ["2026-12-10", "2026-12-10"])
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["synced"])
+        self.assertEqual(result["captured_stat_date"], "2026-12-10")
+        self.assertEqual(len(ingests), 1)
+        self.assertEqual(ingests[0]["captured_stat_date"], "2026-12-10")
+
+    def test_openapi_route_supports_reverse_proxy_prefix(self) -> None:
+        client = pc.PlatformClient("http://127.0.0.1:9", in_memory=True)
+        record_props = {key: {} for key in ("boss_job_id", "collection_status", "metric_status")}
+        request_props = {key: {} for key in ("boss_account_id", "captured_stat_date")}
+        schemas = {
+            "PerformanceIngestRequest": {"properties": request_props},
+            "PerformanceRecordIn": {"properties": record_props},
+        }
+        prefixed = {
+            "paths": {"/platform/api/v1/performance/daily/ingest": {"post": {}}},
+            "components": {"schemas": schemas},
+        }
+        with patch.object(client, "_request_json", return_value=prefixed):
+            self.assertTrue(client._supports_performance_collection_status())
+        legacy = {
+            "paths": {"/api/v1/performance/daily/ingest": {"post": {}}},
+            "components": {"schemas": {"PerformanceIngestRequest": {"properties": {}}}},
+        }
+        with patch.object(client, "_request_json", return_value=legacy):
+            self.assertFalse(client._supports_performance_collection_status())
 
 
 class OpenJobsStrictFilteringTests(unittest.TestCase):
@@ -997,19 +1318,15 @@ class OpenJobsStrictFilteringTests(unittest.TestCase):
         self.assertEqual(res["active_count"], 1)
         self.assertEqual(res["closed_count"], 3)
 
-        # 2) collect_daily_performance strictly skips closed dropdown items without clicking them
+        # 2) A date-like text node and partial counters cannot authorize any collection clicks.
         perf = adapter.collect_daily_performance(
             stat_date="2026-12-10",
             collect_per_job=True,
             allow_navigation=False,
         )
-        self.assertTrue(perf["ok"])
+        self.assertFalse(perf["ok"])
         self.assertFalse(clicked_state["closed_dropdown_clicked"])
-        self.assertEqual(perf["discovered_job_titles"], ["望春操作普工+8K+不挑人"])
-        per_job_titles = [
-            r["boss_job_title"] for r in perf["records"] if r.get("scope_type") == "per_job"
-        ]
-        self.assertEqual(per_job_titles, ["望春操作普工+8K+不挑人"])
+        self.assertEqual(perf["records"], [])
 
 
 if __name__ == "__main__":

@@ -134,6 +134,7 @@ class SidecarServer:
 
         self._lock = threading.RLock()
         self._boss_ui_lock = threading.RLock()
+        self._performance_sync_lock = threading.Lock()
         self._logs: deque[dict[str, Any]] = deque(maxlen=max(50, int(max_log_entries)))
         self._log_seq = 0
         self._connections: set[protocol.RpcConnection] = set()
@@ -1235,8 +1236,27 @@ class SidecarServer:
         collect_per_job: bool = True,
         allow_navigation: bool = True,
     ) -> dict[str, Any]:
-        target_date = str(stat_date or yesterday_china_iso()).strip()
+        with self._performance_sync_lock:
+            return self._collect_and_sync_performance(
+                force=force, stat_date=stat_date, collect_per_job=collect_per_job, allow_navigation=allow_navigation,
+            )
+
+    def _collect_and_sync_performance(
+        self, *, force: bool, stat_date: str | None, collect_per_job: bool, allow_navigation: bool,
+    ) -> dict[str, Any]:
+        requested_date = str(stat_date or "").strip()
         today_iso = platform_mod._china_today_iso()
+        yesterday = (datetime.fromisoformat(today_iso).date() - timedelta(days=1)).isoformat()
+        target_date = requested_date or yesterday
+        try:
+            valid_date = datetime.strptime(target_date, "%Y-%m-%d").date().isoformat() == target_date
+        except ValueError:
+            valid_date = False
+        if not valid_date or target_date > yesterday:
+            return {
+                "ok": False, "synced": False, "uploaded": False, "stat_date": target_date,
+                "code": "performance_invalid_stat_date", "message": "回查日期必须为昨天或更早的日期",
+            }
         with self._lock:
             cached = dict(self._performance_sync_state or {})
         if (
@@ -1265,33 +1285,70 @@ class SidecarServer:
                 "message": f"当前适配器未支持昨日业绩({target_date})自动采集",
             }
 
-        collected = dict(
-            collect_fn(
-                stat_date=target_date,
-                collect_per_job=collect_per_job,
-                allow_navigation=allow_navigation,
+        collected: dict[str, Any] = {}
+        captured_date: str | None = None
+        day_changed = False
+        verified = False
+        for attempt in range(2):
+            if attempt:
+                # A verification failure or a midnight rollover changes what "yesterday" means:
+                # recalculate the Beijing date and collect once more before reporting a failure.
+                today_iso = platform_mod._china_today_iso()
+                yesterday = (datetime.fromisoformat(today_iso).date() - timedelta(days=1)).isoformat()
+                target_date = requested_date or yesterday
+            with self._boss_ui_lock:
+                collected = dict(
+                    collect_fn(
+                        stat_date=target_date,
+                        collect_per_job=collect_per_job,
+                        allow_navigation=allow_navigation,
+                    )
+                )
+            captured_date = collected.get("captured_stat_date")
+            day_changed = platform_mod._china_today_iso() != today_iso
+            verified = (
+                not day_changed
+                and collected.get("date_selected") is True
+                and captured_date == target_date
             )
-        )
-        if not collected.get("ok") or not collected.get("records"):
-            return {
-                "ok": False,
-                "synced": False,
-                "uploaded": False,
-                "skipped_cached": False,
-                "stat_date": target_date,
-                "code": str(collected.get("code") or "collect_failed"),
-                "message": str(collected.get("message") or f"昨日业绩({target_date})采集未完成"),
-                "all_jobs_metrics": collected.get("all_jobs_metrics") or {},
-                "per_job_count": int(collected.get("per_job_count") or 0),
-                "skipped_jobs": list(collected.get("skipped_jobs") or []),
-            }
-
+            if verified:
+                break
+            code = str(collected.get("code") or "")
+            retryable = (
+                day_changed
+                or collected.get("date_selected") is True
+                or code.startswith("performance_")
+            )
+            if attempt == 0 and retryable:
+                self.log(
+                    "warning",
+                    "boss_electron",
+                    f"performance_collect_retry date={target_date} reason={code or 'date_unverified'}",
+                )
+                continue
+            break
         account_label = str(collected.get("boss_account_label") or "当前BOSS账号").strip() or "当前BOSS账号"
-        records = self._enrich_performance_records_with_mappings(list(collected.get("records") or []))
+        records = list(collected.get("records") or []) if verified and collected.get("ok") else []
+        collected_ok = bool(records)
+        complete = collected_ok and any(
+            item.get("scope_type") == "all_jobs" and item.get("collection_status", "success") == "success"
+            for item in records
+        )
+        failure_code = (("performance_day_changed" if day_changed else "performance_date_unverified")
+                        if collected.get("ok") and not verified else collected.get("code") or "collect_failed")
+        if not collected_ok:
+            captured_date = None
+            records = [{
+                "scope_type": "all_jobs", "collection_status": "failed",
+                "metric_status": collected.get("metric_status") or {},
+            }]
+        records = self._enrich_performance_records_with_mappings(records)
 
         uploaded = False
         queued = False
         upload_error = ""
+        scope_results: list[dict[str, Any]] = []
+        legacy_skipped = 0
         if (
             self.platform_client.is_authenticated
             and not self.platform_client.offline_mode
@@ -1302,34 +1359,45 @@ class SidecarServer:
                     stat_date=target_date,
                     boss_account_label=account_label,
                     records=records,
+                    captured_stat_date=captured_date,
+                    boss_account_id=collected.get("boss_account_id"),
                     enqueue_on_failure=True,
                 )
                 uploaded = bool(ingest_res.get("ok"))
+                scope_results = list(ingest_res.get("results") or [])
+                legacy_skipped = int(ingest_res.get("legacy_skipped_records") or 0)
                 queued = bool(ingest_res.get("queued"))
                 if not uploaded:
-                    upload_error = str(ingest_res.get("error") or "")
+                    upload_error = str(ingest_res.get("error") or ingest_res.get("code") or "")
             except Exception as exc:
                 upload_error = str(exc)
                 self.log("warning", "platform", f"performance_daily_ingest_failed err={type(exc).__name__}: {exc}")
 
         state_record: dict[str, Any] = {
-            "ok": bool(uploaded or not self.platform_client.is_authenticated or self.platform_client.offline_mode),
-            "synced": bool(uploaded),
-            "uploaded": bool(uploaded),
+            "ok": collected_ok and bool(uploaded or not self.platform_client.is_authenticated
+                                        or self.platform_client.offline_mode),
+            "synced": bool(uploaded and complete),
+            "uploaded": bool(uploaded and complete),
+            "report_uploaded": uploaded,
+            "collection_results": scope_results,
+            "legacy_skipped_records": legacy_skipped,
+            "captured_stat_date": captured_date,
+            "metric_status": collected.get("metric_status") or {},
+            "code": "ok" if complete else failure_code,
             "queued": bool(queued),
             "skipped_cached": False,
             "stat_date": target_date,
             "synced_on_date": today_iso,
             "synced_at": time.strftime("%H:%M:%S"),
             "boss_account_label": account_label,
-            "records_count": len(records),
+            "records_count": sum(item.get("collection_status") != "failed" for item in records),
             "per_job_count": int(collected.get("per_job_count") or 0),
-            "all_jobs_metrics": dict(collected.get("all_jobs_metrics") or {}),
+            "all_jobs_metrics": dict(collected.get("all_jobs_metrics") or {}) if collected_ok else {},
             "skipped_jobs": list(collected.get("skipped_jobs") or []),
             "upload_error": upload_error,
             "message": (
                 f"昨日业绩({target_date})已同步"
-                if uploaded
+                if uploaded and complete
                 else (
                     f"昨日业绩({target_date})已采集，待网络恢复补传"
                     if queued
@@ -1341,8 +1409,20 @@ class SidecarServer:
                 )
             ),
         }
+        if not collected_ok:
+            state_record["message"] = f"昨日业绩({target_date})采集未完成"
+        uploaded = uploaded and complete
         with self._lock:
-            self._performance_sync_state = dict(state_record)
+            previous = self._performance_sync_state
+            if uploaded and previous.get("uploaded") and previous.get("stat_date") == target_date and (
+                previous.get("boss_account_label") == account_label
+            ):
+                state_record["all_jobs_metrics"] = dict(previous.get("all_jobs_metrics") or {})
+            if uploaded or not (
+                previous.get("uploaded") and previous.get("stat_date") == target_date
+                and previous.get("boss_account_label") == account_label
+            ):
+                self._performance_sync_state = dict(state_record)
         if uploaded:
             self._save_performance_sync_state(state_record)
         self.log(
