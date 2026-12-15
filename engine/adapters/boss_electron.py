@@ -3338,6 +3338,24 @@ def extract_boss_account_name(
     return ""
 
 
+def _extract_boss_account_id(docs: list[Any], walker: Any) -> str:
+    """Only accept an explicitly labelled native ID on the signed-in account control."""
+    ids = set()
+    for doc in docs:
+        if doc.is_offscreen:
+            continue
+        for node in iter_raw_descendants(doc.element, walker=walker, max_nodes=350):
+            if _element_is_offscreen(node) or "ui-dropmenu-label" not in _element_class_name(node).split():
+                continue
+            match = re.fullmatch(
+                r"(?:encrypt[_-]?boss[_-]?id|boss[_-]?account[_-]?id)[=:_-]([A-Za-z0-9_-]{1,180})",
+                _element_automation_id(node), re.I,
+            )
+            if match:
+                ids.add(match[1])
+    return next(iter(ids)) if len(ids) == 1 else ""
+
+
 def _is_job_card_candidate(
     node: Any,
     *,
@@ -3472,89 +3490,135 @@ def parse_boss_performance_metrics(tokens: list[str]) -> dict[str, Any]:
     (``["128", "我看过", ...]``), inline (``"我看过 128"`` / ``"交换电话微信：4"``), and
     gracefully ignores comparison percentages (``较前日 +12%``) or decorative hints.
     """
-    values = [" ".join(str(v).split()).strip() for v in (tokens or []) if str(v).strip()]
-    metrics: dict[str, int] = {k: 0 for k in _PERFORMANCE_METRIC_KEYS}
+    values = [str(v).strip() for v in tokens if str(v).strip()]
+    aliases = {alias: key for key, names in PERFORMANCE_METRIC_ALIASES for alias in names}
+    ordered_aliases = sorted(aliases, key=len, reverse=True)
+
+    def count(raw: str) -> int | None:
+        return None if raw in ("-", "--", "—", "暂无") else _parse_boss_metric_int(raw)
+
+    first_label = next((i for i, value in enumerate(values) if value in aliases), 0)
+    offset = -1 if first_label and count(values[first_label - 1]) is not None else 1
+    metrics: dict[str, int] = {}
     raw_metrics: dict[str, str] = {}
-    matched_keys: set[str] = set()
-    consumed: set[int] = set()
-
-    alias_to_key: dict[str, str] = {}
-    for key, aliases in PERFORMANCE_METRIC_ALIASES:
-        for alias in aliases:
-            alias_to_key[alias] = key
-
-    def _find_nearby_number(idx: int) -> tuple[int, str, int] | None:
-        # Prefer immediately following value (BOSS Data page renders label then big number),
-        # searching up to 2 tokens ahead (skipping minor unit/hint text) and 1 token behind.
-        for offset in (1, 2, -1):
-            j = idx + offset
-            if j < 0 or j >= len(values) or j in consumed:
+    seen: set[str] = set()
+    duplicate: set[str] = set()
+    for i, value in enumerate(values):
+        key = aliases.get(value)
+        if key:
+            neighbor = i + offset
+            raw = values[neighbor] if 0 <= neighbor < len(values) else ""
+        else:
+            alias = next((a for a in ordered_aliases if value.startswith(a)), "")
+            if not alias:
                 continue
-            cand = values[j]
-            if cand in alias_to_key:
+            raw = value[len(alias):].lstrip(" :：")
+            if count(raw) is None:
                 continue
-            parsed = _parse_boss_metric_int(cand)
-            if parsed is not None:
-                return parsed, cand, j
-        return None
-
-    for idx, tok in enumerate(values):
-        # Pattern 1: exact alias match
-        key = alias_to_key.get(tok)
-        if key and key not in matched_keys:
-            consumed.add(idx)
-            nearby = _find_nearby_number(idx)
-            if nearby is not None:
-                val_int, val_raw, val_idx = nearby
-                metrics[key] = val_int
-                raw_metrics[key] = val_raw
-                consumed.add(val_idx)
-                matched_keys.add(key)
-            else:
-                raw_metrics[key] = "0"
-                matched_keys.add(key)
-            continue
-
-        # Pattern 2: inline "我看过 128" / "交换电话微信：4"
-        for alias, akey in alias_to_key.items():
-            if akey in matched_keys:
-                continue
-            if alias in tok and tok != alias:
-                rest = tok.replace(alias, " ").replace(":", " ").replace("：", " ").strip()
-                parsed = _parse_boss_metric_int(rest)
-                if parsed is not None:
-                    metrics[akey] = parsed
-                    raw_metrics[akey] = rest
-                    consumed.add(idx)
-                    matched_keys.add(akey)
-                    break
-
+            key = aliases[alias]
+        parsed = count(raw)
+        if key in seen:
+            duplicate.add(key)
+        elif parsed is not None:
+            metrics[key] = parsed
+            raw_metrics[key] = raw
+        seen.add(key)
+    for key in duplicate:
+        metrics.pop(key, None)
+        raw_metrics.pop(key, None)
     return {
-        "found_count": len(matched_keys),
+        "found_count": len(metrics),
         "metrics": metrics,
         "raw_metrics": raw_metrics,
-        "matched_keys": sorted(matched_keys),
+        "matched_keys": sorted(metrics),
+        "metric_status": {
+            key: "observed" if key in metrics else "unreadable" if key in seen else "missing"
+            for key in _PERFORMANCE_METRIC_KEYS
+        },
     }
 
 
-def extract_performance_metrics_from_document(
-    doc_element: Any,
-    *,
-    walker: Any = None,
-) -> dict[str, Any]:
-    """Extract the 8 BOSS Data-Recruit「数据概览」metrics from a UIA3 document."""
-    if not _is_live_element(doc_element):
-        return parse_boss_performance_metrics([])
-    tokens: list[str] = []
-    for desc in iter_raw_descendants(doc_element, walker=walker, max_nodes=1800):
-        if _element_is_offscreen(desc):
+_OVERVIEW_DATE_RE = re.compile(r"(?:回查\s*)?(\d{4}-\d{2}-\d{2})")
+_OVERVIEW_RELATIVE_DATES = ("今日", "今日数据", "昨日", "昨日数据", "昨天", "近7天", "近30天")
+
+
+def _overview_filter(doc: Any, walker: Any, *, date_filter: bool) -> Any | None:
+    """Read the unique header control's own name, excluding descendants of option lists."""
+    bounds = _element_bounds(doc)
+    if not bounds["width"] or not bounds["height"]:
+        return None
+    matches: list[Any] = []
+    stack = list(iter_raw_children(doc, walker))
+    for _ in range(1800):
+        if not stack:
+            break
+        node = stack.pop()
+        ct = _element_control_type(node)
+        classes = set(_element_class_name(node).split())
+        # List, list item, menu and menu item nodes are never collapsed filter controls.
+        if (_element_is_offscreen(node) or ct in (CT_LIST, CT_LIST_ITEM, 50009, 50011)
+                or classes.intersection({"ui-select-item", "ui-select-dropdown"})):
             continue
+        rect = _element_bounds(node)
+        x = rect["x"] + rect["width"] / 2 - bounds["x"]
+        y = rect["y"] + rect["height"] / 2 - bounds["y"]
+        left = x < bounds["width"] / 2
+        filter_role = ct in (CT_BUTTON, 50003) or (ct == CT_GROUP and "ui-select" in classes)
+        if (filter_role and rect["width"] and rect["height"]
+                and 0 <= x < bounds["width"] and 0 <= y <= min(180, bounds["height"] / 3)
+                and left == date_filter):
+            label = _element_name(node).strip()
+            is_date = label in _OVERVIEW_RELATIVE_DATES or bool(_OVERVIEW_DATE_RE.fullmatch(label))
+            if label and is_date == date_filter:
+                matches.append(node)
+                continue
+        stack.extend(iter_raw_children(node, walker))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _overview_selected_date(node: Any, yesterday: str) -> str:
+    label = _element_name(node).strip()
+    if label in ("昨日", "昨日数据", "昨天"):
+        return yesterday
+    if label in ("今日", "今日数据"):
+        return (datetime.fromisoformat(yesterday) + timedelta(days=1)).date().isoformat()
+    match = _OVERVIEW_DATE_RE.fullmatch(label)
+    return match[1] if match else ""
+
+
+def extract_performance_metrics_from_document(doc_element: Any, *, walker: Any = None) -> dict[str, Any]:
+    """Read metrics in the overview section and retain any date exposed by its heading."""
+    tokens: list[str] = []
+    headings: list[str] = []
+    closed = False
+    busy = False
+    pending = deque(iter_raw_children(doc_element, walker))
+    for _ in range(1800):
+        if not pending:
+            break
+        desc = pending.popleft()
         ct = _element_control_type(desc)
-        if ct == CT_TEXT:
-            txt = " ".join(_element_name(desc).split()).strip()
-            if txt:
-                tokens.append(txt)
-    return parse_boss_performance_metrics(tokens)
+        if _element_is_offscreen(desc) or ct in (CT_LIST_ITEM, 50009, 50011):
+            continue
+        pending.extendleft(reversed(iter_raw_children(desc, walker)))
+        txt = " ".join(_element_name(desc).split())
+        if ct == CT_TEXT and re.fullmatch(r"数据概览(?:[ （(：:]+\d{4}-\d{2}-\d{2}[）)]?)?", txt):
+            headings.append(txt)
+            continue
+        if not headings or closed:
+            continue
+        if txt in ("数据趋势", "职位数据", "职位分析", "数据明细"):
+            closed = True
+            continue
+        if ct == 50012 or txt in ("加载中", "加载中…", "加载中...", "正在加载"):
+            busy = True
+        if ct == CT_TEXT and txt:
+            tokens.append(txt)
+    parsed = parse_boss_performance_metrics(tokens if len(headings) == 1 and not busy else [])
+    parsed["busy"] = busy
+    match = re.search(r"\d{4}-\d{2}-\d{2}", headings[0]) if len(headings) == 1 else None
+    parsed["content_date"] = match.group() if match else ""
+    return parsed
 
 
 def _find_clickable_node_matching(
@@ -6452,22 +6516,24 @@ class BossElectronAdapter:
         each valid job in the top-right「全部职位」dropdown for ``per_job`` metrics without
         blocking global summary on any slow or unselectable job.
         """
-        target_date = str(stat_date or yesterday_china_iso()).strip()
+        start_yesterday = yesterday_china_iso()
+        target_date = str(stat_date or start_yesterday).strip()
         target_label = format_boss_backcheck_date_label(target_date)
 
         state_info = self.detect_state(ax_timeout_s=0.35)
         state_name = str(state_info.get("state") or "not_running")
-        if state_name != "workbench_ready":
+        abort_reason = _detect_state_chat_abort_reason(state_info)
+        if abort_reason:
             return {
                 "ok": False,
-                "code": f"boss_{state_name}",
+                "code": abort_reason if abort_reason.startswith("anomaly:") else f"boss_{state_name}",
                 "message": "BOSS 客户端尚未登录工作台，暂无法采集昨日业绩数据",
                 "stat_date": target_date,
                 "date_label": target_label,
                 "date_selected": False,
                 "boss_account_label": "",
                 "records": [],
-                "all_jobs_metrics": {k: 0 for k in _PERFORMANCE_METRIC_KEYS},
+                "all_jobs_metrics": {},
                 "per_job_count": 0,
                 "discovered_job_titles": [],
                 "skipped_jobs": [],
@@ -6482,6 +6548,7 @@ class BossElectronAdapter:
             if (win is not None and backend is not None)
             else []
         )
+        account_id = _extract_boss_account_id(docs, walker)
         account_label = ""
         for doc in docs:
             if doc.element is not None:
@@ -6503,10 +6570,10 @@ class BossElectronAdapter:
         )
 
         records: list[dict[str, Any]] = []
-        all_metrics: dict[str, int] = {k: 0 for k in _PERFORMANCE_METRIC_KEYS}
+        all_metrics: dict[str, int] = {}
         discovered_titles: list[str] = []
         skipped_jobs: list[str] = []
-        date_selected = False
+        blocked = False
 
         try:
             if data_doc is None and allow_navigation and win is not None and backend is not None:
@@ -6548,176 +6615,219 @@ class BossElectronAdapter:
                     "collected_at": time.strftime("%H:%M:%S"),
                 }
 
-            # 1) Select「回查YYYY-MM-DD」(yesterday) in「数据概览」date dropdown
-            already_target_date = _find_clickable_node_matching(
-                data_doc.element,
-                lambda txt, _n: target_label in txt or (txt.startswith("回查") and target_date in txt),
-                walker=walker,
-                control_types=(CT_GROUP, CT_BUTTON, CT_TEXT),
-            )
-            if _is_live_element(already_target_date):
-                date_selected = True
-            else:
-                date_trigger = _find_clickable_node_matching(
-                    data_doc.element,
-                    lambda txt, _n: (
-                        txt in ("今日数据", "昨日数据", "今日", "昨日", "近7天", "近30天")
-                        or txt.startswith("回查")
-                        or bool(re.search(r"\d{4}-\d{2}-\d{2}", txt))
-                    ),
-                    walker=walker,
+            def read_document() -> Any:
+                nonlocal blocked
+                if blocked:
+                    return None
+                fresh_docs = self.discover_documents(win.hwnd, timeout_s=0.25) if win and backend else []
+                blocked = bool(
+                    _detect_state_chat_abort_reason({"documents": fresh_docs})
+                    or any(LOGIN_ROUTE_RE.search(doc.url or "") for doc in fresh_docs)
                 )
-                if _is_live_element(date_trigger):
-                    try:
-                        self.dispatch_action(date_trigger)
-                        self._sleep(0.25)
-                        date_opt = _find_clickable_node_matching(
-                            data_doc.element,
-                            lambda txt, _n: (
-                                target_label in txt
-                                or target_date in txt
-                                or txt in ("昨日", "昨日数据", "昨天")
-                            ),
-                            walker=walker,
-                            control_types=(CT_LIST_ITEM, CT_GROUP, CT_BUTTON, CT_TEXT),
-                        )
-                        if _is_live_element(date_opt):
-                            self.dispatch_action_once(date_opt)
-                            self._sleep(0.35)
-                            date_selected = _is_live_element(_find_clickable_node_matching(
-                                data_doc.element,
-                                lambda txt, _n: txt in (target_label, target_date),
-                                walker=walker,
-                                control_types=(CT_BUTTON,),
-                            ))
-                    except Exception:
-                        pass
+                if blocked:
+                    return None
+                matches = [
+                    doc.element for doc in fresh_docs
+                    if doc.element is not None and not doc.is_offscreen
+                    and BOSS_DATA_RECRUIT_URL_RE.match(doc.url)
+                ]
+                return matches[0] if len(matches) == 1 else None
 
-            if not date_selected:
-                return {
-                    "ok": False, "code": "performance_date_unconfirmed",
-                    "message": "无法核验 BOSS 数据页的目标日期",
-                    "stat_date": target_date, "date_label": target_label,
-                    "date_selected": False, "records": [],
-                }
+            def snapshot(doc: Any) -> tuple[str, str, dict[str, Any]]:
+                def filters() -> tuple[str, str]:
+                    return (
+                        _overview_selected_date(_overview_filter(doc, walker, date_filter=True), start_yesterday),
+                        _element_name(_overview_filter(doc, walker, date_filter=False)).strip(),
+                    )
 
-            # 2) Extract「全部职位」summary across all 8 metrics
-            all_parsed = extract_performance_metrics_from_document(data_doc.element, walker=walker)
-            all_metrics = dict(all_parsed["metrics"])
-            if all_parsed["found_count"] > 0:
-                records.append(
-                    {
-                        "scope_type": "all_jobs",
-                        "boss_job_title": "",
-                        "unified_company_id": None,
-                        "unified_job_id": None,
-                        **all_metrics,
-                        "raw_metrics": dict(all_parsed["raw_metrics"]),
-                    }
-                )
+                selected = filters()
+                parsed = extract_performance_metrics_from_document(doc, walker=walker)
+                actual_date, scope = selected if selected == filters() else ("", "")
+                return actual_date, scope, parsed
 
-            # 3) Best-effort collect per-job metrics from top-right「全部职位」dropdown
-            if collect_per_job:
-                job_trigger = _find_clickable_node_matching(
-                    data_doc.element,
-                    lambda txt, _n: txt == "全部职位" or txt.startswith("全部职位"),
-                    walker=walker,
-                )
-                if _is_live_element(job_trigger):
-                    try:
-                        self.dispatch_action(job_trigger)
-                        self._sleep(0.25)
-                        dropdown_pairs = [
-                            (job_info, opt_el)
-                            for job_info, opt_el in _extract_data_recruit_dropdown_elements(
-                                data_doc.element, walker=walker, include_closed=False
-                            )
-                            if is_open_boss_job(job_info)
-                            and not is_closed_job_title(str(job_info.get("raw_title") or job_info.get("title") or ""))
-                        ]
-                        discovered_titles = [j["title"] for j, _ in dropdown_pairs]
-                        ambiguous_titles = {title for title in discovered_titles if discovered_titles.count(title) > 1}
-                        skipped_jobs.extend(sorted(ambiguous_titles))
-                        dropdown_pairs = [(j, el) for j, el in dropdown_pairs if j["title"] not in ambiguous_titles]
-                        # Close dropdown if we aren't selecting anything yet
-                        if not dropdown_pairs:
-                            try:
-                                self.dispatch_action(job_trigger)
-                            except Exception:
-                                pass
+            def wait_for_snapshot(
+                expected_date: str, scope: str, before: dict[str, Any], timeout: float, *, switched: bool,
+            ) -> dict[str, Any]:
+                deadline = self._monotonic() + max(0.75, timeout)
+                last = None
+                stable_since = 0.0
+                observed_busy = False
+                result: dict[str, Any] = {}
+                verified_partial: dict[str, Any] = {}
+                while self._monotonic() < deadline and not blocked and yesterday_china_iso() == start_yesterday:
+                    actual_date, current_scope, parsed = snapshot(read_document())
+                    if actual_date == expected_date and current_scope == scope:
+                        result = parsed
+                        observed_busy |= parsed["busy"]
+                        content_date = parsed["content_date"]
+                        changed = parsed["metrics"] != before["metrics"]
+                        new_content_date = content_date == expected_date and content_date != before["content_date"]
+                        refreshed = (new_content_date and (changed or observed_busy)) or (observed_busy and changed)
+                        fresh = refreshed if switched else content_date == expected_date
+                        if fresh and not parsed["busy"] and content_date in ("", expected_date):
+                            signature = (parsed["raw_metrics"], parsed["metric_status"])
+                            if signature != last:
+                                stable_since = self._monotonic()
+                                verified_partial = {}
+                            elif self._monotonic() - stable_since >= 0.5:
+                                if parsed["found_count"] == len(_PERFORMANCE_METRIC_KEYS):
+                                    return {**parsed, "verified": True}
+                                if parsed["found_count"]:
+                                    verified_partial = {**parsed, "verified": True}
+                            last = signature
                         else:
-                            for idx, (job_info, opt_el) in enumerate(dropdown_pairs[: max(0, int(max_jobs))]):
-                                job_title = str(job_info.get("title") or "").strip()
-                                if not job_title or is_closed_job_title(job_title):
-                                    continue
-                                job_started = self._monotonic()
-                                try:
-                                    if idx > 0:
-                                        # Re-open dropdown (trigger text now reflects previously selected job)
-                                        cur_trigger = _find_clickable_node_matching(
-                                            data_doc.element,
-                                            lambda txt, _n, prev_t=dropdown_pairs[idx - 1][0]["title"]: (
-                                                txt == prev_t or txt == "全部职位" or prev_t in txt
-                                            ),
-                                            walker=walker,
-                                        ) or job_trigger
-                                        self.dispatch_action(cur_trigger)
-                                        self._sleep(0.2)
-                                        refreshed = _extract_data_recruit_dropdown_elements(
-                                            data_doc.element, walker=walker, include_closed=False
-                                        )
-                                        opt_el = next((el for j, el in refreshed if j["key"] == job_info["key"]), None)
-                                        if not _is_live_element(opt_el):
-                                            skipped_jobs.append(job_title)
-                                            break
-                                    self.dispatch_action(opt_el)
-                                    self._sleep(0.25)
-                                    if (self._monotonic() - job_started) > float(per_job_timeout_s):
-                                        skipped_jobs.append(job_title)
-                                        continue
-                                    per_parsed = extract_performance_metrics_from_document(
-                                        data_doc.element, walker=walker
-                                    )
-                                    if per_parsed["found_count"] > 0:
-                                        records.append(
-                                            {
-                                                "scope_type": "per_job",
-                                                "boss_job_title": job_title,
-                                                "unified_company_id": None,
-                                                "unified_job_id": None,
-                                                **dict(per_parsed["metrics"]),
-                                                "raw_metrics": dict(per_parsed["raw_metrics"]),
-                                            }
-                                        )
-                                    else:
-                                        skipped_jobs.append(job_title)
-                                except Exception:
-                                    skipped_jobs.append(job_title)
+                            last = None
+                            verified_partial = {}
+                    else:
+                        last = None
+                        verified_partial = {}
+                    self._sleep(0.125)
+                return verified_partial or result
 
-                            # Reset job filter back to「全部职位」cleanly
-                            try:
-                                last_title = dropdown_pairs[min(len(dropdown_pairs), max_jobs) - 1][0]["title"]
-                                reset_trigger = _find_clickable_node_matching(
-                                    data_doc.element,
-                                    lambda txt, _n: txt == last_title or last_title in txt or txt == "全部职位",
-                                    walker=walker,
-                                ) or job_trigger
-                                self.dispatch_action(reset_trigger)
-                                self._sleep(0.2)
-                                all_opt = _find_clickable_node_matching(
-                                    data_doc.element,
-                                    lambda txt, _n: txt == "全部职位",
-                                    walker=walker,
-                                    control_types=(CT_LIST_ITEM, CT_GROUP, CT_TEXT),
-                                )
-                                if _is_live_element(all_opt):
-                                    self.dispatch_action(all_opt)
-                            except Exception:
-                                pass
-                    except Exception:
-                        pass
+            def dispatch(node: Any, *, once: bool = False) -> bool:
+                if node is None or blocked or yesterday_china_iso() != start_yesterday:
+                    return False
+                try:
+                    action = self.dispatch_action_once if once else self.dispatch_action
+                    return bool(action(node).get("ok"))
+                except BossElectronError:
+                    return False
+
+            def select_filter(matches: Callable[[str], bool], *, date_filter: bool) -> bool:
+                def matching_options(doc: Any) -> list[Any]:
+                    return [
+                        node for node in iter_raw_descendants(doc, walker=walker, max_nodes=1800)
+                        if (_element_control_type(node) == CT_LIST_ITEM
+                            or "ui-select-item" in _element_class_name(node).split())
+                        and not _element_is_offscreen(node)
+                        and matches(_element_name(node).strip())
+                    ]
+
+                doc = read_document()
+                if matching_options(doc) or not dispatch(_overview_filter(doc, walker, date_filter=date_filter)):
+                    return False
+                deadline = self._monotonic() + 0.65
+                while self._monotonic() < deadline and not blocked and yesterday_china_iso() == start_yesterday:
+                    doc = read_document()
+                    options = matching_options(doc)
+                    if len(options) == 1:
+                        if dispatch(options[0], once=True):
+                            return True
+                        break
+                    if options:
+                        break
+                    self._sleep(0.125)
+                dispatch(_overview_filter(read_document(), walker, date_filter=date_filter))
+                return False
+
+            def record(parsed: dict[str, Any], job_title: str = "", job_id: str = "") -> dict[str, Any]:
+                metrics = parsed.get("metrics", {}) if parsed.get("verified") else {}
+                item = {
+                    "scope_type": "per_job" if job_title else "all_jobs",
+                    "boss_job_title": job_title,
+                    "unified_company_id": None,
+                    "unified_job_id": None,
+                    **metrics,
+                    "raw_metrics": parsed.get("raw_metrics", {}) if metrics else {},
+                    "collection_status": (
+                        "success" if len(metrics) == len(_PERFORMANCE_METRIC_KEYS)
+                        else "partial" if metrics else "failed"
+                    ),
+                    "metric_status": parsed.get("metric_status", {}),
+                }
+                if job_id:
+                    item["boss_job_id"] = job_id
+                return item
+
+            actual_date, scope, before = snapshot(read_document())
+            summary: dict[str, Any] = {}
+            failure_code = "performance_date_unverified"
+            if actual_date and scope and yesterday_china_iso() == start_yesterday:
+                if scope != "全部职位":
+                    if select_filter(lambda label: label == "全部职位", date_filter=False):
+                        before = wait_for_snapshot(actual_date, "全部职位", before, wait_seconds, switched=True)
+                        scope = "全部职位" if before.get("verified") else ""
+                    else:
+                        scope = ""
+                if scope == "全部职位":
+                    if actual_date == target_date and before["content_date"] != target_date:
+                        # Without an independently dated result, establish a fresh baseline first.
+                        today = (datetime.fromisoformat(start_yesterday) + timedelta(days=1)).date().isoformat()
+                        if select_filter(lambda label: label in ("今日", "今日数据", today), date_filter=True):
+                            before = wait_for_snapshot(today, scope, before, wait_seconds, switched=True)
+                        else:
+                            before = {}
+                        actual_date = today if before.get("verified") else ""
+                    if actual_date:
+                        switched = actual_date != target_date
+                        if not switched or select_filter(
+                            lambda label: label in (target_label, target_date)
+                            or (target_date == start_yesterday and label in ("昨日", "昨日数据", "昨天")),
+                            date_filter=True,
+                        ):
+                            summary = wait_for_snapshot(target_date, scope, before, wait_seconds, switched=switched)
+                    if snapshot(read_document())[0] == target_date:
+                        failure_code = ("performance_metrics_incomplete" if 0 < summary.get("found_count", 0)
+                                        < len(_PERFORMANCE_METRIC_KEYS) else "performance_refresh_unverified")
+
+            if summary.get("verified"):
+                all_metrics = dict(summary["metrics"])
+                records.append(record(summary))
+
+            if records and collect_per_job and dispatch(_overview_filter(read_document(), walker, date_filter=False)):
+                self._sleep(0.125)
+                pairs = _extract_data_recruit_dropdown_elements(read_document(), walker=walker, include_closed=False)
+                discovered_titles = [job["title"] for job, _ in pairs if is_open_boss_job(job)]
+                previous = summary
+                menu_open = True
+                for job, _ in pairs[:max(0, int(max_jobs))]:
+                    title = job["title"]
+                    if yesterday_china_iso() != start_yesterday:
+                        break
+                    if not is_open_boss_job(job) or discovered_titles.count(title) != 1:
+                        skipped_jobs.append(title)
+                        continue
+                    if not menu_open:
+                        if not dispatch(_overview_filter(read_document(), walker, date_filter=False)):
+                            skipped_jobs.append(title)
+                            break
+                        self._sleep(0.125)
+                        menu_open = True
+                    current_pairs = _extract_data_recruit_dropdown_elements(
+                        read_document(), walker=walker, include_closed=False,
+                    )
+                    options = [node for item, node in current_pairs if item["key"] == job["key"]]
+                    if len(options) != 1 or not dispatch(options[0], once=True):
+                        records.append(record({}, title, job.get("boss_job_id", "")))
+                        skipped_jobs.append(title)
+                        break
+                    menu_open = False
+                    parsed = wait_for_snapshot(target_date, title, previous, per_job_timeout_s, switched=True)
+                    if parsed.get("verified"):
+                        records.append(record(parsed, title, job.get("boss_job_id", "")))
+                    else:
+                        records.append(record(parsed, title, job.get("boss_job_id", "")))
+                        skipped_jobs.append(title)
+                    previous = snapshot(read_document())[2]
+
+                if menu_open:
+                    dispatch(_overview_filter(read_document(), walker, date_filter=False))
+                if snapshot(read_document())[1] != "全部职位":
+                    select_filter(lambda label: label == "全部职位", date_filter=False)
+
+            captured_date, _, _ = snapshot(read_document())
+            day_changed = yesterday_china_iso() != start_yesterday
+            if day_changed or captured_date != target_date:
+                records.clear()
+                all_metrics = {}
+                failure_code = "performance_day_changed" if day_changed else "performance_date_unverified"
+            date_selected = captured_date == target_date and not day_changed
         finally:
-            if navigated:
+            if navigated and not blocked:
+                current_docs = self.discover_documents(win.hwnd, timeout_s=0.25)
+                if (_detect_state_chat_abort_reason({"documents": current_docs})
+                        or self.classify_documents(current_docs) != "workbench_ready"):
+                    current_docs = []
                 restore_map = {
                     "recommend": left_nav.get("nav_recommend"),
                     "chat": left_nav.get("nav_chat"),
@@ -6725,17 +6835,19 @@ class BossElectronAdapter:
                     "data": left_nav.get("nav_data"),
                 }
                 restore_target = restore_map.get(prev_module)
-                if _is_live_element(restore_target):
+                if current_docs and _is_live_element(restore_target):
                     try:
                         self.dispatch_action(restore_target)
                     except Exception:
                         pass
 
-        per_job_count = sum(1 for r in records if r.get("scope_type") == "per_job")
+        per_job_count = sum(
+            r["scope_type"] == "per_job" and r["collection_status"] != "failed" for r in records
+        )
         ok = len(records) > 0
         return {
             "ok": ok,
-            "code": "ok" if ok else "performance_metrics_not_found",
+            "code": "ok" if ok and records[0]["collection_status"] == "success" else failure_code,
             "message": (
                 f"已采集昨日（{target_date}）业绩汇总"
                 + (f"及 {per_job_count} 个单岗位数据" if per_job_count else "")
@@ -6745,6 +6857,9 @@ class BossElectronAdapter:
             "stat_date": target_date,
             "date_label": target_label,
             "date_selected": date_selected,
+            "captured_stat_date": captured_date if ok and date_selected else None,
+            "boss_account_id": account_id or None,
+            "metric_status": summary.get("metric_status", {}),
             "boss_account_label": account_label or "当前BOSS账号",
             "records": records,
             "all_jobs_metrics": all_metrics,

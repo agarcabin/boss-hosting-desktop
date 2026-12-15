@@ -153,6 +153,8 @@ boss-hosting-desktop/
 - **电子简历结构化上报**：招呼循环以已确认的 UIA、卡片、WinRT OCR、同事沟通结果和规则分数生成 `resume_profile_json`。候选人决策与有效 OCR 文本沿用 `POST /api/v1/telemetry/candidates/batch`。D11/D12 将截图用于本地 OCR，身份无法确认的采集转本地复核。缺失文本与经历保留空值。
 - **D10 后台操作与输入保护**。主屏和已切换的副屏均优先使用 UIA 定位与原生控件动作。Windows 桌面共享焦点。会话行坐标和编辑器字符回退须确认 BOSS 已在前台、焦点目标明确、无可见输入法候选窗及近期用户输入。状态不明时暂缓，恢复前重读会话、草稿及风控。
 
+- **昨日业绩采集（D01/D02 本地修复）**。桌面端复读左上日期控件和概览内容，确认刷新后才读取八项指标。按北京时间固定采集日期，跨午夜或校验失败时重新采集。支持扩展协议的平台可接收部分观测与失败状态。旧平台只接收八项均已确认的记录。
+
 ---
 
 ## 三、当前待办与端云联调注意事项
@@ -168,8 +170,31 @@ boss-hosting-desktop/
 5. **结构化简历联调**：部署支持 `resume_profile_json` 与复核图片 TTL 的云端版本后，联调候选人详情展示、关键词高亮和附件自动过期。实际免传图比例按真实 OCR 置信度与复核比例统计。
 6. **Item 63 实机复现**。记录桌面端版本、复现时间、触发方式（自动轮询或强制当前会话）及 BOSS 版本。复现后立即从「设置 → 导出日志」取得运行日志，保留出错前后同一 `trace_id` 的全部 `reply_job_diagnostic` 行。重点保留 `stage`、`ok`、`reason`、`title_state`、`parser`、`source`、`match_count`、`candidates` 和请求与快照的岗位字段存在标记。若 `job_handoff` 显示 `mapping_attempted=false`，岗位标题在进入映射之前已缺失。反馈时仅分享诊断行和版本信息。
 7. **Items 93/94 实机验收**：本地合成回归与隐私门禁已通过，实机原生文本可用性、字段来源/覆盖率、滚动身份对照、主副屏焦点与输入法暂停恢复仍待主人在有 BOSS 登录态的空闲环境按 [D11/D12 报告](RESUME-ACQUISITION-D11-D12.md) 的只读步骤核对；不要保存候选人正文或窗口截图。
-8. **D05/D18 后续联调**。D16 继续负责识别可归因的 BOSS 频控和总额提示，额度层没有可用的 BOSS 总剩余数字接口。D19/21 接入时保留发送前岗位和额度复核、持久预留及未知回执冻结。D20 继续以观测统计为准，额度取自招呼回执。人工核销会更新额度账本，D20 如需纳入该事件须接入对应数据源。当前计划取启动时已配置的可用岗位及映射，新增轮转岗位或改绑词库后需重新启动。线上同名发布仅支持推荐页能安全辨认的绑定。
-9. **Item 92 桌面端元数据与记录详情联调**：桌面端 M1+M2 已本地实现并通过合成回归。真实 BOSS 原生候选人标识（geekId/friendId 等）、逐气泡时间文本是位于气泡内还是分隔条及其分组关系仍待实机核对；平台侧元数据端点、迁移与读取解析由另一 Worker 同步实现，需两端合并后验证能力协商、确认回执、列表姓名/岗位/时间状态与作用域隔离，不采集真实候选人资料。
+
+8. **D01/D02 端云联调**。用实际 BOSS 客户端只读复核日期控件、概览加载信号、账号控件和岗位选项是否暴露原生 ID。只有 UIA 明确暴露的 ID 才发送。平台在没有 ID 时沿用显示标签键，同名或改名的旧行仍需核对。上线前验证部署入口可读 OpenAPI，特别是反向代理下的路径。PostgreSQL 实库验证待提供隔离实例。
+   - 实际接口为 POST /api/v1/performance/daily/ingest。顶层发送 stat_date、captured_stat_date、boss_account_label 和可用的 boss_account_id。每范围发送 collection_status（success、partial、failed）、metric_status 和可用的 boss_job_id。计数使用原有平铺字段，未观测值省略。实采日期未核实的失败报告使用 null 且不带计数。读取 results 逐范围接收回执。
+   - 脱敏例（节选两个指标）。
+
+     ~~~json
+     {
+       "stat_date": "2026-12-13",
+       "captured_stat_date": "2026-12-13",
+       "boss_account_label": "Sample recruiter",
+       "boss_account_id": "sample-account",
+       "records": [
+         {
+           "scope_type": "all_jobs",
+           "collection_status": "partial",
+           "viewed_me": 0,
+           "metric_status": {"viewed_me": "observed", "resumes_received": "unreadable"}
+         }
+       ]
+     }
+     ~~~
+
+9. **D05/D18 后续联调**。D16 继续负责识别可归因的 BOSS 频控和总额提示，额度层没有可用的 BOSS 总剩余数字接口。D19/21 接入时保留发送前岗位和额度复核、持久预留及未知回执冻结。D20 继续以观测统计为准，额度取自招呼回执。人工核销会更新额度账本，D20 如需纳入该事件须接入对应数据源。当前计划取启动时已配置的可用岗位及映射，新增轮转岗位或改绑词库后需重新启动。线上同名发布仅支持推荐页能安全辨认的绑定。
+
+10. **Item 92 桌面端元数据与记录详情联调**：桌面端 M1+M2 已本地实现并通过合成回归。真实 BOSS 原生候选人标识（geekId/friendId 等）、逐气泡时间文本是位于气泡内还是分隔条及其分组关系仍待实机核对；平台侧元数据端点、迁移与读取解析由另一 Worker 同步实现，需两端合并后验证能力协商、确认回执、列表姓名/岗位/时间状态与作用域隔离，不采集真实候选人资料。
 
 ### D06 平台接口约定与待验
 
@@ -191,11 +216,11 @@ boss-hosting-desktop/
 
 ### item 92 桌面端元数据与记录详情（M1+M2，基于 beta.16）— `2026-12-15`
 
-- **合并基线**：先提交 item 91（D06）改动，再合并 `origin/beta`（`beta.16`，含 PR #10/#11）；解决 `boss_electron.py` 发送回执与 `PROJECT-STATUS.md` 冲突时保留 beta.16 的严格精确回执与 D06 的 `on_archive_receipt` 归档回调。
+- **合并基线**：先提交 item 91（D06）改动，再合并 `origin/beta`（`beta.16`，含 PR #10/#11 与后续合入的 PR #12）；解决 `boss_electron.py` 发送回执与 `PROJECT-STATUS.md` 冲突时保留 beta.16 的严格精确回执与 D06 的 `on_archive_receipt` 归档回调，并保留 #12 的 D01/D02 昨日业绩协议记录。
 - **源采集**：`extract_current_chat_dialog` 新增来源显示名与脱敏标记（全名/`*`·`＊`/占位名缺失）、岗位原文与截断/占位状态、会话级与候选人级原生标识分流（仅 `geekId/friendId` 不再充当会话 ID）、可选已核实候选键派生，以及 `sent_at_text / sent_at / sent_at_precision / sent_time_state / observed_at` 分层；气泡内时间节点与气泡间分隔条按视觉顺序归属，相对/纯时钟仅在无歧义时解析，不以观测时间冒充发送时间，时间文本不进入消息正文。
 - **出箱与能力协商**：`chat_archive.py` 新增 `conversations` 元数据表（DPAPI 密文 + 内容摘要去重，成功后清空 payload），`capture()` 幂等补写元数据，`flush_metadata()` 独立确认/退避；`platform_client.py` 识别 `desktop_chat_metadata_v1`，仅在双能力位同时开启时调用 `POST /desktop/chat-sync/v1/conversations` 并发送新消息字段，旧平台退回 D06 原字段与端点，旧消息载荷兼容上传。
 - **桌面前端与记录**：`electron_auto_reply.py` 回复记录补齐 `candidate_name/source_name_masked/account_key/conversation_key/candidate_uid/sent_at`；`server.py` 的回复记录 RPC 对旧记录返回空字段，招呼记录返回 `candidate_name_state` 与 `chat_link_state`；`ReplyTab.tsx`/`GreetingTab.tsx` 经 `recordMeta.ts` 展示来源脱敏、历史缺失与「未关联聊天记录」状态，复制摘要继续仅使用脱敏别名；补齐 `preferences.Preferences.flush()` 使回复记录可持久化。
-- **验证**：全量 Python unittest 555 项通过（1 项跳过），含新增 `tests/test_item92_chat_metadata.py` 12 项合成回归；前端 `typecheck` 与 `npm test` 30 项通过（含新增 `item92_record_metadata.test.ts`）；`privacy_gate.py` 扫描 369 文件 0 findings；`git diff --check` 通过。
+- **验证**：合并 PR #12 后全量 Python unittest 561 项通过（2 项跳过），含新增 `tests/test_item92_chat_metadata.py` 12 项合成回归；前端 `typecheck` 与 `npm test` 30 项通过（含新增 `item92_record_metadata.test.ts`）；`privacy_gate.py` 0 findings；`git diff --check` 通过。
 - **待验**：真实 BOSS 原生候选人标识、逐气泡时间节点/分隔条归属与实机姓名可见性待验证；平台侧元数据端点与读取解析由另一 Worker 同步实现，两端合并后联调。
 
 ### `v0.0.1-beta.16` — `2026-12-15`（合并 PR #10、PR #11 并发布 Windows Beta 预发布版）
@@ -231,6 +256,17 @@ boss-hosting-desktop/
 - 有效内容判定要求姓名、至少两类正文信息且无空声明章节；字段只记录有值键和读取来源。确认身份后的原生文本或 OCR 文本统一写入候选人平台记录；未确认身份时丢弃正文、字段与规则结果，不调用评分也不写平台。
 - 本地按尝试和重试组统计可读状态、有效字段来源和错误阶段（`resume_attempts`）。10 份预检与 36 份合成矩阵通过（完整 12/36、部分 6/36、失败 12/36、未知 6/36），实机简历样本为 0。详见 [D11/D12 采集与复核](RESUME-ACQUISITION-D11-D12.md) 的实机验收步骤。
 - 与 D19/D21 做本地组合回归。灰色已查看卡片前置跳过，限次重试逐次记账，身份不一致转复核。此前 CUA 实机只定位到 BOSS 外层窗格，托管状态无法确认，未进入候选人详情；本轮只读复查未发现 BOSS 进程或窗口。
+
+### 2026-12-14 · D01/D02 平台协议对接（本地）
+
+- 按 hind 实际接口发送实采日期、逐范围状态、逐指标状态及可验证的原生标识。重试保留原始请求，并读取逐范围回执。能力未知时通过 OpenAPI 确认扩展协议（兼容带部署前缀的路由路径），旧接口仅收到完整记录。
+- 使用桌面实际 HTTP 请求序列化和 hind 隔离 SQLite 验证部分数据、显式零、错日拒绝、失败保留旧值、跨客户端重放及失败补传。
+
+### 2026-12-14 · D01/D02 昨日业绩（本地，基于 beta.15）
+
+- 日期选择器限定在概览左上方，读取控件当前值。选项点击后等待目标日期、当前统计范围与刷新信号一致，采集前后复读日期。选中目标日期但概览缺少独立日期时，先建立当天基线再切回目标日期。校验失败或跨午夜时按最新北京时间重采一次，仍不通过才上报失败报告。
+- 区分指标标签缺失、数值读取失败和显式零。完整总览才进入旧平台上传路径，单岗只提交已核验且完整的记录。旧版无法验证的补传任务会丢弃，重试沿用原始日期和已核验快照。按平台账号及范围保留本机成功回执，抑制重复补采覆盖。
+- 本地以合成 UIA 树、可控时钟和回环 HTTP 模拟验证。BOSS 实机控件形态、平台入库与跨设备去重仍待联调。
 
 ### D05/D18 本地开发（基于 v0.0.1-beta.15）
 

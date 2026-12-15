@@ -66,6 +66,10 @@ VALID_ASSET_KINDS = frozenset({
     "exchanged_file",
 })
 _CANDIDATES_BATCH_PATH = "/telemetry/candidates/batch"
+_PERFORMANCE_COUNTS = (
+    "viewed_by_me", "viewed_me", "greeted_by_me", "candidate_new_greetings",
+    "chatted_by_me", "resumes_received", "exchanged_contact", "interview_accepted",
+)
 _DISK_IMAGE_PAUSED = "disk_low_watermark_image_paused"
 
 VALID_STAGE_NAMES = frozenset({
@@ -718,6 +722,8 @@ class PlatformClient:
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        self._performance_ingest_lock = threading.Lock()
+        self._performance_receipts: dict[str, None] = {}
         self.timeout_seconds = max(1.0, float(timeout_seconds))
         self.ai_timeout_seconds = max(3.0, float(ai_timeout_seconds))
         self._ssl_context = ssl_context
@@ -1122,7 +1128,7 @@ class PlatformClient:
         clean = str(api_path or "").strip()
         if not clean.startswith("/"):
             clean = "/" + clean
-        if not clean.startswith("/api/v1/") and clean != "/api/v1":
+        if not clean.startswith("/api/v1/") and clean not in ("/api/v1", "/openapi.json"):
             clean = "/api/v1" + clean
         url = root.rstrip("/") + clean
         if query:
@@ -2924,6 +2930,8 @@ class PlatformClient:
         stat_date: str,
         boss_account_label: str,
         records: list[dict[str, Any]],
+        captured_stat_date: str | None = None,
+        boss_account_id: str | None = None,
         enqueue_on_failure: bool = True,
     ) -> dict[str, Any]:
         """Idempotently ingest yesterday's BOSS performance KPIs to ``POST /api/v1/performance/daily/ingest``."""
@@ -2931,50 +2939,194 @@ class PlatformClient:
         if not clean_date:
             raise ValueError("stat_date_required")
         clean_label = str(boss_account_label or "").strip() or "当前BOSS账号"
-        normalized_records: list[dict[str, Any]] = []
-        for raw in records or []:
-            if not isinstance(raw, dict):
-                continue
-            scope = "per_job" if str(raw.get("scope_type") or "").strip() == "per_job" else "all_jobs"
-            ucid = raw.get("unified_company_id")
-            ujid = raw.get("unified_job_id")
-            normalized_records.append(
-                {
-                    "scope_type": scope,
-                    "boss_job_title": str(raw.get("boss_job_title") or "").strip(),
-                    "unified_company_id": int(ucid) if ucid is not None else None,
-                    "unified_job_id": int(ujid) if ujid is not None else None,
-                    "viewed_by_me": max(0, int(raw.get("viewed_by_me") or 0)),
-                    "viewed_me": max(0, int(raw.get("viewed_me") or 0)),
-                    "greeted_by_me": max(0, int(raw.get("greeted_by_me") or 0)),
-                    "candidate_new_greetings": max(0, int(raw.get("candidate_new_greetings") or 0)),
-                    "chatted_by_me": max(0, int(raw.get("chatted_by_me") or 0)),
-                    "resumes_received": max(0, int(raw.get("resumes_received") or 0)),
-                    "exchanged_contact": max(0, int(raw.get("exchanged_contact") or 0)),
-                    "interview_accepted": max(0, int(raw.get("interview_accepted") or 0)),
-                    "raw_metrics": (
-                        dict(raw.get("raw_metrics") or {})
-                        if isinstance(raw.get("raw_metrics"), dict)
-                        else {}
-                    ),
+        if captured_stat_date and captured_stat_date != clean_date:
+            return {"ok": False, "queued": False, "code": "performance_date_mismatch"}
+        extended = bool(captured_stat_date or boss_account_id or any(
+            isinstance(item, dict) and "collection_status" in item for item in records
+        ))
+        normalized_records = []
+        for raw in records:
+            if not isinstance(raw, dict) or raw.get("scope_type") not in ("all_jobs", "per_job"):
+                return {"ok": False, "queued": False, "code": "performance_invalid_scope"}
+            status = raw.get("collection_status", "success")
+            if status not in ("success", "partial", "failed"):
+                return {"ok": False, "queued": False, "code": "performance_invalid_status"}
+            if extended and status != "failed" and not captured_stat_date:
+                return {"ok": False, "queued": False, "code": "performance_captured_date_required"}
+            job_id = raw.get("boss_job_id")
+            job_title = str(raw.get("boss_job_title") or "").strip()
+            if raw["scope_type"] == "per_job" and not (job_id or job_title):
+                return {"ok": False, "queued": False, "code": "performance_invalid_scope"}
+            reported_states = raw.get("metric_status") or {}
+            metrics = {
+                key: raw[key] for key in _PERFORMANCE_COUNTS
+                if status != "failed" and type(raw.get(key)) is int and 0 <= raw[key] <= 2147483647
+                and reported_states.get(key, "observed") == "observed"
+            }
+            if status == "success" and len(metrics) != len(_PERFORMANCE_COUNTS):
+                return {"ok": False, "queued": False, "code": "performance_metrics_incomplete"}
+            raw_metrics = raw.get("raw_metrics") or {}
+            item = {
+                "scope_type": raw["scope_type"],
+                "boss_job_title": job_title,
+                "unified_company_id": raw.get("unified_company_id"),
+                "unified_job_id": raw.get("unified_job_id"),
+                **metrics,
+                "raw_metrics": {key: raw_metrics[key] for key in metrics if key in raw_metrics},
+            }
+            if extended:
+                item["collection_status"] = status
+                item["metric_status"] = {
+                    key: "observed" if key in metrics else "unreadable" if (
+                        reported_states.get(key) in ("observed", "unreadable")
+                    ) else "missing" for key in _PERFORMANCE_COUNTS
                 }
-            )
+                if raw["scope_type"] == "per_job" and isinstance(job_id, str) and job_id.strip():
+                    item["boss_job_id"] = job_id.strip()
+            normalized_records.append(item)
         if not normalized_records:
-            return {"ok": True, "ingested": 0, "queued": False}
+            return {"ok": False, "queued": False, "code": "performance_metrics_incomplete"}
+        body = {"stat_date": clean_date, "boss_account_label": clean_label, "records": normalized_records}
+        if extended:
+            body["captured_stat_date"] = captured_stat_date
+            if isinstance(boss_account_id, str) and boss_account_id.strip():
+                body["boss_account_id"] = boss_account_id.strip()
+        with self._performance_ingest_lock:
+            owner = self._performance_owner()
+            if not owner:
+                return {"ok": False, "queued": False, "code": "performance_owner_unverified"}
+            with self._lock:
+                pending = any(
+                    task.kind == "performance_daily_ingest"
+                    and task.payload.get("owner") == owner
+                    and task.payload.get("body", {}).get("stat_date") == clean_date
+                    and task.payload.get("body", {}).get("boss_account_label") == clean_label
+                    and (not extended or task.payload.get("body") == body)
+                    for task in self._retry_queue
+                )
+            if pending:
+                return {"ok": False, "queued": True, "code": "performance_retry_pending"}
+            try:
+                result = self._post_performance(owner, body)
+                if result.get("ok") and not result.get("skipped_duplicate"):
+                    with self._lock:
+                        self._persist_retry_queue()
+                return result
+            except PlatformClientError as exc:
+                if enqueue_on_failure and exc.retryable:
+                    payload = {"owner": owner, "body": body}
+                    if extended:
+                        payload["body_sha256"] = self._performance_body_digest(body)
+                    self._enqueue_retry("performance_daily_ingest", payload, str(exc))
+                    return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
+                raise
 
-        body = {
-            "stat_date": clean_date,
-            "boss_account_label": clean_label,
-            "records": normalized_records,
-        }
+    @staticmethod
+    def _complete_performance_record(raw: Any) -> bool:
+        return (
+            isinstance(raw, dict) and raw.get("scope_type") in ("all_jobs", "per_job")
+            and (raw["scope_type"] == "all_jobs" or bool(str(raw.get("boss_job_title") or "").strip()))
+            and all(type(raw.get(key)) is int and raw[key] >= 0 for key in _PERFORMANCE_COUNTS)
+        )
+
+    @staticmethod
+    def _performance_body_digest(body: dict[str, Any]) -> str:
+        return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    def _performance_owner(self) -> str:
+        with self._lock:
+            user = self._user or {}
+            identity = user.get("id") or user.get("username")
+            if not identity or not self._access_token:
+                return ""
+            identity_parts = (self._base_url, str(identity))
+        return hashlib.sha256(json.dumps(identity_parts).encode()).hexdigest()
+
+    def _supports_performance_collection_status(self) -> bool:
+        # The platform has no capability endpoint. Inspect the actual request schema before
+        # sending reports that a legacy API could interpret as zero-filled KPI rows.
         try:
-            resp = self._request_json("POST", "/performance/daily/ingest", body=body, auth_required=True)
-            return {"ok": True, "queued": False, "ingested": len(normalized_records), **resp}
+            spec = self._request_json("GET", "/openapi.json", auth_required=False)
         except PlatformClientError as exc:
-            if enqueue_on_failure and exc.retryable:
-                self._enqueue_retry("performance_daily_ingest", body, str(exc))
-                return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
-            raise
+            if exc.retryable:
+                raise
+            return False
+        components = spec.get("components") if isinstance(spec.get("components"), dict) else {}
+        schemas = components.get("schemas") if isinstance(components.get("schemas"), dict) else {}
+        request_schema = schemas.get("PerformanceIngestRequest") if isinstance(
+            schemas.get("PerformanceIngestRequest"), dict) else {}
+        record_schema = schemas.get("PerformanceRecordIn") if isinstance(
+            schemas.get("PerformanceRecordIn"), dict) else {}
+        request = request_schema.get("properties") if isinstance(request_schema.get("properties"), dict) else {}
+        record = record_schema.get("properties") if isinstance(record_schema.get("properties"), dict) else {}
+        paths = spec.get("paths") if isinstance(spec.get("paths"), dict) else {}
+        route: dict[str, Any] = {}
+        for path_key, path_value in paths.items():
+            if not isinstance(path_key, str) or not isinstance(path_value, dict):
+                continue
+            clean_path = path_key.rstrip("/")
+            if clean_path == "/api/v1/performance/daily/ingest" or clean_path.endswith(
+                "/api/v1/performance/daily/ingest"
+            ):
+                route = path_value
+                break
+        return ("post" in route and {"boss_account_id", "captured_stat_date"} <= request.keys()
+                and {"boss_job_id", "collection_status", "metric_status"} <= record.keys())
+
+    def _post_performance(self, owner: str, body: dict[str, Any]) -> dict[str, Any]:
+        if owner != self._performance_owner():
+            return {"ok": False, "queued": False, "code": "performance_owner_changed"}
+        records = body.get("records")
+        if not isinstance(records, list) or not records:
+            return {"ok": False, "queued": False, "code": "performance_metrics_incomplete"}
+        extended = "captured_stat_date" in body
+        if extended and self._supports_performance_collection_status():
+            if owner != self._performance_owner():
+                return {"ok": False, "queued": False, "code": "performance_owner_changed"}
+            response = self._request_json("POST", "/performance/daily/ingest", body=body, auth_required=True)
+            results = response.get("results")
+            if (response.get("ok") is False or not isinstance(results, list) or len(results) != len(records)
+                    or any(not isinstance(item, dict) or item.get("result") not in ("written", "already_exists")
+                           for item in results)):
+                return {"ok": False, "queued": False, "code": "performance_receipt_unverified"}
+            return {**response, "ok": True, "queued": False, "ingested": len(results)}
+        legacy_skipped = 0
+        if extended:
+            original_count = len(records)
+            records = [
+                {key: value for key, value in item.items()
+                 if key not in ("collection_status", "metric_status", "boss_job_id")}
+                for item in records
+                if item.get("collection_status") == "success" and self._complete_performance_record(item)
+                and body.get("captured_stat_date") == body["stat_date"]
+            ]
+            if not records:
+                return {"ok": False, "queued": False, "code": "performance_extended_protocol_unavailable"}
+            legacy_skipped = original_count - len(records)
+            body = {"stat_date": body["stat_date"], "boss_account_label": body["boss_account_label"],
+                    "records": records}
+        if any(not self._complete_performance_record(item) for item in records):
+            return {"ok": False, "queued": False, "code": "performance_metrics_incomplete"}
+        unsent: dict[str, dict[str, Any]] = {}
+        for item in records:
+            identity = (owner, body["stat_date"], body["boss_account_label"],
+                        item["scope_type"], item["boss_job_title"] if item["scope_type"] == "per_job" else "")
+            key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+            if key not in self._performance_receipts:
+                unsent.setdefault(key, item)
+        if not unsent:
+            return {"ok": True, "queued": False, "ingested": 0, "skipped_duplicate": True,
+                    "legacy_skipped_records": legacy_skipped}
+        response = self._request_json(
+            "POST", "/performance/daily/ingest", body={**body, "records": list(unsent.values())}, auth_required=True,
+        )
+        if response.get("ok") is False:
+            return {**response, "queued": False}
+        with self._lock:
+            self._performance_receipts.update(dict.fromkeys(unsent))
+            self._performance_receipts = dict(list(self._performance_receipts.items())[-2048:])
+        return {"ok": True, "queued": False, "ingested": len(unsent),
+                "legacy_skipped_records": legacy_skipped, **response}
 
     def get_latest_desktop_update(
         self,
@@ -3176,6 +3328,13 @@ class PlatformClient:
             parsed = json.loads(raw_text)
         except (OSError, ValueError):
             return
+        if isinstance(parsed, dict):
+            receipts = parsed.get("performance_receipts")
+            if isinstance(receipts, list):
+                self._performance_receipts = {
+                    key: None for key in receipts[-2048:]
+                    if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key)
+                }
         items = parsed.get("items") if isinstance(parsed, dict) else parsed
         if not isinstance(items, list):
             return
@@ -3195,7 +3354,9 @@ class PlatformClient:
             serialized = [self._serialize_retry_task_for_disk(t) for t in tasks_snapshot]
 
             def _encode(entries: list[dict[str, Any]]) -> bytes:
-                wrapper = {"version": 2, "items": entries}
+                receipt_limit = min(2048, self._max_retry_queue_bytes // 270)
+                wrapper = {"version": 2, "items": entries,
+                           "performance_receipts": list(self._performance_receipts)[-receipt_limit:]}
                 return (json.dumps(wrapper, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
             encoded = _encode(serialized)
@@ -3241,6 +3402,10 @@ class PlatformClient:
         ignore_backoff: bool = False,
     ) -> dict[str, Any]:
         """Replay queued telemetry/candidate/asset/chat/mapping/unanswered/performance items idempotently."""
+        with self._performance_ingest_lock:
+            return self._flush_retry_queue(max_items=max_items, ignore_backoff=ignore_backoff)
+
+    def _flush_retry_queue(self, *, max_items: int | None, ignore_backoff: bool) -> dict[str, Any]:
         succeeded = 0
         requeued = 0
         dropped = 0
@@ -3270,6 +3435,21 @@ class PlatformClient:
                         break
                     task = self._retry_queue.popleft()
                 scanned += 1
+
+                if task.kind == "performance_daily_ingest":
+                    owner = task.payload.get("owner")
+                    performance_body = task.payload.get("body")
+                    if (not owner or not isinstance(performance_body, dict)
+                            or ("captured_stat_date" in performance_body
+                                and task.payload.get("body_sha256") != self._performance_body_digest(performance_body))):
+                        # Discard unverified old payloads and snapshots altered during persistence.
+                        dropped += 1
+                        processed += 1
+                        continue
+                    if owner != self._performance_owner():
+                        deferred_tasks.append(task)
+                        deferred += 1
+                        continue
 
                 if not ignore_backoff and task.next_retry_at > now_ts:
                     deferred_tasks.append(task)
@@ -3304,7 +3484,9 @@ class PlatformClient:
                     elif task.kind == "unanswered_question":
                         self._request_json("POST", "/unanswered-questions", body=task.payload, auth_required=True)
                     elif task.kind == "performance_daily_ingest":
-                        self._request_json("POST", "/performance/daily/ingest", body=task.payload, auth_required=True)
+                        if not self._post_performance(task.payload["owner"], task.payload["body"]).get("ok"):
+                            dropped += 1
+                            continue
                     elif task.kind == "daily_mappings_batch":
                         self._request_json("POST", "/mappings/batch", body=task.payload, auth_required=True)
                     elif task.kind == "daily_mapping":
