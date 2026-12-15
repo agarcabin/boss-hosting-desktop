@@ -720,6 +720,10 @@ class ElectronAutoReplyController:
         get_scope = getattr(self.platform_client, "candidate_name_scope", None)
         return get_scope() if get_scope else ""
 
+    def _platform_reply_session(self) -> tuple[str, int]:
+        get_stamp = getattr(self.platform_client, "reply_session_stamp", None)
+        return get_stamp() if get_stamp else (self._candidate_name_scope(), 0)
+
     def _read_name_account(self) -> str:
         with contextlib.suppress(Exception):
             return str(self.boss.read_bound_native_account_id() or "")
@@ -846,7 +850,19 @@ class ElectronAutoReplyController:
         name_owner: str = "",
         run_id: str | None = None,
         target_row: dict[str, Any] | None = None,
+        platform_session: tuple[str, int] | None = None,
     ) -> dict[str, Any]:
+        if platform_session is None:
+            platform_session = self._platform_reply_session()
+
+        def session_is_current() -> bool:
+            return self._platform_reply_session() == platform_session
+
+        def check_cancel(*, check_run: bool = True) -> str | None:
+            if not session_is_current():
+                return "platform_session_changed"
+            return cancel_check_fn() if check_run and cancel_check_fn is not None else None
+
         valid_id, id_reason = be._has_valid_chat_identity(dialog)
         native_identity = be._chat_native_expectations(dialog)
         if target_row is not None:
@@ -932,17 +948,15 @@ class ElectronAutoReplyController:
                     "message": f"会话 {alias} 上次发送回执待核对，避免盲目重复发送",
                 }
 
-        if cancel_check_fn is not None:
-            creason = cancel_check_fn()
-            if creason:
-                self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="cancelled")
-                return {
-                    "ok": False,
-                    "action": "cancelled",
-                    "reason": f"cancelled:{creason}",
-                    "question_summary": llm_client.redact_pii(question)[:160],
-                    "message": f"自动回复已取消（{creason}）",
-                }
+        if creason := check_cancel():
+            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="cancelled")
+            return {
+                "ok": False,
+                "action": "cancelled",
+                "reason": f"cancelled:{creason}",
+                "question_summary": llm_client.redact_pii(question)[:160],
+                "message": f"自动回复已取消（{creason}）",
+            }
 
         # Ensure messages is non-empty for Cloud.generate even when force=True on an empty/new dialog
         effective_messages = (
@@ -993,7 +1007,9 @@ class ElectronAutoReplyController:
             try:
                 gen_result = dict(cloud_cli.generate(request) or {})
                 # In explicit force-current-dialog mode, never silently skip courtesy/greeting openers ("您好")
-                if force and gen_result.get("action") == "skip" and hasattr(cloud_cli, "_generate_via_platform_knowledge"):
+                if (force and gen_result.get("action") == "skip"
+                        and session_is_current()
+                        and hasattr(cloud_cli, "_generate_via_platform_knowledge")):
                     if cloud_cli.use_platform_knowledge():
                         gen_result = dict(cloud_cli._generate_via_platform_knowledge(request) or {})
             except Exception as exc:
@@ -1013,21 +1029,20 @@ class ElectronAutoReplyController:
                 trace_id, "cloud_generate", ok=True, outcome=action if action in {"reply", "skip"} else "manual",
             )
 
-            # Re-check cancellation token IMMEDIATELY after cloud generation returns before touching UI or cloud ingest!
-            if not preview_only and cancel_check_fn is not None:
-                creason = cancel_check_fn()
-                if creason:
-                    msg = f"自动回复已在生成返回后响应取消/暂停信号（{creason}），放弃发送"
-                    self._log("info", msg)
-                    return {
-                        "ok": False,
-                        "action": "cancelled",
-                        "reason": f"cancelled:{creason}",
-                        "candidate_alias": alias,
-                        "job_title": job_title,
-                        "question_summary": llm_client.redact_pii(question)[:160],
-                        "message": msg,
-                    }
+            # Discard stale generations before displaying them or acting on them.
+            creason = check_cancel(check_run=not preview_only)
+            if creason:
+                msg = f"自动回复已在生成返回后取消（{creason}）"
+                self._log("info", msg)
+                return {
+                    "ok": False,
+                    "action": "cancelled",
+                    "reason": f"cancelled:{creason}",
+                    "candidate_alias": alias,
+                    "job_title": job_title,
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "message": msg,
+                }
 
             if action == "skip":
                 skip_reason = str(gen_result.get("reason") or "skipped_by_policy")
@@ -1102,20 +1117,18 @@ class ElectronAutoReplyController:
                     "message": f"已生成预览回复（{alias}）：{llm_client.redact_pii(full_reply_text)[:120]}",
                 }
 
-            if cancel_check_fn is not None:
-                creason = cancel_check_fn()
-                if creason:
-                    msg = f"发送前收到取消/暂停信号（{creason}），已中止发送"
-                    self._log("info", msg)
-                    return {
-                        "ok": False,
-                        "action": "cancelled",
-                        "reason": f"cancelled:{creason}",
-                        "candidate_alias": alias,
-                        "job_title": job_title,
-                        "question_summary": llm_client.redact_pii(question)[:160],
-                        "message": msg,
-                    }
+            if creason := check_cancel():
+                msg = f"发送前收到取消/暂停信号（{creason}），已中止发送"
+                self._log("info", msg)
+                return {
+                    "ok": False,
+                    "action": "cancelled",
+                    "reason": f"cancelled:{creason}",
+                    "candidate_alias": alias,
+                    "job_title": job_title,
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "message": msg,
+                }
 
             safety_check = (lambda: self._safety_check(preflight=True)) if force else self._safety_check
             alert = safety_check()
@@ -1137,7 +1150,7 @@ class ElectronAutoReplyController:
                     and after.get("native_conversation_id") == dialog.get("native_conversation_id")
                 ):
                     self._capture_chat_archive(
-                        archive_scope, after, cancel_check_fn=cancel_check_fn, automatic_ids=automatic_ids,
+                        archive_scope, after, cancel_check_fn=check_cancel, automatic_ids=automatic_ids,
                     )
 
             archive_args = {"on_archive_receipt": archive_receipt} if archive_scope else {}
@@ -1150,7 +1163,7 @@ class ElectronAutoReplyController:
                 expected_messages=message_identity,
                 **native_identity,
                 safety_check_fn=safety_check,
-                cancel_check_fn=cancel_check_fn,
+                cancel_check_fn=check_cancel,
                 **archive_args,
             )
             if not send_res.get("ok"):
@@ -1242,7 +1255,7 @@ class ElectronAutoReplyController:
                 }
 
             # Commit cloud side effects (chats/ingest(sent) & unanswered-questions) ONLY after verified send receipt!
-            if hasattr(cloud_cli, "commit_deferred_side_effects"):
+            if session_is_current() and hasattr(cloud_cli, "commit_deferred_side_effects"):
                 with contextlib.suppress(Exception):
                     effects = gen_result.get("deferred_platform_effects")
                     if archive_scope and isinstance(effects, dict):
@@ -1335,8 +1348,9 @@ class ElectronAutoReplyController:
                 }
 
             self._prune_pending_retry_conversations()
+            platform_session = self._platform_reply_session()
             archive_scope = self._chat_archive_scope()
-            name_owner = self._candidate_name_scope()
+            name_owner = platform_session[0]
             badge_count = 0
             with contextlib.suppress(Exception):
                 badge_count = max(0, int(self.boss.read_unread_chat_badge(refresh_state=True) or 0))
@@ -1680,6 +1694,7 @@ class ElectronAutoReplyController:
                     name_owner=name_owner,
                     run_id=run_id,
                     target_row=item,
+                    platform_session=platform_session,
                 )
                 outcomes.append(res)
                 if res.get("ok") and res.get("action") == "replied":
@@ -1763,8 +1778,9 @@ class ElectronAutoReplyController:
                     "message": msg,
                 }
 
+            platform_session = self._platform_reply_session()
             archive_scope = "" if preview_only else self._chat_archive_scope()
-            name_owner = self._candidate_name_scope()
+            name_owner = platform_session[0]
             trace_id = uuid.uuid4().hex[:8]
             dialog = self.boss.read_current_chat_dialog(known_job_titles=self._known_boss_job_titles())
             valid_id, id_reason = be._has_valid_chat_identity(dialog)
@@ -1812,6 +1828,7 @@ class ElectronAutoReplyController:
                 trace_id=trace_id,
                 archive_scope=archive_scope,
                 name_owner=name_owner,
+                platform_session=platform_session,
             )
             res["cleared_anomalies"] = clear_res["cleared_codes"]
             res["candidate_name"] = self._dialog_display_name(name_owner, dialog)

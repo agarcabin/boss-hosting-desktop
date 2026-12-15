@@ -7966,7 +7966,7 @@ class BossElectronAdapter:
                     return False, "conversation_id_mismatch"
             return True, "ok"
 
-        def _check_abort_gates() -> dict[str, Any] | None:
+        def _check_cancel() -> dict[str, Any] | None:
             if cancel_check_fn is not None:
                 creason = cancel_check_fn()
                 if creason:
@@ -7976,6 +7976,12 @@ class BossElectronAdapter:
                         "cancelled": True,
                         "sent_texts": list(sent_texts),
                     }
+            return None
+
+        def _check_abort_gates() -> dict[str, Any] | None:
+            cancelled = _check_cancel()
+            if cancelled is not None:
+                return cancelled
             st = self.detect_state(ax_timeout_s=0.25)
             st_abort = _detect_state_chat_abort_reason(st)
             if st_abort is not None:
@@ -8066,6 +8072,9 @@ class BossElectronAdapter:
             )
 
             group_editor = _element_control_type(editor) == CT_GROUP
+            cancelled = _check_cancel()
+            if cancelled is not None:
+                return cancelled
             try:
                 wrote = self._write_chat_editor_text(editor, text)
             except BossElectronError as exc:
@@ -8129,6 +8138,9 @@ class BossElectronAdapter:
                         or _normalize_chat_editor_text(str(refreshed.get("draft") or "")) != target_norm):
                     return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": list(sent_texts)}
             live_send_btn = refreshed["send_button"]
+            cancelled = _check_cancel()
+            if cancelled is not None:
+                return cancelled
             try:
                 _invoke_chat_submit(live_send_btn)
             except BossElectronError as exc:
@@ -8212,15 +8224,9 @@ class BossElectronAdapter:
             if idx + 1 < len(clean_segments):
                 pause_end = monotonic_fn() + 0.35
                 while monotonic_fn() < pause_end:
-                    if cancel_check_fn is not None:
-                        creason = cancel_check_fn()
-                        if creason:
-                            return {
-                                "ok": False,
-                                "reason": f"cancelled:{creason}",
-                                "cancelled": True,
-                                "sent_texts": list(sent_texts),
-                            }
+                    cancelled = _check_cancel()
+                    if cancelled is not None:
+                        return cancelled
                     rem = pause_end - monotonic_fn()
                     if rem <= 0:
                         break

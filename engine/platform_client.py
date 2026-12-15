@@ -796,6 +796,7 @@ class PlatformClient:
         self._base_url: str = DEFAULT_PLATFORM_BASE_URL
         self._base_url_custom: bool = False
         self._access_token: str = ""
+        self._reply_session_revision = 0
         self._user: dict[str, Any] | None = None
         self._ai_profile: dict[str, Any] | None = None
         self._rag_profile: dict[str, Any] | None = None
@@ -1035,12 +1036,15 @@ class PlatformClient:
 
     def set_offline_mode(self, enabled: bool) -> dict[str, Any]:
         with self._lock:
+            if self._offline_mode != bool(enabled):
+                self._reply_session_revision += 1
             self._offline_mode = bool(enabled)
             self._persist_session()
             return self.status()
 
     def _bind_login_server(self, normalized: str) -> None:
         if normalized != self._base_url:
+            self._reply_session_revision += 1
             self._saved_password = ""
             self._access_token = ""
             self._user = self._ai_profile = self._rag_profile = self._rag_runtime = None
@@ -1374,6 +1378,7 @@ class PlatformClient:
         with self._lock:
             self._base_url = target_base
             self._base_url_custom = target_base != DEFAULT_PLATFORM_BASE_URL
+            self._reply_session_revision += 1
             self._access_token = token
             self._user = user_obj
             self._ai_profile = ai_obj
@@ -1463,6 +1468,7 @@ class PlatformClient:
         with self._lock:
             self._base_url = target_base
             self._base_url_custom = target_base != DEFAULT_PLATFORM_BASE_URL
+            self._reply_session_revision += 1
             self._access_token = token
             self._user = user_obj
             self._ai_profile = ai_obj
@@ -1500,7 +1506,10 @@ class PlatformClient:
         rag_rt = _extract_rag_runtime(raw_rag)
         with self._lock:
             if user_obj is not None:
+                previous_owner = self.candidate_name_scope()
                 self._user = user_obj
+                if self.candidate_name_scope() != previous_owner:
+                    self._reply_session_revision += 1
             if ai_obj is not None:
                 self._ai_profile = ai_obj
             if rag_obj is not None:
@@ -1517,6 +1526,7 @@ class PlatformClient:
             except PlatformClientError:
                 pass
         with self._lock:
+            self._reply_session_revision += 1
             self._access_token = ""
             self._user = None
             self._ai_profile = None
@@ -2863,6 +2873,11 @@ class PlatformClient:
         if owner is not None and (not owner or owner != self.candidate_name_scope()):
             raise PlatformClientError("candidate_owner_changed", code="candidate_owner_changed",
                                       retryable=bool(owner))
+
+    def reply_session_stamp(self) -> tuple[str, int]:
+        """Identify the current reply session without exposing its credentials."""
+        with self._lock:
+            return self.candidate_name_scope(), self._reply_session_revision
 
     def candidate_name_scope(self) -> str:
         with self._lock:
