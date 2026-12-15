@@ -529,6 +529,50 @@ class ChatArchiveMetadataTests(unittest.TestCase):
 
 
 class ReplyRecordMetadataTests(unittest.TestCase):
+    def test_local_names_resolve_same_native_identity_for_sent_reply_and_handoff(self):
+        from candidate_names import CandidateNames
+        from secrets_dpapi import InMemoryMockCipher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            platform = _FakePlatformForReply()
+            platform.candidate_names = CandidateNames(root / "names.sqlite3", InMemoryMockCipher())
+            platform.candidate_name_scope = lambda: "synthetic-owner"
+            boss = _IdentityReplyBoss([])
+            server = sidecar_server.SidecarServer(
+                bearer_token="b" * 64, auto_start_monitor=False, db_path=root / "ledger.sqlite3",
+                reply_db_path=root / "reply.sqlite3", reply_prefs_root=root, boss_adapter=boss,
+                platform_client=platform,
+            )
+            dialog = {
+                "ok": True, "native_account_id": "synthetic-boss", "native_conversation_id": "synthetic-chat",
+                "native_geek_id": "synthetic-geek", "candidate_name": "示**", "source_name_masked": True,
+            }
+            controller = server.auto_reply_controller
+            linkage = ear.sent_reply_chat_linkage(dialog, "synthetic-owner")
+            controller._persist_sent_reply(
+                candidate_alias="示**", job_title="合成岗位", question_summary="问题样本",
+                reply_text="回复样本", needs_verification=False, turn_fingerprint="synthetic-turn",
+                name_source=dialog, name_owner="synthetic-owner", conversation_key=linkage["conversation_key"],
+            )
+            controller._persist_handoff(
+                conversation_id="synthetic-chat", candidate_alias="示**", job_title="合成岗位",
+                question_summary="问题样本", reason="原因样本", name_source=dialog, name_owner="synthetic-owner",
+            )
+            self.assertIsNone(server._rpc_reply_records_list({})["sent_records"][0]["candidate_name"])
+            server._observe_greeting_name(
+                "synthetic-owner", "synthetic-run", "synthetic-candidate", "示例甲",
+                "synthetic-boss", "synthetic-geek",
+            )
+            result = server._rpc_reply_records_list({})
+            self.assertEqual(result["sent_records"][0]["candidate_name"], "示例甲")
+            self.assertEqual(result["takeovers"][0]["candidate_name"], "示例甲")
+            self.assertIsNone(controller._open_preferences().data["sent_replies"][-1]["candidate_name"])
+            platform.candidate_name_scope = lambda: "different-owner"
+            result = server._rpc_reply_records_list({})
+            self.assertIsNone(result["sent_records"][0]["candidate_name"])
+            self.assertIsNone(result["takeovers"][0]["candidate_name"])
+
     def test_sent_reply_record_fields_and_legacy_rpc_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

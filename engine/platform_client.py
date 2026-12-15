@@ -46,6 +46,7 @@ import uuid
 
 import secrets_dpapi
 from chat_archive import ChatArchive, archive_id
+from candidate_names import CandidateNames
 import state_paths
 from resume_image import encode_review_image
 from resume_parser import REVIEW_CONFIDENCE
@@ -773,6 +774,10 @@ class PlatformClient:
             if self._retry_queue_path is not None and self._retry_cipher is not None else None
         )
         self._chat_archive_flush_lock = threading.Lock()
+        self.candidate_names = (
+            CandidateNames(self._retry_queue_path.with_name("candidate_names.sqlite3"), self._retry_cipher)
+            if self._retry_queue_path is not None and self._retry_cipher is not None else None
+        )
 
         if wordbook_versions_path is not None:
             self._wordbook_versions_path: Path | None = Path(wordbook_versions_path)
@@ -2779,6 +2784,13 @@ class PlatformClient:
                 )
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
+
+    def candidate_name_scope(self) -> str:
+        with self._lock:
+            user = self._user or {}
+            if self._access_token and not self._offline_mode and user.get("id") and user.get("role") != "guest":
+                return archive_id("platform-chat-owner", self._base_url, str(user["id"]))
+            return ""
 
     def chat_archive_scope(self) -> str:
         with self._lock:

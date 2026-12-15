@@ -1,6 +1,6 @@
 import type { GreetingRecordItem, SentReplyRecordItem } from '../types/ipc';
 
-const MASKED_NAME_RE = /[*＊]/;
+const MASKED_NAME_RE = /[*＊•…]|\.\.\.$/;
 
 export interface GreetingRecordView {
   displayName: string;
@@ -21,10 +21,10 @@ export function greetingRecordView(
     item.candidate_name_state ||
     (hasName ? (MASKED_NAME_RE.test(rawName) ? 'source_masked' : 'source_full') : 'missing');
   return {
-    displayName: hasName ? rawName : item.candidate_alias,
+    displayName: state === 'source_full' && hasName ? rawName : '候选人',
     maskedSource: state === 'source_masked',
     missingNameHint: state === 'missing',
-    chatLinkLabel: item.chat_link_state === 'linked' ? '查看聊天记录' : '未关联聊天记录',
+    chatLinkLabel: item.chat_link_state === 'linked' ? '已关联聊天记录' : '未关联聊天记录',
   };
 }
 
@@ -46,7 +46,7 @@ export function replyRecordView(
   const maskedSource =
     rec.source_name_masked === true || (hasName && MASKED_NAME_RE.test(rawName));
   return {
-    displayName: hasName ? rawName : rec.candidate_alias,
+    displayName: hasName && !maskedSource ? rawName : '候选人',
     maskedSource,
     legacyMissing: !hasName || !rec.conversation_key,
     timeText: (typeof rec.sent_at === 'string' && rec.sent_at.trim()) || rec.timestamp,

@@ -753,6 +753,8 @@ class RecommendCard:
     scroll_item_supported: bool = False
     open_target: Any = None
     already_viewed: bool = False
+    native_geek_id: str = ""
+    source_candidate_name: str = ""
 
     def to_summary(self) -> dict[str, Any]:
         return {
@@ -835,6 +837,7 @@ class ResumeOverlay:
     profile_facts: list[str] = field(default_factory=list)
     body_anchors: list[str] = field(default_factory=list)
     resume_anchor_id: str = ""
+    native_geek_id: str = ""
     coworker_texts: list[str] = field(default_factory=list)
     sidebar_texts: list[str] = field(default_factory=list)
     coworker_records_raw: list[list[str]] = field(default_factory=list)
@@ -1848,6 +1851,7 @@ def extract_resume_overlay(
     coworker_tab_bounds: dict[str, int] = {}
     my_progress_tab = None
     candidate_name = ""
+    semantic_names: set[str] = set()
     header_texts: list[str] = []
     active_status = ""
     profile_facts: list[str] = []
@@ -1918,6 +1922,8 @@ def extract_resume_overlay(
                 my_progress_tab = desc
             rel_x = (b["x"] - dx) / dw if _is_within_dialog(b) else 0.0
             rel_y = (b["y"] - dy) / dh if _is_within_dialog(b) else 0.0
+            if not off and rel_x < 0.58 and rel_y <= 0.25 and set(_element_class_name(desc).split()) & {"geek-name", "candidate-name"}:
+                semantic_names.add(name)
             if rel_x >= 0.58 and not off and ct == CT_TEXT and name not in FORBIDDEN_DESTRUCTIVE_NAMES:
                 sidebar_texts.append(name)
                 sidebar_entries.append((b, name))
@@ -1935,6 +1941,7 @@ def extract_resume_overlay(
                         active_status = name
                     if not candidate_name and (
                         re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", name)
+                        or re.fullmatch(r"[\u4e00-\u9fa5A-Za-z]{1,3}[*＊]{1,4}", name)
                         or re.fullmatch(r"[\u4e00-\u9fa5](?:先生|女士|同学|师傅)", name)
                     ):
                         candidate_name = name
@@ -2135,12 +2142,15 @@ def extract_resume_overlay(
         coworker_tab=coworker_tab,
         coworker_tab_name=coworker_tab_name,
         my_progress_tab=my_progress_tab,
-        candidate_name=candidate_name,
+        candidate_name=next(iter(semantic_names)) if len(semantic_names) == 1 else candidate_name,
         header_texts=header_texts,
         active_status=active_status,
         profile_facts=profile_facts,
         body_anchors=body_anchors,
         resume_anchor_id=resume_anchor_id,
+        native_geek_id=_unique_geek_id((
+            dialog_aid, found_resume_url, _element_value(found_resume_doc) if found_resume_doc is not None else "",
+        )),
         coworker_texts=coworker_texts,
         sidebar_texts=sidebar_texts,
         coworker_records_raw=coworker_records_raw,
@@ -2197,11 +2207,14 @@ def extract_recommend_cards(
             action_btn = None
             action_name = ""
             texts: list[str] = []
+            candidate_names: set[str] = set()
             already_viewed = "has-viewed" in _element_class_name(group).split()
             for desc in iter_raw_descendants(group, walker=walker, max_nodes=300):
                 ct = _element_control_type(desc)
                 if not _element_is_offscreen(desc):
                     classes = set(_element_class_name(desc).split())
+                    if classes & {"geek-name", "candidate-name"} and _element_name(desc).strip():
+                        candidate_names.add(_element_name(desc).strip())
                     already_viewed |= (
                         ("has-viewed" in classes and bool(classes & {"candidate-card-wrap", "card-inner"}))
                         or (ct == CT_TEXT and _element_name(desc).strip() == "已查看")
@@ -2245,6 +2258,8 @@ def extract_recommend_cards(
                         scroll_item_supported=_supports_scroll_item(group) or _supports_scroll_item(row),
                         open_target=open_target,
                         already_viewed=already_viewed,
+                        native_geek_id=_unique_geek_id(raw for raw, _ in _chat_native_id_sources(group, walker)),
+                        source_candidate_name=next(iter(candidate_names)) if len(candidate_names) == 1 else "",
                     )
                 )
         row_index += 1
@@ -8716,6 +8731,20 @@ def _extract_chat_native_candidate_identity(row: Any, walker: Any = None) -> tup
     return "", ""
 
 
+def _unique_geek_id(values: Any) -> str:
+    # Only the same explicit namespace is comparable across resume and chat.
+    # Bare UIA runtime IDs and friend/boss/uid tokens can collide with geek IDs.
+    ids = {
+        match.group(1)
+        for value in values
+        for match in re.finditer(
+            r"(?<![\w])geek[_-]?id\s*[=:]\s*([A-Za-z0-9_-]{4,})(?![\w%-])",
+            value or "", re.I,
+        )
+    }
+    return next(iter(ids)) if len(ids) == 1 else ""
+
+
 def _chat_native_conversation_id(token: str) -> str:
     return "boss-conv-" + hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()[:20]
 
@@ -9203,6 +9232,7 @@ def extract_chat_conversations(
         native_token, native_source = _extract_chat_native_row_identity(row, walker)
         native_conv_id = _chat_native_conversation_id(native_token) if native_token else ""
         native_candidate_token, native_candidate_source = _extract_chat_native_candidate_identity(row, walker)
+        native_geek_id = _unique_geek_id(raw for raw, _ in _chat_native_id_sources(row, walker))
         name_norm = " ".join(str(parsed.get("candidate_name") or "").split()).strip()
         title_norm = " ".join(str(parsed.get("job_title") or "").split()).strip()
         date_norm = " ".join(str(parsed.get("date") or "").split()).strip()
@@ -9235,6 +9265,7 @@ def extract_chat_conversations(
             "identity_base_id": identity_base_id,
             "native_conversation_id": native_conv_id,
             "native_candidate_id": native_candidate_token,
+            "native_geek_id": native_geek_id,
             "identity_source": identity_source,
             "identity_conflict_source": "",
             "identity_slot": 0,
@@ -9772,6 +9803,7 @@ def extract_current_chat_dialog(
         "native_conversation_id": native_conv_id,
         "native_account_id": next(iter(account_ids)) if len(account_ids) == 1 else "",
         "native_candidate_id": native_candidate_id,
+        "native_geek_id": str((selected_conv or {}).get("native_geek_id") or "") if len(candidate_ids) == 1 else "",
         "archive_messages": archive_messages,
         "selected_row_id": row_id,
         "chat_diagnostics": diagnostics,

@@ -356,7 +356,7 @@ export function ReplyTab({
                 <div className="reply-force-result__head">
                   <span>
                     {forceResult.preview_only ? '当前对话拟回复预览' : '当前对话执行结果'}
-                    {forceResult.candidate_alias ? ` · ${forceResult.candidate_alias}` : ''}
+                    {forceResult.candidate_name ? ` · ${forceResult.candidate_name}` : forceResult.candidate_alias ? ' · 姓名未获取' : ''}
                     {forceResult.job_title ? `（${forceResult.job_title}）` : ''}
                   </span>
                   <span>{forceResult.ok ? (forceResult.preview_only ? '未发送' : '已发送') : '待处理'}</span>
@@ -550,7 +550,7 @@ export function ReplyTab({
                       <div className="takeover-top">
                         <MessageSquareWarning size={14} className="text-warn" />
                         <span className="takeover-title">
-                          {item.candidate_alias}
+                          {item.candidate_name || '姓名未获取'}
                         </span>
                         <span className="takeover-time">{item.created_at}</span>
                       </div>

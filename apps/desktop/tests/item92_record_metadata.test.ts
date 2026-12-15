@@ -34,7 +34,7 @@ describe('item 92 desktop record metadata display contracts', () => {
       candidate_name: '甲**',
       source_name_masked: true,
     });
-    assert.equal(maskedView.displayName, '甲**');
+    assert.equal(maskedView.displayName, '候选人');
     assert.equal(maskedView.maskedSource, true);
 
     const legacy: SentReplyRecordItem = {
@@ -47,7 +47,7 @@ describe('item 92 desktop record metadata display contracts', () => {
       knowledge_track: '公开轨 (external)',
     };
     const legacyView = replyRecordView(legacy);
-    assert.equal(legacyView.displayName, '历**');
+    assert.equal(legacyView.displayName, '候选人');
     assert.equal(legacyView.legacyMissing, true);
     assert.equal(legacyView.timeText, '2026-12-14 09:30:00');
   });
@@ -63,7 +63,7 @@ describe('item 92 desktop record metadata display contracts', () => {
       chat_link_state: 'unlinked',
     };
     const missingView = greetingRecordView(missing);
-    assert.equal(missingView.displayName, '张**');
+    assert.equal(missingView.displayName, '候选人');
     assert.equal(missingView.missingNameHint, true);
     assert.equal(missingView.chatLinkLabel, '未关联聊天记录');
 
@@ -73,7 +73,7 @@ describe('item 92 desktop record metadata display contracts', () => {
       candidate_name_state: 'source_masked',
       chat_link_state: 'unlinked',
     });
-    assert.equal(maskedView.displayName, '乙**');
+    assert.equal(maskedView.displayName, '候选人');
     assert.equal(maskedView.maskedSource, true);
     assert.equal(maskedView.missingNameHint, false);
 
@@ -83,7 +83,7 @@ describe('item 92 desktop record metadata display contracts', () => {
       candidate_name_state: 'source_full',
       chat_link_state: 'linked',
     });
-    assert.equal(linkedView.chatLinkLabel, '查看聊天记录');
+    assert.equal(linkedView.chatLinkLabel, '已关联聊天记录');
   });
 
   it('keeps copy summary masked while local cards can display stored full names', () => {
@@ -121,9 +121,9 @@ describe('item 92 desktop record metadata display contracts', () => {
     assert.ok(replySrc.includes('来源已脱敏'));
     assert.ok(greetingSrc.includes('greetingRecordView'));
     assert.ok(greetingSrc.includes('view.chatLinkLabel'));
-    assert.ok(greetingSrc.includes('历史仅含脱敏'));
+    assert.ok(greetingSrc.includes('姓名未获取'));
     assert.ok(metaSrc.includes('未关联聊天记录'));
-    assert.ok(metaSrc.includes('查看聊天记录'));
+    assert.ok(metaSrc.includes('已关联聊天记录'));
     assert.ok(typesSrc.includes('candidate_name_state'));
     assert.ok(typesSrc.includes('chat_link_state'));
     assert.ok(typesSrc.includes('conversation_key'));

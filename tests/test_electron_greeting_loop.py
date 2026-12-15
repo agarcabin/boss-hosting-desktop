@@ -1082,7 +1082,7 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         for account_reads, expected_name in (
             (("account-a", "account-a", "account-a"), "样例甲"),
             (("account-a", "account-b", "account-b"), None),
-            (("", "", ""), None),
+            (("", "", ""), "样例甲"),
         ):
             with self.subTest(accounts=account_reads):
                 harness = _MockBossHarness([
@@ -1095,9 +1095,9 @@ class ElectronGreetingLoopTests(unittest.TestCase):
                 harness.read_bound_native_account_id = lambda: next(accounts, account_reads[-1])
                 loop = self._build_loop(profile, harness, dry_run=True)
                 displayed = []
-                loop.config.on_verified_candidate_name = lambda candidate, scope, name: displayed.append(name)
+                loop.config.on_candidate_display_name = lambda candidate, name, account, geek_id: displayed.append(name)
                 loop.run()
-                self.assertEqual(displayed, [expected_name])
+                self.assertEqual([name for name in displayed if name], [expected_name] if expected_name else [])
                 self.assertEqual(harness.greet_clicks, 0)
 
     def test_daily_quota_unknown_blocks_restart_and_other_jobs(self):

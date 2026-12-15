@@ -506,24 +506,25 @@ class TestBeta4LogCopyExportAndGreetingScope(unittest.TestCase):
     def test_recent_names_require_same_account_and_unambiguous_resume(self):
         from types import SimpleNamespace
         from hashlib import sha256
+        from candidate_names import CandidateNames
+        from secrets_dpapi import InMemoryMockCipher
         with tempfile.TemporaryDirectory() as tmp:
             server = SidecarServer(
                 bearer_token="b" * 64, auto_start_monitor=False,
                 db_path=Path(tmp) / "ledger.sqlite3",
             )
-            server.platform_client = SimpleNamespace(is_authenticated=True, offline_mode=False)
-            server._quota_account = lambda: "synthetic-account"
-            server._verified_name_run = ("run-a", "synthetic-account", {})
+            names = CandidateNames(Path(tmp) / "names.sqlite3", InMemoryMockCipher())
+            server.platform_client = SimpleNamespace(candidate_names=names, candidate_name_scope=lambda: "synthetic-account")
             digest = sha256(b"run-a\x00synthetic-candidate").hexdigest()[:12]
             item = f"run-a:{digest}"
-            server._remember_run_candidate_name("run-b", "synthetic-account", "synthetic-candidate", "resume-a", "合成甲")
+            server._observe_greeting_name("synthetic-account", "run-b", "synthetic-candidate", "合成甲", "boss-a", "geek-fixture-1")
             self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {})
-            server._remember_run_candidate_name("run-a", "synthetic-account", "synthetic-candidate", "resume-a", "合成甲")
+            server._observe_greeting_name("synthetic-account", "run-a", "synthetic-candidate", "", "boss-a", "geek-fixture-1")
             self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {item: "合成甲"})
-            server._quota_account = lambda: "other-account"
+            server.platform_client.candidate_name_scope = lambda: "other-account"
             self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {})
-            server._quota_account = lambda: "synthetic-account"
-            server._remember_run_candidate_name("run-a", "synthetic-account", "synthetic-candidate", "resume-b", "合成甲")
+            server.platform_client.candidate_name_scope = lambda: "synthetic-account"
+            server._observe_greeting_name("synthetic-account", "run-a", "synthetic-candidate", "", "boss-b", "geek-fixture-1")
             self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {})
 
     def test_unified_emerald_cloud_icon_assets_contract(self):

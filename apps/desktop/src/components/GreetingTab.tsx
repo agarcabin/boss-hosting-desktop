@@ -437,7 +437,7 @@ export function GreetingTab({
                           <span className="badge badge--neutral">来源已脱敏</span>
                         )}
                         {view.missingNameHint && (
-                          <span className="badge badge--neutral">历史仅含脱敏</span>
+                          <span className="badge badge--neutral">姓名未获取</span>
                         )}
                         {item.score !== null && (
                           <span className="record-card__score">{item.score}分</span>

@@ -299,6 +299,7 @@ export interface GreetingRecordItem {
   timestamp: string;
   candidate_name?: string;
   candidate_name_state?: 'source_full' | 'source_masked' | 'missing' | string;
+  conversation_key?: string;
   chat_link_state?: 'linked' | 'unlinked' | string;
   candidate_alias: string;
   job_title: string;
@@ -378,6 +379,7 @@ export interface ForceCurrentDialogReplyResult {
   action: 'replied' | 'preview' | 'manual' | 'skipped' | 'frozen' | 'error' | string;
   reason?: string;
   candidate_alias?: string;
+  candidate_name?: string;
   job_title?: string;
   question_summary?: string;
   reply_text?: string;
@@ -468,6 +470,7 @@ export interface ReplyQueueEvent {
 export interface TakeoverItem {
   id: string;
   candidate_alias: string;
+  candidate_name?: string | null;
   job_title: string;
   reason: string;
   created_at: string;

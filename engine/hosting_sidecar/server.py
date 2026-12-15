@@ -58,6 +58,7 @@ import error_reporter as error_reporter_mod  # noqa: E402
 from hosting_sidecar import protocol  # noqa: E402
 import ledger  # noqa: E402
 from greeting_quotas import GreetingQuotas, account_key  # noqa: E402
+from candidate_names import full_name
 import llm_client  # noqa: E402
 import platform_client as platform_mod  # noqa: E402
 import secrets_dpapi  # noqa: E402
@@ -154,7 +155,6 @@ class SidecarServer:
         self._stopping_run_ids: set[str] = set()
         self._active_step: str | None = None
         self._active_loop_stats: dict[str, int] | None = None
-        self._verified_name_run: tuple[str, str, dict[str, tuple[str, str, str] | None]] | None = None
         self._active_loop_config: electron_greeting_loop.LoopConfig | None = None
         self._started_at = time.time()
         self._health_alerts: list[dict[str, Any]] = []
@@ -3149,50 +3149,26 @@ class SidecarServer:
         )
         return Path(wb["cache_path"])
 
-    def _remember_run_candidate_name(
-        self, run_id: str, account: str, candidate_id: str, identity: str, name: str | None,
-    ) -> None:
-        # This display-only cache belongs to a single authenticated desktop run.
-        # The persisted item 92 name/alias fields remain untouched.
-        if not self.platform_client.is_authenticated or self.platform_client.offline_mode:
-            return
-        try:
-            if self._quota_account() != account:
-                return
-        except protocol.ProtocolError:
-            return
-        with self._lock:
-            context = self._verified_name_run
-            if not context or context[:2] != (run_id, account):
-                return
-            records = context[2]
-            digest = hashlib.sha256(f"{run_id}\x00{candidate_id}".encode()).hexdigest()
-            key = f"{run_id}:{digest[:12]}"
-            value = (candidate_id, identity, name) if name and identity else None
-            if key in records and records[key] != value:
-                value = None
-            records[key] = value
-            if len(records) > 32:
-                records.pop(next(iter(records)))
-
     def _rpc_run_recent_outcome_names(self, params: dict[str, Any]) -> dict[str, str]:
-        if not self.platform_client.is_authenticated or self.platform_client.offline_mode:
-            return {}
-        try:
-            account = self._quota_account()
-        except protocol.ProtocolError:
-            return {}
         ids = params.get("ids")
         if not isinstance(ids, list):
             return {}
-        with self._lock:
-            context = self._verified_name_run
-            if not context or context[1] != account:
-                return {}
-            return {
-                key: context[2][key][2] for key in ids[:3]
-                if isinstance(key, str) and context[2].get(key) is not None
-            }
+        store, owner = self._candidate_name_access()
+        if store and owner:
+            return {key: name for key in ids[:3] if isinstance(key, str)
+                    if (name := store.lookup(owner, key))}
+        return {}
+
+    def _candidate_name_access(self):
+        client = self.platform_client
+        scope = getattr(client, "candidate_name_scope", None)
+        return getattr(client, "candidate_names", None), scope() if scope else ""
+
+    def _observe_greeting_name(self, owner, run_id, candidate_id, name, account, geek_id):
+        store, current_owner = self._candidate_name_access()
+        if store and owner and owner == current_owner:
+            digest = hashlib.sha256(f"{run_id}\x00{candidate_id}".encode()).hexdigest()
+            store.observe(owner, f"{run_id}:{digest[:12]}", name, account=account, geek_id=geek_id)
 
     def _rpc_run_status(self, params: dict[str, Any]) -> dict[str, Any]:
         run_id = params.get("run_id") or self._active_run_id
@@ -3573,11 +3549,6 @@ class SidecarServer:
                 run_id = created["run_id"]
                 with self._lock:
                     self._active_run_id = run_id
-                    self._verified_name_run = (
-                        (run_id, quota_account, {})
-                        if quota_account and self.platform_client.is_authenticated and not self.platform_client.offline_mode
-                        else None
-                    )
                     self._active_job_id = str(job.get("project_id") or ref)
                     self._active_job_title = str(job.get("position") or job.get("display_name") or ref)
                     self._active_wordbook_info = wordbook_meta
@@ -3609,6 +3580,7 @@ class SidecarServer:
                         "auto_reply_worker_still_stopping",
                         {"message": "独立自动回复线程正在安全退出中，请稍候再启动自动打招呼"},
                     )
+                _, name_owner = self._candidate_name_access()
                 loop_config = electron_greeting_loop.LoopConfig(
                     profile_path=Path(job["profile"]),
                     target=target,
@@ -3626,11 +3598,11 @@ class SidecarServer:
                     current_quota_account=self._quota_account if quota_managed else None,
                     quota_jobs=quota_jobs,
                     load_quota_profile=self._load_quota_profile,
-                    on_verified_candidate_name=(
-                        lambda candidate, identity, name: self._remember_run_candidate_name(
-                            run_id, quota_account, candidate, identity, name,
+                    on_candidate_display_name=(
+                        lambda candidate, name, account, geek_id: self._observe_greeting_name(
+                            name_owner, run_id, candidate, name, account, geek_id,
                         )
-                    ) if quota_account else None,
+                    ),
                 )
                 try:
                     self._start_loop_thread(run_id, loop_config)
@@ -3884,7 +3856,7 @@ class SidecarServer:
     def _query_greeting_records(
         self, db: Any, *, run_id: str | None = None, decision: str | None = None,
         limit: int = 100, offset: int = 0, day: str | None = None, empty: bool = False,
-        source: str | None = None,
+        source: str | None = None, business_names: bool = False,
     ) -> list[dict[str, Any]]:
         if empty:
             return []
@@ -3920,25 +3892,23 @@ class SidecarServer:
                 )
                 neg_hits = ev.get("negative_hits") if isinstance(ev.get("negative_hits"), list) else []
                 stored_name = str(r["candidate_name"] or "").strip()
-                if not stored_name:
+                if not stored_name or stored_name.startswith(("候选人#", "历史记录#", "姓名未")):
                     name_state = "missing"
-                elif "*" in stored_name or "＊" in stored_name:
+                elif not full_name(stored_name):
                     name_state = "source_masked"
                 else:
                     name_state = "source_full"
                 fallback_alias = f"候选人#{str(r['candidate_hash'])[:6]}"
                 alias = str(ev.get("candidate_alias") or "").strip()
-                if not alias or (name_state == "source_full" and alias == stored_name):
+                if not alias or full_name(alias):
                     alias = stored_name if name_state == "source_masked" else fallback_alias
                 records.append(
                     {
                         "id": f"{r['run_id']}:{r['candidate_hash'][:12]}",
                         "run_id": str(r["run_id"] or ""),
                         "timestamp": str(r["assessed_at"] or r["updated_at"] or ""),
-                        # This is a local, authenticated decision-history view. Keep the
-                        # original name available here; redact only exported diagnostics.
-                        "candidate_name": stored_name,
-                        "candidate_name_state": name_state,
+                        "candidate_name": stored_name if business_names else "",
+                        "candidate_name_state": name_state if business_names else "missing",
                         "chat_link_state": "unlinked",
                         "candidate_alias": llm_client.redact_pii(alias),
                         "job_title": str(ev.get("job_title") or r["run_position"] or self._active_job_title or ""),
@@ -4047,9 +4017,17 @@ class SidecarServer:
                     if key in counts and key != "all":
                         counts[key] = count
             items = self._query_greeting_records(
-                db, run_id=run_id, decision=decision, limit=limit, offset=offset, day=day, empty=empty, source=source,
+                db, run_id=run_id, decision=decision, limit=limit, offset=offset, day=day,
+                empty=empty, source=source, business_names=True,
             )
         effective_scope = "run" if requested_run else scope
+        name_store, owner = self._candidate_name_access()
+        if name_store and owner:
+            for item in items:
+                if name := name_store.lookup(owner, item["id"]):
+                    item.update(candidate_name=name, candidate_name_state="source_full")
+                if conversation_key := name_store.conversation(owner, item["id"]):
+                    item.update(conversation_key=conversation_key, chat_link_state="linked")
         return {
             "ok": True, "items": items, "counts": counts, "filter": decision,
             "scope": scope, "effective_scope": effective_scope,
@@ -4068,6 +4046,7 @@ class SidecarServer:
         takeovers_data = self._rpc_reply_takeovers_list(params)
         total = 0
         sent_records: list[dict[str, Any]] = []
+        name_store, owner = self._candidate_name_access()
         try:
             prefs = self._open_reply_preferences()
             # Keep imported legacy records after the first new reply. Prefer
@@ -4094,6 +4073,16 @@ class SidecarServer:
             rows.sort(key=lambda entry: entry[0], reverse=True)
             total = len(rows)
             for _, record_id, row in rows[offset:offset + limit]:
+                name = ""
+                if name_store and owner:
+                    name = name_store.lookup(owner, record_id)
+                    if not name and not row.get("candidate_name_local") and row.get("conversation_key"):
+                        name = name_store.lookup(owner, f"chat:{row['conversation_key']}")
+                if not name and row.get("source_name_masked") is not True:
+                    name = full_name(row.get("candidate_name"))
+                source_name = str(row.get("candidate_name") or "").strip()
+                if not name and any(char in source_name for char in "*＊•…"):
+                    name = source_name
                 sent_records.append(
                     {
                         "id": record_id,
@@ -4101,11 +4090,9 @@ class SidecarServer:
                         "timestamp": str(row.get("timestamp") or row.get("sent_at") or ""),
                         "sent_at": str(row.get("sent_at") or "") or None,
                         "candidate_alias": llm_client.redact_pii(str(row.get("candidate_alias") or row.get("candidate") or "候选人")),
-                        "candidate_name": (
-                            str(row.get("candidate_name") or "").strip() or None
-                        ),
+                        "candidate_name": name or None,
                         "source_name_masked": (
-                            row.get("source_name_masked")
+                            False if full_name(name) else row.get("source_name_masked")
                             if isinstance(row.get("source_name_masked"), bool) else None
                         ),
                         "account_key": str(row.get("account_key") or "") or None,
@@ -4251,10 +4238,10 @@ class SidecarServer:
                 )
         return rows
 
-    @staticmethod
-    def _flatten_takeovers(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    def _flatten_takeovers(self, raw: dict[str, Any]) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         seen_conv: set[str] = set()
+        name_store, owner = self._candidate_name_access()
         for idx, row in enumerate(raw.get("handoffs") or []):
             if not isinstance(row, dict):
                 continue
@@ -4263,7 +4250,10 @@ class SidecarServer:
             items.append(
                 {
                     "id": f"handoff-{idx}-{conv or idx}",
-                    "candidate_alias": llm_client.redact_pii(conv or "候选人"),
+                    "candidate_alias": (
+                        "候选人" if conv.startswith(("chat:", "handoff-")) else llm_client.redact_pii(conv or "候选人")
+                    ),
+                    "candidate_name": name_store.lookup(owner, conv) or None if name_store else None,
                     "job_title": str(row.get("source") or "待确认岗位"),
                     "reason": llm_client.redact_pii(str(row.get("reason") or row.get("question") or "需人工介入")),
                     "created_at": str(row.get("updated") or row.get("created") or ""),
@@ -4675,8 +4665,6 @@ class SidecarServer:
         return result
 
     def _rpc_platform_logout(self, params: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
-            self._verified_name_run = None
         revoke_remote = bool(params.get("revoke_remote", True))
         clear_saved = bool(params.get("clear_saved_password", False))
         result = self.platform_client.logout(

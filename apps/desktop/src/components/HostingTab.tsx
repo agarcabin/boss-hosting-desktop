@@ -1153,7 +1153,7 @@ export function HostingTab({
                         ? '转人工'
                         : '已跳过'}
                   </span>
-                  <span className="recent-outcome-alias">{(outcomeNames?.scope === outcomeScope && outcomeNames.names[rec.id]) || rec.candidate_alias}</span>
+                  <span className="recent-outcome-alias">{(outcomeNames?.scope === outcomeScope && outcomeNames.names[rec.id]) || '姓名未获取'}</span>
                   <span className="recent-outcome-reason" title={formatRecordReason(rec.reason_zh, '判定已记录')}>
                     {formatRecordReason(rec.reason_zh, '判定已记录')}
                   </span>

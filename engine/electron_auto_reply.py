@@ -38,6 +38,7 @@ for _p in (str(_ENGINE_ROOT), str(_REPLY_SCRIPTS)):
 from adapters import boss_electron as be  # noqa: E402
 import anomaly_monitor as anomaly_mod  # noqa: E402
 from chat_archive import chat_archive_keys, chat_candidate_uid  # noqa: E402
+from candidate_names import full_name
 import config_provider as cfg_mod  # noqa: E402
 import focus_guard  # noqa: E402
 import llm_client  # noqa: E402
@@ -619,11 +620,16 @@ class ElectronAutoReplyController:
         conversation_key: str | None = None,
         candidate_uid: str | None = None,
         run_id: str | None = None,
+        name_source: dict[str, Any] | None = None,
+        name_owner: str = "",
     ) -> None:
         now_dt = self._clock().astimezone()
         now_cn = now_dt.astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
         sent_at_iso = now_dt.replace(microsecond=0).isoformat()
-        display_name = " ".join(str(candidate_name or "").split()).strip()[:128] or None
+        record_id = f"reply-{uuid.uuid4().hex[:12]}"
+        if name_source is not None:
+            self._observe_chat_name(name_owner, name_source, record=record_id)
+        display_name = None if name_source is not None else full_name(candidate_name) or None
         track_label = "公开轨 · 保底待核实" if needs_verification else "公开轨 (external)"
         try:
             prefs = self._open_preferences()
@@ -633,12 +639,13 @@ class ElectronAutoReplyController:
                 prefs.data["sent_replies"] = sent_list
             sent_list.append(
                 {
-                    "id": f"reply-{uuid.uuid4().hex[:12]}",
+                    "id": record_id,
                     "run_id": run_id,
                     "timestamp": now_cn,
                     "sent_at": sent_at_iso,
                     "candidate_alias": llm_client.redact_pii(candidate_alias),
                     "candidate_name": display_name,
+                    "candidate_name_local": name_source is not None,
                     "source_name_masked": source_name_masked if isinstance(source_name_masked, bool) else None,
                     "account_key": account_key or None,
                     "conversation_key": conversation_key or None,
@@ -665,8 +672,16 @@ class ElectronAutoReplyController:
         job_title: str,
         question_summary: str,
         reason: str,
+        name_source: dict[str, Any] | None = None,
+        name_owner: str = "",
     ) -> None:
         now_ts = time.time()
+        key = llm_client.redact_pii(candidate_alias or conversation_id)
+        if name_source is not None:
+            chat_key = self._observe_chat_name(name_owner, name_source)
+            key = f"chat:{chat_key}" if chat_key else f"handoff-{uuid.uuid4().hex}"
+            if not chat_key:
+                self._observe_chat_name(name_owner, name_source, record=key)
         try:
             store = self._open_store()
             with store.db() as db:
@@ -679,7 +694,7 @@ class ElectronAutoReplyController:
                            source = excluded.source,
                            updated = excluded.updated""",
                     (
-                        llm_client.redact_pii(candidate_alias or conversation_id),
+                        key,
                         llm_client.redact_pii(question_summary)[:240],
                         llm_client.redact_pii(reason)[:240],
                         str(job_title or "待确认岗位"),
@@ -695,6 +710,41 @@ class ElectronAutoReplyController:
     def _chat_archive_scope(self) -> str:
         get_scope = getattr(self.platform_client, "chat_archive_scope", None)
         return get_scope() if get_scope else ""
+
+    def _candidate_name_scope(self) -> str:
+        get_scope = getattr(self.platform_client, "candidate_name_scope", None)
+        return get_scope() if get_scope else ""
+
+    def _read_name_account(self) -> str:
+        with contextlib.suppress(Exception):
+            return str(self.boss.read_bound_native_account_id() or "")
+        return ""
+
+    def _dialog_display_name(self, owner, dialog):
+        if not owner or owner != self._candidate_name_scope():
+            return ""
+        linkage = sent_reply_chat_linkage(dialog, owner)
+        if linkage["source_name_masked"] is not True and (name := full_name(linkage["candidate_name"])):
+            return name
+        store = getattr(self.platform_client, "candidate_names", None)
+        if store and linkage["conversation_key"]:
+            return store.lookup(owner, f"chat:{linkage['conversation_key']}")
+        return ""
+
+    def _observe_chat_name(self, owner, dialog, *, record=""):
+        store = getattr(self.platform_client, "candidate_names", None)
+        if not store or not owner or owner != self._candidate_name_scope() or dialog.get("identity_ambiguous"):
+            return ""
+        account = str(dialog.get("native_account_id") or "")
+        geek_id = str(dialog.get("native_geek_id") or "")
+        linkage = sent_reply_chat_linkage(dialog, owner)
+        name = full_name(linkage["candidate_name"]) if linkage["source_name_masked"] is not True else ""
+        conversation_key = linkage["conversation_key"]
+        for key in (record, f"chat:{conversation_key}" if conversation_key else ""):
+            if not key:
+                continue
+            store.observe(owner, key, name, account=account, geek_id=geek_id)
+        return conversation_key or ""
 
     def _capture_chat_archive(self, scope, dialog, *, cancel_check_fn=None, automatic_ids=()) -> None:
         if not scope or not dialog.get("ok") or not dialog.get("native_account_id") or not dialog.get("native_conversation_id"):
@@ -725,6 +775,8 @@ class ElectronAutoReplyController:
         job_title: str,
         question_summary: str,
         reason: str,
+        name_source: dict[str, Any] | None = None,
+        name_owner: str = "",
     ) -> None:
         cid = str(conversation_id or "").strip()
         if not cid:
@@ -754,6 +806,8 @@ class ElectronAutoReplyController:
                 job_title=job_title,
                 question_summary=question_summary,
                 reason=f"已读会话自动重试达到上限（{reason}），转人工跟进",
+                name_source=name_source,
+                name_owner=name_owner,
             )
             self._log("warning", f"会话 {alias}（{job_title}）重试已达上限，已转人工跟进：{reason}")
 
@@ -775,6 +829,7 @@ class ElectronAutoReplyController:
         cancel_check_fn: Callable[[], str | None] | None = None,
         trace_id: str = "",
         archive_scope: str = "",
+        name_owner: str = "",
         run_id: str | None = None,
     ) -> dict[str, Any]:
         valid_id, id_reason = be._has_valid_chat_identity(dialog)
@@ -793,6 +848,8 @@ class ElectronAutoReplyController:
                 "message": "当前会话未解析到明确岗位映射，已转人工处理",
             }
         candidate_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
+        if not preview_only:
+            self._observe_chat_name(name_owner, dialog)
         alias = mask_candidate_alias(candidate_name)
         job_title = " ".join(str(dialog.get("job_title") or "").split()).strip()
         # Same masked name + same job can legitimately appear twice on one screen;
@@ -968,6 +1025,8 @@ class ElectronAutoReplyController:
                         job_title=job_title,
                         question_summary=question,
                         reason=handoff_reason,
+                        name_source=dialog,
+                        name_owner=name_owner,
                     )
                 self._log("warning", f"已转人工接管 {alias}（{job_title}）：{handoff_reason}")
                 return {
@@ -1093,6 +1152,8 @@ class ElectronAutoReplyController:
                         job_title=job_title,
                         question_summary=question,
                         reason=f"发送回执待人工核对（{err_reason}），已锁定该轮防重避免重复发信",
+                        name_source=dialog,
+                        name_owner=name_owner,
                     )
                 if send_res.get("frozen") or err_reason.startswith("anomaly:"):
                     active_al = send_res.get("active_alert") or self.anomaly_monitor.active_alert_dict()
@@ -1162,7 +1223,7 @@ class ElectronAutoReplyController:
             self._stats["replied"] += 1
             if needs_verification:
                 self._stats["fallback_replied"] += 1
-        linkage = sent_reply_chat_linkage(dialog, archive_scope)
+        linkage = sent_reply_chat_linkage(dialog, name_owner or archive_scope)
         self._persist_sent_reply(
             candidate_alias=alias,
             candidate_name=linkage["candidate_name"],
@@ -1176,6 +1237,8 @@ class ElectronAutoReplyController:
             needs_verification=needs_verification,
             turn_fingerprint=turn_fp,
             run_id=run_id,
+            name_source=dialog,
+            name_owner=name_owner,
         )
         self._emit_queue_event(pending_count=0, candidate_label=None)
 
@@ -1232,6 +1295,7 @@ class ElectronAutoReplyController:
 
             self._prune_pending_retry_conversations()
             archive_scope = self._chat_archive_scope()
+            name_owner = self._candidate_name_scope()
             badge_count = 0
             with contextlib.suppress(Exception):
                 badge_count = max(0, int(self.boss.read_unread_chat_badge(refresh_state=True) or 0))
@@ -1249,9 +1313,15 @@ class ElectronAutoReplyController:
 
             navigated_chat = bool(nav_res.get("navigated")) or nav_res.get("previous_module") != "chat"
             known_titles = self._known_boss_job_titles()
+            name_account = self._read_name_account() if name_owner else ""
             conversations = self.boss.scan_chat_conversations(
                 recover_unread_tab=(badge_count > 0), known_job_titles=known_titles,
             )
+            if name_account and name_account == self._read_name_account():
+                for row in conversations:
+                    row["native_account_id"] = name_account
+            elif name_account:
+                name_owner = ""
             unread_items = [c for c in conversations if c.get("is_unread")]
 
             with self._state_lock:
@@ -1287,12 +1357,14 @@ class ElectronAutoReplyController:
                 ),
                 None,
             )
-            if archive_scope and (cancel_check_fn is None or not cancel_check_fn()):
+            if (archive_scope or name_owner) and (cancel_check_fn is None or not cancel_check_fn()):
                 selected_rows = [row for row in conversations if row.get("is_selected")]
                 if len(selected_rows) == 1 and selected_rows[0].get("native_conversation_id") and self._safety_check() is None:
                     current = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
                     if current.get("native_conversation_id") == selected_rows[0]["native_conversation_id"]:
                         self._capture_chat_archive(archive_scope, current, cancel_check_fn=cancel_check_fn)
+                        if current.get("ok"):
+                            self._observe_chat_name(name_owner, current)
             if selected_item is not None and not targets:
                 cur_dlg = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
                 if cur_dlg.get("ok") and not cur_dlg.get("closed") and not str(cur_dlg.get("draft") or "").strip():
@@ -1348,6 +1420,8 @@ class ElectronAutoReplyController:
                     outcomes.append({"ok": False, "action": "manual", "reason": "conversation_identity_incomplete", "message": msg})
                     continue
 
+                self._observe_chat_name(name_owner, item)
+
                 if not row_job and item.get("is_selected"):
                     current = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
                     valid, id_reason = be._has_valid_chat_identity(current)
@@ -1386,6 +1460,8 @@ class ElectronAutoReplyController:
                         job_title="未识别岗位",
                         question_summary=str(item.get("preview") or item.get("snippet") or "")[:160],
                         reason="会话缺少岗位标题，禁止串岗自动回复",
+                        name_source=item,
+                        name_owner=name_owner,
                     )
                     self._log("warning", msg)
                     outcomes.append({"ok": False, "action": "manual", "reason": "missing_job_title", "candidate_alias": alias, "message": msg})
@@ -1405,6 +1481,8 @@ class ElectronAutoReplyController:
                         job_title=row_job,
                         question_summary=str(item.get("preview") or item.get("snippet") or "")[:160],
                         reason=f"岗位「{row_job}」未绑定云端映射，禁止串岗自动回复",
+                        name_source=item,
+                        name_owner=name_owner,
                     )
                     self._log("warning", msg)
                     outcomes.append({"ok": False, "action": "manual", "reason": "job_not_mapped", "candidate_alias": alias, "job_title": row_job, "message": msg})
@@ -1501,6 +1579,7 @@ class ElectronAutoReplyController:
 
                 dlg_conv_id = str(dialog.get("conversation_id") or row_conv_id).strip()
                 self._capture_chat_archive(archive_scope, dialog, cancel_check_fn=cancel_check_fn)
+                self._observe_chat_name(name_owner, dialog)
                 if not dlg_job or dlg_job in be._PLACEHOLDER_CHAT_JOB_TITLES:
                     self._clear_pending_retry_conversation(row_conv_id)
                     self._clear_pending_retry_conversation(dlg_conv_id)
@@ -1512,6 +1591,8 @@ class ElectronAutoReplyController:
                         job_title=row_job,
                         question_summary="",
                         reason="右侧对话窗口缺少明确职位标识，已转人工处理",
+                        name_source=dialog,
+                        name_owner=name_owner,
                     )
                     outcomes.append({"ok": False, "action": "manual", "reason": "missing_job_identity", "candidate_alias": alias})
                     continue
@@ -1533,6 +1614,8 @@ class ElectronAutoReplyController:
                             job_title=dlg_job,
                             question_summary="",
                             reason=msg,
+                            name_source=dialog,
+                            name_owner=name_owner,
                         )
                         self._log("warning", msg)
                         outcomes.append({"ok": False, "action": "manual", "reason": "job_not_mapped", "candidate_alias": alias, "job_title": dlg_job, "message": msg})
@@ -1551,6 +1634,7 @@ class ElectronAutoReplyController:
                     cancel_check_fn=cancel_check_fn,
                     trace_id=trace_id,
                     archive_scope=archive_scope,
+                    name_owner=name_owner,
                     run_id=run_id,
                 )
                 outcomes.append(res)
@@ -1570,6 +1654,8 @@ class ElectronAutoReplyController:
                         job_title=dlg_job,
                         question_summary=str(res.get("question_summary") or ""),
                         reason=str(res.get("reason") or "reply_incomplete"),
+                        name_source=dialog,
+                        name_owner=name_owner,
                     )
 
                 if res.get("action") == "frozen" or str(res.get("reason") or "").startswith("anomaly:"):
@@ -1634,6 +1720,7 @@ class ElectronAutoReplyController:
                 }
 
             archive_scope = "" if preview_only else self._chat_archive_scope()
+            name_owner = self._candidate_name_scope()
             trace_id = uuid.uuid4().hex[:8]
             dialog = self.boss.read_current_chat_dialog(known_job_titles=self._known_boss_job_titles())
             valid_id, id_reason = be._has_valid_chat_identity(dialog)
@@ -1670,6 +1757,7 @@ class ElectronAutoReplyController:
                 return {
                     "ok": False, "action": "manual", "reason": reason, "message": msg,
                     "cleared_anomalies": clear_res["cleared_codes"],
+                    "candidate_name": self._dialog_display_name(name_owner, dialog) if valid_id else "",
                 }
             res = self._execute_dialog_reply(
                 dialog,
@@ -1679,8 +1767,10 @@ class ElectronAutoReplyController:
                 allow_active_mapping_fallback=False,
                 trace_id=trace_id,
                 archive_scope=archive_scope,
+                name_owner=name_owner,
             )
             res["cleared_anomalies"] = clear_res["cleared_codes"]
+            res["candidate_name"] = self._dialog_display_name(name_owner, dialog)
             return res
 
     # ------------------------------------------------------------------ Standalone Background Hosting

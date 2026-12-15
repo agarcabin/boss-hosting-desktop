@@ -51,6 +51,7 @@ if _ENGINE_ROOT not in sys.path:
     sys.path.insert(0, _ENGINE_ROOT)
 
 from adapters import boss_electron as be  # noqa: E402
+from candidate_names import full_name
 import anomaly_monitor as anomaly_mod  # noqa: E402
 import config_provider as cfg_mod  # noqa: E402
 import coworker_progress  # noqa: E402
@@ -255,7 +256,7 @@ class LoopConfig:
     current_quota_account: Callable[[], str] | None = None
     quota_jobs: tuple[tuple[str, Path | None, dict[str, Any]], ...] = ()
     load_quota_profile: Callable[[dict[str, Any]], Path] | None = None
-    on_verified_candidate_name: Callable[[str, str, str | None], None] | None = None
+    on_candidate_display_name: Callable[[str, str, str, str], None] | None = None
     auto_reply_enabled: bool = False
     reply_check_every_n: int = 3
     reply_backstop_seconds: float = 40.0
@@ -791,7 +792,7 @@ class ElectronGreetingLoop:
         self._quota_seen: dict[str, set[str]] = {}
         self._quota_rotate = False
         self._quota_profiles: dict[str, Path] = {}
-        self._verified_outcome_identity: tuple[str, str, str, str] | None = None
+        self._verified_outcome_identity: tuple[str, str, str, str, str] | None = None
         self._quota_day = ""
         self._run_id: str = str(config.run_id or "")
         self._emitted_alert_codes: set[str] = set()
@@ -1120,14 +1121,21 @@ class ElectronGreetingLoop:
         reason_clean = llm_client.redact_pii(str(reason or ""))[:240]
         reason_zh = format_decision_reason_zh(reason_clean, status)
         alias = _extract_candidate_alias(card, candidate_id, overlay=overlay)
-        identity = self._verified_outcome_identity
-        display_name = None
-        if identity and overlay is not None and identity[:2] == (candidate_id, overlay.identity_signature()):
-            if identity[2] == self._read_display_name_account():
-                display_name = identity[3]
-        if self.config.on_verified_candidate_name:
-            scope = json.dumps(identity[1:3], ensure_ascii=False) if display_name else ""
-            self.config.on_verified_candidate_name(candidate_id, scope, display_name)
+        if display := self.config.on_candidate_display_name:
+            account = self._read_display_name_account()
+            if overlay is not None and self._verified_outcome_identity:
+                observed_id, signature, observed_account, name, geek_id = self._verified_outcome_identity
+                if (observed_id, signature, observed_account) == (candidate_id, overlay.identity_signature(), account):
+                    display(candidate_id, name, account, geek_id)
+            if card is not None and overlay is None:
+                # The card itself is source evidence for this outcome. Only use
+                # its leading label and never a name-like fragment from its body.
+                leading = next((line for line in card.texts if line.strip() and not be._is_volatile_overlay_text(line)), "")
+                label = _CARD_LEADING_NAME_SPLIT_RE.split(leading, maxsplit=1)[0].strip()
+                name = full_name(card.source_candidate_name)
+                if not name and re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", label):
+                    name = full_name(label)
+                display(candidate_id, name, account, card.native_geek_id)
         disp_side, disp_zh = self._current_display_info()
         score_val = (
             int(score_detail["score"])
@@ -1984,7 +1992,7 @@ class ElectronGreetingLoop:
             )
 
     def _read_display_name_account(self) -> str:
-        if not self.config.on_verified_candidate_name:
+        if not self.config.on_candidate_display_name:
             return ""
         read_account = getattr(self.boss, "read_bound_native_account_id", None)
         if callable(read_account):
@@ -2230,16 +2238,16 @@ class ElectronGreetingLoop:
         summary.electronic_opened += 1
         attempt_id = attempt_id or uuid.uuid4().hex
         self._verified_outcome_identity = None
-        name, source_masked = be._chat_source_name_metadata(overlay.candidate_name)
-        full_name = name if name and source_masked is False and not any(char in name for char in "•…") else None
-        name_account = self._read_display_name_account() if full_name else ""
+        name = full_name(be._chat_source_name_metadata(overlay.candidate_name)[0])
+        name_account = self._read_display_name_account()
         refreshed = self._refresh_resume_identity(overlay) if card is None or _card_matches_resume(card, overlay) else None
         if refreshed is None:
             return self._review_unconfirmed_resume(
                 candidate_id, card, summary, opened_at, attempt_id, "resume_identity_unconfirmed",
             )
-        if full_name and name_account and name_account == self._read_display_name_account():
-            self._verified_outcome_identity = (candidate_id, overlay.identity_signature(), name_account, full_name)
+        if name_account == self._read_display_name_account():
+            geek_id = overlay.native_geek_id if overlay.native_geek_id == refreshed.native_geek_id else ""
+            self._verified_outcome_identity = (candidate_id, overlay.identity_signature(), name_account, name, geek_id)
         self._last_processed_overlay = overlay
         ov_sig = overlay.identity_signature() if hasattr(overlay, "identity_signature") else ""
         if ov_sig:
