@@ -25,7 +25,8 @@ boss-hosting-desktop/
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
 │       │   ├── components/
 │       │   │   ├── PlatformAuthGate.tsx    # 极简独立居中登录窗（标题「招呼托管平台桌面端」、外部网页注册链接、折叠高级设置）
-│       │   │   ├── HostingTab.tsx          # 一键自检、BOSS 在招岗位映射、同步自动回复联动、「强制从当前开始打招呼」、7 维托管看板与日志复制/导出
+│       │   │   ├── HostingTab.tsx          # 一键自检、BOSS 在招岗位映射、同步自动回复联动、「强制从当前开始打招呼」、按岗位每日招呼额度、7 维托管看板与日志复制/导出
+│       │   │   ├── GreetingQuotaField.tsx  # 当前岗位今日剩余/已完成/每日总目标（0–500）读写，以及未知招呼回执的人工核对入口
 │       │   │   ├── GreetingTab.tsx         # 「招呼」主标签（招呼设置：云端词库/离线模式；招呼记录：本次/今日与全部历史切换、复制摘要与可读天数原因）
 │       │   │   ├── BrandCloudIcon.tsx      # 统一绿底白云彩品牌矢量徽标组件（与图标套件、托盘与 favicon 一致）
 │       │   │   ├── HudBarApp.tsx           # 主屏顶部悬浮看板条（置顶无边框胶囊，实时统计、异常红警、一键暂停/切回主屏）
@@ -59,6 +60,7 @@ boss-hosting-desktop/
 │       │   ├── log_tools.test.ts           # 日志脱敏复制/导出格式化、明细摘要与全端图标统一单测
 │       │   ├── beta5_force_and_reply.test.ts # 双「强制从当前开始」入口、自动回复控制中心与 RPC 超时契约单测
 │       │   ├── beta6_codex_15_findings.test.ts # 0.0.1-beta.6 告警清除防误抹、强制起步岗位对齐与退出超时前端单测
+│       │   ├── greeting_quota_contract.test.ts # 按岗位每日额度字段挂载、IPC 契约与浏览器只读预览单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
 │           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.1-beta.15）
@@ -92,6 +94,7 @@ boss-hosting-desktop/
 │   ├── config_provider.py              # 非敏感配置（含 check_beta_updates）与 DPAPI 凭据隔离
 │   ├── secrets_dpapi.py                # Windows DPAPI 加密存储与掩码工具
 │   ├── state_paths.py                  # %LOCALAPPDATA%\BossHostingDesktop 隔离状态路径
+│   ├── greeting_quotas.py              # 按账号与岗位保存目标及本地自然日招呼回执
 │   ├── ledger.py                       # SQLite 运行台账与统计
 │   └── combined_reply/                 # 自动回复、静默队列与 RAG 问答子模块
 ├── scripts/
@@ -129,6 +132,7 @@ boss-hosting-desktop/
 - **离线持久化重试队列**：离线或未登录时将已脱敏报告写入 `%LOCALAPPDATA%\BossHostingDesktop\error_reports_queue.json`，登录后、一键自检时或手动点击「补传离线报告」自动补传。
 
 ### 4. 已验证核心业务能力（前期迭代与实机修补）
+- **每岗每日招呼额度（D05/D18，本地实现）**。托管页为当前所选岗展示剩余、已完成和每日总目标，经 `run.greeting_quota` / `run.set_greeting_quota` / `run.resolve_greeting_receipt` 读写。修改总目标保留当天已完成量，设为 0 跳过该岗主动招呼。桌面端启动（`daily_quota: true`）使用已保存的目标与成功回执，按本机自然日计算；旧 API 显式传入 `target_count` 的单次目标语义保持不变。多岗轮转共用现有 BOSS 频控与异常冻结。
 - **独立居中登录窗 + 任务栏可见 + 动态贴合高度**：顶部标题精确为「招呼托管平台桌面端」，极简默认视图仅展示账号/密码、同行左侧「注册账号」外部浏览器跳转（`<platformBaseUrl>/?tab=register`）+ 右侧默认勾选「记住密码」、「立即登录」与默认收起的「高级设置」（展开收纳服务器地址、自动登录、登录时打开 BOSS、DPAPI 加密说明与本机离线模式）；通过 `ResizeObserver` + `resize_standalone_auth_window` 紧密自适应高度无滚动条，且经 `set_skip_taskbar(false)` + `WS_EX_APPWINDOW` 常驻 Windows 任务栏；
 - **175% 高 DPI 纯物理像素伴生外挂与联合伪全屏**：
   - 全链路使用 Win32 物理像素 + `DWMWA_EXTENDED_FRAME_BOUNDS` 隐形阴影边框补偿（`FrameInsets`），做到 0px 缝隙、0px 遮挡；
@@ -160,7 +164,15 @@ boss-hosting-desktop/
 
 ---
 
+7. **D05/D18 后续联调**。D16 继续负责识别可归因的 BOSS 频控和总额提示，额度层没有可用的 BOSS 总剩余数字接口。D19/21 接入时保留发送前岗位和额度复核、持久预留及未知回执冻结。D20 继续以观测统计为准，额度取自招呼回执。人工核销会更新额度账本，D20 如需纳入该事件须接入对应数据源。当前计划取启动时已配置的可用岗位及映射，新增轮转岗位或改绑词库后需重新启动。线上同名发布仅支持推荐页能安全辨认的绑定。
+
 ## 四、变更记录（倒序）
+
+### D05/D18 本地开发（基于 v0.0.1-beta.15）
+
+- 每岗总目标经显式保存，支持 0 至 500 的整数并在次日复用。旧全局或单次运行目标不会自动分给各岗，首次设置前额度为 0。在线按平台账号及 BOSS 发布 ID 保存，旧映射回退到账号标签、云端岗位 ID 和发布标题，且需唯一对应。离线使用本机账户和本地岗位 ID。
+- 发起前先写入尝试，确认发送时按发起时的本地日期只记一次。明确未发不扣额。中断或未知回执在该账号内跨岗、跨重启暂停主动招呼，核对对应会话并确认结果后才可继续。全部额度为零时，启用联动回复的任务转由独立回复执行。
+
 
 ### v0.0.1-beta.15 (release candidate)
 

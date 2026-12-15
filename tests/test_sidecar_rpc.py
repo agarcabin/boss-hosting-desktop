@@ -145,6 +145,39 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         self.addCleanup(cli_conn.close)
         return cli_conn, t
 
+    def test_daily_quota_rpc_preserves_target_and_zero_does_not_stop_reply(self):
+        self.server.platform_client.set_offline_mode(True)
+        job_id = self.provider.list_jobs()["jobs"][0]["project_id"]
+        calls = []
+        reply = self.server.auto_reply_controller
+        reply.is_standalone_active_or_stopping = lambda: bool(calls)
+        reply.start_standalone = lambda: calls.append("start")
+        reply.stop_standalone = lambda **_kwargs: calls.append("stop")
+        cli, _ = self._connect_pair()
+        _rpc_call(cli, "auth.hello", {"token": self.token}, req_id=1)
+        scope = {"job_id": job_id}
+        params = {**scope, "target_count": 150, "daily_quota": True, "auto_reply_enabled": True}
+
+        first, _ = _rpc_call(cli, "run.start", params, req_id=40)
+        self.assertEqual(first["result"]["phase"], "idle")
+        self.assertEqual(first["result"]["target_count"], 0)
+        self.assertEqual(calls, ["start"])
+        response, _ = _rpc_call(cli, "run.set_greeting_quota", {**scope, "target": 35}, req_id=41)
+        self.assertEqual(response["result"]["target"], 35)
+        invalid, _ = _rpc_call(cli, "run.set_greeting_quota", {**scope, "target": 2.5}, req_id=42)
+        self.assertIn("error", invalid)
+        for index in range(10):
+            attempt, _ = self.server.greeting_quotas.reserve("local", job_id, f"fixture-{index}")
+            self.server.greeting_quotas.resolve("local", attempt, "sent")
+        snapshot, _ = _rpc_call(cli, "run.greeting_quota", scope, req_id=43)
+        self.assertEqual(snapshot["result"]["remaining"], 25)
+        self.assertEqual(snapshot["result"]["completed"], 10)
+        self.assertEqual(snapshot["result"]["target"], 35)
+        _rpc_call(cli, "run.set_greeting_quota", {**scope, "target": 0}, req_id=44)
+        second, _ = _rpc_call(cli, "run.start", params, req_id=45)
+        self.assertEqual(second["result"]["target_count"], 0)
+        self.assertEqual(calls, ["start"])
+
     def test_pipe_name_sddl_and_stdin_token_helpers(self):
         pipe = protocol.build_pipe_name(pid=4321, nonce="abc123def456")
         self.assertEqual(pipe, r"\\.\pipe\BossHostingDesktop_4321_abc123def456")
