@@ -9527,8 +9527,76 @@ def _match_group_chat_composer(
 _CHAT_TITLE_NAME_CLASSES = {"name-box", "geek-name", "name-text"}
 _CHAT_TITLE_JOB_CLASSES = {"position-name", "source-job"}
 _CHAT_NON_TITLE_CLASS_RE = re.compile(
-    r"(?:^|[-_])(?:message|transcript|quote|quoted|blockquote|reference)(?:$|[-_])",
+    r"(?:^|[-_])(?:message|transcript|quote|quoted|blockquote|reference|sidebar|side[-_]panel)(?:$|[-_])",
 )
+
+
+def _unrelated_chat_title_subtree(classes: set[str]) -> bool:
+    return bool(classes & {"item-friend", "item-myself", "item-system"}) or any(
+        _CHAT_NON_TITLE_CLASS_RE.search(cls) for cls in classes
+    )
+
+
+def _read_chat_name_field(
+    root: Any, area: dict[str, int], label: str, walker: Any,
+) -> tuple[str, dict[int, Any]] | None:
+    """Attribute evidence inside one visible name field, regardless of wrapper roles."""
+    owned = {id(root): root}
+    # Keep paths so a control with a separate action is evidence only when it
+    # actually wraps the displayed name. Its role never hides its descendants.
+    texts = []
+    named_leaves = []
+    right, bottom = area["x"] + area["width"], area["y"] + area["height"]
+    # UIA sibling order is significant for names rendered as separate spans.
+    pending = [(child, (), False) for child in reversed(iter_raw_children(root, walker))]
+    for _ in range(1800):
+        if not pending:
+            break
+        node, ancestors, in_action = pending.pop()
+        if _element_is_offscreen(node) or _unrelated_chat_title_subtree(set(_element_class_name(node).split())):
+            continue
+        box = _element_bounds(node)
+        positioned = box["width"] > 0 and box["height"] > 0
+        if positioned and (box["x"] >= right or box["x"] + box["width"] <= area["x"]
+                           or box["y"] >= bottom or box["y"] + box["height"] <= area["y"]):
+            continue
+        ct = _element_control_type(node)
+        text = " ".join(_element_name(node).split())
+        is_action = ct in (CT_BUTTON, CT_HYPERLINK)
+        in_action = in_action or is_action
+        path = (*ancestors, (node, text if is_action else ""))
+        children = iter_raw_children(node, walker)
+        if positioned:
+            if ct == CT_TEXT and text:
+                texts.append((path, text, in_action))
+            elif not children and text and (not label or text == label):
+                named_leaves.append((path, text, in_action))
+            elif not in_action and not text:
+                owned[id(node)] = node
+        pending.extend((child, path, in_action) for child in reversed(children))
+    if pending:
+        return None
+
+    # A name may be split into several text runs. Drop accessory action labels
+    # only when the remaining visible runs account for the field's whole name.
+    if not texts:
+        texts = named_leaves
+    name = "".join(text for _, text, _ in texts) or label
+    if label:
+        name_runs = [run for run in texts if not run[2] or run[1] in label]
+        fragments = [text for _, text, _ in name_runs]
+        if fragments and ("".join(fragments) == label or all(text == label for text in fragments)):
+            texts = name_runs
+            name = label
+    evidence_paths = [path for path, _, _ in texts]
+    evidence_paths.extend(path for path, text, _ in named_leaves if text == name)
+    for path in evidence_paths:
+        for node, action_label in path:
+            # A separately labelled action can contain a genuine name Text;
+            # that Text proves its own identity, not the action's target.
+            if not action_label or action_label in name:
+                owned[id(node)] = node
+    return name, owned
 
 
 def _visible_chat_title_paths(document: Any, bounds: dict[str, int], *, walker: Any):
@@ -9550,10 +9618,8 @@ def _visible_chat_title_paths(document: Any, bounds: dict[str, int], *, walker: 
         ct = _element_control_type(node)
         classes = set(_element_class_name(node).split())
         is_title = bool(classes & (_CHAT_TITLE_NAME_CLASSES | _CHAT_TITLE_JOB_CLASSES | {"chat-header"}))
-        if (ct in (CT_DOCUMENT, CT_LIST, CT_LIST_ITEM, CT_EDIT, CT_BUTTON)
-                or (ct == CT_HYPERLINK and not is_title)
-                or classes & {"item-friend", "item-myself", "item-system"}
-                or any(_CHAT_NON_TITLE_CLASS_RE.search(cls) for cls in classes)):
+        if (_unrelated_chat_title_subtree(classes)
+                or (not is_title and ct in (CT_DOCUMENT, CT_LIST, CT_LIST_ITEM, CT_EDIT, CT_BUTTON, CT_HYPERLINK))):
             continue
         box = _element_bounds(node)
         x, y = box["x"], box["y"]
@@ -9564,33 +9630,32 @@ def _visible_chat_title_paths(document: Any, bounds: dict[str, int], *, walker: 
                 continue
             if left <= x < right and top <= y <= bottom:
                 yield path, box, ct, classes, " ".join(_element_name(node).split())
+                if classes & _CHAT_TITLE_NAME_CLASSES:
+                    # The name reader owns this subtree, including clickable wrappers.
+                    continue
         queue.extend((*path, child) for child in iter_raw_children(node, walker))
 
 
 def _read_chat_panel_header(
     document: Any, bounds: dict[str, int], *, walker: Any,
-) -> tuple[str, str, str, set[str]]:
+) -> tuple[str, str, str, set[str]] | None:
     visible = list(_visible_chat_title_paths(document, bounds, walker=walker))
     text_nodes = [(path, box, label) for path, box, ct, _, label in visible if ct == CT_TEXT and label]
 
-    def title_text(path, label, separator):
-        return separator.join(
-            text for child, _, text in text_nodes
-            if len(child) > len(path) and child[len(path) - 1] is path[-1]
-        ) or label
-
     name = job = ""
     name_path = ()
+    job_path = ()
+    job_runs = []
+    owned = {}
     source = "none"
     for path, _, ct, classes, label in visible:
-        if not name and classes & _CHAT_TITLE_NAME_CLASSES:
-            name = title_text(path, label, "")
-            if name:
-                name_path = path
         if not job and classes & _CHAT_TITLE_JOB_CLASSES:
-            job = title_text(path, label, " ")
+            job_runs = [(child, text) for child, _, text in text_nodes
+                        if len(child) > len(path) and child[len(path) - 1] is path[-1]]
+            job = " ".join(text for _, text in job_runs) or label
             if job:
                 source = "header_class"
+                job_path = path
         if not job and ct == CT_TEXT and (position := _CHAT_POSITION_CARD_RE.fullmatch(label)):
             job = position.group(1).strip()
             if job:
@@ -9601,12 +9666,21 @@ def _read_chat_panel_header(
         if label not in _CHAT_HEADER_CHROME and label not in _CHAT_FILTER_TABS
         and label not in _CHAT_DELIVERY_META and not _CHAT_PURE_CLOCK_RE.fullmatch(label)
     ]
-    if not name:
-        for path, _, label in sorted(top_texts, key=lambda item: (item[1]["y"], item[1]["x"])):
-            if (len(label) <= 16 and not _looks_like_chat_message_snippet(label)
-                    and not any(k in label for k in ("沟通职位", "经验", "本科", "大专", "K", "k"))):
-                name, name_path = label, path
-                break
+    fields = [(path, box, label) for path, box, _, classes, label in visible if classes & _CHAT_TITLE_NAME_CLASSES]
+    fields.extend(
+        (path, box, label) for path, box, label in sorted(top_texts, key=lambda item: (item[1]["y"], item[1]["x"]))
+        if len(label) <= 16 and not _looks_like_chat_message_snippet(label)
+        and not any(k in label for k in ("沟通职位", "经验", "本科", "大专", "K", "k"))
+    )
+    for path, box, label in fields:
+        field = _read_chat_name_field(path[-1], box, label, walker)
+        if field is None:
+            return None
+        name, owned = field
+        if name:
+            name_path = path
+            break
+        owned = {}
     if not job:
         for _, box, label in top_texts:
             if label.rstrip("：:") != "沟通职位":
@@ -9621,18 +9695,24 @@ def _read_chat_panel_header(
                 source = "header_label"
                 break
 
-    # A header owns title fields only if it contains the selected name.
+    # Ancestors can identify the selected field. Siblings elsewhere in the
+    # header (menus, separate panels) cannot vouch for the open conversation.
     title_bottom = bounds["y"] + bounds["height"] * 0.18
-    scope = next((
-        path for path, box, ct, classes, _ in visible
-        if len(path) < len(name_path) and name_path[len(path) - 1] is path[-1]
-        and ("chat-header" in classes or (ct == CT_GROUP and box["y"] + box["height"] <= title_bottom))
-    ), name_path)
-    owned = {
-        id(node): node for path, _, _, _, _ in visible
-        if scope and len(path) >= len(scope) and path[len(scope) - 1] is scope[-1]
-        for node in path[len(scope) - 1:]
-    }
+    scope = name_path
+    for path, box, ct, classes, _ in visible:
+        if len(path) >= len(name_path) or name_path[len(path) - 1] is not path[-1]:
+            continue
+        if "chat-header" in classes:
+            scope = path
+            break
+        if scope is name_path and ct == CT_GROUP and box["y"] + box["height"] <= title_bottom:
+            scope = path
+    if scope:
+        owned.update((id(node), node) for node in name_path[len(scope) - 1:])
+        if len(job_path) >= len(scope) and job_path[len(scope) - 1] is scope[-1]:
+            owned[id(job_path[-1])] = job_path[-1]
+            for child, _ in job_runs:
+                owned.update((id(node), node) for node in child[len(job_path):])
     ids = set()
     for node in owned.values():
         value = _element_value(node) if _element_control_type(node) == CT_HYPERLINK else ""
@@ -9671,9 +9751,10 @@ def extract_current_chat_dialog(
 
     editor_el: Any = None
     send_btn: Any = None
-    header_name, header_job, title_source, pane_conversation_ids = _read_chat_panel_header(
-        chat_doc_element, doc_b, walker=walker,
-    )
+    header = _read_chat_panel_header(chat_doc_element, doc_b, walker=walker)
+    if header is None:
+        return {"ok": False, "reason": "conversation_identity_unverified"}
+    header_name, header_job, title_source, pane_conversation_ids = header
     gender = ""
     closed = False
     account_ids: set[str] = set()

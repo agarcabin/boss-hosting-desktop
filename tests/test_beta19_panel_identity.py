@@ -87,6 +87,15 @@ class ChatFixture:
             be.CT_GROUP, class_name="name-box", bounds=bounds, children=[child],
         )
 
+    def wrap_name_text(self, roles):
+        self.nest_pane_identity(1)
+        name_box = self.header._children[0]
+        name_box.CurrentName = self.pane_identity_node.CurrentName
+        child = self.pane_identity_node
+        for role in reversed(roles):
+            child = Node(role, name=name_box.CurrentName, bounds=be._element_bounds(name_box), children=[child])
+        name_box._children[:] = [child]
+
     def write(self, editor, text):
         self.writes.append(text)
         self.draft = text
@@ -145,6 +154,170 @@ class PanelIdentityTests(unittest.TestCase):
             return result, [(entry["conversation_key"], entry["content"]) for entry in messages], [
                 entry["conversation_key"] for entry in metadata
             ], name, key
+
+    def test_wrapped_name_conflict_and_controls_through_force_reply(self):
+        for roles in ((be.CT_BUTTON,), (be.CT_PANE,), (59999,), (be.CT_BUTTON, 59999, be.CT_PANE)):
+            for case in ("same", "no_pane_id", "before_generation", "during_generation"):
+                with self.subTest(roles=roles, case=case):
+                    fixture = ChatFixture(pane_id="" if case == "no_pane_id" else "thread-original")
+                    fixture.wrap_name_text(roles)
+                    if case == "before_generation":
+                        fixture.replace_pane()
+
+                    def generate(request):
+                        self.assertEqual(request["snapshot"]["messages"][0]["text"], "Fixture A question?")
+                        if case == "during_generation":
+                            fixture.replace_pane()
+                        return {"action": "reply", "text": "Fixture reply", "segments": ["Fixture reply"]}
+
+                    result, messages, metadata, name, key = self.force_reply(fixture, generate)
+                    conflict = case in ("before_generation", "during_generation")
+                    self.assertEqual(fixture.writes, [] if conflict else ["Fixture reply"])
+                    self.assertEqual(fixture.submits, [] if conflict else ["Fixture reply"])
+                    self.assertEqual(result["action"], "manual" if conflict else "replied")
+                    expected_messages = [] if case == "before_generation" else [(key, "Fixture A question?")]
+                    if not conflict:
+                        expected_messages.append((key, "Fixture reply"))
+                    self.assertEqual(messages, expected_messages)
+                    self.assertEqual(metadata, [] if case == "before_generation" else [key])
+                    self.assertEqual(name or "", "" if case == "before_generation" else "合成甲")
+
+    def test_only_visible_name_evidence_and_header_ancestors_contribute_ids(self):
+        fixture = ChatFixture(row_id="")
+        fixture.wrap_name_text((be.CT_BUTTON, 59999, be.CT_PANE))
+        name_box = fixture.header._children[0]
+        area = be._element_bounds(name_box)
+        unrelated = "conversationId=thread-unrelated"
+
+        def action():
+            return Node(be.CT_BUTTON, name="更多", automation_id=unrelated, bounds=area, children=[
+                Node(be.CT_TEXT, name="更多", automation_id=unrelated, bounds=area),
+            ])
+
+        name_box._children.extend([
+            action(),
+            Node(be.CT_GROUP, class_name="quoted-message", bounds=area,
+                 children=[Node(be.CT_TEXT, name="合成甲", automation_id=unrelated, bounds=area)]),
+            Node(be.CT_GROUP, bounds=area, is_offscreen=True,
+                 children=[Node(be.CT_TEXT, name="合成甲", automation_id=unrelated, bounds=area)]),
+            Node(be.CT_TEXT, automation_id=unrelated, bounds=dict(x=810, y=40, width=100, height=20)),
+        ])
+        fixture.header._children.extend([action(), Node(59999, automation_id=unrelated, bounds=area)])
+        fixture.other_panels.append(Node(be.CT_GROUP, class_name="sidebar", automation_id=unrelated, bounds=area))
+        dialog = fixture.read()
+        self.assertEqual(dialog["candidate_name"], "合成甲")
+        self.assertFalse(dialog["native_identity_conflict"])
+        self.assertEqual(dialog["pane_native_conversation_id"], be._chat_native_conversation_id("thread-original"))
+        fixture.header.CurrentAutomationId = "chatId=thread-second"
+        self.assertTrue(fixture.read()["native_identity_conflict"])
+
+    def test_action_and_its_visible_name_descendant_supply_evidence_independently(self):
+        fixture = ChatFixture()
+        fixture.wrap_name_text((be.CT_BUTTON, 59999))
+        button = fixture.header._children[0]._children[0]
+        button.CurrentName = "打开资料"
+        button.CurrentAutomationId = "conversationId=thread-tool"
+        self.assertFalse(fixture.read()["native_identity_conflict"])
+        fixture.replace_pane()
+        self.assertTrue(fixture.read()["native_identity_conflict"])
+
+        # A visible control which directly presents the field name may be the
+        # only place where UIA exposes the name and its explicit ID.
+        button._children.clear()
+        button.CurrentName = fixture.header._children[0].CurrentName
+        self.assertTrue(fixture.read()["native_identity_conflict"])
+
+    def test_name_evidence_can_belong_to_any_wrapper_presenting_the_visible_name(self):
+        for role in (be.CT_BUTTON, be.CT_PANE, be.CT_GROUP, be.CT_HYPERLINK, 59999):
+            for label in ("", "合成甲"):
+                with self.subTest(role=role, label=label):
+                    fixture = ChatFixture(pane_id="")
+                    fixture.wrap_name_text((59999, role, be.CT_BUTTON))
+                    name_box = fixture.header._children[0]
+                    name_box.CurrentName = label
+                    middle = name_box._children[0]._children[0]
+                    middle.CurrentAutomationId = "conversationId=thread-original;chatId=thread-other"
+                    self.assertTrue(fixture.read()["native_identity_conflict"])
+
+    def test_repeated_name_labels_deduplicate_the_name_and_keep_both_id_sources(self):
+        fixture = ChatFixture()
+        fixture.wrap_name_text((be.CT_BUTTON,))
+        name_box = fixture.header._children[0]
+        area = be._element_bounds(name_box)
+        duplicate = Node(be.CT_TEXT, name="合成甲", bounds=area, automation_id="conversationId=thread-original")
+        name_box._children.append(duplicate)
+        dialog = fixture.read()
+        self.assertTrue(dialog["ok"])
+        self.assertEqual(dialog["candidate_name"], "合成甲")
+        self.assertFalse(dialog["native_identity_conflict"])
+        duplicate.CurrentAutomationId = "conversationId=thread-other"
+        self.assertTrue(fixture.read()["native_identity_conflict"])
+        duplicate.CurrentControlType = be.CT_BUTTON
+        self.assertTrue(fixture.read()["native_identity_conflict"])
+
+    def test_enclosing_layout_group_cannot_override_a_marked_chat_header(self):
+        fixture = ChatFixture()
+        fixture.header = Node(be.CT_GROUP, bounds=be._element_bounds(fixture.header),
+                              automation_id="conversationId=other-widget", children=[fixture.header])
+        self.assertFalse(fixture.read()["native_identity_conflict"])
+
+    def test_wrapped_name_without_either_native_conversation_id(self):
+        fixture = ChatFixture(row_id="", pane_id="")
+        fixture.wrap_name_text((be.CT_PANE, 59999, be.CT_BUTTON))
+        dialog = fixture.read()
+        self.assertEqual((dialog["native_conversation_id"], dialog["pane_native_conversation_id"]), ("", ""))
+        result, messages, metadata, name, _ = self.force_reply(
+            fixture, lambda _: {"action": "reply", "text": "Fixture reply", "segments": ["Fixture reply"]},
+        )
+        self.assertEqual(result["action"], "replied")
+        self.assertEqual(fixture.writes, ["Fixture reply"])
+        self.assertEqual(fixture.submits, ["Fixture reply"])
+        self.assertEqual(messages, [])
+        self.assertEqual(metadata, [])
+        self.assertFalse(name)
+
+    def test_geometrically_selected_visible_name_uses_the_same_subtree(self):
+        fixture = ChatFixture()
+        fixture.wrap_name_text((be.CT_BUTTON, 59999, be.CT_PANE))
+        name_box = fixture.header._children[0]
+        name_box.CurrentControlType = be.CT_TEXT
+        name_box.CurrentClassName = ""
+        fixture.header.CurrentClassName = ""
+        self.assertEqual(fixture.read()["pane_native_conversation_id"], be._chat_native_conversation_id("thread-original"))
+        fixture.replace_pane()
+        self.assertTrue(fixture.read()["native_identity_conflict"])
+
+    def test_split_name_keeps_display_order_across_unequal_wrapper_depths(self):
+        fixture = ChatFixture()
+        fixture.wrap_name_text((be.CT_BUTTON, 59999, be.CT_PANE))
+        name_box = fixture.header._children[0]
+        fixture.pane_identity_node.CurrentName = "合成"
+        name_box._children.append(Node(be.CT_TEXT, name="甲", bounds=be._element_bounds(name_box)))
+        dialog = fixture.read()
+        self.assertTrue(dialog["ok"])
+        self.assertEqual(dialog["candidate_name"], "合成甲")
+        self.assertFalse(dialog["native_identity_conflict"])
+
+    def test_incomplete_name_field_scan_cannot_use_partial_evidence(self):
+        fixture = ChatFixture()
+        fixture.wrap_name_text((be.CT_PANE,))
+        name_box = fixture.header._children[0]
+        name_box._children.extend(
+            Node(be.CT_GROUP, children=[Node(be.CT_TEXT) for _ in range(40)]) for _ in range(45)
+        )
+        result, messages, metadata, name, _ = self.force_reply(fixture, lambda _: self.fail("unexpected generation"))
+        self.assertFalse(result["ok"])
+        self.assertEqual(fixture.writes, [])
+        self.assertEqual(fixture.submits, [])
+        self.assertEqual((messages, metadata, name or ""), ([], [], ""))
+
+    def test_explicit_job_text_identity_in_same_header_is_preserved(self):
+        fixture = ChatFixture()
+        area = be._element_bounds(fixture.header._children[1])
+        fixture.header._children[1] = Node(be.CT_GROUP, class_name="position-name", bounds=area, children=[
+            Node(be.CT_TEXT, name="合成岗位", bounds=area, automation_id="conversationId=thread-other"),
+        ])
+        self.assertTrue(fixture.read()["native_identity_conflict"])
 
     def test_conflicting_pane_cannot_archive_even_when_generation_would_handoff(self):
         for depth, conflict in ((0, False), (0, True), (1, False), (1, True), (16, True)):
