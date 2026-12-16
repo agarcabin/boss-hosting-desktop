@@ -1,8 +1,10 @@
 pub mod alerts;
 pub mod dock_geometry;
 pub mod dock_manager;
+mod engine_digest;
 pub mod sidecar;
 pub mod single_instance;
+mod startup;
 pub mod tray;
 pub mod updater;
 
@@ -462,6 +464,18 @@ fn enable_per_monitor_dpi_v2() {
 fn enable_per_monitor_dpi_v2() {}
 
 pub fn run() {
+    let verify_only = std::env::args_os().skip(1).any(|arg| arg == "--verify-installed-pair");
+    if let Err(message) = startup::launch(verify_only, run_application) {
+        if verify_only {
+            eprintln!("{message}");
+        } else {
+            startup::show_recovery(message);
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run_application() {
     enable_per_monitor_dpi_v2();
 
     let single_guard = match SingleInstanceGuard::acquire() {
