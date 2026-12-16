@@ -36,6 +36,7 @@ interface BossJobMappingPanelProps {
   catalog: SelectorCatalogResult | null;
   publishedJobs: BossPublishedJob[];
   publishedJobsMeta: Omit<BossPublishedJobsResult, 'jobs'> | null;
+  publishedJobsLoading?: boolean;
   performanceSync: PerformanceSyncStatus | null;
   performanceSyncing?: boolean;
   isHostingRunning?: boolean;
@@ -113,6 +114,7 @@ export function BossJobMappingPanel({
   catalog,
   publishedJobs,
   publishedJobsMeta,
+  publishedJobsLoading = false,
   performanceSync,
   performanceSyncing = false,
   isHostingRunning = false,
@@ -426,11 +428,11 @@ export function BossJobMappingPanel({
           <button
             type="button"
             className="btn btn-secondary btn-xs"
-            disabled={busyTop !== null || performanceSyncing}
+            disabled={busyTop !== null || performanceSyncing || publishedJobsLoading}
             onClick={() => void handleFetchClick()}
             title="从当前已登录的 BOSS 账号拉取全部已发布岗位、实时指标与昨日业绩"
           >
-            <RefreshCw size={11} className={busyTop === 'fetch' ? 'spin' : ''} />
+            <RefreshCw size={11} className={publishedJobsLoading ? 'spin' : ''} />
             拉取岗位
           </button>
           <button
@@ -463,9 +465,11 @@ export function BossJobMappingPanel({
 
       {publishedJobs.length === 0 ? (
         <div className="boss-mapping-empty">
-          <div className="boss-mapping-empty__text">
-            {publishedJobsMeta?.message ||
-              '点击上方「一键自检」或「拉取岗位」自动获取 BOSS 已发布岗位列表。'}
+          <div className="boss-mapping-empty__text" role="status">
+            {publishedJobsLoading
+              ? '正在读取 BOSS 岗位…'
+              : publishedJobsMeta?.message ||
+                '请先通过「一键自检」或「拉取岗位」读取 BOSS 岗位，再确认云端映射以设置今日总目标。'}
           </div>
           <div className="btn-inline">
             {(publishedJobsMeta?.action_hint === 'wake_boss' ||
@@ -484,7 +488,7 @@ export function BossJobMappingPanel({
             <button
               type="button"
               className="btn btn-primary btn-xs"
-              disabled={busyTop !== null}
+              disabled={busyTop !== null || publishedJobsLoading}
               onClick={() => void handleFetchClick()}
             >
               <RefreshCw size={11} className={busyTop === 'fetch' ? 'spin' : ''} />
@@ -628,7 +632,7 @@ export function BossJobMappingPanel({
                   </div>
                 </div>
 
-                {!ambiguous && savedRecord && (
+                {savedRecord ? (
                   <GreetingQuotaField
                     key={JSON.stringify([platformStatus.base_url, platformStatus.user?.id, platformStatus.user?.username, savedRecord.job_id, savedRecord.boss_published_title])}
                     jobId={`cloud:${savedRecord.job_id}`}
@@ -636,6 +640,14 @@ export function BossJobMappingPanel({
                     showReceipt={isCurrentTarget}
                     onNotify={onNotify}
                   />
+                ) : (
+                  <small role="status">
+                    {ambiguous
+                      ? '请先核对同名岗位，确认唯一映射后可设置今日总目标。'
+                      : draft?.saving
+                        ? '正在保存岗位映射，保存后可设置今日总目标。'
+                        : '请确认云端企业和岗位映射，再设置今日总目标。'}
+                  </small>
                 )}
 
                 <div className="boss-map-row__foot">

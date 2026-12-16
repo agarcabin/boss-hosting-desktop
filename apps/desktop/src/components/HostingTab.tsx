@@ -818,6 +818,7 @@ export function HostingTab({
           catalog={selectorCatalog}
           publishedJobs={publishedJobs}
           publishedJobsMeta={publishedJobsMeta}
+          publishedJobsLoading={busyAction === 'check' || busyAction === 'fetch_jobs'}
           performanceSync={performanceSync}
           performanceSyncing={busyAction === 'perf_sync'}
           isHostingRunning={isRunning || isPaused}

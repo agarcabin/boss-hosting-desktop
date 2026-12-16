@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { createElement, type ComponentProps } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createServer } from 'vite';
 
 import { ipc } from '../src/lib/ipc.ts';
+import type { BossJobMappingPanel } from '../src/components/BossJobMappingPanel.tsx';
 
 describe('per-job daily greeting quota contracts', () => {
   it('mounts GreetingQuotaField and starts the desktop run in daily-quota mode', () => {
@@ -46,5 +50,57 @@ describe('per-job daily greeting quota contracts', () => {
       { target: preview.target, completed: preview.completed, remaining: preview.remaining, pending: preview.pending },
       { target: 0, completed: 0, remaining: 0, pending: null },
     );
+  });
+
+  it('shows quota prerequisites and renders inputs for both mapped jobs while hosting', async () => {
+    const vite = await createServer({ server: { middlewareMode: true, ws: false, watch: null } });
+    try {
+      const { BossJobMappingPanel: Panel } = await vite.ssrLoadModule('/src/components/BossJobMappingPanel.tsx');
+      const action = async () => {};
+      const props: ComponentProps<typeof BossJobMappingPanel> = {
+        platformStatus: {
+          authenticated: true, offline_mode: false, base_url: '', base_url_masked: '',
+          token_masked: '', user: null, ai_profile: null, cloud_ai_ready: false,
+          active_mapping: null, pending_queue_size: 0,
+        },
+        catalog: null, publishedJobs: [], publishedJobsMeta: null, performanceSync: null,
+        onFetchPublishedJobs: action, onSyncPerformance: action, onWakeBoss: action,
+        onRefreshCatalog: action, onMappingConfirmed: () => {}, onNotify: () => {},
+      };
+      const render = (patch: Partial<typeof props>) => renderToStaticMarkup(createElement(Panel, { ...props, ...patch }));
+      assert.match(render({}), /读取 BOSS 岗位，再确认云端映射以设置今日总目标/);
+      assert.match(render({ publishedJobsLoading: true }), /正在读取 BOSS 岗位/);
+
+      const publishedJobs: typeof props.publishedJobs = [
+        { key: 'a', title: '测试岗位甲', status: 'active', status_label: '开放中' },
+        { key: 'b', title: '测试岗位乙', title_aliases: ['旧测试岗位乙'], status: 'active', status_label: '开放中' },
+      ];
+      const unmapped = render({ publishedJobs });
+      assert.match(unmapped, /请确认云端企业和岗位映射/);
+      assert.doesNotMatch(unmapped, /inputMode="numeric"/i);
+
+      const active = {
+        id: 1, mapping_date: '2026-01-01', boss_account_label: '测试账号',
+        boss_published_title: publishedJobs[0].title, company_id: 1, job_id: 1,
+        wordbook_id: null, reply_enabled: true,
+      };
+      const platformStatus = {
+        ...props.platformStatus,
+        active_mapping: active,
+        daily_mappings: [{ ...active, id: 2, job_id: 2, boss_published_title: '旧测试岗位乙' }],
+      };
+      const running = render({ publishedJobs, platformStatus, isHostingRunning: true });
+      assert.equal((running.match(/inputMode="numeric"/gi) ?? []).length, 2);
+      assert.equal((running.match(/正在读取今日额度/g) ?? []).length, 2);
+
+      const ambiguous = render({
+        publishedJobs: [publishedJobs[0], { ...publishedJobs[0], key: 'other' }],
+        platformStatus,
+      });
+      assert.match(ambiguous, /请先核对同名岗位/);
+      assert.doesNotMatch(ambiguous, /inputMode="numeric"/i);
+    } finally {
+      await vite.close();
+    }
   });
 });

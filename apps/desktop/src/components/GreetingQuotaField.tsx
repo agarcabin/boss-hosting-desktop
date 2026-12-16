@@ -41,12 +41,10 @@ export function GreetingQuotaField({ jobId, jobTitle, onNotify, showReceipt = tr
     };
   }, [jobId, jobTitle, busy]);
 
+  const canEdit = Boolean(quota && !busy && !unavailable && isTauriRuntime());
   const validTarget = draft !== null && /^\d{1,3}$/.test(draft) && Number(draft) <= 500;
   const saveTarget = async () => {
-    if (!validTarget || busy || unavailable || !quota || !isTauriRuntime()) {
-      onNotify('请输入 0 至 500 的整数', 'error');
-      return;
-    }
+    if (!canEdit || !validTarget) return;
     setBusy(true);
     try {
       setQuota(await ipc.setGreetingQuota(jobId, jobTitle, Number(draft)));
@@ -83,8 +81,8 @@ export function GreetingQuotaField({ jobId, jobTitle, onNotify, showReceipt = tr
         inputMode="numeric"
         className="text-input"
         value={draft ?? (!unavailable && quota ? String(quota.target) : '')}
-        placeholder={unavailable ? '额度暂不可用' : undefined}
-        disabled={busy || unavailable || !quota || !isTauriRuntime()}
+        placeholder={unavailable ? '额度暂不可用' : jobId && !quota ? '正在读取今日额度…' : undefined}
+        disabled={!canEdit}
         onKeyDown={(event) => {
           if (event.key === 'Enter' && validTarget) void saveTarget();
           if (event.key === 'Escape') setDraft(null);
@@ -101,7 +99,7 @@ export function GreetingQuotaField({ jobId, jobTitle, onNotify, showReceipt = tr
         <>
           <small>保存后保留今日已完成数。目标达到或低于已完成人数时，本岗位停止发起新的招呼。</small>
           {!validTarget && <small role="status">请输入 0 至 500 的整数。</small>}
-          <button type="button" className="btn" disabled={busy || !validTarget} onClick={saveTarget}>保存</button>
+          <button type="button" className="btn" disabled={!canEdit || !validTarget} onClick={saveTarget}>保存</button>
           <button type="button" className="btn" disabled={busy} onClick={() => setDraft(null)}>取消</button>
         </>
       )}
