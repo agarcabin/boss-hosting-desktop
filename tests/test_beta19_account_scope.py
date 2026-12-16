@@ -1,7 +1,9 @@
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import json
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,11 +21,39 @@ from secrets_dpapi import InMemoryMockCipher
 def record_server_fixture():
     server = SidecarServer.__new__(SidecarServer)
     server._record_identity_probe = threading.Lock()
+    server._record_identity_probe_state_lock = threading.Lock()
+    server._record_identity_pending = None
     server._record_identity_timeout_seconds = 3.0
     return server
 
 
 class AccountScopeTests(unittest.TestCase):
+    def test_greeting_records_wait_for_healthy_background_identity_read(self):
+        server = record_server_fixture()
+        server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "owner")
+        entered = threading.Event()
+
+        def background_identity():
+            entered.set()
+            time.sleep(0.2)
+            return "background-account"
+
+        with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(max_workers=1) as pool:
+            server.db_path = Path(root) / "ledger.sqlite3"
+            self._ledger_fixture(server)
+            for second_read, expected_total in (("boss-a", 3), ("boss-b", 0)):
+                with self.subTest(second_read=second_read):
+                    entered.clear()
+                    observations = iter((background_identity, lambda: "boss-a", lambda: second_read))
+                    observe = Mock(side_effect=lambda: next(observations)())
+                    server.boss = SimpleNamespace(read_current_native_account_id=observe)
+                    background = pool.submit(server._business_record_access)
+                    self.assertTrue(entered.wait(2))
+                    result = server._rpc_run_greeting_records({"scope": "all"})
+                    self.assertEqual(result["total_history"], expected_total)
+                    self.assertEqual(background.result(timeout=2)[2], chat_archive_keys("owner", "background-account", "")[0])
+                    self.assertEqual(observe.call_count, 3)
+
     def test_slow_native_probe_fails_closed_until_fresh_retry(self):
         server = record_server_fixture()
         server._record_identity_timeout_seconds = 0.05
@@ -32,11 +62,15 @@ class AccountScopeTests(unittest.TestCase):
         observed = Mock(side_effect=lambda: (release.wait(2), "old-account")[1])
         server.boss = SimpleNamespace(read_current_native_account_id=observed)
         try:
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                attempts = [pool.submit(server._rpc_records_account, {}) for _ in range(40)]
+                for attempt in attempts:
+                    with self.assertRaisesRegex(ProtocolError, "records_identity_unavailable"):
+                        attempt.result(timeout=1)
             with self.assertRaisesRegex(ProtocolError, "records_identity_unavailable"):
                 server._rpc_run_greeting_records({})
-            with self.assertRaisesRegex(ProtocolError, "records_identity_unavailable"):
-                server._rpc_records_account({})
             self.assertEqual(observed.call_count, 1)
+            self.assertEqual(sum(thread.name == "records-identity" for thread in threading.enumerate()), 1)
         finally:
             release.set()
             self.assertTrue(server._record_identity_probe.acquire(timeout=2))

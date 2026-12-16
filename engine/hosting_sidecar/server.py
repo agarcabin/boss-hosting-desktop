@@ -140,6 +140,8 @@ class SidecarServer:
 
         self._lock = threading.RLock()
         self._record_identity_probe = threading.Lock()
+        self._record_identity_probe_state_lock = threading.Lock()
+        self._record_identity_pending: tuple[threading.Event, float] | None = None
         self._record_identity_timeout_seconds = 3.0
         self._boss_ui_lock = threading.RLock()
         self._performance_sync_lock = threading.Lock()
@@ -3216,14 +3218,34 @@ class SidecarServer:
             return self._observe_native_record_account()
         return ""
 
-    def _read_record_identity(self) -> str:
+    def _read_record_identity(self, *, wait_for_probe: bool = False) -> str:
         # UIA's discovery deadline cannot interrupt a blocked provider call.
         # Keep at most one probe alive and require a new observation for every check.
         unavailable = protocol.ProtocolError(protocol.INTERNAL_ERROR, "records_identity_unavailable")
-        if not self._record_identity_probe.acquire(blocking=False):
-            raise unavailable
+        deadline = time.monotonic() + self._record_identity_timeout_seconds
         done = threading.Event()
+        while True:
+            with self._record_identity_probe_state_lock:
+                if time.monotonic() >= deadline:
+                    raise unavailable
+                if self._record_identity_probe.acquire(blocking=False):
+                    self._record_identity_pending = (done, deadline)
+                    break
+                pending = self._record_identity_pending
+            if not wait_for_probe or pending is None:
+                raise unavailable
+            # Wait only for the slot. The pending probe's result belongs to its caller.
+            pending_done, pending_deadline = pending
+            remaining = min(deadline, pending_deadline) - time.monotonic()
+            if not pending_done.wait(remaining):
+                raise unavailable
         account = None
+
+        def finish():
+            with self._record_identity_probe_state_lock:
+                self._record_identity_pending = None
+                self._record_identity_probe.release()
+                done.set()
 
         def read():
             nonlocal account
@@ -3232,22 +3254,21 @@ class SidecarServer:
             except Exception:
                 pass
             finally:
-                self._record_identity_probe.release()
-                done.set()
+                finish()
 
         try:
             threading.Thread(target=read, name="records-identity", daemon=True).start()
         except Exception:
-            self._record_identity_probe.release()
+            finish()
             raise
-        if not done.wait(self._record_identity_timeout_seconds) or account is None:
+        if not done.wait(deadline - time.monotonic()) or time.monotonic() >= deadline or account is None:
             raise unavailable
         return account
 
     def _business_record_access(self, *, strict=False):
         store, owner = self._candidate_name_access()
         try:
-            account = self._read_record_identity() if owner else ""
+            account = self._read_record_identity(wait_for_probe=strict) if owner else ""
         except protocol.ProtocolError:
             if strict:
                 raise
