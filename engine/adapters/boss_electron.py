@@ -3386,7 +3386,8 @@ def _extract_boss_account_id(docs: list[Any], walker: Any) -> str:
         if doc.is_offscreen:
             continue
         for node in iter_raw_descendants(doc.element, walker=walker, max_nodes=350):
-            if _element_is_offscreen(node) or "ui-dropmenu-label" not in _element_class_name(node).split():
+            # Only account controls need a separate live visibility read.
+            if "ui-dropmenu-label" not in _element_class_name(node).split() or _element_is_offscreen(node):
                 continue
             match = re.fullmatch(
                 r"(?:encrypt[_-]?boss[_-]?id|boss[_-]?account[_-]?id)[=:_-]([A-Za-z0-9_-]{1,180})",

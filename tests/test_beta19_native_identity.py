@@ -18,6 +18,34 @@ from test_beta13_dialog_identity import _FakeClock
 
 
 class NativeIdentityTests(unittest.TestCase):
+    def test_account_scan_checks_visibility_only_for_account_controls(self):
+        class Node:
+            def __init__(self, css, account, offscreen=False):
+                self.CurrentClassName = css
+                self.CurrentAutomationId = f"boss-account-id:{account}"
+                self.offscreen = offscreen
+                self.visibility_reads = 0
+
+            @property
+            def CurrentIsOffscreen(self):
+                self.visibility_reads += 1
+                return self.offscreen
+
+        unrelated = Node("ordinary-control", "unrelated")
+        hidden = Node("ui-dropmenu-label", "hidden", offscreen=True)
+        current = Node("profile ui-dropmenu-label", "current")
+        doc = SimpleNamespace(is_offscreen=False, element=SimpleNamespace(children=[unrelated, hidden, current]))
+
+        self.assertEqual(be._extract_boss_account_id([doc], None), "current")
+        self.assertEqual(unrelated.visibility_reads, 0)
+        self.assertEqual(hidden.visibility_reads, 1)
+        self.assertEqual(current.visibility_reads, 1)
+
+        other = Node("ui-dropmenu-label", "other")
+        shell = SimpleNamespace(is_offscreen=False, element=SimpleNamespace(children=[other]))
+        self.assertEqual(be._extract_boss_account_id([doc, shell], None), "")
+        self.assertEqual(other.visibility_reads, 1)
+
     def test_equal_display_evidence_does_not_override_candidate_id(self):
         card = be.RecommendCard(
             0, 0, None, None, "", False, False, {}, ["测试甲", "28岁", "合成测试公司"],
