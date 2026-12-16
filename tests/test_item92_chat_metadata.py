@@ -776,7 +776,7 @@ class ReplyRecordMetadataTests(unittest.TestCase):
                 auto_start_monitor=False,
             )
             srv.platform_client.candidate_name_scope = lambda: "fixture-owner"
-            srv._native_record_account = lambda: "fixture-boss"
+            srv._observe_native_record_account = lambda: "fixture-boss"
             owner = chat_archive_keys("fixture-owner", "fixture-boss", "")[0]
             with closing(srv._open_ledger()) as db:
                 db.execute("INSERT INTO greeting_record_owners SELECT run_id, candidate_hash, ? FROM assessments", (owner,))

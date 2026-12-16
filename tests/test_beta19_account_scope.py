@@ -1,6 +1,7 @@
 import contextlib
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,11 +11,41 @@ import ledger
 from candidate_names import CandidateNames
 from chat_archive import chat_archive_keys
 from hosting_sidecar.server import SidecarServer
+from hosting_sidecar.protocol import ProtocolError
 from platform_client import PlatformClient, PlatformClientError, PlatformTelemetryReporter
 from secrets_dpapi import InMemoryMockCipher
 
 
+def record_server_fixture():
+    server = SidecarServer.__new__(SidecarServer)
+    server._record_identity_probe = threading.Lock()
+    server._record_identity_timeout_seconds = 3.0
+    return server
+
+
 class AccountScopeTests(unittest.TestCase):
+    def test_slow_native_probe_fails_closed_until_fresh_retry(self):
+        server = record_server_fixture()
+        server._record_identity_timeout_seconds = 0.05
+        server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "owner")
+        release = threading.Event()
+        observed = Mock(side_effect=lambda: (release.wait(2), "old-account")[1])
+        server.boss = SimpleNamespace(read_current_native_account_id=observed)
+        try:
+            with self.assertRaisesRegex(ProtocolError, "records_identity_unavailable"):
+                server._rpc_run_greeting_records({})
+            with self.assertRaisesRegex(ProtocolError, "records_identity_unavailable"):
+                server._rpc_records_account({})
+            self.assertEqual(observed.call_count, 1)
+        finally:
+            release.set()
+            self.assertTrue(server._record_identity_probe.acquire(timeout=2))
+            server._record_identity_probe.release()
+
+        server.boss.read_current_native_account_id = lambda: "fresh-account"
+        server._record_identity_timeout_seconds = 3.0
+        self.assertEqual(server._rpc_records_account({}), chat_archive_keys("owner", "fresh-account", "")[0])
+
     def test_knowledge_request_keeps_snapshot_owner_at_credential_selection(self):
         import cloud
 
@@ -229,7 +260,7 @@ class AccountScopeTests(unittest.TestCase):
             send.assert_not_called()
 
     def test_reply_history_preserves_verified_legacy_and_filters_before_pagination(self):
-        server = SidecarServer.__new__(SidecarServer)
+        server = record_server_fixture()
         server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "owner-a")
         server.boss = SimpleNamespace(read_bound_native_account_id=lambda: "boss-a")
         server.auto_reply_controller = SimpleNamespace(status=lambda **kwargs: {})
@@ -257,11 +288,37 @@ class AccountScopeTests(unittest.TestCase):
         server.platform_client.candidate_name_scope = lambda: ""
         self.assertEqual(server._rpc_reply_records_list({})["sent_records"], [])
 
+    def test_reply_records_use_two_fresh_identity_reads_and_propagate_read_failure(self):
+        server = record_server_fixture()
+        server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "owner")
+        observe = Mock(return_value="native-a")
+        server.boss = SimpleNamespace(read_current_native_account_id=observe)
+        server.auto_reply_controller = SimpleNamespace(status=lambda **kwargs: {})
+        server._is_combined_reply_active = lambda: False
+        server._read_reply_takeovers = lambda _: {}
+        account_key = chat_archive_keys("owner", "native-a", "")[0]
+        preferences = Mock(return_value=SimpleNamespace(data={"sent_replies": [
+            {"id": "fixture", "account_key": account_key, "candidate_name": "Synthetic Fixture"},
+        ]}))
+        server._open_reply_preferences = preferences
+        records = server._rpc_reply_records_list({"scope": "all"})
+        self.assertEqual(records["sent_records"][0]["candidate_name"], "Synthetic Fixture")
+        self.assertEqual(observe.call_count, 2)
+
+        observe.side_effect = ["native-a", "native-b"]
+        records = server._rpc_reply_records_list({"scope": "all"})
+        self.assertEqual((records["sent_records"], records["total"]), ([], 0))
+
+        observe.side_effect = None
+        preferences.side_effect = ValueError("invalid fixture")
+        with self.assertRaisesRegex(ProtocolError, "reply_records_read_failed"):
+            server._rpc_reply_records_list({"scope": "all"})
+
     def test_legacy_handoff_requires_proven_conversation(self):
         import engine as reply_engine
 
         with tempfile.TemporaryDirectory() as root:
-            server = SidecarServer.__new__(SidecarServer)
+            server = record_server_fixture()
             server.reply_db_path = Path(root) / "reply.sqlite3"
             server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "owner")
             server.boss = SimpleNamespace(read_bound_native_account_id=lambda: "boss-a")
@@ -296,7 +353,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_summary_name_requires_current_platform_native_account_and_run(self):
         with tempfile.TemporaryDirectory() as root:
-            server = SidecarServer.__new__(SidecarServer)
+            server = record_server_fixture()
             server.db_path = Path(root) / "ledger.sqlite3"
             server._active_run_id = "run"
             self._ledger_fixture(server)
@@ -316,7 +373,7 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_legacy_assessments_and_audit_query_all_date_and_active_run(self):
         with tempfile.TemporaryDirectory() as root:
-            server = SidecarServer.__new__(SidecarServer)
+            server = record_server_fixture()
             server.db_path = Path(root) / "ledger.sqlite3"
             server._active_run_id = "run"
             server._records_today = lambda: "2026-01-01"

@@ -461,7 +461,7 @@ class TestBeta4LogCopyExportAndGreetingScope(unittest.TestCase):
             server = SidecarServer(bearer_token="b" * 64, auto_start_monitor=False, db_path=db_path)
             from chat_archive import chat_archive_keys
             server.platform_client.candidate_name_scope = lambda: "fixture-owner"
-            server._native_record_account = lambda: "fixture-boss"
+            server._observe_native_record_account = lambda: "fixture-boss"
             account_key = chat_archive_keys("fixture-owner", "fixture-boss", "")[0]
             now_cn = datetime.now(timezone(timedelta(hours=8)))
             today_iso = now_cn.astimezone(timezone.utc).isoformat()
@@ -525,7 +525,7 @@ class TestBeta4LogCopyExportAndGreetingScope(unittest.TestCase):
             names = CandidateNames(Path(tmp) / "names.sqlite3", InMemoryMockCipher())
             server.platform_client = SimpleNamespace(candidate_names=names, candidate_name_scope=lambda: "synthetic-account")
             from chat_archive import chat_archive_keys
-            server._native_record_account = lambda: "boss-a"
+            server._observe_native_record_account = lambda: "boss-a"
             digest = sha256(b"run-a\x00synthetic-candidate").hexdigest()
             item = f"run-a:{digest[:12]}"
             with contextlib.closing(server._open_ledger()) as db:
@@ -541,7 +541,7 @@ class TestBeta4LogCopyExportAndGreetingScope(unittest.TestCase):
             server.platform_client.candidate_name_scope = lambda: "other-account"
             self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {})
             server.platform_client.candidate_name_scope = lambda: "synthetic-account"
-            server._native_record_account = lambda: "boss-b"
+            server._observe_native_record_account = lambda: "boss-b"
             self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {})
 
     def test_unified_emerald_cloud_icon_assets_contract(self):

@@ -1,5 +1,6 @@
 import { RECORDS_PAGE_SIZE, RecordPagination, RecordScopeTabs, type RecordScope } from './RecordScopeControls';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useRecordPage } from '../lib/useRecordPage';
 import {
   Clock,
   Eye,
@@ -22,7 +23,6 @@ import type {
   ReplyHostingStatus,
   ReplyMappingRow,
   ReplyQueueEvent,
-  ReplyRecordsResult,
   TakeoverItem,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
@@ -58,12 +58,8 @@ export function ReplyTab({
   const [subTab, setSubTab] = useState<ReplySubTab>('records');
   const [saving, setSaving] = useState(false);
   const [filter, setFilter] = useState<ReplyFilter>('all');
-  const [recordsFailed, setRecordsFailed] = useState(false);
   const [scope, setScope] = useState<RecordScope>('recent');
   const [page, setPage] = useState(0);
-  const recordsRequest = useRef(0);
-  const [records, setRecords] = useState<ReplyRecordsResult | null>(null);
-  const [loadingRecords, setLoadingRecords] = useState(false);
   const [replyStatus, setReplyStatus] = useState<ReplyHostingStatus | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [forceResult, setForceResult] = useState<ForceCurrentDialogReplyResult | null>(null);
@@ -88,35 +84,22 @@ export function ReplyTab({
     }
   }, []);
 
-  const loadReplyRecords = useCallback(async () => {
-    const request = ++recordsRequest.current;
-    setLoadingRecords(true);
-    try {
-      const res = await ipc.replyRecordsList({ scope, limit: RECORDS_PAGE_SIZE, offset: page * RECORDS_PAGE_SIZE });
-      if (request !== recordsRequest.current) return;
-      if (page > 0 && page * RECORDS_PAGE_SIZE >= res.total) setPage(0);
-      setRecords(res);
-      setRecordsFailed(false);
-      if (res.reply_status) {
-        setReplyStatus(res.reply_status);
-      }
-    } catch {
-      if (request === recordsRequest.current) setRecordsFailed(true);
-    } finally {
-      if (request === recordsRequest.current) setLoadingRecords(false);
-    }
-  }, [scope, page]);
+  const readRecords = useCallback(() => ipc.replyRecordsList({
+    scope,
+    limit: RECORDS_PAGE_SIZE,
+    offset: page * RECORDS_PAGE_SIZE,
+  }), [scope, page]);
+  const { data: records, failed: recordsFailed, loading: loadingRecords, refresh: loadReplyRecords } =
+    useRecordPage(readRecords, subTab === 'records');
+
+  useEffect(() => {
+    if (records && page > 0 && page * RECORDS_PAGE_SIZE >= records.total) setPage(0);
+    if (records?.reply_status) setReplyStatus(records.reply_status);
+  }, [records, page]);
 
   useEffect(() => {
     void refreshReplyStatus();
   }, [refreshReplyStatus, replyQueue.state, replyQueue.pending_count]);
-
-  useEffect(() => {
-    if (subTab !== 'records') return;
-    void loadReplyRecords();
-    const timer = setInterval(() => void loadReplyRecords(), 5000);
-    return () => { clearInterval(timer); ++recordsRequest.current; };
-  }, [subTab, loadReplyRecords, replyQueue.stats?.replied]);
 
   const handleReplyControl = async (action: 'start' | 'pause' | 'resume' | 'stop') => {
     if (isGuestOnline && (action === 'start' || action === 'resume')) {
@@ -473,16 +456,13 @@ export function ReplyTab({
 
               <RecordScopeTabs value={scope} onChange={(next) => {
                 if (next === scope) return;
-                ++recordsRequest.current;
-                setRecords(null);
-                setRecordsFailed(false);
                 setPage(0);
                 setScope(next);
               }} />
               {recordsFailed && <div className="empty-hint" role="status">读取回复记录失败，请刷新重试。</div>}
               {sentRecords.length === 0 && !recordsFailed ? (
-                <div className="empty-hint">
-                  {loadingRecords ? '正在读取回复记录…' : '当前范围暂无已发送的自动回复记录。'}
+                <div className="empty-hint" role="status">
+                  {!records ? '正在读取回复记录…' : '当前范围暂无已发送的自动回复记录。'}
                 </div>
               ) : sentRecords.length > 0 ? (
                 <div className="record-list">

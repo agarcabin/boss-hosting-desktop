@@ -1,5 +1,6 @@
 import { RECORD_SCOPES, RECORDS_PAGE_SIZE, RecordPagination, RecordScopeTabs, type RecordScope } from './RecordScopeControls';
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useRecordPage } from '../lib/useRecordPage';
 import {
   BookOpen,
   Check,
@@ -18,7 +19,6 @@ import {
 import type {
   DailyMappingResult,
   GreetingRecordItem,
-  GreetingRecordsResult,
   JobSummary,
   PlatformStatusResult,
   RunStatusResult,
@@ -95,9 +95,6 @@ export function GreetingTab({
   const [filter, setFilter] = useState<DecisionFilter>('all');
   const [scope, setScope] = useState<RecordScope>('recent');
   const [page, setPage] = useState(0);
-  const recordsRequest = useRef(0);
-  const [recordsData, setRecordsData] = useState<GreetingRecordsResult | null>(null);
-  const [loadingRecords, setLoadingRecords] = useState<boolean>(false);
   const [summaryCopied, setSummaryCopied] = useState<boolean>(false);
   const [refreshingWb, setRefreshingWb] = useState<boolean>(false);
   const [offlineSectionOpen, setOfflineSectionOpen] = useState<boolean>(
@@ -115,39 +112,18 @@ export function GreetingTab({
     activeMapping?.effective_wordbook ??
     null;
 
-  const loadRecords = useCallback(
-    async (dec: DecisionFilter = filter, targetScope: RecordScope = scope) => {
-      const request = ++recordsRequest.current;
-      setLoadingRecords(true);
-      try {
-        const res = await ipc.runGreetingRecords({
-          decision: dec,
-          scope: targetScope,
-          limit: RECORDS_PAGE_SIZE,
-          offset: page * RECORDS_PAGE_SIZE,
-        });
-        if (request !== recordsRequest.current) return;
-        setRecordsData(res);
-        if (page > 0 && page * RECORDS_PAGE_SIZE >= (res.counts[dec] ?? 0)) setPage(0);
-      } catch (err) {
-        if (request !== recordsRequest.current) return;
-        onNotify(
-          `读取招呼记录失败：${err instanceof Error ? err.message : String(err)}`,
-          'warn',
-        );
-      } finally {
-        if (request === recordsRequest.current) setLoadingRecords(false);
-      }
-    },
-    [filter, scope, page, onNotify],
-  );
+  const readRecords = useCallback(() => ipc.runGreetingRecords({
+    decision: filter,
+    scope,
+    limit: RECORDS_PAGE_SIZE,
+    offset: page * RECORDS_PAGE_SIZE,
+  }), [filter, scope, page]);
+  const { data: recordsData, failed: recordsFailed, loading: loadingRecords, refresh: loadRecords } =
+    useRecordPage(readRecords, subTab === 'records', scope === 'recent' ? runStatus.run_id : null);
 
   useEffect(() => {
-    if (subTab !== 'records') return;
-    void loadRecords(filter, scope);
-    const timer = setInterval(() => void loadRecords(filter, scope), 5000);
-    return () => { clearInterval(timer); ++recordsRequest.current; };
-  }, [subTab, filter, scope, loadRecords, runStatus.run_id, runStatus.stats.viewed, runStatus.stats.greeted, runStatus.stats.review]);
+    if (recordsData && page > 0 && page * RECORDS_PAGE_SIZE >= recordsData.counts[filter]) setPage(0);
+  }, [recordsData, filter, page]);
 
   const handleCopySummary = async () => {
     if (items.length === 0) {
@@ -363,7 +339,7 @@ export function GreetingTab({
                 type="button"
                 className="btn btn-secondary btn-xs"
                 disabled={loadingRecords}
-                onClick={() => void loadRecords(filter, scope)}
+                onClick={() => void loadRecords()}
               >
                 <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
                 刷新
@@ -373,8 +349,6 @@ export function GreetingTab({
 
           <RecordScopeTabs value={scope} onChange={(next) => {
             if (next === scope) return;
-            ++recordsRequest.current;
-            setRecordsData(null);
             setPage(0);
             setScope(next);
           }} />
@@ -398,8 +372,6 @@ export function GreetingTab({
                 }`}
                 onClick={() => {
                   if (filter === opt.key) return;
-                  ++recordsRequest.current;
-                  setRecordsData(null);
                   setPage(0);
                   setFilter(opt.key);
                 }}
@@ -411,13 +383,14 @@ export function GreetingTab({
             ))}
           </div>
 
-          {items.length === 0 ? (
-            <div className="empty-hint">
-              {loadingRecords
+          {recordsFailed && <div className="empty-hint" role="status">读取招呼记录失败，请刷新重试。</div>}
+          {items.length === 0 && !recordsFailed ? (
+            <div className="empty-hint" role="status">
+              {!recordsData
                 ? '正在从本地台账读取招呼记录...'
                 : '当前筛选条件下暂无招呼记录，开始托管后每条候选人判定与原因都会实时记录在此。'}
             </div>
-          ) : (
+          ) : items.length > 0 ? (
             <div className="record-list" aria-label="自动招呼明细列表">
               {items.map((item) => {
                 const badge = decisionBadgeMeta(item.decision);
@@ -479,7 +452,7 @@ export function GreetingTab({
                 );
               })}
             </div>
-          )}
+          ) : null}
 
           <RecordPagination page={page} total={counts[filter]} loading={loadingRecords} onChange={setPage} />
 

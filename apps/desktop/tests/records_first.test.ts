@@ -3,8 +3,62 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { buildPlatformHomeUrl } from '../src/lib/authLinks.ts';
 import { formatRecordReason } from '../src/lib/recordReasons.ts';
+import { createRecordPoll } from '../src/lib/recordPolling.ts';
 
 const source = (name: string) => readFileSync(new URL('../src/' + name, import.meta.url), 'utf8');
+
+test('keeps a slow same-scope read and shows its empty result', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const response = Promise.withResolvers<string[]>();
+  const rows: string[][] = [];
+  let calls = 0;
+  const poll = createRecordPoll(() => {
+    calls++;
+    return response.promise;
+  }, () => {}, (items) => rows.push(items), assert.fail, 5000);
+  const firstRead = poll.refresh();
+  for (let index = 0; index < 3; index++) {
+    t.mock.timers.tick(5000);
+    await poll.refresh();
+  }
+  t.mock.timers.tick(2000);
+  assert.equal(calls, 1);
+  response.resolve([]);
+  await firstRead;
+  assert.deepEqual(rows, [[]]);
+  t.mock.timers.tick(5000);
+  assert.equal(calls, 2);
+  poll.stop();
+});
+
+test('ignores an older query that returns after switching scope or account', async () => {
+  const old = Promise.withResolvers<string[]>();
+  const shown: string[][] = [];
+  const previous = createRecordPoll(() => old.promise, () => {}, (rows) => shown.push(rows), assert.fail, null);
+  const pending = previous.refresh();
+  previous.stop();
+  const current = createRecordPoll(async () => ['current'], () => {}, (rows) => shown.push(rows), assert.fail, null);
+  await current.refresh();
+  old.resolve(['stale']);
+  await pending;
+  assert.deepEqual(shown, [['current']]);
+});
+
+test('leaves an error visible until a manual retry completes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const states: string[] = [];
+  let attempts = 0;
+  const poll = createRecordPoll(async () => {
+    if (++attempts === 1) throw new Error('fixture_timeout');
+    return [];
+  }, () => states.push('loading'), () => states.push('empty'), () => states.push('error'), 5000);
+  await poll.refresh();
+  t.mock.timers.tick(15000);
+  assert.deepEqual(states, ['loading', 'error']);
+  await poll.refresh();
+  assert.deepEqual(states, ['loading', 'error', 'loading', 'empty']);
+  poll.stop();
+});
 
 test('opens the applied platform root without credentials or query parameters', () => {
   assert.equal(

@@ -139,6 +139,8 @@ class SidecarServer:
         self._loop_stop_timeout_seconds = max(0.2, float(loop_stop_timeout_seconds))
 
         self._lock = threading.RLock()
+        self._record_identity_probe = threading.Lock()
+        self._record_identity_timeout_seconds = 3.0
         self._boss_ui_lock = threading.RLock()
         self._performance_sync_lock = threading.Lock()
         self._logs: deque[dict[str, Any]] = deque(maxlen=max(50, int(max_log_entries)))
@@ -3205,24 +3207,60 @@ class SidecarServer:
         scope = getattr(client, "candidate_name_scope", None)
         return getattr(client, "candidate_names", None), scope() if scope else ""
 
+    def _observe_native_record_account(self) -> str:
+        read = getattr(self.boss, "read_current_native_account_id", None) or self.boss.read_bound_native_account_id
+        return str(read() or "").strip()
+
     def _native_record_account(self) -> str:
         with contextlib.suppress(Exception):
-            read = getattr(self.boss, "read_current_native_account_id", None) or self.boss.read_bound_native_account_id
-            return str(read() or "").strip()
+            return self._observe_native_record_account()
         return ""
 
-    def _business_record_access(self):
+    def _read_record_identity(self) -> str:
+        # UIA's discovery deadline cannot interrupt a blocked provider call.
+        # Keep at most one probe alive and require a new observation for every check.
+        unavailable = protocol.ProtocolError(protocol.INTERNAL_ERROR, "records_identity_unavailable")
+        if not self._record_identity_probe.acquire(blocking=False):
+            raise unavailable
+        done = threading.Event()
+        account = None
+
+        def read():
+            nonlocal account
+            try:
+                account = self._observe_native_record_account()
+            except Exception:
+                pass
+            finally:
+                self._record_identity_probe.release()
+                done.set()
+
+        try:
+            threading.Thread(target=read, name="records-identity", daemon=True).start()
+        except Exception:
+            self._record_identity_probe.release()
+            raise
+        if not done.wait(self._record_identity_timeout_seconds) or account is None:
+            raise unavailable
+        return account
+
+    def _business_record_access(self, *, strict=False):
         store, owner = self._candidate_name_access()
-        account = self._native_record_account() if owner else ""
+        try:
+            account = self._read_record_identity() if owner else ""
+        except protocol.ProtocolError:
+            if strict:
+                raise
+            account = ""
         if not account or owner != self._candidate_name_access()[1]:
             return store, "", ""
         return store, owner, chat_archive_keys(owner, account, "")[0]
 
-    def _record_account_is_current(self, owner, account_key):
-        return (owner, account_key) == self._business_record_access()[1:]
+    def _record_account_is_current(self, owner, account_key, *, strict=False):
+        return (owner, account_key) == self._business_record_access(strict=strict)[1:]
 
     def _rpc_records_account(self, _params):
-        return self._business_record_access()[2]
+        return self._business_record_access(strict=True)[2]
 
     def _observe_greeting_name(self, owner, run_id, candidate_id, name, account, geek_id):
         store, current_owner = self._candidate_name_access()
@@ -4082,7 +4120,7 @@ class SidecarServer:
         scope = self._records_scope(params)
         limit = max(1, min(300, int(params.get("limit") or 100)))
         offset = max(0, int(params.get("offset") or 0))
-        name_store, owner, account_key = self._business_record_access()
+        name_store, owner, account_key = self._business_record_access(strict=True)
         counts = {"all": 0, "sent": 0, "skipped": 0, "review": 0, "unknown": 0}
         with contextlib.closing(self._open_ledger()) as db:
             db.create_function("record_business_date", 1, self._timestamp_to_cn_date)
@@ -4123,7 +4161,7 @@ class SidecarServer:
                     item.update(candidate_name=name, candidate_name_state="source_full")
                 if conversation_key := name_store.conversation(owner, item["id"], account_key=account_key):
                     item.update(conversation_key=conversation_key, chat_link_state="linked")
-        if not self._record_account_is_current(owner, account_key):
+        if account_key and not self._record_account_is_current(owner, account_key, strict=True):
             items, latest_run_id, total_history = [], None, 0
             counts = dict.fromkeys(counts, 0)
         return {
@@ -4144,7 +4182,7 @@ class SidecarServer:
         # These fields describe live controller state and are not scoped record data.
         status.pop("active_candidate_label", None)
         status.pop("latest_run_id", None)
-        name_store, owner, account_key = self._business_record_access()
+        name_store, owner, account_key = self._business_record_access(strict=True)
         takeovers_data = self._read_reply_takeovers(account_key)
         total = 0
         sent_records: list[dict[str, Any]] = []
@@ -4211,10 +4249,10 @@ class SidecarServer:
                         "knowledge_track": str(row.get("knowledge_track") or "公开轨 (external)"),
                     }
                 )
-        except Exception:
-            pass
-        takeovers = self._flatten_takeovers(takeovers_data, business_names=True)
-        if not self._record_account_is_current(owner, account_key):
+        except (OSError, ValueError):
+            raise protocol.ProtocolError(protocol.INTERNAL_ERROR, "reply_records_read_failed") from None
+        takeovers = self._flatten_takeovers(takeovers_data, name_access=(name_store, owner, account_key))
+        if account_key and not self._record_account_is_current(owner, account_key, strict=True):
             sent_records, total, takeovers, takeovers_data = [], 0, [], {}
         return {
             "ok": True,
@@ -4348,10 +4386,10 @@ class SidecarServer:
                 )
         return rows
 
-    def _flatten_takeovers(self, raw: dict[str, Any], *, business_names: bool = False) -> list[dict[str, Any]]:
+    def _flatten_takeovers(self, raw: dict[str, Any], *, name_access=(None, "", "")) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         seen_conv: set[str] = set()
-        name_store, owner, account_key = self._business_record_access() if business_names else (None, "", "")
+        name_store, owner, account_key = name_access
         for idx, row in enumerate(raw.get("handoffs") or []):
             if not isinstance(row, dict):
                 continue

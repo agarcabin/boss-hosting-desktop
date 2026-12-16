@@ -26,7 +26,7 @@ pub const LONG_RPC_TIMEOUT_SECS: u64 = 120;
 
 /// Resolve the RPC timeout for a given JSON-RPC method.
 /// UIA scraping, full self-check, virtual display setup, and update downloads
-/// receive a 120s (2-minute) budget while lightweight control RPCs stay at 30s.
+/// receive a 120s budget. Record reads surface queue or transport delays sooner.
 pub fn rpc_timeout_for_method(method: &str) -> Duration {
     match method {
         "system.self_check"
@@ -40,6 +40,7 @@ pub fn rpc_timeout_for_method(method: &str) -> Duration {
         | "reply.force_current_dialog"
         | "updater.download"
         | "updater.check" => Duration::from_secs(LONG_RPC_TIMEOUT_SECS),
+        "run.greeting_records" | "reply.records.list" => Duration::from_secs(12),
         _ => Duration::from_secs(RPC_TIMEOUT_SECS),
     }
 }
@@ -964,6 +965,9 @@ mod tests {
                 Duration::from_secs(30),
                 "expected 30s timeout for {fast_method}"
             );
+        }
+        for method in ["run.greeting_records", "reply.records.list"] {
+            assert_eq!(rpc_timeout_for_method(method), Duration::from_secs(12));
         }
     }
 
