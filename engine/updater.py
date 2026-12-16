@@ -409,6 +409,18 @@ def generate_portable_apply_scripts(
     """
     staged = Path(staged_dir).resolve()
     install = Path(install_dir).resolve()
+    staged_exe = staged / relaunch_exe_name
+    staged_engine = staged / "engine"
+    if (
+        not staged_exe.is_file()
+        or staged_exe.stat().st_size == 0
+        or not (staged_engine / "hosting_sidecar" / "server.py").is_file()
+    ):
+        raise UpdateError("便携更新包缺少完整宿主或引擎", code="incomplete_portable_payload")
+    engine_hashes = [
+        {"path": path.relative_to(staged_engine).as_posix(), "sha256": compute_file_sha256(path)}
+        for path in sorted(staged_engine.rglob("*")) if path.is_file()
+    ]
     out_dir = Path(script_dir).resolve() if script_dir is not None else staged.parent
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -417,26 +429,34 @@ def generate_portable_apply_scripts(
     log_path = out_dir / "apply-portable-update.log"
 
     pid_literals = ",".join(str(int(p)) for p in (wait_pids or []) if int(p) > 0)
-    ps1_content = f"""# Boss Hosting Desktop Safe Portable Hot-Updater (v{target_version})
+    ps1_content = f"""# Boss Hosting Desktop Portable Updater
 $ErrorActionPreference = 'Stop'
 $StagedDir = {_ps_quote(str(staged))}
 $InstallDir = {_ps_quote(str(install))}
 $ExeName = {_ps_quote(relaunch_exe_name)}
+$TargetVersion = {_ps_quote(target_version)}
 $LogPath = {_ps_quote(str(log_path))}
 $WaitPids = @({pid_literals})
+$HostHash = '{compute_file_sha256(staged_exe)}'
+$EngineHashes = ConvertFrom-Json -InputObject {_ps_quote(json.dumps(engine_hashes, ensure_ascii=False))}
 
 function Write-Log($msg) {{
     $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    Add-Content -Path $LogPath -Value "[$ts] $msg" -Encoding UTF8
+    Add-Content -LiteralPath $LogPath -Value "[$ts] $msg" -Encoding UTF8 -ErrorAction Continue
 }}
 
-Write-Log "Starting portable update to v{target_version}"
+Write-Log "Starting portable update to v$TargetVersion"
 foreach ($procId in $WaitPids) {{
     $deadline = (Get-Date).AddSeconds(30)
     while ((Get-Date) -lt $deadline) {{
         $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
         if (-not $p) {{ break }}
         Start-Sleep -Milliseconds 300
+    }}
+    if (Get-Process -Id $procId -ErrorAction SilentlyContinue) {{
+        $message = "Portable update aborted: process $procId is still running. Close it before retrying."
+        Write-Log $message
+        throw $message
     }}
 }}
 # Also wait for any remaining host EXE in InstallDir to release file lock
@@ -449,62 +469,123 @@ while ((Get-Date) -lt $lockDeadline) {{
     if (-not $running) {{ break }}
     Start-Sleep -Milliseconds 350
 }}
-Start-Sleep -Milliseconds 400
-
-# Replace host EXE atomically with backup rollback on failure
-$stagedExe = Join-Path $StagedDir $ExeName
-if (Test-Path $stagedExe) {{
-    $backupExe = "$targetExe.bak"
-    if (Test-Path $targetExe) {{
-        Copy-Item -Path $targetExe -Destination $backupExe -Force
-    }}
-    try {{
-        Copy-Item -Path $stagedExe -Destination $targetExe -Force
-        if (Test-Path $backupExe) {{ Remove-Item -Path $backupExe -Force -ErrorAction SilentlyContinue }}
-        Write-Log "Replaced host executable successfully"
-    }} catch {{
-        Write-Log "Failed to replace host executable: $_"
-        if (Test-Path $backupExe) {{ Copy-Item -Path $backupExe -Destination $targetExe -Force -ErrorAction SilentlyContinue }}
-        throw
-    }}
+if ($running) {{
+    $message = 'Portable update aborted: host is still running. Close it before retrying.'
+    Write-Log $message
+    throw $message
 }}
 
-# Replace engine/ directory while strictly preserving runtime/ and any user files
-$stagedEngine = Join-Path $StagedDir 'engine'
 $targetEngine = Join-Path $InstallDir 'engine'
-if (Test-Path $stagedEngine) {{
-    $backupEngine = Join-Path $InstallDir 'engine.bak'
-    if (Test-Path $backupEngine) {{ Remove-Item -Path $backupEngine -Recurse -Force -ErrorAction SilentlyContinue }}
-    if (Test-Path $targetEngine) {{
-        Move-Item -Path $targetEngine -Destination $backupEngine -Force
-    }}
-    try {{
-        Copy-Item -Path $stagedEngine -Destination $targetEngine -Recurse -Force
-        if (Test-Path $backupEngine) {{ Remove-Item -Path $backupEngine -Recurse -Force -ErrorAction SilentlyContinue }}
-        Write-Log "Replaced engine directory successfully (runtime/ preserved)"
-    }} catch {{
-        Write-Log "Failed to replace engine directory: $_"
-        if (Test-Path $backupEngine) {{
-            if (Test-Path $targetEngine) {{ Remove-Item -Path $targetEngine -Recurse -Force -ErrorAction SilentlyContinue }}
-            Move-Item -Path $backupEngine -Destination $targetEngine -Force -ErrorAction SilentlyContinue
-        }}
-        throw
+$work = Join-Path $InstallDir '.portable-update'
+$pending = Join-Path $work 'pending'
+$nextExe = Join-Path $work 'next.exe'
+$nextEngine = Join-Path $work 'next-engine'
+$backupExe = Join-Path $work 'previous.exe'
+$backupEngine = Join-Path $work 'previous-engine'
+
+function Assert-Hash($path, $expected) {{
+    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expected) {{
+        throw "Portable update payload hash mismatch: $path"
     }}
 }}
 
-if (Test-Path $targetExe) {{
-    Write-Log "Relaunching $targetExe"
-    Start-Process -FilePath $targetExe -WorkingDirectory $InstallDir
+function Restore-Previous {{
+    try {{
+        # Keep the executable out of the launch path until its matching engine is in place.
+        if ((Test-Path -LiteralPath $backupExe) -and (Test-Path -LiteralPath $targetExe)) {{
+            Move-Item -LiteralPath $targetExe -Destination (Join-Path $work 'failed.exe')
+        }}
+        if (Test-Path -LiteralPath $backupEngine) {{
+            if (Test-Path -LiteralPath $targetEngine) {{
+                Move-Item -LiteralPath $targetEngine -Destination (Join-Path $work 'failed-engine')
+            }}
+            Move-Item -LiteralPath $backupEngine -Destination $targetEngine
+        }}
+        Assert-InstalledEngine
+        if (Test-Path -LiteralPath $backupExe) {{
+            Move-Item -LiteralPath $backupExe -Destination $targetExe
+        }}
+        Assert-InstalledPair
+        Remove-Item -LiteralPath $pending
+    }} catch {{
+        $message = "Portable update recovery failed: $_. Do not start the app. Keep $work and the update packages. Close any process locking these files, then rerun the update script to retry recovery. Details: $LogPath"
+        Write-Log $message
+        # The normal launcher hides PowerShell, so also leave instructions beside the backups.
+        Set-Content -LiteralPath (Join-Path $work 'RECOVERY.txt') -Value $message -Encoding UTF8 -ErrorAction SilentlyContinue
+        throw $message
+    }}
+    Write-Log 'Restored the previous executable and engine.'
 }}
-Write-Log "Portable update to v{target_version} finished"
+
+function Assert-InstalledEngine {{
+    $sidecar = Join-Path $targetEngine 'hosting_sidecar/server.py'
+    if (-not (Test-Path -LiteralPath $sidecar -PathType Leaf)) {{
+        throw 'The existing portable engine is missing.'
+    }}
+}}
+
+function Assert-InstalledPair {{
+    Assert-InstalledEngine
+    if (-not (Test-Path -LiteralPath $targetExe -PathType Leaf)) {{
+        throw 'The existing portable executable is missing.'
+    }}
+}}
+
+$lockPath = Join-Path $InstallDir '.portable-update.lock'
+$updateLock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+try {{
+    if (Test-Path -LiteralPath $work) {{
+        if ((Get-Item -LiteralPath $work -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{
+            throw "Portable update workspace is a reparse point: $work"
+        }}
+        if (Test-Path -LiteralPath $pending) {{ Restore-Previous }}
+        Remove-Item -LiteralPath $work -Recurse -Force
+    }}
+    Assert-InstalledPair
+
+    # Stage and check both components on the install volume before moving the installed pair.
+    New-Item -Path $work -ItemType Directory | Out-Null
+    Copy-Item -LiteralPath (Join-Path $StagedDir $ExeName) -Destination $nextExe
+    Copy-Item -LiteralPath (Join-Path $StagedDir 'engine') -Destination $nextEngine -Recurse -Force
+    Assert-Hash $nextExe $HostHash
+    if (@(Get-ChildItem -LiteralPath $nextEngine -Recurse -File -Force).Count -ne @($EngineHashes).Count) {{
+        throw 'Portable update engine file count mismatch.'
+    }}
+    foreach ($entry in $EngineHashes) {{
+        Assert-Hash (Join-Path $nextEngine $entry.path) $entry.sha256
+    }}
+
+    New-Item -Path $pending -ItemType File | Out-Null
+    try {{
+        Move-Item -LiteralPath $targetExe -Destination $backupExe
+        Move-Item -LiteralPath $targetEngine -Destination $backupEngine
+        Move-Item -LiteralPath $nextEngine -Destination $targetEngine
+        Move-Item -LiteralPath $nextExe -Destination $targetExe
+        Write-Log 'Replaced the executable and engine (runtime/ preserved).'
+        Write-Log "Relaunching $targetExe"
+        Start-Process -FilePath $targetExe -WorkingDirectory $InstallDir
+    }} catch {{
+        Write-Log "Failed to install or launch the portable update: $_"
+        Restore-Previous
+        throw
+    }}
+    Remove-Item -LiteralPath $pending
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Log "Portable update to v$TargetVersion finished"
+}} catch {{
+    Write-Log "Portable update failed: $_"
+    throw
+}} finally {{
+    $updateLock.Dispose()
+}}
 """
-    ps1_path.write_text(ps1_content, encoding="utf-8")
+    ps1_path.write_text(ps1_content, encoding="utf-8-sig")
 
     cmd_content = (
         "@echo off\r\n"
         "setlocal\r\n"
-        f'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{ps1_path}"\r\n'
-        "endlocal\r\n"
+        'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0apply-portable-update.ps1"\r\n'
+        "exit /b %errorlevel%\r\n"
     )
     cmd_path.write_text(cmd_content, encoding="utf-8")
 

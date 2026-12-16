@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -231,6 +232,7 @@ class TestUpdaterLogic(unittest.TestCase):
             buf = io.BytesIO()
             with ZipFile(buf, "w") as zf:
                 zf.writestr("boss-hosting-desktop.exe", b"NEW-EXE-0.0.2")
+                zf.writestr("engine/hosting_sidecar/server.py", "# new")
                 zf.writestr("engine/version.json", json.dumps({"version": "0.0.2", "channel": "stable"}))
             zip_bytes = buf.getvalue()
             good_sha = hashlib.sha256(zip_bytes).hexdigest()
@@ -326,6 +328,7 @@ class TestUpdaterLogic(unittest.TestCase):
             buf = io.BytesIO()
             with ZipFile(buf, "w") as zf:
                 zf.writestr("boss-hosting-desktop.exe", b"NEW")
+                zf.writestr("engine/hosting_sidecar/server.py", "# new")
                 zf.writestr("engine/version.json", json.dumps({"version": "0.0.2", "channel": "stable"}))
             zip_bytes = buf.getvalue()
             good_sha = hashlib.sha256(zip_bytes).hexdigest()
@@ -395,6 +398,156 @@ class TestUpdaterLogic(unittest.TestCase):
             seen_queries.clear()
             srv.dispatch("updater.check", {"auto_download": False})
             self.assertTrue(any("channel=beta" in q for q in seen_queries))
+
+
+@unittest.skipUnless(sys.platform == "win32", "executes the Windows portable update script")
+class TestPortableUpdateScript(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="portable-update-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.install = self.root / "便携 [fixture]"
+        self.staged = self.root / "staged"
+        self.exe = self.install / "boss-hosting-desktop.exe"
+        self.engine = self.install / "engine" / "hosting_sidecar" / "server.py"
+        self.work = self.install / ".portable-update"
+        for directory, version in ((self.install, "old"), (self.staged, "new")):
+            sidecar = directory / "engine" / "hosting_sidecar" / "server.py"
+            sidecar.parent.mkdir(parents=True)
+            sidecar.write_text(version, encoding="utf-8")
+            (directory / self.exe.name).write_text(version, encoding="utf-8")
+        self.runtime = self.install / "runtime" / "python" / "python.exe"
+        self.runtime.parent.mkdir(parents=True)
+        self.runtime.write_bytes(b"runtime")
+        self.config = self.install / "settings.json"
+        self.config.write_bytes(b"settings")
+        self.package = self.root / "package.zip"
+        self.package.write_bytes(b"retained artifact")
+        scripts = updater.generate_portable_apply_scripts(
+            staged_dir=self.staged, install_dir=self.install, target_version="0.0.2",
+        )
+        self.script = Path(scripts["ps1_path"])
+        self.command = Path(scripts["cmd_path"])
+        self.log = Path(scripts["log_path"])
+        self.launched = self.root / "launched.txt"
+
+    def apply(self, fault: str = "") -> subprocess.CompletedProcess:
+        # Execute the generated script with real filesystem operations. Intercept only
+        # the selected fault and record the relaunch instead of starting an app.
+        wrapper = self.root / "run.ps1"
+        wrapper.write_text(
+            r"""
+param($ApplyScript, $TargetExe, $LaunchLog, $Fault)
+$ErrorActionPreference = 'Stop'
+function Start-Process($FilePath, $WorkingDirectory) {
+    if ($FilePath -ne $TargetExe -or $WorkingDirectory -ne (Split-Path -Parent $TargetExe)) {
+        throw 'Unexpected portable launch location'
+    }
+    if ($Fault -eq 'launch') { throw 'injected relaunch failure' }
+    Set-Content -LiteralPath $LaunchLog -Value $FilePath -Encoding UTF8
+}
+function Copy-Item {
+    [CmdletBinding()]
+    param([string]$LiteralPath, [string]$Destination, [switch]$Recurse, [switch]$Force)
+    if ($Fault -eq 'stage-engine' -and $Destination.EndsWith('next-engine')) {
+        [IO.Directory]::CreateDirectory($Destination) | Out-Null
+        [IO.File]::WriteAllText((Join-Path $Destination 'partial'), 'partial')
+        throw 'injected engine copy failure'
+    }
+    Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters
+}
+function Move-Item {
+    [CmdletBinding()]
+    param([string]$LiteralPath, [string]$Destination)
+    $item = Split-Path -Leaf $LiteralPath
+    if ($Fault -in 'publish-engine', 'restore-engine' -and $item -eq 'next-engine') {
+        throw 'injected engine publish failure'
+    }
+    if ($Fault -eq 'restore-engine' -and $item -eq 'previous-engine') {
+        throw 'injected engine restore failure'
+    }
+    Microsoft.PowerShell.Management\Move-Item @PSBoundParameters
+}
+$fileLock = $null
+try {
+    if ($Fault -eq 'locked') {
+        $fileLock = [IO.File]::Open($TargetExe, 'Open', 'Read', 'Read')
+    }
+    & $ApplyScript
+} finally {
+    if ($fileLock) { $fileLock.Dispose() }
+}
+""", encoding="utf-8",
+        )
+        return subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(wrapper), str(self.script), str(self.exe), str(self.launched), fault],
+            capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+    def assert_pair(self, version: str) -> None:
+        self.assertEqual(self.exe.read_text(encoding="utf-8"), version)
+        self.assertEqual(self.engine.read_text(encoding="utf-8"), version)
+        self.assertEqual(self.runtime.read_bytes(), b"runtime")
+        self.assertEqual(self.config.read_bytes(), b"settings")
+        self.assertEqual(self.package.read_bytes(), b"retained artifact")
+
+    def assert_success(self) -> None:
+        result = self.apply()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_pair("new")
+        self.assertEqual(self.launched.read_text(encoding="utf-8-sig").strip(), str(self.exe))
+        self.assertFalse(self.work.exists())
+
+    def test_success_preserves_fixed_path_runtime_configuration_and_package(self) -> None:
+        self.assert_success()
+
+    def test_locked_executable_leaves_old_pair_and_retry_succeeds(self) -> None:
+        self.assertNotEqual(self.apply("locked").returncode, 0)
+        self.assert_pair("old")
+        self.assertFalse(self.launched.exists())
+        self.assert_success()
+
+    def test_engine_copy_failure_keeps_old_pair_and_retry_succeeds(self) -> None:
+        self.assertNotEqual(self.apply("stage-engine").returncode, 0)
+        self.assert_pair("old")
+        self.assertFalse(self.launched.exists())
+        self.assert_success()
+
+    def test_engine_hash_checked_before_moving_old_pair(self) -> None:
+        (self.staged / "engine" / "hosting_sidecar" / "server.py").write_text("changed", encoding="utf-8")
+        result = subprocess.run(
+            ["cmd.exe", "/d", "/c", str(self.command)],
+            capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("payload hash mismatch", self.log.read_text(encoding="utf-8-sig"))
+        self.assert_pair("old")
+        self.assertFalse(self.launched.exists())
+
+    def test_engine_publish_failure_restores_old_pair(self) -> None:
+        self.assertNotEqual(self.apply("publish-engine").returncode, 0)
+        self.assert_pair("old")
+        self.assertFalse(self.launched.exists())
+        self.assertIn("Restored the previous executable and engine", self.log.read_text(encoding="utf-8-sig"))
+        self.assert_success()
+
+    def test_relaunch_failure_restores_old_pair(self) -> None:
+        self.assertNotEqual(self.apply("launch").returncode, 0)
+        self.assert_pair("old")
+        self.assertFalse(self.launched.exists())
+        self.assert_success()
+
+    def test_recovery_failure_keeps_backups_disables_launch_and_allows_retry(self) -> None:
+        self.assertNotEqual(self.apply("restore-engine").returncode, 0)
+        self.assertFalse(self.exe.exists())
+        self.assertFalse(self.launched.exists())
+        self.assertTrue((self.work / "pending").is_file())
+        self.assertEqual((self.work / "previous.exe").read_bytes(), b"old")
+        previous = self.work / "previous-engine" / "hosting_sidecar" / "server.py"
+        self.assertEqual(previous.read_bytes(), b"old")
+        self.assertIn("Do not start the app", (self.work / "RECOVERY.txt").read_text(encoding="utf-8-sig"))
+        self.assert_success()
 
 
 if __name__ == "__main__":
