@@ -4,6 +4,20 @@ use std::time::{Duration, Instant};
 // Bridge a coalesced gesture across the next 1 Hz patrol. Passive samples do not renew it.
 pub(crate) const MOVE_SIZE_GRACE: Duration = Duration::from_secs(2);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoveSizeEvent {
+    Start(Instant),
+    End(Instant),
+}
+
+impl MoveSizeEvent {
+    pub(crate) fn at(self) -> Instant {
+        match self {
+            Self::Start(at) | Self::End(at) => at,
+        }
+    }
+}
+
 /// Minimum physical window width/height configured on the Tauri host so Windows WM_GETMINMAXINFO
 /// never blocks SetWindowPos from shrinking the collapsed edge strip to `round(10.0 * scale)`.
 pub const MIN_WINDOW_PHYSICAL_WIDTH: u32 = 8;
@@ -498,7 +512,7 @@ pub fn compute_drawer_placement(boss: &BossWindowSnapshot) -> DockPlacement {
     }
 }
 
-/// Fit a native restore as one contiguous pair in the current physical work area.
+/// Fit a contiguous pair at the preferred position in the current physical work area.
 fn fit_restored_pair(
     boss: &BossWindowSnapshot,
     preferred: Rect,
@@ -648,7 +662,15 @@ enum NativeRestore {
         settled: bool,
         monitor: MonitorWorkArea,
     },
-    External { frame: Rect, monitor: MonitorWorkArea },
+    External { frame: Rect, monitor: MonitorWorkArea, pinned_drag: PinnedDrag },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinnedDrag {
+    None,
+    Moving,
+    // The writer can reject a stale snapshot. Only retry the same released frame.
+    AwaitingWrite,
 }
 
 impl DockStateMachine {
@@ -727,7 +749,7 @@ impl DockStateMachine {
 
     pub(crate) fn reconcile_at(
         &mut self, boss: Option<&BossWindowSnapshot>, normal_position: Option<Rect>,
-        arranged: Option<bool>, now: Instant, hook_gesture: Option<Instant>,
+        arranged: Option<bool>, now: Instant, hook_gesture: Option<MoveSizeEvent>,
     ) -> DockPlacement {
         let Some(snapshot) = boss else {
             self.native_restore = None;
@@ -780,11 +802,15 @@ impl DockStateMachine {
         }
 
         let monitor = snapshot.monitor;
+        let hook_gesture = hook_gesture.filter(|event| {
+            now.duration_since(event.at()) < MOVE_SIZE_GRACE
+                && self.gesture_cutoff.is_none_or(|cutoff| event.at() > cutoff)
+        });
+        let moving = snapshot.is_moving_or_sizing || matches!(hook_gesture, Some(MoveSizeEvent::Start(_)));
         let current_gesture = if snapshot.is_moving_or_sizing {
             Some(now)
         } else {
-            hook_gesture.filter(|at| now.duration_since(*at) < MOVE_SIZE_GRACE
-                && self.gesture_cutoff.is_none_or(|cutoff| *at > cutoff))
+            hook_gesture.map(MoveSizeEvent::at)
         };
         let last_zoomed_gesture = match self.native_restore {
             Some(NativeRestore::Maximized { last_move_size, monitor: previous, .. })
@@ -798,11 +824,19 @@ impl DockStateMachine {
             _ => None,
         };
         let normal_changed = matches!((previous_normal, normal_position), (Some(old), Some(new)) if old != new);
-        let same_external_frame = matches!(self.native_restore, Some(NativeRestore::External { frame, monitor: previous })
+        let same_external_frame = matches!(self.native_restore, Some(NativeRestore::External { frame, monitor: previous, .. })
             if frame == snapshot.frame_rect && previous == monitor);
+        let continuing_drag = match self.native_restore {
+            Some(NativeRestore::External { pinned_drag: PinnedDrag::Moving, .. }) => true,
+            Some(NativeRestore::External { pinned_drag: PinnedDrag::AwaitingWrite, .. }) => same_external_frame,
+            _ => false,
+        };
+        // A pull-down can start while the maximized pair is pinned and finish on another monitor.
+        let pinned_drag = continuing_drag || (self.is_pinned()
+            && (current_gesture.is_some() || last_zoomed_gesture.is_some()));
         let interactive = !snapshot.is_zoomed
             && (current_gesture.is_some() || arranged == Some(true) || last_zoomed_gesture.is_some()
-                || normal_changed || same_external_frame);
+                || normal_changed || same_external_frame || continuing_drag);
         let is_full = !interactive && is_boss_fullscreen_or_maximized(snapshot);
         if hwnd_switched && self.pseudo_fullscreen_active {
             if !is_full {
@@ -967,8 +1001,18 @@ impl DockStateMachine {
                 return placement;
             }
         } else if !snapshot.is_zoomed && (interactive || exiting_native) {
-            // Keep a near-full external zone external on the next patrol too.
-            self.native_restore = Some(NativeRestore::External { frame, monitor });
+            let pinned_drawer = pinned_drag && self.mode == DockMode::DockedDrawer;
+            if pinned_drawer && !moving && arranged == Some(false) {
+                placement = fit_restored_pair(snapshot, frame, placement);
+            }
+            let drag = if pinned_drawer && moving && arranged != Some(true) {
+                PinnedDrag::Moving
+            } else if placement.boss_target_rect.is_some() {
+                PinnedDrag::AwaitingWrite
+            } else {
+                PinnedDrag::None
+            };
+            self.native_restore = Some(NativeRestore::External { frame, monitor, pinned_drag: drag });
         } else {
             self.native_restore = None;
         }
@@ -985,6 +1029,13 @@ impl DockStateMachine {
         pinned: bool,
         boss: Option<&BossWindowSnapshot>,
     ) -> (DockPlacement, Option<SavedBossRestore>) {
+        // An explicit pin choice applies to the next windowed drag after restore.
+        self.windowed_pinned = pinned;
+        if !pinned {
+            if let Some(NativeRestore::External { pinned_drag, .. }) = &mut self.native_restore {
+                *pinned_drag = PinnedDrag::None;
+            }
+        }
         let in_pseudo = self.pseudo_fullscreen_active
             || boss
                 .map(is_boss_fullscreen_or_maximized)
@@ -1012,7 +1063,6 @@ impl DockStateMachine {
             return (self.reconcile(boss), None);
         }
 
-        self.windowed_pinned = pinned;
         self.desired_attached_mode = Some(DockMode::DockedDrawer);
         if boss.is_some() {
             self.mode = DockMode::DockedDrawer;
@@ -1705,6 +1755,104 @@ mod tests {
     }
 
     #[test]
+    fn pinned_move_fits_the_released_pair_on_each_axis() {
+        let mon = gate0_175_monitor();
+        let original = make_boss(1, Rect::new(55, 60, 1500, 1160), mon);
+        for (released, fitted) in [
+            // Reported 2630 x 1617 joint lower-right on a 2560 x 1516 work area.
+            (Rect::new(70, 126, 1965, 1617), Rect::new(0, 25, 1895, 1516)),
+            (Rect::new(312, 75, 2012, 1175), Rect::new(195, 75, 1895, 1175)),
+            (Rect::new(83, 800, 1483, 1800), Rect::new(83, 516, 1483, 1516)),
+            (Rect::new(150, 140, 1600, 1200), Rect::new(150, 140, 1600, 1200)),
+        ] {
+            let mut sm = DockStateMachine::new();
+            sm.set_pinned(true, Some(&original));
+            let mut observed = make_boss(1, released, mon);
+            observed.is_moving_or_sizing = true;
+            let active = sm.reconcile(Some(&observed));
+            assert_eq!(active.boss_target_rect, None);
+            assert_eq!(active.sidebar_rect.unwrap().left, released.right);
+            observed.is_moving_or_sizing = false; // patrol fallback when END was missed
+            for _ in 0..2 {
+                let p = sm.reconcile(Some(&observed));
+                assert_eq!(p.boss_target_rect, (fitted != released).then_some(fitted));
+                assert_eq!(p.sidebar_rect, Some(Rect::new(fitted.right, fitted.top, fitted.right + 665, fitted.bottom)));
+            }
+            observed.frame_rect = fitted;
+            assert_eq!(sm.reconcile(Some(&observed)).boss_target_rect, None);
+        }
+    }
+
+    #[test]
+    fn cold_pinned_pull_down_fits_the_end_frame_without_a_move_sample() {
+        let mon = gate0_175_monitor();
+        let mut zoom = make_boss(1, mon.work_rect, mon);
+        zoom.is_zoomed = true;
+        let now = Instant::now();
+        let mut sm = DockStateMachine::new();
+        sm.reconcile_at(Some(&zoom), None, Some(false), now, None);
+        let end = Some(MoveSizeEvent::End(now));
+        let pulled = make_boss(1, Rect::new(12, 0, 1907, 1491), mon);
+        let p = sm.reconcile_at(Some(&pulled), None, Some(false), now, end);
+        assert_eq!(p.boss_target_rect, Some(Rect::new(0, 0, 1895, 1491)));
+        assert_eq!(p.sidebar_rect, Some(Rect::new(1895, 0, 2560, 1491)));
+        // A different window placement supersedes a rejected or delayed write.
+        let zone = make_boss(1, Rect::new(1400, 50, 2500, 1000), mon);
+        assert_eq!(sm.reconcile(Some(&zone)).boss_target_rect, None);
+    }
+
+    #[test]
+    fn move_events_after_caption_restore_respect_the_explicit_pin() {
+        let mon = gate0_175_monitor();
+        let now = Instant::now();
+        let mut zoom = make_boss(1, mon.work_rect, mon);
+        zoom.is_zoomed = true;
+        let restored = make_boss(1, Rect::new(0, 25, 1895, 1516), mon);
+        let moved = make_boss(1, Rect::new(70, 126, 1965, 1617), mon);
+        for pinned in [false, true] {
+            let mut sm = DockStateMachine::new();
+            sm.set_pinned(pinned, Some(&zoom));
+            sm.reconcile_at(Some(&restored), None, Some(false), now, None);
+            let start = now + Duration::from_millis(10);
+            let end = start + Duration::from_millis(50);
+            let live = sm.reconcile_at(Some(&moved), None, Some(false), start, Some(MoveSizeEvent::Start(start)));
+            assert_eq!(live.boss_target_rect, None);
+            assert_eq!(live.sidebar_rect.unwrap().right, 2630);
+            let released = sm.reconcile_at(Some(&moved), None, Some(false), end, Some(MoveSizeEvent::End(end)));
+            assert_eq!(released.boss_target_rect, pinned.then_some(restored.frame_rect));
+        }
+    }
+
+    #[test]
+    fn pinned_drag_uses_the_destination_work_area_and_yields_to_snap() {
+        let primary = gate0_175_monitor();
+        let left = MonitorWorkArea {
+            monitor_rect: Rect::new(-1920, -1000, 0, 80),
+            work_rect: Rect::new(-1920, -960, 0, 80),
+            dpi_x: 96,
+            dpi_y: 96,
+        };
+        let mut original = make_boss(1, Rect::new(80, 45, 1350, 1045), primary);
+        let mut sm = DockStateMachine::new();
+        sm.set_pinned(true, Some(&original));
+        original.is_moving_or_sizing = true;
+        sm.reconcile(Some(&original));
+        let dropped = make_boss(1, Rect::new(-1410, -1000, -110, 0), left);
+        let p = sm.reconcile(Some(&dropped));
+        assert_eq!(p.boss_target_rect, Some(Rect::new(-1680, -960, -380, 40)));
+        assert_eq!(p.sidebar_rect, Some(Rect::new(-380, -960, 0, 40)));
+
+        for right in [1470, 1894, 1895, 2560] {
+            let snapped = make_boss(1, Rect::new(right - 1470, 0, right, 1516), primary);
+            let now = Instant::now();
+            let p = sm.reconcile_at(Some(&snapped), None, Some(true), now, Some(MoveSizeEvent::End(now)));
+            assert_eq!(p.boss_target_rect, None);
+            assert_eq!(p.sidebar_rect.unwrap().left, right);
+            assert_eq!(sm.reconcile(Some(&snapped)), p);
+        }
+    }
+
+    #[test]
     fn released_drag_and_unsignaled_snap_keep_the_first_system_frame() {
         let mon = gate0_175_monitor();
         let original = make_boss(0x501, Rect::new(68, 61, 1836, 1301), mon);
@@ -1841,7 +1989,7 @@ mod tests {
         for elapsed in [MOVE_SIZE_GRACE / 2, MOVE_SIZE_GRACE] {
             let mut sm = DockStateMachine::new();
             sm.reconcile_at(Some(&original), normal, Some(false), start, None);
-            sm.reconcile_at(Some(&zoom), normal, Some(false), start, Some(start));
+            sm.reconcile_at(Some(&zoom), normal, Some(false), start, Some(MoveSizeEvent::Start(start)));
             for n in 1..=4 {
                 sm.reconcile_at(Some(&zoom), normal, Some(false), start + elapsed * n / 5, None);
             }
@@ -1853,7 +2001,7 @@ mod tests {
             sm.reconcile_at(Some(settled), normal, Some(false), until, None);
             // Late delivery from the previous episode is still inside the grace
             // period in the first case. It cannot turn the next restore into a drag.
-            sm.reconcile_at(Some(&zoom), normal, Some(false), until, Some(start));
+            sm.reconcile_at(Some(&zoom), normal, Some(false), until, Some(MoveSizeEvent::Start(start)));
             let displaced = make_boss(1, Rect::new(396, 49, 2164, 1289), mon);
             assert_eq!(sm.reconcile_at(Some(&displaced), normal, Some(false), until, None).boss_target_rect,
                        Some(settled.frame_rect));

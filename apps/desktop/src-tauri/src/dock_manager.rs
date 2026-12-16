@@ -646,7 +646,7 @@ mod win_imp {
         compute_hud_bar_rect, compute_offscreen_recovery_rect,
         compute_standalone_auth_rect_anchored, compute_standalone_auth_rect_for_height,
         enforce_strip_width_needs_retry, is_eligible_boss_window, FrameInsets, MonitorWorkArea,
-        Rect, SavedBossRestore,
+        MoveSizeEvent, Rect, SavedBossRestore,
     };
 
     const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
@@ -660,23 +660,33 @@ mod win_imp {
     #[derive(Default)]
     struct MoveSizeEvents {
         target: Option<(isize, u32)>,
-        pending: Option<std::time::Instant>,
+        pending: Option<MoveSizeEvent>,
     }
 
     impl MoveSizeEvents {
-        fn record(&mut self, target: (isize, u32), at: std::time::Instant) {
+        fn record(&mut self, target: (isize, u32), event: MoveSizeEvent) {
             if self.target == Some(target) {
-                self.pending = self.pending.max(Some(at));
+                // Out-of-context WinEvents are delivered in order, including same-tick START/END.
+                self.pending = Some(event);
             }
         }
 
         fn pending(&self) -> bool {
-            self.pending.is_some_and(|at| at.elapsed() < crate::dock_geometry::MOVE_SIZE_GRACE)
+            self.pending.is_some_and(|event| event.at().elapsed() < crate::dock_geometry::MOVE_SIZE_GRACE)
         }
 
-        fn take(&mut self) -> Option<((isize, u32), std::time::Instant)> {
-            let at = self.pending.take().filter(|at| at.elapsed() < crate::dock_geometry::MOVE_SIZE_GRACE)?;
-            Some((self.target?, at))
+        fn take(&mut self) -> Option<((isize, u32), MoveSizeEvent)> {
+            if !self.pending() {
+                self.pending = None;
+                return None;
+            }
+            let event = self.pending?;
+            // GUI-thread sampling can momentarily miss a move. Keep START until END or
+            // the original grace deadline, without renewing the gesture timestamp.
+            if matches!(event, MoveSizeEvent::End(_)) {
+                self.pending = None;
+            }
+            Some((self.target?, event))
         }
 
         fn track(&mut self, target: Option<(isize, u32)>) {
@@ -694,20 +704,24 @@ mod win_imp {
         let target = (1, 100);
         let now = std::time::Instant::now();
         events.track(Some(target));
-        events.record((2, 100), now);
-        events.record((1, 200), now);
+        let start = MoveSizeEvent::Start(now);
+        let end = MoveSizeEvent::End(now);
+        events.record((2, 100), end);
+        events.record((1, 200), end);
         assert_eq!(events.take(), None);
-        events.record(target, now); // start and end before one reconcile
-        events.record(target, now);
+        events.record(target, start); // start and end before one reconcile
+        events.record(target, end);
         events.track(Some(target));
-        assert_eq!(events.take(), Some((target, now)));
+        assert_eq!(events.take(), Some((target, end)));
         assert_eq!(events.take(), None);
-        events.record(target, now); // new gesture during a snapshot
+        events.record(target, start); // new gesture during a snapshot
         assert!(events.pending());
+        assert_eq!(events.take(), Some((target, start)));
+        assert_eq!(events.take(), Some((target, start)));
         events.track(Some((1, 200)));
         assert_eq!(events.take(), None);
         events.track(Some(target));
-        events.record(target, now - crate::dock_geometry::MOVE_SIZE_GRACE);
+        events.record(target, MoveSizeEvent::End(now - crate::dock_geometry::MOVE_SIZE_GRACE));
         assert!(!events.pending());
         assert_eq!(events.take(), None);
     }
@@ -731,7 +745,13 @@ mod win_imp {
             let age = std::time::Duration::from_millis(tick.wrapping_sub(event_time) as u64);
             if age < crate::dock_geometry::MOVE_SIZE_GRACE {
                 if let Ok(mut events) = MOVE_SIZE.lock() {
-                    events.record((hwnd.0 as isize, pid), std::time::Instant::now() - age);
+                    let at = std::time::Instant::now() - age;
+                    let gesture = if event == EVENT_SYSTEM_MOVESIZESTART {
+                        MoveSizeEvent::Start(at)
+                    } else {
+                        MoveSizeEvent::End(at)
+                    };
+                    events.record((hwnd.0 as isize, pid), gesture);
                 }
             }
         }
@@ -915,14 +935,14 @@ mod win_imp {
                     (normal_position(hwnd), window_arranged(hwnd))
                 });
                 g.last_normal_position = normal;
-                let hook_gesture = gesture.and_then(|(id, at)| {
-                    snapshot.as_ref().filter(|s| (s.hwnd, s.pid) == id).map(|_| at)
+                let hook_gesture = gesture.and_then(|(id, event)| {
+                    snapshot.as_ref().filter(|s| (s.hwnd, s.pid) == id).map(|_| event)
                 });
                 let placement = g.sm.reconcile_at(
                     snapshot.as_ref(), normal, arranged, std::time::Instant::now(), hook_gesture,
                 );
                 if let Some(snap) = snapshot.as_mut() {
-                    snap.is_moving_or_sizing |= hook_gesture.is_some();
+                    snap.is_moving_or_sizing |= matches!(hook_gesture, Some(MoveSizeEvent::Start(_)));
                 }
 
                 let next_event = if let Some(ref snap) = snapshot {
