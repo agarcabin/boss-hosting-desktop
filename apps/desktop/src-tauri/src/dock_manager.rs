@@ -61,6 +61,8 @@ struct DockInner {
     sm: DockStateMachine,
     sidebar_hwnd: isize,
     last_snapshot: Option<BossWindowSnapshot>,
+    #[cfg(windows)]
+    last_normal_position: Option<crate::dock_geometry::Rect>,
     last_event: BossWindowEvent,
     focus_input_mode: bool,
     standalone_auth: bool,
@@ -71,11 +73,23 @@ struct DockInner {
 }
 
 impl DockInner {
+    #[cfg(windows)]
+    fn apply_placement(&mut self, sidebar: isize, boss: Option<&BossWindowSnapshot>, placement: DockPlacement) {
+        if let (Some(snap), Some((before, after))) =
+            (boss, win_imp::apply_placement(sidebar, boss, placement, self.last_normal_position))
+        {
+            self.sm.observe_host_normal_write(snap, before, after);
+            self.last_normal_position = Some(after);
+        }
+    }
+
     fn new() -> Self {
         Self {
             sm: DockStateMachine::new(),
             sidebar_hwnd: 0,
             last_snapshot: None,
+            #[cfg(windows)]
+            last_normal_position: None,
             last_event: BossWindowEvent::default(),
             focus_input_mode: false,
             standalone_auth: false,
@@ -187,7 +201,7 @@ impl DockManager {
         #[cfg(windows)]
         {
             win_imp::apply_sidebar_ex_style(sidebar_hwnd, false);
-            win_imp::apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
+            g.apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
             win_imp::signal_reconcile_now();
         }
         #[cfg(not(windows))]
@@ -311,7 +325,7 @@ impl DockManager {
             if let Some(restore) = restore_opt {
                 win_imp::restore_boss_window(restore);
             }
-            win_imp::apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
+            g.apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
         }
         #[cfg(not(windows))]
         {
@@ -346,7 +360,7 @@ impl DockManager {
             if let Some(restore) = restore_opt {
                 win_imp::restore_boss_window(restore);
             }
-            win_imp::apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
+            g.apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
         }
         #[cfg(not(windows))]
         {
@@ -380,7 +394,7 @@ impl DockManager {
 
         #[cfg(windows)]
         {
-            win_imp::apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
+            g.apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
         }
         #[cfg(not(windows))]
         {
@@ -414,7 +428,7 @@ impl DockManager {
 
         #[cfg(windows)]
         {
-            win_imp::apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
+            g.apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
         }
         #[cfg(not(windows))]
         {
@@ -640,34 +654,35 @@ mod win_imp {
     static HOOK_SIGNAL_TX: OnceLock<Mutex<Option<mpsc::SyncSender<()>>>> = OnceLock::new();
     // Retain the gesture for the selected (HWND, PID) even if the wake channel is full.
     static MOVE_SIZE: Mutex<MoveSizeEvents> = Mutex::new(MoveSizeEvents {
-        target: None, pending: false,
+        target: None, pending: None,
     });
 
     #[derive(Default)]
     struct MoveSizeEvents {
         target: Option<(isize, u32)>,
-        pending: bool,
+        pending: Option<std::time::Instant>,
     }
 
     impl MoveSizeEvents {
-        fn record(&mut self, target: (isize, u32)) {
+        fn record(&mut self, target: (isize, u32), at: std::time::Instant) {
             if self.target == Some(target) {
-                self.pending = true;
+                self.pending = self.pending.max(Some(at));
             }
         }
 
-        fn take(&mut self) -> Option<(isize, u32)> {
-            if std::mem::take(&mut self.pending) {
-                self.target
-            } else {
-                None
-            }
+        fn pending(&self) -> bool {
+            self.pending.is_some_and(|at| at.elapsed() < crate::dock_geometry::MOVE_SIZE_GRACE)
+        }
+
+        fn take(&mut self) -> Option<((isize, u32), std::time::Instant)> {
+            let at = self.pending.take().filter(|at| at.elapsed() < crate::dock_geometry::MOVE_SIZE_GRACE)?;
+            Some((self.target?, at))
         }
 
         fn track(&mut self, target: Option<(isize, u32)>) {
             if self.target != target {
                 self.target = target;
-                self.pending = false;
+                self.pending = None;
             }
         }
     }
@@ -677,18 +692,23 @@ mod win_imp {
     fn coalesced_move_size_survives_release_and_is_scoped_to_the_selected_window() {
         let mut events = MoveSizeEvents::default();
         let target = (1, 100);
+        let now = std::time::Instant::now();
         events.track(Some(target));
-        events.record((2, 100));
-        events.record((1, 200));
+        events.record((2, 100), now);
+        events.record((1, 200), now);
         assert_eq!(events.take(), None);
-        events.record(target); // start and end before one reconcile
-        events.record(target);
+        events.record(target, now); // start and end before one reconcile
+        events.record(target, now);
         events.track(Some(target));
-        assert_eq!(events.take(), Some(target));
+        assert_eq!(events.take(), Some((target, now)));
         assert_eq!(events.take(), None);
-        events.record(target); // new gesture during a snapshot
-        assert!(events.pending);
+        events.record(target, now); // new gesture during a snapshot
+        assert!(events.pending());
         events.track(Some((1, 200)));
+        assert_eq!(events.take(), None);
+        events.track(Some(target));
+        events.record(target, now - crate::dock_geometry::MOVE_SIZE_GRACE);
+        assert!(!events.pending());
         assert_eq!(events.take(), None);
     }
 
@@ -699,7 +719,7 @@ mod win_imp {
         id_object: i32,
         id_child: i32,
         _event_thread: u32,
-        _event_time: u32,
+        event_time: u32,
     ) {
         if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd.is_invalid() {
             return;
@@ -707,8 +727,12 @@ mod win_imp {
         if matches!(event, EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND) {
             let mut pid = 0;
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if let Ok(mut events) = MOVE_SIZE.lock() {
-                events.record((hwnd.0 as isize, pid));
+            let tick = windows::Win32::System::SystemInformation::GetTickCount();
+            let age = std::time::Duration::from_millis(tick.wrapping_sub(event_time) as u64);
+            if age < crate::dock_geometry::MOVE_SIZE_GRACE {
+                if let Ok(mut events) = MOVE_SIZE.lock() {
+                    events.record((hwnd.0 as isize, pid), std::time::Instant::now() - age);
+                }
             }
         }
         if let Some(slot) = HOOK_SIGNAL_TX.get() {
@@ -825,7 +849,7 @@ mod win_imp {
         // secondary display), safely pull it back onto the primary monitor work area.
         if let Some(ref snap) = snapshot {
             if snap.is_visible && !snap.is_iconic && !snap.is_moving_or_sizing
-                && gesture != Some((snap.hwnd, snap.pid))
+                && gesture.map(|(id, _)| id) != Some((snap.hwnd, snap.pid))
             {
                 if let Some(recovery_rect) =
                     compute_offscreen_recovery_rect(snap.frame_rect, snap.monitor)
@@ -849,11 +873,9 @@ mod win_imp {
             };
             if let Ok(mut events) = MOVE_SIZE.lock() {
                 events.track(snapshot.as_ref().map(|s| (s.hwnd, s.pid)));
-                if let Some(snap) = snapshot.as_mut() {
-                    snap.is_moving_or_sizing |= gesture == Some((snap.hwnd, snap.pid));
-                }
             }
             g.last_snapshot = snapshot.clone();
+            g.last_normal_position = None;
 
             if g.standalone_auth || g.bootstrap_hold {
                 let next_event = BossWindowEvent {
@@ -888,15 +910,20 @@ mod win_imp {
                 g.last_event = next_event.clone();
                 (g.sidebar_hwnd, None, if changed { Some(next_event) } else { None })
             } else {
-                let (normal, arranged) = snapshot.as_ref().map_or((None, false), |snap| {
+                let (normal, arranged) = snapshot.as_ref().map_or((None, None), |snap| {
                     let hwnd = HWND(snap.hwnd as *mut c_void);
-                    let arranged = window_arranged(hwnd);
-                    // Without a shell-state observation, rcNormalPosition alone cannot
-                    // distinguish a snapped window from a caption-button restore.
-                    let normal = if arranged == Some(false) { normal_position(hwnd) } else { None };
-                    (normal, arranged == Some(true))
+                    (normal_position(hwnd), window_arranged(hwnd))
                 });
-                let placement = g.sm.reconcile_native(snapshot.as_ref(), normal, arranged);
+                g.last_normal_position = normal;
+                let hook_gesture = gesture.and_then(|(id, at)| {
+                    snapshot.as_ref().filter(|s| (s.hwnd, s.pid) == id).map(|_| at)
+                });
+                let placement = g.sm.reconcile_at(
+                    snapshot.as_ref(), normal, arranged, std::time::Instant::now(), hook_gesture,
+                );
+                if let Some(snap) = snapshot.as_mut() {
+                    snap.is_moving_or_sizing |= hook_gesture.is_some();
+                }
 
                 let next_event = if let Some(ref snap) = snapshot {
                     BossWindowEvent {
@@ -943,14 +970,25 @@ mod win_imp {
                 g.last_event = next_event.clone();
                 (
                     g.sidebar_hwnd,
-                    Some(placement),
+                    Some((placement, normal)),
                     if changed { Some(next_event) } else { None },
                 )
             }
         };
 
-        if let Some(placement) = maybe_placement {
-            apply_placement(sidebar_hwnd, snapshot.as_ref(), placement);
+        if let Some((placement, normal)) = maybe_placement {
+            if let (Some(snap), Some((before, after))) =
+                (snapshot.as_ref(), apply_placement(sidebar_hwnd, snapshot.as_ref(), placement, normal))
+            {
+                if let Ok(mut g) = inner.lock() {
+                    g.sm.observe_host_normal_write(snap, before, after);
+                    if g.last_normal_position == Some(before)
+                        && g.last_snapshot.as_ref().is_some_and(|s| (s.hwnd, s.pid) == (snap.hwnd, snap.pid))
+                    {
+                        g.last_normal_position = Some(after);
+                    }
+                }
+            }
         }
 
         if let Some(ev) = event_to_emit {
@@ -1227,29 +1265,31 @@ mod win_imp {
         sidebar_hwnd_raw: isize,
         boss: Option<&BossWindowSnapshot>,
         placement: DockPlacement,
-    ) {
+        observed_normal: Option<Rect>,
+    ) -> Option<(Rect, Rect)> {
+        let mut normal_write = None;
         if sidebar_hwnd_raw == 0 {
-            return;
+            return None;
         }
         let sidebar_hwnd = HWND(sidebar_hwnd_raw as *mut c_void);
         unsafe {
             if !IsWindow(sidebar_hwnd).as_bool() {
-                return;
+                return None;
             }
 
             if !placement.visible {
                 let _ = ShowWindow(sidebar_hwnd, SW_HIDE);
-                return;
+                return None;
             }
 
             let Some(boss_snap) = boss else {
                 let _ = ShowWindow(sidebar_hwnd, SW_HIDE);
-                return;
+                return None;
             };
             let boss_hwnd = HWND(boss_snap.hwnd as *mut c_void);
             if !IsWindow(boss_hwnd).as_bool() {
                 let _ = ShowWindow(sidebar_hwnd, SW_HIDE);
-                return;
+                return None;
             }
 
             let effective_sb_rect = placement.sidebar_rect;
@@ -1258,24 +1298,29 @@ mod win_imp {
             // For a normal-window restore, position BOSS before attaching the sidebar.
             if let Some(boss_visible_target) = placement.boss_target_rect {
                 let Some((current_frame, insets)) = read_window_frame_and_insets(boss_hwnd) else {
-                    return;
+                    return None;
                 };
+                let before = normal_position(boss_hwnd);
+                let mut pid = 0;
+                GetWindowThreadProcessId(boss_hwnd, Some(&mut pid));
                 if IsIconic(boss_hwnd).as_bool()
+                    || pid != boss_snap.pid
+                    || (observed_normal.is_some() && before != observed_normal)
                     || IsZoomed(boss_hwnd).as_bool() != boss_snap.is_zoomed
                     || (current_frame != boss_snap.frame_rect && current_frame != boss_visible_target)
                 {
                     signal_reconcile_now();
-                    return;
+                    return None;
                 }
                 // The next hook wake or patrol reconciles a user placement. Don't
                 // resignal in a tight loop while an interactive gesture is active.
                 if boss_snap.is_moving_or_sizing || is_moving_or_sizing(boss_hwnd)
                     || window_arranged(boss_hwnd) == Some(true)
                     || MOVE_SIZE.lock().is_ok_and(|events| {
-                        events.target == Some((boss_snap.hwnd, boss_snap.pid)) && events.pending
+                        events.target == Some((boss_snap.hwnd, boss_snap.pid)) && events.pending()
                     })
                 {
-                    return;
+                    return None;
                 }
                 if current_frame != boss_visible_target {
                     let boss_outer = insets.expand_visible_rect(boss_visible_target);
@@ -1288,7 +1333,16 @@ mod win_imp {
                         boss_outer.height(),
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
                     ).is_err() {
-                        return;
+                        return None;
+                    }
+                    // Only acknowledge a normal-rectangle change observed across our
+                    // successful write to the same HWND in the same maximize state.
+                    if let Some((old, new)) = before.zip(normal_position(boss_hwnd)) {
+                        if old != new && IsZoomed(boss_hwnd).as_bool() == boss_snap.is_zoomed
+                            && read_window_frame_and_insets(boss_hwnd).map(|p| p.0) == Some(boss_visible_target)
+                        {
+                            normal_write = Some((old, new));
+                        }
                     }
                 }
             }
@@ -1335,6 +1389,7 @@ mod win_imp {
                 }
             }
         }
+        normal_write
     }
 
     fn move_hwnd_visible_rect(

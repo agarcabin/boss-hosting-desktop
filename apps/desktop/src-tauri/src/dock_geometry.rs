@@ -1,4 +1,8 @@
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+
+// Bridge a coalesced gesture across the next 1 Hz patrol. Passive samples do not renew it.
+pub(crate) const MOVE_SIZE_GRACE: Duration = Duration::from_secs(2);
 
 /// Minimum physical window width/height configured on the Tauri host so Windows WM_GETMINMAXINFO
 /// never blocks SetWindowPos from shrinking the collapsed edge strip to `round(10.0 * scale)`.
@@ -616,6 +620,8 @@ pub struct DockStateMachine {
     last_boss_identity: Option<(isize, u32)>,
     last_windowed_frame: Option<(Rect, MonitorWorkArea)>,
     native_restore: Option<NativeRestore>,
+    // Ignore queued WinEvents from an episode that already returned to windowed mode.
+    gesture_cutoff: Option<Instant>,
     /// Tracks whether user prefers drawer expanded or strip collapsed in windowed mode.
     desired_attached_mode: Option<DockMode>,
     /// User's explicit pin preference while BOSS is in normal windowed mode.
@@ -634,16 +640,38 @@ enum NativeRestore {
     Maximized {
         normal_position: Option<Rect>,
         monitor: MonitorWorkArea,
-        move_size: bool,
+        last_move_size: Option<Instant>,
     },
     Windowed {
+        normal_position: Option<Rect>,
         target: Option<Rect>,
         settled: bool,
         monitor: MonitorWorkArea,
     },
+    External { frame: Rect, monitor: MonitorWorkArea },
 }
 
 impl DockStateMachine {
+    /// Only the HWND writer may advance the saved workspace coordinates. A new
+    /// rcNormalPosition observed by the patrol alone belongs to the external window.
+    pub(crate) fn observe_host_normal_write(
+        &mut self, boss: &BossWindowSnapshot, before: Rect, after: Rect,
+    ) {
+        if self.last_boss_identity != Some((boss.hwnd, boss.pid)) {
+            return;
+        }
+        let saved = match &mut self.native_restore {
+            Some(NativeRestore::Maximized { normal_position, monitor, .. })
+                if boss.is_zoomed && *monitor == boss.monitor => normal_position,
+            Some(NativeRestore::Windowed { normal_position, monitor, .. })
+                if !boss.is_zoomed && *monitor == boss.monitor => normal_position,
+            _ => return,
+        };
+        if *saved == Some(before) {
+            *saved = Some(after);
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -694,7 +722,16 @@ impl DockStateMachine {
         normal_position: Option<Rect>,
         arranged: bool,
     ) -> DockPlacement {
+        self.reconcile_at(boss, normal_position, Some(arranged), Instant::now(), None)
+    }
+
+    pub(crate) fn reconcile_at(
+        &mut self, boss: Option<&BossWindowSnapshot>, normal_position: Option<Rect>,
+        arranged: Option<bool>, now: Instant, hook_gesture: Option<Instant>,
+    ) -> DockPlacement {
         let Some(snapshot) = boss else {
+            self.native_restore = None;
+            self.gesture_cutoff = Some(now);
             self.mode = DockMode::DetachedHidden;
             return DockPlacement {
                 mode: DockMode::DetachedHidden,
@@ -717,6 +754,8 @@ impl DockStateMachine {
                 snapshot.frame_rect,
             )
         {
+            self.native_restore = None;
+            self.gesture_cutoff = Some(now);
             self.mode = DockMode::DetachedHidden;
             return DockPlacement {
                 mode: DockMode::DetachedHidden,
@@ -737,12 +776,33 @@ impl DockStateMachine {
         if hwnd_switched {
             self.last_windowed_frame = None;
             self.native_restore = None;
+            self.gesture_cutoff = Some(now);
         }
 
-        let last_zoomed_gesture = matches!(self.native_restore,
-            Some(NativeRestore::Maximized { move_size: true, .. }));
+        let monitor = snapshot.monitor;
+        let current_gesture = if snapshot.is_moving_or_sizing {
+            Some(now)
+        } else {
+            hook_gesture.filter(|at| now.duration_since(*at) < MOVE_SIZE_GRACE
+                && self.gesture_cutoff.is_none_or(|cutoff| *at > cutoff))
+        };
+        let last_zoomed_gesture = match self.native_restore {
+            Some(NativeRestore::Maximized { last_move_size, monitor: previous, .. })
+                if previous == monitor => last_move_size.filter(|at| now.duration_since(*at) < MOVE_SIZE_GRACE),
+            _ => None,
+        };
+        let previous_normal = match self.native_restore {
+            Some(NativeRestore::Maximized { normal_position, monitor: previous, .. })
+            | Some(NativeRestore::Windowed { normal_position, monitor: previous, .. })
+                if previous == monitor => normal_position,
+            _ => None,
+        };
+        let normal_changed = matches!((previous_normal, normal_position), (Some(old), Some(new)) if old != new);
+        let same_external_frame = matches!(self.native_restore, Some(NativeRestore::External { frame, monitor: previous })
+            if frame == snapshot.frame_rect && previous == monitor);
         let interactive = !snapshot.is_zoomed
-            && (snapshot.is_moving_or_sizing || arranged || last_zoomed_gesture);
+            && (current_gesture.is_some() || arranged == Some(true) || last_zoomed_gesture.is_some()
+                || normal_changed || same_external_frame);
         let is_full = !interactive && is_boss_fullscreen_or_maximized(snapshot);
         if hwnd_switched && self.pseudo_fullscreen_active {
             if !is_full {
@@ -765,32 +825,25 @@ impl DockStateMachine {
         // (never leaving a wide dark block on the right).
         let exiting_native = matches!(self.native_restore, Some(NativeRestore::Maximized { .. }))
             && !snapshot.is_zoomed;
-        let monitor = snapshot.monitor;
-        let same_maximized_monitor = matches!(self.native_restore,
-            Some(NativeRestore::Maximized { monitor: previous, .. }) if previous == monitor);
-        let leaving_joint_target = if exiting_native && same_maximized_monitor && self.pseudo_fullscreen_active {
-            compute_pseudo_fullscreen_placement(snapshot, !self.pseudo_fullscreen_collapsed, false)
-                .boss_target_rect
-        } else {
-            None
-        };
-        let previous_normal = match self.native_restore {
-            Some(NativeRestore::Maximized { normal_position, monitor: previous, .. })
-                if previous == monitor => normal_position,
-            _ => None,
-        };
+        if exiting_native {
+            self.gesture_cutoff = Some(now);
+        }
         // Native restore can report an intermediate frame. Keep fitting until the
         // correction is observed, then release on the next move or monitor change.
         let fitting_restore = !snapshot.is_zoomed && matches!(
             self.native_restore,
-            Some(NativeRestore::Windowed { settled, target, monitor: previous })
+            Some(NativeRestore::Windowed { settled, target, monitor: previous, .. })
                 if previous == monitor && (!settled || target == Some(snapshot.frame_rect))
         );
         if snapshot.is_zoomed {
             self.native_restore = Some(NativeRestore::Maximized {
-                normal_position: normal_position.or(previous_normal),
+                normal_position: if matches!(self.native_restore, Some(NativeRestore::Maximized { .. })) {
+                    previous_normal.or(normal_position)
+                } else {
+                    normal_position
+                },
                 monitor,
-                move_size: snapshot.is_moving_or_sizing,
+                last_move_size: current_gesture.max(last_zoomed_gesture),
             });
         }
         if is_full && !self.pseudo_fullscreen_active && !fitting_restore && !exiting_native {
@@ -888,25 +941,24 @@ impl DockStateMachine {
         let cold_frame_outside_work = previous_normal.is_none() && previous_frame.is_none()
             && (frame.left < work.left || frame.top < work.top
                 || frame.right > work.right || frame.bottom > work.bottom);
-        let confirmed_restore = previous_normal.is_some() && previous_normal == normal_position;
+        let confirmed_restore = arranged == Some(false)
+            && previous_normal.is_some() && previous_normal == normal_position;
+        if exiting_native && !interactive && joint_frame && previous_normal.is_some() && normal_position.is_none() {
+            // A transient read failure cannot establish ownership of this frame.
+            // Keep the saved comparison point for the next native observation.
+            return placement;
+        }
         let starting_restore = exiting_native
-            && (confirmed_restore || joint_frame || cold_frame_outside_work);
+            && (confirmed_restore || (previous_frame.is_none() && joint_frame) || cold_frame_outside_work);
         if !interactive && (fitting_restore || starting_restore) {
-            // A near-joint frame may be a shell placement. Observe it without writing.
-            // Only an exact joint target with known normal bounds can be corrected early.
-            let exact_joint = previous_frame.is_some() && leaving_joint_target == Some(frame);
-            if exiting_native && joint_frame && previous_frame.is_some()
-                && !exact_joint && !confirmed_restore
-            {
-                // Preserve the pending maximize observation. A later native sample can
-                // confirm restore; an arbitrary shell layout can leave freely.
-                return placement;
-            }
-            if !joint_frame || exact_joint {
+            // The joint frame also occurs during a genuine restore. Only move it
+            // early when native observations confirm the saved ordinary bounds.
+            if !joint_frame || (confirmed_restore && previous_frame.is_some()) {
                 placement = fit_restored_pair(snapshot, previous_frame.unwrap_or(frame), placement);
             }
             let settled = !joint_frame && placement.boss_target_rect.is_none();
             self.native_restore = Some(NativeRestore::Windowed {
+                normal_position: previous_normal.or(normal_position),
                 target: placement.boss_target_rect.or(settled.then_some(frame)),
                 settled,
                 monitor,
@@ -914,6 +966,9 @@ impl DockStateMachine {
             if !settled {
                 return placement;
             }
+        } else if !snapshot.is_zoomed && (interactive || exiting_native) {
+            // Keep a near-full external zone external on the next patrol too.
+            self.native_restore = Some(NativeRestore::External { frame, monitor });
         } else {
             self.native_restore = None;
         }
@@ -1097,6 +1152,7 @@ impl DockStateMachine {
         self.pseudo_fullscreen_collapsed = false;
         self.fullscreen_user_unpinned = false;
         self.native_restore = None;
+        self.gesture_cutoff = Some(Instant::now());
         self.last_windowed_frame = None;
         if self.mode == DockMode::PinnedSplit {
             self.mode = DockMode::DockedDrawer;
@@ -1533,13 +1589,15 @@ mod tests {
         let mut sm = DockStateMachine::new();
         sm.reconcile(Some(&original));
         for _ in 0..5 {
-            let paired = sm.reconcile(Some(&maximized));
+            let normal = Some(original.frame_rect);
+            let paired = sm.reconcile_native(Some(&maximized), normal, false);
             assert_eq!(paired.boss_target_rect, Some(Rect::new(0, 0, 1895, 1516)));
             assert_eq!(paired.sidebar_rect, Some(Rect::new(1895, 0, 2560, 1516)));
             // The native flag can clear before the final frame arrives. A stale
             // pre-move snapshot must not consume the pending normal placement.
             let intermediate = make_boss(original.hwnd, paired.boss_target_rect.unwrap(), mon);
-            assert_eq!(sm.reconcile(Some(&intermediate)).boss_target_rect, Some(original.frame_rect));
+            assert_eq!(sm.reconcile_native(Some(&intermediate), None, false).boss_target_rect, None);
+            assert_eq!(sm.reconcile_native(Some(&intermediate), normal, false).boss_target_rect, Some(original.frame_rect));
             let restored = sm.reconcile(Some(&displaced));
             assert_eq!(restored.boss_target_rect, Some(original.frame_rect));
             assert_eq!(restored.sidebar_rect, Some(Rect::new(1836, 61, 2501, 1301)));
@@ -1709,6 +1767,97 @@ mod tests {
         zoomed.is_moving_or_sizing = false;
         sm.reconcile_native(Some(&zoomed), normal, false);
         assert_eq!(sm.reconcile_native(Some(&original), normal, false).boss_target_rect, Some(release.frame_rect));
+    }
+
+    #[test]
+    fn external_zone_survives_joint_width_collisions_and_repeated_samples() {
+        for dpi in [96, 120, 144, 168, 192] {
+            let mut mon = gate0_175_monitor();
+            mon.dpi_x = dpi;
+            mon.dpi_y = dpi;
+            let original = make_boss(1, Rect::new(68, 61, 1836, 1301), mon);
+            let mut zoom = make_boss(1, mon.work_rect, mon);
+            zoom.is_zoomed = true;
+            let joint = compute_pseudo_fullscreen_placement(&zoom, true, false).boss_target_rect.unwrap();
+            for right in [joint.right - 1, joint.right, joint.right + 1, mon.work_rect.right - 1] {
+                let zone = make_boss(1, Rect::new(joint.left, joint.top, right, joint.bottom), mon);
+                for (has_normal, shell) in [(true, Some(false)), (true, None), (false, None)] {
+                    let mut sm = DockStateMachine::new();
+                    let prior = has_normal.then_some(original.frame_rect);
+                    let updated = has_normal.then_some(zone.frame_rect);
+                    let now = Instant::now();
+                    sm.reconcile_at(Some(&original), prior, shell, now, None);
+                    sm.reconcile_at(Some(&zoom), prior, shell, now, None);
+                    // An external tool can change rcNormalPosition even while still zoomed.
+                    sm.reconcile_at(Some(&zoom), updated, shell, now, None);
+                    for _ in 0..3 {
+                        let p = sm.reconcile_at(Some(&zone), updated, shell, now, None);
+                        assert_eq!(p.boss_target_rect, None, "dpi={dpi} right={right}");
+                        assert_eq!(p.sidebar_rect.unwrap().left, right);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_verified_host_write_advances_the_saved_normal_position() {
+        let mon = gate0_175_monitor();
+        let original = make_boss(1, Rect::new(68, 61, 1836, 1301), mon);
+        let mut zoom = make_boss(1, mon.work_rect, mon);
+        zoom.is_zoomed = true;
+        let restored = make_boss(1, Rect::new(396, 49, 2164, 1289), mon);
+        let old = Rect::new(58, 61, 1846, 1311);
+        let new = Rect::new(50, 52, 1840, 1303);
+        for valid_write in [true, false] {
+            let mut sm = DockStateMachine::new();
+            sm.reconcile_native(Some(&original), Some(old), false);
+            sm.reconcile_native(Some(&zoom), Some(old), false);
+            let mut wrong_pid = zoom.clone();
+            wrong_pid.pid += 1;
+            sm.observe_host_normal_write(&wrong_pid, old, new);
+            sm.observe_host_normal_write(&zoom, new, old);
+            if valid_write {
+                sm.observe_host_normal_write(&zoom, old, new);
+            }
+            sm.reconcile_native(Some(&zoom), Some(new), false);
+            let p = sm.reconcile_native(Some(&restored), Some(new), false);
+            assert_eq!(p.boss_target_rect, valid_write.then_some(original.frame_rect));
+            // An external update during a pending write also owns its new frame.
+            let next = make_boss(1, Rect::new(55, 55, 1800, 1280), mon);
+            assert_eq!(sm.reconcile_native(Some(&next), Some(next.frame_rect), false).boss_target_rect, None);
+        }
+    }
+
+    #[test]
+    fn zoomed_patrols_preserve_a_live_gesture_without_extending_its_deadline() {
+        let mon = gate0_175_monitor();
+        let original = make_boss(1, Rect::new(68, 61, 1836, 1301), mon);
+        let mut zoom = make_boss(1, mon.work_rect, mon);
+        zoom.is_zoomed = true;
+        let chosen = make_boss(1, Rect::new(100, 150, 1868, 1390), mon);
+        let normal = Some(original.frame_rect);
+        let start = Instant::now();
+        for elapsed in [MOVE_SIZE_GRACE / 2, MOVE_SIZE_GRACE] {
+            let mut sm = DockStateMachine::new();
+            sm.reconcile_at(Some(&original), normal, Some(false), start, None);
+            sm.reconcile_at(Some(&zoom), normal, Some(false), start, Some(start));
+            for n in 1..=4 {
+                sm.reconcile_at(Some(&zoom), normal, Some(false), start + elapsed * n / 5, None);
+            }
+            let until = start + elapsed;
+            let p = sm.reconcile_at(Some(&chosen), normal, Some(false), until, None);
+            let expired = elapsed >= MOVE_SIZE_GRACE;
+            assert_eq!(p.boss_target_rect, expired.then_some(original.frame_rect));
+            let settled = if expired { &original } else { &chosen };
+            sm.reconcile_at(Some(settled), normal, Some(false), until, None);
+            // Late delivery from the previous episode is still inside the grace
+            // period in the first case. It cannot turn the next restore into a drag.
+            sm.reconcile_at(Some(&zoom), normal, Some(false), until, Some(start));
+            let displaced = make_boss(1, Rect::new(396, 49, 2164, 1289), mon);
+            assert_eq!(sm.reconcile_at(Some(&displaced), normal, Some(false), until, None).boss_target_rect,
+                       Some(settled.frame_rect));
+        }
     }
 
     #[test]
