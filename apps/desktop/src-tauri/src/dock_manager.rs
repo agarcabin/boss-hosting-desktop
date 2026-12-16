@@ -612,6 +612,7 @@ mod win_imp {
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow,
+        GetGUIThreadInfo, GUITHREADINFO,
         GetMessageW, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostThreadMessageW,
         SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
@@ -1172,14 +1173,15 @@ mod win_imp {
 
             let effective_sb_rect = placement.sidebar_rect;
 
-            // Keep Windows' maximized state so its caption button, double-click, and
-            // drag-to-restore use the original restore bounds. Move only the displayed frame.
+            // Keep the native maximized state so the caption and drag-to-restore still work.
+            // For a normal-window restore, position BOSS before attaching the sidebar.
             if let Some(boss_visible_target) = placement.boss_target_rect {
                 let Some((current_frame, insets)) = read_window_frame_and_insets(boss_hwnd) else {
                     return;
                 };
                 if IsIconic(boss_hwnd).as_bool()
                     || IsZoomed(boss_hwnd).as_bool() != boss_snap.is_zoomed
+                    || (!placement.is_fullscreen_embedded && is_moving_or_sizing(boss_hwnd))
                     || (current_frame != boss_snap.frame_rect && current_frame != boss_visible_target)
                 {
                     signal_reconcile_now();
@@ -1453,6 +1455,17 @@ mod win_imp {
         }
     }
 
+    fn is_moving_or_sizing(hwnd: HWND) -> bool {
+        unsafe {
+            let tid = GetWindowThreadProcessId(hwnd, None);
+            let mut info = GUITHREADINFO {
+                cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            tid != 0 && GetGUIThreadInfo(tid, &mut info).is_ok() && info.hwndMoveSize == hwnd
+        }
+    }
+
     fn read_monitor_work_area(hwnd: HWND) -> MonitorWorkArea {
         unsafe {
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
@@ -1546,6 +1559,7 @@ mod win_imp {
             is_visible: visible,
             is_iconic: IsIconic(hwnd).as_bool(),
             is_zoomed: IsZoomed(hwnd).as_bool(),
+            is_moving_or_sizing: is_moving_or_sizing(hwnd),
             is_foreground: ctx.foreground_hwnd == hwnd,
             monitor,
         });
@@ -1680,6 +1694,7 @@ mod tests {
             is_visible: true,
             is_iconic: false,
             is_zoomed: false,
+            is_moving_or_sizing: false,
             is_foreground: true,
             monitor: MonitorWorkArea::default(),
         }
@@ -1834,6 +1849,7 @@ mod tests {
             is_visible: true,
             is_iconic: false,
             is_zoomed: false,
+            is_moving_or_sizing: false,
             is_foreground: true,
             monitor: mon_175,
         };
@@ -1986,6 +2002,7 @@ mod tests {
             is_visible: true,
             is_iconic: false,
             is_zoomed: false,
+            is_moving_or_sizing: false,
             is_foreground: true,
             monitor: mon_175,
         };
@@ -2033,7 +2050,7 @@ mod tests {
             let mut g = dock2.inner.lock().unwrap();
             let widened = BossWindowSnapshot {
                 frame_rect: Rect::new(0, 0, 2542, 1516),
-                is_zoomed: false,
+                is_zoomed: true,
                 ..windowed
             };
             let p_after = g.sm.reconcile(Some(&widened));
