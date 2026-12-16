@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -402,6 +403,34 @@ class TestUpdaterLogic(unittest.TestCase):
 
 @unittest.skipUnless(sys.platform == "win32", "executes the Windows portable update script")
 class TestPortableUpdateScript(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="portable-host-fixture-")
+        cls.addClassCleanup(tmp.cleanup)
+        cls.hosts = Path(tmp.name)
+        compiler = cls.hosts / "build.ps1"
+        compiler.write_text(
+            r"""
+param($Directory)
+$ErrorActionPreference = 'Stop'
+foreach ($release in 20, 21) {
+    $source = @"
+using System.Reflection;
+[assembly: AssemblyInformationalVersion("0.0.2-beta.$release")]
+public static class PortableFixture$release {
+    public static void Main() {}
+}
+"@
+    Add-Type -TypeDefinition $source -OutputType ConsoleApplication -OutputAssembly (Join-Path $Directory "$release.exe")
+}
+""", encoding="utf-8",
+        )
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(compiler), str(cls.hosts)],
+            check=True, capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory(prefix="portable-update-")
         self.addCleanup(tmp.cleanup)
@@ -411,11 +440,16 @@ class TestPortableUpdateScript(unittest.TestCase):
         self.exe = self.install / "boss-hosting-desktop.exe"
         self.engine = self.install / "engine" / "hosting_sidecar" / "server.py"
         self.work = self.install / ".portable-update"
-        for directory, version in ((self.install, "old"), (self.staged, "new")):
+        for directory, version, revision in ((self.install, "old", 20), (self.staged, "new", 21)):
             sidecar = directory / "engine" / "hosting_sidecar" / "server.py"
             sidecar.parent.mkdir(parents=True)
             sidecar.write_text(version, encoding="utf-8")
-            (directory / self.exe.name).write_text(version, encoding="utf-8")
+            release = f"0.0.2-beta.{revision}"
+            (directory / "engine/version.json").write_text(json.dumps({
+                "name": "boss-hosting-desktop", "version": release, "epoch": 2, "channel": "beta",
+            }), encoding="utf-8-sig")
+            (directory / "engine/updater.py").write_text(f'APP_VERSION = "{release}"\n', encoding="utf-8")
+            shutil.copyfile(self.hosts / f"{revision}.exe", directory / self.exe.name)
         self.runtime = self.install / "runtime" / "python" / "python.exe"
         self.runtime.parent.mkdir(parents=True)
         self.runtime.write_bytes(b"runtime")
@@ -423,13 +457,16 @@ class TestPortableUpdateScript(unittest.TestCase):
         self.config.write_bytes(b"settings")
         self.package = self.root / "package.zip"
         self.package.write_bytes(b"retained artifact")
+        self.generate_script()
+        self.launched = self.root / "launched.txt"
+
+    def generate_script(self) -> None:
         scripts = updater.generate_portable_apply_scripts(
-            staged_dir=self.staged, install_dir=self.install, target_version="0.0.2",
+            staged_dir=self.staged, install_dir=self.install, target_version="0.0.2-beta.21",
         )
         self.script = Path(scripts["ps1_path"])
         self.command = Path(scripts["cmd_path"])
         self.log = Path(scripts["log_path"])
-        self.launched = self.root / "launched.txt"
 
     def apply(self, fault: str = "") -> subprocess.CompletedProcess:
         # Execute the generated script with real filesystem operations. Intercept only
@@ -437,11 +474,21 @@ class TestPortableUpdateScript(unittest.TestCase):
         wrapper = self.root / "run.ps1"
         wrapper.write_text(
             r"""
-param($ApplyScript, $TargetExe, $LaunchLog, $Fault)
+param($ApplyScript, $TargetExe, $LaunchLog, $Fault, $StagedEngine)
 $ErrorActionPreference = 'Stop'
 function Start-Process($FilePath, $WorkingDirectory) {
     if ($FilePath -ne $TargetExe -or $WorkingDirectory -ne (Split-Path -Parent $TargetExe)) {
         throw 'Unexpected portable launch location'
+    }
+    $workspace = Join-Path $WorkingDirectory '.portable-update'
+    foreach ($name in 'pending', 'RECOVERY.txt') {
+        if (Test-Path -LiteralPath (Join-Path $workspace $name)) {
+            throw "Unexpected launch with $name marker present"
+        }
+    }
+    if ($Fault -eq 'launch-locked') {
+        $script:fileLock = [IO.File]::Open($TargetExe, 'Open', 'Read', 'Read')
+        throw 'injected relaunch failure with locked new host'
     }
     if ($Fault -eq 'launch') { throw 'injected relaunch failure' }
     Set-Content -LiteralPath $LaunchLog -Value $FilePath -Encoding UTF8
@@ -473,6 +520,9 @@ try {
     if ($Fault -eq 'locked') {
         $fileLock = [IO.File]::Open($TargetExe, 'Open', 'Read', 'Read')
     }
+    if ($Fault -eq 'staged-engine-locked') {
+        $fileLock = [IO.File]::Open($StagedEngine, 'Open', 'Read', 'None')
+    }
     & $ApplyScript
 } finally {
     if ($fileLock) { $fileLock.Dispose() }
@@ -481,12 +531,13 @@ try {
         )
         return subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-File", str(wrapper), str(self.script), str(self.exe), str(self.launched), fault],
+             "-File", str(wrapper), str(self.script), str(self.exe), str(self.launched), fault,
+             str(self.staged / "engine/hosting_sidecar/server.py")],
             capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW,
         )
 
     def assert_pair(self, version: str) -> None:
-        self.assertEqual(self.exe.read_text(encoding="utf-8"), version)
+        self.assertEqual(self.exe.read_bytes(), (self.hosts / ("20.exe" if version == "old" else "21.exe")).read_bytes())
         self.assertEqual(self.engine.read_text(encoding="utf-8"), version)
         self.assertEqual(self.runtime.read_bytes(), b"runtime")
         self.assertEqual(self.config.read_bytes(), b"settings")
@@ -512,6 +563,46 @@ try {
         self.assertNotEqual(self.apply("stage-engine").returncode, 0)
         self.assert_pair("old")
         self.assertFalse(self.launched.exists())
+        self.assert_success()
+
+    def test_first_migration_with_staged_engine_lock_preserves_old_pair_and_retries(self) -> None:
+        archive = self.root / "release.zip"
+        with ZipFile(archive, "w") as package:
+            for path in self.staged.rglob("*"):
+                if path.is_file():
+                    package.write(path, path.relative_to(self.staged))
+        work_dir = self.root / "migration"
+        command = [
+            sys.executable, "-E", "-s", str(ENGINE / "prepare_portable_migration.py"),
+            "--archive", str(archive), "--install-dir", str(self.install), "--work-dir", str(work_dir),
+        ]
+        rejected = subprocess.run([*command, "--sha256", "0" * 64], capture_output=True, timeout=15)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertFalse(work_dir.exists())
+        checksum = updater.compute_file_sha256(archive)
+        subprocess.run([*command, "--sha256", checksum], check=True, capture_output=True, timeout=15)
+        self.staged = work_dir / "staged"
+        self.script = work_dir / self.script.name
+        self.assertNotEqual(self.apply("staged-engine-locked").returncode, 0)
+        self.assert_pair("old")
+        self.assertFalse(self.launched.exists())
+        self.assert_success()
+        self.assertEqual(updater.compute_file_sha256(archive), checksum)
+
+    def test_matching_hashes_reject_wrong_host_or_engine_prerelease(self) -> None:
+        for relative in (self.exe.name, "engine/version.json", "engine/updater.py"):
+            with self.subTest(component=relative):
+                path = self.staged / relative
+                original = path.read_bytes()
+                shutil.copyfile(self.install / relative, path)
+                self.generate_script()
+                self.assertNotEqual(self.apply().returncode, 0)
+                self.assert_pair("old")
+                self.assertFalse(self.launched.exists())
+                self.assertFalse((self.work / "pending").exists())
+                self.assertIn("component version mismatch", self.log.read_text(encoding="utf-8-sig"))
+                path.write_bytes(original)
+        self.generate_script()
         self.assert_success()
 
     def test_engine_hash_checked_before_moving_old_pair(self) -> None:
@@ -543,11 +634,23 @@ try {
         self.assertFalse(self.exe.exists())
         self.assertFalse(self.launched.exists())
         self.assertTrue((self.work / "pending").is_file())
-        self.assertEqual((self.work / "previous.exe").read_bytes(), b"old")
+        self.assertEqual((self.work / "previous.exe").read_bytes(), (self.hosts / "20.exe").read_bytes())
         previous = self.work / "previous-engine" / "hosting_sidecar" / "server.py"
         self.assertEqual(previous.read_bytes(), b"old")
         self.assertIn("Do not start the app", (self.work / "RECOVERY.txt").read_text(encoding="utf-8-sig"))
         self.assert_success()
+
+    def test_launch_failure_with_locked_new_host_keeps_evidence_and_retries(self) -> None:
+        self.assertNotEqual(self.apply("launch-locked").returncode, 0)
+        self.assert_pair("new")
+        self.assertFalse(self.launched.exists())
+        self.assertTrue((self.work / "pending").is_file())
+        recovery = self.work / "RECOVERY.txt"
+        self.assertIn("Do not start the app", recovery.read_text(encoding="utf-8-sig"))
+        self.assertEqual((self.work / "previous.exe").read_bytes(), (self.hosts / "20.exe").read_bytes())
+        self.assertEqual((self.work / "previous-engine/hosting_sidecar/server.py").read_bytes(), b"old")
+        self.assert_success()
+        self.assertIn("injected relaunch failure with locked new host", self.log.read_text(encoding="utf-8-sig"))
 
 
 if __name__ == "__main__":

@@ -428,6 +428,7 @@ def generate_portable_apply_scripts(
     cmd_path = out_dir / "apply-portable-update.cmd"
     log_path = out_dir / "apply-portable-update.log"
 
+    target_version = target_version.strip().removeprefix("v")
     pid_literals = ",".join(str(int(p)) for p in (wait_pids or []) if int(p) > 0)
     ps1_content = f"""# Boss Hosting Desktop Portable Updater
 $ErrorActionPreference = 'Stop'
@@ -435,6 +436,7 @@ $StagedDir = {_ps_quote(str(staged))}
 $InstallDir = {_ps_quote(str(install))}
 $ExeName = {_ps_quote(relaunch_exe_name)}
 $TargetVersion = {_ps_quote(target_version)}
+$TargetChannel = {_ps_quote(infer_release_channel(target_version))}
 $LogPath = {_ps_quote(str(log_path))}
 $WaitPids = @({pid_literals})
 $HostHash = '{compute_file_sha256(staged_exe)}'
@@ -478,6 +480,7 @@ if ($running) {{
 $targetEngine = Join-Path $InstallDir 'engine'
 $work = Join-Path $InstallDir '.portable-update'
 $pending = Join-Path $work 'pending'
+$recovery = Join-Path $work 'RECOVERY.txt'
 $nextExe = Join-Path $work 'next.exe'
 $nextEngine = Join-Path $work 'next-engine'
 $backupExe = Join-Path $work 'previous.exe'
@@ -486,6 +489,18 @@ $backupEngine = Join-Path $work 'previous-engine'
 function Assert-Hash($path, $expected) {{
     if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expected) {{
         throw "Portable update payload hash mismatch: $path"
+    }}
+}}
+
+function Assert-TargetVersion {{
+    $hostVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($nextExe).ProductVersion
+    $engineVersion = Get-Content -LiteralPath (Join-Path $nextEngine 'version.json') -Raw | ConvertFrom-Json
+    $engineUpdater = Get-Content -LiteralPath (Join-Path $nextEngine 'updater.py') -Raw
+    $appVersion = [regex]::Match($engineUpdater, '(?m)^APP_VERSION = "([^"]+)"\\r?$').Groups[1].Value
+    if ($hostVersion -cne $TargetVersion -or $engineVersion.version -cne $TargetVersion -or
+        $appVersion -cne $TargetVersion -or $engineVersion.name -cne 'boss-hosting-desktop' -or
+        $engineVersion.channel -cne $TargetChannel -or $engineVersion.epoch -ne 2) {{
+        throw "Portable update component version mismatch for $TargetChannel v${{TargetVersion}}: host='$hostVersion', engine='$($engineVersion.version)', updater='$appVersion'."
     }}
 }}
 
@@ -506,12 +521,17 @@ function Restore-Previous {{
             Move-Item -LiteralPath $backupExe -Destination $targetExe
         }}
         Assert-InstalledPair
+        if (Test-Path -LiteralPath $recovery) {{
+            # Keep the previous failure in the persistent log before clearing its marker.
+            Write-Log (Get-Content -LiteralPath $recovery -Raw)
+            Remove-Item -LiteralPath $recovery
+        }}
         Remove-Item -LiteralPath $pending
     }} catch {{
         $message = "Portable update recovery failed: $_. Do not start the app. Keep $work and the update packages. Close any process locking these files, then rerun the update script to retry recovery. Details: $LogPath"
         Write-Log $message
         # The normal launcher hides PowerShell, so also leave instructions beside the backups.
-        Set-Content -LiteralPath (Join-Path $work 'RECOVERY.txt') -Value $message -Encoding UTF8 -ErrorAction SilentlyContinue
+        Set-Content -LiteralPath $recovery -Value $message -Encoding UTF8 -ErrorAction SilentlyContinue
         throw $message
     }}
     Write-Log 'Restored the previous executable and engine.'
@@ -554,6 +574,7 @@ try {{
     foreach ($entry in $EngineHashes) {{
         Assert-Hash (Join-Path $nextEngine $entry.path) $entry.sha256
     }}
+    Assert-TargetVersion
 
     New-Item -Path $pending -ItemType File | Out-Null
     try {{
@@ -562,14 +583,19 @@ try {{
         Move-Item -LiteralPath $nextEngine -Destination $targetEngine
         Move-Item -LiteralPath $nextExe -Destination $targetExe
         Write-Log 'Replaced the executable and engine (runtime/ preserved).'
+        # Startup checks the install directory for recovery markers. Publish the
+        # verified pair before launching, but keep both backups until launch returns.
+        Remove-Item -LiteralPath $pending
         Write-Log "Relaunching $targetExe"
         Start-Process -FilePath $targetExe -WorkingDirectory $InstallDir
     }} catch {{
         Write-Log "Failed to install or launch the portable update: $_"
+        if (-not (Test-Path -LiteralPath $pending)) {{
+            New-Item -Path $pending -ItemType File | Out-Null
+        }}
         Restore-Previous
         throw
     }}
-    Remove-Item -LiteralPath $pending
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     Write-Log "Portable update to v$TargetVersion finished"
 }} catch {{
