@@ -8,6 +8,18 @@ param(
 $ErrorActionPreference = 'Stop'
 $bundleRoot = (Resolve-Path -LiteralPath $Bundle).ProviderPath
 $stateRoot = (Resolve-Path -LiteralPath $State).ProviderPath
+$hostPath = Join-Path $bundleRoot 'boss-hosting-desktop.exe'
+# Use the same preflight as a shortcut launch, ending before Tauri or the sidecar starts.
+$hostCheck = Start-Process -FilePath $hostPath -ArgumentList '--verify-installed-pair' -WorkingDirectory $stateRoot -PassThru -WindowStyle Hidden
+try {
+    if (-not $hostCheck.WaitForExit(30000)) {
+        $hostCheck.Kill()
+        throw 'The packaged host timed out verifying its engine'
+    }
+    if ($hostCheck.ExitCode -ne 0) { throw 'The packaged host rejected its engine' }
+} finally {
+    $hostCheck.Dispose()
+}
 $desktop = Join-Path $stateRoot 'desktop'
 $python = Join-Path $bundleRoot 'runtime/python/python.exe'
 $server = Join-Path $bundleRoot 'engine/hosting_sidecar/server.py'

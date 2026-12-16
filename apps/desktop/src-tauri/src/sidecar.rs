@@ -150,32 +150,17 @@ pub fn build_sidecar_spawn_args(
 
 /// Resolve the bundled or workspace Python interpreter and `engine/hosting_sidecar/server.py`.
 pub fn resolve_sidecar_paths() -> Option<(PathBuf, PathBuf)> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let exe_dir = crate::startup::executable_directory()?;
+    if !crate::startup::is_development_output(&exe_dir) {
+        let python = exe_dir.join("runtime/python/python.exe");
+        let script = exe_dir.join("engine/hosting_sidecar/server.py");
+        return (python.is_file() && script.is_file()).then_some((python, script));
+    }
     let cwd = std::env::current_dir().ok();
 
-    let mut search_roots: Vec<PathBuf> = Vec::new();
-    if let Some(d) = exe_dir {
-        search_roots.push(d.clone());
-        if let Some(p1) = d.parent() {
-            search_roots.push(p1.to_path_buf());
-            if let Some(p2) = p1.parent() {
-                search_roots.push(p2.to_path_buf());
-                if let Some(p3) = p2.parent() {
-                    search_roots.push(p3.to_path_buf());
-                }
-            }
-        }
-    }
+    let mut search_roots: Vec<PathBuf> = exe_dir.ancestors().take(4).map(PathBuf::from).collect();
     if let Some(d) = cwd {
-        search_roots.push(d.clone());
-        if let Some(p1) = d.parent() {
-            search_roots.push(p1.to_path_buf());
-            if let Some(p2) = p1.parent() {
-                search_roots.push(p2.to_path_buf());
-            }
-        }
+        search_roots.extend(d.ancestors().take(3).map(PathBuf::from));
     }
 
     let script = search_roots
