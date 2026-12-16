@@ -5314,7 +5314,7 @@ def _start_parent_process_watchdog(parent_pid: int, on_parent_exit: Callable[[],
     return t
 
 
-def main() -> None:
+def main(*, server_factory: Callable[..., SidecarServer] = SidecarServer) -> None:
     parser = argparse.ArgumentParser(description="Boss Hosting Desktop Python Sidecar Server")
     parser.add_argument("--pipe", required=True, help=r"Named pipe path (\\.\pipe\BossHostingDesktop_<pid>_<nonce>)")
     parser.add_argument(
@@ -5337,7 +5337,7 @@ def main() -> None:
     )
     args = parser.parse_args()
     token = protocol.read_bearer_token_from_stdin()
-    server = SidecarServer(bearer_token=token, auto_start_monitor=False, auto_run_loop=True)
+    server = server_factory(bearer_token=token, auto_start_monitor=False, auto_run_loop=True)
     server._prune_resume_cache_once_today()
 
     def _on_parent_gone() -> None:
