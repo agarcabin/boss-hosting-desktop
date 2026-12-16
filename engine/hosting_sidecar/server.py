@@ -28,6 +28,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -3265,7 +3266,7 @@ class SidecarServer:
             raise unavailable
         return account
 
-    def _business_record_access(self, *, strict=False):
+    def _business_record_access(self, *, strict=False, require_native=False):
         store, owner = self._candidate_name_access()
         try:
             account = self._read_record_identity(wait_for_probe=strict) if owner else ""
@@ -3273,7 +3274,13 @@ class SidecarServer:
             if strict:
                 raise
             account = ""
-        if not account or owner != self._candidate_name_access()[1]:
+        if not account:
+            if owner and require_native:
+                raise protocol.ProtocolError(protocol.INTERNAL_ERROR, "records_identity_unavailable")
+            return store, "", ""
+        if owner != self._candidate_name_access()[1]:
+            if require_native:
+                raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
             return store, "", ""
         return store, owner, chat_archive_keys(owner, account, "")[0]
 
@@ -4203,12 +4210,12 @@ class SidecarServer:
         # These fields describe live controller state and are not scoped record data.
         status.pop("active_candidate_label", None)
         status.pop("latest_run_id", None)
-        name_store, owner, account_key = self._business_record_access(strict=True)
-        takeovers_data = self._read_reply_takeovers(account_key)
+        name_store, owner, account_key = self._business_record_access(strict=True, require_native=True)
         total = 0
         sent_records: list[dict[str, Any]] = []
         try:
             prefs = self._open_reply_preferences()
+            takeovers_data = self._read_reply_takeovers(account_key, preferences=prefs.data)
             # Keep imported legacy records after the first new reply. Prefer
             # the richer current row when an import repeats its stable ID.
             rows = []
@@ -4270,11 +4277,11 @@ class SidecarServer:
                         "knowledge_track": str(row.get("knowledge_track") or "公开轨 (external)"),
                     }
                 )
-        except (OSError, ValueError):
+        except (OSError, ValueError, sqlite3.Error):
             raise protocol.ProtocolError(protocol.INTERNAL_ERROR, "reply_records_read_failed") from None
         takeovers = self._flatten_takeovers(takeovers_data, name_access=(name_store, owner, account_key))
         if account_key and not self._record_account_is_current(owner, account_key, strict=True):
-            sent_records, total, takeovers, takeovers_data = [], 0, [], {}
+            raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         return {
             "ok": True,
             "sent_records": sent_records,
@@ -4554,32 +4561,46 @@ class SidecarServer:
             result["handoffs"] = []
         return result
 
-    def _read_reply_takeovers(self, account_key: str) -> dict[str, Any]:
-        import engine as reply_engine
-
+    def _read_reply_takeovers(self, account_key: str, *, preferences: dict[str, Any] | None = None) -> dict[str, Any]:
         # A legacy handoff can be matched to an exact conversation key from a
         # sent reply whose existing account key verifies both accounts.
         verified_chats = set()
         if account_key:
-            with contextlib.suppress(Exception):
-                prefs = self._open_reply_preferences()
-                for storage_key in ("sent_replies", "reply_records"):
-                    history = prefs.data.get(storage_key)
-                    if not isinstance(history, list):
-                        continue
-                    for row in history:
-                        if (isinstance(row, dict)
-                                and row.get("record_owner", row.get("account_key")) == account_key
-                                and isinstance(row.get("conversation_key"), str) and row["conversation_key"]):
-                            verified_chats.add("chat:" + row["conversation_key"])
+            if preferences is None:
+                preferences = {}
+                with contextlib.suppress(Exception):
+                    preferences = self._open_reply_preferences().data
+            for storage_key in ("sent_replies", "reply_records"):
+                history = preferences.get(storage_key)
+                if not isinstance(history, list):
+                    continue
+                for row in history:
+                    if (isinstance(row, dict)
+                            and row.get("record_owner", row.get("account_key")) == account_key
+                            and isinstance(row.get("conversation_key"), str) and row["conversation_key"]):
+                        verified_chats.add("chat:" + row["conversation_key"])
 
-        store = reply_engine.Store(self.reply_db_path)
-        with store.db() as db:
+        try:
+            self.reply_db_path.stat()
+        except FileNotFoundError:
+            return {"control": "stopped", "counts": {}, "manual_conversations": [], "handoffs": []}
+
+        # The reply worker initializes and migrates its store. A records query
+        # only needs a committed snapshot, including while a writer is active.
+        database = self.reply_db_path.absolute().as_uri() + "?mode=ro"
+        with contextlib.closing(sqlite3.connect(database, uri=True, timeout=2)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            has_owners = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'handoff_owners'"
+            ).fetchone()
+            # Legacy stores without an owners table still require a verified chat.
+            owners = "handoff_owners" if has_owners else "(SELECT NULL AS conversation, NULL AS owner WHERE 0)"
             handoff_rows = [
                 dict(r)
                 for r in db.execute(
-                    """SELECT h.conversation, h.question, h.reason, h.source, h.created, h.updated
-                       FROM handoffs h LEFT JOIN handoff_owners o USING (conversation)
+                    f"""SELECT h.conversation, h.question, h.reason, h.source, h.created, h.updated
+                       FROM handoffs h LEFT JOIN {owners} o USING (conversation)
                        WHERE ? <> '' AND (o.owner = ? OR (
                            o.owner IS NULL AND h.conversation IN (SELECT value FROM json_each(?))
                        ))
@@ -4587,8 +4608,9 @@ class SidecarServer:
                     (account_key, account_key, json.dumps(sorted(verified_chats))),
                 )
             ]
+            control = db.execute("SELECT value FROM settings WHERE key = 'control'").fetchone()
         return {
-            "control": store.setting("control"),
+            "control": control[0] if control else None,
             "counts": {},
             "manual_conversations": [],
             "handoffs": handoff_rows,

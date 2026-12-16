@@ -60,6 +60,34 @@ test('leaves an error visible until a manual retry completes', async (t) => {
   poll.stop();
 });
 
+test('does not let a late cumulative timeout replace a fresh empty result after switching', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const states: string[] = [];
+  const late = Promise.withResolvers<string[]>();
+  const fresh = Promise.withResolvers<string[]>();
+  const previous = createRecordPoll(() => late.promise, () => {}, assert.fail, assert.fail, null);
+  const pending = previous.refresh();
+  previous.stop();
+
+  const current = createRecordPoll(
+    () => fresh.promise,
+    () => states.push('loading'),
+    (rows) => { assert.deepEqual(rows, []); states.push('empty'); },
+    () => states.push('error'),
+    null,
+  );
+  const retry = current.refresh();
+  setTimeout(() => fresh.resolve([]), 5430);
+  t.mock.timers.tick(5429);
+  assert.deepEqual(states, ['loading']);
+  t.mock.timers.tick(1);
+  await retry;
+  late.reject(new Error('fixture_timeout'));
+  await pending;
+  assert.deepEqual(states, ['loading', 'empty']);
+  current.stop();
+});
+
 test('opens the applied platform root without credentials or query parameters', () => {
   assert.equal(
     buildPlatformHomeUrl(' https://example.test/platform?tab=register#form '),

@@ -1,6 +1,7 @@
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
 import json
+import sqlite3
 import tempfile
 import threading
 import time
@@ -12,6 +13,7 @@ from unittest.mock import Mock, patch
 import ledger
 from candidate_names import CandidateNames
 from chat_archive import chat_archive_keys
+from hosting_sidecar import protocol
 from hosting_sidecar.server import SidecarServer
 from hosting_sidecar.protocol import ProtocolError
 from platform_client import PlatformClient, PlatformClientError, PlatformTelemetryReporter
@@ -299,7 +301,7 @@ class AccountScopeTests(unittest.TestCase):
         server.boss = SimpleNamespace(read_bound_native_account_id=lambda: "boss-a")
         server.auto_reply_controller = SimpleNamespace(status=lambda **kwargs: {})
         server._is_combined_reply_active = lambda: False
-        server._read_reply_takeovers = lambda _: {}
+        server._read_reply_takeovers = lambda _, **kwargs: {}
         record_owner = chat_archive_keys("owner-a", "boss-a", "")[0]
         server._open_reply_preferences = lambda: SimpleNamespace(data={
             "reply_records": [
@@ -329,7 +331,7 @@ class AccountScopeTests(unittest.TestCase):
         server.boss = SimpleNamespace(read_current_native_account_id=observe)
         server.auto_reply_controller = SimpleNamespace(status=lambda **kwargs: {})
         server._is_combined_reply_active = lambda: False
-        server._read_reply_takeovers = lambda _: {}
+        server._read_reply_takeovers = lambda _, **kwargs: {}
         account_key = chat_archive_keys("owner", "native-a", "")[0]
         preferences = Mock(return_value=SimpleNamespace(data={"sent_replies": [
             {"id": "fixture", "account_key": account_key, "candidate_name": "Synthetic Fixture"},
@@ -340,13 +342,105 @@ class AccountScopeTests(unittest.TestCase):
         self.assertEqual(observe.call_count, 2)
 
         observe.side_effect = ["native-a", "native-b"]
+        with self.assertRaisesRegex(ProtocolError, "records_identity_changed"):
+            server._rpc_reply_records_list({"scope": "all"})
+
+        observe.side_effect = None
+        observe.return_value = "native-b"
         records = server._rpc_reply_records_list({"scope": "all"})
         self.assertEqual((records["sent_records"], records["total"]), ([], 0))
 
-        observe.side_effect = None
+        observe.return_value = ""
+        with self.assertRaisesRegex(ProtocolError, "records_identity_unavailable"):
+            server._rpc_reply_records_list({"scope": "all"})
+
+        observe.return_value = "native-a"
+        with patch.object(server.platform_client, "candidate_name_scope", side_effect=["owner", "other-owner"]):
+            with self.assertRaisesRegex(ProtocolError, "records_identity_changed"):
+                server._rpc_reply_records_list({"scope": "all"})
+
         preferences.side_effect = ValueError("invalid fixture")
         with self.assertRaisesRegex(ProtocolError, "reply_records_read_failed"):
             server._rpc_reply_records_list({"scope": "all"})
+
+    def test_cumulative_reply_rpc_reads_committed_history_during_writer_reservation(self):
+        import engine as reply_engine
+
+        with tempfile.TemporaryDirectory() as root:
+            server = record_server_fixture()
+            server.reply_db_path = Path(root) / "reply.sqlite3"
+            server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "owner")
+            observe = Mock(return_value="native-a")
+            server.boss = SimpleNamespace(read_current_native_account_id=observe)
+            server.auto_reply_controller = SimpleNamespace(status=lambda **kwargs: {})
+            server._is_combined_reply_active = lambda: False
+            account = chat_archive_keys("owner", "native-a", "")[0]
+            server._open_reply_preferences = lambda: SimpleNamespace(data={"sent_replies": [
+                {"id": "new", "record_owner": account, "candidate_name": "样本甲乙", "sent_at": "2026-12-15 09:30:00"},
+                {"id": "old", "record_owner": account, "candidate_name": "样本丙丁", "sent_at": "2026-12-14 09:30:00"},
+                {"id": "other", "record_owner": "other", "candidate_name": "其他样本", "sent_at": "2026-12-16 09:30:00"},
+            ]})
+            reply_engine.Store(server.reply_db_path)
+            server._lock = threading.Lock()
+            server._connections = set()
+            server._desktop_connections = set()
+            server._bearer_token = protocol.generate_bearer_token()
+            queued = threading.Event()
+            release = threading.Event()
+
+            def queue_first(_):
+                queued.set()
+                if not release.wait(5):
+                    raise AssertionError("fixture gate did not open")
+                return {"ok": True}
+
+            server._methods = {"reply.records.list": server._rpc_reply_records_list, "fixture.queue": queue_first}
+            conn, client = protocol.make_in_memory_pair()
+            worker = threading.Thread(target=server.serve_connection, args=(conn,), daemon=True)
+            worker.start()
+            try:
+                def request(method, request_id, **params):
+                    client.write_line(protocol.encode_message(protocol.make_request(method, params, request_id)))
+
+                def response(timeout=3):
+                    packet = client.read_line(timeout)
+                    self.assertIsNotNone(packet, "RPC response deadline elapsed")
+                    return protocol.decode_message(packet)
+
+                request("auth.hello", 1, token=server._bearer_token, client="boss-hosting-desktop")
+                self.assertTrue(response()["result"]["authenticated"])
+                for page, expected in enumerate(("样本甲乙", "样本丙丁")):
+                    with contextlib.closing(sqlite3.connect(server.reply_db_path)) as writer:
+                        writer.execute("BEGIN IMMEDIATE")
+                        if page == 0:
+                            request("fixture.queue", 2)
+                            self.assertTrue(queued.wait(2))
+                        request("reply.records.list", 3 + page, scope="all", limit=1, offset=page)
+                        if page == 0:
+                            self.assertIsNone(client.read_line(0.03))
+                            observe.assert_not_called()
+                            release.set()
+                            self.assertEqual(response()["id"], 2)
+                        result = response()
+                        self.assertEqual(result["id"], 3 + page)
+                        self.assertEqual(result["result"]["total"], 2)
+                        self.assertEqual(result["result"]["sent_records"][0]["candidate_name"], expected)
+                self.assertEqual(observe.call_count, 4)
+
+                with contextlib.closing(sqlite3.connect(server.reply_db_path)) as writer:
+                    writer.execute("BEGIN EXCLUSIVE")
+                    request("reply.records.list", 5, scope="all")
+                    error = response(timeout=8)
+                    self.assertEqual(error["id"], 5)
+                    self.assertEqual(error["error"]["message"], "reply_records_read_failed")
+                    self.assertNotIn("result", error)
+                request("reply.records.list", 6, scope="all")
+                self.assertEqual(response()["result"]["total"], 2)
+            finally:
+                release.set()
+                client.close()
+                worker.join(3)
+                self.assertFalse(worker.is_alive())
 
     def test_legacy_handoff_requires_proven_conversation(self):
         import engine as reply_engine
@@ -363,8 +457,12 @@ class AccountScopeTests(unittest.TestCase):
             store = reply_engine.Store(server.reply_db_path)
             store.record_handoff(f"chat:{conversation}", "Confirmed fixture", "", "")
             store.record_handoff("Unowned fixture", "", "", "")
+            with store.db() as db:
+                db.execute("DROP TABLE handoff_owners")
             rows = server._rpc_reply_takeovers_list({})["handoffs"]
             self.assertEqual([row["question"] for row in rows], ["Confirmed fixture"])
+            with contextlib.closing(sqlite3.connect(server.reply_db_path)) as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name = 'handoff_owners'").fetchone())
             server.boss.read_bound_native_account_id = lambda: "boss-b"
             self.assertEqual(server._rpc_reply_takeovers_list({})["handoffs"], [])
 

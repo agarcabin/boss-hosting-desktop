@@ -131,6 +131,17 @@ pub fn parse_ndjson_line(line: &str) -> Result<IncomingFrame, String> {
     Err("JSON-RPC frame missing both `id` and `method`".to_string())
 }
 
+#[cfg(any(windows, test))]
+fn take_ndjson_frame(pending: &mut Vec<u8>) -> Option<Result<IncomingFrame, String>> {
+    let newline = pending.iter().position(|&byte| byte == b'\n')?;
+    let line: Vec<u8> = pending.drain(..=newline).collect();
+    Some(
+        std::str::from_utf8(&line)
+            .map_err(|_| "invalid UTF-8 in JSON-RPC frame".to_string())
+            .and_then(parse_ndjson_line),
+    )
+}
+
 /// Build command-line arguments for launching the Python Sidecar (`server.py`).
 /// Secret token is NEVER passed on argv (delivered once via private stdin);
 /// `--parent-pid` gives the Sidecar a second orphan-prevention watchdog alongside the Job Object.
@@ -749,7 +760,7 @@ mod win_pipe {
         write_all_overlapped(pipe_handle, write_ev.0, hello_line.as_bytes())?;
 
         let mut read_buf = vec![0u8; 8192];
-        let mut line_acc = String::new();
+        let mut line_acc = Vec::new();
         let mut authenticated = false;
 
         while !authenticated {
@@ -757,11 +768,9 @@ mod win_pipe {
             if n == 0 {
                 return Err("sidecar closed pipe during auth.hello".to_string());
             }
-            line_acc.push_str(&String::from_utf8_lossy(&read_buf[..n]));
-            while let Some(pos) = line_acc.find('\n') {
-                let line: String = line_acc.drain(..=pos).collect();
-                if let Ok(IncomingFrame::Response { id, result, error }) = parse_ndjson_line(&line)
-                {
+            line_acc.extend_from_slice(&read_buf[..n]);
+            while let Some(frame) = take_ndjson_frame(&mut line_acc) {
+                if let Ok(IncomingFrame::Response { id, result, error }) = frame {
                     if id == hello_id {
                         if let Some(err) = error {
                             return Err(format!("auth.hello rejected: {err}"));
@@ -806,10 +815,9 @@ mod win_pipe {
             if n == 0 {
                 break;
             }
-            line_acc.push_str(&String::from_utf8_lossy(&read_buf[..n]));
-            while let Some(pos) = line_acc.find('\n') {
-                let line: String = line_acc.drain(..=pos).collect();
-                match parse_ndjson_line(&line) {
+            line_acc.extend_from_slice(&read_buf[..n]);
+            while let Some(frame) = take_ndjson_frame(&mut line_acc) {
+                match frame {
                     Ok(IncomingFrame::Response { id, result, error }) => {
                         let sender = shared
                             .pending
@@ -880,6 +888,27 @@ mod tests {
         let pipe = generate_pipe_name(4242);
         assert!(pipe.starts_with(r"\\.\pipe\BossHostingDesktop_4242_"));
         assert_eq!(pipe.len(), r"\\.\pipe\BossHostingDesktop_4242_".len() + 16);
+    }
+
+    #[test]
+    fn cumulative_reply_frame_preserves_a_full_name_split_across_reads() {
+        let line = concat!(
+            r#"{"jsonrpc":"2.0","id":7,"result":{"sent_records":[{"candidate_name":"样本甲乙"}]}}"#,
+            "\n"
+        );
+        let split = line.find('样').unwrap() + 1;
+        let mut pending = line.as_bytes()[..split].to_vec();
+        assert!(take_ndjson_frame(&mut pending).is_none());
+        pending.extend_from_slice(&line.as_bytes()[split..]);
+        assert_eq!(
+            take_ndjson_frame(&mut pending),
+            Some(Ok(IncomingFrame::Response {
+                id: 7,
+                result: Some(json!({"sent_records": [{"candidate_name": "样本甲乙"}]})),
+                error: None,
+            }))
+        );
+        assert!(pending.is_empty());
     }
 
     #[test]
