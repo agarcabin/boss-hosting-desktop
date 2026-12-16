@@ -512,6 +512,33 @@ pub fn compute_drawer_placement(boss: &BossWindowSnapshot) -> DockPlacement {
     }
 }
 
+/// Keep a stationary pinned drawer accessible beside an independently positioned window.
+fn fit_external_drawer(frame: Rect, work: Rect, placement: &mut DockPlacement) {
+    let Some(drawer) = placement.sidebar_rect else {
+        return;
+    };
+    if !work.is_valid() {
+        return;
+    }
+    let width = drawer.width();
+    let right_edge = frame.right.max(work.left);
+    let left_edge = frame.left.min(work.right);
+    let right_room = (work.right - right_edge).max(0);
+    let left_room = (left_edge - work.left).max(0);
+    let (left, right) = if right_room >= width || right_room >= left_room {
+        (right_edge, right_edge + width.min(right_room))
+    } else {
+        placement.dock_side = DockSide::LeftExternal;
+        (left_edge - width.min(left_room), left_edge)
+    };
+    // A frame spanning both work-area edges has no disjoint horizontal slot.
+    if right > left {
+        let height = drawer.height().min(work.height());
+        let top = drawer.top.clamp(work.top, work.bottom - height);
+        placement.sidebar_rect = Some(Rect::new(left, top, right, top + height));
+    }
+}
+
 /// Fit a contiguous pair at the preferred position in the current physical work area.
 fn fit_restored_pair(
     boss: &BossWindowSnapshot,
@@ -1018,12 +1045,19 @@ impl DockStateMachine {
         } else {
             self.native_restore = None;
         }
+        if placement.is_pinned
+            && self.mode == DockMode::DockedDrawer
+            && !moving
+            && placement.boss_target_rect.is_none()
+        {
+            fit_external_drawer(frame, work, &mut placement);
+        }
         self.last_windowed_frame = Some((snapshot.frame_rect, monitor));
         placement
     }
 
     /// Toggle pin state cleanly:
-    /// - In windowed mode: keeps external right-outer drawer expanded without auto-collapse.
+    /// - In windowed mode: keeps the external drawer expanded without auto-collapse.
     /// - In joint pseudo-fullscreen: pinned keeps side-by-side expanded; unpinned allows
     ///   pointer-leave to collapse to the right-edge 10px strip and widen BOSS automatically.
     pub fn set_pinned(
@@ -1785,7 +1819,7 @@ mod tests {
             restored.is_moving_or_sizing = moving;
             let p = sm.reconcile_at(Some(&restored), changed, arranged, now, None);
             assert_eq!(p.boss_target_rect, None);
-            assert_eq!(p.sidebar_rect.unwrap().right, 2893);
+            assert_eq!(p.sidebar_rect.unwrap().right, if pinned && !moving { 2560 } else { 2893 });
         }
         for width in [1894, 1895] {
             let mut sm = DockStateMachine::new();
@@ -1838,6 +1872,7 @@ mod tests {
                         );
                         assert_eq!(p.boss_target_rect, None);
                         assert_eq!(p.sidebar_rect.unwrap().left, centered_rect.right);
+                        assert_eq!(p.sidebar_rect.unwrap().right, mon.work_rect.right);
                     }
                 }
 
@@ -1850,6 +1885,36 @@ mod tests {
                 let p = sm.reconcile_native(Some(&centered), saved, false);
                 assert_eq!(p.boss_target_rect, saved);
                 assert_eq!(p.sidebar_rect.unwrap().right, mon.work_rect.right);
+            }
+        }
+    }
+
+    #[test]
+    fn stationary_pinned_drawer_uses_the_available_outer_edge_on_a_secondary_monitor() {
+        let mon = MonitorWorkArea {
+            work_rect: Rect::new(-1920, -1060, 0, -40),
+            monitor_rect: Rect::new(-1920, -1080, 0, 0),
+            dpi_x: 96,
+            dpi_y: 96,
+        };
+        for (frame, side, sidebar) in [
+            // Both sides fit. Keep the default right attachment.
+            (Rect::new(-1400, -980, -430, -180), DockSide::RightExternal, Rect::new(-430, -980, -50, -180)),
+            // The full drawer fits only on the left.
+            (Rect::new(-1400, -980, -80, -180), DockSide::LeftExternal, Rect::new(-1780, -980, -1400, -180)),
+            // Neither side fits. Use the wider left margin and fit the vertical span.
+            (Rect::new(-1620, -1100, -80, -300), DockSide::LeftExternal, Rect::new(-1920, -1060, -1620, -260)),
+        ] {
+            let boss = make_boss(1, frame, mon);
+            let mut sm = DockStateMachine::new();
+            sm.set_pinned(true, Some(&boss));
+            for _ in 0..3 {
+                let p = sm.reconcile(Some(&boss));
+                assert_eq!(p.boss_target_rect, None);
+                assert_eq!(p.boss_adjust_rect, None);
+                assert_eq!(p.dock_side, side);
+                assert_eq!(p.sidebar_rect, Some(sidebar));
+                assert!(p.is_pinned);
             }
         }
     }
@@ -1947,7 +2012,12 @@ mod tests {
             let now = Instant::now();
             let p = sm.reconcile_at(Some(&snapped), None, Some(true), now, Some(MoveSizeEvent::End(now)));
             assert_eq!(p.boss_target_rect, None);
-            assert_eq!(p.sidebar_rect.unwrap().left, right);
+            if right == primary.work_rect.right {
+                assert_eq!(p.dock_side, DockSide::LeftExternal);
+                assert_eq!(p.sidebar_rect.unwrap(), Rect::new(425, 0, 1090, 1516));
+            } else {
+                assert_eq!(p.sidebar_rect.unwrap().left, right);
+            }
             assert_eq!(sm.reconcile(Some(&snapped)), p);
         }
     }

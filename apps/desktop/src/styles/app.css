@@ -103,6 +103,16 @@ pre,
   position: relative;
 }
 
+/* A narrow external slot can scroll across the entire pinned drawer, including
+   its header and navigation. The drawer body retains its vertical scroll. */
+#root:has(> .shell-root--drawer[data-external-pinned="true"]) {
+  overflow-x: auto;
+}
+
+.shell-root--drawer[data-external-pinned="true"] {
+  min-width: 340px;
+}
+
 /* --- 10px Ultra-Slim Edge Strip --- */
 .edge-strip {
   width: 10px;

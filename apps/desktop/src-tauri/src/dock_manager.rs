@@ -2094,7 +2094,7 @@ mod tests {
             assert!(!p_back.folded_inward);
             assert!(p_back.boss_target_rect.is_none());
             assert!(p_back.boss_adjust_rect.is_none());
-            assert_eq!(p_back.sidebar_rect, Some(Rect::new(2358, 10, 3023, 1501)));
+            assert_eq!(p_back.sidebar_rect, Some(Rect::new(2358, 10, 2560, 1501)));
         }
     }
 

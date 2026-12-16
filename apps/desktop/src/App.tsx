@@ -1002,6 +1002,7 @@ export function App(): React.JSX.Element {
   return (
     <div
       className="shell-root shell-root--drawer"
+      data-external-pinned={isPinned && !bossWindow.is_fullscreen_embedded}
       onMouseEnter={clearLeaveCollapseTimer}
       onMouseLeave={scheduleDrawerLeaveCollapse}
     >
@@ -1048,7 +1049,7 @@ export function App(): React.JSX.Element {
                   : '重新固定在联合全屏右侧并列位置'
                 : isPinned
                   ? '取消固定（恢复鼠标移出自动缩回外缘条）'
-                  : '固定展开（外挂在 BOSS 窗口右侧不自动缩回）'
+                  : '固定展开（贴在 BOSS 窗口外侧，不自动缩回）'
             }
             aria-label={isPinned ? '取消固定' : '固定展开'}
             onClick={() => void toggleDockPinned(!isPinned)}
