@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -232,21 +233,21 @@ class TestUpdaterLogic(unittest.TestCase):
             # Build valid portable zip in memory
             buf = io.BytesIO()
             with ZipFile(buf, "w") as zf:
-                zf.writestr("boss-hosting-desktop.exe", b"NEW-EXE-0.0.2")
+                zf.writestr("boss-hosting-desktop.exe", b"NEW-EXE-0.0.1")
                 zf.writestr("engine/hosting_sidecar/server.py", "# new")
-                zf.writestr("engine/version.json", json.dumps({"version": "0.0.2", "channel": "stable"}))
+                zf.writestr("engine/version.json", json.dumps({"version": "0.0.1", "channel": "stable"}))
             zip_bytes = buf.getvalue()
             good_sha = hashlib.sha256(zip_bytes).hexdigest()
 
             def fake_get_json(url, _headers, _timeout):
                 return {
                     "has_update": True,
-                    "latest_version": "0.0.2",
+                    "latest_version": "0.0.1",
                     "channel": "stable",
                     "epoch": 2,
                     "published_at": "2026-12-15T10:00:00Z",
-                    "portable_url": "https://example.test/BossHostingDesktop-0.0.2-win64-portable.zip",
-                    "download_url": "https://example.test/BossHostingDesktop-Setup-0.0.2-x64.exe",
+                    "portable_url": "https://example.test/BossHostingDesktop-0.0.1-win64-portable.zip",
+                    "download_url": "https://example.test/BossHostingDesktop-Setup-0.0.1-x64.exe",
                     "sha256": good_sha,
                     "release_notes": "Bugfixes",
                 }
@@ -262,9 +263,9 @@ class TestUpdaterLogic(unittest.TestCase):
                 platform_base_url_getter=lambda: "https://platform.example.test",
                 updates_dir=root / "updates",
                 install_dir=install_dir,
-                current_version="0.0.1",
+                current_version="0.0.1-beta.20",
                 http_get_json=fake_get_json,
-                http_get_text=lambda *_a: f"{good_sha}  BossHostingDesktop-0.0.2-win64-portable.zip",
+                http_get_text=lambda *_a: f"{good_sha}  BossHostingDesktop-0.0.1-win64-portable.zip",
                 http_download=fake_download,
                 process_launcher=lambda cmd: launched_cmds.append(cmd),
             )
@@ -298,7 +299,7 @@ class TestUpdaterLogic(unittest.TestCase):
                 platform_base_url_getter=lambda: "https://platform.example.test",
                 updates_dir=root / "updates_bad",
                 install_dir=install_dir,
-                current_version="0.0.1",
+                current_version="0.0.1-beta.20",
                 http_get_json=fake_get_json,
                 http_get_text=lambda *_a: "0" * 64,
                 http_download=fake_download,
@@ -306,7 +307,7 @@ class TestUpdaterLogic(unittest.TestCase):
             with self.assertRaises(updater.UpdateError) as ctx:
                 bad_upd.download_and_prepare_update(check_res)
             self.assertEqual(ctx.exception.code, "sha256_mismatch")
-            bad_zip = root / "updates_bad" / "0.0.2" / "BossHostingDesktop-0.0.2-win64-portable.zip"
+            bad_zip = root / "updates_bad" / "0.0.1" / "BossHostingDesktop-0.0.1-win64-portable.zip"
             self.assertFalse(bad_zip.exists())
 
     def test_zip_slip_protection(self) -> None:
@@ -330,7 +331,7 @@ class TestUpdaterLogic(unittest.TestCase):
             with ZipFile(buf, "w") as zf:
                 zf.writestr("boss-hosting-desktop.exe", b"NEW")
                 zf.writestr("engine/hosting_sidecar/server.py", "# new")
-                zf.writestr("engine/version.json", json.dumps({"version": "0.0.2", "channel": "stable"}))
+                zf.writestr("engine/version.json", json.dumps({"version": "0.0.1", "channel": "stable"}))
             zip_bytes = buf.getvalue()
             good_sha = hashlib.sha256(zip_bytes).hexdigest()
 
@@ -340,11 +341,11 @@ class TestUpdaterLogic(unittest.TestCase):
                 seen_queries.append(url)
                 return {
                     "has_update": True,
-                    "latest_version": "0.0.2",
+                    "latest_version": "0.0.1",
                     "channel": "stable",
                     "epoch": 2,
                     "published_at": "2026-12-15T10:00:00Z",
-                    "portable_url": "https://example.test/BossHostingDesktop-0.0.2-win64-portable.zip",
+                    "portable_url": "https://example.test/BossHostingDesktop-0.0.1-win64-portable.zip",
                     "sha256": good_sha,
                 }
 
@@ -352,7 +353,7 @@ class TestUpdaterLogic(unittest.TestCase):
                 platform_base_url_getter=lambda: "https://platform.example.test",
                 updates_dir=root / "updates",
                 install_dir=install_dir,
-                current_version="0.0.1",
+                current_version="0.0.1-beta.20",
                 http_get_json=fake_get_json,
                 http_get_text=lambda *_a: good_sha,
                 http_download=lambda _u, dest, _h, _t, prog: (dest.write_bytes(zip_bytes), prog(len(zip_bytes), len(zip_bytes))),
@@ -386,7 +387,7 @@ class TestUpdaterLogic(unittest.TestCase):
             saved_stable = srv.dispatch("config.save", {"behavior": {"check_beta_updates": False}})
             self.assertFalse(saved_stable["behavior"]["check_beta_updates"])
 
-            # system.self_check automatically checks stable channel and downloads & stages 0.0.2!
+            # system.self_check automatically checks stable channel and downloads & stages 0.0.1!
             sc = srv.dispatch("system.self_check", {"include_screenshot": False, "fetch_jobs": False})
             self.assertTrue(any("channel=stable" in q for q in seen_queries))
             self.assertTrue(sc["update_check"]["ready_to_restart"])
@@ -418,7 +419,15 @@ foreach ($release in 20, 21) {
 using System.Reflection;
 [assembly: AssemblyInformationalVersion("0.0.2-beta.$release")]
 public static class PortableFixture$release {
-    public static void Main() {}
+    public static int Main(string[] args) {
+        if (args.Length != 1 || args[0] != "--verify-installed-pair") return 17;
+        string root = System.AppDomain.CurrentDomain.BaseDirectory;
+        if (System.IO.Directory.GetCurrentDirectory() != root.TrimEnd((char)92)) return 18;
+        if (!System.IO.File.Exists(System.IO.Path.Combine(root, "runtime/python/python.exe"))) return 1;
+        string module = System.IO.File.ReadAllText(System.IO.Path.Combine(root, "engine/hosting_sidecar/server.py"));
+        if (module == "hang") System.Threading.Thread.Sleep(60000);
+        return module == "new" ? 0 : 1;
+    }
 }
 "@
     Add-Type -TypeDefinition $source -OutputType ConsoleApplication -OutputAssembly (Join-Path $Directory "$release.exe")
@@ -436,11 +445,11 @@ public static class PortableFixture$release {
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.install = self.root / "便携 [fixture]"
-        self.staged = self.root / "staged"
+        self.source = self.root / "package-source"
         self.exe = self.install / "boss-hosting-desktop.exe"
         self.engine = self.install / "engine" / "hosting_sidecar" / "server.py"
         self.work = self.install / ".portable-update"
-        for directory, version, revision in ((self.install, "old", 20), (self.staged, "new", 21)):
+        for directory, version, revision in ((self.install, "old", 20), (self.source, "new", 21)):
             sidecar = directory / "engine" / "hosting_sidecar" / "server.py"
             sidecar.parent.mkdir(parents=True)
             sidecar.write_text(version, encoding="utf-8")
@@ -453,6 +462,9 @@ public static class PortableFixture$release {
         self.runtime = self.install / "runtime" / "python" / "python.exe"
         self.runtime.parent.mkdir(parents=True)
         self.runtime.write_bytes(b"runtime")
+        new_runtime = self.source / "runtime/python/python.exe"
+        new_runtime.parent.mkdir(parents=True)
+        new_runtime.write_bytes(b"new-runtime")
         self.config = self.install / "settings.json"
         self.config.write_bytes(b"settings")
         self.package = self.root / "package.zip"
@@ -460,10 +472,23 @@ public static class PortableFixture$release {
         self.generate_script()
         self.launched = self.root / "launched.txt"
 
-    def generate_script(self) -> None:
-        scripts = updater.generate_portable_apply_scripts(
-            staged_dir=self.staged, install_dir=self.install, target_version="0.0.2-beta.21",
-        )
+    def build_archive(self) -> Path:
+        work = Path(tempfile.mkdtemp(dir=self.root))
+        archive = work / "release.zip"
+        with ZipFile(archive, "w") as package:
+            for path in self.source.rglob("*"):
+                if path.is_file():
+                    package.write(path, path.relative_to(self.source))
+        return archive
+
+    def generate_script(self, *, timeout_ms: int = 15000) -> None:
+        archive = self.build_archive()
+        self.staged = archive.parent / "staged"
+        with patch.object(updater, "PAIR_PREFLIGHT_TIMEOUT_MS", timeout_ms):
+            scripts = updater.generate_portable_apply_scripts(
+                staged_dir=self.staged, install_dir=self.install, target_version="0.0.2-beta.21",
+                archive=archive, trusted_sha256=updater.compute_file_sha256(archive),
+            )
         self.script = Path(scripts["ps1_path"])
         self.command = Path(scripts["cmd_path"])
         self.log = Path(scripts["log_path"])
@@ -523,6 +548,10 @@ try {
     if ($Fault -eq 'staged-engine-locked') {
         $fileLock = [IO.File]::Open($StagedEngine, 'Open', 'Read', 'None')
     }
+    if ($Fault -eq 'update-locked') {
+        $lock = Join-Path (Split-Path -Parent $TargetExe) '.portable-update.lock'
+        $fileLock = [IO.File]::Open($lock, 'OpenOrCreate', 'ReadWrite', 'None')
+    }
     & $ApplyScript
 } finally {
     if ($fileLock) { $fileLock.Dispose() }
@@ -553,6 +582,88 @@ try {
     def test_success_preserves_fixed_path_runtime_configuration_and_package(self) -> None:
         self.assert_success()
 
+    def test_preflight_passes_before_attempting_install_lock_and_can_retry(self) -> None:
+        self.assertNotEqual(self.apply("update-locked").returncode, 0)
+        self.assertIn("host pair preflight passed", self.log.read_text(encoding="utf-8-sig"))
+        self.assertFalse(self.work.exists())
+        self.assert_pair("old")
+        self.assert_success()
+
+    def test_recovery_marker_without_pending_is_preserved(self) -> None:
+        self.work.mkdir()
+        marker = self.work / "RECOVERY.txt"
+        marker.write_bytes(b"recovery material")
+        backup = self.work / "previous.exe"
+        backup.write_bytes(b"backup host")
+        self.assertNotEqual(self.apply().returncode, 0)
+        self.assertEqual(marker.read_bytes(), b"recovery material")
+        self.assertEqual(backup.read_bytes(), b"backup host")
+        self.assert_pair("old")
+        self.assertFalse(self.launched.exists())
+
+    def test_preflight_timeout_preserves_recovery_and_retry_finishes(self) -> None:
+        self.assertNotEqual(self.apply("restore-engine").returncode, 0)
+        material = ["pending", "RECOVERY.txt", "previous.exe", "previous-engine/hosting_sidecar/server.py"]
+        saved = [(self.work / name).read_bytes() for name in material]
+        module = self.source / "engine/hosting_sidecar/server.py"
+        module.write_text("hang", encoding="utf-8")
+        self.generate_script(timeout_ms=500)
+        self.assertNotEqual(self.apply().returncode, 0)
+        self.assertIn("preflight timed out", self.log.read_text(encoding="utf-8-sig"))
+        self.assertEqual([(self.work / name).read_bytes() for name in material], saved)
+        self.assertFalse(self.exe.exists())
+        self.assertFalse(self.launched.exists())
+        module.write_text("new", encoding="utf-8")
+        self.generate_script()
+        self.assert_success()
+
+    def test_automatic_portable_preflight_requires_official_digest_and_good_pair(self) -> None:
+        version = "0.0.2-beta.21"
+        name = f"BossHostingDesktop-{version}-win64-portable.zip"
+        digest_url = f"https://github.com/{updater.DEFAULT_GITHUB_REPO}/releases/download/v{version}/{name}.sha256"
+        module = self.source / "engine/hosting_sidecar/server.py"
+        module.write_text("corrupt", encoding="utf-8")
+        archive = self.build_archive()
+        official_digest = "0" * 64
+
+        def get_text(url, *_args):
+            self.assertEqual(url, digest_url)
+            return f"{official_digest}  {name}"
+
+        client = updater.DesktopUpdater(
+            install_dir=self.install, updates_dir=self.root / "downloads", current_version="0.0.2-beta.20",
+            http_get_text=get_text, http_download=lambda _url, dest, *_: shutil.copyfile(archive, dest),
+        )
+        info = {
+            "has_update": True, "latest_version": version, "portable_url": "https://example.test/mirror.zip",
+            "portable_sha256_url": "https://example.test/mirror.zip.sha256",
+            "sha256": updater.compute_file_sha256(archive),
+        }
+        with self.assertRaisesRegex(updater.UpdateError, "SHA-256"):
+            client.download_and_prepare_update(info, wait_pids=[])
+        self.assert_pair("old")
+
+        def prepare_and_use_script():
+            prepared = client.download_and_prepare_update(info, wait_pids=[])
+            self.script = Path(prepared["apply_ps1_path"])
+            self.staged = Path(prepared["staged_dir"])
+            self.log = Path(prepared["apply_log_path"])
+
+        official_digest = updater.compute_file_sha256(archive)
+        prepare_and_use_script()
+        self.assertNotEqual(self.apply().returncode, 0)
+        self.assertIn("preflight rejected the staged payload (exit 1)", self.log.read_text(encoding="utf-8-sig"))
+        self.assert_pair("old")
+        self.assertFalse(self.work.exists())
+        failed_stage = self.staged
+        module.write_text("new", encoding="utf-8")
+        archive = self.build_archive()
+        official_digest = updater.compute_file_sha256(archive)
+        prepare_and_use_script()
+        self.assertNotEqual(self.staged, failed_stage)
+        self.assertTrue(failed_stage.is_dir())
+        self.assert_success()
+
     def test_locked_executable_leaves_old_pair_and_retry_succeeds(self) -> None:
         self.assertNotEqual(self.apply("locked").returncode, 0)
         self.assert_pair("old")
@@ -566,20 +677,28 @@ try {
         self.assert_success()
 
     def test_first_migration_with_staged_engine_lock_preserves_old_pair_and_retries(self) -> None:
-        archive = self.root / "release.zip"
-        with ZipFile(archive, "w") as package:
-            for path in self.staged.rglob("*"):
-                if path.is_file():
-                    package.write(path, path.relative_to(self.staged))
+        archive = self.build_archive()
+        checksum = updater.compute_file_sha256(archive)
         work_dir = self.root / "migration"
+        fixture = (
+            f"import sys; sys.path.insert(0, {str(ENGINE)!r}); import updater; "
+            f"updater.DesktopUpdater._default_http_get_text = lambda *_: "
+            f"'{checksum}  BossHostingDesktop-0.0.2-beta.21-win64-portable.zip'; "
+            "from prepare_portable_migration import main; main()"
+        )
         command = [
-            sys.executable, "-E", "-s", str(ENGINE / "prepare_portable_migration.py"),
+            sys.executable, "-E", "-s", "-c", fixture,
             "--archive", str(archive), "--install-dir", str(self.install), "--work-dir", str(work_dir),
         ]
         rejected = subprocess.run([*command, "--sha256", "0" * 64], capture_output=True, timeout=15)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertFalse(work_dir.exists())
-        checksum = updater.compute_file_sha256(archive)
+        unofficial = command.copy()
+        unofficial[4] = fixture.replace(checksum, "0" * 64)
+        rejected = subprocess.run([*unofficial, "--sha256", checksum], capture_output=True, timeout=15)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b"does not match the official release", rejected.stderr)
+        self.assertFalse(work_dir.exists())
         subprocess.run([*command, "--sha256", checksum], check=True, capture_output=True, timeout=15)
         self.staged = work_dir / "staged"
         self.script = work_dir / self.script.name
@@ -592,7 +711,7 @@ try {
     def test_matching_hashes_reject_wrong_host_or_engine_prerelease(self) -> None:
         for relative in (self.exe.name, "engine/version.json", "engine/updater.py"):
             with self.subTest(component=relative):
-                path = self.staged / relative
+                path = self.source / relative
                 original = path.read_bytes()
                 shutil.copyfile(self.install / relative, path)
                 self.generate_script()

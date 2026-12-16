@@ -28,9 +28,10 @@ import shutil
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -43,6 +44,8 @@ DEFAULT_RELEASE_CHANNEL = "stable"
 DEFAULT_GITHUB_REPO = "agarcabin/boss-hosting-desktop"
 DEFAULT_UPDATE_TIMEOUT_SECONDS = 8.0
 DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 120.0
+PAIR_PREFLIGHT_MIN_VERSION = "0.0.2-beta.21"
+PAIR_PREFLIGHT_TIMEOUT_MS = 15000
 
 # Legacy pre-reset archived v0.1.0 guards
 LEGACY_PRE_RESET_VERSIONS = frozenset({"0.1.0"})
@@ -337,14 +340,15 @@ def detect_install_layout(install_dir: Path | str | None = None) -> dict[str, An
 
 
 def compute_file_sha256(file_path: Path | str) -> str:
-    h = hashlib.sha256()
     with Path(file_path).open("rb") as fh:
-        while True:
-            chunk = fh.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest().lower()
+        return _stream_sha256(fh)
+
+
+def _stream_sha256(stream: BinaryIO) -> str:
+    h = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(65536), b""):
+        h.update(chunk)
+    return h.hexdigest()
 
 
 def verify_file_sha256(file_path: Path | str, expected_sha256: str) -> str:
@@ -363,7 +367,7 @@ def verify_file_sha256(file_path: Path | str, expected_sha256: str) -> str:
     return actual_hex
 
 
-def safe_extract_zip(zip_path: Path | str, target_dir: Path | str) -> list[str]:
+def safe_extract_zip(zip_path: Path | str | BinaryIO, target_dir: Path | str) -> list[str]:
     """Extract ZIP archive into ``target_dir`` with strict Zip-Slip path traversal protection."""
     dest_root = Path(target_dir).resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
@@ -390,6 +394,10 @@ def _ps_quote(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def requires_pair_preflight(version: str) -> bool:
+    return parse_version(version) is not None and compare_versions(version, PAIR_PREFLIGHT_MIN_VERSION) >= 0
+
+
 def generate_portable_apply_scripts(
     *,
     staged_dir: Path | str,
@@ -398,6 +406,8 @@ def generate_portable_apply_scripts(
     wait_pids: list[int] | None = None,
     relaunch_exe_name: str = "boss-hosting-desktop.exe",
     script_dir: Path | str | None = None,
+    archive: Path | str | None = None,
+    trusted_sha256: str = "",
 ) -> dict[str, str]:
     """Generate safe Windows PowerShell + CMD updater scripts for portable hot-swap.
 
@@ -409,6 +419,21 @@ def generate_portable_apply_scripts(
     """
     staged = Path(staged_dir).resolve()
     install = Path(install_dir).resolve()
+    target_version = target_version.strip().removeprefix("v")
+    if parse_version(target_version) is None:
+        raise UpdateError("便携更新目标版本无效", code="invalid_target_version")
+    preflight = requires_pair_preflight(target_version)
+    if preflight:
+        if archive is None or not _SHA256_RE.fullmatch(trusted_sha256):
+            raise UpdateError("便携更新缺少可信发行包及摘要", code="untrusted_portable_release")
+        if staged.is_relative_to(install) or install.is_relative_to(staged):
+            raise UpdateError("预检暂存目录须与安装目录隔离", code="unsafe_portable_staging")
+        with Path(archive).open("rb") as stream:
+            if _stream_sha256(stream) != trusted_sha256.lower():
+                raise UpdateError("便携更新包与可信发行摘要不符", code="sha256_mismatch")
+            stream.seek(0)
+            staged.mkdir()
+            safe_extract_zip(stream, staged)
     staged_exe = staged / relaunch_exe_name
     staged_engine = staged / "engine"
     if (
@@ -417,10 +442,19 @@ def generate_portable_apply_scripts(
         or not (staged_engine / "hosting_sidecar" / "server.py").is_file()
     ):
         raise UpdateError("便携更新包缺少完整宿主或引擎", code="incomplete_portable_payload")
+    hash_root = staged if preflight else staged_engine
+    file_hashes = {
+        path.relative_to(staged).as_posix(): compute_file_sha256(path)
+        for path in sorted(hash_root.rglob("*")) if path.is_file()
+    }
     engine_hashes = [
-        {"path": path.relative_to(staged_engine).as_posix(), "sha256": compute_file_sha256(path)}
-        for path in sorted(staged_engine.rglob("*")) if path.is_file()
+        {"path": path.removeprefix("engine/"), "sha256": digest}
+        for path, digest in file_hashes.items() if path.startswith("engine/")
     ]
+    stage_hashes = [
+        {"path": path, "sha256": digest} for path, digest in file_hashes.items()
+    ] if preflight else []
+    host_hash = file_hashes[relaunch_exe_name] if preflight else compute_file_sha256(staged_exe)
     out_dir = Path(script_dir).resolve() if script_dir is not None else staged.parent
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -428,7 +462,6 @@ def generate_portable_apply_scripts(
     cmd_path = out_dir / "apply-portable-update.cmd"
     log_path = out_dir / "apply-portable-update.log"
 
-    target_version = target_version.strip().removeprefix("v")
     pid_literals = ",".join(str(int(p)) for p in (wait_pids or []) if int(p) > 0)
     ps1_content = f"""# Boss Hosting Desktop Portable Updater
 $ErrorActionPreference = 'Stop'
@@ -439,8 +472,10 @@ $TargetVersion = {_ps_quote(target_version)}
 $TargetChannel = {_ps_quote(infer_release_channel(target_version))}
 $LogPath = {_ps_quote(str(log_path))}
 $WaitPids = @({pid_literals})
-$HostHash = '{compute_file_sha256(staged_exe)}'
+$HostHash = '{host_hash}'
 $EngineHashes = ConvertFrom-Json -InputObject {_ps_quote(json.dumps(engine_hashes, ensure_ascii=False))}
+$StageHashes = ConvertFrom-Json -InputObject {_ps_quote(json.dumps(stage_hashes, ensure_ascii=False))}
+$RunPairPreflight = {'$true' if preflight else '$false'}
 
 function Write-Log($msg) {{
     $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
@@ -492,15 +527,47 @@ function Assert-Hash($path, $expected) {{
     }}
 }}
 
-function Assert-TargetVersion {{
-    $hostVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($nextExe).ProductVersion
-    $engineVersion = Get-Content -LiteralPath (Join-Path $nextEngine 'version.json') -Raw | ConvertFrom-Json
-    $engineUpdater = Get-Content -LiteralPath (Join-Path $nextEngine 'updater.py') -Raw
+function Assert-TargetVersion($exe, $engine) {{
+    $hostVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion
+    $engineVersion = Get-Content -LiteralPath (Join-Path $engine 'version.json') -Raw | ConvertFrom-Json
+    $engineUpdater = Get-Content -LiteralPath (Join-Path $engine 'updater.py') -Raw
     $appVersion = [regex]::Match($engineUpdater, '(?m)^APP_VERSION = "([^"]+)"\\r?$').Groups[1].Value
     if ($hostVersion -cne $TargetVersion -or $engineVersion.version -cne $TargetVersion -or
         $appVersion -cne $TargetVersion -or $engineVersion.name -cne 'boss-hosting-desktop' -or
         $engineVersion.channel -cne $TargetChannel -or $engineVersion.epoch -ne 2) {{
         throw "Portable update component version mismatch for $TargetChannel v${{TargetVersion}}: host='$hostVersion', engine='$($engineVersion.version)', updater='$appVersion'."
+    }}
+}}
+
+function Invoke-PairPreflight {{
+    $entries = @(Get-Item -LiteralPath $StagedDir -Force) + @(Get-ChildItem -LiteralPath $StagedDir -Recurse -Force)
+    if ($entries | Where-Object {{ $_.Attributes -band [IO.FileAttributes]::ReparsePoint }}) {{
+        throw 'Portable preflight payload contains a reparse point.'
+    }}
+    if (@($entries | Where-Object {{ -not $_.PSIsContainer }}).Count -ne @($StageHashes).Count) {{
+        throw 'Portable preflight payload file count mismatch.'
+    }}
+    foreach ($entry in $StageHashes) {{
+        Assert-Hash (Join-Path $StagedDir $entry.path) $entry.sha256
+    }}
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = Join-Path $StagedDir $ExeName
+    $start.WorkingDirectory = $StagedDir
+    $start.Arguments = '--verify-installed-pair'
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    Assert-TargetVersion $start.FileName (Join-Path $StagedDir 'engine')
+    $process = [Diagnostics.Process]::Start($start)
+    try {{
+        if (-not $process.WaitForExit({PAIR_PREFLIGHT_TIMEOUT_MS})) {{
+            if (-not $process.HasExited) {{ $process.Kill() }}
+            throw 'Portable host pair preflight timed out.'
+        }}
+        if ($process.ExitCode -ne 0) {{
+            throw "Portable host pair preflight rejected the staged payload (exit $($process.ExitCode))."
+        }}
+    }} finally {{
+        $process.Dispose()
     }}
 }}
 
@@ -552,13 +619,30 @@ function Assert-InstalledPair {{
 }}
 
 $lockPath = Join-Path $InstallDir '.portable-update.lock'
+if ($RunPairPreflight) {{
+    try {{
+        Invoke-PairPreflight
+        Write-Log 'Portable host pair preflight passed.'
+    }} catch {{
+        Write-Log "Portable update failed: $_"
+        throw
+    }}
+}}
 $updateLock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
 try {{
+    if ($RunPairPreflight -and -not (Test-Path -LiteralPath (Join-Path $InstallDir 'runtime/python/python.exe') -PathType Leaf)) {{
+        throw 'The bundled runtime is missing from the existing portable installation.'
+    }}
     if (Test-Path -LiteralPath $work) {{
         if ((Get-Item -LiteralPath $work -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{
             throw "Portable update workspace is a reparse point: $work"
         }}
-        if (Test-Path -LiteralPath $pending) {{ Restore-Previous }}
+        if (Test-Path -LiteralPath $pending) {{
+            Restore-Previous
+        }} elseif ((Test-Path -LiteralPath $recovery) -or (Test-Path -LiteralPath $backupExe) -or
+                  (Test-Path -LiteralPath $backupEngine)) {{
+            throw "Portable update recovery materials are present without a pending marker. Keep $work for recovery."
+        }}
         Remove-Item -LiteralPath $work -Recurse -Force
     }}
     Assert-InstalledPair
@@ -574,7 +658,7 @@ try {{
     foreach ($entry in $EngineHashes) {{
         Assert-Hash (Join-Path $nextEngine $entry.path) $entry.sha256
     }}
-    Assert-TargetVersion
+    Assert-TargetVersion $nextExe $nextEngine
 
     New-Item -Path $pending -ItemType File | Out-Null
     try {{
@@ -703,6 +787,8 @@ class DesktopUpdater:
     def _default_http_get_text(self, url: str, headers: dict[str, str], timeout: float) -> str:
         req = urllib.request.Request(url, headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context) as resp:
+            if url.startswith("https://") and not resp.geturl().startswith("https://"):
+                raise UpdateError("发行摘要必须通过 HTTPS 获取", code="untrusted_portable_release")
             return resp.read().decode("utf-8", errors="replace")
 
     def _default_http_download(
@@ -1049,6 +1135,22 @@ class DesktopUpdater:
         # 2) Fall back to explicit sha256 field in manifest/API response
         return _extract_sha256_from_text(str(update_info.get("sha256") or ""))
 
+    def official_portable_sha256(self, version: str) -> str:
+        """Get the exact portable ZIP digest from the project's GitHub release."""
+        version = version.strip().removeprefix("v")
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version):
+            raise UpdateError("便携更新目标版本无效", code="invalid_target_version")
+        name = f"BossHostingDesktop-{version}-win64-portable.zip"
+        url = f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/v{version}/{name}.sha256"
+        try:
+            text = self._http_get_text(url, self._default_headers(), min(self.timeout_seconds, 6.0))
+        except Exception as exc:
+            raise UpdateError("无法获取官方便携发行摘要", code="untrusted_portable_release") from exc
+        match = re.fullmatch(r"([a-fA-F0-9]{64})[ \t]+" + re.escape(name), text.strip())
+        if match is None:
+            raise UpdateError("官方发行摘要与便携包文件名不符", code="untrusted_portable_release")
+        return match.group(1).lower()
+
     def download_and_prepare_update(
         self,
         update_info: dict[str, Any] | None = None,
@@ -1088,15 +1190,28 @@ class DesktopUpdater:
         else:
             raise UpdateError("更新清单中缺少有效下载地址", code="missing_download_url")
 
+        pair_preflight = is_portable_pkg and requires_pair_preflight(target_version)
+        if is_portable_pkg and parse_version(target_version) is None:
+            raise UpdateError("便携更新目标版本无效", code="invalid_target_version")
+        if pair_preflight and urllib.parse.urlsplit(artifact_url).scheme != "https":
+            raise UpdateError("便携发行包必须通过 HTTPS 下载", code="untrusted_portable_release")
+        official_sha = self.official_portable_sha256(target_version) if pair_preflight else ""
         safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", target_version or "unknown")
         version_dir = self.updates_dir / safe_ver
+        if pair_preflight:
+            resolved_version_dir = version_dir.resolve()
+            install_dir = Path(layout["install_dir"]).resolve()
+            if resolved_version_dir.is_relative_to(install_dir):
+                raise UpdateError("预检暂存目录须与安装目录隔离", code="unsafe_portable_staging")
         version_dir.mkdir(parents=True, exist_ok=True)
+        if pair_preflight:
+            version_dir = Path(tempfile.mkdtemp(prefix="portable-", dir=version_dir))
         parsed_url = urllib.parse.urlparse(artifact_url)
-        filename = Path(parsed_url.path).name or (
-            f"BossHostingDesktop-{safe_ver}-win64-portable.zip"
-            if is_portable_pkg
-            else f"BossHostingDesktop-Setup-{safe_ver}-x64.exe"
-        )
+        filename = f"BossHostingDesktop-Setup-{safe_ver}-x64.exe"
+        if is_portable_pkg:
+            filename = f"BossHostingDesktop-{safe_ver}-win64-portable.zip"
+        if not pair_preflight:
+            filename = Path(parsed_url.path).name or filename
         dest_file = version_dir / filename
 
         def _emit_prog(stage: str, downloaded: int, total: int) -> None:
@@ -1130,7 +1245,7 @@ class DesktopUpdater:
             raise UpdateError(f"下载更新包失败：{exc}", code="download_failed") from exc
 
         _emit_prog("verifying", dest_file.stat().st_size, dest_file.stat().st_size)
-        expected_sha = self._resolve_expected_sha256(info, artifact_url, is_portable=is_portable_pkg)
+        expected_sha = official_sha or self._resolve_expected_sha256(info, artifact_url, is_portable=is_portable_pkg)
         try:
             verified_sha = verify_file_sha256(dest_file, expected_sha)
         except UpdateError:
@@ -1145,9 +1260,10 @@ class DesktopUpdater:
         apply_scripts: dict[str, str] = {}
         if is_portable_pkg:
             staged_path = version_dir / "staged"
-            if staged_path.exists():
-                shutil.rmtree(staged_path, ignore_errors=True)
-            safe_extract_zip(dest_file, staged_path)
+            if not pair_preflight:
+                if staged_path.exists():
+                    shutil.rmtree(staged_path, ignore_errors=True)
+                safe_extract_zip(dest_file, staged_path)
             staged_dir = str(staged_path)
             pids = list(wait_pids) if wait_pids is not None else [os.getpid()]
             apply_scripts = generate_portable_apply_scripts(
@@ -1156,6 +1272,8 @@ class DesktopUpdater:
                 target_version=target_version,
                 wait_pids=pids,
                 script_dir=version_dir,
+                archive=dest_file if pair_preflight else None,
+                trusted_sha256=official_sha,
             )
 
         prepared = {

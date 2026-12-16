@@ -2,15 +2,14 @@
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 from zipfile import BadZipFile
 
 from updater import (
     APP_VERSION,
+    DesktopUpdater,
     UpdateError,
     generate_portable_apply_scripts,
-    safe_extract_zip,
     verify_file_sha256,
 )
 
@@ -33,15 +32,14 @@ def main() -> None:
         if not (install / item).is_file():
             parser.error(f"The installed portable directory is missing {item}.")
     try:
-        verify_file_sha256(archive, args.sha256)
+        supplied_sha = verify_file_sha256(archive, args.sha256)
+        official_sha = DesktopUpdater().official_portable_sha256(APP_VERSION)
+        if supplied_sha != official_sha:
+            raise UpdateError("ZIP SHA-256 does not match the official release.", code="sha256_mismatch")
         work.mkdir()
-        staged = work / "staged"
-        safe_extract_zip(archive, staged)
-        version = json.loads((staged / "engine/version.json").read_text(encoding="utf-8-sig"))
-        if not isinstance(version, dict) or version.get("version") != APP_VERSION or version.get("epoch") != 2:
-            parser.error("Use the migration command from the same release as the verified ZIP.")
         scripts = generate_portable_apply_scripts(
-            staged_dir=staged, install_dir=install, target_version=APP_VERSION, script_dir=work,
+            staged_dir=work / "staged", install_dir=install, target_version=APP_VERSION,
+            script_dir=work, archive=archive, trusted_sha256=official_sha,
         )
     except (OSError, ValueError, BadZipFile, UpdateError) as exc:
         parser.exit(1, f"{exc}\n")
