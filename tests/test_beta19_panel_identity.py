@@ -160,8 +160,8 @@ class PanelIdentityTests(unittest.TestCase):
             messages, metadata = [], []
             client._chat_archive.flush(scope, lambda data: messages.extend(data) or {})
             client._chat_archive.flush_metadata(scope, lambda data: metadata.extend(data) or {})
-            key = chat_archive_keys(scope, "account-fixture", be._chat_native_conversation_id("thread-original"))[1]
-            name = client.candidate_names.lookup(scope, "chat:" + key)
+            account, key = chat_archive_keys(scope, "account-fixture", be._chat_native_conversation_id("thread-original"))
+            name = client.candidate_names.lookup(scope, "chat:" + key, account_key=account)
             return result, [(entry["conversation_key"], entry["content"]) for entry in messages], [
                 entry["conversation_key"] for entry in metadata
             ], name, key

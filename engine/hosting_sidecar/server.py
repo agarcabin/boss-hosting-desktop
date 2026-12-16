@@ -59,7 +59,7 @@ import error_reporter as error_reporter_mod  # noqa: E402
 from hosting_sidecar import protocol  # noqa: E402
 import ledger  # noqa: E402
 from greeting_quotas import GreetingQuotas, account_key  # noqa: E402
-from candidate_names import full_name
+from candidate_names import candidate_name_reader, full_name
 from chat_archive import chat_archive_keys
 import llm_client  # noqa: E402
 import platform_client as platform_mod  # noqa: E402
@@ -3199,8 +3199,11 @@ class SidecarServer:
         with contextlib.closing(self._open_ledger()) as db:
             recent = self._query_greeting_records(db, run_id=run_id, limit=3, record_owner=account_key)
         allowed = {item["id"] for item in recent}
-        names = {key: name for key in ids[:3] if isinstance(key, str) and key in allowed
-                 if (name := store.lookup(owner, key, account_key=account_key))}
+        names = {}
+        with candidate_name_reader(store, owner, account_key) as reader:
+            if reader:
+                names = {key: name for key in ids[:3] if isinstance(key, str) and key in allowed
+                         if (name := reader.lookup(key))}
         if run_id != getattr(self, "_active_run_id", None) or not self._record_account_is_current(owner, account_key):
             return {}
         return names
@@ -4183,12 +4186,13 @@ class SidecarServer:
                 empty=empty, source=source, business_names=True, record_owner=account_key,
             )
         effective_scope = "run" if requested_run else scope
-        if name_store and account_key:
-            for item in items:
-                if name := name_store.lookup(owner, item["id"], account_key=account_key):
-                    item.update(candidate_name=name, candidate_name_state="source_full")
-                if conversation_key := name_store.conversation(owner, item["id"], account_key=account_key):
-                    item.update(conversation_key=conversation_key, chat_link_state="linked")
+        with candidate_name_reader(name_store, owner, account_key) as reader:
+            if reader:
+                for item in items:
+                    if name := reader.lookup(item["id"]):
+                        item.update(candidate_name=name, candidate_name_state="source_full")
+                    if conversation_key := reader.conversation(item["id"]):
+                        item.update(conversation_key=conversation_key, chat_link_state="linked")
         if account_key and not self._record_account_is_current(owner, account_key, strict=True):
             items, latest_run_id, total_history = [], None, 0
             counts = dict.fromkeys(counts, 0)
@@ -4198,6 +4202,12 @@ class SidecarServer:
             "scope_label": {"run": "指定运行", "recent": "本次", "today": "今日", "all": "累计"}[effective_scope],
             "latest_run_id": latest_run_id, "total_history": total_history,
         }
+
+    @staticmethod
+    def _reply_record_matches_account(row, account_key):
+        legacy_key = row.get("account_key")
+        return bool(account_key and row.get("record_owner", legacy_key) == account_key
+                    and legacy_key in (None, "", account_key))
 
     def _rpc_reply_records_list(self, params: dict[str, Any]) -> dict[str, Any]:
         """Return sent auto-reply records + quiet queue + handoff takeovers for the Reply Records view."""
@@ -4225,12 +4235,7 @@ class SidecarServer:
                 if not isinstance(history, list):
                     continue
                 for idx, row in reversed(list(enumerate(history))):
-                    if not isinstance(row, dict) or not account_key:
-                        continue
-                    # Legacy sent replies already carry the hash of the platform and native accounts
-                    # when the actual conversation was confirmed at send time.
-                    row_owner = row.get("record_owner", row.get("account_key"))
-                    if row_owner != account_key:
+                    if not isinstance(row, dict) or not self._reply_record_matches_account(row, account_key):
                         continue
                     record_id = str(row.get("id") or f"{storage_key}-{idx}")
                     if record_id in seen:
@@ -4245,14 +4250,7 @@ class SidecarServer:
             rows.sort(key=lambda entry: entry[0], reverse=True)
             total = len(rows)
             for _, record_id, row in rows[offset:offset + limit]:
-                name = ""
-                if name_store and owner:
-                    # The exact legacy reply ID is already bound by the row's verified account key.
-                    name = name_store.lookup(owner, record_id, account_key=account_key if "record_owner" in row else None)
-                    if not name and row.get("conversation_key"):
-                        name = name_store.lookup(owner, f"chat:{row['conversation_key']}", account_key=account_key)
-                if not name and row.get("source_name_masked") is not True:
-                    name = full_name(row.get("candidate_name"))
+                name = full_name(row.get("candidate_name")) if row.get("source_name_masked") is not True else ""
                 source_name = str(row.get("candidate_name") or "").strip()
                 if not name and any(char in source_name for char in "*＊•…"):
                     name = source_name
@@ -4279,7 +4277,15 @@ class SidecarServer:
                 )
         except (OSError, ValueError, sqlite3.Error):
             raise protocol.ProtocolError(protocol.INTERNAL_ERROR, "reply_records_read_failed") from None
-        takeovers = self._flatten_takeovers(takeovers_data, name_access=(name_store, owner, account_key))
+        with candidate_name_reader(name_store, owner, account_key) as reader:
+            if reader:
+                for item in sent_records:
+                    name = reader.lookup(item["id"])
+                    if not name and item["conversation_key"]:
+                        name = reader.lookup(f"chat:{item['conversation_key']}")
+                    if name:
+                        item.update(candidate_name=name, source_name_masked=False)
+            takeovers = self._flatten_takeovers(takeovers_data, name_reader=reader)
         if account_key and not self._record_account_is_current(owner, account_key, strict=True):
             raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         return {
@@ -4414,10 +4420,9 @@ class SidecarServer:
                 )
         return rows
 
-    def _flatten_takeovers(self, raw: dict[str, Any], *, name_access=(None, "", "")) -> list[dict[str, Any]]:
+    def _flatten_takeovers(self, raw: dict[str, Any], *, name_reader=None) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         seen_conv: set[str] = set()
-        name_store, owner, account_key = name_access
         for idx, row in enumerate(raw.get("handoffs") or []):
             if not isinstance(row, dict):
                 continue
@@ -4429,7 +4434,7 @@ class SidecarServer:
                     "candidate_alias": (
                         "候选人" if conv.startswith(("chat:", "handoff-")) else llm_client.redact_pii(conv or "候选人")
                     ),
-                    "candidate_name": name_store.lookup(owner, conv, account_key=account_key) or None if name_store and account_key else None,
+                    "candidate_name": (name_reader.lookup(conv) or None) if name_reader else None,
                     "job_title": str(row.get("source") or "待确认岗位"),
                     "reason": llm_client.redact_pii(str(row.get("reason") or row.get("question") or "需人工介入")),
                     "created_at": str(row.get("updated") or row.get("created") or ""),
@@ -4576,7 +4581,7 @@ class SidecarServer:
                     continue
                 for row in history:
                     if (isinstance(row, dict)
-                            and row.get("record_owner", row.get("account_key")) == account_key
+                            and self._reply_record_matches_account(row, account_key)
                             and isinstance(row.get("conversation_key"), str) and row["conversation_key"]):
                         verified_chats.add("chat:" + row["conversation_key"])
 

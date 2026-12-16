@@ -164,8 +164,8 @@ class ReplySnapshotIdentityTests(unittest.TestCase):
         client._chat_archive.flush(scope, lambda data: messages.extend(data) or {})
         client._chat_archive.flush_metadata(scope, lambda data: metas.extend(data) or {})
         key = chat_archive_keys(scope, "account-fixture", thread)[1]
-        name_key = chat_archive_keys(owner, "account-fixture", thread)[1]
-        name = client.candidate_names.lookup(owner, f"chat:{name_key}")
+        account, name_key = chat_archive_keys(owner, "account-fixture", thread)
+        name = client.candidate_names.lookup(owner, f"chat:{name_key}", account_key=account)
         if conflict:
             self.assertEqual((messages, metas, name), ([], [], ""))
         else:

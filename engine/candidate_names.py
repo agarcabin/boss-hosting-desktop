@@ -81,46 +81,76 @@ class CandidateNames:
             return
 
     def lookup(self, owner, record, *, account_key=None):
-        if not owner or not record or not self.path.is_file():
-            return ""
+        with candidate_name_reader(self, owner, account_key) as reader:
+            return reader.lookup(record) if reader else ""
+
+    def conversation(self, owner, record, *, account_key=None):
+        with candidate_name_reader(self, owner, account_key) as reader:
+            return reader.conversation(record) if reader else ""
+
+
+@contextlib.contextmanager
+def candidate_name_reader(store, owner, account_key):
+    """Use one optional, account-bound snapshot for the entire records request."""
+    reader = None
+    with contextlib.ExitStack() as stack:
+        if store and owner and account_key:
+            try:
+                uri = store.path.absolute().as_uri() + "?mode=ro"
+                db = stack.enter_context(contextlib.closing(sqlite3.connect(uri, uri=True, timeout=0)))
+                db.execute("BEGIN")
+                # Acquire the snapshot once. A busy or pre-ownership database cannot enrich this page.
+                db.execute("SELECT 1 FROM name_accounts LIMIT 1").fetchone()
+                reader = _CandidateNameReader(db, store.cipher, owner, account_key)
+            except (OSError, sqlite3.Error):
+                pass
+        yield reader
+
+
+class _CandidateNameReader:
+    def __init__(self, db, cipher, owner, account_key):
+        self.db = db
+        self.cipher = cipher
+        self.owner = owner
+        self.account_key = account_key
+
+    def lookup(self, record):
         try:
-            with contextlib.closing(self._connect()) as db:
-                row = db.execute("""SELECT names.identity, names.conflict, names.name
-                    FROM names LEFT JOIN name_accounts USING (owner, record)
-                    WHERE names.owner=? AND names.record=? AND (? IS NULL OR account=?)""",
-                    (owner, record, account_key, account_key)).fetchone()
-                if not row or row[1]:
-                    return ""
-                identity, _, encrypted = row
-                if not encrypted and identity:
-                    name = ""
-                    for conflict, other in db.execute("""SELECT conflict, name FROM names
-                            WHERE owner=? AND identity=? AND (conflict=1 OR name IS NOT NULL)""",
-                            (owner, identity)):
-                        if conflict:
-                            return ""
-                        observed = self.cipher.unprotect(other).decode("utf-8")
-                        if name and name != observed:
-                            return ""
-                        name = observed
-                    return name
-                return self.cipher.unprotect(encrypted).decode("utf-8") if encrypted else ""
+            row = self.db.execute("""SELECT identity, conflict, name
+                FROM names JOIN name_accounts USING (owner, record)
+                WHERE owner=? AND record=? AND account=?""",
+                (self.owner, record, self.account_key)).fetchone()
+            if not row or row[1]:
+                return ""
+            identity, _, encrypted = row
+            if encrypted:
+                return self.cipher.unprotect(encrypted).decode("utf-8")
+            name = ""
+            if identity:
+                for conflict, other in self.db.execute("""SELECT conflict, name
+                        FROM names JOIN name_accounts USING (owner, record)
+                        WHERE owner=? AND identity=? AND account=? AND (conflict=1 OR name IS NOT NULL)""",
+                        (self.owner, identity, self.account_key)):
+                    if conflict:
+                        return ""
+                    observed = self.cipher.unprotect(other).decode("utf-8")
+                    if name and name != observed:
+                        return ""
+                    name = observed
+            return name
         except (OSError, ValueError, sqlite3.Error):
             return ""
 
-    def conversation(self, owner, record, *, account_key=None):
-        if not owner or not record or not self.path.is_file():
-            return ""
+    def conversation(self, record):
         try:
-            with contextlib.closing(self._connect()) as db:
-                rows = db.execute("""SELECT chat.record FROM names AS item JOIN names AS chat
-                    ON item.owner=chat.owner AND item.identity=chat.identity
-                    LEFT JOIN name_accounts AS bound
-                    ON bound.owner=item.owner AND bound.record=item.record
-                    WHERE item.owner=? AND item.record=? AND item.identity <> ''
-                    AND (? IS NULL OR bound.account=?)
-                    AND item.conflict=0 AND chat.conflict=0 AND chat.record LIKE 'chat:%'
-                    LIMIT 2""", (owner, record, account_key, account_key)).fetchall()
-                return rows[0][0].removeprefix("chat:") if len(rows) == 1 else ""
+            rows = self.db.execute("""SELECT chat.record FROM names AS item JOIN names AS chat
+                ON item.owner=chat.owner AND item.identity=chat.identity
+                JOIN name_accounts AS bound ON bound.owner=item.owner AND bound.record=item.record
+                JOIN name_accounts AS linked ON linked.owner=chat.owner AND linked.record=chat.record
+                WHERE item.owner=? AND item.record=? AND item.identity <> ''
+                AND bound.account=? AND linked.account=bound.account
+                AND item.conflict=0 AND chat.conflict=0 AND chat.record LIKE 'chat:%'
+                LIMIT 2""", (self.owner, record, self.account_key)).fetchall()
+            return rows[0][0].removeprefix("chat:") if len(rows) == 1 else ""
         except (OSError, sqlite3.Error):
             return ""

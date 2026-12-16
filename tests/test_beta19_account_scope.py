@@ -363,6 +363,100 @@ class AccountScopeTests(unittest.TestCase):
         with self.assertRaisesRegex(ProtocolError, "reply_records_read_failed"):
             server._rpc_reply_records_list({"scope": "all"})
 
+    def _reply_name_fixture(self, root, rows):
+        server = record_server_fixture()
+        server.reply_db_path = Path(root) / "reply.sqlite3"
+        names = CandidateNames(Path(root) / "names.sqlite3", InMemoryMockCipher())
+        server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "owner", candidate_names=names)
+        server.boss = SimpleNamespace(read_current_native_account_id=lambda: "native-b")
+        server.auto_reply_controller = SimpleNamespace(status=lambda **kwargs: {})
+        server._is_combined_reply_active = lambda: False
+        server._open_reply_preferences = lambda: SimpleNamespace(data={"reply_records": rows})
+        return server, names
+
+    def test_legacy_reply_name_collisions_across_pages_accounts_and_handoffs(self):
+        owner = "owner"
+        account_a = chat_archive_keys(owner, "native-a", "")[0]
+        account_b = chat_archive_keys(owner, "native-b", "")[0]
+        other_key = chat_archive_keys("other-owner", "native-b", "")[0]
+        rows = [
+            {"id": "same", "account_key": account_a, "question": "A detail"},
+            {"id": "same", "account_key": account_b, "conversation_key": "other-chat", "question": "B detail"},
+            {"id": "own", "account_key": account_b, "conversation_key": "own-chat"},
+            {"id": "own", "account_key": other_key, "question": "Other detail"},
+            {"id": "conflicting", "record_owner": account_b, "account_key": account_a,
+             "conversation_key": "conflicting-chat"},
+            {"id": "unknown", "account_key": account_b, "record_owner": ""},
+        ]
+        with tempfile.TemporaryDirectory() as root:
+            server, names = self._reply_name_fixture(root, rows)
+            names.observe(owner, "same", "Fixture A", account="native-a")
+            names.observe(owner, "chat:other-chat", "Other A", account="native-a")
+            names.observe(owner, "own", "Unbound Fixture")
+            names.observe("other-owner", "own", "Other Platform", account="native-b")
+            names.observe(owner, "chat:own-chat", "Fixture B", account="native-b")
+            import engine as reply_engine
+            replies = reply_engine.Store(server.reply_db_path)
+            for chat in ("own-chat", "other-chat", "conflicting-chat"):
+                replies.record_handoff("chat:" + chat, "Fixture handoff", "", "")
+
+            def page(offset):
+                result = server._rpc_reply_records_list({"limit": 1, "offset": offset})
+                self.assertEqual(result["total"], 2)
+                self.assertCountEqual([r["candidate_name"] for r in result["takeovers"]], [None, "Fixture B"])
+                return result["sent_records"][0]
+
+            self.assertEqual(page(0)["candidate_name"], "Fixture B")
+            collision = page(1)
+            self.assertEqual((collision["id"], collision["question_summary"], collision["candidate_name"]),
+                             ("same", "B detail", None))
+            with patch.object(server.platform_client, "candidate_name_scope",
+                              side_effect=[owner, owner, "other-owner", "other-owner"]):
+                with self.assertRaisesRegex(ProtocolError, "records_identity_changed"):
+                    page(0)
+            server.boss.read_current_native_account_id = lambda: "native-a"
+            a_row, = server._rpc_reply_records_list({})["sent_records"]
+            self.assertEqual((a_row["candidate_name"], a_row["question_summary"]), ("Fixture A", "A detail"))
+            server.platform_client.candidate_name_scope = lambda: "other-owner"
+            server.boss.read_current_native_account_id = lambda: "native-b"
+            other_row, = server._rpc_reply_records_list({})["sent_records"]
+            self.assertEqual((other_row["candidate_name"], other_row["question_summary"]),
+                             ("Other Platform", "Other detail"))
+
+    def test_exclusive_name_lock_is_bounded_once_for_page_and_handoffs(self):
+        account = chat_archive_keys("owner", "native-b", "")[0]
+        rows = [{"id": f"fixture-{i}", "account_key": account, "conversation_key": "fixture-chat"}
+                for i in range(200)]
+        with tempfile.TemporaryDirectory() as root:
+            server, names = self._reply_name_fixture(root, rows)
+            names.observe("owner", "chat:fixture-chat", "Fixture Name", account="native-b")
+            server._read_reply_takeovers = lambda *args, **kwargs: {
+                "handoffs": [{"conversation": "chat:fixture-chat"}],
+            }
+
+            def read():
+                return server._rpc_reply_records_list({"limit": 200})
+
+            with contextlib.closing(sqlite3.connect(names.path)) as writer:
+                writer.execute("BEGIN IMMEDIATE")
+                self.assertTrue(all(r["candidate_name"] == "Fixture Name" for r in read()["sent_records"]))
+                writer.rollback()
+                writer.execute("BEGIN EXCLUSIVE")
+                with patch("candidate_names.sqlite3.connect", wraps=sqlite3.connect) as connections:
+                    start = time.monotonic()
+                    result = read()
+                    self.assertLess(time.monotonic() - start, 2)
+                    self.assertEqual(connections.call_count, 1)
+                self.assertEqual((result["total"], len(result["sent_records"])), (200, 200))
+                self.assertTrue(all(r["candidate_name"] is None for r in result["sent_records"]))
+                self.assertIsNone(result["takeovers"][0]["candidate_name"])
+                with patch.object(server.boss, "read_current_native_account_id", side_effect=["native-b", "native-a"]):
+                    with self.assertRaisesRegex(ProtocolError, "records_identity_changed"):
+                        read()
+            result = read()
+            self.assertTrue(all(r["candidate_name"] == "Fixture Name" for r in result["sent_records"]))
+            self.assertEqual(result["takeovers"][0]["candidate_name"], "Fixture Name")
+
     def test_cumulative_reply_rpc_reads_committed_history_during_writer_reservation(self):
         import engine as reply_engine
 
