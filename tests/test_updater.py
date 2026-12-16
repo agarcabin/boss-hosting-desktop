@@ -1,6 +1,7 @@
 """Unit tests for dual-channel auto-updater, anti-v0.1.0 rollback guard, SHA-256 & hot-swap scripts."""
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import io
 import json
@@ -580,11 +581,43 @@ try {
         result = self.apply(fault)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_pair("new")
-        self.assertEqual(self.launched.read_text(encoding="utf-8-sig").strip(), str(self.exe))
+        self.assert_relaunch_target(self.exe)
         self.assertFalse(self.work.exists())
+
+    def assert_relaunch_target(self, expected: Path) -> None:
+        launched = Path(self.launched.read_text(encoding="utf-8-sig").strip())
+        self.assertTrue(launched.is_absolute(), launched)
+        self.assertTrue(launched.is_file(), launched)
+        # Resolve existing paths to expand Windows 8.3 aliases while still
+        # requiring the exact installed location (even for hard links).
+        self.assertEqual(launched.resolve(strict=True), expected.resolve(strict=True))
 
     def test_success_preserves_fixed_path_runtime_configuration_and_package(self) -> None:
         self.assert_success()
+
+    def test_relaunch_target_accepts_windows_path_alias(self) -> None:
+        self.assert_success()
+        long_path = self.exe.resolve(strict=True)
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(long_path), buffer, len(buffer))
+        self.assertTrue(0 < length < len(buffer), long_path)
+        alias = buffer.value
+        if alias == str(long_path):
+            # Volumes without short names still have the extended DOS spelling.
+            alias = "\\\\?\\" + str(long_path)
+        self.assertNotEqual(str(long_path), alias)
+        self.assert_relaunch_target(Path(alias))
+
+    def test_relaunch_target_rejects_wrong_location(self) -> None:
+        wrong_install = self.source / self.exe.name
+        shutil.copyfile(self.exe, wrong_install)
+        hard_link = self.install / "other-host.exe"
+        os.link(self.exe, hard_link)
+        for wrong_target in (wrong_install, hard_link, self.install / "missing.exe"):
+            with self.subTest(target=wrong_target):
+                self.launched.write_text(str(wrong_target), encoding="utf-8-sig")
+                with self.assertRaises(AssertionError):
+                    self.assert_relaunch_target(self.exe)
 
     def test_update_succeeds_when_get_file_hash_is_unavailable(self) -> None:
         self.assert_success("hash-command-unavailable")
