@@ -522,7 +522,19 @@ $backupExe = Join-Path $work 'previous.exe'
 $backupEngine = Join-Path $work 'previous-engine'
 
 function Assert-Hash($path, $expected) {{
-    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expected) {{
+    # A Windows PowerShell child can inherit pwsh's incompatible Utility module.
+    $stream = [IO.File]::OpenRead($path)
+    try {{
+        $sha256 = [Security.Cryptography.SHA256]::Create()
+        try {{
+            $actual = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+        }} finally {{
+            $sha256.Dispose()
+        }}
+    }} finally {{
+        $stream.Dispose()
+    }}
+    if ($actual -ne $expected) {{
         throw "Portable update payload hash mismatch: $path"
     }}
 }}

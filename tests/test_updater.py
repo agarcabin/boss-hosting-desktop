@@ -501,6 +501,10 @@ public static class PortableFixture$release {
             r"""
 param($ApplyScript, $TargetExe, $LaunchLog, $Fault, $StagedEngine)
 $ErrorActionPreference = 'Stop'
+if ($Fault -eq 'hash-command-unavailable') {
+    function Throw-UnavailableFileHash { throw 'Get-FileHash is unavailable in this session' }
+    Set-Alias -Name Get-FileHash -Value Throw-UnavailableFileHash
+}
 function Start-Process($FilePath, $WorkingDirectory) {
     if ($FilePath -ne $TargetExe -or $WorkingDirectory -ne (Split-Path -Parent $TargetExe)) {
         throw 'Unexpected portable launch location'
@@ -572,8 +576,8 @@ try {
         self.assertEqual(self.config.read_bytes(), b"settings")
         self.assertEqual(self.package.read_bytes(), b"retained artifact")
 
-    def assert_success(self) -> None:
-        result = self.apply()
+    def assert_success(self, fault: str = "") -> None:
+        result = self.apply(fault)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_pair("new")
         self.assertEqual(self.launched.read_text(encoding="utf-8-sig").strip(), str(self.exe))
@@ -581,6 +585,10 @@ try {
 
     def test_success_preserves_fixed_path_runtime_configuration_and_package(self) -> None:
         self.assert_success()
+
+    def test_update_succeeds_when_get_file_hash_is_unavailable(self) -> None:
+        self.assert_success("hash-command-unavailable")
+        self.assertIn("host pair preflight passed", self.log.read_text(encoding="utf-8-sig"))
 
     def test_preflight_passes_before_attempting_install_lock_and_can_retry(self) -> None:
         self.assertNotEqual(self.apply("update-locked").returncode, 0)
@@ -603,6 +611,7 @@ try {
 
     def test_preflight_timeout_preserves_recovery_and_retry_finishes(self) -> None:
         self.assertNotEqual(self.apply("restore-engine").returncode, 0)
+        self.assertIn("injected engine restore failure", self.log.read_text(encoding="utf-8-sig"))
         material = ["pending", "RECOVERY.txt", "previous.exe", "previous-engine/hosting_sidecar/server.py"]
         saved = [(self.work / name).read_bytes() for name in material]
         module = self.source / "engine/hosting_sidecar/server.py"
