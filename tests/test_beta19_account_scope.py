@@ -560,6 +560,89 @@ class AccountScopeTests(unittest.TestCase):
             server.boss.read_bound_native_account_id = lambda: "boss-b"
             self.assertEqual(server._rpc_reply_takeovers_list({})["handoffs"], [])
 
+    def test_legacy_handoff_requires_unanimous_references_before_page_limit(self):
+        import engine as reply_engine
+
+        current, chat = chat_archive_keys("owner", "native-b", "fixture-chat")
+        foreign = chat_archive_keys("owner", "native-a", "")[0]
+        reference = {"account_key": current, "conversation_key": chat}
+        with tempfile.TemporaryDirectory() as root:
+            server, _ = self._reply_name_fixture(root, [])
+            prefs = {"sent_replies": [reference], "reply_records": []}
+            server._open_reply_preferences = lambda: SimpleNamespace(data=prefs)
+            store = reply_engine.Store(server.reply_db_path)
+            store.record_handoff("chat:" + chat, "Synthetic question", "Synthetic reason", "Synthetic job")
+
+            def assert_visible(visible):
+                result = server._rpc_reply_records_list({"limit": 1, "offset": 100})
+                self.assertEqual(len(result["takeovers"]), int(visible))
+                raw = server._rpc_reply_takeovers_list({})
+                self.assertEqual(len(raw["handoffs"]), int(visible))
+
+            assert_visible(True)
+            for fields in ({}, {"account_key": foreign}, {"record_owner": "", "account_key": current},
+                           {"record_owner": current, "account_key": foreign}):
+                with self.subTest(fields=fields):
+                    prefs["reply_records"] = [{"conversation_key": chat, **fields}]
+                    assert_visible(False)
+            prefs["reply_records"] = [{"conversation_key": chat, "account_key": foreign}]
+            server.boss.read_current_native_account_id = lambda: "native-a"
+            assert_visible(False)
+            with store.db() as db:
+                db.execute("INSERT INTO handoff_owners VALUES (?, ?)", ("chat:" + chat, current))
+            assert_visible(False)
+            server.boss.read_current_native_account_id = lambda: "native-b"
+            assert_visible(True)
+            # A full page of newer, unowned rows cannot push the owned row out
+            # of the result. Reading either endpoint leaves the stored history intact.
+            with store.db() as db:
+                db.executemany("INSERT INTO handoffs(conversation, created, updated) VALUES (?, ?, ?)",
+                               [(f"unknown-{n}", 2**32, 2**32) for n in range(100)])
+            before = server.reply_db_path.read_bytes()
+            assert_visible(True)
+            self.assertEqual(server.reply_db_path.read_bytes(), before)
+
+            with self.assertRaisesRegex(ProtocolError, "records_identity_changed"):
+                server._rpc_reply_records_list({"records_account": foreign})
+            self.assertEqual(server._rpc_reply_takeovers_list({"records_account": foreign})["handoffs"], [])
+
+    def test_reply_name_uses_current_chat_and_rejects_conflicting_candidate_evidence(self):
+        account = chat_archive_keys("owner", "native-b", "")[0]
+        row = {"id": "legacy", "conversation_key": "current", "account_key": account,
+               "candidate_name": "Current Fixture", "question": "Current detail"}
+        with tempfile.TemporaryDirectory() as root:
+            rows = [row]
+            server, names = self._reply_name_fixture(root, rows)
+            for key, name, geek in (("legacy", "Earlier Fixture", "first"),
+                                    ("chat:earlier", "Earlier Fixture", "first"),
+                                    ("chat:current", "Current Fixture", "second")):
+                names.observe("owner", key, name, account="native-b", geek_id=geek)
+
+            def current_name():
+                page = server._rpc_reply_records_list({"limit": 1})
+                item, = page["sent_records"]
+                self.assertEqual(item["question_summary"], "Current detail")
+                return item["candidate_name"]
+
+            self.assertEqual(current_name(), "Current Fixture")
+            del row["candidate_name"]
+            self.assertIsNone(current_name())
+            row["conversation_key"] = "unknown"
+            self.assertIsNone(current_name())
+            row.update(conversation_key="current", candidate_uid="second")
+            rows.insert(0, {"id": "older", "conversation_key": "current",
+                            "candidate_uid": "first", "account_key": account})
+            self.assertIsNone(current_name())
+            rows[0]["conversation_key"] = "earlier"
+            self.assertIsNone(current_name())
+            row["candidate_name"] = "Current Fixture"
+            self.assertEqual(current_name(), "Current Fixture")
+            del row["candidate_name"]
+            row["conversation_key"] = ""
+            self.assertIsNone(current_name())
+            row.update(conversation_key="current", candidate_alias="Earlier***")
+            self.assertIsNone(current_name())
+
     def _ledger_fixture(self, server):
         owner = chat_archive_keys("owner", "boss-a", "")[0]
         with contextlib.closing(server._open_ledger()) as db:
@@ -584,18 +667,56 @@ class AccountScopeTests(unittest.TestCase):
             server._active_run_id = "run"
             self._ledger_fixture(server)
             names = CandidateNames(Path(root) / "names.sqlite3", InMemoryMockCipher())
-            names.observe("owner", "run:fixture", "Synthetic Fixture", account="boss-a", geek_id="fixture")
+            names.observe("owner", "run:fixture", "Legacy Fixture", account="boss-a", geek_id="fixture")
             names.observe("owner", "other-run:other", "Other Fixture", account="boss-a", geek_id="other")
             server.platform_client = SimpleNamespace(candidate_names=names, candidate_name_scope=lambda: "owner")
             server.boss = SimpleNamespace(read_bound_native_account_id=lambda: "boss-a")
             params = {"ids": ["run:fixture", "other-run:other"]}
-            self.assertEqual(server._rpc_run_recent_outcome_names(params), {"run:fixture": "Synthetic Fixture"})
+            self.assertEqual(server._rpc_run_recent_outcome_names(params), {"run:fixture": "Legacy Fixture"})
+            for stale in ({"run_id": "other-run"}, {"records_account": "other-account"}):
+                self.assertEqual(server._rpc_run_recent_outcome_names({**params, **stale}), {})
+            with self.assertRaisesRegex(ProtocolError, "records_identity_changed"):
+                server._rpc_run_greeting_records({"records_account": "other-account"})
             for native in ("boss-b", ""):
                 server.boss.read_bound_native_account_id = lambda: native
                 self.assertEqual(server._rpc_run_recent_outcome_names(params), {})
             server.boss.read_bound_native_account_id = lambda: "boss-a"
             server.platform_client.candidate_name_scope = lambda: "different-owner"
             self.assertEqual(server._rpc_run_recent_outcome_names(params), {})
+
+    def test_greeting_inline_disagreement_suppresses_cached_name_and_chat_link(self):
+        with tempfile.TemporaryDirectory() as root:
+            server, names = self._reply_name_fixture(root, [])
+            server.boss.read_current_native_account_id = lambda: "boss-a"
+            server.db_path = Path(root) / "ledger.sqlite3"
+            server._active_run_id = "run"
+            self._ledger_fixture(server)
+            for key in ("run:fixture", "chat:earlier"):
+                names.observe("owner", key, "Earlier Fixture", account="boss-a", geek_id="first")
+            result = server._rpc_run_greeting_records({"scope": "recent", "limit": 1})
+            row, = result["items"]
+            self.assertEqual((row["candidate_name"], row["chat_link_state"]), ("Legacy Fixture", "unlinked"))
+            self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [row["id"]]}), {})
+
+    def test_shared_short_greeting_id_blocks_name_even_on_separate_pages(self):
+        with tempfile.TemporaryDirectory() as root:
+            server, names = self._reply_name_fixture(root, [])
+            server.boss.read_current_native_account_id = lambda: "boss-a"
+            server.db_path = Path(root) / "ledger.sqlite3"
+            server._active_run_id = "run"
+            self._ledger_fixture(server)
+            account = chat_archive_keys("owner", "boss-a", "")[0]
+            prefix = "a" * 12
+            with contextlib.closing(server._open_ledger()) as db, db:
+                for suffix in ("b", "c"):
+                    db.execute("INSERT INTO assessments VALUES ('run', ?, '', '2026-02-01', 1,1,'sent','','','')",
+                               (prefix + suffix,))
+                    db.execute("INSERT INTO greeting_record_owners VALUES ('run', ?, ?)", (prefix + suffix, account))
+            names.observe("owner", "run:" + prefix, "Old Fixture", account="boss-a")
+            for offset in (0, 1):
+                row, = server._rpc_run_greeting_records({"scope": "recent", "limit": 1, "offset": offset})["items"]
+                self.assertEqual((row["id"], row["candidate_name"]), ("run:" + prefix, ""))
+            self.assertEqual(server._rpc_run_recent_outcome_names({"ids": ["run:" + prefix]}), {})
 
     def test_legacy_assessments_and_audit_query_all_date_and_active_run(self):
         with tempfile.TemporaryDirectory() as root:

@@ -1946,8 +1946,10 @@ export const ipc = {
   runSwitchDisplay: (target?: 'primary' | 'secondary') =>
     rpcCall<RunStatusResult>('run.switch_display', target ? { target } : {}),
   recordsAccount: () => rpcCall<string>('records.account', {}),
-  runRecentOutcomeNames: (ids: string[]) => rpcCall<Record<string, string>>('run.recent_outcome_names', { ids }),
+  runRecentOutcomeNames: (ids: string[], records_account: string, run_id?: string | null) =>
+    rpcCall<Record<string, string>>('run.recent_outcome_names', { ids, records_account, run_id }),
   runGreetingRecords: (options?: {
+    records_account?: string;
     run_id?: string;
     decision?: string;
     scope?: 'recent' | 'today' | 'all';
@@ -1970,7 +1972,7 @@ export const ipc = {
     rpcCall<ReplyMappingRow[]>('reply.mappings.save', { mappings }),
   replyTakeoversList: (recordsAccount?: string) =>
     rpcCall<TakeoverItem[]>('reply.takeovers.list', recordsAccount === undefined ? {} : { records_account: recordsAccount }),
-  replyRecordsList: (options?: { limit?: number; offset?: number; scope?: 'recent' | 'today' | 'all' }) =>
+  replyRecordsList: (options?: { records_account?: string; limit?: number; offset?: number; scope?: 'recent' | 'today' | 'all' }) =>
     rpcCall<ReplyRecordsResult>('reply.records.list', options ?? {}),
 
   // --- Logs, diagnostics, auto-updater & error reports ---

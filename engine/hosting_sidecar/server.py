@@ -3196,14 +3196,19 @@ class SidecarServer:
         if not store or not account_key:
             return {}
         run_id = getattr(self, "_active_run_id", None)
+        if params.get("records_account", account_key) != account_key or params.get("run_id", run_id) != run_id:
+            return {}
+        ambiguous_ids = set()
         with contextlib.closing(self._open_ledger()) as db:
-            recent = self._query_greeting_records(db, run_id=run_id, limit=3, record_owner=account_key)
-        allowed = {item["id"] for item in recent}
+            recent = self._query_greeting_records(db, run_id=run_id, limit=3, record_owner=account_key,
+                                                  business_names=True, ambiguous_ids=ambiguous_ids)
+        allowed = {item["id"]: item for item in recent if item["id"] not in ambiguous_ids}
         names = {}
         with candidate_name_reader(store, owner, account_key) as reader:
             if reader:
                 names = {key: name for key in ids[:3] if isinstance(key, str) and key in allowed
-                         if (name := reader.lookup(key))}
+                         if (name := reader.resolve(key, source_name=allowed[key]["candidate_name"],
+                                                    alias=allowed[key]["candidate_alias"])[0])}
         if run_id != getattr(self, "_active_run_id", None) or not self._record_account_is_current(owner, account_key):
             return {}
         return names
@@ -4005,6 +4010,7 @@ class SidecarServer:
         self, db: Any, *, run_id: str | None = None, decision: str | None = None,
         limit: int = 100, offset: int = 0, day: str | None = None, empty: bool = False,
         source: str | None = None, business_names: bool = False, record_owner: str | None = None,
+        ambiguous_ids: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         if record_owner is None:
             record_owner = self._business_record_access()[2]
@@ -4016,8 +4022,16 @@ class SidecarServer:
         if decision and decision != "all":
             where += " AND decision = ?"
             args.append(decision)
+        # Old name observations use only the first twelve characters. Check across
+        # the owner's entire run even if the other row falls outside this page.
+        collision = """EXISTS (SELECT 1 FROM greeting_record_owners AS peer
+            WHERE peer.run_id = history.run_id AND peer.owner = history.record_owner
+            AND peer.record_key BETWEEN SUBSTR(history.candidate_hash, 1, 12)
+                                    AND SUBSTR(history.candidate_hash, 1, 12) || CHAR(1114111)
+            AND SUBSTR(peer.record_key, 1, 12) = SUBSTR(history.candidate_hash, 1, 12)
+            AND peer.record_key <> history.candidate_hash)""" if ambiguous_ids is not None else "0"
         rows = db.execute(
-            f"""SELECT * FROM ({source or self._greeting_record_source(db)}) WHERE {where}
+            f"""SELECT *, {collision} AS id_collision FROM ({source or self._greeting_record_source(db)}) AS history WHERE {where}
                 ORDER BY COALESCE(JULIANDAY(assessed_at), 0) DESC, assessed_at DESC,
                          audit_id IS NULL DESC, ordinal DESC LIMIT ? OFFSET ?""",
             (*args, limit, offset),
@@ -4044,6 +4058,12 @@ class SidecarServer:
                 )
                 neg_hits = ev.get("negative_hits") if isinstance(ev.get("negative_hits"), list) else []
                 stored_name = str(r["candidate_name"] or "").strip()
+                record_id = f"{r['run_id']}:{r['candidate_hash'][:12]}"
+                if ambiguous_ids is not None:
+                    candidate = ev.get("candidate_id")
+                    if r["id_collision"] or (candidate and hashlib.sha256(
+                            f"{r['run_id']}\x00{candidate}".encode()).hexdigest() != r["candidate_hash"]):
+                        ambiguous_ids.add(record_id)
                 if not stored_name or stored_name.startswith(("候选人#", "历史记录#", "姓名未")):
                     name_state = "missing"
                 elif not full_name(stored_name):
@@ -4056,7 +4076,7 @@ class SidecarServer:
                     alias = stored_name if name_state == "source_masked" else fallback_alias
                 records.append(
                     {
-                        "id": f"{r['run_id']}:{r['candidate_hash'][:12]}",
+                        "id": record_id,
                         "run_id": str(r["run_id"] or ""),
                         "timestamp": str(r["assessed_at"] or r["updated_at"] or ""),
                         "candidate_name": stored_name if business_names else "",
@@ -4152,7 +4172,10 @@ class SidecarServer:
         limit = max(1, min(300, int(params.get("limit") or 100)))
         offset = max(0, int(params.get("offset") or 0))
         name_store, owner, account_key = self._business_record_access(strict=True)
+        if params.get("records_account", account_key) != account_key:
+            raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         counts = {"all": 0, "sent": 0, "skipped": 0, "review": 0, "unknown": 0}
+        ambiguous_ids = set()
         with contextlib.closing(self._open_ledger()) as db:
             db.create_function("record_business_date", 1, self._timestamp_to_cn_date)
             db.execute("BEGIN")
@@ -4183,15 +4206,19 @@ class SidecarServer:
                         counts[key] = count
             items = self._query_greeting_records(
                 db, run_id=run_id, decision=decision, limit=limit, offset=offset, day=day,
-                empty=empty, source=source, business_names=True, record_owner=account_key,
+                empty=empty, source=source, business_names=True, record_owner=account_key, ambiguous_ids=ambiguous_ids,
             )
         effective_scope = "run" if requested_run else scope
         with candidate_name_reader(name_store, owner, account_key) as reader:
             if reader:
                 for item in items:
-                    if name := reader.lookup(item["id"]):
+                    if item["id"] in ambiguous_ids:
+                        continue
+                    name, conversation_key = reader.resolve(item["id"], source_name=item["candidate_name"],
+                                                            alias=item["candidate_alias"])
+                    if name:
                         item.update(candidate_name=name, candidate_name_state="source_full")
-                    if conversation_key := reader.conversation(item["id"]):
+                    if conversation_key:
                         item.update(conversation_key=conversation_key, chat_link_state="linked")
         if account_key and not self._record_account_is_current(owner, account_key, strict=True):
             items, latest_run_id, total_history = [], None, 0
@@ -4221,8 +4248,21 @@ class SidecarServer:
         status.pop("active_candidate_label", None)
         status.pop("latest_run_id", None)
         name_store, owner, account_key = self._business_record_access(strict=True, require_native=True)
+        if params.get("records_account", account_key) != account_key:
+            raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         total = 0
         sent_records: list[dict[str, Any]] = []
+        # Check every owned reference before deduplication, date filtering or pagination.
+        # A reused ID may have its contrary evidence in the other history collection.
+        observations = {}
+        ambiguous = set()
+
+        def observe(key, *fields):
+            previous = observations.setdefault(key, {})
+            for field, value in fields:
+                if value and previous.setdefault(field, value) != value:
+                    ambiguous.add(key)
+
         try:
             prefs = self._open_reply_preferences()
             takeovers_data = self._read_reply_takeovers(account_key, preferences=prefs.data)
@@ -4238,6 +4278,13 @@ class SidecarServer:
                     if not isinstance(row, dict) or not self._reply_record_matches_account(row, account_key):
                         continue
                     record_id = str(row.get("id") or f"{storage_key}-{idx}")
+                    chat = str(row.get("conversation_key") or "")
+                    uid = ("candidate_uid", str(row.get("candidate_uid") or ""))
+                    source = ("name", full_name(row.get("candidate_name"))
+                              if row.get("source_name_masked") is not True else "")
+                    observe(("record", record_id), ("chat", chat), uid, source)
+                    if chat:
+                        observe(("chat", chat), uid, source)
                     if record_id in seen:
                         continue
                     seen.add(record_id)
@@ -4280,12 +4327,28 @@ class SidecarServer:
         with candidate_name_reader(name_store, owner, account_key) as reader:
             if reader:
                 for item in sent_records:
-                    name = reader.lookup(item["id"])
-                    if not name and item["conversation_key"]:
-                        name = reader.lookup(f"chat:{item['conversation_key']}")
-                    if name:
+                    chat = item["conversation_key"] or ""
+                    if ("chat", chat) in ambiguous:
+                        continue
+                    chat_name = observations.get(("chat", chat), {}).get("name", "")
+                    name, _ = reader.resolve(
+                        item["id"], conversation_key=chat, source_name=item["candidate_name"] or chat_name,
+                        alias=item["candidate_alias"],
+                        # Historical name rows contain a geek identity hash, not the
+                        # reply's candidate UID. Only the exact chat can bind that UID.
+                        allow_record=not item["candidate_uid"] and ("record", item["id"]) not in ambiguous,
+                    )
+                    if name and (not chat_name or chat_name == name):
                         item.update(candidate_name=name, source_name_masked=False)
-            takeovers = self._flatten_takeovers(takeovers_data, name_reader=reader)
+
+            def handoff_name(key):
+                evidence_key = ("chat", key.removeprefix("chat:"))
+                if reader is None or evidence_key in ambiguous:
+                    return None
+                inline = observations.get(evidence_key, {}).get("name", "")
+                return reader.resolve(key, source_name=inline)[0] or None
+
+            takeovers = self._flatten_takeovers(takeovers_data, handoff_name=handoff_name)
         if account_key and not self._record_account_is_current(owner, account_key, strict=True):
             raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         return {
@@ -4420,7 +4483,7 @@ class SidecarServer:
                 )
         return rows
 
-    def _flatten_takeovers(self, raw: dict[str, Any], *, name_reader=None) -> list[dict[str, Any]]:
+    def _flatten_takeovers(self, raw: dict[str, Any], *, handoff_name=None) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         seen_conv: set[str] = set()
         for idx, row in enumerate(raw.get("handoffs") or []):
@@ -4434,7 +4497,7 @@ class SidecarServer:
                     "candidate_alias": (
                         "候选人" if conv.startswith(("chat:", "handoff-")) else llm_client.redact_pii(conv or "候选人")
                     ),
-                    "candidate_name": (name_reader.lookup(conv) or None) if name_reader else None,
+                    "candidate_name": handoff_name(conv) if handoff_name else None,
                     "job_title": str(row.get("source") or "待确认岗位"),
                     "reason": llm_client.redact_pii(str(row.get("reason") or row.get("question") or "需人工介入")),
                     "created_at": str(row.get("updated") or row.get("created") or ""),
@@ -4567,9 +4630,10 @@ class SidecarServer:
         return result
 
     def _read_reply_takeovers(self, account_key: str, *, preferences: dict[str, Any] | None = None) -> dict[str, Any]:
-        # A legacy handoff can be matched to an exact conversation key from a
-        # sent reply whose existing account key verifies both accounts.
+        # A legacy chat is attributable only if every history reference proves
+        # the same owner. An unowned or contradictory reference vetoes inference.
         verified_chats = set()
+        uncertain_chats = set()
         if account_key:
             if preferences is None:
                 preferences = {}
@@ -4580,10 +4644,10 @@ class SidecarServer:
                 if not isinstance(history, list):
                     continue
                 for row in history:
-                    if (isinstance(row, dict)
-                            and self._reply_record_matches_account(row, account_key)
-                            and isinstance(row.get("conversation_key"), str) and row["conversation_key"]):
-                        verified_chats.add("chat:" + row["conversation_key"])
+                    if isinstance(row, dict) and isinstance(chat := row.get("conversation_key"), str) and chat.strip():
+                        target = verified_chats if self._reply_record_matches_account(row, account_key) else uncertain_chats
+                        target.add("chat:" + chat)
+            verified_chats.difference_update(uncertain_chats)
 
         try:
             self.reply_db_path.stat()
@@ -4607,7 +4671,7 @@ class SidecarServer:
                     f"""SELECT h.conversation, h.question, h.reason, h.source, h.created, h.updated
                        FROM handoffs h LEFT JOIN {owners} o USING (conversation)
                        WHERE ? <> '' AND (o.owner = ? OR (
-                           o.owner IS NULL AND h.conversation IN (SELECT value FROM json_each(?))
+                           o.conversation IS NULL AND h.conversation IN (SELECT value FROM json_each(?))
                        ))
                        ORDER BY h.updated DESC LIMIT 100""",
                     (account_key, account_key, json.dumps(sorted(verified_chats))),

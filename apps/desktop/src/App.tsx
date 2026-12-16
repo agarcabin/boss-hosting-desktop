@@ -27,7 +27,6 @@ import type {
   ReplyQueueEvent,
   RunStatusResult,
   SelectorCatalogResult,
-  TakeoverItem,
   UpdateCheckResult,
 } from './types/ipc';
 import {
@@ -162,7 +161,7 @@ export function App(): React.JSX.Element {
   const [selectedJobId, setSelectedJobId] = useState<string>('');
   const [mappings, setMappings] = useState<ReplyMappingRow[]>([]);
   const [replyQueue, setReplyQueue] = useState<ReplyQueueEvent>(DEFAULT_REPLY_QUEUE);
-  const [recordAccess, setRecordAccess] = useState<{ platform: string; account: string; takeovers: TakeoverItem[] }>();
+  const [recordAccess, setRecordAccess] = useState<{ platform: string; account: string; takeoverCount: number }>();
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [activeAlert, setActiveAlert] = useState<ActiveAlert | null>(null);
   const [alertBusyAction, setAlertBusyAction] = useState<AlertBusyAction>(null);
@@ -909,34 +908,37 @@ export function App(): React.JSX.Element {
     platformStatus.user?.role,
   ]);
   const recordsNative = recordAccess?.platform === recordsPlatform ? recordAccess.account : '';
-  const takeovers = recordAccess?.platform === recordsPlatform ? recordAccess.takeovers : [];
+  const takeoverCount = recordAccess?.platform === recordsPlatform ? recordAccess.takeoverCount : 0;
   const recordsAccount = JSON.stringify([recordsPlatform, recordsNative]);
   useEffect(() => {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     let previous: string | undefined;
+    let nextCountRefresh = 0;
     async function refreshRecordAccess() {
       const account = await ipc.recordsAccount().catch(() => '');
       if (stopped) return;
-      if (account !== previous) {
+      const changed = account !== previous;
+      if (changed) {
         previous = account;
-        setRecordAccess({ platform: recordsPlatform, account, takeovers: [] });
-        if (account) {
-          const [status, rows] = await Promise.all([
-            ipc.runStatus().catch(() => null),
-            ipc.replyTakeoversList(account).catch(() => []),
-          ]);
-          const confirmed = await ipc.recordsAccount().catch(() => '');
-          if (stopped) return;
-          if (confirmed === account) {
-            setRecordAccess({ platform: recordsPlatform, account, takeovers: rows });
-            if (status?.records_account === account) {
-              setRunStatus((current) => normalizeRunStatus({ ...status }, current));
-            }
-          } else {
-            previous = undefined;
-            setRecordAccess({ platform: recordsPlatform, account: '', takeovers: [] });
+        setRecordAccess({ platform: recordsPlatform, account, takeoverCount: 0 });
+      }
+      if (account && (changed || Date.now() >= nextCountRefresh)) {
+        const [status, rows] = await Promise.all([
+          changed ? ipc.runStatus().catch(() => null) : null,
+          ipc.replyTakeoversList(account).catch(() => []),
+        ]);
+        const confirmed = await ipc.recordsAccount().catch(() => '');
+        if (stopped) return;
+        if (confirmed === account) {
+          setRecordAccess({ platform: recordsPlatform, account, takeoverCount: rows.length });
+          nextCountRefresh = Date.now() + 5000;
+          if (status?.records_account === account) {
+            setRunStatus((current) => normalizeRunStatus({ ...status }, current));
           }
+        } else {
+          previous = undefined;
+          setRecordAccess({ platform: recordsPlatform, account: '', takeoverCount: 0 });
         }
       }
       timer = setTimeout(() => { void refreshRecordAccess(); }, 1000);
@@ -1122,9 +1124,9 @@ export function App(): React.JSX.Element {
         >
           <MessageSquareText size={13} />
           <span>回复</span>
-          {(replyQueue.pending_count > 0 || takeovers.length > 0) && (
+          {(replyQueue.pending_count > 0 || takeoverCount > 0) && (
             <span className="tab-badge">
-              {replyQueue.pending_count + takeovers.length}
+              {replyQueue.pending_count + takeoverCount}
             </span>
           )}
         </button>
@@ -1158,7 +1160,7 @@ export function App(): React.JSX.Element {
             publishedJobsMeta={publishedJobsMeta}
             performanceSync={performanceSync}
             hudVisible={hudVisible}
-            takeoverCount={takeovers.length}
+            takeoverCount={takeoverCount}
             onToggleHudBar={handleToggleHudBar}
             onOpenGreetingRecords={handleOpenGreetingRecords}
             onPublishedJobsChange={handlePublishedJobsChange}
@@ -1177,6 +1179,7 @@ export function App(): React.JSX.Element {
         {activeTab === 'greeting' && (
           <GreetingTab
             key={recordsAccount}
+            recordsAccount={recordsNative}
             initialSubTab={greetingSubTab}
             runStatus={runStatus}
             jobs={jobs}
@@ -1198,10 +1201,10 @@ export function App(): React.JSX.Element {
         {activeTab === 'reply' && (
           <ReplyTab
             key={recordsAccount}
+            recordsAccount={recordsNative}
             mappings={mappings}
             jobs={jobs}
             replyQueue={replyQueue}
-            takeovers={takeovers}
             isGuestOnline={Boolean(
               platformStatus.authenticated &&
                 !platformStatus.offline_mode &&

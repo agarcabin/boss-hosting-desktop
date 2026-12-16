@@ -137,10 +137,13 @@ test('invalidates hosting names and record views when the native account scope c
   const hosting = source('components/HostingTab.tsx');
   assert.match(app, /ipc\.recordsAccount\(\)/);
   assert.match(app, /ipc\.replyTakeoversList\(account\)/);
+  assert.match(app, /takeoverCount: rows\.length/);
+  assert.match(source('components/ReplyTab.tsx'), /const effectiveTakeovers = records\?\.takeovers \?\? \[\]/);
   assert.match(app, /const recordsAccount = JSON\.stringify\(\[recordsPlatform, recordsNative\]\)/);
   assert.match(app, /<GreetingTab\s+key=\{recordsAccount\}/);
   assert.match(app, /<ReplyTab\s+key=\{recordsAccount\}/);
   assert.match(hosting, /recordsAccount === runStatus\.records_account/);
   assert.match(hosting, /const outcomeScope = JSON\.stringify\(\[outcomeAccount, recordsAccount, runStatus\.run_id, outcomeIds\]\)/);
   assert.match(hosting, /outcomeNames\?\.scope === outcomeScope/);
+  assert.match(hosting, /outcomeNames\.rows === recentOutcomes/);
 });

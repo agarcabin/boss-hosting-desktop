@@ -746,7 +746,10 @@ class ElectronAutoReplyController:
             return name
         store = getattr(self.platform_client, "candidate_names", None)
         if store and linkage["conversation_key"]:
-            return store.lookup(owner, f"chat:{linkage['conversation_key']}", account_key=account_key)
+            name = store.lookup(owner, f"chat:{linkage['conversation_key']}", account_key=account_key,
+                                source_name=linkage["candidate_name"] or "", account=dialog["native_account_id"],
+                                geek_id=dialog.get("native_geek_id", ""))
+            return name if name and self._business_record_owner(owner, dialog) == account_key else ""
         return ""
 
     def _observe_chat_name(self, owner, dialog, *, record=""):

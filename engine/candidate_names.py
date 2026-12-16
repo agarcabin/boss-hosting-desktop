@@ -1,6 +1,7 @@
 """Local business names. Keep these values out of status events and diagnostics."""
 
 import contextlib
+import re
 import sqlite3
 
 from chat_archive import archive_id
@@ -16,6 +17,11 @@ def full_name(value):
     ):
         return ""
     return name
+
+
+def _masked_prefix(value):
+    match = re.fullmatch(r"([^*＊•…]+?)(?:[*＊•…]+|先生|女士|同学|师傅)", value or "")
+    return match[1] if match else ""
 
 
 class CandidateNames:
@@ -80,13 +86,14 @@ class CandidateNames:
         except (OSError, ValueError, sqlite3.Error):
             return
 
-    def lookup(self, owner, record, *, account_key=None):
+    def lookup(self, owner, record, *, account_key=None, source_name="", account="", geek_id=""):
+        identity = archive_id("candidate-name-geek", account, geek_id) if account and geek_id else ""
         with candidate_name_reader(self, owner, account_key) as reader:
-            return reader.lookup(record) if reader else ""
+            return reader.resolve(record, source_name=source_name, expected_identity=identity)[0] if reader else ""
 
     def conversation(self, owner, record, *, account_key=None):
         with candidate_name_reader(self, owner, account_key) as reader:
-            return reader.conversation(record) if reader else ""
+            return reader.resolve(record)[1] if reader else ""
 
 
 @contextlib.contextmanager
@@ -114,43 +121,56 @@ class _CandidateNameReader:
         self.owner = owner
         self.account_key = account_key
 
-    def lookup(self, record):
-        try:
-            row = self.db.execute("""SELECT identity, conflict, name
-                FROM names JOIN name_accounts USING (owner, record)
-                WHERE owner=? AND record=? AND account=?""",
-                (self.owner, record, self.account_key)).fetchone()
-            if not row or row[1]:
-                return ""
-            identity, _, encrypted = row
-            if encrypted:
-                return self.cipher.unprotect(encrypted).decode("utf-8")
-            name = ""
-            if identity:
-                for conflict, other in self.db.execute("""SELECT conflict, name
-                        FROM names JOIN name_accounts USING (owner, record)
-                        WHERE owner=? AND identity=? AND account=? AND (conflict=1 OR name IS NOT NULL)""",
-                        (self.owner, identity, self.account_key)):
-                    if conflict:
-                        return ""
-                    observed = self.cipher.unprotect(other).decode("utf-8")
-                    if name and name != observed:
-                        return ""
-                    name = observed
-            return name
-        except (OSError, ValueError, sqlite3.Error):
-            return ""
+    def _observation(self, record):
+        return self.db.execute("""SELECT record, identity, conflict, name
+            FROM names JOIN name_accounts USING (owner, record)
+            WHERE owner=? AND record=? AND account=?""",
+            (self.owner, record, self.account_key)).fetchone()
 
-    def conversation(self, record):
+    def resolve(self, record, *, source_name="", alias="", conversation_key="", allow_record=True, expected_identity=""):
+        """Resolve a row's name and optional chat link from the same verified observations."""
         try:
-            rows = self.db.execute("""SELECT chat.record FROM names AS item JOIN names AS chat
-                ON item.owner=chat.owner AND item.identity=chat.identity
-                JOIN name_accounts AS bound ON bound.owner=item.owner AND bound.record=item.record
-                JOIN name_accounts AS linked ON linked.owner=chat.owner AND linked.record=chat.record
-                WHERE item.owner=? AND item.record=? AND item.identity <> ''
-                AND bound.account=? AND linked.account=bound.account
-                AND item.conflict=0 AND chat.conflict=0 AND chat.record LIKE 'chat:%'
-                LIMIT 2""", (self.owner, record, self.account_key)).fetchall()
-            return rows[0][0].removeprefix("chat:") if len(rows) == 1 else ""
-        except (OSError, sqlite3.Error):
-            return ""
+            # A row's exact chat identifies the current candidate even when an
+            # imported record ID points to a different person in this account.
+            chat = self._observation("chat:" + conversation_key) if conversation_key else None
+            by_id = self._observation(record) if chat or allow_record else None
+            observation = chat or by_id
+            if not observation or observation[2]:
+                return "", ""
+            identity = observation[1]
+            if expected_identity and identity != expected_identity:
+                return "", ""
+            evidence = (observation,)
+            if identity:
+                evidence = self.db.execute("""SELECT record, identity, conflict, name
+                    FROM names JOIN name_accounts USING (owner, record)
+                    WHERE owner=? AND account=? AND identity=?""", (self.owner, self.account_key, identity))
+            name = ""
+            chats = set()
+            for key, _, conflict, encrypted in evidence:
+                if conflict:
+                    return "", ""
+                if encrypted:
+                    observed = self.cipher.unprotect(encrypted).decode("utf-8")
+                    if name and observed != name:
+                        return "", ""
+                    name = observed
+                if key.startswith("chat:"):
+                    chats.add(key[5:])
+            if conversation_key and chats and conversation_key not in chats:
+                return "", ""
+            inline = full_name(source_name)
+            if inline and inline != name:
+                return "", ""
+            if chat and by_id and not inline:
+                # Neither key alone settles a disagreement between two locally
+                # observed candidates. Require the row's independent source name.
+                if by_id[2] or (identity and by_id[1] and by_id[1] != identity):
+                    return "", ""
+                if by_id[3] and self.cipher.unprotect(by_id[3]).decode("utf-8") != name:
+                    return "", ""
+            if any(not name.startswith(_masked_prefix(label)) for label in (source_name, alias)):
+                return "", ""
+            return name, next(iter(chats)) if len(chats) == 1 else ""
+        except (OSError, ValueError, sqlite3.Error):
+            return "", ""

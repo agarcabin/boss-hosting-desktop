@@ -23,7 +23,6 @@ import type {
   ReplyHostingStatus,
   ReplyMappingRow,
   ReplyQueueEvent,
-  TakeoverItem,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
 import { formatRecordReason } from '../lib/recordReasons';
@@ -35,10 +34,10 @@ const REPLY_FILTERS = { all: '全部', sent: '已回复', handoff: '待人工' }
 type ReplyFilter = keyof typeof REPLY_FILTERS;
 
 interface ReplyTabProps {
+  recordsAccount: string;
   mappings: ReplyMappingRow[];
   jobs: JobSummary[];
   replyQueue: ReplyQueueEvent;
-  takeovers: TakeoverItem[];
   isGuestOnline?: boolean;
   onClearStaleAlert?: () => void;
   onMappingsChange: (rows: ReplyMappingRow[]) => void;
@@ -46,10 +45,10 @@ interface ReplyTabProps {
 }
 
 export function ReplyTab({
+  recordsAccount,
   mappings,
   jobs,
   replyQueue,
-  takeovers,
   isGuestOnline = false,
   onClearStaleAlert,
   onMappingsChange,
@@ -85,10 +84,11 @@ export function ReplyTab({
   }, []);
 
   const readRecords = useCallback(() => ipc.replyRecordsList({
+    records_account: recordsAccount,
     scope,
     limit: RECORDS_PAGE_SIZE,
     offset: page * RECORDS_PAGE_SIZE,
-  }), [scope, page]);
+  }), [scope, page, recordsAccount]);
   const { data: records, failed: recordsFailed, loading: loadingRecords, refresh: loadReplyRecords } =
     useRecordPage(readRecords, subTab === 'records');
 
@@ -194,7 +194,7 @@ export function ReplyTab({
       ? Math.round((replyQueue.silence_remaining_sec / replyQueue.silence_total_sec) * 100)
       : 0;
 
-  const effectiveTakeovers = records?.takeovers ?? takeovers;
+  const effectiveTakeovers = records?.takeovers ?? [];
   const sentRecords = records?.sent_records ?? [];
   const effectivePhase = replyStatus?.state ?? replyQueue.state ?? 'idle';
   const repliedTotal = replyStatus?.stats?.replied ?? replyQueue.stats?.replied ?? sentRecords.length;

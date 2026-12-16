@@ -568,6 +568,10 @@ class ReplyRecordMetadataTests(unittest.TestCase):
             result = server._rpc_reply_records_list({})
             self.assertEqual(result["sent_records"][0]["candidate_name"], "示例甲")
             self.assertEqual(result["takeovers"][0]["candidate_name"], "示例甲")
+            self.assertEqual(controller._dialog_display_name("synthetic-owner", dialog), "示例甲")
+            self.assertEqual(controller._dialog_display_name("synthetic-owner", {
+                **dialog, "native_geek_id": "synthetic-other",
+            }), "")
             summary = server._adapt_result_for_desktop(
                 "reply.takeovers.list", server.dispatch("reply.takeovers.list", {})
             )

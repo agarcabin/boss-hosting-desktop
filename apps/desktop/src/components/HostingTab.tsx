@@ -109,20 +109,22 @@ export function HostingTab({
   const outcomeAccount = JSON.stringify([
     platformStatus.base_url, platformStatus.user, platformStatus.authenticated, platformStatus.offline_mode,
   ]);
-  const [outcomeNames, setOutcomeNames] = useState<{ scope: string; names: Record<string, string> }>();
+  const [outcomeNames, setOutcomeNames] = useState<{
+    scope: string; rows: typeof recentOutcomes; names: Record<string, string>;
+  }>();
   const outcomeScope = JSON.stringify([outcomeAccount, recordsAccount, runStatus.run_id, outcomeIds]);
   useEffect(() => {
     let current = true;
     const ids: string[] = JSON.parse(outcomeIds);
     if (ids.length) {
-      void ipc.runRecentOutcomeNames(ids).then((names) => {
-        if (current) setOutcomeNames({ scope: outcomeScope, names });
+      void ipc.runRecentOutcomeNames(ids, recordsAccount, runStatus.run_id).then((names) => {
+        if (current) setOutcomeNames({ scope: outcomeScope, rows: recentOutcomes, names });
       }).catch(() => {
         if (current) setOutcomeNames(undefined);
       });
     }
     return () => { current = false; };
-  }, [outcomeScope, outcomeIds, recentOutcomes]);
+  }, [outcomeScope, outcomeIds, recentOutcomes, recordsAccount, runStatus.run_id]);
 
   const isRunning = runStatus.phase === 'running';
   const isPaused = runStatus.phase === 'paused';
@@ -1160,7 +1162,8 @@ export function HostingTab({
                         ? '转人工'
                         : '已跳过'}
                   </span>
-                  <span className="recent-outcome-alias">{(outcomeNames?.scope === outcomeScope && outcomeNames.names[rec.id]) || '姓名未获取'}</span>
+                  <span className="recent-outcome-alias">{(outcomeNames?.scope === outcomeScope
+                    && outcomeNames.rows === recentOutcomes && outcomeNames.names[rec.id]) || '姓名未获取'}</span>
                   <span className="recent-outcome-reason" title={formatRecordReason(rec.reason_zh, '判定已记录')}>
                     {formatRecordReason(rec.reason_zh, '判定已记录')}
                   </span>

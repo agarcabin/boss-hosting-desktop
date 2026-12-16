@@ -36,6 +36,7 @@ type DecisionFilter = 'all' | 'sent' | 'skipped' | 'review';
 
 
 interface GreetingTabProps {
+  recordsAccount: string;
   initialSubTab?: GreetingSubTab;
   runStatus: RunStatusResult;
   jobs: JobSummary[];
@@ -77,6 +78,7 @@ function decisionBadgeMeta(decision: string): { label: string; cls: string } {
 }
 
 export function GreetingTab({
+  recordsAccount,
   initialSubTab = 'records',
   runStatus,
   jobs,
@@ -113,11 +115,12 @@ export function GreetingTab({
     null;
 
   const readRecords = useCallback(() => ipc.runGreetingRecords({
+    records_account: recordsAccount,
     decision: filter,
     scope,
     limit: RECORDS_PAGE_SIZE,
     offset: page * RECORDS_PAGE_SIZE,
-  }), [filter, scope, page]);
+  }), [filter, scope, page, recordsAccount]);
   const { data: recordsData, failed: recordsFailed, loading: loadingRecords, refresh: loadRecords } =
     useRecordPage(readRecords, subTab === 'records', scope === 'recent' ? runStatus.run_id : null);
 

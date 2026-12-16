@@ -56,6 +56,15 @@ class CandidateNameTests(unittest.TestCase):
                         self.assertEqual(names.conversation(owner, "record", account_key=account),
                                          "link" if key == account else "")
 
+    def test_exact_name_and_link_are_rejected_if_other_observation_for_identity_disagrees(self):
+        with tempfile.TemporaryDirectory() as root:
+            names = CandidateNames(Path(root) / "names.sqlite3", InMemoryMockCipher())
+            account = chat_archive_keys("owner", "native", "")[0]
+            for key, name in (("row", "Fixture One"), ("chat:linked", "Fixture Two")):
+                names.observe("owner", key, name, account="native", geek_id="same")
+            self.assertEqual(names.lookup("owner", "row", account_key=account), "")
+            self.assertEqual(names.conversation("owner", "row", account_key=account), "")
+
     def test_only_full_source_names_and_explicit_geek_ids_are_indexed(self):
         for value in ("甲**", "乙＊", "丙…", "例某先生", "候选人#abc", "姓名未获取"):
             self.assertEqual(full_name(value), "")
