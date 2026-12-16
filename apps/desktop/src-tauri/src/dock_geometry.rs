@@ -634,6 +634,8 @@ pub struct DockStateMachine {
     last_boss_identity: Option<(isize, u32)>,
     last_windowed_frame: Option<(Rect, MonitorWorkArea)>,
     native_restore: Option<NativeRestore>,
+    // Last observed pinned native split and its pre-maximize ordinary frame.
+    pinned_restore_source: Option<PinnedRestoreSource>,
     // Ignore queued WinEvents from an episode that already returned to windowed mode.
     gesture_cutoff: Option<Instant>,
     /// Tracks whether user prefers drawer expanded or strip collapsed in windowed mode.
@@ -647,6 +649,13 @@ pub struct DockStateMachine {
     pseudo_fullscreen_collapsed: bool,
     /// Tracks explicit user unpin during a joint pseudo-fullscreen session.
     fullscreen_user_unpinned: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PinnedRestoreSource {
+    ordinary: Rect,
+    monitor: MonitorWorkArea,
+    first_windowed_sample: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -753,6 +762,7 @@ impl DockStateMachine {
     ) -> DockPlacement {
         let Some(snapshot) = boss else {
             self.native_restore = None;
+            self.pinned_restore_source = None;
             self.gesture_cutoff = Some(now);
             self.mode = DockMode::DetachedHidden;
             return DockPlacement {
@@ -777,6 +787,7 @@ impl DockStateMachine {
             )
         {
             self.native_restore = None;
+            self.pinned_restore_source = None;
             self.gesture_cutoff = Some(now);
             self.mode = DockMode::DetachedHidden;
             return DockPlacement {
@@ -798,6 +809,7 @@ impl DockStateMachine {
         if hwnd_switched {
             self.last_windowed_frame = None;
             self.native_restore = None;
+            self.pinned_restore_source = None;
             self.gesture_cutoff = Some(now);
         }
 
@@ -824,6 +836,11 @@ impl DockStateMachine {
             _ => None,
         };
         let normal_changed = matches!((previous_normal, normal_position), (Some(old), Some(new)) if old != new);
+        let confirmed_restore = arranged == Some(false)
+            && previous_normal.is_some() && previous_normal == normal_position;
+        let centered_restore = self.centered_pinned_restore(
+            snapshot, arranged, normal_changed, current_gesture.is_some(), now,
+        ) && !confirmed_restore;
         let same_external_frame = matches!(self.native_restore, Some(NativeRestore::External { frame, monitor: previous, .. })
             if frame == snapshot.frame_rect && previous == monitor);
         let continuing_drag = match self.native_restore {
@@ -832,11 +849,11 @@ impl DockStateMachine {
             _ => false,
         };
         // A pull-down can start while the maximized pair is pinned and finish on another monitor.
-        let pinned_drag = continuing_drag || (self.is_pinned()
+        let fit_released_pair = centered_restore || continuing_drag || (self.is_pinned()
             && (current_gesture.is_some() || last_zoomed_gesture.is_some()));
         let interactive = !snapshot.is_zoomed
             && (current_gesture.is_some() || arranged == Some(true) || last_zoomed_gesture.is_some()
-                || normal_changed || same_external_frame || continuing_drag);
+                || normal_changed || same_external_frame || continuing_drag || centered_restore);
         let is_full = !interactive && is_boss_fullscreen_or_maximized(snapshot);
         if hwnd_switched && self.pseudo_fullscreen_active {
             if !is_full {
@@ -975,8 +992,6 @@ impl DockStateMachine {
         let cold_frame_outside_work = previous_normal.is_none() && previous_frame.is_none()
             && (frame.left < work.left || frame.top < work.top
                 || frame.right > work.right || frame.bottom > work.bottom);
-        let confirmed_restore = arranged == Some(false)
-            && previous_normal.is_some() && previous_normal == normal_position;
         if exiting_native && !interactive && joint_frame && previous_normal.is_some() && normal_position.is_none() {
             // A transient read failure cannot establish ownership of this frame.
             // Keep the saved comparison point for the next native observation.
@@ -1001,7 +1016,7 @@ impl DockStateMachine {
                 return placement;
             }
         } else if !snapshot.is_zoomed && (interactive || exiting_native) {
-            let pinned_drawer = pinned_drag && self.mode == DockMode::DockedDrawer;
+            let pinned_drawer = fit_released_pair && self.mode == DockMode::DockedDrawer;
             if pinned_drawer && !moving && arranged == Some(false) {
                 placement = fit_restored_pair(snapshot, frame, placement);
             }
@@ -1020,6 +1035,58 @@ impl DockStateMachine {
         placement
     }
 
+    /// Electron can publish a new normal rectangle on caption restore, centered on the
+    /// work area. Recognize the previously observed pair only across its own transition.
+    fn centered_pinned_restore(
+        &mut self,
+        boss: &BossWindowSnapshot,
+        arranged: Option<bool>,
+        normal_changed: bool,
+        gesture: bool,
+        now: Instant,
+    ) -> bool {
+        let monitor = boss.monitor;
+        let work = monitor.work_rect;
+        let split = Rect::new(
+            work.left, work.top, work.right - compute_pseudo_fullscreen_drawer_width(monitor), work.bottom,
+        );
+        let frame = boss.frame_rect;
+        if boss.is_zoomed {
+            self.pinned_restore_source = self.last_windowed_frame
+                .filter(|(ordinary, previous)| {
+                    *previous == monitor && self.windowed_pinned && self.is_pinned()
+                        && frame == split && !normal_changed && arranged == Some(false)
+                        && ordinary.width() == split.width()
+                })
+                .map(|(ordinary, _)| PinnedRestoreSource { ordinary, monitor, first_windowed_sample: None });
+            return false;
+        }
+        let Some(mut source) = self.pinned_restore_source.take() else {
+            return false;
+        };
+        let first = *source.first_windowed_sample.get_or_insert(now);
+        if source.monitor != monitor || gesture || arranged != Some(false)
+            || now.duration_since(first) >= MOVE_SIZE_GRACE
+        {
+            return false;
+        }
+        if frame == split && !normal_changed {
+            // IsZoomed may clear before DWM publishes the ordinary frame.
+            self.pinned_restore_source = Some(source);
+            return false;
+        }
+        // Compare margins in work-area coordinates. Odd pixel dimensions can leave a
+        // one-pixel asymmetry and rounding at fractional DPI can change the restored size.
+        let tolerance = monitor.logical_to_physical_ceil(1);
+        let top_margin = frame.top - work.top;
+        (0..=FULLSCREEN_WORK_AREA_TOLERANCE_PX).contains(&top_margin)
+            && (frame.width() - source.ordinary.width()).abs() <= tolerance
+            && (frame.height() - source.ordinary.height()).abs() <= monitor.logical_height_to_physical_ceil(1)
+            && ((frame.left - work.left) - (work.right - frame.right)).abs() <= 1
+            && (top_margin - (work.bottom - frame.bottom)).abs() <= 1
+            && frame.right > split.right
+    }
+
     /// Toggle pin state cleanly:
     /// - In windowed mode: keeps external right-outer drawer expanded without auto-collapse.
     /// - In joint pseudo-fullscreen: pinned keeps side-by-side expanded; unpinned allows
@@ -1032,6 +1099,7 @@ impl DockStateMachine {
         // An explicit pin choice applies to the next windowed drag after restore.
         self.windowed_pinned = pinned;
         if !pinned {
+            self.pinned_restore_source = None;
             if let Some(NativeRestore::External { pinned_drag, .. }) = &mut self.native_restore {
                 *pinned_drag = PinnedDrag::None;
             }
@@ -1141,6 +1209,7 @@ impl DockStateMachine {
         &mut self,
         boss: Option<&BossWindowSnapshot>,
     ) -> (DockPlacement, Option<SavedBossRestore>) {
+        self.pinned_restore_source = None;
         if self.pseudo_fullscreen_active {
             self.fullscreen_user_unpinned = true;
             self.pseudo_fullscreen_collapsed = true;
@@ -1177,6 +1246,7 @@ impl DockStateMachine {
                 if self.last_boss_identity != Some(identity) {
                     self.last_windowed_frame = None;
                     self.native_restore = None;
+                    self.pinned_restore_source = None;
                 }
                 self.last_boss_identity = Some(identity);
                 self.pseudo_fullscreen_active = true;
@@ -1197,6 +1267,7 @@ impl DockStateMachine {
 
     /// Unpin / detach (e.g. entering standalone login window) and return saved BOSS restore info.
     pub fn unpin(&mut self) -> Option<SavedBossRestore> {
+        self.pinned_restore_source = None;
         self.windowed_pinned = false;
         self.pseudo_fullscreen_active = false;
         self.pseudo_fullscreen_collapsed = false;
@@ -1752,6 +1823,100 @@ mod tests {
         assert_eq!(restored.boss_target_rect, None);
         assert_eq!(restored.sidebar_rect.unwrap().left, dragged.frame_rect.right);
         assert!(!restored.is_fullscreen_embedded);
+    }
+
+    #[test]
+    fn pinned_snap_top_maximize_then_centered_caption_restore() {
+        for offset in [0, -2560] {
+            let r = |l, t, right, b| Rect::new(offset + l, offset + t, offset + right, offset + b);
+            let mon = MonitorWorkArea {
+                monitor_rect: r(0, 0, 2560, 1600), work_rect: r(0, 0, 2560, 1516),
+                dpi_x: 168, dpi_y: 168,
+            };
+            let window = |rect| make_boss(1, rect, mon);
+            let left_snap = window(r(0, 0, 1470, 1516));
+            let ordinary = window(r(0, 25, 1895, 1516));
+            let mut zoomed = window(r(0, 0, 1895, 1516));
+            zoomed.is_zoomed = true;
+            let centered = window(r(331, 11, 2228, 1504));
+            for (intermediate, read_normal) in [(false, true), (true, true), (false, false), (true, false)] {
+                let mut sm = DockStateMachine::new();
+                let start = Instant::now();
+                let caption = start + MOVE_SIZE_GRACE + Duration::from_secs(1);
+                let sample = |sm: &mut DockStateMachine, snap: &BossWindowSnapshot, normal, shell, at, event| {
+                    sm.reconcile_at(Some(snap), read_normal.then_some(normal), Some(shell), at, event)
+                };
+                sm.set_pinned(true, Some(&ordinary));
+                let p = sample(&mut sm, &left_snap, ordinary.frame_rect, true, start, Some(MoveSizeEvent::End(start)));
+                assert_eq!(p.boss_target_rect, None);
+                assert_eq!(p.sidebar_rect, Some(r(1470, 0, 2135, 1516)));
+                sample(&mut sm, &ordinary, ordinary.frame_rect, false, start, Some(MoveSizeEvent::End(start)));
+                sample(&mut sm, &zoomed, ordinary.frame_rect, false, start, Some(MoveSizeEvent::End(start)));
+                let p = sample(&mut sm, &zoomed, ordinary.frame_rect, false, caption, None);
+                assert_eq!(p.sidebar_rect, Some(r(1895, 0, 2560, 1516)));
+                if intermediate {
+                    let joint = window(zoomed.frame_rect);
+                    sample(&mut sm, &joint, ordinary.frame_rect, false, caption, None);
+                }
+                // The field trace records visible frames only. Model an updated native
+                // normal rectangle first becoming observable on caption restore.
+                for _ in 0..2 {
+                    let p = sample(&mut sm, &centered, centered.frame_rect, false, caption, None);
+                    assert_eq!(p.sidebar_rect.unwrap().right - mon.work_rect.right, 0);
+                    assert_eq!(p.boss_target_rect, Some(r(0, 11, 1895, 1504)));
+                }
+                let fitted = window(r(0, 11, 1895, 1504));
+                let settled = sample(&mut sm, &fitted, fitted.frame_rect, false, caption, None);
+                assert_eq!(settled.boss_target_rect, None);
+                // A later external move to the very same centered position is independent.
+                let external = sample(&mut sm, &centered, centered.frame_rect, false, caption, None);
+                assert_eq!(external.boss_target_rect, None);
+            }
+        }
+    }
+
+    #[test]
+    fn centered_external_placement_needs_a_pinned_restore_transition() {
+        let mon = gate0_175_monitor();
+        let ordinary = make_boss(1, Rect::new(0, 25, 1895, 1516), mon);
+        let mut zoom = make_boss(1, Rect::new(0, 0, 1895, 1516), mon);
+        zoom.is_zoomed = true;
+        let centered = make_boss(1, Rect::new(331, 11, 2228, 1504), mon);
+        let changed = Some(centered.frame_rect);
+        let original = Some(ordinary.frame_rect);
+        let mut cold = DockStateMachine::new();
+        assert_eq!(cold.set_pinned(true, Some(&centered)).0.boss_target_rect, None);
+        for (pinned, external_while_zoomed, arranged, moving) in [
+            (false, false, Some(false), false),
+            (true, true, Some(false), false),
+            (true, false, Some(true), false),
+            (true, false, None, false),
+            (true, false, Some(false), true),
+        ] {
+            let now = Instant::now();
+            let mut sm = DockStateMachine::new();
+            sm.set_pinned(pinned, Some(&ordinary));
+            sm.reconcile_at(Some(&zoom), original, Some(false), now, None);
+            let normal = if external_while_zoomed { changed } else { original };
+            sm.reconcile_at(Some(&zoom), normal, Some(false), now, None);
+            let mut restored = centered.clone();
+            restored.is_moving_or_sizing = moving;
+            let p = sm.reconcile_at(Some(&restored), changed, arranged, now, None);
+            assert_eq!(p.boss_target_rect, None);
+            assert_eq!(p.sidebar_rect.unwrap().right, 2893);
+        }
+        for width in [1894, 1895] {
+            let mut sm = DockStateMachine::new();
+            sm.set_pinned(true, Some(&ordinary));
+            sm.reconcile_native(Some(&zoom), original, false);
+            let zone = make_boss(1, Rect::new(0, 0, width, 1516), mon);
+            for _ in 0..2 {
+                let p = sm.reconcile_native(Some(&zone), Some(zone.frame_rect), false);
+                assert_eq!(p.boss_target_rect, None);
+                assert_eq!(p.sidebar_rect.unwrap().left, width);
+            }
+            assert_eq!(sm.reconcile_native(Some(&centered), changed, false).boss_target_rect, None);
+        }
     }
 
     #[test]
