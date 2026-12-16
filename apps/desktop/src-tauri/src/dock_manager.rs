@@ -1896,13 +1896,18 @@ mod tests {
             assert_eq!(p_full.sidebar_rect, Some(Rect::new(1895, 0, 2560, 1520)));
             g.last_snapshot = Some(zoomed);
         }
-        // Dragging BOSS back to windowed rect smoothly exits joint pseudo-fullscreen
+        // Dragging BOSS back to its windowed rect keeps the user-chosen position.
+        let dragging = BossWindowSnapshot {
+            is_moving_or_sizing: true,
+            ..wide_boss
+        };
         {
             let mut g = dock.inner.lock().unwrap();
-            let p_back = g.sm.reconcile(Some(&wide_boss));
+            let p_back = g.sm.reconcile(Some(&dragging));
             assert!(!p_back.is_fullscreen_embedded);
             assert_eq!(p_back.dock_side, DockSide::RightExternal);
             assert!(!p_back.folded_inward);
+            assert!(p_back.boss_target_rect.is_none());
             assert!(p_back.boss_adjust_rect.is_none());
             assert_eq!(p_back.sidebar_rect, Some(Rect::new(2358, 10, 3023, 1501)));
         }

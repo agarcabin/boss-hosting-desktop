@@ -70,17 +70,17 @@ class WindowsReleaseChannelTests(unittest.TestCase):
 
     def test_integration_manual_dispatch_uses_prerelease_version(self):
         self.assert_package_channel(
-            "refs/heads/integration/beta19-cross-regression", "workflow_dispatch", "0.0.2-beta.19",
-            "0.0.2-beta.19", "beta", "boss-hosting-desktop-windows-x64",
+            "refs/heads/integration/beta20-cross-regression", "workflow_dispatch", "0.0.2-beta.20",
+            "0.0.2-beta.20", "beta", "boss-hosting-desktop-windows-x64",
         )
 
     def test_existing_beta_and_stable_packaging(self):
         for ref, event, package_version, version, channel, artifact_suffix in (
-            ("refs/heads/beta", "push", "0.0.2-beta.19", "0.0.2-beta.19", "beta", "-beta"),
+            ("refs/heads/beta", "push", "0.0.2-beta.20", "0.0.2-beta.20", "beta", "-beta"),
             ("refs/heads/beta", "push", "0.0.2", "0.0.2-beta", "beta", "-beta"),
-            ("refs/tags/v0.0.2-beta.19", "push", "0.0.1", "0.0.2-beta.19", "beta", ""),
+            ("refs/tags/v0.0.2-beta.20", "push", "0.0.1", "0.0.2-beta.20", "beta", ""),
             ("refs/heads/main", "workflow_dispatch", "0.0.1", "0.0.1", "stable", ""),
-            ("refs/tags/v0.0.1", "push", "0.0.2-beta.19", "0.0.1", "stable", ""),
+            ("refs/tags/v0.0.1", "push", "0.0.2-beta.20", "0.0.1", "stable", ""),
             ("refs/heads/integration/stable-check", "workflow_dispatch", "0.0.1+build-1", "0.0.1+build-1", "stable", ""),
         ):
             with self.subTest(ref=ref, package_version=package_version):

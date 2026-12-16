@@ -2,9 +2,9 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本地待审版本**：`v0.0.2-beta.19`（远端 `beta` 为 `v0.0.2-beta.18`）（`beta` 测试版通道，`main` 正式版为 `v0.0.1`，纪元 `epoch: 2`）
+- **本地待审版本**：`v0.0.2-beta.20`（本地 `origin/beta` 跟踪基线为 `v0.0.2-beta.19`）（`beta` 测试版通道，`main` 正式版为 `v0.0.1`，纪元 `epoch: 2`）
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
-- **更新日期**：`2026-12-15`
+- **更新日期**：`2026-12-16`
 
 ---
 
@@ -19,7 +19,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.0.2-beta.18）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.0.2-beta.20）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -49,6 +49,7 @@ boss-hosting-desktop/
 │       │   │   ├── wordbookNotice.ts       # 词库版本升级提醒判定与安全网页端词库链接构造
 │       │   │   ├── ipc.ts                  # Tauri invoke / Sidecar RPC 桥接 + 浏览器预览 Mock（含日志复制/导出与记录范围筛选）
 │       │   │   ├── logTools.ts             # 前端运行日志/招呼明细脱敏格式化与剪贴板工具
+│       │   │   ├── recordPolling.ts / useRecordPage.ts # 招呼与回复记录共用轮询、失效保护与手动重试
 │       │   │   ├── recordMeta.ts           # 招呼/回复记录姓名状态、历史缺失提示与聊天关联标签格式化
 │       │   │   ├── pinyin.ts               # 离线拼音全拼/首字母索引与匹配算法
 │       │   │   └── pinyinData.ts           # 内置离线汉字拼音字典
@@ -65,9 +66,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.2-beta.18）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.2-beta.18）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.2.18）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.0.2-beta.20）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.0.2-beta.20）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.0.2.20）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -78,7 +79,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.0.2-beta.18、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.0.2-beta.20、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -118,7 +119,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本地待审的 Beta 应用与内核统一为 `0.0.2-beta.19`，Windows 清单为 `0.0.2.19`，设置页显示完整版本与通道。
+- **同通道版本同步**。本地待审的 Beta 应用与内核统一为 `0.0.2-beta.20`，Windows 清单为 `0.0.2.20`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.0.1-x64.exe`、`BossHostingDesktop-0.0.1-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -138,7 +139,10 @@ boss-hosting-desktop/
   - 前端自动捕获与交互：`ErrorBoundary` 渲染崩溃兜底、`window.error` & `unhandledrejection` 拦截；侧栏顶栏、告警横幅、错误提示 Toast 与设置页均提供「提交错误报告」弹窗入口。
 - **离线持久化重试队列**：离线或未登录时将已脱敏报告写入 `%LOCALAPPDATA%\BossHostingDesktop\error_reports_queue.json`，登录后、一键自检时或手动点击「补传离线报告」自动补传。
 
-### 4. 已验证核心业务能力（前期迭代与实机修补）
+### 4. 核心业务能力
+- **Beta.20 岗位额度编辑**。岗位卡区分岗位读取、映射待确认或保存中、额度读取和不可用状态。已明确绑定的卡片可编辑今日总目标，同名但未匹配的卡片提示核对映射。目标范围为 0–500，保存时保留今日完成数。
+- **Beta.20 原生还原布局**。从原生最大化按钮或标题栏双击还原时，将 BOSS 与侧栏作为一组安放在工作区内，优先保留还原位置，并按 DPI、工作区和可用宽度调整位置。拖拽还原保留用户选定的位置。
+- **Beta.20 记录加载**。招呼和回复记录使用串行轮询，范围、页码或运行切换时忽略已失效的请求。读取失败显示重试入口，成功后恢复每 5 秒轮询。宿主对两条记录 RPC 使用 12 秒超时。Sidecar 限制原生账号探测为一个在途请求并等待至多 3 秒，返回记录前重新核对账号归属。
 - **Beta.19 消息正文与归档**。解析器按面板、列表和行保留控件归属，先排除联系人选择框、带其他会话或候选人标识的预览，以及正文内嵌的独立联系人记录。它优先读取绑定当前会话或明确标为聊天记录的列表。对于缺少标记的列表，使用可见位置、气泡及原生消息标识作进一步判断。来源仍有歧义时跳过本次正文和消息归档。列表无矩形时，用标题、编辑器和可见子项的位置定位正文，保留滚动到标题边缘的可见消息。
 - **联系人姓名链接与日期分组**。联系人行缺少可访问名称时，行内姓名链接提供的外部身份仍约束同一行的预览。已确权消息中的资料链接和引用保留独立目标。同一聊天记录下的日期 List、Group 及其布局包装继承记录归属，按 UIA 树顺序归档。独立列表分别核验来源，来源并列且无法区分时跳过读取。
 - **嵌套聊天记录容器**。同一聊天记录可能同时在外层区域和内层列表声明。沿唯一可见的布局子项逐层核对归属后，解析器使用同一个消息来源，保留平铺正文和跨日期正文的顺序。出现分叉、日期分组或消息行时结束这条包装链。
@@ -172,7 +176,9 @@ boss-hosting-desktop/
 
 ## 三、当前待办与端云联调注意事项
 
-**Beta.19 Windows CI 待验**。以本次本地集成提交验证 MSVC 编译及全量宿主测试、NSIS 全新安装与从 beta.18 覆盖升级、便携包及两类产物的内置 Sidecar 启动与通道一致性。本机缺少 MSVC 链接器。Rust 1.92.0 的 Windows GNU 全目标测试在链接动态库时达到导出序号上限。手动打包通道已通过离线工作流脚本验证。
+**Beta.20 Windows CI 待验**。使用本地冻结提交验证 MSVC 全量宿主测试、NSIS 全新安装与从 beta.19 覆盖升级、便携包及两类产物的内置 Sidecar 启动和通道一致性。
+
+**Beta.20 实机待验**。以隔离测试账号核对岗位卡映射与额度编辑、记录分页及失败后重试、原生最大化按钮还原、双击标题栏还原和拖拽还原，在高 DPI、负坐标副屏与窄工作区复查。
 
 **Beta.19 实机待验**。Astra 审查及 item 108 实机验收待完成。使用隔离测试账号核对 BOSS 主副屏的原生账号、选中行和气泡标识在切聊、回执刷新、登录恢复及账号切换时的可用性，以及托盘、三种原生最大化入口、175% 多屏和使用时长平台回执。本轮采用合成 UIA、临时数据库和模拟传输。
 
@@ -232,6 +238,13 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.0.2-beta.20` — `2026-12-16`（本地集成）
+
+- 基于 beta.19 的 `a316ecf`，依次整合岗位额度引导 `6c900d1`、原生还原布局 `bc8ea41` 和记录轮询及重试 `5a35a06`。应用、宿主、锁文件、更新器、内核及预览版本统一为 `0.0.2-beta.20`，Windows 清单为 `0.0.2.20`。
+- 联合布局旧测试补上原生拖拽标志，并校验拖拽还原保留外部侧栏位置、无需移动 BOSS。
+- 隔离合成回归：Python 交叉回归 46 项通过，前端交叉回归 18 项、全量 42 项通过，TypeScript 检查及 Vite 生产构建通过。Python 3.12.13 全量执行 659 项，657 项通过，2 项按环境跳过（Excel 实例与独立平台检出）。命名管道和 DPAPI 握手实测使用合成 BOSS 探测后端。
+- Windows GNU（Rust 1.92.0）全目标编译检查和 53 项宿主库测试通过。完整宿主测试在生成 DLL 时受到 GNU 链接器的导出序号上限限制。隐私门禁和 Git 差异检查通过。
 
 ### `v0.0.2-beta.19` — `2026-12-15`（恢复同一聊天记录在嵌套容器中的正文）
 
