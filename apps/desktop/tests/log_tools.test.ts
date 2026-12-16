@@ -87,7 +87,7 @@ describe('0.0.1-beta.4 log copy/export sanitization, record summary & icon unifi
     assert.ok(trayRs.includes('icons/32x32.png'));
 
     const conf = JSON.parse(readFileSync(resolve(process.cwd(), 'src-tauri/tauri.conf.json'), 'utf-8'));
-    assert.equal(conf.version, '0.0.2-beta.20');
+    assert.equal(conf.version, '0.0.2-beta.21');
     assert.ok(Array.isArray(conf.bundle.icon));
     assert.ok(conf.bundle.icon.includes('icons/icon.ico'));
     assert.ok(conf.bundle.icon.includes('icons/32x32.png'));
