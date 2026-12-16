@@ -587,7 +587,7 @@ class TestDeepSeekModelsAndBetaVersion(unittest.TestCase):
         self.assertEqual(norm_pro["model"], "deepseek-v4-pro")
 
     def test_beta_version_alignment(self):
-        expected = "0.0.2-beta.21"
+        expected = "0.0.2-beta.22"
         self.assertEqual(updater.APP_VERSION, expected)
         ver_json = json.loads((ENGINE_DIR / "version.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(ver_json["version"], expected)
