@@ -494,19 +494,6 @@ pub fn compute_drawer_placement(boss: &BossWindowSnapshot) -> DockPlacement {
     }
 }
 
-/// Windows can clear the maximize flag when snapping directly to either half.
-fn is_half_screen_snap(boss: &BossWindowSnapshot) -> bool {
-    let work = boss.monitor.work_rect;
-    let frame = boss.frame_rect;
-    let mid = work.left + work.width() / 2;
-    let near = |a: i32, b: i32| (a - b).abs() <= FULLSCREEN_WORK_AREA_TOLERANCE_PX;
-    work.is_valid()
-        && near(frame.top, work.top)
-        && near(frame.bottom, work.bottom)
-        && ((near(frame.left, work.left) && near(frame.right, mid))
-            || (near(frame.left, mid) && near(frame.right, work.right)))
-}
-
 /// Fit a native restore as one contiguous pair in the current physical work area.
 fn fit_restored_pair(
     boss: &BossWindowSnapshot,
@@ -644,9 +631,14 @@ pub struct DockStateMachine {
 
 #[derive(Debug, Clone, Copy)]
 enum NativeRestore {
-    Maximized,
+    Maximized {
+        normal_position: Option<Rect>,
+        monitor: MonitorWorkArea,
+        move_size: bool,
+    },
     Windowed {
-        settled: Option<Rect>,
+        target: Option<Rect>,
+        settled: bool,
         monitor: MonitorWorkArea,
     },
 }
@@ -691,6 +683,17 @@ impl DockStateMachine {
     /// Reconcile placement against the latest BOSS window snapshot (including login -> workbench
     /// HWND switches, minimize/hide to tray, joint pseudo-fullscreen transitions, and DPI changes).
     pub fn reconcile(&mut self, boss: Option<&BossWindowSnapshot>) -> DockPlacement {
+        self.reconcile_native(boss, None, false)
+    }
+
+    /// The native normal position is an opaque WINDOWPLACEMENT workspace rectangle.
+    /// Compare two observations only; SetWindowPos always uses visible screen coordinates.
+    pub(crate) fn reconcile_native(
+        &mut self,
+        boss: Option<&BossWindowSnapshot>,
+        normal_position: Option<Rect>,
+        arranged: bool,
+    ) -> DockPlacement {
         let Some(snapshot) = boss else {
             self.mode = DockMode::DetachedHidden;
             return DockPlacement {
@@ -736,7 +739,11 @@ impl DockStateMachine {
             self.native_restore = None;
         }
 
-        let is_full = is_boss_fullscreen_or_maximized(snapshot);
+        let last_zoomed_gesture = matches!(self.native_restore,
+            Some(NativeRestore::Maximized { move_size: true, .. }));
+        let interactive = !snapshot.is_zoomed
+            && (snapshot.is_moving_or_sizing || arranged || last_zoomed_gesture);
+        let is_full = !interactive && is_boss_fullscreen_or_maximized(snapshot);
         if hwnd_switched && self.pseudo_fullscreen_active {
             if !is_full {
                 self.pseudo_fullscreen_active = false;
@@ -756,20 +763,37 @@ impl DockStateMachine {
         // Preserve the user's collapsed 10px strip state when maximizing from `DockedStrip` so
         // BOSS expands to `work_area.right - 10*scale` and the sidebar stays a slim edge strip
         // (never leaving a wide dark block on the right).
-        let exiting_native = matches!(self.native_restore, Some(NativeRestore::Maximized))
+        let exiting_native = matches!(self.native_restore, Some(NativeRestore::Maximized { .. }))
             && !snapshot.is_zoomed;
         let monitor = snapshot.monitor;
+        let same_maximized_monitor = matches!(self.native_restore,
+            Some(NativeRestore::Maximized { monitor: previous, .. }) if previous == monitor);
+        let leaving_joint_target = if exiting_native && same_maximized_monitor && self.pseudo_fullscreen_active {
+            compute_pseudo_fullscreen_placement(snapshot, !self.pseudo_fullscreen_collapsed, false)
+                .boss_target_rect
+        } else {
+            None
+        };
+        let previous_normal = match self.native_restore {
+            Some(NativeRestore::Maximized { normal_position, monitor: previous, .. })
+                if previous == monitor => normal_position,
+            _ => None,
+        };
         // Native restore can report an intermediate frame. Keep fitting until the
         // correction is observed, then release on the next move or monitor change.
         let fitting_restore = !snapshot.is_zoomed && matches!(
             self.native_restore,
-            Some(NativeRestore::Windowed { settled, monitor: previous })
-                if previous == monitor && settled.is_none_or(|frame| frame == snapshot.frame_rect)
+            Some(NativeRestore::Windowed { settled, target, monitor: previous })
+                if previous == monitor && (!settled || target == Some(snapshot.frame_rect))
         );
         if snapshot.is_zoomed {
-            self.native_restore = Some(NativeRestore::Maximized);
+            self.native_restore = Some(NativeRestore::Maximized {
+                normal_position: normal_position.or(previous_normal),
+                monitor,
+                move_size: snapshot.is_moving_or_sizing,
+            });
         }
-        if is_full && !self.pseudo_fullscreen_active && !fitting_restore {
+        if is_full && !self.pseudo_fullscreen_active && !fitting_restore && !exiting_native {
             let was_collapsed = self.mode == DockMode::DockedStrip
                 || (self.mode == DockMode::DetachedHidden
                     && self.desired_attached_mode == Some(DockMode::DockedStrip));
@@ -791,7 +815,7 @@ impl DockStateMachine {
         // Stay in joint pseudo-fullscreen while BOSS matches joint fullscreen geometry;
         // exit smoothly if the user manually drags BOSS away or resizes it to a small window.
         if self.pseudo_fullscreen_active {
-            if !exiting_native && matches_pseudo_fullscreen_geometry(snapshot) {
+            if !interactive && !exiting_native && matches_pseudo_fullscreen_geometry(snapshot) {
                 let expanded = !self.pseudo_fullscreen_collapsed;
                 let pinned = expanded && !self.fullscreen_user_unpinned;
                 let placement = compute_pseudo_fullscreen_placement(snapshot, expanded, pinned);
@@ -845,28 +869,46 @@ impl DockStateMachine {
             }
         };
 
-        if (exiting_native || fitting_restore)
-            && !snapshot.is_moving_or_sizing
-            && !is_half_screen_snap(snapshot)
-        {
-            let preferred = self
-                .last_windowed_frame
-                .filter(|(_, previous)| {
-                    previous.monitor_rect == monitor.monitor_rect
-                        && previous.dpi_x == monitor.dpi_x
-                        && previous.dpi_y == monitor.dpi_y
-                })
-                .map_or(snapshot.frame_rect, |(frame, _)| frame);
-            placement = fit_restored_pair(snapshot, preferred, placement);
-            // Win32 can clear IsZoomed while the frame still has the joint layout.
-            // A no-op on that frame cannot confirm the normal position.
-            let settled = placement.boss_target_rect.is_none()
-                && [true, false].into_iter().all(|expanded| {
-                    compute_pseudo_fullscreen_placement(snapshot, expanded, false).boss_target_rect
-                        != Some(snapshot.frame_rect)
-                });
+        // A cleared maximize flag also occurs after a drag or a shell arrangement.
+        // Without positive restore evidence, keep the first ordinary frame the OS chose.
+        let frame = snapshot.frame_rect;
+        let received_target = matches!(self.native_restore,
+            Some(NativeRestore::Windowed { target: Some(target), monitor: previous, .. })
+                if target == frame && previous == monitor);
+        let joint_frame = !received_target && matches_pseudo_fullscreen_geometry(snapshot);
+        let work = monitor.work_rect;
+        let previous_frame = self.last_windowed_frame
+            .filter(|(_, previous)| {
+                previous.monitor_rect == monitor.monitor_rect
+                    && previous.dpi_x == monitor.dpi_x && previous.dpi_y == monitor.dpi_y
+            })
+            .map(|(frame, _)| frame);
+        // With no saved normal bounds, recover a window stranded beyond this work
+        // area. Drawer overflow alone is normal for an ordinary manually placed window.
+        let cold_frame_outside_work = previous_normal.is_none() && previous_frame.is_none()
+            && (frame.left < work.left || frame.top < work.top
+                || frame.right > work.right || frame.bottom > work.bottom);
+        let confirmed_restore = previous_normal.is_some() && previous_normal == normal_position;
+        let starting_restore = exiting_native
+            && (confirmed_restore || joint_frame || cold_frame_outside_work);
+        if !interactive && (fitting_restore || starting_restore) {
+            // A near-joint frame may be a shell placement. Observe it without writing.
+            // Only an exact joint target with known normal bounds can be corrected early.
+            let exact_joint = previous_frame.is_some() && leaving_joint_target == Some(frame);
+            if exiting_native && joint_frame && previous_frame.is_some()
+                && !exact_joint && !confirmed_restore
+            {
+                // Preserve the pending maximize observation. A later native sample can
+                // confirm restore; an arbitrary shell layout can leave freely.
+                return placement;
+            }
+            if !joint_frame || exact_joint {
+                placement = fit_restored_pair(snapshot, previous_frame.unwrap_or(frame), placement);
+            }
+            let settled = !joint_frame && placement.boss_target_rect.is_none();
             self.native_restore = Some(NativeRestore::Windowed {
-                settled: settled.then_some(snapshot.frame_rect),
+                target: placement.boss_target_rect.or(settled.then_some(frame)),
+                settled,
                 monitor,
             });
             if !settled {
@@ -1319,8 +1361,7 @@ mod tests {
         assert_eq!(p_restored_full.sidebar_rect, Some(Rect::new(2542, 0, 2560, 1516)));
 
         // 8. User manually drags BOSS away from top edge -> smoothly exits pseudo-fullscreen to windowed mode.
-        let mut dragged = make_boss(0x3102a, Rect::new(220, 140, 2100, 1360), mon);
-        dragged.is_moving_or_sizing = true;
+        let dragged = make_boss(0x3102a, Rect::new(220, 140, 2100, 1360), mon);
         assert!(!matches_pseudo_fullscreen_geometry(&dragged));
         let p_windowed = sm.reconcile(Some(&dragged));
         assert!(!sm.is_pseudo_fullscreen());
@@ -1603,6 +1644,99 @@ mod tests {
         assert_eq!(restored.boss_target_rect, None);
         assert_eq!(restored.sidebar_rect.unwrap().left, dragged.frame_rect.right);
         assert!(!restored.is_fullscreen_embedded);
+    }
+
+    #[test]
+    fn released_drag_and_unsignaled_snap_keep_the_first_system_frame() {
+        let mon = gate0_175_monitor();
+        let original = make_boss(0x501, Rect::new(68, 61, 1836, 1301), mon);
+        let mut maximized = make_boss(original.hwnd, mon.work_rect, mon);
+        maximized.is_zoomed = true;
+        for frame in [
+            Rect::new(100, 150, 1868, 1390), // released drag, both windows fit
+            Rect::new(180, 150, 1948, 1390), // released drag with external drawer overflow
+            Rect::new(0, 0, 853, 1516), Rect::new(853, 0, 2560, 1516),
+            Rect::new(0, 0, 1920, 1516), Rect::new(1280, 0, 2560, 758),
+        ] {
+            let mut sm = DockStateMachine::new();
+            sm.reconcile(Some(&original));
+            sm.reconcile(Some(&maximized));
+            let released = make_boss(original.hwnd, frame, mon);
+            for _ in 0..2 {
+                let p = sm.reconcile(Some(&released));
+                assert_eq!(p.boss_target_rect, None, "system frame {frame:?}");
+                assert_eq!(p.sidebar_rect.unwrap().left, frame.right);
+            }
+            let next_layout = make_boss(original.hwnd, Rect::new(1000, 120, 2050, 1390), mon);
+            assert_eq!(sm.reconcile(Some(&next_layout)).boss_target_rect, None);
+        }
+    }
+
+    #[test]
+    fn shell_arrangement_or_gesture_overrides_an_unchanged_native_normal_position() {
+        let mon = gate0_175_monitor();
+        let original = make_boss(0x501, Rect::new(68, 61, 1836, 1301), mon);
+        let mut maximized = make_boss(original.hwnd, mon.work_rect, mon);
+        maximized.is_zoomed = true;
+        let normal = Some(Rect::new(55, 60, 1848, 1313));
+        for (arranged, gesture) in [(true, false), (false, true), (false, false)] {
+            let mut sm = DockStateMachine::new();
+            sm.reconcile_native(Some(&original), normal, false);
+            let paired = sm.reconcile_native(Some(&maximized), normal, false);
+            let frame = if arranged { paired.boss_target_rect.unwrap() }
+                else { Rect::new(396, 49, 2164, 1289) };
+            let mut observed = make_boss(original.hwnd, frame, mon);
+            observed.is_moving_or_sizing = gesture;
+            let p = sm.reconcile_native(Some(&observed), normal, arranged);
+            assert_eq!(p.boss_target_rect, (!(arranged || gesture)).then_some(original.frame_rect));
+        }
+    }
+
+    #[test]
+    fn move_size_wake_can_precede_the_first_windowed_frame() {
+        let mon = gate0_175_monitor();
+        let original = make_boss(0x501, Rect::new(68, 61, 1836, 1301), mon);
+        let mut zoomed = make_boss(original.hwnd, mon.work_rect, mon);
+        zoomed.is_zoomed = true;
+        zoomed.is_moving_or_sizing = true;
+        let release = make_boss(original.hwnd, Rect::new(100, 150, 1868, 1390), mon);
+        let normal = Some(original.frame_rect);
+        let mut sm = DockStateMachine::new();
+        sm.reconcile_native(Some(&original), normal, false);
+        sm.reconcile_native(Some(&zoomed), normal, false);
+        assert_eq!(sm.reconcile_native(Some(&release), normal, false).boss_target_rect, None);
+        // A later independent maximize/restore must not inherit the gesture.
+        zoomed.is_moving_or_sizing = false;
+        sm.reconcile_native(Some(&zoomed), normal, false);
+        assert_eq!(sm.reconcile_native(Some(&original), normal, false).boss_target_rect, Some(release.frame_rect));
+    }
+
+    #[test]
+    fn cold_restore_survives_jitter_until_the_fitted_frame_is_observed() {
+        for dpi in [96, 168, 192] {
+            let mon = MonitorWorkArea {
+                monitor_rect: Rect::new(-2560, -1600, 0, 0),
+                work_rect: Rect::new(-2560, -1516, 0, 0),
+                dpi_x: dpi, dpi_y: dpi,
+            };
+            let mut sm = DockStateMachine::new();
+            let mut maximized = make_boss(0x501, mon.work_rect, mon);
+            maximized.is_zoomed = true;
+            let joint = sm.reconcile(Some(&maximized)).boss_target_rect.unwrap();
+            for offset in [-1, 1, -2, 0] {
+                let jitter = Rect::new(joint.left + offset, joint.top, joint.right + offset, joint.bottom);
+                let observed = make_boss(maximized.hwnd, jitter, mon);
+                assert_eq!(sm.reconcile(Some(&observed)).boss_target_rect, None);
+            }
+            let displaced = make_boss(maximized.hwnd, Rect::new(-2000, -1440, -100, -160), mon);
+            let corrected = sm.reconcile(Some(&displaced));
+            let fitted = corrected.boss_target_rect.unwrap();
+            let available = mon.work_rect.width() - mon.logical_to_physical(DRAWER_LOGICAL_WIDTH);
+            assert_eq!(fitted.width(), displaced.frame_rect.width().min(available));
+            assert_eq!(corrected.sidebar_rect.unwrap().right, mon.work_rect.right);
+            assert_eq!(sm.reconcile(Some(&make_boss(maximized.hwnd, fitted, mon))).boss_target_rect, None);
+            assert_eq!(sm.reconcile(Some(&displaced)).boss_target_rect, None);
+        }
     }
 
     #[test]

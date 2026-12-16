@@ -595,7 +595,7 @@ mod win_imp {
     use std::sync::{mpsc, OnceLock};
     use std::time::Duration;
 
-    use windows::core::PWSTR;
+    use windows::core::{s, w, PWSTR};
     use windows::Win32::Foundation::{
         CloseHandle, BOOL, HMODULE, HWND, LPARAM, MAX_PATH, POINT, RECT, TRUE, WPARAM,
     };
@@ -608,17 +608,19 @@ mod win_imp {
         GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow,
-        GetGUIThreadInfo, GUITHREADINFO,
+        GetGUIThreadInfo, GetWindowPlacement, GUITHREADINFO, WINDOWPLACEMENT,
         GetMessageW, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostThreadMessageW,
         SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
         CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
         EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP,
+        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+        GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP,
         HWND_TOPMOST, MSG,
         OBJID_WINDOW,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE,
@@ -636,10 +638,63 @@ mod win_imp {
     const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
 
     static HOOK_SIGNAL_TX: OnceLock<Mutex<Option<mpsc::SyncSender<()>>>> = OnceLock::new();
+    // Retain the gesture for the selected (HWND, PID) even if the wake channel is full.
+    static MOVE_SIZE: Mutex<MoveSizeEvents> = Mutex::new(MoveSizeEvents {
+        target: None, pending: false,
+    });
+
+    #[derive(Default)]
+    struct MoveSizeEvents {
+        target: Option<(isize, u32)>,
+        pending: bool,
+    }
+
+    impl MoveSizeEvents {
+        fn record(&mut self, target: (isize, u32)) {
+            if self.target == Some(target) {
+                self.pending = true;
+            }
+        }
+
+        fn take(&mut self) -> Option<(isize, u32)> {
+            if std::mem::take(&mut self.pending) {
+                self.target
+            } else {
+                None
+            }
+        }
+
+        fn track(&mut self, target: Option<(isize, u32)>) {
+            if self.target != target {
+                self.target = target;
+                self.pending = false;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn coalesced_move_size_survives_release_and_is_scoped_to_the_selected_window() {
+        let mut events = MoveSizeEvents::default();
+        let target = (1, 100);
+        events.track(Some(target));
+        events.record((2, 100));
+        events.record((1, 200));
+        assert_eq!(events.take(), None);
+        events.record(target); // start and end before one reconcile
+        events.record(target);
+        events.track(Some(target));
+        assert_eq!(events.take(), Some(target));
+        assert_eq!(events.take(), None);
+        events.record(target); // new gesture during a snapshot
+        assert!(events.pending);
+        events.track(Some((1, 200)));
+        assert_eq!(events.take(), None);
+    }
 
     unsafe extern "system" fn win_event_proc(
         _hook: HWINEVENTHOOK,
-        _event: u32,
+        event: u32,
         hwnd: HWND,
         id_object: i32,
         id_child: i32,
@@ -648,6 +703,13 @@ mod win_imp {
     ) {
         if id_object != OBJID_WINDOW.0 || id_child != CHILDID_SELF as i32 || hwnd.is_invalid() {
             return;
+        }
+        if matches!(event, EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND) {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if let Ok(mut events) = MOVE_SIZE.lock() {
+                events.record((hwnd.0 as isize, pid));
+            }
         }
         if let Some(slot) = HOOK_SIGNAL_TX.get() {
             if let Ok(guard) = slot.try_lock() {
@@ -684,7 +746,7 @@ mod win_imp {
                 let hook_ranges = [
                     (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                     (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-                    (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+                    (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
                     (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
                     (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
                     (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
@@ -753,13 +815,18 @@ mod win_imp {
     }
 
     fn reconcile_once<R: Runtime>(app: &AppHandle<R>, inner: &Arc<Mutex<DockInner>>) {
+        // Consume before taking the snapshot. A gesture arriving during the Win32
+        // reads must still invalidate the write and be observed on the next pass.
+        let gesture = MOVE_SIZE.lock().ok().and_then(|mut events| events.take());
         let (mut boss_running, mut snapshot) = find_boss_main_window();
 
         // Startup & runtime off-screen recovery: if BOSS is visible & non-iconic yet stranded
         // outside all active monitors (e.g. coordinates left behind on a disconnected virtual
         // secondary display), safely pull it back onto the primary monitor work area.
         if let Some(ref snap) = snapshot {
-            if snap.is_visible && !snap.is_iconic {
+            if snap.is_visible && !snap.is_iconic && !snap.is_moving_or_sizing
+                && gesture != Some((snap.hwnd, snap.pid))
+            {
                 if let Some(recovery_rect) =
                     compute_offscreen_recovery_rect(snap.frame_rect, snap.monitor)
                 {
@@ -780,6 +847,12 @@ mod win_imp {
             let Ok(mut g) = inner.lock() else {
                 return;
             };
+            if let Ok(mut events) = MOVE_SIZE.lock() {
+                events.track(snapshot.as_ref().map(|s| (s.hwnd, s.pid)));
+                if let Some(snap) = snapshot.as_mut() {
+                    snap.is_moving_or_sizing |= gesture == Some((snap.hwnd, snap.pid));
+                }
+            }
             g.last_snapshot = snapshot.clone();
 
             if g.standalone_auth || g.bootstrap_hold {
@@ -815,7 +888,15 @@ mod win_imp {
                 g.last_event = next_event.clone();
                 (g.sidebar_hwnd, None, if changed { Some(next_event) } else { None })
             } else {
-                let placement = g.sm.reconcile(snapshot.as_ref());
+                let (normal, arranged) = snapshot.as_ref().map_or((None, false), |snap| {
+                    let hwnd = HWND(snap.hwnd as *mut c_void);
+                    let arranged = window_arranged(hwnd);
+                    // Without a shell-state observation, rcNormalPosition alone cannot
+                    // distinguish a snapped window from a caption-button restore.
+                    let normal = if arranged == Some(false) { normal_position(hwnd) } else { None };
+                    (normal, arranged == Some(true))
+                });
+                let placement = g.sm.reconcile_native(snapshot.as_ref(), normal, arranged);
 
                 let next_event = if let Some(ref snap) = snapshot {
                     BossWindowEvent {
@@ -1181,10 +1262,19 @@ mod win_imp {
                 };
                 if IsIconic(boss_hwnd).as_bool()
                     || IsZoomed(boss_hwnd).as_bool() != boss_snap.is_zoomed
-                    || (!placement.is_fullscreen_embedded && is_moving_or_sizing(boss_hwnd))
                     || (current_frame != boss_snap.frame_rect && current_frame != boss_visible_target)
                 {
                     signal_reconcile_now();
+                    return;
+                }
+                // The next hook wake or patrol reconciles a user placement. Don't
+                // resignal in a tight loop while an interactive gesture is active.
+                if boss_snap.is_moving_or_sizing || is_moving_or_sizing(boss_hwnd)
+                    || window_arranged(boss_hwnd) == Some(true)
+                    || MOVE_SIZE.lock().is_ok_and(|events| {
+                        events.target == Some((boss_snap.hwnd, boss_snap.pid)) && events.pending
+                    })
+                {
                     return;
                 }
                 if current_frame != boss_visible_target {
@@ -1453,6 +1543,30 @@ mod win_imp {
             }
             outer_opt.map(|outer| (outer, FrameInsets::default()))
         }
+    }
+
+    fn normal_position(hwnd: HWND) -> Option<Rect> {
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetWindowPlacement(hwnd, &mut placement).ok()? };
+        let r = placement.rcNormalPosition;
+        let rect = Rect::new(r.left, r.top, r.right, r.bottom);
+        rect.is_valid().then_some(rect)
+    }
+
+    fn window_arranged(hwnd: HWND) -> Option<bool> {
+        // IsWindowArranged is optional on older Windows builds. User32 is already
+        // loaded by the host; never load an external DLL to answer this query.
+        type IsArranged = unsafe extern "system" fn(HWND) -> BOOL;
+        static QUERY: OnceLock<Option<IsArranged>> = OnceLock::new();
+        let query = QUERY.get_or_init(|| unsafe {
+            let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+            let address = GetProcAddress(user32, s!("IsWindowArranged"))?;
+            Some(std::mem::transmute::<unsafe extern "system" fn() -> isize, IsArranged>(address))
+        });
+        query.map(|read| unsafe { read(hwnd).as_bool() })
     }
 
     fn is_moving_or_sizing(hwnd: HWND) -> bool {
@@ -1897,13 +2011,9 @@ mod tests {
             g.last_snapshot = Some(zoomed);
         }
         // Dragging BOSS back to its windowed rect keeps the user-chosen position.
-        let dragging = BossWindowSnapshot {
-            is_moving_or_sizing: true,
-            ..wide_boss
-        };
         {
             let mut g = dock.inner.lock().unwrap();
-            let p_back = g.sm.reconcile(Some(&dragging));
+            let p_back = g.sm.reconcile(Some(&wide_boss));
             assert!(!p_back.is_fullscreen_embedded);
             assert_eq!(p_back.dock_side, DockSide::RightExternal);
             assert!(!p_back.folded_inward);
