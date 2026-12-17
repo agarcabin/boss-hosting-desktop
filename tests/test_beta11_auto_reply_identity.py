@@ -258,6 +258,48 @@ class AutoReplyIdentityTests(unittest.TestCase):
         )
         return controller, platform
 
+    def test_reply_request_distinguishes_empty_reads_cards_and_recruiter_messages(self):
+        fixture_body = "Synthetic message body excluded from diagnostics"
+        cases = [
+            ([], [], "no_messages_extracted", "unknown", "unknown", False, 0),
+            ([], [{"role": "candidate", "kind": "attachment", "text": ""}],
+             "latest_message_non_text_only", "candidate", "attachment", True, 1),
+            ([], [{"role": "system", "kind": "contact_exchange", "text": ""}],
+             "latest_message_non_text_only", "system", "contact_exchange", True, 1),
+            ([{"role": "candidate", "kind": "text", "text": fixture_body}],
+             [{"role": "candidate", "kind": "text", "text": fixture_body},
+              {"role": "candidate", "kind": "attachment", "text": ""}],
+             "latest_message_non_text_only", "candidate", "attachment", True, 1),
+            ([{"role": "recruiter", "kind": "text", "text": fixture_body}], [],
+             "latest_message_not_candidate", "recruiter", "text", False, 0),
+            ([], [{"role": fixture_body, "kind": fixture_body, "text": ""}],
+             "latest_message_non_text_only", "unknown", "unknown", False, 1),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            boss = _IdentityReplyBoss([])
+            logs = []
+            controller, platform = self._controller(boss, tmp, logs)
+            dialog = boss.open_chat_conversation(_row_item())
+            for messages, archive, reason, role, kind, card, empty in cases:
+                with self.subTest(reason=reason, kind=kind):
+                    logs.clear()
+                    result = controller._execute_dialog_reply(
+                        dict(dialog, messages=messages, archive_messages=archive),
+                        {"mapped": True, "job_id": 223}, trace_id="fixture-trace", preview_only=True,
+                    )
+                    self.assertEqual((result["action"], result["reason"]), ("skipped", reason))
+                    record, = diagnostics_from(logs)
+                    self.assertEqual(record["stage"], "reply_request")
+                    self.assertEqual(record["reason"], reason)
+                    self.assertEqual(record["messages_count"], len(messages))
+                    self.assertEqual(record["archive_messages_count"], len(archive))
+                    self.assertEqual((record["last_role"], record["last_kind"]), (role, kind))
+                    self.assertEqual(record["has_attachment_or_exchange"], card)
+                    self.assertEqual(record["empty_body_skipped_count"], empty)
+                    self.assertNotIn(fixture_body, repr(record))
+                    self.assertNotIn(dialog["candidate_name"], repr(record))
+            self.assertEqual(platform.kb_queries, [])
+
     def test_two_masked_duplicate_rows_reply_instead_of_identity_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
             boss = _IdentityReplyBoss([

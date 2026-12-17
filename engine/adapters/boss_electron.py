@@ -1735,7 +1735,7 @@ def _supports_scroll_item(element: Any) -> bool:
         return False
 
 
-def iter_raw_children(element: Any, walker: Any = None) -> list[Any]:
+def iter_raw_children(element: Any, walker: Any = None, *, prefer_tail: bool = False) -> list[Any]:
     """Iterate direct children via UIA3 RawViewWalker (zero CSS ClassName reliance).
 
     Handles the comtypes empty-COM-pointer quirk via ``_is_live_element()``.
@@ -1746,8 +1746,11 @@ def iter_raw_children(element: Any, walker: Any = None) -> list[Any]:
         return []
     if walker is not None:
         out: list[Any] = []
+        last = getattr(walker, "GetLastChildElement", None) if prefer_tail else None
+        previous = getattr(walker, "GetPreviousSiblingElement", None) if prefer_tail else None
+        backwards = callable(last) and callable(previous)
         try:
-            child = walker.GetFirstChildElement(element)
+            child = last(element) if backwards else walker.GetFirstChildElement(element)
         except Exception:
             return out
         guard = 0
@@ -1755,9 +1758,11 @@ def iter_raw_children(element: Any, walker: Any = None) -> list[Any]:
             out.append(child)
             guard += 1
             try:
-                child = walker.GetNextSiblingElement(child)
+                child = previous(child) if backwards else walker.GetNextSiblingElement(child)
             except Exception:
                 break
+        if backwards:
+            out.reverse()
         return out
     for attr in ("raw_children", "children"):
         kids = getattr(element, attr, None)
@@ -7739,11 +7744,13 @@ class BossElectronAdapter:
 
     def _click_chat_row(
         self, target: dict[str, Any], known_job_titles: Any, *,
-        coordinate_only: bool = False, before_action: Callable[[], bool] | None = None,
+        coordinate_only: bool = False, prefer_coordinate: bool = False,
+        before_action: Callable[[], bool] | None = None,
     ) -> tuple[bool, tuple[int, int] | None]:
         """Reacquire the target row by identity before using its current physical bounds."""
+        rows = self.scan_chat_conversations(known_job_titles=known_job_titles)
         matches = [
-            row for row in self.scan_chat_conversations(known_job_titles=known_job_titles)
+            row for row in rows
             if row.get("conversation_id") == target["conversation_id"]
             and row.get("candidate_name") == target["candidate_name"]
             and row.get("job_title") == target["job_title"]
@@ -7761,6 +7768,12 @@ class BossElectronAdapter:
             return False, None
         if matches[0].get("is_selected") is not False or matches[0].get("identity_ambiguous"):
             return False, None
+        # On lists with neither a selected row nor a native thread ID, Invoke
+        # can acknowledge the accessibility action without selecting the row.
+        coordinate_only |= (
+            prefer_coordinate and not matches[0].get("native_conversation_id")
+            and not any(row.get("is_selected") for row in rows)
+        )
         row = matches[0]["element"]
         if not _is_live_element(row) or _element_is_offscreen(row):
             return False, None
@@ -7849,9 +7862,11 @@ class BossElectronAdapter:
         click_points: list[tuple[int, int]] = []
         last_dialog: dict[str, Any] = {}
         reason = "conversation_row_not_clickable"
-        phase_timeout = max(0.15, float(timeout_s) / 2)
+        switch_timeout = max(0.15, float(timeout_s))
+        phase_timeout = max(0.15, switch_timeout / 2)
         attempt = 0
         baseline: tuple[Any, ...] | None = None
+        prefer_coordinate = False
         pane_unchanged = True
         fallback_block: dict[str, Any] = {}
 
@@ -7887,7 +7902,7 @@ class BossElectronAdapter:
                 return False
             return True
 
-        input_deadline = self._monotonic() + max(0.15, float(timeout_s))
+        input_deadline = self._monotonic() + switch_timeout
         while attempt < 2:
             cancel = cancel_check_fn() if cancel_check_fn is not None else None
             if cancel:
@@ -7910,10 +7925,17 @@ class BossElectronAdapter:
                     if not attempt:
                         initial = self.read_current_chat_dialog(known_job_titles=known_job_titles)
                         baseline = pane_identity(initial)
+                        prefer_coordinate = (
+                            initial.get("ok") and baseline is not None
+                            and not initial.get("selected_row_id")
+                            and (initial.get("chat_diagnostics") or {}).get("selected_row_count") == 0
+                            and not target.get("native_conversation_id")
+                        )
                         if initial.get("selected_row_id") == expected_id:
                             was_selected = True
                     did_click, point = (False, None) if was_selected else self._click_chat_row(
                         target, known_job_titles, coordinate_only=retry_coordinate,
+                        prefer_coordinate=prefer_coordinate,
                         before_action=lambda: before_action(verify_unchanged=retry_coordinate),
                     )
                 except BossElectronError as exc:
@@ -7936,7 +7958,8 @@ class BossElectronAdapter:
 
             # UIA discovery and the baseline read can outlast the verification
             # interval. Budget each verification phase from the dispatch.
-            deadline = self._monotonic() + phase_timeout
+            can_retry = not attempt and clicked and not click_points and not was_selected
+            deadline = self._monotonic() + (phase_timeout if can_retry or attempt else switch_timeout)
             while True:
                 cancel = cancel_check_fn() if cancel_check_fn is not None else None
                 if cancel:
@@ -7980,6 +8003,8 @@ class BossElectronAdapter:
                 if remaining <= 0:
                     break
                 self._sleep(min(max(0.05, float(poll_interval_s)), remaining))
+            if not can_retry:
+                break
             attempt += 1
 
         diagnostics = dict(last_dialog.get("chat_diagnostics") or {})
@@ -9945,7 +9970,12 @@ def _chat_scoped_descendants(
             if box["width"] > 0 and box["x"] + box["width"] / 2 < doc["x"] + doc["width"] * 0.30:
                 branch = None
         in_scope = in_scope and visible and not _unrelated_chat_identity_subtree(node, ct, classes)
-        children = iter_raw_children(node, walker) if in_scope or (transcript and not in_title) else []
+        children = iter_raw_children(
+            node, walker, prefer_tail=bool(branch and transcript and (
+                ct == CT_LIST or (ct in _CHAT_LAYOUT_TYPES and _declared_chat_history(node))
+                or (branch.owner and branch.row_parent)
+            )),
+        ) if in_scope or (transcript and not in_title) else []
         if branch and transcript:
             branch = transcript.visit(node, ct, classes, branch, children, path, only_layout) if visible and not in_title else None
             if branch and branch.owner and branch.owner.owns_sections:
@@ -9965,8 +9995,13 @@ def _chat_scoped_descendants(
                 only_child = sum(1 for child in children if not _element_is_offscreen(child)
                                  and not (_element_control_type(child) == CT_TEXT
                                           and _is_chat_time_text(_element_name(child)))) == 1
-            pending.extend((child, in_scope, in_title, branch, path + (i,), only_child)
-                           for i, child in enumerate(children))
+            child_indices = range(len(children))
+            if branch and branch.row_parent:
+                # Spend the bounded scan on recent records first. Keep the
+                # original UIA paths for chronological message and time ordering.
+                child_indices = child_indices[::-1]
+            pending.extend((children[i], in_scope, in_title, branch, path + (i,), only_child)
+                           for i in child_indices)
             if visible:
                 yield node, ct, classes, in_scope, bool(branch), branch.owner if branch else None
 
@@ -10167,25 +10202,24 @@ def _read_chat_panel_header(
 
 def _chat_message_rows(
     transcript: _ChatTranscriptScope, doc: dict[str, int], header_bottom: int, editor: dict[str, int],
-) -> tuple[list[Any], list[tuple[dict[str, int], str, Any]]]:
+) -> tuple[list[Any], list[tuple[dict[str, int], str, Any]], dict[str, int]]:
     """Choose a single source before reading any text or de-duplicating native IDs."""
     left = doc["x"] + doc["width"] * 0.30
     right = doc["x"] + doc["width"]
     bottom = editor["y"] if editor["height"] > 0 else doc["y"] + doc["height"]
     candidates = []
     if transcript.bubbles:
-        candidates.append(((False, True, False), transcript.bubbles, []))
+        candidates.append(((False, True, False), transcript.bubbles, [], {}))
     for collection in transcript.lists:
         node = collection.node
         box = _element_bounds(node)
         rows = collection.bubbles or collection.rows
         if collection.bubbles:
-            # Some providers tag only part of a history. Keep direct native rows in UIA order.
+            # Providers can stop exposing classes or IDs partway through a history.
+            # Include direct rows already scoped to this collection.
             bubble_ids = {id(bubble) for bubble in collection.bubbles}
             if bubble_ids.issubset(id(row) for row in collection.rows):
-                rows = [row for row in collection.rows if id(row) in bubble_ids
-                        or _CHAT_MESSAGE_ID_RE.search(_element_automation_id(row))
-                        or _CHAT_MESSAGE_SEQ_RE.search(_element_automation_id(row))]
+                rows = collection.rows
         declared_history = _declared_chat_history(node)
         # A visible intersection anchors the list. Other visible rows may be
         # partially scrolled behind the header; their position cannot veto it.
@@ -10198,13 +10232,13 @@ def _chat_message_rows(
         has_native_message = any(_CHAT_MESSAGE_ID_RE.search(aid) or _CHAT_MESSAGE_SEQ_RE.search(aid) for aid in ids)
         if rows or declared_history:
             rank = (2 if collection.bound_to_thread else int(declared_history), bool(collection.bubbles), has_native_message)
-            candidates.append((rank, rows, collection.timestamps))
-    best = max((rank for rank, _, _ in candidates), default=None)
-    winners = [(rows, timestamps) for rank, rows, timestamps in candidates if rank == best]
+            candidates.append((rank, rows, collection.timestamps, box))
+    best = max((rank for rank, _, _, _ in candidates), default=None)
+    winners = [(rows, timestamps, box) for rank, rows, timestamps, box in candidates if rank == best]
     if len(winners) != 1:
-        return [], []
-    rows, timestamps = winners[0]
-    return sorted(rows, key=lambda row: transcript.order[id(row)]), timestamps
+        return [], [], {}
+    rows, timestamps, box = winners[0]
+    return sorted(rows, key=lambda row: transcript.order[id(row)]), timestamps, box
 
 
 def extract_current_chat_dialog(
@@ -10365,11 +10399,17 @@ def extract_current_chat_dialog(
     # Extract ordered transcript messages (CSS-class-first, RawView list/geometry fallback)
     messages: list[dict[str, Any]] = []
     archive_messages: list[dict[str, Any]] = []
+    system_notices: list[dict[str, Any]] = []
     pane_left = doc_x + int(doc_w * 0.33) if has_doc_bounds else 0
     pane_right = doc_x + doc_w if has_doc_bounds else 1000
-    pane_mid = (pane_left + pane_right) / 2.0
-
-    raw_msg_containers, list_timestamps = _chat_message_rows(transcript, doc_b, header_bottom, _element_bounds(editor_el))
+    raw_msg_containers, list_timestamps, history_box = _chat_message_rows(
+        transcript, doc_b, header_bottom, _element_bounds(editor_el),
+    )
+    if (has_doc_bounds and history_box.get("width", 0) >= doc_w * 0.30
+            and history_box["x"] >= doc_x + doc_w * 0.30
+            and history_box["x"] + history_box["width"] <= pane_right):
+        pane_left = history_box["x"]
+        pane_right = pane_left + history_box["width"]
     time_text_nodes.extend(list_timestamps)
     scan_order = {node_id: i for i, node_id in enumerate(sorted(transcript.order, key=transcript.order.__getitem__))}
 
@@ -10377,6 +10417,7 @@ def extract_current_chat_dialog(
     archive_scan_orders: list[int] = []
     bubble_time_ids: set[int] = set()
     separator_candidates: list[dict[str, Any]] = []
+    empty_body_skipped_count = 0
 
     def _bounds_available(box: dict[str, int] | None) -> bool:
         return bool(box and box.get("width", 0) > 0 and box.get("height", 0) > 0)
@@ -10405,9 +10446,11 @@ def extract_current_chat_dialog(
         archive_texts: list[str] = []
         bubble_time_texts: list[str] = []
         has_delivery_tag = False
+        card_classes = set(all_cls)
         text_bounds: list[dict[str, int]] = []
         possible_avatars: list[dict[str, int]] = []
         for sub in transcript.message_descendants(m_node):
+            card_classes.update(_element_class_name(sub).split())
             kind = _element_control_type(sub)
             if kind == CT_IMAGE:
                 image_bounds = _element_bounds(sub)
@@ -10449,8 +10492,10 @@ def extract_current_chat_dialog(
                     if mb["width"] > 0:
                         text_bounds.append(mb)
         body = "\n".join(sub_texts).strip()
-        attachment = bool(all_cls & {"attachment-card", "resume-card", "file-card"})
-        exchange = bool(all_cls & {"exchange-card", "exchange-contact-card", "contact-exchange-card"})
+        attachment = bool(card_classes & {"attachment-card", "resume-card", "file-card"})
+        exchange = bool(card_classes & {"exchange-card", "exchange-contact-card", "contact-exchange-card"}) or bool(
+            re.fullmatch(r"(?:(?:对方|我)?请求交换(?:微信|电话)|交换(?:微信|电话)已发送)", body)
+        )
         m_bounds = _element_bounds(m_node)
         container_order = scan_order.get(id(m_node), 10**9)
         if not body and not (attachment or exchange):
@@ -10460,6 +10505,8 @@ def extract_current_chat_dialog(
                     "bounds": m_bounds,
                     "order": container_order,
                 })
+            else:
+                empty_body_skipped_count += 1
             continue
 
         # Determine role: system vs candidate vs recruiter
@@ -10471,11 +10518,12 @@ def extract_current_chat_dialog(
             role = "candidate"
         elif "item-myself" in all_cls or has_delivery_tag:
             role = "recruiter"
-        elif has_doc_bounds and text_bounds:
-            left_edge = min(box["x"] for box in text_bounds)
-            right_edge = max(box["x"] + box["width"] for box in text_bounds)
-            top_edge = min(box["y"] for box in text_bounds)
-            bottom_edge = max(box["y"] + box["height"] for box in text_bounds)
+        elif has_doc_bounds and (text_bounds or ((attachment or exchange) and _bounds_available(m_bounds))):
+            role_bounds = text_bounds or [m_bounds]
+            left_edge = min(box["x"] for box in role_bounds)
+            right_edge = max(box["x"] + box["width"] for box in role_bounds)
+            top_edge = min(box["y"] for box in role_bounds)
+            bottom_edge = max(box["y"] + box["height"] for box in role_bounds)
             avatar_sides = set()
             for box in possible_avatars:
                 if box["y"] >= bottom_edge or box["y"] + box["height"] <= top_edge:
@@ -10487,40 +10535,49 @@ def extract_current_chat_dialog(
             if len(avatar_sides) == 1:
                 role = avatar_sides.pop()
             else:
-                avg_center_x = sum(box["x"] + box["width"] / 2 for box in text_bounds) / len(text_bounds)
-                role = "recruiter" if avg_center_x > pane_mid + 20 else "candidate"
+                left_gap = abs(left_edge - pane_left)
+                right_gap = abs(pane_right - right_edge)
+                role = "recruiter" if right_gap + (pane_right - pane_left) * 0.06 < left_gap else "candidate"
         else:
             role = "candidate"
+
+        if not body:
+            empty_body_skipped_count += 1
+        if role == "system" and not (attachment or exchange):
+            # Keep a diagnostic signal for notice-only dialogs without changing
+            # the outbox's sequence or adding a new kind to its wire format.
+            system_notices.append({"role": "system", "kind": "system", "text": ""})
+            continue
 
         aid = _element_automation_id(m_node)
         native_id = _CHAT_MESSAGE_ID_RE.search(aid)
         sequence = _CHAT_MESSAGE_SEQ_RE.search(aid)
-        if role != "system" or attachment or exchange:
-            internal_time_text = bubble_time_texts[0] if bubble_time_texts else ""
-            parsed_internal = (
-                _parse_chat_sent_time(internal_time_text, observed_dt) if internal_time_text else None
-            )
-            if parsed_internal is None:
-                sent_state = "observed_only"
-            elif parsed_internal["recognized"]:
-                sent_state = "source_message"
-            else:
-                sent_state = "unknown"
-            archive_messages.append({
-                "native_id": native_id[1] if native_id else None,
-                "source_sequence": int(sequence[1]) if sequence else None,
-                "role": role,
-                "kind": "contact_exchange" if exchange else "attachment" if attachment else "text",
-                "text": "\n".join(archive_texts) if not (attachment or exchange) else "",
-                "sent_at_text": parsed_internal["sent_at_text"] if parsed_internal else None,
-                "sent_at": parsed_internal["sent_at"] if parsed_internal else None,
-                "sent_at_precision": parsed_internal["sent_at_precision"] if parsed_internal else "unknown",
-                "sent_time_state": sent_state,
-                "observed_at": observed_iso,
-            })
-            archive_bounds.append(m_bounds if _bounds_available(m_bounds) else None)
-            archive_scan_orders.append(container_order)
-        if role == "system" or not body:
+        internal_time_text = bubble_time_texts[0] if bubble_time_texts else ""
+        parsed_internal = (
+            _parse_chat_sent_time(internal_time_text, observed_dt) if internal_time_text else None
+        )
+        if parsed_internal is None:
+            sent_state = "observed_only"
+        elif parsed_internal["recognized"]:
+            sent_state = "source_message"
+        else:
+            sent_state = "unknown"
+        message_kind = "contact_exchange" if exchange else "attachment" if attachment else "text"
+        archive_messages.append({
+            "native_id": native_id[1] if native_id else None,
+            "source_sequence": int(sequence[1]) if sequence else None,
+            "role": role,
+            "kind": message_kind,
+            "text": "\n".join(archive_texts) if message_kind == "text" else "",
+            "sent_at_text": parsed_internal["sent_at_text"] if parsed_internal else None,
+            "sent_at": parsed_internal["sent_at"] if parsed_internal else None,
+            "sent_at_precision": parsed_internal["sent_at_precision"] if parsed_internal else "unknown",
+            "sent_time_state": sent_state,
+            "observed_at": observed_iso,
+        })
+        archive_bounds.append(m_bounds if _bounds_available(m_bounds) else None)
+        archive_scan_orders.append(container_order)
+        if role == "system" or attachment or exchange or not body:
             continue
 
         msg_id = f"aid:{aid}" if aid else f"msg-{idx_m}-{hashlib.sha256(f'{role}:{body}'.encode('utf-8')).hexdigest()[:12]}"
@@ -10634,7 +10691,8 @@ def extract_current_chat_dialog(
             or bool((selected_conv or {}).get("native_identity_conflict"))
         ),
         "native_geek_id": next(iter(pane_geek_ids)) if len(pane_geek_ids) == 1 else "",
-        "archive_messages": archive_messages,
+        "archive_messages": archive_messages or system_notices,
+        "empty_body_skipped_count": empty_body_skipped_count,
         "selected_row_id": row_id,
         "selected_row_native_candidate_id": selected_candidate_id,
         "chat_diagnostics": diagnostics,

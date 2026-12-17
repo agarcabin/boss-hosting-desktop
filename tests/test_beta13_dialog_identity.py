@@ -302,6 +302,57 @@ class GroupChatComposerTests(unittest.TestCase):
         dialog = be.extract_current_chat_dialog(doc, walker=walker)
         self.assertEqual([message["role"] for message in dialog["messages"]], ["candidate", "recruiter"])
 
+    def test_classless_history_uses_edges_and_keeps_the_tail(self):
+        class TailWalker(_MockWalker):
+            def GetLastChildElement(self, node):
+                return node._children[-1] if node._children else None
+
+            def GetPreviousSiblingElement(self, node):
+                return getattr(node, "_previous", None)
+
+        def row(text, x, y, width):
+            child = _MockUiaNode(be.CT_TEXT, name=text, bounds=dict(x=x, y=y, width=width, height=26))
+            return _MockUiaNode(be.CT_LIST_ITEM, children=[child], bounds=dict(x=420, y=y, width=580, height=26))
+
+        for earlier_count in (0, 2050):
+            with self.subTest(earlier_count=earlier_count):
+                rows = [_MockUiaNode(be.CT_LIST_ITEM, is_offscreen=True) for _ in range(earlier_count)]
+                rows += [row("Synthetic recruiter reply", 840, 640, 170),
+                         row("Synthetic wide candidate question", 510, 700, 526)]
+                for previous, current in zip(rows, rows[1:]):
+                    current._previous = previous
+                history = _MockUiaNode(be.CT_LIST, children=rows, bounds=dict(x=500, y=180, width=540, height=578))
+                editor = _MockUiaNode(be.CT_EDIT, bounds=dict(x=500, y=800, width=540, height=100))
+                doc = _MockUiaNode(
+                    be.CT_DOCUMENT, children=[history, editor], bounds=dict(x=0, y=0, width=1100, height=1000),
+                )
+                walker = TailWalker()
+                dialog = be.extract_current_chat_dialog(walker.link(doc), walker=walker)
+                self.assertEqual([m["role"] for m in dialog["messages"]], ["recruiter", "candidate"])
+                self.assertEqual(dialog["messages"][-1]["text"], "Synthetic wide candidate question")
+
+    def test_non_text_messages_keep_only_card_and_system_metadata(self):
+        def bubble(classes, sequence, children):
+            return _MockUiaNode(be.CT_GROUP, class_name=classes, automation_id=f"messageId=fixture-{sequence}",
+                                children=children)
+
+        doc = _MockUiaNode(be.CT_DOCUMENT, children=[
+            bubble("item-friend", 1, [_MockUiaNode(be.CT_GROUP, class_name="attachment-card")]),
+            bubble("message-item", 2, [_MockUiaNode(be.CT_TEXT, name="请求交换电话")]),
+            bubble("item-system", 3, [_MockUiaNode(be.CT_TEXT, name="Synthetic notice")]),
+            _MockUiaNode(be.CT_EDIT, class_name="boss-chat-editor-input"),
+        ])
+        walker = _MockWalker()
+        dialog = be.extract_current_chat_dialog(walker.link(doc), walker=walker)
+        self.assertEqual(dialog["messages"], [])
+        self.assertEqual([(m["role"], m["kind"], m["text"]) for m in dialog["archive_messages"]],
+                         [("candidate", "attachment", ""), ("system", "contact_exchange", "")])
+        self.assertEqual(dialog["empty_body_skipped_count"], 1)
+
+        doc._children[:] = doc._children[-2:]
+        notices = be.extract_current_chat_dialog(walker.link(doc), walker=walker)
+        self.assertEqual(notices["archive_messages"], [{"role": "system", "kind": "system", "text": ""}])
+
 
 class BossAppErrorWindowTests(unittest.TestCase):
     def test_classifies_native_javascript_error_dialog_and_redacts_user_path(self):
@@ -616,6 +667,15 @@ class DialogMouseClickTests(unittest.TestCase):
             self.assertTrue(adapter.open_chat_conversation(adapter.target)["ok"])
             native.assert_called_once()
         self.assertEqual(adapter.clicks, [])
+
+    def test_composite_list_without_selection_skips_noop_invoke_and_redundant_reads(self):
+        adapter = self.adapter()
+        initial = self.dialog("候选人乙", chat_diagnostics={"selected_row_count": 0})
+        with patch.object(adapter, "read_current_chat_dialog", side_effect=[initial, self.dialog()]) as read:
+            with patch.object(adapter, "dispatch_action_once") as invoke:
+                self.assertTrue(adapter.open_chat_conversation(adapter.target)["ok"])
+                invoke.assert_not_called()
+        self.assertEqual((read.call_count, adapter.scans, len(adapter.clicks)), (2, 1, 1))
 
 
 class Win32MouseTests(unittest.TestCase):

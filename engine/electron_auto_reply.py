@@ -870,6 +870,29 @@ class ElectronAutoReplyController:
                 return "platform_session_changed"
             return cancel_check_fn() if check_run and cancel_check_fn is not None else None
 
+        messages = list(dialog.get("messages") or [])
+        archive_messages = list(dialog.get("archive_messages") or [])
+        last = (archive_messages or messages or [{}])[-1]
+        last_role = last.get("role")
+        last_kind = last.get("kind") or ("text" if last.get("text") else None)
+        card_kinds = ("attachment", "contact_exchange")
+        skipped_empty = dialog.get("empty_body_skipped_count")
+        if type(skipped_empty) is not int or skipped_empty < 0:
+            skipped_empty = sum(not str(message.get("text") or "").strip() for message in (
+                archive_messages or messages
+            ))
+
+        def log_request(*, ok: bool, **fields: Any) -> None:
+            self._log_job_diagnostic(
+                trace_id, "reply_request", ok=ok, messages_count=len(messages),
+                archive_messages_count=len(archive_messages),
+                last_role=last_role if last_role in ("candidate", "recruiter", "system") else "unknown",
+                last_kind=last_kind if last_kind in ("text", "system", *card_kinds) else "unknown",
+                has_attachment_or_exchange=any(message.get("kind") in card_kinds for message in archive_messages)
+                or any(message.get("kind") in card_kinds for message in messages),
+                empty_body_skipped_count=skipped_empty, **fields,
+            )
+
         valid_id, id_reason = be._has_valid_chat_identity(dialog)
         native_identity = be._chat_native_expectations(dialog)
         if target_row is not None:
@@ -880,8 +903,8 @@ class ElectronAutoReplyController:
         # conversation. Never let a partially populated mapping fall through to
         # the platform client's active-job context.
         if not mapping_info.get("mapped") or mapping_info.get("job_id") is None:
-            self._log_job_diagnostic(
-                trace_id, "reply_request", ok=False, reason="job_mapping_required",
+            log_request(
+                ok=False, reason="job_mapping_required",
                 has_job_id=mapping_info.get("job_id") is not None,
             )
             return {
@@ -901,7 +924,7 @@ class ElectronAutoReplyController:
             or str(dialog.get("conversation_id") or "").strip()
         )
         if not valid_id:
-            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason=_chat_diagnostic_reason(id_reason))
+            log_request(ok=False, reason=_chat_diagnostic_reason(id_reason))
             msg = f"聊天会话身份不完整（{id_reason}），为防止错发已中止自动回复"
             self._log("warning", msg)
             return {"ok": False, "action": "manual", "reason": id_reason, "message": msg}
@@ -911,35 +934,44 @@ class ElectronAutoReplyController:
         selected_row_id = str(dialog.get("selected_row_id") or "").strip()
         pane_conversation_id = str(dialog.get("conversation_id") or "").strip()
         message_identity = be._chat_message_identity(dialog)
-        messages = list(dialog.get("messages") or [])
         draft = str(dialog.get("draft") or "").strip()
 
         if dialog.get("closed"):
-            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="conversation_closed")
+            log_request(ok=False, reason="conversation_closed")
             msg = f"会话已关闭（{alias}），无法发送回复"
             self._log("warning", msg)
             return {"ok": False, "action": "skipped", "reason": "conversation_closed", "message": msg}
 
         if draft and not preview_only:
-            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="human_draft_present")
+            log_request(ok=False, reason="human_draft_present")
             msg = f"检测到聊天输入框内已有人工草稿（{alias}），为避免误发已保留草稿"
             self._log("warning", msg)
             return {"ok": False, "action": "manual", "reason": "human_draft_present", "message": msg}
 
         question = extract_latest_candidate_question(messages, allow_fallback=force)
-        if not question and not force:
-            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="latest_message_not_candidate")
+        last_text_role = messages[-1].get("role") if messages else None
+        if not force and (not question or last_text_role != "candidate" or last_kind in card_kinds):
+            if not messages and not archive_messages:
+                skip_reason = "no_messages_extracted"
+                detail = "未读取到聊天消息"
+            elif messages and last_text_role != "candidate":
+                skip_reason = "latest_message_not_candidate"
+                detail = "最新文本消息不是候选人发送"
+            else:
+                skip_reason = "latest_message_non_text_only"
+                detail = "未读取到可回复的文本"
+            log_request(ok=False, reason=skip_reason)
             return {
                 "ok": False,
                 "action": "skipped",
-                "reason": "latest_message_not_candidate",
-                "message": f"会话 {alias} 最新消息不是候选人提问，无需重复回复",
+                "reason": skip_reason,
+                "message": f"会话 {alias} {detail}，已跳过自动回复",
             }
 
         turn_fp = compute_turn_fingerprint(conv_id, messages)
         if not force and not preview_only:
             if turn_fp in self._replied_fingerprints:
-                self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="already_replied_turn")
+                log_request(ok=False, reason="already_replied_turn")
                 return {
                     "ok": False,
                     "action": "skipped",
@@ -947,7 +979,7 @@ class ElectronAutoReplyController:
                     "message": f"会话 {alias} 当前轮次已回复过，防重跳过",
                 }
             if turn_fp in self._unconfirmed_turns:
-                self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="pending_receipt_verification")
+                log_request(ok=False, reason="pending_receipt_verification")
                 return {
                     "ok": False,
                     "action": "skipped",
@@ -956,7 +988,7 @@ class ElectronAutoReplyController:
                 }
 
         if creason := check_cancel():
-            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="cancelled")
+            log_request(ok=False, reason="cancelled")
             return {
                 "ok": False,
                 "action": "cancelled",
@@ -995,8 +1027,8 @@ class ElectronAutoReplyController:
             "platform_job_id": mapping_info.get("job_id"),
             "platform_company_id": mapping_info.get("company_id"),
         }
-        self._log_job_diagnostic(
-            trace_id, "reply_request", ok=True, title_state=_chat_title_state(snapshot["job_title"]),
+        log_request(
+            ok=True, title_state=_chat_title_state(snapshot["job_title"]),
             has_job_id=request["platform_job_id"] is not None,
             has_company_id=request["platform_company_id"] is not None,
             snapshot_has_job_id=snapshot["platform_job_id"] is not None,
