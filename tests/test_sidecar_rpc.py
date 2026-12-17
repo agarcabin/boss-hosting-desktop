@@ -887,11 +887,26 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         self.assertTrue((self.state / "health-probe-entered").exists())
 
     @unittest.skipUnless(os.name == "nt", "Windows Named Pipe record test requires Windows")
+    def test_windows_real_named_pipe_without_platform_identity_denies_both_record_pages(self):
+        with self._isolated_named_pipe() as call:
+            for request_id, method in enumerate(("run.greeting_records", "reply.records.list"), start=2):
+                with self.subTest(method=method):
+                    res, _ = call(method, {"scope": "all", "offset": 0, "limit": 1}, req_id=request_id)
+                    self.assertEqual(res, {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {"code": -32020, "message": "records_platform_unavailable"},
+                    })
+            res, _ = call("system.health", req_id=4)
+            self.assertTrue(res["result"]["ok"])
+            self.assertEqual(res["result"]["boss_state"], "not_running")
+
+    @unittest.skipUnless(os.name == "nt", "Windows Named Pipe record test requires Windows")
     def test_windows_real_named_pipe_blocked_identity_returns_rpc_error_and_keeps_serving(self):
         with self._isolated_named_pipe(probe="records") as call:
             for request_id, method in enumerate(("run.greeting_records", "reply.records.list"), start=2):
                 res, _ = call(method, req_id=request_id)
-                self.assertEqual(res["error"]["message"], "records_identity_unavailable")
+                self.assertEqual(res["error"], {"code": -32603, "message": "records_identity_unavailable"})
                 self.assertNotIn("result", res)
             observations = (self.state / "record-probe-entered").read_text(encoding="ascii").splitlines()
             self.assertEqual(observations, ["entered"])

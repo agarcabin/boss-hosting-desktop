@@ -85,7 +85,10 @@ try {
     $writer.AutoFlush = $true
     $reader = [IO.StreamReader]::new($pipe, $utf8, $false, 1024, $true)
 
-    function Invoke-Sidecar([int] $Id, [string] $Method, [hashtable] $Params) {
+    function Invoke-Sidecar(
+        [int] $Id, [string] $Method, [hashtable] $Params,
+        [int] $ExpectedErrorCode, [string] $ExpectedErrorReason
+    ) {
         $writer.WriteLine((@{ jsonrpc = '2.0'; id = $Id; method = $Method; params = $Params } |
             ConvertTo-Json -Compress))
         $deadline = [Diagnostics.Stopwatch]::StartNew()
@@ -96,7 +99,19 @@ try {
             }
             $response = $read.Result | ConvertFrom-Json
             if ($response.id -ne $Id) { continue } # Async sidecar notification
-            if ($response.error -or $response.jsonrpc -ne '2.0') { throw "RPC $Method failed" }
+            if ($response.jsonrpc -cne '2.0') { throw "Invalid RPC version for $Method" }
+            $hasResult = $null -ne $response.PSObject.Properties['result']
+            $hasError = $null -ne $response.PSObject.Properties['error']
+            if ($PSBoundParameters.ContainsKey('ExpectedErrorCode')) {
+                $code = $response.error.code
+                if ($hasResult -or -not $hasError -or
+                    ($code -isnot [int] -and $code -isnot [long]) -or $code -ne $ExpectedErrorCode -or
+                    $response.error.message -cne $ExpectedErrorReason) {
+                    throw "RPC $Method did not return expected error $ExpectedErrorCode ($ExpectedErrorReason)"
+                }
+                return
+            }
+            if ($hasError -or -not $hasResult) { throw "RPC $Method failed" }
             return $response.result
         }
         throw "Timed out waiting for $Method"
@@ -110,18 +125,16 @@ try {
         $health.engine.epoch -ne 2 -or $health.state_dir -ne $stateRoot -or $health.boss_running) {
         throw 'Bundled sidecar identity, health or state isolation check failed'
     }
-    $greetings = Invoke-Sidecar 3 'run.greeting_records' @{ scope = 'all'; offset = 0; limit = 1 }
-    if (-not $greetings.ok -or $greetings.effective_scope -ne 'all' -or
-        $null -eq $greetings.items -or $greetings.items.Count -ne 0 -or
-        $null -eq $greetings.counts.all -or $greetings.counts.all -ne 0) {
-        throw 'Unexpected greeting record response for clean state'
+    # A fresh state has no platform identity, so both reads must fail closed.
+    $recordPage = @{ scope = 'all'; offset = 0; limit = 1 }
+    Invoke-Sidecar 3 'run.greeting_records' $recordPage -ExpectedErrorCode -32020 -ExpectedErrorReason 'records_platform_unavailable'
+    Invoke-Sidecar 4 'reply.records.list' $recordPage -ExpectedErrorCode -32020 -ExpectedErrorReason 'records_platform_unavailable'
+    $healthAfterRecords = Invoke-Sidecar 5 'system.health' @{}
+    if (-not $healthAfterRecords.ok -or $healthAfterRecords.pid -ne $sidecar.Id -or
+        $healthAfterRecords.state_dir -ne $stateRoot -or $healthAfterRecords.boss_running) {
+        throw 'Bundled sidecar health check failed after both record RPCs'
     }
-    $replies = Invoke-Sidecar 4 'reply.records.list' @{ scope = 'all'; offset = 0; limit = 1 }
-    if (-not $replies.ok -or $null -eq $replies.sent_records -or $replies.sent_records.Count -ne 0 -or
-        $null -eq $replies.total -or $replies.total -ne 0) {
-        throw 'Unexpected reply record response for clean state'
-    }
-    Write-Host "Bundled Python, named-pipe health and both record RPCs passed ($Version, $bundleRoot)"
+    Write-Host "Bundled Python, both record access denials, and subsequent named-pipe health passed ($Version, $bundleRoot)"
 } finally {
     $pipe.Dispose()
     if ($sidecar) {

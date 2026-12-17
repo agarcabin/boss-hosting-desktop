@@ -59,20 +59,27 @@ class AccountScopeTests(unittest.TestCase):
             }]
             prefs.flush()
             owner, other = account_document("boss-a"), account_document("boss-b")
+            owner_key = chat_archive_keys("owner", "boss-a", "")[0]
             for read, field, counts in ((server._rpc_run_greeting_records, "items", (1, 2, 3)),
                                         (server._rpc_reply_records_list, "sent_records", (1, 1, 1))):
                 for scope, count in zip(("recent", "today", "all"), counts):
                     with self.subTest(page=field, scope=scope):
-                        for docs, expected in ((owner, count), (other, 0)):
+                        for docs, expected in ((owner, count), (other, 0), (owner, count)):
                             discover.reset_mock()
                             discover.side_effect = (docs, docs)
                             result = read({"scope": scope})
                             self.assertTrue(result["ok"])
                             self.assertEqual(len(result[field]), expected)
                             self.assertEqual(discover.call_count, 2)
-                        discover.side_effect = (owner, other)
-                        with self.assertRaisesRegex(ProtocolError, "records_identity_changed"):
-                            read({"scope": scope})
+                        for observations, params in (
+                            ((owner, other), {"scope": scope}),
+                            ((other,), {"scope": scope, "records_account": owner_key}),
+                        ):
+                            discover.side_effect = observations
+                            with self.assertRaises(ProtocolError) as caught:
+                                read(params)
+                            self.assertEqual((caught.exception.code, caught.exception.message),
+                                             (-32010, "records_identity_changed"))
 
     def test_greeting_records_wait_for_healthy_background_identity_read(self):
         server = record_server_fixture()
