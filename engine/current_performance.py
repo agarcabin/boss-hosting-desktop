@@ -10,6 +10,8 @@ import uuid
 from operation_counts import OperationSession
 from platform_client import PlatformClientError
 
+HEARTBEAT_INTERVAL = 15
+
 
 @dataclass(frozen=True)
 class Lease:
@@ -31,8 +33,9 @@ class SnapshotIntent:
 class ActivationGuard:
     source: OperationSession
     revision: int
-    # A failed heartbeat can leave our own lease alive on the server.
+    # A failed heartbeat or a conservative local deadline can leave our lease alive remotely.
     previous_session_id: str | None = None
+    wait_for_expiry: bool = False
 
     def permits(self, state):
         return (state.get("revision") == self.revision and "session_id" in state
@@ -79,7 +82,7 @@ class CurrentPerformancePublisher:
     def _lost_contact(self, lease):
         self.interruption_count += 1
         self.uncertain_activation = ActivationGuard(lease.source, lease.revision, lease.session_id)
-        self.retry_at = self.clock() + 15
+        self.retry_at = self.clock() + HEARTBEAT_INTERVAL
         self._set_lease(None)
 
     def awaiting_activation(self, source):
@@ -123,7 +126,9 @@ class CurrentPerformancePublisher:
             lease = self.lease
             if lease is not None and self.clock() >= self.expires_at:
                 self.interruption_count += 1
-                self.uncertain_activation = ActivationGuard(lease.source, lease.revision)
+                self.uncertain_activation = ActivationGuard(
+                    lease.source, lease.revision, lease.session_id, wait_for_expiry=True,
+                )
                 self._set_lease(None)
 
     def maintain(self, expected=None) -> Lease | None:
@@ -155,9 +160,13 @@ class CurrentPerformancePublisher:
                         state = self._request(source.person, "GET", "state")
                         revision = state.get("revision")
                         uncertain = self.uncertain_activation
-                        if uncertain and source == uncertain.source and not uncertain.permits(state):
-                            self.blocked = source
-                            return None
+                        if uncertain and source == uncertain.source:
+                            if not uncertain.permits(state):
+                                self.blocked = source
+                                return None
+                            if uncertain.wait_for_expiry and state["session_id"] is not None:
+                                self.retry_at = self.clock() + HEARTBEAT_INTERVAL
+                                return None
                     if type(revision) is not int or revision < 0 or self.observe() != source:
                         return None
                     activating = True
@@ -172,7 +181,7 @@ class CurrentPerformancePublisher:
                     self.uncertain_activation = None
                     self._set_lease(Lease(source, fence, sid))
                     self.heartbeat_seq = self.snapshot_seq = 0
-                    self.next_heartbeat = now + 15
+                    self.next_heartbeat = now + HEARTBEAT_INTERVAL
                     self.expires_at = now + 45
                 elif self.clock() >= self.next_heartbeat:
                     self.heartbeat_seq += 1
@@ -182,7 +191,7 @@ class CurrentPerformancePublisher:
                     if receipt.get("applied") is not True:
                         self._lost_contact(lease)
                         return None
-                    self.next_heartbeat = now + 15
+                    self.next_heartbeat = now + HEARTBEAT_INTERVAL
                     self.expires_at = now + 45
                 else:
                     return lease
@@ -194,7 +203,7 @@ class CurrentPerformancePublisher:
                 if activating:
                     self.uncertain_activation = ActivationGuard(source, revision)
                     self._set_lease(None)
-                self.retry_at = self.clock() + 15
+                self.retry_at = self.clock() + HEARTBEAT_INTERVAL
                 if exc.status_code == 409:
                     self._conflict(source, lease.revision if lease and not activating else None)
                 elif not activating and lease is not None and lease.source == source:

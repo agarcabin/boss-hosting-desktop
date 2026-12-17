@@ -323,6 +323,120 @@ class PersonnelStatisticsTests(unittest.TestCase):
         self.assertFalse(self.publish.publish(old, yesterday_china_iso(), dict.fromkeys(_PERFORMANCE_COUNTS, 6)))
         self.assertIsNone(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"]["viewed_me"])
 
+    def test_activation_delay_does_not_block_expiry_recovery(self):
+        self._assert_expiry_recovery("state")
+
+    def test_heartbeat_delay_does_not_block_expiry_recovery(self):
+        self._assert_expiry_recovery("heartbeat")
+
+    def _assert_expiry_recovery(self, delayed_route):
+        endpoint = self.endpoint
+        remote_deadline = 0
+
+        def request(method, url, **kwargs):
+            nonlocal remote_deadline
+            route = url.rsplit("/", 1)[-1]
+            if method == "GET" and self.now >= remote_deadline:
+                endpoint.session_id = endpoint.metrics = None
+            result = endpoint.request(method, url, **kwargs)
+            if method == "PUT" or route == "heartbeat":
+                remote_deadline = self.now + 45 + (2 if route == delayed_route else 0)
+            return result
+
+        self.client._request_json = request
+        full = {key: index + 1 for index, key in enumerate(_PERFORMANCE_COUNTS)}
+        self.assertTrue(self.collect(full)["dashboard_uploaded"])
+        if delayed_route == "heartbeat":
+            self.now = 15
+            self.assertIsNotNone(self.publish.maintain())
+        old = self.publish.start_snapshot(self.counts.observe())
+        queued = self.srv._begin_performance_request()
+        self.now = self.publish.expires_at
+        self.assertEqual(remote_deadline, self.now + 2)
+        empty = dict.fromkeys(_PERFORMANCE_COUNTS)
+        calls = len(endpoint.calls)
+        self.assertEqual(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"], empty)
+        self.assertEqual(len(endpoint.calls), calls)
+        self.assertIsNone(self.publish.maintain())
+        self.assertEqual(endpoint.metrics, full)
+        self.assertEqual(len(endpoint.calls), calls + 1)
+        for _ in range(3):
+            self.now += 1
+            self.assertIsNone(self.publish.maintain())
+        self.assertEqual(len(endpoint.calls), calls + 1)
+        self.now = remote_deadline + 15
+        self.assertIsNotNone(self.publish.maintain())
+        self.assertFalse(self.publish.accepts(old))
+        self.assertFalse(self.publish.publish(old, yesterday_china_iso(), full))
+        self.assertFalse(self.srv._sync_yesterday_performance(request=queued)["ok"])
+        self.assertTrue(self.collect({"viewed_me": 0, "chatted_by_me": 9},
+                                     coverage={"chatted_by_me": "unreadable"})["dashboard_uploaded"])
+        self.assertEqual(endpoint.metrics, {**empty, "viewed_me": 0})
+
+    def test_expiry_recovery_does_not_take_over_newer_device(self):
+        self._assert_expiry_competition("active")
+
+    def test_expiry_recovery_respects_newer_disconnect(self):
+        self._assert_expiry_competition("disconnected")
+
+    def test_expiry_recovery_uses_cas_when_another_device_takes_over(self):
+        self._assert_expiry_competition("races_activation")
+
+    def _assert_expiry_competition(self, competitor):
+        lease = self.publish.maintain()
+        self.now = self.publish.expires_at
+        self.assertIsNone(self.publish.maintain())
+        endpoint = self.endpoint
+
+        def take_over(state):
+            endpoint.request("PUT", "/performance/current-session/state", operation_person=None,
+                             body={"expected_revision": lease.revision, "state": state})
+
+        if competitor == "races_activation":
+            endpoint.session_id = None  # Natural expiry keeps the revision.
+
+            def race(method, url, **kwargs):
+                if method == "PUT":
+                    take_over("active")
+                return endpoint.request(method, url, **kwargs)
+
+            self.client._request_json = race
+        else:
+            take_over(competitor)
+        self.now += 15
+        self.assertIsNone(self.publish.maintain())
+        self.assertEqual(endpoint.revision, lease.revision + 1)
+        self.assertEqual(endpoint.session_id is None, competitor == "disconnected")
+        endpoint.session_id = None
+        calls = len(endpoint.calls)
+        self.now += 60
+        self.assertIsNone(self.publish.maintain())
+        self.assertEqual(len(endpoint.calls), calls)
+
+    def test_snapshot_ack_arriving_after_local_expiry_does_not_restore_status(self):
+        self.assertTrue(self.collect({"viewed_me": 7})["dashboard_uploaded"])
+        empty = dict.fromkeys(_PERFORMANCE_COUNTS)
+
+        def delayed_ack(method, url, **kwargs):
+            receipt = self.endpoint.request(method, url, **kwargs)
+            if url.endswith("/snapshot"):
+                self.now = self.publish.expires_at
+            return receipt
+
+        self.client._request_json = delayed_ack
+        result = self.collect({"viewed_me": 9})
+        self.assertEqual(result["code"], "performance_session_unavailable")
+        self.assertEqual(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"], empty)
+        self.client._request_json = self.endpoint.request
+        self.assertIsNone(self.publish.maintain())
+        self.assertEqual(self.endpoint.metrics["viewed_me"], 9)
+        self.endpoint.session_id = self.endpoint.metrics = None
+        self.now += 15
+        self.assertIsNotNone(self.publish.maintain())
+        self.assertEqual(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"], empty)
+        self.assertTrue(self.collect({"viewed_me": 0})["dashboard_uploaded"])
+        self.assertEqual(self.endpoint.metrics, {**empty, "viewed_me": 0})
+
     def test_failed_heartbeat_during_collection_discards_result_then_reactivates(self):
         self.collect({"viewed_me": 8})
         old = self.publish.start_snapshot(self.counts.observe())
