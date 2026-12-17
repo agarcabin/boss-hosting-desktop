@@ -655,6 +655,167 @@ class ElectronGreetingLoopTests(unittest.TestCase):
                 loop._auto_reply_handler.assert_called_once()
                 self.assertEqual((summary.replied, harness.greet_clicks), (0, 0))
 
+    def test_reply_cooldown_starts_after_chat_and_recommend_round_trip(self):
+        harness = _MockBossHarness([])
+        loop = self._build_loop(_write_job_md(self.tmp_dir), harness)
+        loop.config.auto_reply_enabled = True
+        self.assertEqual(loop.config.reply_backstop_seconds, 180.0)
+        harness.read_unread_chat_badge = Mock(return_value=0)
+        active_module = "recommend"
+        detect = harness.detect_state
+        harness.detect_state = lambda **kwargs: dict(detect(**kwargs), active_module=active_module)
+
+        def scan(_trigger):
+            nonlocal active_module
+            active_module = "chat"
+            self.clock.sleep(25)
+            return {"navigated_chat": True}
+
+        def restore(*_args, **_kwargs):
+            nonlocal active_module
+            self.clock.sleep(20)
+            active_module = "recommend"
+
+        loop._auto_reply_handler = Mock(side_effect=scan)
+        loop._ensure_recommend_ready = Mock(side_effect=restore)
+        summary = egl.LoopSummary(loop.run_id, "", "running", "", 1, False)
+        for _ in range(3):
+            self.clock.sleep(45)
+            self.assertFalse(loop._maybe_interleave_auto_reply(summary, trigger="after_candidate"))
+        loop._auto_reply_handler.assert_not_called()
+
+        loop.config.reply_backstop_seconds = 40
+        self.assertTrue(loop._maybe_interleave_auto_reply(summary, trigger="after_candidate"))
+        self.assertEqual(loop._last_reply_check_mono, self.clock.monotonic())
+        self.assertFalse(loop._maybe_interleave_auto_reply(summary, trigger="batch_boundary"))
+        self.clock.sleep(40)
+        self.assertFalse(loop._maybe_interleave_auto_reply(summary, trigger="batch_boundary"))
+        harness.read_unread_chat_badge.return_value = 1
+        self.assertTrue(loop._maybe_interleave_auto_reply(summary, trigger="batch_boundary"))
+        harness.read_unread_chat_badge.return_value = 0
+        self.assertTrue(loop._maybe_interleave_auto_reply(summary, trigger="batch_boundary", force_scan=True))
+        self.assertEqual(loop._auto_reply_handler.call_count, 3)
+
+    def test_after_candidate_reply_extracts_fresh_cards_before_next_backstop(self):
+        harness = _MockBossHarness([
+            _CandidateFixture("first", ["电子测试"], ""),
+            _CandidateFixture("second", ["电子测试"], ""),
+        ])
+        loop = self._build_loop(_write_job_md(self.tmp_dir, min_view_s=0), harness)
+        loop.config.auto_reply_enabled = True
+        loop.config.reply_backstop_seconds = 40
+        loop.config.max_views = 2
+        events = []
+        extract = harness.extract_recommend_cards
+
+        def extract_cards():
+            events.append("extract")
+            return extract()
+
+        def process(_card, _candidate_id, summary):
+            self.assertFalse(loop._reply_needs_fresh_cards)
+            summary.viewed += 1
+            events.append("candidate")
+            if summary.viewed == 1:
+                self.clock.sleep(40)
+            return "skipped"
+
+        def scan(trigger):
+            events.append(trigger)
+            self.clock.sleep(45)
+            return {"navigated_chat": True}
+
+        interleave = loop._maybe_interleave_auto_reply
+
+        def interleave_after_delay(summary, *, trigger, force_scan=False):
+            if trigger == "batch_boundary" and events:
+                self.clock.sleep(40)
+            return interleave(summary, trigger=trigger, force_scan=force_scan)
+
+        harness.extract_recommend_cards = extract_cards
+        loop._process_single_card = process
+        loop._auto_reply_handler = scan
+        loop._maybe_interleave_auto_reply = interleave_after_delay
+        self.assertEqual(loop.run().viewed, 2)
+        self.assertEqual(events, ["extract", "candidate", "after_candidate:unread_badge=0"] * 2)
+
+    def test_overlay_first_seen_at_deadline_gets_confirmation_poll(self):
+        candidate = _CandidateFixture("late", ["电子测试"], "")
+        harness = _MockBossHarness([candidate])
+        loop = self._build_loop(_write_job_md(self.tmp_dir), harness)
+        self.assertEqual(loop.config.open_overlay_timeout_s, 12.0)
+        loop.config.open_overlay_timeout_s = 0.5
+        overlay = harness._build_overlay(candidate)
+        observed_at = []
+
+        def extract_overlay():
+            if self.clock.monotonic() >= 0.5:
+                observed_at.append(self.clock.monotonic())
+                return overlay
+            return None
+
+        harness.extract_resume_overlay = extract_overlay
+        self.assertIs(loop._wait_for_overlay_ready(expected_card=harness._cards[0]), overlay)
+        self.assertEqual(observed_at, [0.5, 0.75])
+
+    def test_overlay_confirmation_grace_yields_to_pause(self):
+        candidate = _CandidateFixture("late", ["电子测试"], "")
+        harness = _MockBossHarness([candidate])
+        loop = self._build_loop(_write_job_md(self.tmp_dir), harness)
+        loop.config.open_overlay_timeout_s = 0.25
+
+        def extract_overlay():
+            if self.clock.monotonic() < 0.25:
+                return None
+            loop.request_pause()
+            return harness._build_overlay(candidate)
+
+        harness.extract_resume_overlay = extract_overlay
+        with self.assertRaises(egl._LoopHalt) as result:
+            loop._wait_for_overlay_ready(expected_card=harness._cards[0])
+        self.assertEqual(result.exception.reason, "manual_pause")
+        self.assertEqual(self.clock.monotonic(), 0.25)
+
+    def test_retry_reuses_matching_late_overlay_and_closes_nonmatching_overlay(self):
+        for matches in (True, False):
+            with self.subTest(matches=matches):
+                self.clock = _FakeClock()
+                candidate = _CandidateFixture("target", ["电子测试 3年"], "电子测试与产线检验经验。")
+                other = _CandidateFixture("other", ["电子测试 3年"], "")
+                harness = _MockBossHarness([candidate])
+                loop = self._build_loop(_write_job_md(self.tmp_dir, min_view_s=0), harness, dry_run=True)
+                loop.config.max_views = 1
+                loop.config.open_overlay_timeout_s = 0.25
+                harness.click_resume_open_target = Mock(side_effect=lambda _card, target: harness.dispatch_action(target))
+
+                def dispatch_once(target):
+                    if harness.active_overlay is not None and target is harness.active_overlay.close_button:
+                        return harness.dispatch_action(target)
+                    return {"ok": True}
+
+                harness.dispatch_action_once = Mock(side_effect=dispatch_once)
+                wait = loop._wait_for_overlay_ready
+
+                def publish_after_timeout(**kwargs):
+                    result = wait(**kwargs)
+                    if result is None:
+                        shown = candidate if matches else other
+                        harness.active_candidate = shown
+                        harness.active_overlay = harness._build_overlay(shown)
+                        harness._cards[0].already_viewed = matches
+                    return result
+
+                loop._wait_for_overlay_ready = publish_after_timeout
+                summary = loop.run()
+                self.assertEqual((summary.dry_run_eligible, summary.review), (1, 0))
+                self.assertIsNone(harness.active_overlay)
+                if matches:
+                    harness.click_resume_open_target.assert_not_called()
+                    self.assertEqual(harness.events_log, ["close:target"])
+                else:
+                    harness.click_resume_open_target.assert_called_once()
+                    self.assertEqual(harness.events_log, ["close:other", "open:target", "close:target"])
+
     def test_list_prefilter_veto_and_already_greeted_skips_without_opening_resume(self):
         profile = _write_job_md(self.tmp_dir)
         harness = _MockBossHarness(

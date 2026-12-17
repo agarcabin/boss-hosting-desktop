@@ -235,7 +235,7 @@ class LoopConfig:
     dry_run: bool = False
     db_path: Path | None = None
     run_id: str | None = None
-    open_overlay_timeout_s: float = 6.0
+    open_overlay_timeout_s: float = 12.0
     close_overlay_timeout_s: float = 4.0
     receipt_timeout_s: float = 2.5
     poll_interval_s: float = 0.25
@@ -262,7 +262,7 @@ class LoopConfig:
     on_candidate_display_name: Callable[[str, str, str, str], None] | None = None
     auto_reply_enabled: bool = False
     reply_check_every_n: int = 3
-    reply_backstop_seconds: float = 40.0
+    reply_backstop_seconds: float = 180.0
     operation_counts: OperationCounts | None = None
 
 
@@ -831,6 +831,7 @@ class ElectronGreetingLoop:
         self._last_processed_overlay: be.ResumeOverlay | None = None
         self._last_open_failure_reason: str = ""
         self._last_reply_check_mono: float = 0.0
+        self._reply_needs_fresh_cards = False
 
         if anomaly_monitor is not None:
             self.anomaly_monitor = anomaly_monitor
@@ -1686,6 +1687,7 @@ class ElectronGreetingLoop:
         saw_previous = False
         saw_fresh = False
         saw_unverified_identity = False
+        confirmation_granted = False
         while True:
             self._pre_action_gate()
             self.boss.detect_state(ax_timeout_s=0.3)
@@ -1715,6 +1717,11 @@ class ElectronGreetingLoop:
                     if sig and sig == last_fresh_sig:
                         return overlay
                     last_fresh_sig = sig
+                    if sig and not confirmation_granted:
+                        confirmation_deadline = self._monotonic() + self.config.poll_interval_s
+                        if confirmation_deadline > deadline:
+                            deadline = confirmation_deadline
+                            confirmation_granted = True
                 else:
                     last_fresh_sig = ""
             else:
@@ -1727,31 +1734,40 @@ class ElectronGreetingLoop:
                     else "resume_overlay_open_timeout"
                 )
                 return None
-            self._sleep(min(self.config.poll_interval_s, remaining))
+            self._interruptible_sleep(min(self.config.poll_interval_s, remaining))
+
+    def _recover_existing_resume(
+        self, card: be.RecommendCard, overlay: be.ResumeOverlay,
+    ) -> be.ResumeOverlay | None:
+        # A late open can mark the card viewed before the fallback click is attempted.
+        # Confirm the overlay before trying to reacquire the card or dispatch another click.
+        account = card.native_account_id or overlay.native_account_id
+        signature = overlay.identity_signature()
+        if (signature and signature != self._last_processed_overlay_sig
+                and not be.is_same_candidate_overlay(self._last_processed_overlay, overlay)
+                and overlay.is_content_ready() and _card_matches_resume(card, overlay)
+                and (not account or self._read_display_name_account() == account)):
+            current = self._refresh_resume_identity(overlay)
+            if current is not None and _card_matches_resume(card, current):
+                return current
+        if not self._close_resume_overlay(overlay):
+            self._last_open_failure_reason = "previous_resume_overlay_not_closed"
+        return None
 
     def _open_resume_overlay(self, card: be.RecommendCard, *, retry: bool = False) -> be.ResumeOverlay | None:
         """Zero-focus click card open-target via LegacyIAccessible/Invoke and wait for resume overlay."""
         self._last_open_failure_reason = ""
         self._pre_action_gate()
+        stale_overlay = self.boss.extract_resume_overlay()
+        if stale_overlay is not None:
+            recovered = self._recover_existing_resume(card, stale_overlay)
+            if recovered is not None or self._last_open_failure_reason:
+                return recovered
         if card.native_identity_conflict or (
             card.native_account_id and self._read_display_name_account() != card.native_account_id
         ):
             self._last_open_failure_reason = "resume_card_reacquire_unverified"
             return None
-
-        # Pre-open anti-stuck check: if previous candidate's modal overlay failed to close (e.g. mixed-DPI),
-        # close it FIRST so clicking ``card`` never silently bounces off the backdrop onto a stale overlay!
-        stale_overlay = self.boss.extract_resume_overlay()
-        if retry and stale_overlay is not None:
-            self._last_open_failure_reason = "resume_open_retry_overlay_present"
-            return None
-        if stale_overlay is not None:
-            _, disp_zh = self._current_display_info()
-            self._emit_log("warning", f"[{disp_zh}] 打开下一张前检测到上一位简历浮层仍未关闭，正在强制关闭...")
-            if not self._close_resume_overlay(stale_overlay):
-                self._last_open_failure_reason = "overlay_stuck_same_candidate"
-                self._emit_log("warning", f"[{disp_zh}] 简历浮层未能关闭，已触发防卡死保护避免重复跳过同一候选人")
-                return None
 
         dispatch_once = getattr(self.boss, "dispatch_action_once", None)
         expected = _card_relocation_key(card)
@@ -1766,6 +1782,11 @@ class ElectronGreetingLoop:
             while True:
                 self._pre_action_gate()
                 self.boss.detect_state(ax_timeout_s=0.3)
+                late_overlay = self.boss.extract_resume_overlay()
+                if late_overlay is not None:
+                    recovered = self._recover_existing_resume(card, late_overlay)
+                    if recovered is not None or self._last_open_failure_reason:
+                        return recovered
                 matches = find_matches()
                 if len(matches) > 1:
                     self._last_open_failure_reason = "resume_card_reacquire_unverified"
@@ -1790,10 +1811,12 @@ class ElectronGreetingLoop:
             self._sleep(min(0.15, self.config.poll_interval_s))
 
         self._pre_action_gate()
-        if self.boss.extract_resume_overlay() is not None:
-            self._last_open_failure_reason = "resume_open_retry_overlay_present"
-            return None
-        if retry or callable(dispatch_once):
+        late_overlay = self.boss.extract_resume_overlay()
+        if late_overlay is not None:
+            recovered = self._recover_existing_resume(card, late_overlay)
+            if recovered is not None or self._last_open_failure_reason:
+                return recovered
+        if retry or callable(dispatch_once) or late_overlay is not None:
             matches = find_matches()
             if len(matches) != 1 or matches[0].is_offscreen:
                 self._last_open_failure_reason = "resume_card_reacquire_unverified"
@@ -1846,6 +1869,13 @@ class ElectronGreetingLoop:
             expected_card=card if callable(dispatch_once) else None,
             expected_account=card.native_account_id,
         )
+        if overlay is None and self._last_open_failure_reason == "resume_overlay_identity_unverified":
+            if not self._close_resume_overlay(self.boss.extract_resume_overlay()):
+                self._last_open_failure_reason = "overlay_stuck_same_candidate"
+        elif overlay is None and retry:
+            late_overlay = self.boss.extract_resume_overlay()
+            if late_overlay is not None:
+                overlay = self._recover_existing_resume(card, late_overlay)
         if (failed_dispatch and overlay is None
                 and self._last_open_failure_reason == "resume_overlay_open_timeout"
                 and self.boss.extract_resume_overlay() is None):
@@ -3021,6 +3051,13 @@ class ElectronGreetingLoop:
             if overlay is not None:
                 break
             fail_reason = self._last_open_failure_reason or "resume_overlay_not_opened"
+            if fail_reason == "previous_resume_overlay_not_closed":
+                _, display = self._current_display_info()
+                alias = _extract_candidate_alias(card, candidate_id)
+                self._emit_log("warning", f"[{display}] {alias} -> 残留简历浮层未能关闭，已暂停")
+                summary.viewed -= 1
+                self._freeze_run_with_reason("overlay_stuck_same_candidate")
+                raise _LoopHalt("overlay_stuck_same_candidate", state="paused")
             if fail_reason == "already_viewed":
                 summary.viewed -= 1
                 return "skipped"
@@ -3029,7 +3066,7 @@ class ElectronGreetingLoop:
                     candidate_id, card, summary, opened_at, attempt_id, "resume_identity_unconfirmed",
                 )
             if retry and fail_reason in (
-                "resume_open_retry_overlay_present", "resume_card_reacquire_unverified", "resume_open_target_unavailable",
+                "resume_card_reacquire_unverified", "resume_open_target_unavailable",
             ):
                 break
             self._record_resume_attempt(
@@ -3236,38 +3273,45 @@ class ElectronGreetingLoop:
             now_mono = self._monotonic()
             backstop_s = float(self.config.reply_backstop_seconds)
             backstop_due = backstop_s > 0 and (now_mono - self._last_reply_check_mono) >= backstop_s
+            # When chat invalidates the batch, give Recommend a card read before the next timed scan.
+            if trigger == "batch_boundary" and self._reply_needs_fresh_cards:
+                backstop_due = False
             if unread <= 0 and not force_scan and not backstop_due:
                 return False
-            self._last_reply_check_mono = now_mono
-            trig_label = f"{trigger}:unread_badge={unread}"
-            if self._reply_accepts_cancel:
-                reply_res = self._auto_reply_handler(
-                    trig_label,
-                    cancel_check_fn=self._combined_cancel_reason,
-                )
-            else:
-                reply_res = self._auto_reply_handler(trig_label)
+            if self.boss.extract_resume_overlay() is not None:
+                return False
+            try:
+                trig_label = f"{trigger}:unread_badge={unread}"
+                if self._reply_accepts_cancel:
+                    reply_res = self._auto_reply_handler(
+                        trig_label,
+                        cancel_check_fn=self._combined_cancel_reason,
+                    )
+                else:
+                    reply_res = self._auto_reply_handler(trig_label)
 
-            navigated_away = False
-            if isinstance(reply_res, dict):
-                replied_delta = max(0, int(reply_res.get("replied_count") or 0))
-                if replied_delta > 0:
-                    summary.replied += replied_delta
-                    self._emit_progress(summary, stage="auto_reply_interleaved", detail=f"replied={replied_delta}")
-                if reply_res.get("navigated_chat"):
+                navigated_away = False
+                if isinstance(reply_res, dict):
+                    replied_delta = max(0, int(reply_res.get("replied_count") or 0))
+                    if replied_delta > 0:
+                        summary.replied += replied_delta
+                        self._emit_progress(summary, stage="auto_reply_interleaved", detail=f"replied={replied_delta}")
+                    navigated_away = bool(reply_res.get("navigated_chat"))
+
+                self._pre_action_gate()
+                state_after = self.boss.detect_state(ax_timeout_s=0.4)
+                if self._infer_active_module(state_after) != "recommend":
                     navigated_away = True
-
-            # Check safety/stop gate BEFORE and AFTER restoring Recommend page
-            self._pre_action_gate()
-            state_after = self.boss.detect_state(ax_timeout_s=0.4)
-            if self._infer_active_module(state_after) != "recommend":
-                navigated_away = True
-            if navigated_away:
-                # Navigating to Chat and back invalidates the Recommend iframe & resets the job dropdown!
-                self._recommend_job_synced = False
-                if state_after.get("state") == "workbench_ready":
-                    self._ensure_recommend_ready(state_after, force_job_sync=True)
-            return navigated_away
+                if navigated_away:
+                    if trigger in ("after_candidate", "every_n"):
+                        self._reply_needs_fresh_cards = True
+                    # Chat navigation invalidates the Recommend iframe and resets its job dropdown.
+                    self._recommend_job_synced = False
+                    if state_after.get("state") == "workbench_ready":
+                        self._ensure_recommend_ready(state_after, force_job_sync=True)
+                return navigated_away
+            finally:
+                self._last_reply_check_mono = self._monotonic()
 
     def _run_force_current_resume_entry(
         self,
@@ -3467,6 +3511,7 @@ class ElectronGreetingLoop:
         consecutive_greetings = 0
         candidates_since_reply_check = 0
         self._last_reply_check_mono = self._monotonic()
+        self._reply_needs_fresh_cards = False
         rest_after = (
             int(self.config.rest_after_greetings_override)
             if self.config.rest_after_greetings_override is not None
@@ -3564,6 +3609,7 @@ class ElectronGreetingLoop:
                             empty_scroll_rounds = 0
 
                     cards = self.boss.extract_recommend_cards()
+                    self._reply_needs_fresh_cards = False
 
                 if not cards and int(self.config.empty_cards_retry_rounds) > 0:
                     retry_wait_s = min(0.6, max(0.05, float(self.config.poll_interval_s) * 2.0))
