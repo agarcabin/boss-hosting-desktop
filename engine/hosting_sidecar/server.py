@@ -60,6 +60,8 @@ import error_reporter as error_reporter_mod  # noqa: E402
 from hosting_sidecar import protocol  # noqa: E402
 import ledger  # noqa: E402
 from greeting_quotas import GreetingQuotas, account_key  # noqa: E402
+from operation_counts import OperationCounts
+from current_performance import CurrentPerformancePublisher
 from candidate_names import candidate_name_reader, full_name
 from chat_archive import chat_archive_keys
 import llm_client  # noqa: E402
@@ -71,6 +73,7 @@ import updater as updater_mod  # noqa: E402
 APP_VERSION = updater_mod.APP_VERSION
 
 PUSH_EVENT_METHODS = frozenset({
+    "event.operation_session",
     "event.run_state",
     "event.reply_queue",
     "event.boss_window",
@@ -130,6 +133,11 @@ class SidecarServer:
         self.db_path = Path(db_path) if db_path is not None else state_paths.ledger_db_path()
         self.greeting_quotas = GreetingQuotas(self.db_path.with_name("greeting-quotas.sqlite3"))
         self.greeting_quotas.recover_unsent_reservations()
+        self.operation_counts = OperationCounts(
+            self.db_path.with_name("operation-counts.sqlite3"),
+            getattr(self.platform_client, "operation_person_stamp", lambda: ("", 0)),
+            getattr(self.boss, "read_operation_session", lambda: None),
+        )
         self.reply_db_path = Path(reply_db_path) if reply_db_path is not None else state_paths.reply_db_path()
         self.reply_prefs_root = Path(reply_prefs_root) if reply_prefs_root is not None else None
         self._llm_factory = llm_factory
@@ -151,6 +159,8 @@ class SidecarServer:
         self._log_seq = 0
         self._connections: set[protocol.RpcConnection] = set()
         self._desktop_connections: set[protocol.RpcConnection] = set()
+        if isinstance(self.boss, BossElectronAdapter):
+            self.boss.on_operation_session_change = self._clear_performance_snapshot
         self._active_run_id: str | None = None
         self._active_job_id: str | None = None
         self._active_job_title: str | None = None
@@ -174,12 +184,16 @@ class SidecarServer:
         self._published_jobs: list[dict[str, Any]] = []
         self._published_jobs_meta: dict[str, Any] = {}
         self._published_jobs_date: str | None = None
-        self._perf_sync_state_path: Path = (
-            Path(db_path).resolve().parent / "performance_sync_state.json"
-            if db_path is not None
-            else state_paths.performance_sync_state_path()
+        self._performance_request_seq = 0
+        self._performance_sync_origin = None
+        self._last_performance = None
+        self._performance_sync_state: dict[str, Any] = {}
+        self.current_performance = CurrentPerformancePublisher(
+            self.platform_client, self.operation_counts.observe, self._clear_performance_snapshot,
         )
-        self._performance_sync_state: dict[str, Any] = self._load_performance_sync_state()
+        self._presence_stop = threading.Event()
+        self._presence_wake = threading.Event()
+        self._presence_thread: threading.Thread | None = None
         self._secondary_switch_verified: bool = False
         self._secondary_switch_verified_sig: str = ""
         self._secondary_switch_verified_at: float | None = None
@@ -234,6 +248,7 @@ class SidecarServer:
             )
 
         self.auto_reply_controller = electron_auto_reply.ElectronAutoReplyController(
+            operation_counts=self.operation_counts,
             boss_adapter=self.boss,
             anomaly_monitor=self.anomaly_monitor,
             platform_client=self.platform_client,
@@ -286,6 +301,7 @@ class SidecarServer:
             "run.stop": self._rpc_run_stop,
             "run.switch_display": self._rpc_run_switch_display,
             "records.account": self._rpc_records_account,
+            "statistics.operations": lambda _params: self.operation_counts.current(),
             "run.greeting_records": self._rpc_run_greeting_records,
             "reply.status": self._rpc_reply_status,
             "reply.start": self._rpc_reply_start,
@@ -327,6 +343,22 @@ class SidecarServer:
     def start_anomaly_monitor(self) -> None:
         self.anomaly_monitor.start()
         self.start_retry_flush_worker()
+        with self._lock:
+            if self._presence_thread is None or not self._presence_thread.is_alive():
+                self._presence_stop.clear()
+                self._presence_thread = threading.Thread(target=self._maintain_presence, daemon=True,
+                                                         name="performance-presence")
+                self._presence_thread.start()
+
+    def _maintain_presence(self):
+        while not self._presence_stop.is_set():
+            try:
+                self.current_performance.maintain()
+            except Exception:
+                self.log("warning", "platform", "performance_presence_unavailable")
+            self._presence_wake.wait(2)
+            self._presence_wake.clear()
+        self.current_performance.disconnect()
 
     def _prune_resume_cache_once_today(self) -> None:
         day = datetime.now().date().isoformat()
@@ -353,6 +385,8 @@ class SidecarServer:
             self._retry_flush_thread.start()
 
     def stop_retry_flush_worker(self, timeout_seconds: float = 1.0) -> None:
+        self._presence_stop.set()
+        self._presence_wake.set()
         self._retry_flush_stop.set()
         with self._lock:
             thread = self._retry_flush_thread
@@ -771,6 +805,10 @@ class SidecarServer:
     def emit_health_alert(self, alert: dict[str, Any]) -> None:
         payload = dict(alert or {})
         code = str(payload.get("code") or "")
+        if code == anomaly_mod.AnomalyCode.LOGIN_EXPIRED.value:
+            invalidate = getattr(self.boss, "invalidate_operation_session", None)
+            if invalidate:
+                invalidate()
         if code == anomaly_mod.AnomalyCode.WINDOW_LOST.value and not self.is_hosting_active():
             # Never pop desktop Toast or beep for WINDOW_LOST while hosting is idle/stopped.
             payload["send_toast"] = False
@@ -1146,25 +1184,6 @@ class SidecarServer:
                 self._secondary_switch_last_error = str(res.get("message") or res.get("code") or "verification_failed")
         return res
 
-    def _load_performance_sync_state(self) -> dict[str, Any]:
-        try:
-            if self._perf_sync_state_path.is_file():
-                raw = json.loads(self._perf_sync_state_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    return raw
-        except Exception:
-            pass
-        return {}
-
-    def _save_performance_sync_state(self, state: dict[str, Any]) -> None:
-        try:
-            self._perf_sync_state_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self._perf_sync_state_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self._perf_sync_state_path)
-        except Exception:
-            pass
-
     @staticmethod
     def _published_job_titles(job: dict[str, Any]) -> set[str]:
         return {job["title"], *(job.get("title_aliases") or ())}
@@ -1268,6 +1287,12 @@ class SidecarServer:
             enriched.append(item)
         return enriched
 
+    def _begin_performance_request(self):
+        with self._lock:
+            self._performance_request_seq += 1
+            sequence = self._performance_request_seq
+        return sequence, self.operation_counts.observe()
+
     def _sync_yesterday_performance(
         self,
         *,
@@ -1275,14 +1300,39 @@ class SidecarServer:
         stat_date: str | None = None,
         collect_per_job: bool = True,
         allow_navigation: bool = True,
+        request=None,
     ) -> dict[str, Any]:
+        sequence, origin = request if request is not None else self._begin_performance_request()
+
+        def current():
+            return (origin is not None and sequence == self._performance_request_seq
+                    and origin == self.operation_counts.observe())
+
         with self._performance_sync_lock:
+            if not current():
+                return self._performance_unavailable()
             return self._collect_and_sync_performance(
                 force=force, stat_date=stat_date, collect_per_job=collect_per_job, allow_navigation=allow_navigation,
+                origin=origin, current=current,
             )
+
+    def _clear_performance_snapshot(self):
+        with self._lock:
+            self._performance_sync_state = {}
+            self._performance_sync_origin = None
+            self._last_performance = None
+        self._presence_wake.set()
+        self.emit_event("event.operation_session", {})
+
+    @staticmethod
+    def _performance_unavailable():
+        return {"ok": False, "synced": False, "uploaded": False, "stat_date": yesterday_china_iso(),
+                "code": "performance_session_unavailable", "message": "当前会话昨日业绩未采集",
+                "all_jobs_metrics": dict.fromkeys(platform_mod._PERFORMANCE_COUNTS)}
 
     def _collect_and_sync_performance(
         self, *, force: bool, stat_date: str | None, collect_per_job: bool, allow_navigation: bool,
+        origin, current,
     ) -> dict[str, Any]:
         requested_date = str(stat_date or "").strip()
         today_iso = platform_mod._china_today_iso()
@@ -1298,12 +1348,15 @@ class SidecarServer:
                 "code": "performance_invalid_stat_date", "message": "回查日期必须为昨天或更早的日期",
             }
         with self._lock:
-            cached = dict(self._performance_sync_state or {})
+            last = self._last_performance
+            cached = dict(last[1]) if last and last[0] == origin else {}
         if (
             not force
             and cached.get("stat_date") == target_date
             and cached.get("synced_on_date") == today_iso
             and bool(cached.get("uploaded"))
+            and (target_date != yesterday or cached.get("dashboard_uploaded"))
+            and current()
         ):
             return {
                 **cached,
@@ -1326,6 +1379,7 @@ class SidecarServer:
             }
 
         collected: dict[str, Any] = {}
+        intent = self.current_performance.start_snapshot(origin) if target_date == yesterday else None
         captured_date: str | None = None
         day_changed = False
         verified = False
@@ -1337,6 +1391,8 @@ class SidecarServer:
                 yesterday = (datetime.fromisoformat(today_iso).date() - timedelta(days=1)).isoformat()
                 target_date = requested_date or yesterday
             with self._boss_ui_lock:
+                if not current():
+                    return self._performance_unavailable()
                 collected = dict(
                     collect_fn(
                         stat_date=target_date,
@@ -1344,6 +1400,8 @@ class SidecarServer:
                         allow_navigation=allow_navigation,
                     )
                 )
+            if not current():
+                return self._performance_unavailable()
             captured_date = collected.get("captured_stat_date")
             day_changed = platform_mod._china_today_iso() != today_iso
             verified = (
@@ -1401,6 +1459,7 @@ class SidecarServer:
                     records=records,
                     captured_stat_date=captured_date,
                     boss_account_id=collected.get("boss_account_id"),
+                    expected_person=origin.person,
                     enqueue_on_failure=True,
                 )
                 uploaded = bool(ingest_res.get("ok"))
@@ -1413,6 +1472,19 @@ class SidecarServer:
                 upload_error = str(exc)
                 self.log("warning", "platform", f"performance_daily_ingest_failed err={type(exc).__name__}: {exc}")
 
+        if not current():
+            return self._performance_unavailable()
+        totals = [row for row in records if row.get("scope_type") == "all_jobs"]
+        observed = totals[0] if len(totals) == 1 and verified and collected_ok else {}
+        coverage = observed.get("metric_status") or {}
+        metrics = {}
+        for key in platform_mod._PERFORMANCE_COUNTS:
+            value = observed.get(key)
+            valid = (type(value) is int and value >= 0 and coverage.get(key, "observed") == "observed"
+                     and observed.get("collection_status") != "failed")
+            metrics[key] = value if valid else None
+        is_yesterday = target_date == yesterday
+        dashboard_uploaded = is_yesterday and self.current_performance.publish(intent, target_date, metrics)
         state_record: dict[str, Any] = {
             "ok": collected_ok and bool(uploaded or not self.platform_client.is_authenticated
                                         or self.platform_client.offline_mode),
@@ -1432,7 +1504,9 @@ class SidecarServer:
             "boss_account_label": account_label,
             "records_count": sum(item.get("collection_status") != "failed" for item in records),
             "per_job_count": int(collected.get("per_job_count") or 0),
-            "all_jobs_metrics": dict(collected.get("all_jobs_metrics") or {}) if collected_ok else {},
+            "all_jobs_metrics": metrics,
+            "dashboard_uploaded": dashboard_uploaded,
+            "owner": origin.person[0],
             "skipped_jobs": list(collected.get("skipped_jobs") or []),
             "upload_error": upload_error,
             "message": (
@@ -1451,20 +1525,16 @@ class SidecarServer:
         }
         if not collected_ok:
             state_record["message"] = f"昨日业绩({target_date})采集未完成"
-        uploaded = uploaded and complete
-        with self._lock:
-            previous = self._performance_sync_state
-            if uploaded and previous.get("uploaded") and previous.get("stat_date") == target_date and (
-                previous.get("boss_account_label") == account_label
-            ):
-                state_record["all_jobs_metrics"] = dict(previous.get("all_jobs_metrics") or {})
-            if uploaded or not (
-                previous.get("uploaded") and previous.get("stat_date") == target_date
-                and previous.get("boss_account_label") == account_label
-            ):
-                self._performance_sync_state = dict(state_record)
-        if uploaded:
-            self._save_performance_sync_state(state_record)
+        if not current():
+            return self._performance_unavailable()
+        with self.current_performance.lock:
+            if intent is not None and not self.current_performance.accepts(intent):
+                return self._performance_unavailable()
+            with self._lock:
+                self._last_performance = origin, dict(state_record)
+                if is_yesterday:
+                    self._performance_sync_origin = origin
+                    self._performance_sync_state = dict(state_record)
         self.log(
             "info" if uploaded else "warn",
             "boss_electron",
@@ -1473,35 +1543,18 @@ class SidecarServer:
         return state_record
 
     def _rpc_boss_performance_sync_status(self, _params: dict[str, Any]) -> dict[str, Any]:
-        target_date = yesterday_china_iso()
-        today_iso = platform_mod._china_today_iso()
+        origin = self.operation_counts.observe()
         with self._lock:
-            cached = dict(self._performance_sync_state or {})
-        synced_today = bool(
-            cached.get("stat_date") == target_date
-            and cached.get("synced_on_date") == today_iso
-            and cached.get("uploaded")
-        )
-        if synced_today:
-            return {
-                **cached,
-                "ok": True,
-                "synced": True,
-                "skipped_cached": True,
-                "message": f"昨日业绩({target_date})已同步",
-            }
-        return {
-            "ok": True,
-            "synced": False,
-            "uploaded": False,
-            "skipped_cached": False,
-            "stat_date": target_date,
-            "synced_at": str(cached.get("synced_at") or ""),
-            "all_jobs_metrics": cached.get("all_jobs_metrics") if cached.get("stat_date") == target_date else {},
-            "records_count": int(cached.get("records_count") or 0) if cached.get("stat_date") == target_date else 0,
-            "per_job_count": int(cached.get("per_job_count") or 0) if cached.get("stat_date") == target_date else 0,
-            "message": f"昨日业绩({target_date})待同步",
-        }
+            cached = dict(self._performance_sync_state) if self._performance_sync_origin == origin else {}
+        if (origin is not None and cached.get("stat_date") == yesterday_china_iso()
+                and self.operation_counts.observe() == origin):
+            result = {key: cached[key] for key in ("ok", "owner", "stat_date", "all_jobs_metrics",
+                                                    "dashboard_uploaded", "synced_at")}
+            result["synced"] = result["dashboard_uploaded"]
+            result["message"] = ("当前会话昨日业绩已同步至人员看板" if result["synced"]
+                                 else "人员看板尚未同步")
+            return result
+        return self._performance_unavailable()
 
     def _rpc_boss_sync_yesterday_performance(self, params: dict[str, Any]) -> dict[str, Any]:
         return self._sync_yesterday_performance(
@@ -1512,6 +1565,7 @@ class SidecarServer:
         )
 
     def _rpc_boss_fetch_published_jobs(self, params: dict[str, Any]) -> dict[str, Any]:
+        perf_request = self._begin_performance_request() if params.get("sync_performance") else None
         allow_nav = bool(params.get("allow_navigation", True))
         include_closed = bool(params.get("include_closed", False))
         fetch_fn = getattr(self.boss, "fetch_published_jobs", None)
@@ -1564,8 +1618,9 @@ class SidecarServer:
             )
             if batch_res is not None:
                 result["mappings_metrics_synced"] = int(batch_res.get("count") or 0)
-        if bool(params.get("sync_performance", False)) and result.get("ok"):
+        if perf_request is not None and result.get("ok"):
             result["performance_sync"] = self._sync_yesterday_performance(
+                request=perf_request,
                 force=bool(params.get("force_performance", False)),
                 allow_navigation=allow_nav,
             )
@@ -1883,6 +1938,7 @@ class SidecarServer:
         return items
 
     def _rpc_system_self_check(self, params: dict[str, Any]) -> dict[str, Any]:
+        perf_request = self._begin_performance_request() if params.get("sync_performance", True) else None
         include_screenshot = bool(params.get("include_screenshot", True))
         fetch_jobs_flag = bool(params.get("fetch_jobs", True))
         verify_switch_flag = bool(params.get("verify_display_switch", True))
@@ -1916,13 +1972,13 @@ class SidecarServer:
                 report["published_jobs_meta"] = dict(self._published_jobs_meta)
 
         # 1b) Auto-collect & ingest yesterday's performance once per day (idempotent)
-        sync_perf_flag = bool(params.get("sync_performance", True))
         if (
-            sync_perf_flag
+            perf_request is not None
             and str(report.get("state") or "") == "workbench_ready"
             and callable(getattr(self.boss, "collect_daily_performance", None))
         ):
             report["performance_sync"] = self._sync_yesterday_performance(
+                request=perf_request,
                 force=bool(params.get("force_performance", False)),
                 allow_navigation=bool(params.get("allow_job_navigation", True)),
             )
@@ -3767,6 +3823,7 @@ class SidecarServer:
                     quota_jobs=quota_jobs,
                     load_quota_profile=self._load_quota_profile,
                     platform_record_owner=name_owner,
+                    operation_counts=self.operation_counts,
                     greeting_record_owner=greeting_record_owner,
                     on_candidate_display_name=(
                         lambda candidate, name, account, geek_id: self._observe_greeting_name(
@@ -4835,7 +4892,11 @@ class SidecarServer:
 
     def _rpc_platform_status(self, params: dict[str, Any]) -> dict[str, Any]:
         if "set_offline_mode" in params:
-            self.platform_client.set_offline_mode(bool(params["set_offline_mode"]))
+            offline = bool(params["set_offline_mode"])
+            with self.current_performance.lock:
+                if offline:
+                    self.current_performance.disconnect()
+                self.platform_client.set_offline_mode(offline)
         raw_base = str(params.get("base_url") or "").strip()
         if raw_base:
             rebind = bool(params.get("rebind", False))
@@ -4844,8 +4905,9 @@ class SidecarServer:
             elif rebind:
                 normalized = platform_mod.normalize_base_url(raw_base)
                 if normalized != self.platform_client.base_url:
-                    self.platform_client.logout(revoke_remote=False)
-                    self.platform_client.set_base_url(normalized)
+                    with self.current_performance.changing_person():
+                        self.platform_client.logout(revoke_remote=False)
+                        self.platform_client.set_base_url(normalized)
         refresh_error = ""
         if bool(params.get("refresh", False)) and self.platform_client.is_authenticated and not self.platform_client.offline_mode:
             try:
@@ -4870,14 +4932,15 @@ class SidecarServer:
             bool(params["auto_launch_boss"]) if "auto_launch_boss" in params else None
         )
         use_saved_password = bool(params.get("use_saved_password", False))
-        result = self.platform_client.login(
-            username,
-            password,
-            base_url=base_url,
-            remember_password=remember_password,
-            auto_launch_boss=auto_launch_boss,
-            use_saved_password=use_saved_password,
-        )
+        with self.current_performance.changing_person():
+            result = self.platform_client.login(
+                username,
+                password,
+                base_url=base_url,
+                remember_password=remember_password,
+                auto_launch_boss=auto_launch_boss,
+                use_saved_password=use_saved_password,
+            )
         user_info = result.get("user") or {}
         self.log(
             "info",
@@ -4934,17 +4997,18 @@ class SidecarServer:
             "auto_launch_boss",
         }
         extra = {k: v for k, v in params.items() if k not in reserved and v is not None}
-        result = self.platform_client.register(
-            username,
-            password,
-            display_name,
-            employee_name=employee_name,
-            full_name=full_name,
-            base_url=base_url,
-            remember_password=remember_password,
-            auto_launch_boss=auto_launch_boss,
-            **extra,
-        )
+        with self.current_performance.changing_person():
+            result = self.platform_client.register(
+                username,
+                password,
+                display_name,
+                employee_name=employee_name,
+                full_name=full_name,
+                base_url=base_url,
+                remember_password=remember_password,
+                auto_launch_boss=auto_launch_boss,
+                **extra,
+            )
         user_info = result.get("user") or {}
         self.log(
             "info",
@@ -4965,10 +5029,10 @@ class SidecarServer:
     def _rpc_platform_logout(self, params: dict[str, Any]) -> dict[str, Any]:
         revoke_remote = bool(params.get("revoke_remote", True))
         clear_saved = bool(params.get("clear_saved_password", False))
-        result = self.platform_client.logout(
-            revoke_remote=revoke_remote,
-            clear_saved_password=clear_saved,
-        )
+        with self.current_performance.changing_person():
+            result = self.platform_client.logout(
+                revoke_remote=revoke_remote, clear_saved_password=clear_saved,
+            )
         self.log("info", "platform", "platform_logout completed")
         return result
 

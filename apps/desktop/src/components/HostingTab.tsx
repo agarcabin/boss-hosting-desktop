@@ -28,6 +28,8 @@ import type {
   DailyMappingResult,
   JobSummary,
   PerformanceSyncStatus,
+  OperationCounts,
+  PerformanceMetrics8,
   PlatformStatusResult,
   RunStatusResult,
   SelectorCatalogResult,
@@ -40,6 +42,12 @@ import { GreetingQuotaField } from './GreetingQuotaField';
 import { BossJobMappingPanel } from './BossJobMappingPanel';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 
+const yesterdayMetrics: [keyof PerformanceMetrics8, string][] = [
+  ['viewed_by_me', '我看过'], ['viewed_me', '看过我'], ['greeted_by_me', '我打招呼'],
+  ['candidate_new_greetings', '牛人新招呼'], ['chatted_by_me', '我沟通'], ['resumes_received', '收获简历'],
+  ['exchanged_contact', '交换联系方式'], ['interview_accepted', '接受面试'],
+];
+
 interface HostingTabProps {
   recordsAccount: string;
   bossWindow: BossWindowEvent;
@@ -50,7 +58,6 @@ interface HostingTabProps {
   selectorCatalog: SelectorCatalogResult | null;
   publishedJobs: BossPublishedJob[];
   publishedJobsMeta: Omit<BossPublishedJobsResult, 'jobs'> | null;
-  performanceSync: PerformanceSyncStatus | null;
   hudVisible?: boolean;
   takeoverCount?: number;
   onToggleHudBar?: (visible: boolean) => Promise<void>;
@@ -59,7 +66,6 @@ interface HostingTabProps {
     jobs: BossPublishedJob[],
     meta: Omit<BossPublishedJobsResult, 'jobs'> | null,
   ) => void;
-  onPerformanceSyncChange: (next: PerformanceSyncStatus | null) => void;
   onSelectJobId: (id: string) => void;
   onRunStatusChange: (next: RunStatusResult) => void;
   onRefreshSelectorCatalog: () => Promise<void>;
@@ -80,13 +86,11 @@ export function HostingTab({
   selectorCatalog,
   publishedJobs,
   publishedJobsMeta,
-  performanceSync,
   hudVisible = false,
   takeoverCount = 0,
   onToggleHudBar,
   onOpenGreetingRecords,
   onPublishedJobsChange,
-  onPerformanceSyncChange,
   onSelectJobId,
   onRunStatusChange,
   onRefreshSelectorCatalog,
@@ -125,6 +129,39 @@ export function HostingTab({
     }
     return () => { current = false; };
   }, [outcomeScope, outcomeIds, recentOutcomes, recordsAccount, runStatus.run_id]);
+
+  const owner = platformStatus.authenticated && !platformStatus.offline_mode
+    ? platformStatus.operation_stats_owner : undefined;
+  const [counts, setCounts] = useState<OperationCounts | null>(null);
+  const [snapshot, setSnapshot] = useState<PerformanceSyncStatus | null>(null);
+  const performanceSync = owner && snapshot?.owner === owner ? snapshot : null;
+  const personalCounts = owner && counts?.owner === owner ? counts : null;
+  useEffect(() => {
+    let current = true;
+    let revision = 0;
+    let unsubscribe: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    setCounts(null);
+    setSnapshot(null);
+    async function read() {
+      const started = revision;
+      const [operations, performance] = await Promise.all([
+        ipc.operationCounts().catch(() => null), ipc.bossPerformanceSyncStatus().catch(() => null),
+      ]);
+      if (!current) return;
+      setCounts(operations);
+      if (started === revision) setSnapshot(performance);
+      timer = setTimeout(() => { void read(); }, 1000);
+    }
+    if (owner) {
+      void ipc.onOperationSessionChange(() => {
+        revision += 1;
+        if (current) setSnapshot(null);
+      }).then((stop) => { if (current) unsubscribe = stop; else stop(); }).catch(() => {});
+      void read();
+    }
+    return () => { current = false; clearTimeout(timer); unsubscribe?.(); };
+  }, [owner]);
 
   const isRunning = runStatus.phase === 'running';
   const isPaused = runStatus.phase === 'paused';
@@ -233,11 +270,8 @@ export function HostingTab({
       });
       const { jobs: list, ...meta } = res;
       onPublishedJobsChange(list || [], meta);
-      if (res.performance_sync) {
-        onPerformanceSyncChange(res.performance_sync);
-      }
       if (res.ok && res.total_count > 0) {
-        const perfHint = res.performance_sync?.synced ? '（含昨日业绩已同步）' : '';
+        const perfHint = res.performance_sync?.dashboard_uploaded ? '（昨日业绩已同步至人员看板）' : '';
         onNotify(`已拉取 ${res.total_count} 个 BOSS 已发布岗位${perfHint}`, 'info');
       } else {
         onNotify(res.message || '暂未读取到已发布岗位', res.ok ? 'warn' : 'error');
@@ -257,11 +291,10 @@ export function HostingTab({
         collect_per_job: true,
         allow_navigation: true,
       });
-      onPerformanceSyncChange(res);
-      onNotify(
-        res.message || (res.synced ? '昨日业绩已同步至云端' : '昨日业绩暂未采集完成'),
-        res.synced ? 'info' : res.ok ? 'warn' : 'error',
-      );
+      const observed = Object.values(res.all_jobs_metrics ?? {}).some((value) => value != null);
+      onNotify(res.dashboard_uploaded ? '昨日业绩已同步至人员看板' : observed
+        ? '本机已采集昨日业绩，人员看板尚未同步' : '当前会话昨日业绩未采集',
+      res.dashboard_uploaded ? 'info' : 'warn');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -286,9 +319,6 @@ export function HostingTab({
           result.published_jobs,
           result.published_jobs_meta ?? null,
         );
-      }
-      if (result.performance_sync) {
-        onPerformanceSyncChange(result.performance_sync);
       }
       const hasFail = result.items.some((item) => item.status === 'fail');
       if (result.update_check?.ready_to_restart) {
@@ -1071,6 +1101,22 @@ export function HostingTab({
               </div>
             </div>
           )}
+        </section>
+      )}
+
+      {owner && (
+        <section className="card" aria-label="拉呱人员统计">
+          <div className="card-header-mini">{platformStatus.user?.display_name || '当前人员'} · 本机累计操作</div>
+          <p>已招呼 {personalCounts?.greeted ?? '—'} 次 · 已回复 {personalCounts?.replied ?? '—'} 次</p>
+          <div className="card-header-mini">当前 BOSS 会话 · 昨日业绩</div>
+          <div className="stats-grid stats-grid--rich">
+            {yesterdayMetrics.map(([key, label]) => (
+              <div className="stat-tile" key={key}>
+                <span className="stat-val">{performanceSync?.all_jobs_metrics?.[key] ?? '未采集'}</span>
+                <span className="stat-lbl">{label}</span>
+              </div>
+            ))}
+          </div>
         </section>
       )}
 

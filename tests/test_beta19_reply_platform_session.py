@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import anomaly_monitor as am
 from adapters import boss_electron as be
 from electron_auto_reply import ElectronAutoReplyController
+from operation_counts import OperationCounts
 from platform_client import PlatformClient
 from secrets_dpapi import InMemoryMockCipher
 from test_beta11_auto_reply_identity import Node, _IdentityReplyBoss, _make_test_provider, _row_item
@@ -64,6 +65,7 @@ class ReplyPlatformSessionTests(unittest.TestCase):
                 boss_adapter=boss, anomaly_monitor=am.AnomalyMonitor(boss_adapter=boss),
                 platform_client=client, config_provider=_make_test_provider(path),
                 reply_db_path=path / "reply.db", reply_prefs_root=path,
+                operation_counts=OperationCounts(path / "operations.db", client.operation_person_stamp, lambda: 1),
             )
             clock = _FakeClock()
             adapter = be.BossElectronAdapter(
@@ -162,8 +164,10 @@ class ReplyPlatformSessionTests(unittest.TestCase):
             self.assertEqual((writes, submits), (expected_writes, expected_submits), result["action"])
             if timing == "unchanged":
                 self.assertEqual(result["action"], "replied")
+                self.assertEqual(ctrl.operation_counts.current()["replied"], 1)
                 commit.assert_called_once()
             else:
+                self.assertFalse((path / "operations.db").exists())
                 self.assertTrue(switched)
                 self.assertEqual(result["action"], "cancelled")
                 self.assertEqual(result["reason"], "cancelled:platform_session_changed")

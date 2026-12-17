@@ -1105,6 +1105,7 @@ class PlatformClient:
                 "base_url_masked": secrets_dpapi.mask_url(effective_base) if effective_base else "",
                 "token_masked": secrets_dpapi.mask_secret(self._access_token) if self._access_token else "",
                 "user": dict(self._user) if self._user else None,
+                "operation_stats_owner": self.operation_person_stamp()[0],
                 "ai_profile": dict(self._ai_profile) if self._ai_profile else None,
                 "cloud_ai_ready": self.can_use_cloud_ai(),
                 "rag_profile": self.effective_rag_profile(),
@@ -1197,10 +1198,13 @@ class PlatformClient:
         chat_archive_scope: str | None = None,
         telemetry_owner: str | None = None,
         candidate_owner: str | None = None,
+        operation_person: tuple[str, int] | None = None,
     ) -> dict[str, Any]:
         headers: dict[str, str] = {"Accept": "application/json"}
         with self._lock:
             self._check_candidate_owner(candidate_owner)
+            if operation_person is not None and operation_person != self.operation_person_stamp():
+                raise PlatformClientError("operation_person_changed", code="operation_person_changed")
             if telemetry_owner is not None and (
                 self._offline_mode or telemetry_owner != self._performance_owner()
             ):
@@ -2879,6 +2883,20 @@ class PlatformClient:
         with self._lock:
             return self.candidate_name_scope(), self._reply_session_revision
 
+    def operation_person_stamp(self) -> tuple[str, int]:
+        with self._lock:
+            user = self._user or {}
+            owner = ""
+            if self._access_token and not self._offline_mode and user.get("is_active", True) and (
+                user.get("role") != "guest" and user.get("id")
+            ):
+                owner = archive_id("desktop-operation-person", self._base_url, str(user["id"]))
+            return owner, self._reply_session_revision
+
+    def current_performance_request(self, person, method, path, body=None):
+        return self._request_json(method, "/performance/current-session/" + path, body=body,
+                                  operation_person=person, timeout_seconds=3)
+
     def candidate_name_scope(self) -> str:
         with self._lock:
             user = self._user or {}
@@ -3048,6 +3066,7 @@ class PlatformClient:
         captured_stat_date: str | None = None,
         boss_account_id: str | None = None,
         enqueue_on_failure: bool = True,
+        expected_person: tuple[str, int] | None = None,
     ) -> dict[str, Any]:
         """Idempotently ingest yesterday's BOSS performance KPIs to ``POST /api/v1/performance/daily/ingest``."""
         clean_date = str(stat_date or "").strip()
@@ -3107,7 +3126,10 @@ class PlatformClient:
             if isinstance(boss_account_id, str) and boss_account_id.strip():
                 body["boss_account_id"] = boss_account_id.strip()
         with self._performance_ingest_lock:
-            owner = self._performance_owner()
+            with self._lock:
+                if expected_person is not None and expected_person != self.operation_person_stamp():
+                    return {"ok": False, "queued": False, "code": "performance_owner_changed"}
+                owner = self._performance_owner()
             if not owner:
                 return {"ok": False, "queued": False, "code": "performance_owner_unverified"}
             with self._lock:
@@ -3122,7 +3144,7 @@ class PlatformClient:
             if pending:
                 return {"ok": False, "queued": True, "code": "performance_retry_pending"}
             try:
-                result = self._post_performance(owner, body)
+                result = self._post_performance(owner, body, expected_person=expected_person)
                 if result.get("ok") and not result.get("skipped_duplicate"):
                     with self._lock:
                         self._persist_retry_queue()
@@ -3188,7 +3210,7 @@ class PlatformClient:
         return ("post" in route and {"boss_account_id", "captured_stat_date"} <= request.keys()
                 and {"boss_job_id", "collection_status", "metric_status"} <= record.keys())
 
-    def _post_performance(self, owner: str, body: dict[str, Any]) -> dict[str, Any]:
+    def _post_performance(self, owner: str, body: dict[str, Any], *, expected_person=None) -> dict[str, Any]:
         if owner != self._performance_owner():
             return {"ok": False, "queued": False, "code": "performance_owner_changed"}
         records = body.get("records")
@@ -3198,7 +3220,8 @@ class PlatformClient:
         if extended and self._supports_performance_collection_status():
             if owner != self._performance_owner():
                 return {"ok": False, "queued": False, "code": "performance_owner_changed"}
-            response = self._request_json("POST", "/performance/daily/ingest", body=body, auth_required=True)
+            response = self._request_json("POST", "/performance/daily/ingest", body=body, telemetry_owner=owner,
+                                          operation_person=expected_person)
             results = response.get("results")
             if (response.get("ok") is False or not isinstance(results, list) or len(results) != len(records)
                     or any(not isinstance(item, dict) or item.get("result") not in ("written", "already_exists")
@@ -3233,7 +3256,8 @@ class PlatformClient:
             return {"ok": True, "queued": False, "ingested": 0, "skipped_duplicate": True,
                     "legacy_skipped_records": legacy_skipped}
         response = self._request_json(
-            "POST", "/performance/daily/ingest", body={**body, "records": list(unsent.values())}, auth_required=True,
+            "POST", "/performance/daily/ingest", body={**body, "records": list(unsent.values())},
+            telemetry_owner=owner, operation_person=expected_person,
         )
         if response.get("ok") is False:
             return {**response, "queued": False}

@@ -849,8 +849,15 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
 
         clock.sleep = sleep_and_rebuild
 
+        account_control = _Node(be.CT_TEXT, cls="ui-dropmenu-label")
+        account_control.GetRuntimeId = lambda: (77, 101)
+        account_root = _Node(be.CT_DOCUMENT, children=[account_control])
+        account_doc = be.DocumentInfo((77, 100), "file:///fixture/#/main/webview", 0x6100, element=account_root)
+        account_walker = _TreeWalker(account_root)
+
         def _enter_data_page() -> None:
             backend.docs_by_hwnd[0x6100] = [
+                account_doc,
                 be.DocumentInfo(
                     runtime_id=(77, 1),
                     url="https://www.zhipin.com/web/client/data-recruit",
@@ -883,13 +890,16 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
         # Combine both trees in walker index
         class _MultiWalker:
             def GetFirstChildElement(self, el):
-                return walker.GetFirstChildElement(el) or walker_shell.GetFirstChildElement(el)
+                return (walker.GetFirstChildElement(el) or walker_shell.GetFirstChildElement(el)
+                        or account_walker.GetFirstChildElement(el))
 
             def GetNextSiblingElement(self, el):
-                return walker.GetNextSiblingElement(el) or walker_shell.GetNextSiblingElement(el)
+                return (walker.GetNextSiblingElement(el) or walker_shell.GetNextSiblingElement(el)
+                        or account_walker.GetNextSiblingElement(el))
 
         backend.walker = _MultiWalker()
         backend.docs_by_hwnd[0x6100] = [
+            account_doc,
             be.DocumentInfo(
                 runtime_id=(77, 0),
                 url="https://www.zhipin.com/web/client/recommend",
@@ -1110,6 +1120,9 @@ class PerformanceCollectionRetryTests(unittest.TestCase):
             client.ingest_daily_performance = fake_ingest
 
             class _Boss:
+                def read_operation_session(self):
+                    return 1
+
                 def __init__(self) -> None:
                     self.calls: list[dict] = []
 

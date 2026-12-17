@@ -270,7 +270,11 @@ class AutoReplyIdentityTests(unittest.TestCase):
             ])
             logs: list[str] = []
             controller, platform = self._controller(boss, tmp, logs)
+            from operation_counts import OperationCounts
+            counts = OperationCounts(Path(tmp) / "operations.db", lambda: ("sample-person", 1), lambda: 1)
+            controller.operation_counts = counts
             result = controller.process_unread_round(trigger="test_poll")
+            self.assertEqual(counts.current()["replied"], 2)
             self.assertEqual(result["replied_count"], 2, result)
             self.assertEqual(len(boss.sent_batches), 2)
             self.assertEqual(len(platform.kb_queries), 2)

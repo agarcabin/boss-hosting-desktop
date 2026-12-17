@@ -39,6 +39,7 @@ from adapters import boss_electron as be  # noqa: E402
 import anomaly_monitor as anomaly_mod  # noqa: E402
 from chat_archive import can_archive_chat_dialog, chat_archive_keys, chat_candidate_uid  # noqa: E402
 from candidate_names import full_name
+from operation_counts import OperationCounts, OperationSession
 import config_provider as cfg_mod  # noqa: E402
 import focus_guard  # noqa: E402
 import llm_client  # noqa: E402
@@ -239,6 +240,7 @@ class ElectronAutoReplyController:
         sleep_fn: Callable[[float], None] = time.sleep,
         monotonic_fn: Callable[[], float] = time.monotonic,
         clock_fn: Callable[[], datetime] | None = None,
+        operation_counts: OperationCounts | None = None,
     ) -> None:
         self.app_version = updater.load_installed_version_info()["version"]
         self.boss = boss_adapter
@@ -246,6 +248,7 @@ class ElectronAutoReplyController:
         self.boss_job_title_is_ambiguous: Callable[[str], bool] = lambda _title: False
         self.boss_job_recruiting_status: Callable[[str], bool | None] = lambda _title: None
         self.platform_client = platform_client
+        self.operation_counts = operation_counts
         self._latest_run_id: str | None = None
         self.provider = config_provider
         self.reply_db_path = Path(reply_db_path) if reply_db_path is not None else state_paths.reply_db_path()
@@ -854,6 +857,7 @@ class ElectronAutoReplyController:
         run_id: str | None = None,
         target_row: dict[str, Any] | None = None,
         platform_session: tuple[str, int] | None = None,
+        operation_session: OperationSession | None = None,
     ) -> dict[str, Any]:
         if platform_session is None:
             platform_session = self._platform_reply_session()
@@ -1174,6 +1178,7 @@ class ElectronAutoReplyController:
                     )
 
             archive_args = {"on_archive_receipt": archive_receipt} if archive_scope else {}
+            operation_id = uuid.uuid4().hex
             send_res = self.boss.send_chat_reply_segments(
                 segments,
                 expected_candidate_name=candidate_name,
@@ -1275,6 +1280,8 @@ class ElectronAutoReplyController:
                 }
 
             # Commit cloud side effects (chats/ingest(sent) & unanswered-questions) ONLY after verified send receipt!
+            if self.operation_counts and session_is_current():
+                self.operation_counts.confirm(operation_session, "replied", operation_id)
             if session_is_current() and hasattr(cloud_cli, "commit_deferred_side_effects"):
                 with contextlib.suppress(Exception):
                     effects = gen_result.get("deferred_platform_effects")
@@ -1388,6 +1395,7 @@ class ElectronAutoReplyController:
 
             navigated_chat = bool(nav_res.get("navigated")) or nav_res.get("previous_module") != "chat"
             known_titles = self._known_boss_job_titles()
+            operation_session = self.operation_counts.observe() if self.operation_counts else None
             name_account = self._read_name_account()
             conversations = self.boss.scan_chat_conversations(
                 recover_unread_tab=(badge_count > 0), known_job_titles=known_titles,
@@ -1715,6 +1723,7 @@ class ElectronAutoReplyController:
                     run_id=run_id,
                     target_row=item,
                     platform_session=platform_session,
+                    operation_session=operation_session,
                 )
                 outcomes.append(res)
                 if res.get("ok") and res.get("action") == "replied":
@@ -1801,6 +1810,7 @@ class ElectronAutoReplyController:
             platform_session = self._platform_reply_session()
             archive_scope = "" if preview_only else self._chat_archive_scope()
             name_owner = platform_session[0]
+            operation_session = self.operation_counts.observe() if self.operation_counts and not preview_only else None
             trace_id = uuid.uuid4().hex[:8]
             dialog = self.boss.read_current_chat_dialog(known_job_titles=self._known_boss_job_titles())
             valid_id, id_reason = be._has_valid_chat_identity(dialog)
@@ -1849,6 +1859,7 @@ class ElectronAutoReplyController:
                 archive_scope=archive_scope,
                 name_owner=name_owner,
                 platform_session=platform_session,
+                operation_session=operation_session,
             )
             res["cleared_anomalies"] = clear_res["cleared_codes"]
             res["candidate_name"] = self._dialog_display_name(name_owner, dialog)

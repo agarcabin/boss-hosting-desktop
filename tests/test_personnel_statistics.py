@@ -1,0 +1,249 @@
+"""Synthetic desktop/HTTP fixtures for the current-session contract (#74)."""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from adapters.boss_electron import BossElectronAdapter, DocumentInfo, yesterday_china_iso
+from hosting_sidecar import protocol
+from hosting_sidecar.server import SidecarServer
+from platform_client import PlatformClient, PlatformClientError, _PERFORMANCE_COUNTS
+
+
+class SessionEndpoint:
+    def __init__(self):
+        self.revision = 0
+        self.session_id = None
+        self.calls = []
+        self.metrics = None
+
+    def request(self, method, url, *, body, operation_person, **kwargs):
+        route = url.removeprefix("/performance/current-session/")
+        self.calls.append((method, route, body))
+        if (method, route) == ("GET", "state"):
+            return {"revision": self.revision, "session_id": self.session_id}
+        if (method, route) == ("PUT", "state"):
+            if body["expected_revision"] != self.revision:
+                raise PlatformClientError("stale", status_code=409)
+            self.revision += 1
+            self.session_id = f"fixture-{self.revision}" if body["state"] == "active" else None
+            self.metrics = None
+            self.snapshot_seq = self.heartbeat_seq = 0
+            return {"revision": self.revision, "session_id": self.session_id}
+        if (body["session_id"], body["revision"]) != (self.session_id, self.revision) or not self.session_id:
+            raise PlatformClientError("stale", status_code=409)
+        if (method, route) == ("POST", "snapshot"):
+            assert set(body["metrics"]) == set(_PERFORMANCE_COUNTS)
+            assert all(v is None or type(v) is int and v >= 0 for v in body["metrics"].values())
+            assert body["stat_date"] == yesterday_china_iso()
+            if body["snapshot_seq"] > self.snapshot_seq:
+                self.snapshot_seq = body["snapshot_seq"]
+                self.metrics = body["metrics"]
+        elif (method, route) == ("POST", "heartbeat"):
+            self.heartbeat_seq = max(self.heartbeat_seq, body["heartbeat_seq"])
+        else:
+            raise AssertionError((method, route))
+        return {}
+
+
+class PersonnelStatisticsTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.client = PlatformClient("http://127.0.0.1:9", in_memory=True)
+        self.client._user = {"id": 1, "display_name": "合成同名", "role": "recruiter"}
+        self.client._access_token = "fixture"
+        self.endpoint = SessionEndpoint()
+        self.client._request_json = self.endpoint.request
+        self.client.ingest_daily_performance = Mock(return_value={"ok": True})
+        self.control_id = 1
+        self.boss = BossElectronAdapter(backend=SimpleNamespace(list_boss_processes=lambda: []))
+        self.boss.find_main_windows = Mock(return_value=[SimpleNamespace(pid=4, hwnd=3)])
+        self.boss.discover_documents = self.documents
+        self.boss._resolve_walker = lambda: None
+        self.srv = SidecarServer(
+            bearer_token=protocol.generate_bearer_token(), platform_client=self.client, boss_adapter=self.boss,
+            db_path=root / "run.db", reply_db_path=root / "replies.db", reply_prefs_root=root,
+        )
+        self.counts = self.srv.operation_counts
+        self.publish = self.srv.current_performance
+        self.now = 0
+        self.publish.clock = lambda: self.now
+
+    def documents(self, *args, **kwargs):
+        if not self.control_id:
+            return [DocumentInfo((2,), "file:///fixture/#/login", 3)]
+        control = SimpleNamespace(CurrentClassName="ui-dropmenu-label", CurrentName="相同显示名",
+                                  CurrentIsOffscreen=False, GetRuntimeId=lambda: (10, self.control_id))
+        return [DocumentInfo((1,), "https://www.zhipin.com/web/client/", 3,
+                             element=SimpleNamespace(children=[control]))]
+
+    def collect(self, metrics, *, coverage=None):
+        day = yesterday_china_iso()
+        self.boss.collect_daily_performance = Mock(return_value={
+            "ok": True, "date_selected": True, "captured_stat_date": day,
+            "records": [{"scope_type": "all_jobs", "collection_status": "partial",
+                         "metric_status": coverage or {}, **metrics}],
+        })
+        return self.srv.dispatch("boss.sync_yesterday_performance", {"force": True})
+
+    def test_two_accounts_one_person_replay_late_logout_and_denied_details(self):
+        first = self.counts.observe()
+        self.assertIsNotNone(first)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda _: self.counts.confirm(first, "greeted", "event-one"), range(2)))
+        self.control_id = 2
+        second = self.counts.observe()
+        self.assertNotEqual(second, first)
+        self.counts.confirm(first, "replied", "late")
+        self.counts.confirm(second, "replied", "event-two")
+        self.control_id = 0
+        self.assertIsNone(self.counts.observe())
+        self.control_id = 2
+        self.counts.confirm(second, "greeted", "before-logout")
+        self.control_id = 1
+        self.counts.confirm(first, "greeted", "before-switch-back")
+        self.assertEqual(self.srv.dispatch("statistics.operations", {"person_id": 2}),
+                         {"owner": first.person[0], "greeted": 1, "replied": 1})
+        for method in ("run.greeting_records", "reply.records.list"):
+            with self.assertRaisesRegex(protocol.ProtocolError, "records_identity_unavailable"):
+                self.srv.dispatch(method, {"scope": "all", "records_account": first.person[0]})
+        self.client._user["id"] = 2
+        self.assertEqual(self.client.user["display_name"], "合成同名")
+        other = self.srv.dispatch("statistics.operations", {"owner": first.person[0]})
+        self.assertNotEqual(other["owner"], first.person[0])
+        self.assertEqual((other["greeted"], other["replied"]), (0, 0))
+        self.client._user.pop("id")
+        self.assertIsNone(self.counts.observe())
+        self.assertIsNone(self.srv.dispatch("statistics.operations"))
+
+    def test_replace_without_merging_or_replaying_previous_session(self):
+        self.collect({"viewed_me": 7, "chatted_by_me": 2})
+        intent_a = self.publish.start_snapshot(self.counts.observe())
+        self.assertEqual(self.endpoint.metrics["viewed_me"], 7)
+        self.collect({"chatted_by_me": 0, "viewed_me": 99}, coverage={"viewed_me": "unreadable"})
+        self.assertIsNone(self.endpoint.metrics["viewed_me"])
+        self.assertEqual(self.endpoint.metrics["chatted_by_me"], 0)
+        self.control_id = 2
+        self.assertTrue(all(v is None for v in self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"].values()))
+        self.publish.maintain()
+        self.assertIsNone(self.endpoint.metrics)
+        self.collect({"interview_accepted": 0})
+        expected = dict.fromkeys(_PERFORMANCE_COUNTS)
+        expected["interview_accepted"] = 0
+        self.assertEqual(self.endpoint.metrics, expected)
+        self.assertFalse(self.publish.publish(intent_a, yesterday_china_iso(), dict.fromkeys(_PERFORMANCE_COUNTS, 9)))
+        self.assertEqual(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"], expected)
+        self.control_id = 0
+        self.publish.maintain()
+        self.assertIsNone(self.endpoint.metrics)
+        self.assertIsNone(self.endpoint.session_id)
+        self.assertEqual(self.client.pending_queue_size, 0)
+
+    def test_collection_switch_or_platform_relogin_while_reading_drops_receipt(self):
+        saved = self.collect({"viewed_me": 1})
+        self.assertTrue(saved["dashboard_uploaded"])
+        self.client.ingest_daily_performance.reset_mock()
+        source = self.boss.collect_daily_performance.return_value
+        def change_during_read(**kwargs):
+            self.control_id += 1
+            return source
+        self.boss.collect_daily_performance = change_during_read
+        self.assertEqual(self.srv.dispatch("boss.sync_yesterday_performance")["code"],
+                         "performance_session_unavailable")
+        self.client.ingest_daily_performance.assert_not_called()
+        stamp = self.counts.observe()
+        self.client.set_offline_mode(True)
+        self.client.set_offline_mode(False)
+        self.counts.confirm(stamp, "replied", "pre-relogin")
+        self.assertEqual(self.counts.current()["replied"], 0)
+
+    def test_lease_heartbeat_conflict_and_expiry(self):
+        first = self.publish.maintain()
+        intent = self.publish.start_snapshot(self.counts.observe())
+        self.now = 14
+        self.publish.maintain()
+        self.assertEqual(self.endpoint.heartbeat_seq, 0)
+        self.now = 15
+        self.publish.maintain()
+        self.assertEqual(self.endpoint.heartbeat_seq, 1)
+        self.endpoint.revision += 1
+        self.endpoint.session_id = "other-device"
+        self.now = 31
+        self.assertIsNone(self.publish.maintain())
+        self.now = 46
+        self.assertIsNone(self.publish.maintain())
+        self.assertEqual(self.endpoint.session_id, "other-device")
+        self.endpoint.session_id = None
+        self.endpoint.revision += 1
+        self.now = 61
+        self.assertIsNone(self.publish.maintain())
+        self.control_id += 1
+        fresh = self.publish.maintain()
+        self.assertIsNotNone(fresh)
+        self.assertNotEqual(first, fresh)
+        self.assertFalse(self.publish.publish(intent, yesterday_china_iso(), dict.fromkeys(_PERFORMANCE_COUNTS)))
+        self.assertIsNone(self.endpoint.metrics)
+
+    def test_expired_own_lease_requires_new_snapshot(self):
+        self.collect({"viewed_me": 6})
+        old = self.publish.start_snapshot(self.counts.observe())
+        self.now = 46
+        self.endpoint.session_id = None
+        self.endpoint.metrics = None
+        current = self.publish.maintain()
+        self.assertNotEqual(current, old.lease)
+        self.assertIsNotNone(current)
+        self.assertIsNone(self.endpoint.metrics)
+        self.assertFalse(self.publish.publish(old, yesterday_china_iso(), dict.fromkeys(_PERFORMANCE_COUNTS, 6)))
+        self.assertIsNone(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"]["viewed_me"])
+
+    def test_same_session_late_snapshot_cannot_overwrite_newer_observation(self):
+        origin = self.counts.observe()
+        first = self.publish.start_snapshot(origin)
+        second = self.publish.start_snapshot(origin)
+        self.assertEqual((first.sequence, second.sequence), (1, 2))
+        day = yesterday_china_iso()
+        latest = dict.fromkeys(_PERFORMANCE_COUNTS)
+        latest["viewed_me"] = 0
+        self.assertTrue(self.publish.publish(second, day, latest))
+        self.assertFalse(self.publish.publish(first, day, dict.fromkeys(_PERFORMANCE_COUNTS, 8)))
+        self.assertEqual(self.endpoint.metrics, latest)
+        self.assertEqual(self.endpoint.snapshot_seq, 2)
+
+    def test_lost_activation_ack_does_not_rebase_over_another_writer(self):
+        def uncertain(method, url, **kwargs):
+            result = self.endpoint.request(method, url, **kwargs)
+            if method == "PUT":
+                raise PlatformClientError("fixture_timeout", retryable=True)
+            return result
+        self.client._request_json = uncertain
+        self.assertIsNone(self.publish.maintain())
+        self.endpoint.revision += 1
+        self.endpoint.session_id = "newer-device"
+        self.client._request_json = self.endpoint.request
+        self.now = 16
+        self.assertIsNone(self.publish.maintain())
+        self.assertEqual(self.endpoint.session_id, "newer-device")
+        self.assertEqual(sum(method == "PUT" for method, _, _ in self.endpoint.calls), 1)
+
+    def test_transport_refuses_changed_person_before_selecting_credentials(self):
+        person = self.client.operation_person_stamp()
+        self.client._user["id"] = 2
+        del self.client._request_json
+        with self.assertRaisesRegex(PlatformClientError, "operation_person_changed"):
+            self.client.current_performance_request(person, "GET", "state")
+
+    def test_history_request_cannot_replace_yesterday_or_start_a_late_collection(self):
+        self.collect({"viewed_me": 4})
+        older = self.srv._begin_performance_request()
+        self.collect({"viewed_me": 9})
+        self.boss.collect_daily_performance.reset_mock()
+        self.assertFalse(self.srv._sync_yesterday_performance(force=True, request=older)["ok"])
+        self.boss.collect_daily_performance.assert_not_called()
+        self.srv.dispatch("boss.sync_yesterday_performance", {"stat_date": "2001-02-03", "force": True})
+        self.assertEqual(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"]["viewed_me"], 9)
+        self.assertEqual(self.endpoint.metrics["viewed_me"], 9)

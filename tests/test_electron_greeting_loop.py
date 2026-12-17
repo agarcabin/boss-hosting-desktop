@@ -956,7 +956,11 @@ class ElectronGreetingLoopTests(unittest.TestCase):
             return ime_polls["n"] <= 2
 
         loop = self._build_loop(profile, harness, target=5, composition_visible_fn=_ime_visible)
+        from operation_counts import OperationCounts
+        counts = OperationCounts(self.tmp_dir / "operations.db", lambda: ("sample-person", 1), lambda: 1)
+        loop.config.operation_counts = counts
         summary = loop.run()
+        self.assertEqual(counts.current()["greeted"], 1)
 
         self.assertEqual(summary.unknown, 1)
         self.assertEqual(summary.sent, 1)
