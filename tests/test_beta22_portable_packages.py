@@ -100,10 +100,11 @@ portable_beta22.maintain(Path(sys.argv[2]), Path(sys.argv[3]))
                         self.assertEqual(bridge.manifest(work), transaction)
                         self.assertEqual((deep / bridge.HOST).is_file(), checkpoint == "publish-host")
                 session = bridge.filesystem_path(bridge.maintain(install, self.old))
+                self.assertTrue(session.parent.samefile(deep.parent))
                 self.assertFalse(work.exists())
                 self.assertEqual(bridge.manifest(session / "legacy-transaction"), transaction)
                 snapshots = [bridge.manifest(path / "original-install") for path in
-                             deep.parent.glob(".maintenance-*") if path != session]
+                             deep.parent.glob(".maintenance-*") if not path.samefile(session)]
                 self.assertIn(original, snapshots)
                 self.assertEqual(snapshot(), {**expected, "local-state.fixture": original["local-state.fixture"]})
             finally:
@@ -198,7 +199,7 @@ from pathlib import Path
 from unittest.mock import Mock
 root = Path(__file__).parent
 engine = Path(sys.executable).resolve().parents[2] / 'engine'
-assert engine == root / 'fixed/engine'
+assert engine.samefile(root / 'fixed/engine')
 sys.path.insert(0, str(engine))
 from hosting_sidecar import server
 class Offline(server.SidecarServer):

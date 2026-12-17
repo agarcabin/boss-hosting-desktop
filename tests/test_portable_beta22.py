@@ -1,4 +1,5 @@
 """The bridge must keep a shipped beta.22 split transaction recoverable on Windows."""
+import ctypes
 from pathlib import Path
 import shutil
 import sys
@@ -105,9 +106,16 @@ class TestLegacyRecovery(unittest.TestCase):
     def test_maintenance_preserves_deep_unicode_snapshot_and_nested_transaction(self):
         root = self.install.parent
         self.addCleanup(shutil.rmtree, bridge.filesystem_path(root))
-        deep = bridge.filesystem_path(root / ("合成 工作目录 " + "a" * 77) / ("b" * 90))
+        # Exercise a real DOS alias on volumes that generate short names.
+        short_root = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(root), short_root, len(short_root))
+        alias = Path(short_root.value) if 0 < length < len(short_root) else root
+        self.assertTrue(alias.samefile(root))
+        deep = bridge.filesystem_path(alias / ("合成 工作目录 " + "a" * 77) / ("b" * 90))
         deep.mkdir(parents=True)
         install = deep / "固定 安装"
+        different_parent = deep.parent / "different" / deep.name
+        different_parent.mkdir(parents=True)
         self.install.rename(install)
         runtime_data = install / "runtime" / ("d" * 90) / ("e" * 90) / "fixture.dat"
         runtime_data.parent.mkdir(parents=True)
@@ -125,7 +133,8 @@ class TestLegacyRecovery(unittest.TestCase):
         transaction = bridge.manifest(install / ".portable-update")
         with patch.object(bridge, "OLD_SHA256", old_digest):
             session = bridge.filesystem_path(bridge.maintain(bridge.display_path(install), official))
-        self.assertEqual(session.parent, install.parent)
+        self.assertTrue(session.parent.samefile(install.parent))
+        self.assertFalse(session.parent.samefile(different_parent))
         self.assertEqual(bridge.manifest(session / "original-install"), before)
         self.assertEqual(bridge.manifest(session / "legacy-transaction"), transaction)
         self.assertEqual(bridge.manifest(install / "engine"), bridge.manifest(self.old / "engine"))
