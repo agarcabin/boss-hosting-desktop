@@ -1282,6 +1282,78 @@ class PlatformClientAndSyncTests(unittest.TestCase):
             ])
             self.assertEqual(len({event["client_event_id"] for event in events}), 4)
 
+    def test_run_telemetry_isolates_bad_events_and_keeps_retryable_events(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            retry_path = Path(tmp) / "retry.json"
+            client = pc.PlatformClient(self.base_url, in_memory=True, retry_queue_path=retry_path)
+            client.login("demo_lead", "demo-password-123")
+            owner = client._performance_owner()
+            for seq in range(1, 23):
+                client._queue_run_telemetry({
+                    "owner": owner,
+                    "session": {"session_uid": "fixture-run"},
+                    "event": {"client_event_id": f"fixture-event-{seq}", "event_type": "heartbeat"},
+                })
+            attempts = []
+            uploaded = []
+            rejection = {"fixture-event-4": 422, "fixture-event-8": 400}
+            failure_status = None
+            secret_text = "synthetic sensitive response content"
+
+            def request(method, path, *, body, telemetry_owner):
+                self.assertEqual(telemetry_owner, owner)
+                if path == "/telemetry/sessions":
+                    return {"id": 71}
+                ids = [event["client_event_id"] for event in body["events"]]
+                self.assertTrue(all(event["session_id"] == 71 for event in body["events"]))
+                attempts.append(ids)
+                invalid = next((rejection[event_id] for event_id in ids if event_id in rejection), None)
+                if failure_status or invalid:
+                    raise pc.PlatformClientError(secret_text, status_code=failure_status or invalid, code=secret_text)
+                uploaded.extend(ids)
+                return {}
+
+            with patch.object(client, "_request_json", side_effect=request):
+                for failure_status in (401, 500):
+                    with self.subTest(status=failure_status), self.assertRaises(pc.PlatformClientError):
+                        client.flush_run_telemetry()
+                    with pc.closing(client._connect_telemetry()) as db:
+                        self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 22)
+                        self.assertEqual(db.execute("SELECT COUNT(*) FROM dead_letter_events").fetchone()[0], 0)
+                failure_status = None
+                attempts.clear()
+                with self.assertLogs(pc.__name__, level="WARNING") as logs:
+                    client.flush_run_telemetry()
+                self.assertEqual(len(attempts[0]), 20)
+                self.assertIn("status_code=422", logs.output[0])
+                self.assertIn("status_code=400", logs.output[1])
+                self.assertNotIn(secret_text, "\n".join(logs.output))
+                with pc.closing(client._connect_telemetry()) as db:
+                    self.assertEqual(db.execute("SELECT seq FROM events ORDER BY seq").fetchall(), [(21,), (22,)])
+                    dead_letters = db.execute(
+                        "SELECT seq, status_code, error_code, rejected_at FROM dead_letter_events ORDER BY seq"
+                    ).fetchall()
+                self.assertEqual([row[:3] for row in dead_letters], [(4, 422, "http_422"), (8, 400, "http_400")])
+                self.assertTrue(all(row[3] for row in dead_letters))
+                client.flush_run_telemetry()
+            self.assertEqual(uploaded, [f"fixture-event-{i}" for i in range(1, 23) if i not in (4, 8)])
+            self.assertEqual(client._telemetry_session, (owner, "fixture-run", 71))
+            with pc.closing(client._connect_telemetry()) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM events").fetchone()[0], 0)
+            reporter = pc.PlatformTelemetryReporter(client, device_id="fixture")
+            try:
+                reporter._owner = owner
+                reporter._session_uid = "fixture-run"
+                with patch.object(client, "upload_candidates_batch", return_value={"ok": True}) as upload:
+                    reporter._handle_task("candidate", {
+                        "owner": client.candidate_name_scope(), "record": {"candidate_uid": "fixture-candidate"},
+                    })
+                self.assertEqual(upload.call_args.args[0][0]["session_id"], 71)
+            finally:
+                reporter.close()
+
     def test_usage_duration_replays_once_after_lost_ack_and_restart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             retry_path = Path(tmp) / "retry.json"
@@ -1291,6 +1363,11 @@ class PlatformClientAndSyncTests(unittest.TestCase):
             reporter = pc.PlatformTelemetryReporter(client, device_id="fixture")
             reporter.start_session(run_id="fixture-run", now=100)
             reporter.update_duration(130, "heartbeat")
+            # Force the first heartbeat request before capturing the remainder of the run.
+            try:
+                client.flush_run_telemetry()
+            except pc.PlatformClientError as exc:
+                self.assertEqual(exc.status_code, 503)
             reporter.update_duration(145, "pause", reason="window_lost")
             self.assertEqual(reporter.active_seconds(345), 45)
             reporter.update_duration(345, "resume")
@@ -1317,6 +1394,37 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 ("heartbeat", 30), ("captcha_alert", 15), ("resume", 0), ("stop", 35),
             ])
             self.assertEqual(sum(event["duration_delta_seconds"] for event in events), 125)
+
+    def test_long_heartbeat_uses_valid_duration_deltas_and_reports_safe_flush_failure(self) -> None:
+        import threading
+        from unittest.mock import patch
+
+        client = pc.PlatformClient(self.base_url, in_memory=True)
+        client.login("demo_lead", "demo-password-123")
+        failed = threading.Event()
+        warnings = []
+
+        def on_error(summary):
+            warnings.append(summary)
+            failed.set()
+
+        error = pc.PlatformClientError("synthetic sensitive response content", status_code=500)
+        with patch.object(client, "flush_run_telemetry", side_effect=error):
+            reporter = pc.PlatformTelemetryReporter(client, device_id="fixture", on_error=on_error)
+            try:
+                reporter.start_session(run_id="long-heartbeat", now=100)
+                reporter.update_duration(86505)
+                self.assertTrue(failed.wait(5))
+            finally:
+                reporter.close()
+        events = [row["event"] for row in client._telemetry_events if row["event"]["event_type"] == "heartbeat"]
+        self.assertEqual([event["duration_delta_seconds"] for event in events], [86400, 5])
+        self.assertEqual(len({event["client_event_id"] for event in events}), 2)
+        for event in events:
+            self.assertEqual(event["payload"], {})
+            self.assertTrue(event["event_time"])
+        self.assertTrue(all(warning == "run_telemetry:flush_failed status_code=500 error_code=http_500"
+                            for warning in warnings))
 
     def test_greeting_loop_reports_structured_resume_and_stage_timings_without_images(self) -> None:
         client = pc.PlatformClient(self.base_url, in_memory=True)

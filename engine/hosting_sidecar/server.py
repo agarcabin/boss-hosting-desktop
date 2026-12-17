@@ -442,9 +442,10 @@ class SidecarServer:
             flush_telemetry = getattr(self.platform_client, "flush_run_telemetry", None)
             if flush_telemetry is not None:
                 try:
-                    flush_telemetry()
-                except Exception:
-                    self.log("warning", "platform", "run_telemetry_flush_failed")
+                    flush_telemetry(on_rejected=lambda summary: self.log("warning", "platform", summary))
+                except Exception as exc:
+                    self.log("warning", "platform",
+                             f"run_telemetry_flush_failed {platform_mod.telemetry_error_summary(exc)}")
             if (
                 self.platform_client.is_authenticated
                 and not self.platform_client.offline_mode
@@ -462,6 +463,14 @@ class SidecarServer:
     def has_active_loop(self) -> bool:
         with self._lock:
             return bool(self._loop_starting or (self._loop_thread is not None and self._loop_thread.is_alive()))
+
+    @staticmethod
+    def _boss_ui_hosting_busy() -> dict[str, Any]:
+        return {
+            "ok": False,
+            "code": "hosting_run_active",
+            "message": "托管运行中，请先暂停后再执行自检或拉取岗位",
+        }
 
     def prepare_exit_cleanup(self, *, timeout_seconds: float | None = None) -> dict[str, Any]:
         """Execute strict exit cleanup sequence BEFORE Sidecar terminates:
@@ -1303,6 +1312,7 @@ class SidecarServer:
         collect_per_job: bool = True,
         allow_navigation: bool = True,
         request=None,
+        require_idle: bool = False,
     ) -> dict[str, Any]:
         sequence, origin, interruptions = request if request is not None else self._begin_performance_request()
 
@@ -1316,7 +1326,7 @@ class SidecarServer:
                 return self._performance_unavailable()
             return self._collect_and_sync_performance(
                 force=force, stat_date=stat_date, collect_per_job=collect_per_job, allow_navigation=allow_navigation,
-                origin=origin, current=current,
+                origin=origin, current=current, require_idle=require_idle,
             )
 
     def _clear_performance_snapshot(self):
@@ -1335,7 +1345,7 @@ class SidecarServer:
 
     def _collect_and_sync_performance(
         self, *, force: bool, stat_date: str | None, collect_per_job: bool, allow_navigation: bool,
-        origin, current,
+        origin, current, require_idle: bool = False,
     ) -> dict[str, Any]:
         requested_date = str(stat_date or "").strip()
         today_iso = platform_mod._china_today_iso()
@@ -1400,6 +1410,8 @@ class SidecarServer:
                 yesterday = (datetime.fromisoformat(today_iso).date() - timedelta(days=1)).isoformat()
                 target_date = requested_date or yesterday
             with self._boss_ui_lock:
+                if require_idle and self.has_active_loop():
+                    return {**self._performance_unavailable(), **self._boss_ui_hosting_busy()}
                 if not collection_current():
                     return self._performance_unavailable()
                 collected = dict(
@@ -1577,12 +1589,17 @@ class SidecarServer:
         )
 
     def _rpc_boss_fetch_published_jobs(self, params: dict[str, Any]) -> dict[str, Any]:
+        if self.has_active_loop():
+            return {**self._boss_ui_hosting_busy(), "jobs": [], "total_count": 0}
         perf_request = self._begin_performance_request() if params.get("sync_performance") else None
         allow_nav = bool(params.get("allow_navigation", True))
         include_closed = bool(params.get("include_closed", False))
         fetch_fn = getattr(self.boss, "fetch_published_jobs", None)
         if callable(fetch_fn):
-            result = dict(fetch_fn(allow_navigation=allow_nav, include_closed=include_closed))
+            with self._boss_ui_lock:
+                if self.has_active_loop():
+                    return {**self._boss_ui_hosting_busy(), "jobs": [], "total_count": 0}
+                result = dict(fetch_fn(allow_navigation=allow_nav, include_closed=include_closed))
         else:
             result = {
                 "ok": True,
@@ -1635,6 +1652,7 @@ class SidecarServer:
                 request=perf_request,
                 force=bool(params.get("force_performance", False)),
                 allow_navigation=allow_nav,
+                require_idle=True,
             )
         self.log(
             "info" if result.get("ok") else "warn",
@@ -1949,16 +1967,27 @@ class SidecarServer:
             items.append(upd_item)
         return items
 
+    def _self_check_hosting_busy(self) -> dict[str, Any]:
+        result = self._boss_ui_hosting_busy()
+        return {
+            **result, "healthy": False, "checked_at": time.strftime("%H:%M:%S"),
+            "items": [{"key": result["code"], "label": "环境自检", "status": "warn", "detail": result["message"]}],
+        }
+
     def _rpc_system_self_check(self, params: dict[str, Any]) -> dict[str, Any]:
-        perf_request = self._begin_performance_request() if params.get("sync_performance", True) else None
+        if self.has_active_loop():
+            return self._self_check_hosting_busy()
         include_screenshot = bool(params.get("include_screenshot", True))
         fetch_jobs_flag = bool(params.get("fetch_jobs", True))
-        verify_switch_flag = bool(params.get("verify_display_switch", True))
-        report = dict(self.boss.self_check(include_screenshot=include_screenshot))
-        anomaly_check = self.anomaly_monitor.clear_if_resolved(
-            run_id=self._active_run_id,
-            check_screenshot=False,
-        )
+        with self._boss_ui_lock:
+            if self.has_active_loop():
+                return self._self_check_hosting_busy()
+            perf_request = self._begin_performance_request() if params.get("sync_performance", True) else None
+            report = dict(self.boss.self_check(include_screenshot=include_screenshot))
+            anomaly_check = self.anomaly_monitor.clear_if_resolved(
+                run_id=self._active_run_id,
+                check_screenshot=False,
+            )
         active_alert = anomaly_check.get("active_alert")
         if active_alert is not None:
             report["blocking_issues"] = list(report.get("blocking_issues") or [])
@@ -1977,6 +2006,8 @@ class SidecarServer:
                         "include_closed": False,
                     }
                 )
+                if jobs_res.get("code") == "hosting_run_active":
+                    return self._self_check_hosting_busy()
                 report["published_jobs"] = list(jobs_res.get("jobs") or [])
                 report["published_jobs_meta"] = {k: v for k, v in jobs_res.items() if k != "jobs"}
             else:
@@ -1993,7 +2024,10 @@ class SidecarServer:
                 request=perf_request,
                 force=bool(params.get("force_performance", False)),
                 allow_navigation=bool(params.get("allow_job_navigation", True)),
+                require_idle=True,
             )
+            if report["performance_sync"].get("code") == "hosting_run_active":
+                return self._self_check_hosting_busy()
 
         # 2) Monitor topology & virtual display readiness check ONLY (never auto-moves BOSS to secondary)
         monitors = report.get("monitors")
@@ -2857,7 +2891,7 @@ class SidecarServer:
             reporter = platform_mod.PlatformTelemetryReporter(
                 self.platform_client,
                 candidate_owner=loop_config.platform_record_owner,
-                on_error=lambda err: self.log("warning", "platform", f"telemetry_upload_failed error={err}"),
+                on_error=lambda summary: self.log("warning", "platform", f"telemetry_upload_failed {summary}"),
                 on_warning=lambda message: self.log("warning", "platform", message),
             )
             try:
@@ -2901,14 +2935,14 @@ class SidecarServer:
             name=f"greeting-loop-{run_id[:8]}",
             daemon=True,
         )
-        with self._lock:
+        with self._boss_ui_lock, self._lock:
             self._active_loop = loop
             self._loop_thread = thread
             self._loop_run_id = run_id
             self._active_loop_config = loop_config
             if loop_config.auto_reply_enabled:
                 self.auto_reply_controller.note_combined_run(run_id)
-        thread.start()
+            thread.start()
         return thread
 
     def _run_loop_worker(self, run_id: str, loop: Any) -> None:
@@ -3638,7 +3672,7 @@ class SidecarServer:
                 self.log("info", "run", f"force_start_stopping_paused_run old_run_id={stale_run_id}")
                 self._stop_active_loop(stale_run_id, reason="replaced_by_force_current_resume")
 
-        with self._lock:
+        with self._boss_ui_lock, self._lock:
             if self._loop_starting or (self._loop_thread is not None and self._loop_thread.is_alive()):
                 raise protocol.ProtocolError(
                     protocol.CONFLICT,

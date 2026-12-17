@@ -24,9 +24,11 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from contextlib import closing
+from itertools import groupby
 import base64
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import queue
@@ -74,6 +76,8 @@ _PERFORMANCE_COUNTS = (
     "chatted_by_me", "resumes_received", "exchanged_contact", "interview_accepted",
 )
 _DISK_IMAGE_PAUSED = "disk_low_watermark_image_paused"
+_TELEMETRY_VALIDATION_STATUSES = (400, 422)
+_MAX_TELEMETRY_DURATION_SECONDS = 86400
 
 VALID_STAGE_NAMES = frozenset({
     "list_screen",
@@ -225,6 +229,22 @@ class PlatformClientError(RuntimeError):
             "message": str(self),
             "retryable": self.retryable,
         }
+
+
+def telemetry_error_summary(exc: Exception) -> str:
+    # Server messages, details and even error codes can echo the request.
+    status = exc.status_code if isinstance(exc, PlatformClientError) else None
+    if type(status) is int and 100 <= status <= 599:
+        return f"status_code={status} error_code=http_{status}"
+    if isinstance(exc, PlatformClientError):
+        code = exc.code if exc.code in ("telemetry_session_id_missing", "network_error") else "platform_error"
+    elif isinstance(exc, sqlite3.Error):
+        code = "sqlite_error"
+    elif isinstance(exc, OSError):
+        code = "io_error"
+    else:
+        code = "unexpected_error"
+    return f"error_code={code}"
 
 
 def normalize_base_url(raw_url: str) -> str:
@@ -2633,6 +2653,10 @@ class PlatformClient:
                 "owner TEXT NOT NULL, body TEXT NOT NULL)"
             )
             db.execute("CREATE INDEX IF NOT EXISTS events_owner ON events(owner, seq)")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS dead_letter_events (seq INTEGER PRIMARY KEY, "
+                "status_code INTEGER NOT NULL, error_code TEXT NOT NULL, rejected_at TEXT NOT NULL)"
+            )
         except sqlite3.Error:
             db.close()
             raise
@@ -2686,7 +2710,10 @@ class PlatformClient:
             path.unlink()
         pending.clear()
 
-    def flush_run_telemetry(self, *, max_items: int = 20) -> None:
+    def flush_run_telemetry(
+        self, *, max_items: int = 20, on_rejected: Callable[[str], None] | None = None,
+    ) -> None:
+        warn = on_rejected or logging.getLogger(__name__).warning
         with self._telemetry_flush_lock:
             with self._telemetry_write_lock:
                 self._persist_run_telemetry_locked()
@@ -2703,19 +2730,14 @@ class PlatformClient:
                         )]
                 else:
                     return
-            for seq, payload in rows:
-                self._post_run_telemetry(payload)
-                # Keep an unacknowledged event in sequence with its original client_event_id.
-                if seq is None:
-                    with self._lock:
-                        self._telemetry_events.remove(payload)
-                else:
-                    with closing(self._connect_telemetry()) as db, db:
-                        db.execute("DELETE FROM events WHERE seq=?", (seq,))
+            # Only group adjacent events for the same run. Keep replay order across runs.
+            for _, group in groupby(rows, key=lambda row: row[1]["session"]["session_uid"]):
+                batch = list(group)
+                session = batch[0][1]["session"]
+                session_id = self._ensure_run_telemetry_session(owner, session)
+                self._flush_run_telemetry_batch(batch, owner, session["session_uid"], session_id, warn)
 
-    def _post_run_telemetry(self, payload: dict[str, Any]) -> None:
-        owner = payload["owner"]
-        session = payload["session"]
+    def _ensure_run_telemetry_session(self, owner: str, session: dict[str, Any]) -> int:
         uid = session["session_uid"]
         cached = self._telemetry_session
         if cached is None or cached[:2] != (owner, uid):
@@ -2724,10 +2746,49 @@ class PlatformClient:
             if not isinstance(session_id, int):
                 raise PlatformClientError("telemetry_session_id_missing", code="telemetry_session_id_missing")
             cached = self._telemetry_session = (owner, uid, session_id)
-        event = {**payload["event"], "session_id": cached[2], "session_uid": uid}
-        self._request_json(
-            "POST", "/telemetry/events/batch", body={"events": [event]}, telemetry_owner=owner,
-        )
+        return cached[2]
+
+    def _flush_run_telemetry_batch(
+        self, rows: list[tuple[int | None, dict[str, Any]]], owner: str, uid: str, session_id: int,
+        warn: Callable[[str], None],
+    ) -> None:
+        events = [
+            {**payload["event"], "session_id": session_id, "session_uid": uid}
+            for _, payload in rows
+        ]
+        rejected_status = None
+        try:
+            self._request_json(
+                "POST", "/telemetry/events/batch", body={"events": events}, telemetry_owner=owner,
+            )
+        except PlatformClientError as exc:
+            if exc.status_code not in _TELEMETRY_VALIDATION_STATUSES:
+                raise
+            if len(rows) > 1:
+                mid = len(rows) // 2
+                self._flush_run_telemetry_batch(rows[:mid], owner, uid, session_id, warn)
+                self._flush_run_telemetry_batch(rows[mid:], owner, uid, session_id, warn)
+                return
+            rejected_status = exc.status_code
+
+        if self._telemetry_db is None:
+            with self._lock:
+                for _, payload in rows:
+                    self._telemetry_events.remove(payload)
+        else:
+            with closing(self._connect_telemetry()) as db, db:
+                if rejected_status is not None:
+                    db.execute(
+                        "INSERT INTO dead_letter_events(seq, status_code, error_code, rejected_at) VALUES (?, ?, ?, ?)",
+                        (rows[0][0], rejected_status, f"http_{rejected_status}", _utc_now_iso()),
+                    )
+                db.executemany("DELETE FROM events WHERE seq=?", ((seq,) for seq, _ in rows))
+        if rejected_status is not None:
+            try:
+                warn(f"run_telemetry_event_rejected seq={rows[0][0]} "
+                     f"status_code={rejected_status} error_code=http_{rejected_status}")
+            except Exception:
+                pass
 
     def upload_candidates_batch(
         self,
@@ -3804,6 +3865,10 @@ class PlatformTelemetryReporter:
             self._fractional_seconds = total - seconds
             self._running_since = now if event_type == "heartbeat" else None
             self._stopped = event_type == "stop"
+            # Preserve the elapsed time across long scheduling gaps within the platform's per-event limit.
+            while seconds > _MAX_TELEMETRY_DURATION_SECONDS:
+                self.report_event("heartbeat", duration_delta_seconds=_MAX_TELEMETRY_DURATION_SECONDS)
+                seconds -= _MAX_TELEMETRY_DURATION_SECONDS
             self.report_event(
                 event_type, duration_delta_seconds=seconds,
                 payload={"pause_reason": reason} if reason else None,
@@ -3904,10 +3969,13 @@ class PlatformTelemetryReporter:
             if self._flush_requested.is_set():
                 self._flush_requested.clear()
                 try:
-                    self.client.flush_run_telemetry()
-                except Exception:
+                    self.client.flush_run_telemetry(on_rejected=self._on_warning)
+                except Exception as exc:
                     if self._on_error is not None:
-                        self._on_error("run_telemetry:flush_failed")
+                        try:
+                            self._on_error(f"run_telemetry:flush_failed {telemetry_error_summary(exc)}")
+                        except Exception:
+                            pass
             try:
                 item = self._queue.get(timeout=0.25)
             except queue.Empty:
@@ -3923,8 +3991,7 @@ class PlatformTelemetryReporter:
             except Exception as exc:
                 if self._on_error is not None:
                     try:
-                        suffix = f":HTTP {exc.status_code}" if isinstance(exc, PlatformClientError) and exc.status_code else ""
-                        self._on_error(f"{action}:{type(exc).__name__}{suffix}")
+                        self._on_error(f"{action} {telemetry_error_summary(exc)}")
                     except Exception:
                         pass
             finally:

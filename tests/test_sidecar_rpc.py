@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import Mock, patch
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +30,7 @@ from hosting_sidecar import protocol  # noqa: E402
 from hosting_sidecar.server import SidecarServer  # noqa: E402
 import ledger  # noqa: E402
 import llm_client  # noqa: E402
+import platform_client  # noqa: E402
 import secrets_dpapi  # noqa: E402
 
 TEMPLATE = (ENGINE / "templates" / "HR-JOB-TEMPLATE.md").read_text(encoding="utf-8")
@@ -1326,6 +1328,73 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
 
         cli.close()
         t.join(timeout=2)
+
+    def test_hosting_blocks_self_check_and_fetch_before_boss_access(self):
+        self.server._loop_starting = True
+        with patch.object(self.server.boss, "self_check") as self_check, patch.object(
+            self.server.boss, "fetch_published_jobs",
+        ) as fetch:
+            for method in ("system.self_check", "boss.fetch_published_jobs"):
+                result = self.server.dispatch(method, {"sync_performance": True})
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["code"], "hosting_run_active")
+                self.assertIn("请先暂停", result["message"])
+            self_check.assert_not_called()
+            fetch.assert_not_called()
+
+    def test_idle_self_check_serializes_boss_access_with_fetch(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        checking = threading.Event()
+        release_check = threading.Event()
+        fetch_attempted = threading.Event()
+        fetching = threading.Event()
+        original_check = self.server.boss.self_check
+
+        def check(**kwargs):
+            checking.set()
+            if not release_check.wait(5):
+                raise TimeoutError("fixture self-check release")
+            return original_check(**kwargs)
+
+        def fetch(**kwargs):
+            fetching.set()
+            return {"ok": True, "jobs": []}
+
+        def fetch_request():
+            fetch_attempted.set()
+            return self.server.dispatch("boss.fetch_published_jobs")
+
+        with patch.object(self.server.boss, "self_check", side_effect=check), patch.object(
+            self.server.boss, "fetch_published_jobs", side_effect=fetch,
+        ), patch.object(self.server.anomaly_monitor, "clear_if_resolved", return_value={}), patch.object(
+            self.server, "_vdd_driver_status_safe", return_value={},
+        ), ThreadPoolExecutor(max_workers=2) as pool:
+            check_result = pool.submit(self.server.dispatch, "system.self_check", {
+                "fetch_jobs": False, "sync_performance": False, "check_updates": False,
+            })
+            try:
+                self.assertTrue(checking.wait(5))
+                fetch_result = pool.submit(fetch_request)
+                self.assertTrue(fetch_attempted.wait(5))
+                self.assertFalse(fetching.wait(0.1))
+            finally:
+                release_check.set()
+            self.assertTrue(check_result.result(timeout=5)["ok"])
+            self.assertTrue(fetch_result.result(timeout=5)["ok"])
+
+    def test_periodic_telemetry_failure_logs_only_safe_status(self):
+        exc = platform_client.PlatformClientError(
+            "synthetic sensitive response content", status_code=422, code="synthetic sensitive error code",
+        )
+        with patch.object(self.server._retry_flush_stop, "wait", side_effect=[False, True]), patch.object(
+            self.server.platform_client, "flush_run_telemetry", side_effect=exc,
+        ), patch.object(self.server, "_flush_platform_retry_queue_safe"), patch.object(
+            self.server, "log", new_callable=Mock,
+        ) as log:
+            self.server._retry_flush_loop()
+        log.assert_any_call("warning", "platform", "run_telemetry_flush_failed status_code=422 error_code=http_422")
+        self.assertNotIn("synthetic sensitive", str(log.call_args_list))
 
     def test_self_check_secondary_display_and_standby_switch_display(self):
         """Verify secondary_display self-check item and standby (idle) run.switch_display without no_active_run."""

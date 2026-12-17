@@ -8,6 +8,55 @@ import { createServer } from 'vite';
 
 import { ipc } from '../src/lib/ipc.ts';
 import type { BossJobMappingPanel } from '../src/components/BossJobMappingPanel.tsx';
+import type { HostingTab } from '../src/components/HostingTab.tsx';
+
+it('disables BOSS self-check and job fetching during hosting and re-enables both after pause', async () => {
+  const vite = await createServer({
+    server: { middlewareMode: true, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const { HostingTab: Tab } = await vite.ssrLoadModule('/src/components/HostingTab.tsx');
+    const render = (phase: 'running' | 'paused') => {
+      const props: ComponentProps<typeof HostingTab> = {
+        recordsAccount: '',
+        bossWindow: {
+          attached: true, hwnd: 0, pid: 0, title: '', mode: 'docked_drawer',
+          folded_inward: false, is_zoomed: false, is_foreground: false, dpi_scale: 1,
+          boss_running: true, boss_visible: true, focus_input_mode: false,
+        },
+        runStatus: {
+          phase, active_job_id: null, active_job_title: null, current_step: '',
+          target_count: 0, completed_count: 0, on_secondary_display: false,
+          stats: { judged: 0, viewed: 0, greeted: 0, replied: 0, takeover: 0 },
+        },
+        jobs: [], selectedJobId: '', selectorCatalog: null,
+        platformStatus: {
+          authenticated: true, offline_mode: false, base_url: '', base_url_masked: '',
+          token_masked: '', user: null, ai_profile: null, cloud_ai_ready: false,
+          active_mapping: null, pending_queue_size: 0,
+        },
+        publishedJobs: [], publishedJobsMeta: null,
+        onPublishedJobsChange: () => {}, onSelectJobId: () => {}, onRunStatusChange: () => {},
+        onRefreshSelectorCatalog: async () => {}, onMappingConfirmed: () => {},
+        onOpenAuthGate: () => {}, onNotify: () => {},
+      };
+      return renderToStaticMarkup(createElement(Tab, props));
+    };
+    const running = render('running');
+    const paused = render('paused');
+    for (const label of ['一键自检', '拉取岗位']) {
+      const button = new RegExp(`<button([^>]*)>(?:(?!</button>)[\\s\\S])*${label}</button>`);
+      assert.match(running.match(button)?.[1] ?? '', /\bdisabled=""/);
+      assert.ok(paused.match(button), label);
+      assert.doesNotMatch(paused.match(button)?.[1] ?? '', /\bdisabled=""/);
+    }
+    assert.match(running, /托管运行中，请先暂停后再执行自检或拉取岗位/);
+    assert.doesNotMatch(paused, /托管运行中，请先暂停后再执行自检或拉取岗位/);
+  } finally {
+    await vite.close();
+  }
+});
 
 describe('per-job daily greeting quota contracts', () => {
   it('mounts GreetingQuotaField and starts the desktop run in daily-quota mode', () => {

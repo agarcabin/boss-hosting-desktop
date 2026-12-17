@@ -164,6 +164,8 @@ export function HostingTab({
   }, [owner]);
 
   const isRunning = runStatus.phase === 'running';
+  const bossNavigationDisabled = isRunning || busyAction !== null;
+  const bossNavigationHint = '托管运行中，请先暂停后再执行自检或拉取岗位';
   const isPaused = runStatus.phase === 'paused';
 
   useEffect(() => {
@@ -262,12 +264,17 @@ export function HostingTab({
   };
 
   const handleFetchPublishedJobs = async () => {
+    if (isRunning) return;
     setBusyAction('fetch_jobs');
     try {
       const res = await ipc.bossFetchPublishedJobs({
         allow_navigation: true,
         sync_performance: true,
       });
+      if (res.code === 'hosting_run_active') {
+        onNotify(res.message || bossNavigationHint, 'warn');
+        return;
+      }
       const { jobs: list, ...meta } = res;
       onPublishedJobsChange(list || [], meta);
       if (res.ok && res.total_count > 0) {
@@ -307,6 +314,7 @@ export function HostingTab({
   };
 
   const handleSelfCheck = async () => {
+    if (isRunning) return;
     setBusyAction('check');
     try {
       const result = await ipc.systemSelfCheck({
@@ -317,6 +325,11 @@ export function HostingTab({
         check_updates: true,
         auto_download_update: true,
       });
+      const hostingBlock = result.items.find((item) => item.key === 'hosting_run_active');
+      if (hostingBlock) {
+        onNotify(hostingBlock.detail, 'warn');
+        return;
+      }
       setSelfCheck(result);
       if (Array.isArray(result.published_jobs)) {
         onPublishedJobsChange(
@@ -695,7 +708,8 @@ export function HostingTab({
         <button
           type="button"
           className="btn btn-secondary btn-xs selfcheck-action-btn"
-          disabled={busyAction !== null}
+          disabled={bossNavigationDisabled}
+          title={isRunning ? bossNavigationHint : undefined}
           onClick={() => void handleFetchPublishedJobs()}
         >
           <RefreshCw size={11} className={busyAction === 'fetch_jobs' ? 'spin' : ''} />
@@ -734,7 +748,8 @@ export function HostingTab({
         <button
           type="button"
           className="btn btn-secondary btn-xs selfcheck-action-btn"
-          disabled={busyAction !== null}
+          disabled={bossNavigationDisabled}
+          title={isRunning ? bossNavigationHint : undefined}
           onClick={() => void handleSelfCheck()}
         >
           <RefreshCw size={11} />
@@ -784,8 +799,8 @@ export function HostingTab({
             <button
               type="button"
               className="btn btn-primary btn-xs"
-              disabled={busyAction !== null}
-              title={busyAction === 'check' ? '正在自检与同步岗位（最多 2 分钟）...' : '执行一键环境自检与开放中岗位同步'}
+              disabled={bossNavigationDisabled}
+              title={isRunning ? bossNavigationHint : '执行一键环境自检与开放中岗位同步'}
               onClick={() => void handleSelfCheck()}
             >
               <RefreshCw size={12} className={busyAction === 'check' ? 'spin' : ''} />
@@ -793,6 +808,7 @@ export function HostingTab({
             </button>
           </div>
         </div>
+        {isRunning && <div className="selfcheck-progress-hint" role="status">{bossNavigationHint}</div>}
 
         {(busyAction === 'check' ||
           busyAction === 'fetch_jobs' ||
@@ -854,7 +870,7 @@ export function HostingTab({
           catalog={selectorCatalog}
           publishedJobs={publishedJobs}
           publishedJobsMeta={publishedJobsMeta}
-          publishedJobsLoading={busyAction === 'check' || busyAction === 'fetch_jobs'}
+          publishedJobsLoading={isRunning || busyAction === 'check' || busyAction === 'fetch_jobs'}
           performanceSync={performanceSync}
           performanceSyncing={busyAction === 'perf_sync'}
           isHostingRunning={isRunning || isPaused}
