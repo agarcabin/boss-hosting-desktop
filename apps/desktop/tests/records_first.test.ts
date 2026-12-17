@@ -3,9 +3,22 @@ import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { buildPlatformHomeUrl } from '../src/lib/authLinks.ts';
 import { formatRecordReason } from '../src/lib/recordReasons.ts';
-import { createRecordPoll } from '../src/lib/recordPolling.ts';
+import { createRecordPoll, recordReadFailure } from '../src/lib/recordPolling.ts';
 
 const source = (name: string) => readFileSync(new URL('../src/' + name, import.meta.url), 'utf8');
+
+test('shows only allowlisted record failure reasons from the host', () => {
+  assert.match(recordReadFailure('records_boss_login_required'), /显示登录页/);
+  assert.match(recordReadFailure(new Error('records_identity_unavailable')), /无法确认 BOSS 账号/);
+  assert.match(recordReadFailure('records_platform_unavailable'), /平台账号/);
+  assert.match(recordReadFailure('records_identity_changed'), /账号已变化/);
+  assert.equal(recordReadFailure('greeting_records_read_failed'), recordReadFailure('reply_records_read_failed'));
+  assert.match(recordReadFailure('RPC `reply.records.list` timed out after 12s'), /响应超时/);
+  assert.match(recordReadFailure('sidecar transport channel closed'), /连接已断开/);
+  for (const error of [new Error('private fixture'), 'records_identity_changed: private fixture', {}]) {
+    assert.equal(recordReadFailure(error), '读取记录失败，请刷新重试。');
+  }
+});
 
 test('keeps a slow same-scope read and shows its empty result', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
-import { createRecordPoll } from './recordPolling';
+import { createRecordPoll, recordReadFailure } from './recordPolling';
 
 export function useRecordPage<T extends { ok: boolean }>(
   read: () => Promise<T>,
@@ -8,13 +8,13 @@ export function useRecordPage<T extends { ok: boolean }>(
 ) {
   const [data, setData] = useState<T | null>(null);
   const [loading, setLoading] = useState(false);
-  const [failed, setFailed] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const pollRef = useRef<ReturnType<typeof createRecordPoll<T>> | null>(null);
   const refresh = useCallback(() => pollRef.current?.refresh(), []);
 
   useLayoutEffect(() => {
     setData(null);
-    setFailed(false);
+    setError(null);
     setLoading(false);
     const poll = createRecordPoll(
       async () => {
@@ -22,9 +22,9 @@ export function useRecordPage<T extends { ok: boolean }>(
         if (!result.ok) throw new Error('records_read_failed');
         return result;
       },
-      () => { setFailed(false); setLoading(true); },
+      () => { setError(null); setLoading(true); },
       (result) => { setData(result); setLoading(false); },
-      () => { setData(null); setFailed(true); setLoading(false); },
+      (reason) => { setData(null); setError(recordReadFailure(reason)); setLoading(false); },
       active ? 5000 : null,
     );
     pollRef.current = poll;
@@ -35,5 +35,5 @@ export function useRecordPage<T extends { ok: boolean }>(
     };
   }, [active, read, runId]);
 
-  return { data, failed, loading, refresh };
+  return { data, error, loading, refresh };
 }

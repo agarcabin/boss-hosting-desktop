@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import ledger
+from adapters.boss_electron import BossElectronAdapter, DocumentInfo
 from candidate_names import CandidateNames
 from chat_archive import chat_archive_keys
 from hosting_sidecar import protocol
@@ -43,7 +44,7 @@ class AccountScopeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(max_workers=1) as pool:
             server.db_path = Path(root) / "ledger.sqlite3"
             self._ledger_fixture(server)
-            for second_read, expected_total in (("boss-a", 3), ("boss-b", 0)):
+            for second_read in ("boss-a", "boss-b", ""):
                 with self.subTest(second_read=second_read):
                     entered.clear()
                     observations = iter((background_identity, lambda: "boss-a", lambda: second_read))
@@ -51,10 +52,42 @@ class AccountScopeTests(unittest.TestCase):
                     server.boss = SimpleNamespace(read_current_native_account_id=observe)
                     background = pool.submit(server._business_record_access)
                     self.assertTrue(entered.wait(2))
-                    result = server._rpc_run_greeting_records({"scope": "all"})
-                    self.assertEqual(result["total_history"], expected_total)
+                    if second_read == "boss-a":
+                        result = server._rpc_run_greeting_records({"scope": "all"})
+                        self.assertEqual(result["total_history"], 3)
+                    else:
+                        error = "records_identity_changed" if second_read else "records_identity_unavailable"
+                        with self.assertRaisesRegex(ProtocolError, error):
+                            server._rpc_run_greeting_records({"scope": "all"})
                     self.assertEqual(background.result(timeout=2)[2], chat_archive_keys("owner", "background-account", "")[0])
                     self.assertEqual(observe.call_count, 3)
+
+    def test_record_pages_distinguish_visible_login_from_unproven_identity_before_storage(self):
+        server = record_server_fixture()
+        server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "fixture-owner")
+        adapter = BossElectronAdapter(backend=Mock())
+        adapter.find_main_windows = Mock(return_value=[SimpleNamespace(hwnd=1)])
+        server.boss = adapter
+        server._open_ledger = Mock(side_effect=AssertionError("unexpected ledger read"))
+        server._open_reply_preferences = Mock(side_effect=AssertionError("unexpected reply read"))
+        login = DocumentInfo((1,), "https://example.test/#/login", 1)
+        hidden_login = DocumentInfo((2,), login.url, 1, is_offscreen=True)
+        workbench = DocumentInfo((3,), "https://www.zhipin.com/web/chat/index", 1)
+        for docs, code in (([login], "records_boss_login_required"), ([], "records_identity_unavailable"),
+                           ([hidden_login, workbench], "records_identity_unavailable")):
+            adapter.discover_documents = Mock(return_value=docs)
+            for read in (server._rpc_run_greeting_records, server._rpc_reply_records_list):
+                for scope in ("recent", "today", "all"):
+                    with self.subTest(code=code, read=read.__name__, scope=scope):
+                        with self.assertRaises(ProtocolError) as failure:
+                            read({"scope": scope, "records_account": ""})
+                        self.assertEqual(failure.exception.message, code)
+        server.platform_client.candidate_name_scope = lambda: ""
+        for read in (server._rpc_run_greeting_records, server._rpc_reply_records_list):
+            with self.assertRaisesRegex(ProtocolError, "records_platform_unavailable"):
+                read({})
+        server._open_ledger.assert_not_called()
+        server._open_reply_preferences.assert_not_called()
 
     def test_slow_native_probe_fails_closed_until_fresh_retry(self):
         server = record_server_fixture()
@@ -81,6 +114,23 @@ class AccountScopeTests(unittest.TestCase):
         server.boss.read_current_native_account_id = lambda: "fresh-account"
         server._record_identity_timeout_seconds = 3.0
         self.assertEqual(server._rpc_records_account({}), chat_archive_keys("owner", "fresh-account", "")[0])
+
+    def test_greeting_database_failure_is_private_and_retry_can_read_the_same_account(self):
+        server = record_server_fixture()
+        server.boss = SimpleNamespace(read_current_native_account_id=lambda: "boss-a")
+        server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "owner")
+        method = "run.greeting_records"
+        server._methods = {method: server._rpc_run_greeting_records}
+        with tempfile.TemporaryDirectory() as root:
+            server.db_path = Path(root) / "ledger.sqlite3"
+            self._ledger_fixture(server)
+            with patch.object(server, "_open_ledger", side_effect=sqlite3.DatabaseError("private fixture")):
+                with self.assertRaises(ProtocolError) as failure:
+                    server._dispatch_for_client(method, {"scope": "all"}, desktop_wire=True)
+            self.assertEqual(failure.exception.message, "greeting_records_read_failed")
+            self.assertIsNone(failure.exception.data)
+            result = server._dispatch_for_client(method, {"scope": "all"}, desktop_wire=True)
+            self.assertEqual(result["total_history"], 3)
 
     def test_knowledge_request_keeps_snapshot_owner_at_credential_selection(self):
         import cloud
@@ -322,7 +372,8 @@ class AccountScopeTests(unittest.TestCase):
         server.platform_client.candidate_name_scope = lambda: "owner-b"
         self.assertEqual(server._rpc_reply_records_list({})["total"], 0)
         server.platform_client.candidate_name_scope = lambda: ""
-        self.assertEqual(server._rpc_reply_records_list({})["sent_records"], [])
+        with self.assertRaisesRegex(ProtocolError, "records_platform_unavailable"):
+            server._rpc_reply_records_list({})
 
     def test_reply_records_use_two_fresh_identity_reads_and_propagate_read_failure(self):
         server = record_server_fixture()

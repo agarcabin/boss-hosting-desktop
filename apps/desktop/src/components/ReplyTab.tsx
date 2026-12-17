@@ -89,7 +89,7 @@ export function ReplyTab({
     limit: RECORDS_PAGE_SIZE,
     offset: page * RECORDS_PAGE_SIZE,
   }), [scope, page, recordsAccount]);
-  const { data: records, failed: recordsFailed, loading: loadingRecords, refresh: loadReplyRecords } =
+  const { data: records, error: recordsError, loading: loadingRecords, refresh: loadReplyRecords } =
     useRecordPage(readRecords, subTab === 'records');
 
   useEffect(() => {
@@ -443,10 +443,11 @@ export function ReplyTab({
               </button>
             ))}
           </div>
+          {recordsError && <div className="empty-hint" role="status">{recordsError}</div>}
           {filter !== 'handoff' && (
             <section className="card card-grow">
               <div className="card-row">
-                <div className="card-header-mini">已发送自动回复明细 ({records?.total ?? 0})</div>
+                <div className="card-header-mini">已发送自动回复明细{records && ` (${records.total})`}</div>
                 <button type="button" className="btn btn-secondary btn-xs" disabled={loadingRecords}
                   onClick={() => void loadReplyRecords()}>
                   <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
@@ -459,8 +460,7 @@ export function ReplyTab({
                 setPage(0);
                 setScope(next);
               }} />
-              {recordsFailed && <div className="empty-hint" role="status">读取回复记录失败，请刷新重试。</div>}
-              {sentRecords.length === 0 && !recordsFailed ? (
+              {sentRecords.length === 0 && !recordsError ? (
                 <div className="empty-hint" role="status">
                   {!records ? '正在读取回复记录…' : '当前范围暂无已发送的自动回复记录。'}
                 </div>
@@ -507,7 +507,14 @@ export function ReplyTab({
           {filter !== 'sent' && (
             <section className="card">
               <div className="card-row">
-                <div className="card-header-mini">当前待人工 ({effectiveTakeovers.length})</div>
+                <div className="card-header-mini">当前待人工{records && ` (${effectiveTakeovers.length})`}</div>
+                {filter === 'handoff' && (
+                  <button type="button" className="btn btn-secondary btn-xs" disabled={loadingRecords}
+                    onClick={() => void loadReplyRecords()}>
+                    <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
+                    刷新记录
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-secondary btn-xs"
@@ -518,7 +525,7 @@ export function ReplyTab({
                 </button>
               </div>
 
-              {effectiveTakeovers.length === 0 ? (
+              {records && effectiveTakeovers.length === 0 ? (
                 <div className="empty-hint empty-hint--ok">
                   <UserCheck size={14} />
                   <span>暂无待人工接管会话</span>

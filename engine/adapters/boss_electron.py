@@ -617,6 +617,10 @@ class BossElectronError(RuntimeError):
     """Base error for BOSS Electron adapter failures."""
 
 
+class NativeLoginRequired(BossElectronError):
+    """A visible document explicitly points to the BOSS login route."""
+
+
 class BlackOrFlatFrameError(BossElectronError):
     """Raised when captured screenshot fails Gate 0 non-black / non-flat assertions."""
 
@@ -4972,8 +4976,7 @@ class BossElectronAdapter:
             self._sleep(min(poll_interval_s, remaining))
 
     @staticmethod
-    def classify_documents(docs: list[DocumentInfo]) -> str:
-        """Distinguish ``login_page`` vs ``workbench_ready`` from discovered UIA3 documents."""
+    def _visible_document_state(docs: list[DocumentInfo]) -> str:
         urls = [d.url or "" for d in docs if not d.is_offscreen]
         if any(LOGIN_ROUTE_RE.search(url) or WEB_LOGIN_ROUTE_RE.search(url) for url in urls):
             return "login_page"
@@ -4987,8 +4990,13 @@ class BossElectronAdapter:
             for url in urls
         ):
             return "workbench_ready"
-        # Visible window with shell loaded but unknown route defaults conservatively to login_page
-        return "login_page"
+        return "unknown"
+
+    @staticmethod
+    def classify_documents(docs: list[DocumentInfo]) -> str:
+        # Workbench actions still treat an unrecognized route as signed out.
+        state = BossElectronAdapter._visible_document_state(docs)
+        return "login_page" if state == "unknown" else state
 
     @staticmethod
     def classify_document_layers(docs: list[DocumentInfo]) -> DocumentLayers:
@@ -5525,7 +5533,10 @@ class BossElectronAdapter:
         if len(windows) != 1:
             return ""
         docs = self.discover_documents(windows[0].hwnd, timeout_s=0.1)
-        if self.classify_documents(docs) != "workbench_ready":
+        state = self._visible_document_state(docs)
+        if state == "login_page":
+            raise NativeLoginRequired()
+        if state != "workbench_ready":
             return ""
         layers = self.classify_document_layers(docs)
         account_docs = [doc for doc in (layers.client_host, layers.shell) if doc is not None]

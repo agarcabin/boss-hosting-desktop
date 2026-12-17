@@ -121,7 +121,7 @@ export function GreetingTab({
     limit: RECORDS_PAGE_SIZE,
     offset: page * RECORDS_PAGE_SIZE,
   }), [filter, scope, page, recordsAccount]);
-  const { data: recordsData, failed: recordsFailed, loading: loadingRecords, refresh: loadRecords } =
+  const { data: recordsData, error: recordsError, loading: loadingRecords, refresh: loadRecords } =
     useRecordPage(readRecords, subTab === 'records', scope === 'recent' ? runStatus.run_id : null);
 
   useEffect(() => {
@@ -381,13 +381,13 @@ export function GreetingTab({
               >
                 <Filter size={10} />
                 <span>{opt.label}</span>
-                <span className="filter-pill__num">{opt.count}</span>
+                {recordsData && <span className="filter-pill__num">{opt.count}</span>}
               </button>
             ))}
           </div>
 
-          {recordsFailed && <div className="empty-hint" role="status">读取招呼记录失败，请刷新重试。</div>}
-          {items.length === 0 && !recordsFailed ? (
+          {recordsError && <div className="empty-hint" role="status">{recordsError}</div>}
+          {items.length === 0 && !recordsError ? (
             <div className="empty-hint" role="status">
               {!recordsData
                 ? '正在从本地台账读取招呼记录...'

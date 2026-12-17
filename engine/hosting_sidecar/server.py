@@ -46,6 +46,7 @@ if _REPLY_BACKEND not in sys.path:
 
 from adapters.boss_electron import (  # noqa: E402
     BossElectronAdapter,
+    NativeLoginRequired,
     is_closed_job_title,
     match_recommend_job_title as BossElectronAdapter_match_job,
     merge_boss_published_jobs,
@@ -917,7 +918,14 @@ class SidecarServer:
         handler = self._methods.get(method)
         if handler is None:
             raise protocol.ProtocolError(protocol.METHOD_NOT_FOUND, f"method_not_found:{method}")
-        raw = handler(params or {})
+        try:
+            raw = handler(params or {})
+        except (sqlite3.Error, OSError):
+            if method == "run.greeting_records":
+                raise protocol.ProtocolError(protocol.INTERNAL_ERROR, "greeting_records_read_failed") from None
+            if method == "reply.records.list":
+                raise protocol.ProtocolError(protocol.INTERNAL_ERROR, "reply_records_read_failed") from None
+            raise
         if not desktop_wire:
             return raw
         return self._adapt_result_for_desktop(method, raw)
@@ -3249,6 +3257,7 @@ class SidecarServer:
             if not pending_done.wait(remaining):
                 raise unavailable
         account = None
+        login_required = False
 
         def finish():
             with self._record_identity_probe_state_lock:
@@ -3257,9 +3266,11 @@ class SidecarServer:
                 done.set()
 
         def read():
-            nonlocal account
+            nonlocal account, login_required
             try:
                 account = self._observe_native_record_account()
+            except NativeLoginRequired:
+                login_required = True
             except Exception:
                 pass
             finally:
@@ -3270,12 +3281,18 @@ class SidecarServer:
         except Exception:
             finish()
             raise
-        if not done.wait(deadline - time.monotonic()) or time.monotonic() >= deadline or account is None:
+        if not done.wait(deadline - time.monotonic()) or time.monotonic() >= deadline:
+            raise unavailable
+        if login_required:
+            raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "records_boss_login_required")
+        if account is None:
             raise unavailable
         return account
 
     def _business_record_access(self, *, strict=False, require_native=False):
         store, owner = self._candidate_name_access()
+        if require_native and not owner:
+            raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "records_platform_unavailable")
         try:
             account = self._read_record_identity(wait_for_probe=strict) if owner else ""
         except protocol.ProtocolError:
@@ -3283,7 +3300,7 @@ class SidecarServer:
                 raise
             account = ""
         if not account:
-            if owner and require_native:
+            if require_native:
                 raise protocol.ProtocolError(protocol.INTERNAL_ERROR, "records_identity_unavailable")
             return store, "", ""
         if owner != self._candidate_name_access()[1]:
@@ -3293,7 +3310,7 @@ class SidecarServer:
         return store, owner, chat_archive_keys(owner, account, "")[0]
 
     def _record_account_is_current(self, owner, account_key, *, strict=False):
-        return (owner, account_key) == self._business_record_access(strict=strict)[1:]
+        return (owner, account_key) == self._business_record_access(strict=strict, require_native=strict)[1:]
 
     def _rpc_records_account(self, _params):
         return self._business_record_access(strict=True)[2]
@@ -4171,7 +4188,7 @@ class SidecarServer:
         scope = self._records_scope(params)
         limit = max(1, min(300, int(params.get("limit") or 100)))
         offset = max(0, int(params.get("offset") or 0))
-        name_store, owner, account_key = self._business_record_access(strict=True)
+        name_store, owner, account_key = self._business_record_access(strict=True, require_native=True)
         if params.get("records_account", account_key) != account_key:
             raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         counts = {"all": 0, "sent": 0, "skipped": 0, "review": 0, "unknown": 0}
@@ -4220,9 +4237,8 @@ class SidecarServer:
                         item.update(candidate_name=name, candidate_name_state="source_full")
                     if conversation_key:
                         item.update(conversation_key=conversation_key, chat_link_state="linked")
-        if account_key and not self._record_account_is_current(owner, account_key, strict=True):
-            items, latest_run_id, total_history = [], None, 0
-            counts = dict.fromkeys(counts, 0)
+        if not self._record_account_is_current(owner, account_key, strict=True):
+            raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         return {
             "ok": True, "items": items, "counts": counts, "filter": decision,
             "scope": scope, "effective_scope": effective_scope,
@@ -4242,14 +4258,14 @@ class SidecarServer:
         scope = self._records_scope(params)
         offset = max(0, int(params.get("offset") or 0))
         today = self._records_today()
+        name_store, owner, account_key = self._business_record_access(strict=True, require_native=True)
+        if params.get("records_account", account_key) != account_key:
+            raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         status = self.auto_reply_controller.status(combined_active=self._is_combined_reply_active())
         recent_run_id = getattr(self, "_active_run_id", None) if status.get("combined_active") else status.get("latest_run_id")
         # These fields describe live controller state and are not scoped record data.
         status.pop("active_candidate_label", None)
         status.pop("latest_run_id", None)
-        name_store, owner, account_key = self._business_record_access(strict=True, require_native=True)
-        if params.get("records_account", account_key) != account_key:
-            raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         total = 0
         sent_records: list[dict[str, Any]] = []
         # Check every owned reference before deduplication, date filtering or pagination.
@@ -4349,7 +4365,7 @@ class SidecarServer:
                 return reader.resolve(key, source_name=inline)[0] or None
 
             takeovers = self._flatten_takeovers(takeovers_data, handoff_name=handoff_name)
-        if account_key and not self._record_account_is_current(owner, account_key, strict=True):
+        if not self._record_account_is_current(owner, account_key, strict=True):
             raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         return {
             "ok": True,
