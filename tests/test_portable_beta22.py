@@ -1,5 +1,6 @@
 """The bridge must keep a shipped beta.22 split transaction recoverable on Windows."""
 import ctypes
+import io
 from pathlib import Path
 import shutil
 import sys
@@ -131,8 +132,11 @@ class TestLegacyRecovery(unittest.TestCase):
         old_digest = bridge.updater.compute_file_sha256(official)
         before = bridge.manifest(install)
         transaction = bridge.manifest(install / ".portable-update")
-        with patch.object(bridge, "OLD_SHA256", old_digest):
+        output = io.BytesIO()
+        with io.TextIOWrapper(output, encoding="cp1252", errors="strict") as redirected, \
+                patch.object(sys, "stdout", redirected), patch.object(bridge, "OLD_SHA256", old_digest):
             session = bridge.filesystem_path(bridge.maintain(bridge.display_path(install), official))
+            self.assertIn(session.name.encode("ascii"), output.getvalue())
         self.assertTrue(session.parent.samefile(install.parent))
         self.assertFalse(session.parent.samefile(different_parent))
         self.assertEqual(bridge.manifest(session / "original-install"), before)

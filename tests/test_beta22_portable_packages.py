@@ -1,6 +1,7 @@
 """Opt-in Windows package regression. Inputs are read-only, all mutations use a private copy."""
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -85,6 +86,7 @@ import os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import portable_beta22
+sys.stdout.reconfigure(encoding='cp1252', errors='strict')
 rename = Path.rename
 def interrupt(source, destination):
     result = rename(source, destination)
@@ -190,6 +192,21 @@ updater.generate_portable_apply_scripts(staged_dir=root/'legacy-stage', install_
             self.assertEqual(runtime, bridge.manifest(install / "runtime"))
             self.assertEqual((install / "local-state.fixture").read_bytes(), b"preserve")
 
+            # Cross the two hosts in the disposable copies, leaving both engines
+            # at their verified locations. Both preflights must reject the mix.
+            reference = session / "official-beta22"
+            for host_root, engine_root in ((reference, install), (install, reference)):
+                with self.subTest(mixed_engine=engine_root.name):
+                    host = engine_root / bridge.HOST
+                    saved = host.rename(root / "saved-host.exe")
+                    try:
+                        shutil.copyfile(host_root / bridge.HOST, host)
+                        mixed = run([str(host), "--verify-installed-pair"], cwd=state,
+                                    capture_output=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+                        self.assertEqual(mixed.returncode, 1, "Mixed host and engine must fail preflight")
+                    finally:
+                        saved.replace(host)
+
             # Use the package smoke's pipe client with an offline adapter so a local run
             # never observes the user's BOSS desktop. The host and Python are the installed ones.
             fixture = root / "sidecar.py"
@@ -200,6 +217,8 @@ from unittest.mock import Mock
 root = Path(__file__).parent
 engine = Path(sys.executable).resolve().parents[2] / 'engine'
 assert engine.samefile(root / 'fixed/engine')
+assert Path(sys.executable).samefile(root / 'fixed/runtime/python/python.exe')
+assert 'PYTHONHOME' not in os.environ and 'PYTHONPATH' not in os.environ
 sys.path.insert(0, str(engine))
 from hosting_sidecar import server
 class Offline(server.SidecarServer):
@@ -216,11 +235,26 @@ server.main(server_factory=Offline)
             entry = "$server = Join-Path $bundleRoot 'engine/hosting_sidecar/server.py'"
             self.assertEqual(smoke.count(entry), 1)
             probe = root / "probe.ps1"
+            # Exercise Windows PowerShell's BOM-producing .NET Framework stdin
+            # writer, even on developer machines with a legacy console code page.
             probe.write_text(smoke.replace(entry, "$server = Join-Path $PSScriptRoot 'sidecar.py'"), encoding="utf-8-sig")
+            launcher = root / "probe-launcher.ps1"
+            launcher.write_text("""
+$original = [Console]::InputEncoding
+try {
+    [Console]::InputEncoding = [Text.UTF8Encoding]::new($true)
+    & (Join-Path $PSScriptRoot 'probe.ps1') @args
+} finally { [Console]::InputEncoding = $original }
+""", encoding="utf-8-sig")
+            env = {**os.environ, "PYTHONHOME": str(root / "foreign"), "PYTHONPATH": str(root / "foreign")}
             result = run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                          "-File", str(probe), str(install), str(state), bridge.TARGET, "beta"],
-                         timeout=150, capture_output=True)
-            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                          "-File", str(launcher), str(install), str(state), bridge.TARGET, "beta"],
+                         env=env, timeout=150, capture_output=True)
+            # PowerShell appends local script paths and source lines to stderr.
+            reason = re.search(rb"(?m)^(Bundled sidecar before pipe connection|Bundled Python imports) "
+                               rb"exited with code -?\d+ \((child error|invalid stdin bootstrap|dependency import failed)\)",
+                               result.stderr)
+            self.assertEqual(result.returncode, 0, reason[0].decode("ascii") if reason else "package probe failed")
 
 
 if __name__ == "__main__":

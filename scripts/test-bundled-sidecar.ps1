@@ -35,6 +35,7 @@ function New-BundledPythonProcess([string] $Arguments) {
     $start.WorkingDirectory = $stateRoot
     $start.UseShellExecute = $false
     $start.RedirectStandardInput = $true
+    $start.RedirectStandardError = $true
     $start.EnvironmentVariables.Clear()
     $start.EnvironmentVariables['SystemRoot'] = $env:SystemRoot
     $start.EnvironmentVariables['windir'] = $env:windir
@@ -49,7 +50,30 @@ function New-BundledPythonProcess([string] $Arguments) {
     $start.EnvironmentVariables['HTTP_PROXY'] = 'http://127.0.0.1:1'
     $start.EnvironmentVariables['HTTPS_PROXY'] = 'http://127.0.0.1:1'
     $start.EnvironmentVariables['NO_PROXY'] = ''
-    return [Diagnostics.Process]::Start($start)
+    $utf8NoBom = [Text.UTF8Encoding]::new($false)
+    if ($start.PSObject.Properties['StandardInputEncoding']) {
+        $start.StandardInputEncoding = $utf8NoBom
+        $process = [Diagnostics.Process]::Start($start)
+    } else {
+        # .NET Framework constructs the stdin writer (including its preamble)
+        # during Start, using Console.InputEncoding.
+        $previous = [Console]::InputEncoding
+        try {
+            [Console]::InputEncoding = $utf8NoBom
+            $process = [Diagnostics.Process]::Start($start)
+        } finally { [Console]::InputEncoding = $previous }
+    }
+    $process | Add-Member -NotePropertyName ErrorText -NotePropertyValue ($process.StandardError.ReadToEndAsync())
+    return $process
+}
+
+function Assert-ProcessExit($Process, [string] $Label) {
+    if ($Process.ExitCode -eq 0) { return }
+    $reason = 'child error'
+    $errors = $Process.ErrorText.GetAwaiter().GetResult()
+    if ($errors -match '(?m)^ValueError: invalid_or_missing_stdin_bearer_token\s*$') { $reason = 'invalid stdin bootstrap' }
+    elseif ($errors -match '(?m)^(ModuleNotFoundError|ImportError):') { $reason = 'dependency import failed' }
+    throw "$Label exited with code $($Process.ExitCode) ($reason)"
 }
 
 function Wait-ForProcess($Process, [string] $Label) {
@@ -58,7 +82,7 @@ function Wait-ForProcess($Process, [string] $Label) {
         $Process.WaitForExit()
         throw "$Label timed out"
     }
-    if ($Process.ExitCode -ne 0) { throw "$Label exited with code $($Process.ExitCode)" }
+    Assert-ProcessExit $Process $Label
 }
 
 $imports = New-BundledPythonProcess '-I -B -c "import shutil; assert shutil.which(''python.exe'') is None; import comtypes, cryptography, cv2, openpyxl, PIL, pypdf, sqlite3"'
@@ -76,9 +100,21 @@ try {
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
     try { $rng.GetBytes($random) } finally { $rng.Dispose() }
     $nonce = [BitConverter]::ToString($random).Replace('-', '').ToLowerInvariant()
-    $sidecar.StandardInput.WriteLine($nonce)
-    $sidecar.StandardInput.Close()
-    if (-not $connection.Wait(15000)) { throw 'Bundled sidecar did not connect to the named pipe' }
+    try {
+        $sidecar.StandardInput.WriteLine($nonce)
+        $sidecar.StandardInput.Close()
+    } catch {
+        if ($sidecar.WaitForExit(1000)) { Assert-ProcessExit $sidecar 'Bundled sidecar before pipe connection' }
+        throw 'Bundled sidecar stdin bootstrap write failed'
+    }
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while (-not $connection.Wait(100)) {
+        if ($sidecar.HasExited) {
+            Assert-ProcessExit $sidecar 'Bundled sidecar before pipe connection'
+            throw 'Bundled sidecar exited with code 0 before pipe connection'
+        }
+        if ($deadline.ElapsedMilliseconds -ge 15000) { throw 'Bundled sidecar did not connect to the named pipe' }
+    }
 
     $utf8 = [Text.UTF8Encoding]::new($false)
     $writer = [IO.StreamWriter]::new($pipe, $utf8, 1024, $true)
@@ -134,7 +170,7 @@ try {
         $healthAfterRecords.state_dir -ne $stateRoot -or $healthAfterRecords.boss_running) {
         throw 'Bundled sidecar health check failed after both record RPCs'
     }
-    Write-Host "Bundled Python, both record access denials, and subsequent named-pipe health passed ($Version, $bundleRoot)"
+    Write-Host "Bundled Python, both record access denials, and subsequent named-pipe health passed ($Version)"
 } finally {
     $pipe.Dispose()
     if ($sidecar) {

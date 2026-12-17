@@ -208,7 +208,7 @@ def maintain(install: Path, old_zip: Path, target_zip: Path | None = None) -> Pa
     if install == install.parent or any(filesystem_path(p).resolve().is_relative_to(install) for p in inputs):
         raise ValueError("Run the external tool, interpreter and packages from outside the installation")
     session = Path(tempfile.mkdtemp(prefix=".maintenance-", dir=install.parent))
-    print(f"Maintenance files: {display_path(session)}", flush=True)
+    print(f"Maintenance directory beside installation: {session.name}", flush=True)
     old = session / "official-beta22"
     with filesystem_path(old_zip).open("rb") as stream:
         if updater._stream_sha256(stream) != OLD_SHA256:
