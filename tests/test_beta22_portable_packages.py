@@ -1,6 +1,7 @@
 """Opt-in Windows package regression. Inputs are read-only, all mutations use a private copy."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,16 +15,102 @@ import portable_beta22 as bridge
 import updater
 
 
-@unittest.skipUnless(sys.platform == "win32" and all(os.environ.get(name) for name in
-                     ("TEST_BETA22_ZIP", "TEST_BETA23_ZIP", "TEST_BETA23_SHA256")),
-                     "requires the official beta.22 and a checksum-verified beta.23 test artifact")
+PACKAGE_ENV = ("TEST_BETA22_ZIP", "TEST_BETA23_ZIP", "TEST_BETA23_SHA256")
+
+
+def package_inputs_available():
+    return sys.platform == "win32" and all(os.environ.get(name) for name in PACKAGE_ENV)
+
+
 class TestPortablePackages(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not package_inputs_available():
+            raise unittest.SkipTest("requires Windows and both portable test artifacts")
+        cls.old = Path(os.environ["TEST_BETA22_ZIP"]).resolve(strict=True)
+        cls.target = Path(os.environ["TEST_BETA23_ZIP"]).resolve(strict=True)
+        cls.expected = os.environ["TEST_BETA23_SHA256"]
+        if (updater.compute_file_sha256(cls.old) != bridge.OLD_SHA256 or
+                updater.compute_file_sha256(cls.target) != cls.expected):
+            raise ValueError("Portable regression archive checksum mismatch")
+
+    def test_deep_split_recovery_survives_two_process_terminations(self):
+        import _winapi
+
+        with tempfile.TemporaryDirectory(prefix="portable-deep-") as tmp:
+            root = Path(tmp)
+            parent = root / ("合成 工作目录 " + "a" * 60) / ("b" * 75)
+            stem = str(parent / "固定 安装 ")
+            install = Path(stem + "c" * (270 - len(stem)))
+            self.assertEqual(len(str(install)), 270)
+            deep = bridge.filesystem_path(install)
+            try:
+                deep.mkdir(parents=True)
+                with self.old.open("rb") as stream:
+                    updater.safe_extract_zip(stream, deep)
+                expected = bridge.manifest(deep)
+                work = deep / ".portable-update"
+                fragments = work / "failed-engine/engine"
+                fragments.parent.mkdir(parents=True)
+                (deep / "engine").rename(fragments)
+                (deep / bridge.HOST).rename(work / "previous.exe")
+                (deep / "engine").mkdir()
+                version = deep / "engine/version.json"
+                (fragments / "version.json").rename(version)
+                (work / "pending").touch()
+                (deep / "local-state.fixture").write_bytes(b"preserve")
+                original = bridge.manifest(deep)
+
+                handle = _winapi.CreateFile(str(version), 0x80000000, 0, 0, 3, 0x80, 0)
+                try:
+                    with self.assertRaises(PermissionError):
+                        bridge.maintain(install, self.old)
+                finally:
+                    _winapi.CloseHandle(handle)
+
+                def snapshot():
+                    files = bridge.manifest(deep)
+                    files.pop(".portable-update.lock", None)
+                    return files
+
+                self.assertEqual(snapshot(), original)
+                transaction = bridge.manifest(work)
+                locked_session = next(deep.parent.glob(".maintenance-*"))
+                self.assertFalse((locked_session / "original-install").exists())
+                shutil.rmtree(locked_session)
+                for checkpoint, exit_code in (("publish-file", 81), ("publish-host", 82)):
+                    with self.subTest(checkpoint=checkpoint):
+                        completed = subprocess.run([sys.executable, "-I", "-B", "-c", """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import portable_beta22
+rename = Path.rename
+def interrupt(source, destination):
+    result = rename(source, destination)
+    if source.name == sys.argv[4]:
+        os._exit(int(sys.argv[5]))
+    return result
+Path.rename = interrupt
+portable_beta22.maintain(Path(sys.argv[2]), Path(sys.argv[3]))
+""", str(ROOT / "engine"), str(install), str(self.old), checkpoint, str(exit_code)],
+                                                   timeout=240, capture_output=True)
+                        self.assertEqual(completed.returncode, exit_code, completed.stderr)
+                        self.assertTrue((work / "pending").is_file())
+                        self.assertEqual(bridge.manifest(work), transaction)
+                        self.assertEqual((deep / bridge.HOST).is_file(), checkpoint == "publish-host")
+                session = bridge.filesystem_path(bridge.maintain(install, self.old))
+                self.assertFalse(work.exists())
+                self.assertEqual(bridge.manifest(session / "legacy-transaction"), transaction)
+                snapshots = [bridge.manifest(path / "original-install") for path in
+                             deep.parent.glob(".maintenance-*") if path != session]
+                self.assertIn(original, snapshots)
+                self.assertEqual(snapshot(), {**expected, "local-state.fixture": original["local-state.fixture"]})
+            finally:
+                shutil.rmtree(deep.parent)
+
     def test_shipped_script_lock_recovery_and_fixed_path_sidecar(self):
-        old = Path(os.environ["TEST_BETA22_ZIP"]).resolve(strict=True)
-        target = Path(os.environ["TEST_BETA23_ZIP"]).resolve(strict=True)
-        expected = os.environ["TEST_BETA23_SHA256"]
-        self.assertEqual(updater.compute_file_sha256(old), bridge.OLD_SHA256)
-        self.assertEqual(updater.compute_file_sha256(target), expected)
+        old, target, expected = self.old, self.target, self.expected
         run = subprocess.run
         with tempfile.TemporaryDirectory(prefix="portable-beta22-package-") as tmp:
             root = Path(tmp)
@@ -55,7 +142,7 @@ try {
 """, encoding="utf-8-sig")
 
             def apply(script, mode):
-                return run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                return run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
                             str(wrapper), str(script), str(install), mode], capture_output=True, timeout=240)
 
             # Run the published generator in a separate interpreter to avoid module reuse.
@@ -89,7 +176,7 @@ updater.generate_portable_apply_scripts(staged_dir=root/'legacy-stage', install_
                     self.assertNotEqual(apply(args[-1], "lock").returncode, 0)
                     self.assertEqual(bridge.manifest(install / "engine"), old_engine)
                     result = apply(args[-1], "verify")
-                    result.check_returncode()
+                    self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
                     return result
                 return run(args, **kwargs)
 
@@ -129,5 +216,15 @@ server.main(server_factory=Offline)
             self.assertEqual(smoke.count(entry), 1)
             probe = root / "probe.ps1"
             probe.write_text(smoke.replace(entry, "$server = Join-Path $PSScriptRoot 'sidecar.py'"), encoding="utf-8-sig")
-            run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(probe),
-                 str(install), str(state), bridge.TARGET, "beta"], check=True, timeout=150, capture_output=True)
+            result = run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                          "-File", str(probe), str(install), str(state), bridge.TARGET, "beta"],
+                         timeout=150, capture_output=True)
+            self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+
+
+if __name__ == "__main__":
+    if not package_inputs_available():
+        sys.exit("Required portable package regression needs Windows and both verified archive inputs")
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestPortablePackages)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    sys.exit(0 if result.wasSuccessful() and not result.skipped and result.testsRun == suite.countTestCases() else 1)

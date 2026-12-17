@@ -125,7 +125,7 @@ boss-hosting-desktop/
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.0.1-x64.exe`、`BossHostingDesktop-0.0.1-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
   - 非 `main` 分支手动运行打包验证时，预发布版本使用 `beta` 通道，与包内 Sidecar 的版本推断一致；
-  - beta.23 分支 CI 的规范便携包随附中文恢复说明，另有独立手工分发候选制品。手工整包复用规范 ZIP 字节，工具包抽取已有入口及依赖，候选清单绑定构建提交与完整文件摘要。
+  - beta.23 分支 CI 的规范便携包随附中文恢复说明，另有独立手工分发候选制品。手工整包复用规范 ZIP 字节，工具包抽取已有入口及依赖，候选清单绑定构建提交与完整文件摘要。`beta` 分支打包须通过 Windows 隔离实包回归，候选装配须回读五件资产验证绑定。
   - 带 `-beta`/`-rc` 的 `v*` 标签在 GitHub Releases 自动标记为 Pre-release。
 
 ### 2. 自动更新闭环与防历史 `v0.1.0` 回退保护
@@ -257,6 +257,11 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### Beta.23 分支打包实包回归 — `2026-12-17`
+
+- `beta` 分支 Windows 打包强制使用固定 SHA-256 的官方 beta.22 ZIP 和同次构建的 beta.23 ZIP。实包回归验证 270 字符中文空格路径的文件锁拒绝、两次进程中断后原地恢复，以及独立固定路径升级后的宿主配对和隔离侧车 RPC。缺少输入、回归跳过或校验失败会使打包失败。
+- 候选装配回读五件文件的全名、具名摘要、ZIP 内容和构建提交绑定。正式摘要链与图形宿主重启仍待验收。
 
 ### Beta.23 本地集成冻结 — `2026-12-17`
 

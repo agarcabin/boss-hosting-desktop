@@ -238,6 +238,39 @@ jobs:
           RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
         run: ./scripts/test-windows-packages.ps1 -Artifacts release-artifacts -Version $env:ARTIFACT_VERSION -Channel $env:RELEASE_CHANNEL
 
+      - name: Require beta.23 isolated portable package regression
+        if: github.ref == 'refs/heads/beta' && steps.meta.outputs.artifact_version == '0.0.2-beta.23'
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP "beta23-portable-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $old = 'BossHostingDesktop-0.0.2-beta.22-win64-portable.zip'
+          gh release download v0.0.2-beta.22 --repo agarcabin/boss-hosting-desktop --pattern $old --dir $root
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the official beta.22 portable baseline' }
+          $new = 'BossHostingDesktop-0.0.2-beta.23-win64-portable.zip'
+          $manifest = Get-Content -Raw -LiteralPath 'release-artifacts/release-manifest.json' | ConvertFrom-Json
+          if ($env:RELEASE_CHANNEL -cne 'beta' -or $manifest.channel -cne 'beta' -or
+              $manifest.version -cne '0.0.2-beta.23' -or $manifest.epoch -ne 2 -or $manifest.portable_file -cne $new) {
+            throw 'Unexpected beta.23 package metadata'
+          }
+          $expected = $manifest.portable_sha256
+          $checksum = Get-Content -Raw -LiteralPath "release-artifacts/$new.sha256"
+          if ($expected -cnotmatch '^[0-9a-f]{64}$' -or $checksum.Trim() -cne "$expected  $new") {
+            throw 'Missing or mismatched beta.23 build checksum'
+          }
+          $env:TEST_BETA22_ZIP = Join-Path $root $old
+          $env:TEST_BETA23_ZIP = (Resolve-Path -LiteralPath "release-artifacts/$new").Path
+          $env:TEST_BETA23_SHA256 = $expected
+          $env:TEMP = $root
+          $env:TMP = $root
+          Remove-Item Env:GH_TOKEN
+          python -I -B tests/test_beta22_portable_packages.py
+          if ($LASTEXITCODE -ne 0) { throw 'Required beta.23 portable package regression failed' }
+
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:

@@ -1,6 +1,7 @@
 """Assemble the branch CI candidate from the canonical portable bundle."""
 
 import argparse
+import filecmp
 import hashlib
 import json
 from pathlib import Path
@@ -73,6 +74,43 @@ def assemble(repo: Path, artifacts: Path, output: Path, commit: str) -> None:
         "assets": {asset.name: sha256(asset) for asset in sorted(assets.iterdir())},
     }
     (output / "candidate-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    verify_candidate(repo, artifacts, output, commit)
+
+
+def verify_candidate(repo: Path, artifacts: Path, output: Path, commit: str) -> None:
+    portable = artifacts / PORTABLE
+    canonical_digest = sha256(portable)
+    assets = output / "assets"
+    checksum = f"{PORTABLE}.sha256"
+    names = {MANUAL, TOOLS, checksum, f"{MANUAL}.sha256", f"{TOOLS}.sha256"}
+    if {path.name for path in assets.iterdir()} != names:
+        raise ValueError("Expected exactly five manual candidate files")
+    digests = {name: sha256(assets / name) for name in names}
+    expected = {
+        "schema": 1,
+        "version": VERSION,
+        "source_commit": commit,
+        "canonical_portable": {"name": PORTABLE, "sha256": canonical_digest},
+        "assets": digests,
+    }
+    if json.loads((output / "candidate-manifest.json").read_text(encoding="utf-8")) != expected:
+        raise ValueError("Manual candidate manifest does not bind the checkout and files")
+    if not filecmp.cmp(portable, assets / MANUAL, shallow=False):
+        raise ValueError("Manual archive differs from the canonical portable archive")
+    if (assets / checksum).read_bytes() != (artifacts / checksum).read_bytes():
+        raise ValueError("Candidate canonical checksum differs from the build checksum")
+    if (assets / checksum).read_text(encoding="ascii").strip() != f"{canonical_digest}  {PORTABLE}":
+        raise ValueError("Candidate canonical checksum has an unexpected name or digest")
+    for name in (MANUAL, TOOLS):
+        if (assets / f"{name}.sha256").read_text(encoding="ascii") != f"{digests[name]}  {name}":
+            raise ValueError(f"Incorrect candidate checksum for {name}")
+    with ZipFile(assets / TOOLS) as archive:
+        if sorted(archive.namelist()) != sorted(TOOL_FILES):
+            raise ValueError("Candidate recovery tools have unexpected members")
+        for name in TOOL_FILES:
+            if archive.read(name) != (repo / name).read_bytes():
+                raise ValueError(f"Packaged recovery tool differs from checkout: {name}")
+    print(f"Verified five manual candidate assets for {commit}")
 
 
 if __name__ == "__main__":
