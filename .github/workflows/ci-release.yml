@@ -198,6 +198,10 @@ jobs:
             throw "Expected compiled Tauri host executable at $hostExe"
           }
           Copy-Item $hostExe -Destination (Join-Path $portableStage "boss-hosting-desktop.exe") -Force
+          if ($env:GITHUB_REF.StartsWith('refs/heads/') -and $channel -eq 'beta' -and $version -eq '0.0.2-beta.23') {
+            New-Item -ItemType Directory -Path (Join-Path $portableStage 'docs') | Out-Null
+            Copy-Item -LiteralPath 'docs/BETA22-PORTABLE-RECOVERY.md' -Destination (Join-Path $portableStage 'docs')
+          }
           $portableName = "BossHostingDesktop-$version-win64-portable.zip"
           $zipPath = Join-Path $releaseOut $portableName
           [IO.Compression.ZipFile]::CreateFromDirectory($portableStage, $zipPath)
@@ -239,6 +243,19 @@ jobs:
         with:
           name: ${{ steps.meta.outputs.artifact_name }}
           path: release-artifacts/*
+          retention-days: 30
+
+      - name: Assemble beta.23 branch-only manual distribution candidate
+        if: startsWith(github.ref, 'refs/heads/') && steps.meta.outputs.channel == 'beta' && steps.meta.outputs.artifact_version == '0.0.2-beta.23'
+        run: python scripts/assemble-beta23-manual.py --artifacts release-artifacts --output manual-candidate --commit "$env:GITHUB_SHA"
+
+      - name: Upload beta.23 manual candidate for CI validation
+        if: startsWith(github.ref, 'refs/heads/') && steps.meta.outputs.channel == 'beta' && steps.meta.outputs.artifact_version == '0.0.2-beta.23'
+        uses: actions/upload-artifact@v4
+        with:
+          name: boss-hosting-desktop-beta23-manual-candidate
+          path: manual-candidate/
+          if-no-files-found: error
           retention-days: 30
 
       - name: Publish GitHub Release on version tag

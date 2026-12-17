@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 import portable_beta22 as bridge
@@ -100,3 +101,53 @@ class TestLegacyRecovery(unittest.TestCase):
         finally:
             _winapi.CloseHandle(handle)
         self.recover()
+
+    def test_maintenance_preserves_deep_unicode_snapshot_and_nested_transaction(self):
+        root = self.install.parent
+        self.addCleanup(shutil.rmtree, bridge.filesystem_path(root))
+        deep = bridge.filesystem_path(root / ("合成 工作目录 " + "a" * 77) / ("b" * 90))
+        deep.mkdir(parents=True)
+        install = deep / "固定 安装"
+        self.install.rename(install)
+        runtime_data = install / "runtime" / ("d" * 90) / ("e" * 90) / "fixture.dat"
+        runtime_data.parent.mkdir(parents=True)
+        runtime_data.write_bytes(b"opaque fixture")
+        self.assertGreater(len(str(bridge.display_path(runtime_data))), 260)
+
+        official = root / "old.zip"
+        with ZipFile(official, "w") as archive:
+            archive.writestr("runtime/" + "f" * 90 + "/" + "g" * 90 + "/opaque", b"fixture")
+            for source in self.old.rglob("*"):
+                if source.is_file():
+                    archive.write(source, source.relative_to(self.old).as_posix())
+        old_digest = bridge.updater.compute_file_sha256(official)
+        before = bridge.manifest(install)
+        transaction = bridge.manifest(install / ".portable-update")
+        with patch.object(bridge, "OLD_SHA256", old_digest):
+            session = bridge.filesystem_path(bridge.maintain(bridge.display_path(install), official))
+        self.assertEqual(session.parent, install.parent)
+        self.assertEqual(bridge.manifest(session / "original-install"), before)
+        self.assertEqual(bridge.manifest(session / "legacy-transaction"), transaction)
+        self.assertEqual(bridge.manifest(install / "engine"), bridge.manifest(self.old / "engine"))
+        self.assertEqual(runtime_data.read_bytes(), b"opaque fixture")
+
+    def test_maintenance_rejects_reparse_ancestors_and_tree_entries(self):
+        import _winapi
+
+        link = self.install.parent / "alias"
+        _winapi.CreateJunction(str(self.install), str(link))
+        try:
+            with self.assertRaisesRegex(ValueError, "Reparse point"):
+                bridge.maintain(link / "engine", self.old / "unused.zip")
+        finally:
+            link.rmdir()
+
+        link = self.engine / "alias"
+        _winapi.CreateJunction(str(self.old), str(link))
+        try:
+            with self.assertRaisesRegex(ValueError, "Reparse point"):
+                self.recover()
+            self.assertFalse((self.session / "original-install").exists())
+            self.assertTrue((self.work / "pending").exists())
+        finally:
+            link.rmdir()

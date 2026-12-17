@@ -21,6 +21,32 @@ OLD_SHA256 = "870ca414ffb98ceaf08cc6b655938f29d67dbd0d8a6265fc94ee9b0780ba511f"
 TARGET = "0.0.2-beta.23"
 
 
+def display_path(path: Path) -> Path:
+    """Use ordinary Windows spelling at the CLI and PowerShell boundary."""
+    value = str(path)
+    if value.startswith("\\\\?\\UNC\\"):
+        return Path("\\\\" + value[8:])
+    if value.startswith("\\\\?\\"):
+        return Path(value[4:])
+    return path
+
+
+def filesystem_path(path: Path) -> Path:
+    """Normalize before adding the prefix that disables Win32 path parsing."""
+    original = str(path)
+    path = display_path(path)
+    if original.startswith("\\\\?\\") and not path.is_absolute():
+        raise ValueError("Unsupported Windows device path")
+    path = Path(os.path.abspath(path))
+    value = str(path)
+    if (not path.is_absolute() or value.startswith(("\\\\.\\", "\\\\?\\")) or
+            any(":" in part or part.endswith((".", " ")) for part in path.parts[1:])):
+        raise ValueError("Requires an ordinary absolute Windows file path")
+    if value.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + value[2:])
+    return Path("\\\\?\\" + value)
+
+
 def ordinary(path: Path) -> None:
     if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise ValueError("Reparse point in portable installation or backup path")
@@ -55,7 +81,10 @@ def update_lock(install: Path):
 
 
 def verify_pair(root: Path):
-    subprocess.run([str(root / HOST), "--verify-installed-pair"], cwd=root,
+    host = filesystem_path(root / HOST)
+    # Supply lpApplicationName explicitly. The preflight finds its bundle from
+    # its own executable, so it need not set a potentially overlong process cwd.
+    subprocess.run([str(host), "--verify-installed-pair"], executable=str(host),
                    check=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
 
 
@@ -167,7 +196,7 @@ def recover(install: Path, old: Path, session: Path, *, before_upgrade: bool):
 def maintain(install: Path, old_zip: Path, target_zip: Path | None = None) -> Path:
     if os.name != "nt":
         raise RuntimeError("Requires Windows")
-    install = install.absolute()
+    install = filesystem_path(install)
     for ancestor in (*reversed(install.parents), install):
         ordinary(ancestor)
     install = install.resolve(strict=True)
@@ -176,12 +205,12 @@ def maintain(install: Path, old_zip: Path, target_zip: Path | None = None) -> Pa
     inputs = [Path(__file__), Path(sys.executable), old_zip]
     if target_zip:
         inputs.append(target_zip)
-    if install == install.parent or any(p.resolve().is_relative_to(install) for p in inputs):
+    if install == install.parent or any(filesystem_path(p).resolve().is_relative_to(install) for p in inputs):
         raise ValueError("Run the external tool, interpreter and packages from outside the installation")
-    session = Path(tempfile.mkdtemp(prefix=install.name + "-maintenance-", dir=install.parent))
-    print(f"Maintenance files: {session}", flush=True)
+    session = Path(tempfile.mkdtemp(prefix=".maintenance-", dir=install.parent))
+    print(f"Maintenance files: {display_path(session)}", flush=True)
     old = session / "official-beta22"
-    with old_zip.open("rb") as stream:
+    with filesystem_path(old_zip).open("rb") as stream:
         if updater._stream_sha256(stream) != OLD_SHA256:
             raise ValueError("Official beta.22 archive digest mismatch")
         stream.seek(0)
@@ -191,8 +220,8 @@ def maintain(install: Path, old_zip: Path, target_zip: Path | None = None) -> Pa
         # Only the official versioned release checksum is eligible in production.
         digest = updater.DesktopUpdater().official_portable_sha256(TARGET)
         scripts = updater.generate_portable_apply_scripts(
-            staged_dir=session / "target", install_dir=install, target_version=TARGET,
-            archive=target_zip, trusted_sha256=digest, script_dir=session,
+            staged_dir=display_path(session) / "target", install_dir=display_path(install), target_version=TARGET,
+            archive=filesystem_path(target_zip), trusted_sha256=digest, script_dir=display_path(session),
             previous_host_sha256=updater.compute_file_sha256(old / HOST),
             previous_engine_hashes=manifest(old / "engine"),
         )
@@ -200,7 +229,7 @@ def maintain(install: Path, old_zip: Path, target_zip: Path | None = None) -> Pa
     if target_zip:
         subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                         "-File", scripts["ps1_path"]], check=True)
-    return session
+    return display_path(session)
 
 
 if __name__ == "__main__":
