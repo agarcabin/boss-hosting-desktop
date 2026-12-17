@@ -37,6 +37,7 @@ interface BossJobMappingPanelProps {
   publishedJobs: BossPublishedJob[];
   publishedJobsMeta: Omit<BossPublishedJobsResult, 'jobs'> | null;
   publishedJobsLoading?: boolean;
+  publishedJobsDisabled?: boolean;
   performanceSync: PerformanceSyncStatus | null;
   performanceSyncing?: boolean;
   isHostingRunning?: boolean;
@@ -115,6 +116,7 @@ export function BossJobMappingPanel({
   publishedJobs,
   publishedJobsMeta,
   publishedJobsLoading = false,
+  publishedJobsDisabled = false,
   performanceSync,
   performanceSyncing = false,
   isHostingRunning = false,
@@ -428,7 +430,7 @@ export function BossJobMappingPanel({
           <button
             type="button"
             className="btn btn-secondary btn-xs"
-            disabled={busyTop !== null || performanceSyncing || publishedJobsLoading}
+            disabled={publishedJobsDisabled || busyTop !== null || performanceSyncing || publishedJobsLoading}
             onClick={() => void handleFetchClick()}
             title="从当前已登录的 BOSS 账号拉取全部已发布岗位、实时指标与昨日业绩"
           >
@@ -488,10 +490,10 @@ export function BossJobMappingPanel({
             <button
               type="button"
               className="btn btn-primary btn-xs"
-              disabled={busyTop !== null || publishedJobsLoading}
+              disabled={publishedJobsDisabled || busyTop !== null || publishedJobsLoading}
               onClick={() => void handleFetchClick()}
             >
-              <RefreshCw size={11} className={busyTop === 'fetch' ? 'spin' : ''} />
+              <RefreshCw size={11} className={publishedJobsLoading ? 'spin' : ''} />
               立即拉取 BOSS 岗位
             </button>
           </div>

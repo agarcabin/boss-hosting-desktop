@@ -45,13 +45,15 @@ it('disables BOSS self-check and job fetching during hosting and re-enables both
     };
     const running = render('running');
     const paused = render('paused');
-    for (const label of ['一键自检', '拉取岗位']) {
+    for (const label of ['一键自检', '拉取岗位', '立即拉取 BOSS 岗位']) {
       const button = new RegExp(`<button([^>]*)>(?:(?!</button>)[\\s\\S])*${label}</button>`);
       assert.match(running.match(button)?.[1] ?? '', /\bdisabled=""/);
+      assert.doesNotMatch(running.match(button)?.[0] ?? '', /\bspin\b/);
       assert.ok(paused.match(button), label);
       assert.doesNotMatch(paused.match(button)?.[1] ?? '', /\bdisabled=""/);
     }
     assert.match(running, /托管运行中，请先暂停后再执行自检或拉取岗位/);
+    assert.doesNotMatch(running, /正在读取 BOSS 岗位/);
     assert.doesNotMatch(paused, /托管运行中，请先暂停后再执行自检或拉取岗位/);
   } finally {
     await vite.close();
@@ -121,7 +123,9 @@ describe('per-job daily greeting quota contracts', () => {
       };
       const render = (patch: Partial<typeof props>) => renderToStaticMarkup(createElement(Panel, { ...props, ...patch }));
       assert.match(render({}), /读取 BOSS 岗位，再确认云端映射以设置今日总目标/);
-      assert.match(render({ publishedJobsLoading: true }), /正在读取 BOSS 岗位/);
+      const loading = render({ publishedJobsLoading: true });
+      assert.match(loading, /正在读取 BOSS 岗位/);
+      assert.equal((loading.match(/\bspin\b/g) ?? []).length, 2);
 
       const publishedJobs: typeof props.publishedJobs = [
         { key: 'a', title: '测试岗位甲', status: 'active', status_label: '开放中' },
