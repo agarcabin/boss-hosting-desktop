@@ -1288,10 +1288,11 @@ class SidecarServer:
         return enriched
 
     def _begin_performance_request(self):
+        interruptions = self.current_performance.interruption_count
         with self._lock:
             self._performance_request_seq += 1
             sequence = self._performance_request_seq
-        return sequence, self.operation_counts.observe()
+        return sequence, self.operation_counts.observe(), interruptions
 
     def _sync_yesterday_performance(
         self,
@@ -1302,10 +1303,11 @@ class SidecarServer:
         allow_navigation: bool = True,
         request=None,
     ) -> dict[str, Any]:
-        sequence, origin = request if request is not None else self._begin_performance_request()
+        sequence, origin, interruptions = request if request is not None else self._begin_performance_request()
 
         def current():
             return (origin is not None and sequence == self._performance_request_seq
+                    and interruptions == self.current_performance.interruption_count
                     and origin == self.operation_counts.observe())
 
         with self._performance_sync_lock:
@@ -1380,6 +1382,11 @@ class SidecarServer:
 
         collected: dict[str, Any] = {}
         intent = self.current_performance.start_snapshot(origin) if target_date == yesterday else None
+        if target_date == yesterday and intent is None and self.current_performance.awaiting_activation(origin):
+            return self._performance_unavailable()
+
+        def collection_current():
+            return current() and (intent is None or self.current_performance.accepts(intent))
         captured_date: str | None = None
         day_changed = False
         verified = False
@@ -1391,7 +1398,7 @@ class SidecarServer:
                 yesterday = (datetime.fromisoformat(today_iso).date() - timedelta(days=1)).isoformat()
                 target_date = requested_date or yesterday
             with self._boss_ui_lock:
-                if not current():
+                if not collection_current():
                     return self._performance_unavailable()
                 collected = dict(
                     collect_fn(
@@ -1400,7 +1407,7 @@ class SidecarServer:
                         allow_navigation=allow_navigation,
                     )
                 )
-            if not current():
+            if not collection_current():
                 return self._performance_unavailable()
             captured_date = collected.get("captured_stat_date")
             day_changed = platform_mod._china_today_iso() != today_iso
@@ -1484,7 +1491,8 @@ class SidecarServer:
                      and observed.get("collection_status") != "failed")
             metrics[key] = value if valid else None
         is_yesterday = target_date == yesterday
-        dashboard_uploaded = is_yesterday and self.current_performance.publish(intent, target_date, metrics)
+        dashboard_result = (self.current_performance.publish_result(intent, target_date, metrics)
+                            if is_yesterday else "unavailable")
         state_record: dict[str, Any] = {
             "ok": collected_ok and bool(uploaded or not self.platform_client.is_authenticated
                                         or self.platform_client.offline_mode),
@@ -1505,7 +1513,8 @@ class SidecarServer:
             "records_count": sum(item.get("collection_status") != "failed" for item in records),
             "per_job_count": int(collected.get("per_job_count") or 0),
             "all_jobs_metrics": metrics,
-            "dashboard_uploaded": dashboard_uploaded,
+            "dashboard_uploaded": dashboard_result == "applied",
+            "dashboard_result": dashboard_result,
             "owner": origin.person[0],
             "skipped_jobs": list(collected.get("skipped_jobs") or []),
             "upload_error": upload_error,
@@ -1532,7 +1541,8 @@ class SidecarServer:
                 return self._performance_unavailable()
             with self._lock:
                 self._last_performance = origin, dict(state_record)
-                if is_yesterday:
+                local_only = intent is None and self.current_performance.lease is None
+                if is_yesterday and (dashboard_result == "applied" or local_only):
                     self._performance_sync_origin = origin
                     self._performance_sync_state = dict(state_record)
         self.log(

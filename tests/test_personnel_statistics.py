@@ -38,14 +38,17 @@ class SessionEndpoint:
             assert set(body["metrics"]) == set(_PERFORMANCE_COUNTS)
             assert all(v is None or type(v) is int and v >= 0 for v in body["metrics"].values())
             assert body["stat_date"] == yesterday_china_iso()
-            if body["snapshot_seq"] > self.snapshot_seq:
+            applied = body["snapshot_seq"] > self.snapshot_seq
+            if applied:
                 self.snapshot_seq = body["snapshot_seq"]
                 self.metrics = body["metrics"]
         elif (method, route) == ("POST", "heartbeat"):
-            self.heartbeat_seq = max(self.heartbeat_seq, body["heartbeat_seq"])
+            applied = body["heartbeat_seq"] > self.heartbeat_seq
+            if applied:
+                self.heartbeat_seq = body["heartbeat_seq"]
         else:
             raise AssertionError((method, route))
-        return {}
+        return {"applied": applied}
 
 
 class PersonnelStatisticsTests(unittest.TestCase):
@@ -200,6 +203,77 @@ class PersonnelStatisticsTests(unittest.TestCase):
         self.assertIsNone(self.endpoint.metrics)
         self.assertFalse(self.publish.publish(old, yesterday_china_iso(), dict.fromkeys(_PERFORMANCE_COUNTS, 6)))
         self.assertIsNone(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"]["viewed_me"])
+
+    def test_failed_heartbeat_during_collection_discards_result_then_reactivates(self):
+        self.collect({"viewed_me": 8})
+        old = self.publish.start_snapshot(self.counts.observe())
+        result = self.boss.collect_daily_performance.return_value
+        self.client.ingest_daily_performance.reset_mock()
+
+        def fail_heartbeat(**kwargs):
+            self.now = 15
+            self.client._request_json = Mock(side_effect=PlatformClientError("offline", retryable=True))
+            self.assertIsNone(self.publish.maintain())
+            self.client._request_json = self.endpoint.request
+            return result
+
+        self.boss.collect_daily_performance = Mock(side_effect=fail_heartbeat)
+        for _ in range(2):
+            self.assertEqual(self.srv.dispatch("boss.sync_yesterday_performance")["code"],
+                             "performance_session_unavailable")
+        self.boss.collect_daily_performance.assert_called_once()
+        self.client.ingest_daily_performance.assert_not_called()
+        self.assertIsNone(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"]["viewed_me"])
+        self.assertFalse(self.publish.accepts(old))
+        self.now = 30
+        fresh = self.publish.maintain()
+        self.assertGreater(fresh.revision, old.lease.revision)
+        self.assertNotEqual(fresh.session_id, old.lease.session_id)
+        self.assertIsNone(self.endpoint.metrics)
+        self.assertFalse(self.publish.publish(old, yesterday_china_iso(), dict.fromkeys(_PERFORMANCE_COUNTS, 77)))
+        self.assertEqual(self.collect({"viewed_me": 0})["dashboard_result"], "applied")
+        self.assertEqual(self.endpoint.metrics["viewed_me"], 0)
+        self.assertEqual(self.endpoint.snapshot_seq, 1)
+        self.assertEqual(self.client.pending_queue_size, 0)
+
+    def test_unapplied_heartbeat_does_not_extend_or_take_over_another_lease(self):
+        old = self.publish.start_snapshot(self.counts.observe())
+        queued = self.srv._begin_performance_request()
+        self.endpoint.heartbeat_seq = 1
+        self.now = 15
+        self.assertIsNone(self.publish.maintain())
+        self.assertFalse(self.publish.accepts(old))
+        self.endpoint.revision += 1
+        self.endpoint.session_id = "newer-device"
+        self.now = 30
+        self.assertIsNone(self.publish.maintain())
+        self.assertEqual(self.endpoint.session_id, "newer-device")
+        self.assertEqual(sum(method == "PUT" for method, _, _ in self.endpoint.calls), 1)
+        self.boss.collect_daily_performance = Mock()
+        self.assertFalse(self.srv._sync_yesterday_performance(force=True, request=queued)["ok"])
+        self.boss.collect_daily_performance.assert_not_called()
+
+    def test_duplicate_snapshot_receipt_preserves_first_values_and_status(self):
+        self.collect({"viewed_me": 1})
+        intent = self.publish.start_snapshot(self.counts.observe())
+        values = dict.fromkeys(_PERFORMANCE_COUNTS, 1)
+        self.assertTrue(self.publish.publish(intent, yesterday_china_iso(), values))
+        self.assertFalse(self.publish.publish(intent, yesterday_china_iso(), dict.fromkeys(_PERFORMANCE_COUNTS, 2)))
+        self.assertEqual(self.endpoint.metrics, values)
+        self.endpoint.snapshot_seq += 1  # Platform already accepted this sequence.
+        duplicate = self.collect({"viewed_me": 2})
+        self.assertEqual(duplicate["dashboard_result"], "not_applied")
+        self.assertFalse(duplicate["dashboard_uploaded"])
+        self.assertEqual(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"]["viewed_me"], 1)
+        self.assertEqual(self.endpoint.metrics, values)
+
+    def test_malformed_acknowledgement_never_confirms_a_write(self):
+        intent = self.publish.start_snapshot(self.counts.observe())
+        for receipt in ({}, {"applied": 1}, {"applied": "false"}):
+            with self.subTest(receipt=receipt):
+                self.client._request_json = Mock(return_value=receipt)
+                self.assertEqual(self.publish.publish_result(intent, yesterday_china_iso(),
+                                                             dict.fromkeys(_PERFORMANCE_COUNTS)), "unconfirmed")
 
     def test_same_session_late_snapshot_cannot_overwrite_newer_observation(self):
         origin = self.counts.observe()

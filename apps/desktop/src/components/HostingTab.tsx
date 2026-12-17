@@ -292,6 +292,10 @@ export function HostingTab({
         allow_navigation: true,
       });
       const observed = Object.values(res.all_jobs_metrics ?? {}).some((value) => value != null);
+      if (res.dashboard_result === 'not_applied') {
+        onNotify('人员看板已处理相同或更新的采集序号，本次上报未写入', 'info');
+        return;
+      }
       onNotify(res.dashboard_uploaded ? '昨日业绩已同步至人员看板' : observed
         ? '本机已采集昨日业绩，人员看板尚未同步' : '当前会话昨日业绩未采集',
       res.dashboard_uploaded ? 'info' : 'warn');

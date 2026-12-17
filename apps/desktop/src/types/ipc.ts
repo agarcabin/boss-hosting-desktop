@@ -111,6 +111,7 @@ export interface PerformanceSyncStatus {
   per_job_count?: number;
   owner?: string;
   dashboard_uploaded?: boolean;
+  dashboard_result?: 'applied' | 'not_applied' | 'unconfirmed' | 'unavailable';
   all_jobs_metrics?: Partial<Record<keyof PerformanceMetrics8, number | null>>;
   skipped_jobs?: string[];
   upload_error?: string;

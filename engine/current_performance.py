@@ -27,6 +27,18 @@ class SnapshotIntent:
     sequence: int
 
 
+@dataclass(frozen=True)
+class ActivationGuard:
+    source: OperationSession
+    revision: int
+    # A failed heartbeat can leave our own lease alive on the server.
+    previous_session_id: str | None = None
+
+    def permits(self, state):
+        return (state.get("revision") == self.revision and "session_id" in state
+                and state["session_id"] in (None, self.previous_session_id))
+
+
 class CurrentPerformancePublisher:
     def __init__(self, client, observe, on_change=None, clock=time.monotonic):
         self.client = client
@@ -41,6 +53,7 @@ class CurrentPerformancePublisher:
         self.expires_at = 0.0
         self.heartbeat_seq = 0
         self.snapshot_seq = 0
+        self.interruption_count = 0
         self.uncertain_activation = None
         self.last_observation = None
 
@@ -54,17 +67,34 @@ class CurrentPerformancePublisher:
                 self.on_change()
 
     def _conflict(self, source, owned_revision=None):
+        self.interruption_count += 1
         self._set_lease(None)
         self.blocked = source
         if owned_revision is not None:
             # An expired lease can be reacquired as a fresh intent. A newer explicit
             # transition (including another device's disconnect) must win permanently.
-            self.uncertain_activation = (source, owned_revision)
+            self.uncertain_activation = ActivationGuard(source, owned_revision)
             self.blocked = None
+
+    def _lost_contact(self, lease):
+        self.interruption_count += 1
+        self.uncertain_activation = ActivationGuard(lease.source, lease.revision, lease.session_id)
+        self.retry_at = self.clock() + 15
+        self._set_lease(None)
+
+    def awaiting_activation(self, source):
+        with self.lock:
+            guard = self.uncertain_activation
+            return self.lease is None and (self.blocked == source or (guard is not None and guard.source == source))
 
     def disconnect(self):
         with self.lock:
             lease = self.lease
+            guard = self.uncertain_activation
+            if lease is None and guard and guard.previous_session_id is not None:
+                # The old fence can retire our remote lease even though all its snapshots are invalid.
+                lease = Lease(guard.source, guard.revision, guard.previous_session_id)
+                self.uncertain_activation = None
             self._set_lease(None)
             if lease is not None:
                 self.blocked = lease.source
@@ -74,7 +104,7 @@ class CurrentPerformancePublisher:
                         "state": "disconnected",
                     })
                     if type(retired.get("revision")) is int and retired["revision"] > lease.revision:
-                        self.uncertain_activation = (lease.source, retired["revision"])
+                        self.uncertain_activation = ActivationGuard(lease.source, retired["revision"])
                         self.blocked = None
                 except PlatformClientError:
                     pass  # Credential change, competing writer or offline. The server also expires the lease.
@@ -100,7 +130,7 @@ class CurrentPerformancePublisher:
                 return None
             now = self.clock()
             if self.lease and now >= self.expires_at:
-                self.uncertain_activation = (self.lease.source, self.lease.revision)
+                self.uncertain_activation = ActivationGuard(self.lease.source, self.lease.revision)
                 self._set_lease(None)
             if self.clock() < self.retry_at:
                 return None
@@ -117,9 +147,7 @@ class CurrentPerformancePublisher:
                         state = self._request(source.person, "GET", "state")
                         revision = state.get("revision")
                         uncertain = self.uncertain_activation
-                        if uncertain and source == uncertain[0] and (
-                            revision != uncertain[1] or state.get("session_id") is not None
-                        ):
+                        if uncertain and source == uncertain.source and not uncertain.permits(state):
                             self.blocked = source
                             return None
                     if type(revision) is not int or revision < 0 or self.observe() != source:
@@ -131,7 +159,7 @@ class CurrentPerformancePublisher:
                     fence, sid = accepted.get("revision"), accepted.get("session_id")
                     if type(fence) is not int or fence <= revision or not isinstance(sid, str) or not sid:
                         self._set_lease(None)
-                        self.uncertain_activation = (source, revision)
+                        self.uncertain_activation = ActivationGuard(source, revision)
                         return None
                     self.uncertain_activation = None
                     self._set_lease(Lease(source, fence, sid))
@@ -140,9 +168,12 @@ class CurrentPerformancePublisher:
                     self.expires_at = now + 45
                 elif self.clock() >= self.next_heartbeat:
                     self.heartbeat_seq += 1
-                    self._request(source.person, "POST", "heartbeat", {
+                    receipt = self._request(source.person, "POST", "heartbeat", {
                         **lease.fields(), "heartbeat_seq": self.heartbeat_seq,
                     })
+                    if receipt.get("applied") is not True:
+                        self._lost_contact(lease)
+                        return None
                     self.next_heartbeat = now + 15
                     self.expires_at = now + 45
                 else:
@@ -153,11 +184,13 @@ class CurrentPerformancePublisher:
                 return self.lease
             except PlatformClientError as exc:
                 if activating:
-                    self.uncertain_activation = (source, revision)
+                    self.uncertain_activation = ActivationGuard(source, revision)
                     self._set_lease(None)
                 self.retry_at = self.clock() + 15
                 if exc.status_code == 409:
                     self._conflict(source, lease.revision if lease and not activating else None)
+                elif not activating and lease is not None and lease.source == source:
+                    self._lost_contact(lease)
                 return None
 
     def start_snapshot(self, source):
@@ -174,18 +207,27 @@ class CurrentPerformancePublisher:
                     and self.clock() < self.expires_at)
 
     def publish(self, intent: SnapshotIntent | None, day, metrics):
+        return self.publish_result(intent, day, metrics) == "applied"
+
+    def publish_result(self, intent: SnapshotIntent | None, day, metrics):
         with self.lock:
             if not self.accepts(intent):
-                return False
+                return "unavailable"
             lease = intent.lease
             if self.observe() != lease.source:
-                return False
+                return "unavailable"
             try:
-                self._request(lease.source.person, "POST", "snapshot", {
+                receipt = self._request(lease.source.person, "POST", "snapshot", {
                     **lease.fields(), "snapshot_seq": intent.sequence, "stat_date": day, "metrics": metrics,
                 })
-                return True
+                if receipt.get("applied") is True:
+                    return "applied"
+                if receipt.get("applied") is False:
+                    return "not_applied"
+                return "unconfirmed"
             except PlatformClientError as exc:
                 if exc.status_code == 409:
                     self._conflict(lease.source, lease.revision)
-                return False
+                elif exc.retryable:
+                    self._lost_contact(lease)
+                return "unconfirmed"
