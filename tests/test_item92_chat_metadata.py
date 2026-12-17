@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from adapters import boss_electron as be
 import anomaly_monitor as am
+from candidate_names import CandidateNames
 from chat_archive import ChatArchive, LEGACY_MESSAGE_FIELDS, archive_id, chat_archive_keys, chat_candidate_uid
 import electron_auto_reply as ear
 from hosting_sidecar import server as sidecar_server
@@ -794,6 +795,82 @@ class ReplyRecordMetadataTests(unittest.TestCase):
             self.assertEqual(by_alias["张**"]["candidate_name"], "")
             self.assertEqual(by_alias["张**"]["chat_link_state"], "unlinked")
             self.assertEqual(by_alias["张**"]["candidate_alias"], "张**")
+
+            srv.platform_client.candidate_names = CandidateNames(root / "names.sqlite3", InMemoryMockCipher())
+            srv.boss.read_bound_native_account_id = lambda: "fixture-boss"
+            dialog = read_dialog(
+                [_bubble("message-fixture", 1, "item-myself", "样本正文", y=220, time_text="21:06")],
+                name="乙样本", job="合成岗位", account="fixture-boss", candidate_token="candidate-fixture",
+            )
+            account_key, conversation_key = chat_archive_keys("fixture-owner", "fixture-boss", "sample-thread")
+            candidate_uid = chat_candidate_uid(account_key, "candidate-fixture")
+            archive = ChatArchive(root / "chat.sqlite3", InMemoryMockCipher())
+            self.assertEqual(archive.capture("fixture-owner", dialog, captured_at=OBSERVED.isoformat()), 1)
+            conversations, messages = [], []
+
+            def confirm_conversations(batch):
+                conversations.extend(batch)
+                return {"acknowledged_conversation_keys": [row["conversation_key"] for row in batch]}
+
+            def confirm_messages(batch):
+                messages.extend(batch)
+                return {"acknowledged_client_message_ids": [row["client_message_id"] for row in batch]}
+
+            self.assertEqual(archive.flush_metadata("different-owner", self.fail), 0)
+            self.assertEqual(archive.flush_metadata("fixture-owner", confirm_conversations), 1)
+            self.assertEqual(archive.flush("fixture-owner", confirm_messages), 1)
+            metadata, = conversations
+            message, = messages
+            self.assertEqual(
+                (metadata["source_candidate_name"], metadata["source_job_title"], metadata["candidate_uid"]),
+                ("乙样本", "合成岗位", candidate_uid),
+            )
+            for row in (metadata, message):
+                self.assertEqual((row["account_key"], row["conversation_key"]), (account_key, conversation_key))
+            self.assertEqual(message["sent_at_text"], "21:06")
+            self.assertEqual(message["sent_at"], "2026-12-15T21:06:00+08:00")
+            self.assertEqual(message["observed_at"], metadata["captured_at"])
+            self.assertNotEqual(message["sent_at"], message["observed_at"])
+
+            # The greeting already observed the candidate identity. Only the chat supplies the full name.
+            srv.platform_client.candidate_names.observe(
+                "fixture-owner", by_alias["乙**"]["id"], "乙**",
+                account="fixture-boss", geek_id="candidate-fixture",
+            )
+            controller = srv.auto_reply_controller
+            self.assertEqual(controller._observe_chat_name("fixture-owner", dialog), conversation_key)
+            masked_dialog = {**dialog, "candidate_name": "乙**", "source_candidate_name": "乙**",
+                             "source_name_masked": True}
+            linkage = ear.sent_reply_chat_linkage(masked_dialog, "fixture-owner")
+            controller._persist_sent_reply(
+                candidate_alias="乙**", job_title="合成岗位", question_summary="样本问题",
+                reply_text="样本回答", needs_verification=False, turn_fingerprint="fixture-turn",
+                name_source=masked_dialog, name_owner="fixture-owner",
+                account_key=linkage["account_key"], conversation_key=linkage["conversation_key"],
+                candidate_uid=linkage["candidate_uid"], source_name_masked=linkage["source_name_masked"],
+            )
+            greeting = next(row for row in srv._rpc_run_greeting_records({})["items"]
+                            if row["id"] == by_alias["乙**"]["id"])
+            reply, = srv._rpc_reply_records_list({})["sent_records"]
+            for row in (greeting, reply):
+                self.assertEqual(
+                    (row["candidate_name"], row["job_title"], row["conversation_key"]),
+                    ("乙样本", "合成岗位", conversation_key),
+                )
+            self.assertEqual(greeting["chat_link_state"], "linked")
+            self.assertEqual(greeting["timestamp"], "2026-12-15T09:01:00+08:00")
+            self.assertEqual(reply["candidate_uid"], candidate_uid)
+            self.assertNotEqual(reply["sent_at"], message["observed_at"])
+
+            for platform_owner, native_account in (
+                ("different-owner", "fixture-boss"), ("fixture-owner", "different-boss"),
+            ):
+                with self.subTest(platform_owner=platform_owner, native_account=native_account):
+                    srv.platform_client.candidate_name_scope = lambda: platform_owner
+                    srv._observe_native_record_account = lambda: native_account
+                    srv.boss.read_bound_native_account_id = lambda: native_account
+                    self.assertEqual(srv._rpc_run_greeting_records({})["items"], [])
+                    self.assertEqual(srv._rpc_reply_records_list({})["sent_records"], [])
 
 
 if __name__ == "__main__":

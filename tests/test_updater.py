@@ -415,7 +415,7 @@ class TestPortableUpdateScript(unittest.TestCase):
             r"""
 param($Directory)
 $ErrorActionPreference = 'Stop'
-foreach ($release in 20, 22) {
+foreach ($release in 20, 23) {
     $source = @"
 using System.Reflection;
 [assembly: AssemblyInformationalVersion("0.0.2-beta.$release")]
@@ -450,7 +450,7 @@ public static class PortableFixture$release {
         self.exe = self.install / "boss-hosting-desktop.exe"
         self.engine = self.install / "engine" / "hosting_sidecar" / "server.py"
         self.work = self.install / ".portable-update"
-        for directory, version, revision in ((self.install, "old", 20), (self.source, "new", 22)):
+        for directory, version, revision in ((self.install, "old", 20), (self.source, "new", 23)):
             sidecar = directory / "engine" / "hosting_sidecar" / "server.py"
             sidecar.parent.mkdir(parents=True)
             sidecar.write_text(version, encoding="utf-8")
@@ -487,7 +487,7 @@ public static class PortableFixture$release {
         self.staged = archive.parent / "staged"
         with patch.object(updater, "PAIR_PREFLIGHT_TIMEOUT_MS", timeout_ms):
             scripts = updater.generate_portable_apply_scripts(
-                staged_dir=self.staged, install_dir=self.install, target_version="0.0.2-beta.22",
+                staged_dir=self.staged, install_dir=self.install, target_version="0.0.2-beta.23",
                 archive=archive, trusted_sha256=updater.compute_file_sha256(archive),
             )
         self.script = Path(scripts["ps1_path"])
@@ -571,7 +571,7 @@ try {
         )
 
     def assert_pair(self, version: str) -> None:
-        self.assertEqual(self.exe.read_bytes(), (self.hosts / ("20.exe" if version == "old" else "22.exe")).read_bytes())
+        self.assertEqual(self.exe.read_bytes(), (self.hosts / ("20.exe" if version == "old" else "23.exe")).read_bytes())
         self.assertEqual(self.engine.read_text(encoding="utf-8"), version)
         self.assertEqual(self.runtime.read_bytes(), b"runtime")
         self.assertEqual(self.config.read_bytes(), b"settings")
@@ -660,7 +660,7 @@ try {
         self.assert_success()
 
     def test_automatic_portable_preflight_requires_official_digest_and_good_pair(self) -> None:
-        version = "0.0.2-beta.22"
+        version = "0.0.2-beta.23"
         name = f"BossHostingDesktop-{version}-win64-portable.zip"
         digest_url = f"https://github.com/{updater.DEFAULT_GITHUB_REPO}/releases/download/v{version}/{name}.sha256"
         module = self.source / "engine/hosting_sidecar/server.py"
@@ -725,7 +725,7 @@ try {
         fixture = (
             f"import sys; sys.path.insert(0, {str(ENGINE)!r}); import updater; "
             f"updater.DesktopUpdater._default_http_get_text = lambda *_: "
-            f"'{checksum}  BossHostingDesktop-0.0.2-beta.22-win64-portable.zip'; "
+            f"'{checksum}  BossHostingDesktop-0.0.2-beta.23-win64-portable.zip'; "
             "from prepare_portable_migration import main; main()"
         )
         command = [
