@@ -23,14 +23,19 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from contextlib import closing
+import base64
 import hashlib
 import json
 import os
 from pathlib import Path
 import queue
+import re
 import secrets
 import socket
+import sqlite3
 import ssl
+import tempfile
 import threading
 import time
 from typing import Any, Callable
@@ -40,7 +45,11 @@ import urllib.request
 import uuid
 
 import secrets_dpapi
+from chat_archive import ChatArchive, archive_id
+from candidate_names import CandidateNames
 import state_paths
+from resume_image import encode_review_image
+from resume_parser import REVIEW_CONFIDENCE
 
 PLATFORM_ROLES = frozenset({
     "super_admin",
@@ -56,11 +65,15 @@ GUEST_BLOCKED_MESSAGE = (
 )
 
 VALID_ASSET_KINDS = frozenset({
-    "original_image",
-    "highlighted_image",
     "ocr_text",
     "exchanged_file",
 })
+_CANDIDATES_BATCH_PATH = "/telemetry/candidates/batch"
+_PERFORMANCE_COUNTS = (
+    "viewed_by_me", "viewed_me", "greeted_by_me", "candidate_new_greetings",
+    "chatted_by_me", "resumes_received", "exchanged_contact", "interview_accepted",
+)
+_DISK_IMAGE_PAUSED = "disk_low_watermark_image_paused"
 
 VALID_STAGE_NAMES = frozenset({
     "list_screen",
@@ -80,6 +93,65 @@ _LEGACY_DEFAULT_PLATFORM_URLS = frozenset({
 DEFAULT_TIMEOUT_SECONDS = 15.0
 DEFAULT_AI_TIMEOUT_SECONDS = 30.0
 DEFAULT_MAX_RETRY_QUEUE = 200
+DEFAULT_MAX_RETRY_QUEUE_BYTES = 2 * 1024 * 1024
+DEFAULT_MAX_ASSET_PERSIST_BYTES = 64 * 1024
+DEFAULT_MAX_RETRY_ATTEMPTS = 20
+
+VALID_KNOWLEDGE_TRACKS = frozenset({
+    "job_core",
+    "supplemental_qa",
+    "reference_doc",
+})
+
+_RETRY_SENSITIVE_KEYS = frozenset({
+    "password",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "access_token",
+    "refresh_token",
+    "session_token",
+    "bearer_token",
+    "authorization",
+    "api_key",
+    "llm_api_key",
+    "rag_api_key",
+    "deepseek_api_key",
+    "saved_password",
+    "platform_saved_password",
+    "platform_access_token",
+    "private_key",
+    "x-api-key",
+    "x-auth-token",
+})
+
+_RETRY_SENSITIVE_KEY_PARTS = (
+    "password",
+    "passwd",
+    "secret",
+    "api_key",
+    "private_key",
+    "access_token",
+    "refresh_token",
+    "session_token",
+    "bearer_token",
+)
+
+_RETRY_BINARY_IMAGE_KEYS = frozenset({
+    "original_image_bytes",
+    "highlighted_image_bytes",
+})
+
+_RETRY_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+    re.I,
+)
+_RETRY_BEARER_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}", re.I)
+_RETRY_API_KEY_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{8,}|rag_[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{12,}|gho_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,})\b"
+)
+_RETRY_URL_CRED_RE = re.compile(r"(https?://)([^:@/\s]+):([^@/\s]+)@", re.I)
 
 _SCENE_TO_TASK_TYPE: dict[str, str] = {
     "greet_review": "greet_review",
@@ -212,6 +284,19 @@ def _safe_json_loads(raw: str, default: Any = None) -> Any:
         return default
 
 
+_DEPRECATED_DEEPSEEK_MODEL_ALIASES: dict[str, str] = {
+    "deepseek-chat": "deepseek-flash",
+    "deepseek-reasoner": "deepseek-v4-pro",
+}
+
+
+def _normalize_platform_model_name(raw_model: Any, *, default: str = "deepseek-flash") -> str:
+    text = str(raw_model or "").strip()
+    if not text:
+        return default
+    return _DEPRECATED_DEEPSEEK_MODEL_ALIASES.get(text.lower(), text)
+
+
 def _normalize_ai_profile(raw: Any) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -219,7 +304,7 @@ def _normalize_ai_profile(raw: Any) -> dict[str, Any] | None:
     return {
         "configured": bool(raw.get("configured", False)),
         "provider": str(raw.get("provider") or "deepseek"),
-        "model": str(raw.get("model") or "deepseek-chat"),
+        "model": _normalize_platform_model_name(raw.get("model")),
         "base_url": str(raw.get("base_url") or ""),
         "key_masked": key_masked,
         "masked_key": key_masked,
@@ -331,15 +416,27 @@ def _normalize_user(raw: Any) -> dict[str, Any] | None:
     role = str(raw.get("role") or "recruiter").strip()
     if role not in PLATFORM_ROLES:
         role = "recruiter"
-    return {
+    username = str(raw.get("username") or "").strip()
+    employee_name = str(raw.get("employee_name") or "").strip() or str(raw.get("full_name") or "").strip()
+    display_name = str(raw.get("display_name") or "").strip()
+    # The platform serializes the employee name as display_name. Its guest
+    # registration can seed the same field with the login name.
+    if display_name.casefold() == username.casefold():
+        display_name = ""
+    user = {
         "id": raw.get("id"),
-        "username": str(raw.get("username") or "").strip(),
-        "display_name": str(raw.get("display_name") or raw.get("username") or "").strip(),
+        "username": username,
+        "display_name": employee_name or display_name,
         "role": role,
         "team_id": raw.get("team_id"),
         "team_name": str(raw.get("team_name") or raw.get("team_id") or "未分组"),
         "is_active": bool(raw.get("is_active", True)),
     }
+    if raw.get("desktop_chat_sync_v1") is True:
+        user["desktop_chat_sync_v1"] = True
+    if raw.get("desktop_chat_metadata_v1") is True:
+        user["desktop_chat_metadata_v1"] = True
+    return user
 
 
 def _encode_multipart(
@@ -375,13 +472,250 @@ def _encode_multipart(
     return crlf.join(parts), f"multipart/form-data; boundary={boundary}"
 
 
+def _atomic_write_json_bytes(path: Path, raw_bytes: bytes, *, prefix: str = ".plat-") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    finally:
+        if os.path.exists(tmp_name):
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _is_sensitive_retry_key(key: str) -> bool:
+    low = str(key or "").strip().lower()
+    if not low:
+        return False
+    if low in _RETRY_SENSITIVE_KEYS:
+        return True
+    return any(part in low for part in _RETRY_SENSITIVE_KEY_PARTS)
+
+
+def _scrub_retry_text(text: Any, *, max_length: int = 8000) -> str:
+    if text is None:
+        return ""
+    out = str(text)
+    if not out:
+        return ""
+    out = _RETRY_PEM_RE.sub("[PRIVATE_KEY_REDACTED]", out)
+    out = _RETRY_URL_CRED_RE.sub(r"\1[USER_REDACTED]:[SECRET_REDACTED]@", out)
+    out = _RETRY_BEARER_RE.sub(r"\1[TOKEN_REDACTED]", out)
+    out = _RETRY_API_KEY_RE.sub("[API_KEY_REDACTED]", out)
+    if max_length > 0 and len(out) > max_length:
+        out = out[:max_length]
+    return out
+
+
+def _binary_meta_summary(raw: bytes | bytearray) -> dict[str, Any]:
+    blob = bytes(raw)
+    return {
+        "binary_omitted": True,
+        "size_bytes": len(blob),
+        "sha256_prefix": hashlib.sha256(blob).hexdigest()[:16],
+    }
+
+
+def _sanitize_retry_value(value: Any, *, depth: int = 0) -> Any:
+    if depth > 8:
+        return "[MAX_DEPTH]"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return _binary_meta_summary(value)
+    if isinstance(value, str):
+        return _scrub_retry_text(value, max_length=16000)
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_retry_value(item, depth=depth + 1) for item in value]
+    if isinstance(value, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            low = key_str.strip().lower()
+            if _is_sensitive_retry_key(low):
+                # Never write credentials, tokens, or API keys to disk.
+                continue
+            if low in _RETRY_BINARY_IMAGE_KEYS:
+                meta_key = low[:-6] + "_meta" if low.endswith("_bytes") else f"{low}_meta"
+                if isinstance(v, (bytes, bytearray)):
+                    cleaned[meta_key] = _binary_meta_summary(v)
+                elif isinstance(v, str) and v:
+                    cleaned[meta_key] = {
+                        "binary_omitted": True,
+                        "size_bytes": len(v.encode("utf-8", errors="ignore")),
+                    }
+                continue
+            cleaned[key_str] = _sanitize_retry_value(v, depth=depth + 1)
+        return cleaned
+    return _scrub_retry_text(repr(value), max_length=1000)
+
+
+def _contains_omitted_binary(value: Any, *, depth: int = 0) -> bool:
+    if depth > 8:
+        return False
+    if isinstance(value, dict):
+        if value.get("binary_omitted") is True:
+            return True
+        return any(_contains_omitted_binary(v, depth=depth + 1) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_omitted_binary(it, depth=depth + 1) for it in value)
+    return False
+
+
+def _mask_fallback_name(raw_name: str) -> str:
+    s = str(raw_name or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 1:
+        return "*"
+    return s[0] + ("*" * min(6, len(s) - 1))
+
+
+def _redact_retry_pii_fallback(value: Any, *, key_hint: str = "", depth: int = 0, resume: bool = False) -> Any:
+    """Minimize PII on disk if the DPAPI retry payload cannot be encrypted."""
+    if depth > 8:
+        return "[MAX_DEPTH]"
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        import llm_client as _llm_mod
+
+        if key_hint == "ocr_text" or (resume and key_hint in ("personal_advantage", "summary", "company", "school", "decision_reason")):
+            # Free text and organization names can identify a candidate without recognizable PII patterns.
+            return ""
+        redacted = _llm_mod.redact_pii(_scrub_retry_text(value, max_length=16000))
+        if key_hint in ("candidate_name", "name"):
+            return _mask_fallback_name(redacted)
+        return redacted
+    if isinstance(value, (list, tuple)):
+        return [_redact_retry_pii_fallback(it, key_hint=key_hint, depth=depth + 1, resume=resume) for it in value]
+    if isinstance(value, dict):
+        return {
+            str(k): _redact_retry_pii_fallback(v, key_hint=str(k).strip().lower(), depth=depth + 1,
+                                              resume=resume or k == "resume_profile_json")
+            for k, v in value.items()
+            if not _is_sensitive_retry_key(str(k))
+        }
+    return _scrub_retry_text(repr(value), max_length=1000)
+
+
+def _normalize_knowledge_track(source: Any) -> str:
+    if not isinstance(source, dict):
+        return "unknown"
+    for field_name in (
+        "track",
+        "source_track",
+        "track_type",
+        "source_type",
+        "doc_type",
+        "kind",
+        "layer",
+        "type",
+    ):
+        raw = str(source.get(field_name) or "").strip().lower()
+        if not raw:
+            continue
+        if raw in VALID_KNOWLEDGE_TRACKS:
+            return raw
+        if raw in ("core", "job_jd", "jd", "job_profile", "job_info", "position_core"):
+            return "job_core"
+        if raw in ("qa", "faq", "supplemental", "unanswered_qa", "qa_pair", "qa_supplement"):
+            return "supplemental_qa"
+        if raw in ("reference", "doc", "document", "company_doc", "external_doc", "ref_doc", "reference_document"):
+            return "reference_doc"
+    return "unknown"
+
+
+def _is_internal_knowledge_source(source: Any) -> bool:
+    if not isinstance(source, dict):
+        return False
+    if source.get("is_internal") is True or source.get("internal") is True:
+        return True
+    for field_name in ("visibility", "channel", "audience", "access_level", "exposure"):
+        val = str(source.get(field_name) or "").strip().lower()
+        if val in ("internal", "private", "internal_only", "staff_only"):
+            return True
+    return False
+
+
+def _parse_version_tuple(label: str, fallback_int: int) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(label or ""))]
+    if nums:
+        return tuple(nums)
+    return (int(fallback_int),)
+
+
+def _extract_wordbook_version_meta(item: dict[str, Any]) -> tuple[int, str]:
+    raw_pub = item.get("published_version")
+    raw_ver = item.get("version")
+    raw_label = str(item.get("version_label") or "").strip()
+
+    pub_int = 1
+    for candidate in (raw_pub, raw_ver):
+        if candidate is None or candidate == "":
+            continue
+        if isinstance(candidate, bool):
+            continue
+        if isinstance(candidate, int):
+            pub_int = max(1, candidate)
+            break
+        m = re.search(r"\d+", str(candidate))
+        if m:
+            pub_int = max(1, int(m.group(0)))
+            break
+
+    if raw_label:
+        norm_label = raw_label if raw_label.lower().startswith("v") else f"v{raw_label}"
+    elif isinstance(raw_ver, str) and "." in raw_ver.strip():
+        cleaned = raw_ver.strip()
+        norm_label = cleaned if cleaned.lower().startswith("v") else f"v{cleaned}"
+    else:
+        norm_label = f"v{pub_int}"
+    return pub_int, norm_label
+
+
+def _is_version_upgraded(
+    prev_version: int | None,
+    prev_label: str,
+    cur_version: int,
+    cur_label: str,
+) -> bool:
+    if prev_version is None and not prev_label:
+        return False
+    prev_tuple = _parse_version_tuple(prev_label, prev_version if prev_version is not None else 0)
+    cur_tuple = _parse_version_tuple(cur_label, cur_version)
+    max_len = max(len(prev_tuple), len(cur_tuple))
+    prev_padded = prev_tuple + (0,) * (max_len - len(prev_tuple))
+    cur_padded = cur_tuple + (0,) * (max_len - len(cur_tuple))
+    if cur_padded > prev_padded:
+        return True
+    if prev_version is not None and cur_version > prev_version:
+        return True
+    return False
+
+
 @dataclass
 class _RetryTask:
     kind: str
     payload: dict[str, Any]
     attempts: int = 0
     created_at: float = field(default_factory=time.time)
+    next_retry_at: float = 0.0
     last_error: str = ""
+    candidate_owner: str = ""
+
+
+_LEGACY_PLATFORM_SESSION_FIELDS = (
+    "platform_access_token", "platform_user_json", "platform_ai_profile_json",
+    "platform_rag_profile_json", "platform_rag_runtime_json", "platform_auto_login",
+    "platform_offline_mode",
+)
 
 
 class PlatformClient:
@@ -399,9 +733,15 @@ class PlatformClient:
         ai_timeout_seconds: float = DEFAULT_AI_TIMEOUT_SECONDS,
         ssl_context: ssl.SSLContext | None = None,
         max_retry_queue: int = DEFAULT_MAX_RETRY_QUEUE,
+        retry_queue_path: Path | str | None = None,
+        max_retry_queue_bytes: int = DEFAULT_MAX_RETRY_QUEUE_BYTES,
+        max_asset_persist_bytes: int = DEFAULT_MAX_ASSET_PERSIST_BYTES,
+        wordbook_versions_path: Path | str | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        self._performance_ingest_lock = threading.Lock()
+        self._performance_receipts: dict[str, None] = {}
         self.timeout_seconds = max(1.0, float(timeout_seconds))
         self.ai_timeout_seconds = max(3.0, float(ai_timeout_seconds))
         self._ssl_context = ssl_context
@@ -417,9 +757,53 @@ class PlatformClient:
                 in_memory=in_memory,
             )
 
+        if cipher is not None:
+            self._retry_cipher: secrets_dpapi.SecretCipher | None = cipher
+        elif secrets_store is not None and not secrets_store.in_memory:
+            self._retry_cipher = secrets_store.cipher
+        elif os.name == "nt":
+            self._retry_cipher = secrets_dpapi.WindowsDpapiCipher(
+                description="BossHostingDesktop RetryQueue"
+            )
+        else:
+            self._retry_cipher = None
+
+        if retry_queue_path is not None:
+            self._retry_queue_path: Path | None = Path(retry_queue_path)
+        elif in_memory:
+            self._retry_queue_path = None
+        elif session_path is not None:
+            self._retry_queue_path = Path(session_path).resolve().parent / "platform_retry_queue.json"
+        else:
+            self._retry_queue_path = state_paths.platform_retry_queue_path()
+
+        self._chat_archive = (
+            ChatArchive(self._retry_queue_path.with_name("chat_archive.sqlite3"), self._retry_cipher)
+            if self._retry_queue_path is not None and self._retry_cipher is not None else None
+        )
+        self._chat_archive_flush_lock = threading.Lock()
+        self.candidate_names = (
+            CandidateNames(self._retry_queue_path.with_name("candidate_names.sqlite3"), self._retry_cipher)
+            if self._retry_queue_path is not None and self._retry_cipher is not None else None
+        )
+
+        if wordbook_versions_path is not None:
+            self._wordbook_versions_path: Path | None = Path(wordbook_versions_path)
+        elif in_memory:
+            self._wordbook_versions_path = None
+        elif session_path is not None:
+            self._wordbook_versions_path = Path(session_path).resolve().parent / "wordbook_versions.json"
+        else:
+            self._wordbook_versions_path = state_paths.wordbook_versions_path()
+
+        self._max_retry_queue = max(10, int(max_retry_queue))
+        self._max_retry_queue_bytes = max(4096, int(max_retry_queue_bytes))
+        self._max_asset_persist_bytes = max(0, int(max_asset_persist_bytes))
+
         self._base_url: str = DEFAULT_PLATFORM_BASE_URL
         self._base_url_custom: bool = False
         self._access_token: str = ""
+        self._reply_session_revision = 0
         self._user: dict[str, Any] | None = None
         self._ai_profile: dict[str, Any] | None = None
         self._rag_profile: dict[str, Any] | None = None
@@ -428,19 +812,31 @@ class PlatformClient:
         self._active_mapping: dict[str, Any] | None = None
         self._daily_mappings: dict[str, dict[str, Any]] = {}
         self._active_wordbook: dict[str, Any] | None = None
+        self._wordbook_versions: dict[str, dict[str, Any]] = {}
         self._saved_username: str = ""
         self._saved_password: str = ""
         self._remember_password: bool = True
-        self._auto_login: bool = True
         self._auto_launch_boss: bool = True
-        self._auto_login_paused: bool = False
-        self._retry_queue: deque[_RetryTask] = deque(maxlen=max(10, int(max_retry_queue)))
+        self._retry_queue: deque[_RetryTask] = deque(maxlen=self._max_retry_queue)
+        self._telemetry_db = (
+            self._retry_queue_path.with_name("run_telemetry.sqlite3")
+            if self._retry_queue_path is not None else None
+        )
+        self._telemetry_pending_path = (
+            self._telemetry_db.with_suffix(".pending.json") if self._telemetry_db is not None else None
+        )
+        self._telemetry_events: deque[dict[str, Any]] = deque()
+        self._telemetry_flush_lock = threading.Lock()
+        self._telemetry_write_lock = threading.Lock()
+        self._telemetry_pending_writes: deque[dict[str, Any]] = deque()
+        self._telemetry_session: tuple[str, str, int] | None = None
 
         self._load_persisted_session()
+        self._load_persisted_retry_queue()
+        self._load_wordbook_versions()
         if base_url and str(base_url).strip():
             normalized = normalize_base_url(base_url)
-            self._base_url = normalized
-            self._base_url_custom = normalized != DEFAULT_PLATFORM_BASE_URL
+            self._bind_login_server(normalized)
 
     # ------------------------------------------------------------------ Session DPAPI Persistence
 
@@ -449,16 +845,6 @@ class PlatformClient:
             data = self._store.load()
         except Exception:
             data = {}
-        self._access_token = str(data.get("platform_access_token") or "").strip()
-        self._user = _normalize_user(_safe_json_loads(data.get("platform_user_json", "")))
-        self._ai_profile = _normalize_ai_profile(_safe_json_loads(data.get("platform_ai_profile_json", "")))
-        self._rag_profile = _normalize_rag_profile(_safe_json_loads(data.get("platform_rag_profile_json", "")))
-        raw_runtime = _safe_json_loads(data.get("platform_rag_runtime_json", ""))
-        self._rag_runtime = (
-            {str(k): str(v) for k, v in raw_runtime.items() if isinstance(k, str) and v}
-            if isinstance(raw_runtime, dict)
-            else None
-        )
         raw_mapping = _safe_json_loads(data.get("platform_active_mapping_json", ""))
         self._active_mapping = dict(raw_mapping) if isinstance(raw_mapping, dict) and raw_mapping else None
         raw_daily_map = _safe_json_loads(data.get("platform_daily_mappings_json", ""))
@@ -475,18 +861,15 @@ class PlatformClient:
             title_key = str(self._active_mapping["boss_published_title"]).strip()
             if title_key and title_key not in self._daily_mappings:
                 self._daily_mappings[title_key] = dict(self._active_mapping)
-        self._offline_mode = str(data.get("platform_offline_mode") or "").strip() == "1"
         self._saved_username = str(data.get("platform_saved_username") or "").strip()
         self._saved_password = str(data.get("platform_saved_password") or "")
         self._remember_password = _parse_dpapi_bool(data.get("platform_remember_password"), default=True)
-        self._auto_login = _parse_dpapi_bool(data.get("platform_auto_login"), default=True)
         self._auto_launch_boss = _parse_dpapi_bool(data.get("platform_auto_launch_boss"), default=True)
         if not self._remember_password:
             self._saved_password = ""
-
         raw_url = str(data.get("platform_base_url") or "").strip()
         custom_flag = str(data.get("platform_base_url_custom") or "").strip() == "1"
-        has_active_session = bool(self._access_token and self._user)
+        was_bound_to_legacy_session = bool(data.get("platform_access_token") and data.get("platform_user_json"))
         migrated_legacy_default = False
 
         if raw_url:
@@ -497,9 +880,9 @@ class PlatformClient:
             if not normalized:
                 self._base_url = DEFAULT_PLATFORM_BASE_URL
                 self._base_url_custom = False
-            elif is_legacy_default_base_url(normalized) and not has_active_session and not custom_flag:
+            elif is_legacy_default_base_url(normalized) and not was_bound_to_legacy_session and not custom_flag:
                 # Smoothly migrate legacy 127.0.0.1:8095 / localhost:8095 defaults to cloud /platform
-                # while keeping logged-in sessions and explicitly customized local dev URLs intact.
+                # while keeping previously bound servers and explicitly customized local dev URLs intact.
                 self._base_url = DEFAULT_PLATFORM_BASE_URL
                 self._base_url_custom = False
                 migrated_legacy_default = True
@@ -510,7 +893,8 @@ class PlatformClient:
             self._base_url = DEFAULT_PLATFORM_BASE_URL
             self._base_url_custom = False
 
-        if migrated_legacy_default:
+        # Clear obsolete platform session fields without touching other stored credentials.
+        if migrated_legacy_default or any(data.get(key) for key in _LEGACY_PLATFORM_SESSION_FIELDS):
             try:
                 self._persist_session()
             except Exception:
@@ -518,24 +902,18 @@ class PlatformClient:
 
     def _persist_session(self) -> None:
         patch = {
+            **dict.fromkeys(_LEGACY_PLATFORM_SESSION_FIELDS, ""),
             "platform_base_url": self._base_url,
             "platform_base_url_custom": "1" if self._base_url_custom else "",
-            "platform_access_token": self._access_token,
-            "platform_user_json": json.dumps(self._user, ensure_ascii=False) if self._user else "",
-            "platform_ai_profile_json": json.dumps(self._ai_profile, ensure_ascii=False) if self._ai_profile else "",
-            "platform_rag_profile_json": json.dumps(self._rag_profile, ensure_ascii=False) if self._rag_profile else "",
-            "platform_rag_runtime_json": json.dumps(self._rag_runtime, ensure_ascii=False) if self._rag_runtime else "",
             "platform_active_mapping_json": (
                 json.dumps(self._active_mapping, ensure_ascii=False) if self._active_mapping else ""
             ),
             "platform_daily_mappings_json": (
                 json.dumps(self._daily_mappings, ensure_ascii=False) if self._daily_mappings else ""
             ),
-            "platform_offline_mode": "1" if self._offline_mode else "",
             "platform_saved_username": self._saved_username,
             "platform_saved_password": self._saved_password if self._remember_password else "",
             "platform_remember_password": "1" if self._remember_password else "0",
-            "platform_auto_login": "1" if self._auto_login else "0",
             "platform_auto_launch_boss": "1" if self._auto_launch_boss else "0",
         }
         self._store.update(patch)
@@ -592,6 +970,14 @@ class PlatformClient:
     def pending_queue_size(self) -> int:
         with self._lock:
             return len(self._retry_queue)
+
+    @property
+    def retry_queue_path(self) -> Path | None:
+        return self._retry_queue_path
+
+    @property
+    def wordbook_versions_path(self) -> Path | None:
+        return self._wordbook_versions_path
 
     def can_use_cloud_ai(self) -> bool:
         """Return True iff logged into platform as a formal (non-guest) user with DeepSeek matched."""
@@ -657,15 +1043,25 @@ class PlatformClient:
 
     def set_offline_mode(self, enabled: bool) -> dict[str, Any]:
         with self._lock:
+            if self._offline_mode != bool(enabled):
+                self._reply_session_revision += 1
             self._offline_mode = bool(enabled)
             self._persist_session()
             return self.status()
 
+    def _bind_login_server(self, normalized: str) -> None:
+        if normalized != self._base_url:
+            self._reply_session_revision += 1
+            self._saved_password = ""
+            self._access_token = ""
+            self._user = self._ai_profile = self._rag_profile = self._rag_runtime = None
+        self._base_url = normalized
+        self._base_url_custom = normalized != DEFAULT_PLATFORM_BASE_URL
+
     def set_base_url(self, base_url: str) -> str:
         normalized = normalize_base_url(base_url)
         with self._lock:
-            self._base_url = normalized
-            self._base_url_custom = normalized != DEFAULT_PLATFORM_BASE_URL
+            self._bind_login_server(normalized)
             self._persist_session()
             return normalized
 
@@ -674,18 +1070,15 @@ class PlatformClient:
         with self._lock:
             return {
                 "remember_password": bool(self._remember_password),
-                "auto_login": bool(self._auto_login),
                 "auto_launch_boss": bool(self._auto_launch_boss),
                 "saved_username": self._saved_username,
                 "has_saved_password": bool(self._remember_password and self._saved_username and self._saved_password),
-                "auto_login_paused": bool(self._auto_login_paused),
             }
 
     def update_login_prefs(
         self,
         *,
         remember_password: bool | None = None,
-        auto_login: bool | None = None,
         auto_launch_boss: bool | None = None,
         clear_saved_password: bool = False,
     ) -> dict[str, Any]:
@@ -694,11 +1087,6 @@ class PlatformClient:
                 self._remember_password = bool(remember_password)
                 if not self._remember_password:
                     self._saved_password = ""
-                    self._auto_login = False
-            if auto_login is not None:
-                self._auto_login = bool(auto_login)
-                if self._auto_login:
-                    self._remember_password = True
             if auto_launch_boss is not None:
                 self._auto_launch_boss = bool(auto_launch_boss)
             if clear_saved_password:
@@ -724,6 +1112,7 @@ class PlatformClient:
                 "base_url_masked": secrets_dpapi.mask_url(effective_base) if effective_base else "",
                 "token_masked": secrets_dpapi.mask_secret(self._access_token) if self._access_token else "",
                 "user": dict(self._user) if self._user else None,
+                "operation_stats_owner": self.operation_person_stamp()[0],
                 "ai_profile": dict(self._ai_profile) if self._ai_profile else None,
                 "cloud_ai_ready": self.can_use_cloud_ai(),
                 "rag_profile": self.effective_rag_profile(),
@@ -745,7 +1134,7 @@ class PlatformClient:
         clean = str(api_path or "").strip()
         if not clean.startswith("/"):
             clean = "/" + clean
-        if not clean.startswith("/api/v1/") and clean != "/api/v1":
+        if not clean.startswith("/api/v1/") and clean not in ("/api/v1", "/openapi.json"):
             clean = "/api/v1" + clean
         url = root.rstrip("/") + clean
         if query:
@@ -813,12 +1202,25 @@ class PlatformClient:
         auth_required: bool = True,
         base_url_override: str | None = None,
         timeout_seconds: float | None = None,
+        chat_archive_scope: str | None = None,
+        telemetry_owner: str | None = None,
+        candidate_owner: str | None = None,
+        operation_person: tuple[str, int] | None = None,
     ) -> dict[str, Any]:
-        url = self._build_url(api_path, base_url_override=base_url_override, query=query)
         headers: dict[str, str] = {"Accept": "application/json"}
+        with self._lock:
+            self._check_candidate_owner(candidate_owner)
+            if operation_person is not None and operation_person != self.operation_person_stamp():
+                raise PlatformClientError("operation_person_changed", code="operation_person_changed")
+            if telemetry_owner is not None and (
+                self._offline_mode or telemetry_owner != self._performance_owner()
+            ):
+                raise PlatformClientError("telemetry_owner_changed", code="telemetry_owner_changed", retryable=True)
+            if chat_archive_scope is not None and chat_archive_scope != self.chat_archive_scope():
+                raise PlatformClientError("chat_archive_scope_changed", code="chat_archive_scope_changed")
+            url = self._build_url(api_path, base_url_override=base_url_override, query=query)
+            token = self._access_token if auth_required else ""
         if auth_required:
-            with self._lock:
-                token = self._access_token
             if not token:
                 raise PlatformClientError(
                     "尚未登录招聘一体化平台",
@@ -870,9 +1272,11 @@ class PlatformClient:
         content_type: str,
         file_bytes: bytes,
         timeout_seconds: float | None = None,
+        candidate_owner: str | None = None,
     ) -> dict[str, Any]:
-        url = self._build_url(api_path)
         with self._lock:
+            self._check_candidate_owner(candidate_owner)
+            url = self._build_url(api_path)
             token = self._access_token
         if not token:
             raise PlatformClientError(
@@ -937,7 +1341,6 @@ class PlatformClient:
         base_url: str | None = None,
         client_type: str = "desktop",
         remember_password: bool | None = None,
-        auto_login: bool | None = None,
         auto_launch_boss: bool | None = None,
         use_saved_password: bool = False,
     ) -> dict[str, Any]:
@@ -948,6 +1351,7 @@ class PlatformClient:
                 if (
                     self._remember_password
                     and self._saved_password
+                    and (not base_url or normalize_base_url(base_url) == self._base_url)
                     and (not uname or uname == self._saved_username)
                 ):
                     uname = uname or self._saved_username
@@ -985,17 +1389,15 @@ class PlatformClient:
         with self._lock:
             self._base_url = target_base
             self._base_url_custom = target_base != DEFAULT_PLATFORM_BASE_URL
+            self._reply_session_revision += 1
             self._access_token = token
             self._user = user_obj
             self._ai_profile = ai_obj
             self._rag_profile = rag_obj
             self._rag_runtime = rag_rt
             self._offline_mode = False
-            self._auto_login_paused = False
             if remember_password is not None:
                 self._remember_password = bool(remember_password)
-            if auto_login is not None:
-                self._auto_login = bool(auto_login) and self._remember_password
             if auto_launch_boss is not None:
                 self._auto_launch_boss = bool(auto_launch_boss)
             self._saved_username = uname
@@ -1016,60 +1418,6 @@ class PlatformClient:
             )
         return out
 
-    def auto_login(self, *, base_url: str | None = None) -> dict[str, Any]:
-        """Silently authenticate using DPAPI-encrypted saved credentials when auto-login is enabled."""
-        with self._lock:
-            if self._offline_mode:
-                out = self.status()
-                out.update({"ok": False, "auto_logged_in": False, "skipped": True, "reason": "offline_mode"})
-                return out
-            if self._auto_login_paused:
-                out = self.status()
-                out.update({"ok": False, "auto_logged_in": False, "skipped": True, "reason": "paused_after_logout"})
-                return out
-            already_authed = self.is_authenticated
-            can_rel = bool(self._auto_login and self._remember_password and self._saved_username and self._saved_password)
-            saved_user = self._saved_username
-            saved_pwd = self._saved_password
-
-        if already_authed:
-            try:
-                refreshed = self.me()
-                refreshed.update({"ok": True, "auto_logged_in": True, "skipped": False, "reason": "session_restored"})
-                return refreshed
-            except PlatformClientError as exc:
-                if exc.status_code not in (401, 403):
-                    # Transient network issue: keep existing session or report error without clearing saved creds.
-                    out = self.status()
-                    out.update({
-                        "ok": True,
-                        "auto_logged_in": True,
-                        "skipped": False,
-                        "reason": "session_cached_offline_check",
-                        "refresh_error": str(exc),
-                    })
-                    return out
-                # Access token expired -> fall through to re-login with DPAPI saved credentials if available.
-
-        if not can_rel:
-            out = self.status()
-            reason = "auto_login_disabled" if not self._auto_login else "no_saved_credentials"
-            out.update({"ok": False, "auto_logged_in": False, "skipped": True, "reason": reason})
-            return out
-
-        res = self.login(
-            saved_user,
-            saved_pwd,
-            base_url=base_url,
-            remember_password=self._remember_password,
-            auto_login=self._auto_login,
-            auto_launch_boss=self._auto_launch_boss,
-        )
-        res["auto_logged_in"] = True
-        res["skipped"] = False
-        res["reason"] = "credentials_auto_login"
-        return res
-
     def register(
         self,
         username: str,
@@ -1081,7 +1429,6 @@ class PlatformClient:
         base_url: str | None = None,
         client_type: str = "desktop",
         remember_password: bool | None = None,
-        auto_login: bool | None = None,
         auto_launch_boss: bool | None = None,
         **extra_fields: Any,
     ) -> dict[str, Any]:
@@ -1132,17 +1479,15 @@ class PlatformClient:
         with self._lock:
             self._base_url = target_base
             self._base_url_custom = target_base != DEFAULT_PLATFORM_BASE_URL
+            self._reply_session_revision += 1
             self._access_token = token
             self._user = user_obj
             self._ai_profile = ai_obj
             self._rag_profile = rag_obj
             self._rag_runtime = rag_rt
             self._offline_mode = False
-            self._auto_login_paused = False
             if remember_password is not None:
                 self._remember_password = bool(remember_password)
-            if auto_login is not None:
-                self._auto_login = bool(auto_login) and self._remember_password
             if auto_launch_boss is not None:
                 self._auto_launch_boss = bool(auto_launch_boss)
             self._saved_username = uname
@@ -1172,7 +1517,10 @@ class PlatformClient:
         rag_rt = _extract_rag_runtime(raw_rag)
         with self._lock:
             if user_obj is not None:
+                previous_owner = self.candidate_name_scope()
                 self._user = user_obj
+                if self.candidate_name_scope() != previous_owner:
+                    self._reply_session_revision += 1
             if ai_obj is not None:
                 self._ai_profile = ai_obj
             if rag_obj is not None:
@@ -1189,6 +1537,7 @@ class PlatformClient:
             except PlatformClientError:
                 pass
         with self._lock:
+            self._reply_session_revision += 1
             self._access_token = ""
             self._user = None
             self._ai_profile = None
@@ -1196,9 +1545,6 @@ class PlatformClient:
             self._rag_runtime = None
             self._active_mapping = None
             self._active_wordbook = None
-            # Pause auto-login for this app session only so manual logout returns cleanly
-            # to the login box without entering a relogin loop while preserving DPAPI creds.
-            self._auto_login_paused = True
             if clear_saved_password:
                 self._saved_password = ""
             self._persist_session()
@@ -1213,7 +1559,7 @@ class PlatformClient:
             ai_obj = {
                 "configured": False,
                 "provider": "deepseek",
-                "model": "deepseek-chat",
+                "model": "deepseek-flash",
                 "base_url": "",
                 "key_masked": "",
                 "masked_key": "",
@@ -1261,13 +1607,14 @@ class PlatformClient:
                 if role in ("system", "user", "assistant") and content:
                     outbound_messages.append({"role": role, "content": content})
 
+        resolved_model = _normalize_platform_model_name(model) if model else None
         body: dict[str, Any] = {
             "task_type": task_type,
             "prompt": str(prompt or ""),
             "system_prompt": system_prompt,
             "messages": outbound_messages,
             "context": dict(context or {}),
-            "model": model,
+            "model": resolved_model,
             "temperature": float(temperature),
             "max_tokens": max(16, min(int(max_tokens), 8192)),
         }
@@ -1283,7 +1630,7 @@ class PlatformClient:
             "ok": True,
             "task_type": str(resp.get("task_type") or task_type),
             "provider": str(resp.get("provider") or "deepseek"),
-            "model": str(resp.get("model") or model or "deepseek-chat"),
+            "model": _normalize_platform_model_name(resp.get("model") or resolved_model),
             "content": content,
             "usage": resp.get("usage") if isinstance(resp.get("usage"), dict) else {},
             "latency_ms": int(resp.get("latency_ms") or 0),
@@ -1302,6 +1649,32 @@ class PlatformClient:
             auth_required=True,
         )
         items = resp.get("items") if isinstance(resp.get("items"), list) else []
+        # The selector describes team publications. Resolve the current actor's
+        # effective source by exact wordbook ID, independently of catalog order.
+        try:
+            effective = self._request_json("GET", "/wordbooks/effective", auth_required=True)
+        except PlatformClientError:
+            effective = {}
+        by_id = {
+            row["wordbook_id"]: row for row in (effective.get("items") or [])
+            if isinstance(row, dict) and row.get("wordbook_id") is not None
+        }
+        for company in items:
+            if not isinstance(company, dict):
+                continue
+            for job in company.get("jobs") or []:
+                book = job.get("wordbook") if isinstance(job, dict) else None
+                if not isinstance(book, dict):
+                    continue
+                info = by_id.get(book.get("id"), {})
+                source = info.get("effective_source")
+                if source in ("local_override", "personal_override") or info.get("has_my_override"):
+                    book["effective_source"] = "personal_override"
+                elif source == "team_published":
+                    book["effective_source"] = source
+                    label = info.get("published_version_label") or info.get("version_label")
+                    if isinstance(label, str) and label.strip():
+                        book["version_label"] = label
         job_count = sum(len(comp.get("jobs") or []) for comp in items if isinstance(comp, dict))
         return {
             "items": items,
@@ -1395,6 +1768,7 @@ class PlatformClient:
         *,
         boss_account_label: str = "",
         mapping_date: str | None = None,
+        enqueue_on_failure: bool = True,
     ) -> dict[str, Any]:
         """Batch upsert today's BOSS-to-cloud job mappings with live job metrics via ``POST /api/v1/mappings/batch``."""
         target_date = str(mapping_date or _china_today_iso()).strip()
@@ -1450,6 +1824,9 @@ class PlatformClient:
             resp_items = resp.get("items") if isinstance(resp.get("items"), list) else normalized
         except PlatformClientError as exc:
             if exc.status_code not in (404, 405):
+                if enqueue_on_failure and exc.retryable:
+                    self._enqueue_retry("daily_mappings_batch", body, str(exc))
+                    return {"ok": False, "queued": True, "count": 0, "error": str(exc), "code": exc.code}
                 raise
             resp_items = []
             for item in normalized:
@@ -1567,11 +1944,92 @@ class PlatformClient:
             items = [i for i in items if i.get("company_id") in (None, int(company_id))]
         if job_id is not None:
             items = [i for i in items if i.get("job_id") in (None, int(job_id))]
+
+        enriched_items: list[dict[str, Any]] = []
+        changed_wordbooks: list[dict[str, Any]] = []
+        any_version_changed = False
+        any_personal_override = False
+        for raw_item in items:
+            if not isinstance(raw_item, dict):
+                continue
+            item = dict(raw_item)
+            wb_id = item.get("wordbook_id") if item.get("wordbook_id") is not None else item.get("id")
+            item_job_id = item.get("job_id")
+            pub_ver, ver_label = _extract_wordbook_version_meta(item)
+            eff_source = str(item.get("effective_source") or "").strip().lower()
+            has_personal = bool(
+                eff_source in ("local_override", "personal_override")
+                or item.get("has_my_override")
+                or item.get("is_personal_override")
+                or item.get("has_personal_override")
+                or isinstance(item.get("personal_override"), dict)
+                or isinstance(item.get("my_override"), dict)
+            )
+            ov_base = item.get("override_base_version")
+            has_newer = bool(
+                item.get("has_newer_team_version")
+                or (has_personal and ov_base is not None and pub_ver > int(ov_base))
+            )
+            ver_check = self._record_and_check_wordbook_version(
+                wordbook_id=int(wb_id) if wb_id is not None else None,
+                job_id=int(item_job_id) if item_job_id is not None else None,
+                published_version=pub_ver,
+                version_label=ver_label,
+            )
+            item["published_version"] = pub_ver
+            item["version_label"] = ver_label
+            item["version_changed"] = bool(ver_check["version_changed"])
+            item["previous_published_version"] = ver_check["previous_published_version"]
+            item["previous_version_label"] = ver_check["previous_version_label"]
+            item["has_personal_override"] = has_personal
+            item["is_personal_override"] = has_personal
+            item["has_newer_team_version"] = has_newer
+            if item["version_changed"]:
+                any_version_changed = True
+            if has_personal:
+                any_personal_override = True
+            if item["version_changed"] or has_newer:
+                changed_wordbooks.append(
+                    {
+                        "wordbook_id": int(wb_id) if wb_id is not None else None,
+                        "job_id": int(item_job_id) if item_job_id is not None else None,
+                        "title": str(item.get("title") or "").strip(),
+                        "job_title": str(item.get("job_title") or "").strip(),
+                        "published_version": pub_ver,
+                        "version_label": ver_label,
+                        "previous_published_version": ver_check["previous_published_version"],
+                        "previous_version_label": ver_check["previous_version_label"],
+                        "version_changed": bool(item["version_changed"]),
+                        "has_personal_override": has_personal,
+                        "has_newer_team_version": has_newer,
+                    }
+                )
+            with self._lock:
+                if self._active_wordbook is not None:
+                    act_wb_id = self._active_wordbook.get("wordbook_id")
+                    act_job_id = self._active_wordbook.get("job_id")
+                    if (wb_id is not None and act_wb_id == int(wb_id)) or (
+                        item_job_id is not None and act_job_id == int(item_job_id)
+                    ):
+                        self._active_wordbook["published_version"] = pub_ver
+                        self._active_wordbook["version_label"] = ver_label
+                        self._active_wordbook["has_personal_override"] = has_personal
+                        self._active_wordbook["is_personal_override"] = has_personal
+                        self._active_wordbook["has_newer_team_version"] = has_newer
+                        if item["version_changed"]:
+                            self._active_wordbook["version_changed"] = True
+                            self._active_wordbook["previous_published_version"] = ver_check["previous_published_version"]
+                            self._active_wordbook["previous_version_label"] = ver_check["previous_version_label"]
+            enriched_items.append(item)
+
         return {
             "ok": True,
             "source": source,
-            "count": len(items),
-            "items": items,
+            "count": len(enriched_items),
+            "items": enriched_items,
+            "version_changed": any_version_changed,
+            "has_personal_override": any_personal_override,
+            "changed_wordbooks": changed_wordbooks,
             "synced_at": _utc_now_iso(),
         }
 
@@ -1692,20 +2150,27 @@ class PlatformClient:
         runtime = cfg.get("runtime_rules") if isinstance(cfg.get("runtime_rules"), dict) else {}
         ai_cfg = cfg.get("ai_review") if isinstance(cfg.get("ai_review"), dict) else {}
 
-        def _join_kw(values: Any) -> str:
-            if not isinstance(values, list):
-                return ""
+        _TOGGLE_PLACEHOLDERS = frozenset({"开", "关", "（无）", "(无)", "无", "none", "null", "-"})
+
+        def _extract_kw_list(values: Any) -> list[str]:
+            if isinstance(values, str):
+                raw_items = [x.strip() for x in re.split(r"[、，,；;\n]+", values) if x.strip()]
+            elif isinstance(values, list):
+                raw_items = values
+            else:
+                return []
             cleaned: list[str] = []
-            for v in values:
+            for v in raw_items:
                 if isinstance(v, dict):
-                    kw = str(v.get("keyword") or "").strip()
-                    if kw:
-                        cleaned.append(kw)
+                    kw = str(v.get("keyword") or v.get("word") or v.get("text") or "").strip()
                 else:
-                    s = str(v or "").strip()
-                    if s and s != "（无）":
-                        cleaned.append(s)
-            return "、".join(dict.fromkeys(cleaned))
+                    kw = str(v or "").strip()
+                if kw and kw.lower() not in _TOGGLE_PLACEHOLDERS:
+                    cleaned.append(kw)
+            return list(dict.fromkeys(cleaned))
+
+        def _join_kw(values: Any) -> str:
+            return "、".join(_extract_kw_list(values))
 
         heading = (
             str(job_title or meta.get("job_title") or title or "").strip()
@@ -1716,21 +2181,65 @@ class PlatformClient:
 
         ab = resume.get("ab_groups") if isinstance(resume.get("ab_groups"), dict) else {}
         resume_lines: list[str] = []
+        non_empty_groups: list[str] = []
         for group_key in sorted(ab.keys()):
             joined = _join_kw(ab.get(group_key))
             if joined:
-                resume_lines.append(f"{group_key}：{joined}")
+                norm_key = str(group_key).strip().upper()
+                if re.fullmatch(r"[A-Z][0-9]*", norm_key):
+                    resume_lines.append(f"{norm_key}：{joined}")
+                    non_empty_groups.append(norm_key)
+        # Support A1+B1/B2 formula convention when B1 and B2 are both present alongside A1
+        if len(non_empty_groups) >= 2:
+            if set(non_empty_groups) == {"A1", "B1", "B2"}:
+                resume_lines.append("匹配方式：A1+B1/B2")
+            elif "A1" in non_empty_groups and any(k.startswith("B") for k in non_empty_groups):
+                b_keys = [k for k in non_empty_groups if k.startswith("B")]
+                other_keys = [k for k in non_empty_groups if k != "A1" and not k.startswith("B")]
+                parts = ["A1", "/".join(b_keys)] + other_keys
+                resume_lines.append(f"匹配方式：{'+'.join(parts)}")
         if not resume_lines:
             plain_inc = _join_kw(resume.get("include_keywords"))
             if plain_inc:
                 resume_lines.append(plain_inc)
-        resume_deduct = _join_kw(resume.get("deduct_keywords"))
+        deduct_list = _extract_kw_list(resume.get("deduct_keywords"))
+        veto_list = _extract_kw_list(resume.get("veto_keywords"))
+        resume_deduct = "、".join(dict.fromkeys(deduct_list + veto_list))
 
         view_sec = max(0, int(runtime.get("resume_view_seconds_min", 8) or 0))
         rest_sec = max(0, int(runtime.get("rest_seconds", 30) or 0))
         coworker_days = max(0, int(runtime.get("coworker_days", 7) or 0))
         triple_str = "开" if runtime.get("three_sentence_enabled", False) else "关"
-        ai_str = "开" if ai_cfg.get("enabled", False) else "关"
+        ai_enabled = bool(ai_cfg.get("enabled", False))
+        ai_str = "开" if ai_enabled else "关"
+        ai_on_pass_str = "开" if bool(ai_cfg.get("review_on_pass", False)) else "关"
+
+        raw_locs = _extract_kw_list(meta.get("location_preferences"))
+        loc_enabled = bool(raw_locs)
+        loc_str = "开" if loc_enabled else "关"
+
+        other_lines = [
+            f"- 单简历查看时间不低于：{view_sec} 秒",
+            f"- 连续招呼五次后额外休息：{rest_sec} 秒",
+            f"- 同事几天以上可打招呼（填 0 为不判断同事）：{coworker_days} 天",
+            f"- 三句招呼（关闭为单句）：{triple_str}",
+            f"- 减分至合格线后AI整体复盘：{ai_str}",
+            f"- 过及格线就进行AI整体复盘：{ai_on_pass_str}",
+            f"- 偏好地点筛选：{loc_str}",
+        ]
+        try:
+            comm_min = float(meta.get("communication_rate_min") or 0)
+            if 0 < comm_min <= 100:
+                other_lines.append(f"- 沟通Boss门槛：{int(comm_min) if comm_min.is_integer() else comm_min}%")
+        except (TypeError, ValueError):
+            pass
+
+        extra_sections: list[str] = []
+        persona_prompt = str(ai_cfg.get("persona_prompt") or "").strip()
+        if persona_prompt:
+            extra_sections.extend(["", "## AI整体复盘规则", persona_prompt])
+        if raw_locs:
+            extra_sections.extend(["", "## 偏好地点筛选", "、".join(raw_locs)])
 
         compiled = "\n".join(
             [
@@ -1756,13 +2265,8 @@ class PlatformClient:
                 "关",
                 "",
                 "## 三、其他配置",
-                f"- 单简历查看时间不低于：{view_sec} 秒",
-                f"- 连续招呼五次后额外休息：{rest_sec} 秒",
-                f"- 同事几天以上可打招呼（填 0 为不判断同事）：{coworker_days} 天",
-                f"- 三句招呼（关闭为单句）：{triple_str}",
-                f"- 减分至合格线后AI整体复盘：{ai_str}",
-                "- 过及格线就进行AI整体复盘：关",
-                "- 偏好地点筛选：关",
+                *other_lines,
+                *extra_sections,
                 "",
             ]
         )
@@ -1919,6 +2423,19 @@ class PlatformClient:
             if is_personal
             else f"云端实时词库（正式版 v{published_version}）"
         )
+        pub_ver_int, version_label = _extract_wordbook_version_meta(
+            {**matched, "published_version": published_version}
+        )
+        ver_check = self._record_and_check_wordbook_version(
+            wordbook_id=final_wb_id,
+            job_id=final_job_id,
+            published_version=pub_ver_int,
+            version_label=version_label,
+        )
+        effective_has_newer = bool(
+            has_newer_team_version
+            or (is_personal and override_base_version is not None and pub_ver_int > int(override_base_version))
+        )
         summary_meta = {
             "job_id": final_job_id,
             "wordbook_id": final_wb_id,
@@ -1928,9 +2445,14 @@ class PlatformClient:
             "source": "personal_override" if is_personal else "team_published",
             "effective_source": "personal_override" if is_personal else "team_published",
             "is_personal_override": is_personal,
-            "published_version": published_version,
+            "has_personal_override": is_personal,
+            "published_version": pub_ver_int,
+            "version_label": version_label,
+            "previous_published_version": ver_check["previous_published_version"],
+            "previous_version_label": ver_check["previous_version_label"],
+            "version_changed": bool(ver_check["version_changed"]),
             "override_base_version": override_base_version,
-            "has_newer_team_version": has_newer_team_version,
+            "has_newer_team_version": effective_has_newer,
             "override_note": override_note,
             "display_label": display_label,
             "cache_path": str(cache_path),
@@ -1954,14 +2476,31 @@ class PlatformClient:
         identity_id: str = "hr-sim",
         conversation: Any = None,
         limit: int = 6,
+        channel: str = "external",
+        include_internal: bool = False,
         timeout_seconds: float | None = None,
+        candidate_owner: str | None = None,
     ) -> dict[str, Any]:
-        """Query the Unified Recruiting Platform SQL Knowledge Base (``POST /api/v1/knowledge/query``)."""
+        """Query the Unified Recruiting Platform SQL Knowledge Base (``POST /api/v1/knowledge/query``).
+
+        Hard guard: ``channel="external"`` (default) ALWAYS forces ``include_internal=False``
+        and strips any internal-marked sources returned by the server so candidate-facing
+        replies can never leak internal company memos or red-line notes.
+        """
         qtext = str(question or "").strip()
         if not qtext:
             raise ValueError("question_required")
 
+        resolved_channel = str(channel or "external").strip().lower() or "external"
+        if resolved_channel not in ("external", "internal"):
+            resolved_channel = "external"
+        # Hard guard: external channel MUST NEVER request or accept internal documents.
+        resolved_include_internal = bool(include_internal) if resolved_channel == "internal" else False
+
         with self._lock:
+            if candidate_owner is None:
+                candidate_owner = self.candidate_name_scope()
+            self._check_candidate_owner(candidate_owner)
             active_map = dict(self._active_mapping) if self._active_mapping else {}
         resolved_job_id = int(job_id) if job_id is not None else (
             int(active_map["job_id"]) if active_map.get("job_id") is not None else None
@@ -1975,6 +2514,8 @@ class PlatformClient:
             "scope": str(scope or "job").strip() or "job",
             "identity_id": str(identity_id or "hr-sim").strip() or "hr-sim",
             "limit": max(1, min(int(limit), 20)),
+            "channel": resolved_channel,
+            "include_internal": resolved_include_internal,
         }
         if resolved_job_id is not None:
             body["job_id"] = resolved_job_id
@@ -1989,14 +2530,47 @@ class PlatformClient:
             body=body,
             auth_required=True,
             timeout_seconds=float(timeout_seconds or self.ai_timeout_seconds),
+            candidate_owner=candidate_owner,
         )
+        raw_sources = resp.get("sources") if isinstance(resp.get("sources"), list) else []
+        filtered_sources: list[dict[str, Any]] = []
+        source_tracks: list[str] = []
+        blocked_internal_sources = 0
+
+        for src in raw_sources:
+            if isinstance(src, dict):
+                if not resolved_include_internal and _is_internal_knowledge_source(src):
+                    blocked_internal_sources += 1
+                    continue
+                item = dict(src)
+                track = _normalize_knowledge_track(item)
+                if track != "unknown":
+                    item.setdefault("track", track)
+                    if track not in source_tracks:
+                        source_tracks.append(track)
+                filtered_sources.append(item)
+            else:
+                filtered_sources.append(src)
+
+        for top_key in ("source_tracks", "hit_tracks", "tracks"):
+            raw_top_tracks = resp.get(top_key)
+            if isinstance(raw_top_tracks, list):
+                for raw_t in raw_top_tracks:
+                    norm_t = _normalize_knowledge_track({"track": raw_t})
+                    if norm_t in VALID_KNOWLEDGE_TRACKS and norm_t not in source_tracks:
+                        source_tracks.append(norm_t)
+
         return {
             "ok": bool(resp.get("ok", True)),
             "reply": resp.get("reply"),
             "replies": resp.get("replies"),
             "styles": resp.get("styles") if isinstance(resp.get("styles"), list) else [],
             "needs_verification": bool(resp.get("needs_verification", False)),
-            "sources": resp.get("sources") if isinstance(resp.get("sources"), list) else [],
+            "sources": filtered_sources,
+            "source_tracks": source_tracks,
+            "channel": resolved_channel,
+            "include_internal": resolved_include_internal,
+            "blocked_internal_sources": blocked_internal_sources,
             "scope": resp.get("scope") or body["scope"],
             "identity_id": resp.get("identity_id") or body["identity_id"],
             "topic_category": str(resp.get("topic_category") or "general"),
@@ -2049,12 +2623,121 @@ class PlatformClient:
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
 
+    def _connect_telemetry(self) -> sqlite3.Connection:
+        assert self._telemetry_db is not None
+        self._telemetry_db.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(self._telemetry_db, timeout=2)
+        try:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "owner TEXT NOT NULL, body TEXT NOT NULL)"
+            )
+            db.execute("CREATE INDEX IF NOT EXISTS events_owner ON events(owner, seq)")
+        except sqlite3.Error:
+            db.close()
+            raise
+        return db
+
+    def _queue_run_telemetry(self, payload: dict[str, Any]) -> None:
+        if self._telemetry_db is None:
+            with self._lock:
+                self._telemetry_events.append(payload)
+            return
+        with self._telemetry_write_lock:
+            self._telemetry_pending_writes.append(payload)
+            try:
+                self._persist_run_telemetry_locked()
+            except (sqlite3.Error, OSError):
+                # The next event or periodic flush retries the captured payloads in order.
+                pass
+
+    def _persist_run_telemetry_locked(self) -> None:
+        path = self._telemetry_pending_path
+        if path is None:
+            return
+        pending = self._telemetry_pending_writes
+        try:
+            spilled = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            spilled = []
+        if not spilled and not pending:
+            return
+
+        # A previous commit may have succeeded before the spill file was removed.
+        # Keep its original event IDs and order on either side of that boundary.
+        events = {item["event"]["client_event_id"]: item for item in (*spilled, *pending)}
+        rows = [(item["owner"], json.dumps(item)) for item in events.values()]
+        try:
+            with closing(self._connect_telemetry()) as db, db:
+                if spilled:
+                    db.executemany(
+                        "INSERT INTO events(owner, body) SELECT ?, ? "
+                        "WHERE NOT EXISTS (SELECT 1 FROM events WHERE owner=? AND body=?)",
+                        [(*row, *row) for row in rows],
+                    )
+                else:
+                    db.executemany("INSERT INTO events(owner, body) VALUES (?, ?)", rows)
+        except (sqlite3.Error, OSError):
+            if pending:
+                _atomic_write_json_bytes(path, json.dumps(list(events.values())).encode("utf-8"))
+                pending.clear()
+            raise
+        if spilled:
+            path.unlink()
+        pending.clear()
+
+    def flush_run_telemetry(self, *, max_items: int = 20) -> None:
+        with self._telemetry_flush_lock:
+            with self._telemetry_write_lock:
+                self._persist_run_telemetry_locked()
+                owner = self._performance_owner()
+                if not owner or self.offline_mode:
+                    return
+                if self._telemetry_db is None:
+                    with self._lock:
+                        rows = [(None, item) for item in self._telemetry_events if item["owner"] == owner][:max_items]
+                elif self._telemetry_db.is_file():
+                    with closing(self._connect_telemetry()) as db:
+                        rows = [(row[0], json.loads(row[1])) for row in db.execute(
+                            "SELECT seq, body FROM events WHERE owner=? ORDER BY seq LIMIT ?", (owner, max_items),
+                        )]
+                else:
+                    return
+            for seq, payload in rows:
+                self._post_run_telemetry(payload)
+                # Keep an unacknowledged event in sequence with its original client_event_id.
+                if seq is None:
+                    with self._lock:
+                        self._telemetry_events.remove(payload)
+                else:
+                    with closing(self._connect_telemetry()) as db, db:
+                        db.execute("DELETE FROM events WHERE seq=?", (seq,))
+
+    def _post_run_telemetry(self, payload: dict[str, Any]) -> None:
+        owner = payload["owner"]
+        session = payload["session"]
+        uid = session["session_uid"]
+        cached = self._telemetry_session
+        if cached is None or cached[:2] != (owner, uid):
+            row = self._request_json("POST", "/telemetry/sessions", body=session, telemetry_owner=owner)
+            session_id = row.get("id")
+            if not isinstance(session_id, int):
+                raise PlatformClientError("telemetry_session_id_missing", code="telemetry_session_id_missing")
+            cached = self._telemetry_session = (owner, uid, session_id)
+        event = {**payload["event"], "session_id": cached[2], "session_uid": uid}
+        self._request_json(
+            "POST", "/telemetry/events/batch", body={"events": [event]}, telemetry_owner=owner,
+        )
+
     def upload_candidates_batch(
         self,
         records: list[dict[str, Any]],
         *,
         enqueue_on_failure: bool = True,
+        candidate_owner: str | None = None,
     ) -> dict[str, Any]:
+        if candidate_owner is None:
+            candidate_owner = self.candidate_name_scope()
         if not records:
             return {"ok": True, "inserted": 0, "duplicated": 0, "record_ids": [], "queued": False}
         normalized_records: list[dict[str, Any]] = []
@@ -2089,13 +2772,50 @@ class PlatformClient:
 
         body = {"records": normalized_records}
         try:
-            resp = self._request_json("POST", "/candidates/batch", body=body, auth_required=True)
+            resp = self._request_json("POST", _CANDIDATES_BATCH_PATH, body=body, auth_required=True,
+                                      candidate_owner=candidate_owner)
             return {"ok": True, "queued": False, **resp}
         except PlatformClientError as exc:
             if enqueue_on_failure and exc.retryable:
-                self._enqueue_retry("candidates_batch", body, str(exc))
+                self._enqueue_retry("candidates_batch", body, str(exc), candidate_owner=candidate_owner)
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
+
+    def upload_resume_asset(
+        self,
+        candidate_uid: str,
+        capture_frame: tuple[bytes, int, int],
+        *,
+        candidate_record_id: int | None = None,
+        candidate_owner: str | None = None,
+    ) -> dict[str, Any]:
+        """Upload one short-lived review image. Candidate JSON has its own retry path."""
+        if candidate_owner is None:
+            candidate_owner = self.candidate_name_scope()
+        raw, mime, ext = encode_review_image(*capture_frame)
+        fields = {
+            "candidate_uid": candidate_uid,
+            "asset_kind": "original_image",
+            "asset_purpose": "review_debug",
+            "retention_days": "14",
+        }
+        if candidate_record_id is not None:
+            fields["candidate_record_id"] = str(candidate_record_id)
+        try:
+            response = self._request_multipart(
+                "/telemetry/assets/upload",
+                fields=fields,
+                file_field="file",
+                filename=f"resume-review.{ext}",
+                content_type=mime,
+                file_bytes=raw,
+                candidate_owner=candidate_owner,
+            )
+        except PlatformClientError as exc:
+            if exc.status_code == 507 or exc.code == _DISK_IMAGE_PAUSED:
+                return {"ok": False, "skipped": True, "code": _DISK_IMAGE_PAUSED}
+            raise
+        return {"ok": True, **response}
 
     def upload_candidate_asset(
         self,
@@ -2108,7 +2828,10 @@ class PlatformClient:
         candidate_record_id: int | None = None,
         candidate_name: str = "",
         enqueue_on_failure: bool = True,
+        candidate_owner: str | None = None,
     ) -> dict[str, Any]:
+        if candidate_owner is None:
+            candidate_owner = self.candidate_name_scope()
         uid = str(candidate_uid or "").strip()
         if not uid:
             raise ValueError("candidate_uid_required")
@@ -2135,6 +2858,7 @@ class PlatformClient:
                 filename=resolved_filename,
                 content_type=mime_type,
                 file_bytes=raw,
+                candidate_owner=candidate_owner,
             )
             return {"ok": True, "queued": False, **resp}
         except PlatformClientError as exc:
@@ -2151,9 +2875,96 @@ class PlatformClient:
                         "candidate_name": candidate_name,
                     },
                     str(exc),
+                    candidate_owner=candidate_owner,
                 )
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
+
+    def _check_candidate_owner(self, owner: str | None) -> None:
+        if owner is not None and (not owner or owner != self.candidate_name_scope()):
+            raise PlatformClientError("candidate_owner_changed", code="candidate_owner_changed",
+                                      retryable=bool(owner))
+
+    def reply_session_stamp(self) -> tuple[str, int]:
+        """Identify the current reply session without exposing its credentials."""
+        with self._lock:
+            return self.candidate_name_scope(), self._reply_session_revision
+
+    def operation_person_stamp(self) -> tuple[str, int]:
+        with self._lock:
+            user = self._user or {}
+            owner = ""
+            if self._access_token and not self._offline_mode and user.get("is_active", True) and (
+                user.get("role") != "guest" and user.get("id")
+            ):
+                owner = archive_id("desktop-operation-person", self._base_url, str(user["id"]))
+            return owner, self._reply_session_revision
+
+    def current_performance_request(self, person, method, path, body=None):
+        return self._request_json(method, "/performance/current-session/" + path, body=body,
+                                  operation_person=person, timeout_seconds=3)
+
+    def candidate_name_scope(self) -> str:
+        with self._lock:
+            user = self._user or {}
+            if self._access_token and not self._offline_mode and user.get("id") and user.get("role") != "guest":
+                return archive_id("platform-chat-owner", self._base_url, str(user["id"]))
+            return ""
+
+    def chat_archive_scope(self) -> str:
+        with self._lock:
+            user = self._user or {}
+            if (
+                not self._access_token or self._offline_mode or user.get("role") == "guest"
+                or not user.get("id") or user.get("desktop_chat_sync_v1") is not True
+            ):
+                return ""
+            return archive_id("platform-chat-owner", self._base_url, str(user["id"]))
+
+    def chat_metadata_enabled(self) -> bool:
+        with self._lock:
+            user = self._user or {}
+            return (
+                bool(self._access_token)
+                and not self._offline_mode
+                and user.get("role") != "guest"
+                and bool(user.get("id"))
+                and user.get("desktop_chat_sync_v1") is True
+                and user.get("desktop_chat_metadata_v1") is True
+            )
+
+    def capture_chat_archive(self, scope, dialog, *, automatic_ids=()) -> int:
+        if not scope or self._chat_archive is None or scope != self.chat_archive_scope():
+            return 0
+        return self._chat_archive.capture(
+            scope, dialog, automatic_ids=automatic_ids, metadata_enabled=self.chat_metadata_enabled(),
+        )
+
+    def flush_chat_archive(self) -> int:
+        scope = self.chat_archive_scope()
+        if not scope or self._chat_archive is None or not self._chat_archive_flush_lock.acquire(blocking=False):
+            return 0
+        metadata_enabled = self.chat_metadata_enabled()
+        try:
+            if metadata_enabled:
+                self._chat_archive.flush_metadata(
+                    scope,
+                    lambda conversations: self._request_json(
+                        "POST", "/desktop/chat-sync/v1/conversations",
+                        body={"conversations": conversations},
+                        chat_archive_scope=scope, timeout_seconds=5,
+                    ),
+                )
+            return self._chat_archive.flush(
+                scope,
+                lambda messages: self._request_json(
+                    "POST", "/desktop/chat-sync/v1/messages", body={"messages": messages},
+                    chat_archive_scope=scope, timeout_seconds=5,
+                ),
+                include_metadata=metadata_enabled,
+            )
+        finally:
+            self._chat_archive_flush_lock.release()
 
     def ingest_chat(
         self,
@@ -2166,7 +2977,10 @@ class PlatformClient:
         job_id: int | None = None,
         job_title: str = "",
         enqueue_on_failure: bool = True,
+        candidate_owner: str | None = None,
     ) -> dict[str, Any]:
+        if candidate_owner is None:
+            candidate_owner = self.candidate_name_scope()
         cname = str(candidate_name or "").strip()
         if not cname or not messages:
             raise ValueError("candidate_name_and_messages_required")
@@ -2196,11 +3010,12 @@ class PlatformClient:
             "messages": normalized_msgs,
         }
         try:
-            resp = self._request_json("POST", "/chats/ingest", body=body, auth_required=True)
+            resp = self._request_json("POST", "/chats/ingest", body=body, auth_required=True,
+                                      candidate_owner=candidate_owner)
             return {"ok": True, "queued": False, **resp}
         except PlatformClientError as exc:
             if enqueue_on_failure and exc.retryable:
-                self._enqueue_retry("chat_ingest", body, str(exc))
+                self._enqueue_retry("chat_ingest", body, str(exc), candidate_owner=candidate_owner)
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
 
@@ -2216,7 +3031,10 @@ class PlatformClient:
         topic_category: str = "general",
         context_messages: list[dict[str, Any]] | None = None,
         enqueue_on_failure: bool = True,
+        candidate_owner: str | None = None,
     ) -> dict[str, Any]:
+        if candidate_owner is None:
+            candidate_owner = self.candidate_name_scope()
         qtext = str(question_text or "").strip()
         if not qtext:
             raise ValueError("question_text_required")
@@ -2231,11 +3049,12 @@ class PlatformClient:
             "context_messages": list(context_messages or []),
         }
         try:
-            resp = self._request_json("POST", "/unanswered-questions", body=body, auth_required=True)
+            resp = self._request_json("POST", "/unanswered-questions", body=body, auth_required=True,
+                                      candidate_owner=candidate_owner)
             return {"ok": True, "queued": False, **resp}
         except PlatformClientError as exc:
             if enqueue_on_failure and exc.retryable:
-                self._enqueue_retry("unanswered_question", body, str(exc))
+                self._enqueue_retry("unanswered_question", body, str(exc), candidate_owner=candidate_owner)
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
 
@@ -2251,57 +3070,209 @@ class PlatformClient:
         stat_date: str,
         boss_account_label: str,
         records: list[dict[str, Any]],
+        captured_stat_date: str | None = None,
+        boss_account_id: str | None = None,
         enqueue_on_failure: bool = True,
+        expected_person: tuple[str, int] | None = None,
     ) -> dict[str, Any]:
         """Idempotently ingest yesterday's BOSS performance KPIs to ``POST /api/v1/performance/daily/ingest``."""
         clean_date = str(stat_date or "").strip()
         if not clean_date:
             raise ValueError("stat_date_required")
         clean_label = str(boss_account_label or "").strip() or "当前BOSS账号"
-        normalized_records: list[dict[str, Any]] = []
-        for raw in records or []:
-            if not isinstance(raw, dict):
-                continue
-            scope = "per_job" if str(raw.get("scope_type") or "").strip() == "per_job" else "all_jobs"
-            ucid = raw.get("unified_company_id")
-            ujid = raw.get("unified_job_id")
-            normalized_records.append(
-                {
-                    "scope_type": scope,
-                    "boss_job_title": str(raw.get("boss_job_title") or "").strip(),
-                    "unified_company_id": int(ucid) if ucid is not None else None,
-                    "unified_job_id": int(ujid) if ujid is not None else None,
-                    "viewed_by_me": max(0, int(raw.get("viewed_by_me") or 0)),
-                    "viewed_me": max(0, int(raw.get("viewed_me") or 0)),
-                    "greeted_by_me": max(0, int(raw.get("greeted_by_me") or 0)),
-                    "candidate_new_greetings": max(0, int(raw.get("candidate_new_greetings") or 0)),
-                    "chatted_by_me": max(0, int(raw.get("chatted_by_me") or 0)),
-                    "resumes_received": max(0, int(raw.get("resumes_received") or 0)),
-                    "exchanged_contact": max(0, int(raw.get("exchanged_contact") or 0)),
-                    "interview_accepted": max(0, int(raw.get("interview_accepted") or 0)),
-                    "raw_metrics": (
-                        dict(raw.get("raw_metrics") or {})
-                        if isinstance(raw.get("raw_metrics"), dict)
-                        else {}
-                    ),
+        if captured_stat_date and captured_stat_date != clean_date:
+            return {"ok": False, "queued": False, "code": "performance_date_mismatch"}
+        extended = bool(captured_stat_date or boss_account_id or any(
+            isinstance(item, dict) and "collection_status" in item for item in records
+        ))
+        normalized_records = []
+        for raw in records:
+            if not isinstance(raw, dict) or raw.get("scope_type") not in ("all_jobs", "per_job"):
+                return {"ok": False, "queued": False, "code": "performance_invalid_scope"}
+            status = raw.get("collection_status", "success")
+            if status not in ("success", "partial", "failed"):
+                return {"ok": False, "queued": False, "code": "performance_invalid_status"}
+            if extended and status != "failed" and not captured_stat_date:
+                return {"ok": False, "queued": False, "code": "performance_captured_date_required"}
+            job_id = raw.get("boss_job_id")
+            job_title = str(raw.get("boss_job_title") or "").strip()
+            if raw["scope_type"] == "per_job" and not (job_id or job_title):
+                return {"ok": False, "queued": False, "code": "performance_invalid_scope"}
+            reported_states = raw.get("metric_status") or {}
+            metrics = {
+                key: raw[key] for key in _PERFORMANCE_COUNTS
+                if status != "failed" and type(raw.get(key)) is int and 0 <= raw[key] <= 2147483647
+                and reported_states.get(key, "observed") == "observed"
+            }
+            if status == "success" and len(metrics) != len(_PERFORMANCE_COUNTS):
+                return {"ok": False, "queued": False, "code": "performance_metrics_incomplete"}
+            raw_metrics = raw.get("raw_metrics") or {}
+            item = {
+                "scope_type": raw["scope_type"],
+                "boss_job_title": job_title,
+                "unified_company_id": raw.get("unified_company_id"),
+                "unified_job_id": raw.get("unified_job_id"),
+                **metrics,
+                "raw_metrics": {key: raw_metrics[key] for key in metrics if key in raw_metrics},
+            }
+            if extended:
+                item["collection_status"] = status
+                item["metric_status"] = {
+                    key: "observed" if key in metrics else "unreadable" if (
+                        reported_states.get(key) in ("observed", "unreadable")
+                    ) else "missing" for key in _PERFORMANCE_COUNTS
                 }
-            )
+                if raw["scope_type"] == "per_job" and isinstance(job_id, str) and job_id.strip():
+                    item["boss_job_id"] = job_id.strip()
+            normalized_records.append(item)
         if not normalized_records:
-            return {"ok": True, "ingested": 0, "queued": False}
+            return {"ok": False, "queued": False, "code": "performance_metrics_incomplete"}
+        body = {"stat_date": clean_date, "boss_account_label": clean_label, "records": normalized_records}
+        if extended:
+            body["captured_stat_date"] = captured_stat_date
+            if isinstance(boss_account_id, str) and boss_account_id.strip():
+                body["boss_account_id"] = boss_account_id.strip()
+        with self._performance_ingest_lock:
+            with self._lock:
+                if expected_person is not None and expected_person != self.operation_person_stamp():
+                    return {"ok": False, "queued": False, "code": "performance_owner_changed"}
+                owner = self._performance_owner()
+            if not owner:
+                return {"ok": False, "queued": False, "code": "performance_owner_unverified"}
+            with self._lock:
+                pending = any(
+                    task.kind == "performance_daily_ingest"
+                    and task.payload.get("owner") == owner
+                    and task.payload.get("body", {}).get("stat_date") == clean_date
+                    and task.payload.get("body", {}).get("boss_account_label") == clean_label
+                    and (not extended or task.payload.get("body") == body)
+                    for task in self._retry_queue
+                )
+            if pending:
+                return {"ok": False, "queued": True, "code": "performance_retry_pending"}
+            try:
+                result = self._post_performance(owner, body, expected_person=expected_person)
+                if result.get("ok") and not result.get("skipped_duplicate"):
+                    with self._lock:
+                        self._persist_retry_queue()
+                return result
+            except PlatformClientError as exc:
+                if enqueue_on_failure and exc.retryable:
+                    payload = {"owner": owner, "body": body}
+                    if extended:
+                        payload["body_sha256"] = self._performance_body_digest(body)
+                    self._enqueue_retry("performance_daily_ingest", payload, str(exc))
+                    return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
+                raise
 
-        body = {
-            "stat_date": clean_date,
-            "boss_account_label": clean_label,
-            "records": normalized_records,
-        }
+    @staticmethod
+    def _complete_performance_record(raw: Any) -> bool:
+        return (
+            isinstance(raw, dict) and raw.get("scope_type") in ("all_jobs", "per_job")
+            and (raw["scope_type"] == "all_jobs" or bool(str(raw.get("boss_job_title") or "").strip()))
+            and all(type(raw.get(key)) is int and raw[key] >= 0 for key in _PERFORMANCE_COUNTS)
+        )
+
+    @staticmethod
+    def _performance_body_digest(body: dict[str, Any]) -> str:
+        return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    def _performance_owner(self) -> str:
+        with self._lock:
+            user = self._user or {}
+            identity = user.get("id") or user.get("username")
+            if not identity or not self._access_token:
+                return ""
+            identity_parts = (self._base_url, str(identity))
+        return hashlib.sha256(json.dumps(identity_parts).encode()).hexdigest()
+
+    def _supports_performance_collection_status(self) -> bool:
+        # The platform has no capability endpoint. Inspect the actual request schema before
+        # sending reports that a legacy API could interpret as zero-filled KPI rows.
         try:
-            resp = self._request_json("POST", "/performance/daily/ingest", body=body, auth_required=True)
-            return {"ok": True, "queued": False, "ingested": len(normalized_records), **resp}
+            spec = self._request_json("GET", "/openapi.json", auth_required=False)
         except PlatformClientError as exc:
-            if enqueue_on_failure and exc.retryable:
-                self._enqueue_retry("performance_daily_ingest", body, str(exc))
-                return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
-            raise
+            if exc.retryable:
+                raise
+            return False
+        components = spec.get("components") if isinstance(spec.get("components"), dict) else {}
+        schemas = components.get("schemas") if isinstance(components.get("schemas"), dict) else {}
+        request_schema = schemas.get("PerformanceIngestRequest") if isinstance(
+            schemas.get("PerformanceIngestRequest"), dict) else {}
+        record_schema = schemas.get("PerformanceRecordIn") if isinstance(
+            schemas.get("PerformanceRecordIn"), dict) else {}
+        request = request_schema.get("properties") if isinstance(request_schema.get("properties"), dict) else {}
+        record = record_schema.get("properties") if isinstance(record_schema.get("properties"), dict) else {}
+        paths = spec.get("paths") if isinstance(spec.get("paths"), dict) else {}
+        route: dict[str, Any] = {}
+        for path_key, path_value in paths.items():
+            if not isinstance(path_key, str) or not isinstance(path_value, dict):
+                continue
+            clean_path = path_key.rstrip("/")
+            if clean_path == "/api/v1/performance/daily/ingest" or clean_path.endswith(
+                "/api/v1/performance/daily/ingest"
+            ):
+                route = path_value
+                break
+        return ("post" in route and {"boss_account_id", "captured_stat_date"} <= request.keys()
+                and {"boss_job_id", "collection_status", "metric_status"} <= record.keys())
+
+    def _post_performance(self, owner: str, body: dict[str, Any], *, expected_person=None) -> dict[str, Any]:
+        if owner != self._performance_owner():
+            return {"ok": False, "queued": False, "code": "performance_owner_changed"}
+        records = body.get("records")
+        if not isinstance(records, list) or not records:
+            return {"ok": False, "queued": False, "code": "performance_metrics_incomplete"}
+        extended = "captured_stat_date" in body
+        if extended and self._supports_performance_collection_status():
+            if owner != self._performance_owner():
+                return {"ok": False, "queued": False, "code": "performance_owner_changed"}
+            response = self._request_json("POST", "/performance/daily/ingest", body=body, telemetry_owner=owner,
+                                          operation_person=expected_person)
+            results = response.get("results")
+            if (response.get("ok") is False or not isinstance(results, list) or len(results) != len(records)
+                    or any(not isinstance(item, dict) or item.get("result") not in ("written", "already_exists")
+                           for item in results)):
+                return {"ok": False, "queued": False, "code": "performance_receipt_unverified"}
+            return {**response, "ok": True, "queued": False, "ingested": len(results)}
+        legacy_skipped = 0
+        if extended:
+            original_count = len(records)
+            records = [
+                {key: value for key, value in item.items()
+                 if key not in ("collection_status", "metric_status", "boss_job_id")}
+                for item in records
+                if item.get("collection_status") == "success" and self._complete_performance_record(item)
+                and body.get("captured_stat_date") == body["stat_date"]
+            ]
+            if not records:
+                return {"ok": False, "queued": False, "code": "performance_extended_protocol_unavailable"}
+            legacy_skipped = original_count - len(records)
+            body = {"stat_date": body["stat_date"], "boss_account_label": body["boss_account_label"],
+                    "records": records}
+        if any(not self._complete_performance_record(item) for item in records):
+            return {"ok": False, "queued": False, "code": "performance_metrics_incomplete"}
+        unsent: dict[str, dict[str, Any]] = {}
+        for item in records:
+            identity = (owner, body["stat_date"], body["boss_account_label"],
+                        item["scope_type"], item["boss_job_title"] if item["scope_type"] == "per_job" else "")
+            key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+            if key not in self._performance_receipts:
+                unsent.setdefault(key, item)
+        if not unsent:
+            return {"ok": True, "queued": False, "ingested": 0, "skipped_duplicate": True,
+                    "legacy_skipped_records": legacy_skipped}
+        response = self._request_json(
+            "POST", "/performance/daily/ingest", body={**body, "records": list(unsent.values())},
+            telemetry_owner=owner, operation_person=expected_person,
+        )
+        if response.get("ok") is False:
+            return {**response, "queued": False}
+        with self._lock:
+            self._performance_receipts.update(dict.fromkeys(unsent))
+            self._performance_receipts = dict(list(self._performance_receipts.items())[-2048:])
+        return {"ok": True, "queued": False, "ingested": len(unsent),
+                "legacy_skipped_records": legacy_skipped, **response}
 
     def get_latest_desktop_update(
         self,
@@ -2318,72 +3289,423 @@ class PlatformClient:
             auth_required=False,
         )
 
-    # ------------------------------------------------------------------ Local Retry Queue (Idempotent)
+    # ------------------------------------------------------------------ Wordbook Version Tracking
 
-    def _enqueue_retry(self, kind: str, payload: dict[str, Any], error: str) -> None:
+    @staticmethod
+    def _wordbook_version_key(wordbook_id: int | None, job_id: int | None) -> str:
+        if wordbook_id is not None:
+            return f"wb:{int(wordbook_id)}"
+        if job_id is not None:
+            return f"job:{int(job_id)}"
+        return ""
+
+    def _load_wordbook_versions(self) -> None:
+        if self._wordbook_versions_path is None or not self._wordbook_versions_path.is_file():
+            return
+        try:
+            raw = json.loads(self._wordbook_versions_path.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                loaded: dict[str, dict[str, Any]] = {}
+                for k, v in raw.items():
+                    if isinstance(k, str) and isinstance(v, dict):
+                        loaded[k] = {
+                            "published_version": int(v.get("published_version") or 1),
+                            "version_label": str(v.get("version_label") or f"v{int(v.get('published_version') or 1)}"),
+                            "updated_at": str(v.get("updated_at") or ""),
+                        }
+                with self._lock:
+                    self._wordbook_versions = loaded
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def _persist_wordbook_versions(self) -> None:
+        if self._wordbook_versions_path is None:
+            return
+        try:
+            with self._lock:
+                snapshot = dict(self._wordbook_versions)
+            encoded = (json.dumps(snapshot, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            _atomic_write_json_bytes(self._wordbook_versions_path, encoded, prefix=".wbver-")
+        except OSError:
+            pass
+
+    def _record_and_check_wordbook_version(
+        self,
+        *,
+        wordbook_id: int | None,
+        job_id: int | None,
+        published_version: int,
+        version_label: str,
+    ) -> dict[str, Any]:
+        key = self._wordbook_version_key(wordbook_id, job_id)
+        if not key:
+            return {
+                "version_changed": False,
+                "previous_published_version": None,
+                "previous_version_label": "",
+            }
         with self._lock:
-            self._retry_queue.append(_RetryTask(kind=kind, payload=payload, attempts=1, last_error=error))
+            prev = self._wordbook_versions.get(key)
+            prev_ver = int(prev["published_version"]) if isinstance(prev, dict) and prev.get("published_version") is not None else None
+            prev_label = str(prev.get("version_label") or "") if isinstance(prev, dict) else ""
+            changed = _is_version_upgraded(prev_ver, prev_label, published_version, version_label)
+            should_save = prev is None or changed or prev_ver != published_version or prev_label != version_label
+            if should_save:
+                self._wordbook_versions[key] = {
+                    "published_version": int(published_version),
+                    "version_label": str(version_label),
+                    "updated_at": _utc_now_iso(),
+                }
+        if should_save:
+            self._persist_wordbook_versions()
+        return {
+            "version_changed": changed,
+            "previous_published_version": prev_ver,
+            "previous_version_label": prev_label,
+        }
 
-    def flush_retry_queue(self, *, max_items: int | None = None) -> dict[str, Any]:
-        """Replay queued telemetry/candidate/asset/chat/unanswered items idempotently."""
+    # ------------------------------------------------------------------ Local Retry Queue (Persistent & Idempotent)
+
+    def _serialize_retry_task_for_disk(self, task: _RetryTask) -> dict[str, Any]:
+        kind = str(task.kind or "")
+        raw_payload = task.payload if isinstance(task.payload, dict) else {}
+        if kind == "candidate_asset":
+            disk_payload: dict[str, Any] = {}
+            for k, v in raw_payload.items():
+                if k == "image_bytes":
+                    continue
+                if _is_sensitive_retry_key(k):
+                    continue
+                disk_payload[str(k)] = _sanitize_retry_value(v)
+            img_raw = raw_payload.get("image_bytes")
+            if isinstance(img_raw, (bytes, bytearray)) and img_raw:
+                blob = bytes(img_raw)
+                is_large_image = len(blob) > self._max_asset_persist_bytes
+                if is_large_image:
+                    disk_payload["binary_omitted"] = True
+                    disk_payload["binary_size_bytes"] = len(blob)
+                    disk_payload["binary_sha256_prefix"] = hashlib.sha256(blob).hexdigest()[:16]
+                else:
+                    disk_payload["image_bytes_b64"] = base64.b64encode(blob).decode("ascii")
+            elif raw_payload.get("binary_omitted"):
+                disk_payload["binary_omitted"] = True
+                if "binary_size_bytes" in raw_payload:
+                    disk_payload["binary_size_bytes"] = int(raw_payload["binary_size_bytes"] or 0)
+        else:
+            disk_payload = _sanitize_retry_value(raw_payload)
+            if not isinstance(disk_payload, dict):
+                disk_payload = {}
+
+        has_omitted_binary = _contains_omitted_binary(disk_payload)
+        entry: dict[str, Any] = {
+            "kind": kind,
+            "attempts": max(0, int(task.attempts)),
+            "created_at": float(task.created_at),
+            "next_retry_at": float(task.next_retry_at),
+            "last_error": _scrub_retry_text(task.last_error, max_length=300),
+        }
+        if task.candidate_owner:
+            entry["candidate_owner"] = task.candidate_owner
+        if has_omitted_binary:
+            entry["binary_omitted"] = True
+
+        # Encrypt retry payload (including chat_ingest / unanswered_question candidate PII & messages) via DPAPI
+        encrypted_b64: str | None = None
+        if self._retry_cipher is not None:
+            try:
+                raw_json = json.dumps(disk_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                ct = self._retry_cipher.protect(raw_json)
+                encrypted_b64 = base64.b64encode(ct).decode("ascii")
+            except Exception:
+                encrypted_b64 = None
+
+        if encrypted_b64 is not None:
+            entry["scheme"] = "dpapi-current-user"
+            entry["payload_dpapi"] = encrypted_b64
+        else:
+            # Safe non-Windows fallback: never persist unredacted candidate chat PII in plaintext
+            entry["scheme"] = "redacted-fallback"
+            fallback_payload = _redact_retry_pii_fallback(disk_payload)
+            entry["payload"] = fallback_payload if isinstance(fallback_payload, dict) else {}
+
+        return entry
+
+    def _deserialize_retry_task_from_disk(self, raw: Any) -> _RetryTask | None:
+        if not isinstance(raw, dict):
+            return None
+        kind = str(raw.get("kind") or "").strip()
+        if not kind:
+            return None
+
+        payload: Any = None
+        enc_b64 = raw.get("payload_dpapi")
+        if isinstance(enc_b64, str) and enc_b64:
+            if self._retry_cipher is None:
+                return None
+            try:
+                plaintext = self._retry_cipher.unprotect(base64.b64decode(enc_b64))
+                payload = json.loads(plaintext.decode("utf-8"))
+            except Exception:
+                return None
+        else:
+            payload = raw.get("payload")
+
+        if not isinstance(payload, dict):
+            return None
+        restored_payload = dict(payload)
+        if kind == "candidate_asset" and isinstance(restored_payload.get("image_bytes_b64"), str):
+            try:
+                restored_payload["image_bytes"] = base64.b64decode(restored_payload.pop("image_bytes_b64"))
+            except Exception:
+                restored_payload.pop("image_bytes_b64", None)
+                restored_payload["binary_omitted"] = True
+        return _RetryTask(
+            kind=kind,
+            payload=restored_payload,
+            candidate_owner=str(raw.get("candidate_owner") or ""),
+            attempts=max(0, int(raw.get("attempts") or 0)),
+            created_at=float(raw.get("created_at") or time.time()),
+            next_retry_at=float(raw.get("next_retry_at") or 0.0),
+            last_error=str(raw.get("last_error") or "")[:300],
+        )
+
+    def _load_persisted_retry_queue(self) -> None:
+        if self._retry_queue_path is None or not self._retry_queue_path.is_file():
+            return
+        try:
+            raw_text = self._retry_queue_path.read_text(encoding="utf-8-sig")
+            parsed = json.loads(raw_text)
+        except (OSError, ValueError):
+            return
+        if isinstance(parsed, dict):
+            receipts = parsed.get("performance_receipts")
+            if isinstance(receipts, list):
+                self._performance_receipts = {
+                    key: None for key in receipts[-2048:]
+                    if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key)
+                }
+        items = parsed.get("items") if isinstance(parsed, dict) else parsed
+        if not isinstance(items, list):
+            return
+        restored: list[_RetryTask] = []
+        for entry in items[-self._max_retry_queue :]:
+            task = self._deserialize_retry_task_from_disk(entry)
+            if task is not None:
+                restored.append(task)
+        with self._lock:
+            self._retry_queue = deque(restored, maxlen=self._max_retry_queue)
+
+    def _persist_retry_queue(self) -> None:
+        if self._retry_queue_path is None:
+            return
+        with self._lock:
+            tasks_snapshot = list(self._retry_queue)[-self._max_retry_queue :]
+            serialized = [self._serialize_retry_task_for_disk(t) for t in tasks_snapshot]
+
+            def _encode(entries: list[dict[str, Any]]) -> bytes:
+                receipt_limit = min(2048, self._max_retry_queue_bytes // 270)
+                wrapper = {"version": 2, "items": entries,
+                           "performance_receipts": list(self._performance_receipts)[-receipt_limit:]}
+                return (json.dumps(wrapper, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+
+            encoded = _encode(serialized)
+            trimmed = False
+            while len(encoded) > self._max_retry_queue_bytes and serialized:
+                serialized.pop(0)
+                if self._retry_queue:
+                    self._retry_queue.popleft()
+                trimmed = True
+                encoded = _encode(serialized)
+
+            if len(encoded) > self._max_retry_queue_bytes:
+                serialized = []
+                self._retry_queue.clear()
+                encoded = _encode(serialized)
+            elif trimmed and len(self._retry_queue) > len(serialized):
+                while len(self._retry_queue) > len(serialized):
+                    self._retry_queue.popleft()
+
+        try:
+            _atomic_write_json_bytes(self._retry_queue_path, encoded, prefix=".retryq-")
+        except OSError:
+            pass
+
+    def _enqueue_retry(self, kind: str, payload: dict[str, Any], error: str, *, candidate_owner: str = "") -> None:
+        clean_error = _scrub_retry_text(error, max_length=300)
+        with self._lock:
+            self._retry_queue.append(
+                _RetryTask(
+                    kind=kind,
+                    payload=payload,
+                    attempts=1,
+                    next_retry_at=0.0,
+                    last_error=clean_error,
+                    candidate_owner=candidate_owner,
+                )
+            )
+            self._persist_retry_queue()
+
+    def flush_retry_queue(
+        self,
+        *,
+        max_items: int | None = None,
+        ignore_backoff: bool = False,
+    ) -> dict[str, Any]:
+        """Replay queued telemetry/candidate/asset/chat/mapping/unanswered/performance items idempotently."""
+        with self._performance_ingest_lock:
+            return self._flush_retry_queue(max_items=max_items, ignore_backoff=ignore_backoff)
+
+    def _flush_retry_queue(self, *, max_items: int | None, ignore_backoff: bool) -> dict[str, Any]:
         succeeded = 0
         requeued = 0
         dropped = 0
-        limit = max_items if max_items is not None else len(self._retry_queue)
-        processed = 0
+        deferred = 0
 
-        while processed < limit:
-            with self._lock:
-                if not self._retry_queue:
-                    break
-                task = self._retry_queue.popleft()
-            processed += 1
-            try:
-                if task.kind == "telemetry_events":
-                    self._request_json("POST", "/telemetry/events/batch", body=task.payload, auth_required=True)
-                elif task.kind == "candidates_batch":
-                    self._request_json("POST", "/candidates/batch", body=task.payload, auth_required=True)
-                elif task.kind == "candidate_asset":
-                    p = task.payload
-                    self.upload_candidate_asset(
-                        p["candidate_uid"],
-                        p["asset_kind"],
-                        p["image_bytes"],
-                        filename=p.get("filename"),
-                        mime_type=p.get("mime_type", "image/png"),
-                        candidate_record_id=p.get("candidate_record_id"),
-                        candidate_name=p.get("candidate_name", ""),
-                        enqueue_on_failure=False,
-                    )
-                elif task.kind == "chat_ingest":
-                    self._request_json("POST", "/chats/ingest", body=task.payload, auth_required=True)
-                elif task.kind == "unanswered_question":
-                    self._request_json("POST", "/unanswered-questions", body=task.payload, auth_required=True)
-                elif task.kind == "performance_daily_ingest":
-                    self._request_json("POST", "/performance/daily/ingest", body=task.payload, auth_required=True)
-                else:
-                    dropped += 1
-                    continue
-                succeeded += 1
-            except PlatformClientError as exc:
-                if exc.retryable or exc.status_code == 401:
-                    task.attempts += 1
-                    task.last_error = str(exc)
-                    with self._lock:
-                        self._retry_queue.append(task)
-                    requeued += 1
-                    # Stop early on network outage so we don't spin through every queued item
-                    if exc.code == "network_error":
+        with self._lock:
+            initial_len = len(self._retry_queue)
+            if not self._access_token:
+                return {
+                    "succeeded": 0,
+                    "requeued": 0,
+                    "dropped": 0,
+                    "deferred": initial_len,
+                    "remaining": initial_len,
+                }
+        limit = initial_len if max_items is None else min(initial_len, max(0, int(max_items)))
+        if limit <= 0:
+            return {
+                "succeeded": 0,
+                "requeued": 0,
+                "dropped": 0,
+                "deferred": 0,
+                "remaining": self.pending_queue_size,
+            }
+
+        processed = 0
+        scanned = 0
+        now_ts = time.time()
+        deferred_tasks: list[_RetryTask] = []
+
+        try:
+            while processed < limit and scanned < initial_len:
+                with self._lock:
+                    if not self._retry_queue:
                         break
-                else:
+                    task = self._retry_queue.popleft()
+                scanned += 1
+
+                if task.kind == "performance_daily_ingest":
+                    owner = task.payload.get("owner")
+                    performance_body = task.payload.get("body")
+                    if (not owner or not isinstance(performance_body, dict)
+                            or ("captured_stat_date" in performance_body
+                                and task.payload.get("body_sha256") != self._performance_body_digest(performance_body))):
+                        # Discard unverified old payloads and snapshots altered during persistence.
+                        dropped += 1
+                        processed += 1
+                        continue
+                    if owner != self._performance_owner():
+                        deferred_tasks.append(task)
+                        deferred += 1
+                        continue
+
+                if task.kind == "candidate_asset" and (
+                    task.payload.get("asset_kind") not in VALID_ASSET_KINDS
+                    or not isinstance(task.payload.get("image_bytes"), (bytes, bytearray))
+                    or not task.payload["image_bytes"]
+                ):
+                    # Old screenshot formats and omitted binaries cannot be replayed.
                     dropped += 1
-            except Exception:
-                dropped += 1
+                    processed += 1
+                    continue
+                if task.kind in ("candidates_batch", "candidate_asset", "chat_ingest", "unanswered_question"):
+                    if not task.candidate_owner or task.candidate_owner != self.candidate_name_scope():
+                        deferred_tasks.append(task)
+                        deferred += 1
+                        continue
+
+                if not ignore_backoff and task.next_retry_at > now_ts:
+                    deferred_tasks.append(task)
+                    deferred += 1
+                    continue
+
+                processed += 1
+                try:
+                    if task.kind == "telemetry_events":
+                        self._request_json("POST", "/telemetry/events/batch", body=task.payload, auth_required=True)
+                    elif task.kind == "candidates_batch":
+                        self.upload_candidates_batch(task.payload["records"], enqueue_on_failure=False,
+                                                     candidate_owner=task.candidate_owner)
+                    elif task.kind == "candidate_asset":
+                        p = task.payload
+                        self.upload_candidate_asset(
+                            p["candidate_uid"],
+                            p["asset_kind"],
+                            bytes(p["image_bytes"]),
+                            filename=p.get("filename"),
+                            mime_type=p.get("mime_type", "image/png"),
+                            candidate_record_id=p.get("candidate_record_id"),
+                            candidate_name=p.get("candidate_name", ""),
+                            enqueue_on_failure=False,
+                            candidate_owner=task.candidate_owner,
+                        )
+                    elif task.kind == "chat_ingest":
+                        self._request_json("POST", "/chats/ingest", body=task.payload,
+                                           auth_required=True, candidate_owner=task.candidate_owner)
+                    elif task.kind == "unanswered_question":
+                        self._request_json("POST", "/unanswered-questions", body=task.payload,
+                                           auth_required=True, candidate_owner=task.candidate_owner)
+                    elif task.kind == "performance_daily_ingest":
+                        if not self._post_performance(task.payload["owner"], task.payload["body"]).get("ok"):
+                            dropped += 1
+                            continue
+                    elif task.kind == "daily_mappings_batch":
+                        self._request_json("POST", "/mappings/batch", body=task.payload, auth_required=True)
+                    elif task.kind == "daily_mapping":
+                        try:
+                            self._request_json("POST", "/mappings/daily", body=task.payload, auth_required=True)
+                        except PlatformClientError as map_exc:
+                            if map_exc.status_code in (404, 405):
+                                self._request_json("POST", "/mappings", body=task.payload, auth_required=True)
+                            else:
+                                raise
+                    else:
+                        dropped += 1
+                        continue
+                    succeeded += 1
+                except PlatformClientError as exc:
+                    if exc.code == "candidate_owner_changed":
+                        deferred_tasks.append(task)
+                        deferred += 1
+                    elif exc.retryable or exc.status_code == 401:
+                        task.attempts += 1
+                        task.last_error = _scrub_retry_text(str(exc), max_length=300)
+                        if task.attempts <= DEFAULT_MAX_RETRY_ATTEMPTS:
+                            backoff_s = min(300.0, 2.0 * (2 ** min(task.attempts - 1, 7)))
+                            task.next_retry_at = time.time() + backoff_s
+                            with self._lock:
+                                self._retry_queue.append(task)
+                            requeued += 1
+                        else:
+                            dropped += 1
+                        # Stop early on network outage so we don't spin through every queued item
+                        if exc.code == "network_error":
+                            break
+                    else:
+                        dropped += 1
+                except Exception:
+                    dropped += 1
+        finally:
+            with self._lock:
+                for dt in reversed(deferred_tasks):
+                    self._retry_queue.appendleft(dt)
+                self._persist_retry_queue()
 
         return {
             "succeeded": succeeded,
             "requeued": requeued,
             "dropped": dropped,
+            "deferred": deferred,
             "remaining": self.pending_queue_size,
         }
 
@@ -2391,8 +3713,8 @@ class PlatformClient:
 class PlatformTelemetryReporter:
     """Non-blocking background telemetry/candidate/asset reporter hook for ElectronGreetingLoop.
 
-    All report methods enqueue work onto a bounded daemon worker queue and return immediately
-    so network latency or cloud outages NEVER block greeting or reply automation.
+    Candidate uploads use a bounded daemon queue. Run telemetry is committed locally
+    before the background worker can upload it.
     """
 
     def __init__(
@@ -2404,6 +3726,8 @@ class PlatformTelemetryReporter:
         device_id: str = "",
         max_pending: int = 256,
         on_error: Callable[[str], None] | None = None,
+        on_warning: Callable[[str], None] | None = None,
+        candidate_owner: str | None = None,
     ) -> None:
         self.client = client
         mapping = client.active_mapping or {}
@@ -2411,8 +3735,20 @@ class PlatformTelemetryReporter:
         self.job_id = job_id if job_id is not None else mapping.get("job_id")
         self.device_id = str(device_id or socket.gethostname() or "desktop")[:128]
         self._on_error = on_error
-        self._session_id: int | None = None
+        self._on_warning = on_warning
         self._session_uid: str | None = None
+        self._session: dict[str, Any] | None = None
+        self._owner = ""
+        candidate_scope = getattr(client, "candidate_name_scope", None)
+        self._candidate_owner = (
+            candidate_owner if candidate_owner is not None else (candidate_scope() if candidate_scope else "")
+        )
+        self._clock_lock = threading.Lock()
+        self._running_since: float | None = None
+        self._whole_seconds = 0
+        self._fractional_seconds = 0.0
+        self._stopped = False
+        self._flush_requested = threading.Event()
         self._queue: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=max(16, int(max_pending)))
         self._closed = threading.Event()
         self._worker = threading.Thread(
@@ -2431,35 +3767,80 @@ class PlatformTelemetryReporter:
         except queue.Full:
             return False
 
-    def start_session(self, *, run_id: str, position: str = "") -> bool:
+    def start_session(self, *, run_id: str, position: str = "", now: float | None = None,
+                      running: bool = True) -> bool:
         self._session_uid = f"run-{run_id[:24]}"
-        return self._enqueue(
-            "start_session",
-            {
-                "session_uid": self._session_uid,
-                "device_id": self.device_id,
-                "position": position,
-                "started_at": _utc_now_iso(),
-            },
-        )
+        self._owner = "" if self.client.offline_mode else self.client._performance_owner()
+        self._session = {
+            "session_uid": self._session_uid,
+            "device_id": self.device_id,
+            "started_at": _utc_now_iso(),
+            "status": "running",
+        }
+        with self._clock_lock:
+            if self._stopped:
+                return False
+            if running:
+                self._running_since = time.monotonic() if now is None else now
+            return self.report_event("start")
+
+    def update_duration(self, now: float, event_type: str = "heartbeat", *, reason: str = "") -> None:
+        with self._clock_lock:
+            if self._stopped:
+                return
+            if event_type == "resume":
+                if self._running_since is None:
+                    self._running_since = now
+                    self.report_event("resume")
+                return
+            since = self._running_since
+            if event_type == "heartbeat" and (since is None or now - since < 30):
+                return
+            if since is None and event_type != "stop":
+                return
+            total = self._fractional_seconds + (max(0.0, now - since) if since is not None else 0.0)
+            seconds = int(total)
+            self._whole_seconds += seconds
+            self._fractional_seconds = total - seconds
+            self._running_since = now if event_type == "heartbeat" else None
+            self._stopped = event_type == "stop"
+            self.report_event(
+                event_type, duration_delta_seconds=seconds,
+                payload={"pause_reason": reason} if reason else None,
+            )
+
+    def active_seconds(self, now: float) -> int:
+        with self._clock_lock:
+            active = 0.0 if self._running_since is None else max(0.0, now - self._running_since)
+            return self._whole_seconds + int(self._fractional_seconds + active)
 
     def report_candidate(
         self,
         record: dict[str, Any],
         *,
-        original_image_bytes: bytes | None = None,
-        highlighted_image_bytes: bytes | None = None,
-        ocr_text: str = "",
+        capture_frame: tuple[bytes, int, int] | None = None,
     ) -> bool:
-        return self._enqueue(
-            "candidate",
-            {
-                "record": dict(record),
-                "original_image_bytes": original_image_bytes,
-                "highlighted_image_bytes": highlighted_image_bytes,
-                "ocr_text": ocr_text,
-            },
+        rec = dict(record)
+        if rec.get("company_id") is None and self.company_id is not None:
+            rec["company_id"] = self.company_id
+        if rec.get("job_id") is None and self.job_id is not None:
+            rec["job_id"] = self.job_id
+        profile = rec.get("resume_profile_json")
+        confidence = profile.get("parse_confidence") if isinstance(profile, dict) else None
+        attach = rec.get("greet_status") == "review" or (
+            isinstance(confidence, (int, float)) and confidence < REVIEW_CONFIDENCE
         )
+        owner = self._candidate_owner
+        if not owner or self._closed.is_set():
+            return False
+        if owner == self.client.candidate_name_scope() and self._enqueue(
+            "candidate", {"record": rec, "capture_frame": capture_frame if attach else None, "owner": owner},
+        ):
+            return True
+        self.client._enqueue_retry(
+            "candidates_batch", {"records": [rec]}, "candidate_worker_deferred", candidate_owner=owner,
+        )
+        return True
 
     def report_event(
         self,
@@ -2468,15 +3849,21 @@ class PlatformTelemetryReporter:
         duration_delta_seconds: int = 0,
         payload: dict[str, Any] | None = None,
     ) -> bool:
-        return self._enqueue(
-            "event",
-            {
+        if not self._owner or self._session is None:
+            return False
+        self.client._queue_run_telemetry({
+            "owner": self._owner,
+            "session": self._session,
+            "event": {
+                "client_event_id": f"ev-{uuid.uuid4().hex[:20]}",
                 "event_type": event_type,
                 "event_time": _utc_now_iso(),
                 "duration_delta_seconds": max(0, int(duration_delta_seconds)),
                 "payload": dict(payload or {}),
             },
-        )
+        })
+        self._flush_requested.set()
+        return True
 
     def report_unanswered_question(
         self,
@@ -2490,14 +3877,16 @@ class PlatformTelemetryReporter:
             "unanswered_question",
             {
                 "question_text": question_text,
+                "owner": self._candidate_owner,
                 "candidate_uid": candidate_uid,
                 "topic_category": topic_category,
                 "context_messages": list(context_messages or []),
             },
         )
 
-    def finish_session(self, summary: dict[str, Any] | None = None, *, flush_timeout_s: float = 3.0) -> None:
-        self.report_event("stop", payload={"summary": summary or {}})
+    def finish_session(self, summary: dict[str, Any] | None = None, *, flush_timeout_s: float = 3.0,
+                       now: float | None = None) -> None:
+        self.update_duration(time.monotonic() if now is None else now, "stop")
         self.close(timeout_s=flush_timeout_s)
 
     def close(self, *, timeout_s: float = 3.0) -> None:
@@ -2512,142 +3901,59 @@ class PlatformTelemetryReporter:
 
     def _run_worker(self) -> None:
         while True:
-            item = self._queue.get()
+            if self._flush_requested.is_set():
+                self._flush_requested.clear()
+                try:
+                    self.client.flush_run_telemetry()
+                except Exception:
+                    if self._on_error is not None:
+                        self._on_error("run_telemetry:flush_failed")
+            try:
+                item = self._queue.get(timeout=0.25)
+            except queue.Empty:
+                if self._closed.is_set():
+                    break
+                continue
             if item is None:
                 self._queue.task_done()
-                break
+                continue
             action, payload = item
             try:
                 self._handle_task(action, payload)
             except Exception as exc:
                 if self._on_error is not None:
                     try:
-                        self._on_error(f"{action}:{exc}")
+                        suffix = f":HTTP {exc.status_code}" if isinstance(exc, PlatformClientError) and exc.status_code else ""
+                        self._on_error(f"{action}:{type(exc).__name__}{suffix}")
                     except Exception:
                         pass
             finally:
                 self._queue.task_done()
 
     def _handle_task(self, action: str, payload: dict[str, Any]) -> None:
-        if not self.client.is_authenticated or self.client.offline_mode:
-            return
-        if action == "start_session":
-            try:
-                res = self.client.start_telemetry_session(
-                    session_uid=payload.get("session_uid"),
-                    device_id=payload.get("device_id", self.device_id),
-                    started_at=payload.get("started_at"),
-                    status="running",
-                )
-                if isinstance(res.get("id"), int):
-                    self._session_id = res["id"]
-                self.client.upload_telemetry_events(
-                    [
-                        {
-                            "session_id": self._session_id,
-                            "session_uid": self._session_uid,
-                            "event_type": "start",
-                            "event_time": payload.get("started_at"),
-                            "payload": {"position": payload.get("position", "")},
-                        }
-                    ],
-                    enqueue_on_failure=True,
-                )
-            except PlatformClientError:
-                pass
-            return
-
-        if action == "event":
-            try:
-                self.client.upload_telemetry_events(
-                    [
-                        {
-                            "session_id": self._session_id,
-                            "session_uid": self._session_uid,
-                            "event_type": payload["event_type"],
-                            "event_time": payload.get("event_time"),
-                            "duration_delta_seconds": payload.get("duration_delta_seconds", 0),
-                            "payload": payload.get("payload") or {},
-                        }
-                    ],
-                    enqueue_on_failure=True,
-                )
-            except PlatformClientError:
-                pass
-            return
-
         if action == "candidate":
             rec = dict(payload["record"])
-            rec.setdefault("session_id", self._session_id)
-            if rec.get("company_id") is None and self.company_id is not None:
-                rec["company_id"] = self.company_id
-            if rec.get("job_id") is None and self.job_id is not None:
-                rec["job_id"] = self.job_id
-            for timing in rec.get("stage_timings") or []:
-                if isinstance(timing, dict) and timing.get("session_id") is None:
-                    timing["session_id"] = self._session_id
-
-            record_id: int | None = None
-            try:
-                res = self.client.upload_candidates_batch([rec], enqueue_on_failure=True)
-                ids = res.get("record_ids") if isinstance(res, dict) else None
-                if isinstance(ids, list) and ids:
-                    record_id = int(ids[0])
-            except PlatformClientError:
-                pass
-
+            owner = payload["owner"]
+            if owner != self.client.candidate_name_scope():
+                self.client._enqueue_retry(
+                    "candidates_batch", {"records": [rec]}, "candidate_owner_changed", candidate_owner=owner,
+                )
+                return
+            cached = self.client._telemetry_session
+            if rec.get("session_id") is None and cached and cached[:2] == (self._owner, self._session_uid):
+                rec["session_id"] = cached[2]
+            result = self.client.upload_candidates_batch([rec], enqueue_on_failure=True, candidate_owner=owner)
+            frame = payload.get("capture_frame")
             uid = str(rec.get("candidate_uid") or rec.get("candidate_hash") or "").strip()
-            cname = str(rec.get("candidate_name") or "").strip()
-            if uid:
-                orig_bytes = payload.get("original_image_bytes")
-                if isinstance(orig_bytes, (bytes, bytearray)) and orig_bytes:
-                    try:
-                        self.client.upload_candidate_asset(
-                            uid,
-                            "original_image",
-                            bytes(orig_bytes),
-                            filename=f"{uid}_original.png",
-                            mime_type="image/png",
-                            candidate_record_id=record_id,
-                            candidate_name=cname,
-                            enqueue_on_failure=True,
-                        )
-                    except PlatformClientError:
-                        pass
+            if result.get("ok") and uid and frame is not None:
+                ids = result.get("record_ids") or []
+                record_id = ids[0] if ids and isinstance(ids[0], int) else None
+                asset = self.client.upload_resume_asset(uid, frame, candidate_record_id=record_id,
+                                                        candidate_owner=owner)
+                if asset.get("code") == _DISK_IMAGE_PAUSED and self._on_warning is not None:
+                    self._on_warning(f"{_DISK_IMAGE_PAUSED} (HTTP 507)，已跳过复核截图，候选人 JSON 已上报")
 
-                marked_bytes = payload.get("highlighted_image_bytes")
-                if isinstance(marked_bytes, (bytes, bytearray)) and marked_bytes:
-                    try:
-                        self.client.upload_candidate_asset(
-                            uid,
-                            "highlighted_image",
-                            bytes(marked_bytes),
-                            filename=f"{uid}_highlighted.png",
-                            mime_type="image/png",
-                            candidate_record_id=record_id,
-                            candidate_name=cname,
-                            enqueue_on_failure=True,
-                        )
-                    except PlatformClientError:
-                        pass
-
-                ocr_text = str(payload.get("ocr_text") or "").strip()
-                if ocr_text:
-                    try:
-                        self.client.upload_candidate_asset(
-                            uid,
-                            "ocr_text",
-                            ocr_text.encode("utf-8"),
-                            filename=f"{uid}_ocr.txt",
-                            mime_type="text/plain; charset=utf-8",
-                            candidate_record_id=record_id,
-                            candidate_name=cname,
-                            enqueue_on_failure=True,
-                        )
-                    except PlatformClientError:
-                        pass
-
-            # Opportunistically drain any previously queued retry items
+            # Opportunistically drain any previously queued retry items.
             if self.client.pending_queue_size > 0:
                 self.client.flush_retry_queue(max_items=5)
             return
@@ -2661,6 +3967,7 @@ class PlatformTelemetryReporter:
                     candidate_uid=payload.get("candidate_uid", ""),
                     topic_category=payload.get("topic_category", "general"),
                     context_messages=payload.get("context_messages") or [],
+                    candidate_owner=payload["owner"],
                     enqueue_on_failure=True,
                 )
             except PlatformClientError:

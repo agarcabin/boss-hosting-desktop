@@ -26,7 +26,7 @@ pub const LONG_RPC_TIMEOUT_SECS: u64 = 120;
 
 /// Resolve the RPC timeout for a given JSON-RPC method.
 /// UIA scraping, full self-check, virtual display setup, and update downloads
-/// receive a 120s (2-minute) budget while lightweight control RPCs stay at 30s.
+/// receive a 120s budget. Record reads surface queue or transport delays sooner.
 pub fn rpc_timeout_for_method(method: &str) -> Duration {
     match method {
         "system.self_check"
@@ -35,8 +35,12 @@ pub fn rpc_timeout_for_method(method: &str) -> Duration {
         | "boss.sync_yesterday_performance"
         | "display.install_virtual_display"
         | "display.verify_switch"
+        | "run.start"
+        | "run.force_start_from_current_resume"
+        | "reply.force_current_dialog"
         | "updater.download"
         | "updater.check" => Duration::from_secs(LONG_RPC_TIMEOUT_SECS),
+        "run.greeting_records" | "reply.records.list" => Duration::from_secs(12),
         _ => Duration::from_secs(RPC_TIMEOUT_SECS),
     }
 }
@@ -127,34 +131,47 @@ pub fn parse_ndjson_line(line: &str) -> Result<IncomingFrame, String> {
     Err("JSON-RPC frame missing both `id` and `method`".to_string())
 }
 
+#[cfg(any(windows, test))]
+fn take_ndjson_frame(pending: &mut Vec<u8>) -> Option<Result<IncomingFrame, String>> {
+    let newline = pending.iter().position(|&byte| byte == b'\n')?;
+    let line: Vec<u8> = pending.drain(..=newline).collect();
+    Some(
+        std::str::from_utf8(&line)
+            .map_err(|_| "invalid UTF-8 in JSON-RPC frame".to_string())
+            .and_then(parse_ndjson_line),
+    )
+}
+
+/// Build command-line arguments for launching the Python Sidecar (`server.py`).
+/// Secret token is NEVER passed on argv (delivered once via private stdin);
+/// `--parent-pid` gives the Sidecar a second orphan-prevention watchdog alongside the Job Object.
+pub fn build_sidecar_spawn_args(
+    script_path: &std::path::Path,
+    pipe_name: &str,
+    parent_pid: u32,
+) -> Vec<String> {
+    vec![
+        script_path.to_string_lossy().to_string(),
+        "--pipe".to_string(),
+        pipe_name.to_string(),
+        "--parent-pid".to_string(),
+        parent_pid.to_string(),
+    ]
+}
+
 /// Resolve the bundled or workspace Python interpreter and `engine/hosting_sidecar/server.py`.
 pub fn resolve_sidecar_paths() -> Option<(PathBuf, PathBuf)> {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let exe_dir = crate::startup::executable_directory()?;
+    if !crate::startup::is_development_output(&exe_dir) {
+        let python = exe_dir.join("runtime/python/python.exe");
+        let script = exe_dir.join("engine/hosting_sidecar/server.py");
+        return (python.is_file() && script.is_file()).then_some((python, script));
+    }
     let cwd = std::env::current_dir().ok();
 
-    let mut search_roots: Vec<PathBuf> = Vec::new();
-    if let Some(d) = exe_dir {
-        search_roots.push(d.clone());
-        if let Some(p1) = d.parent() {
-            search_roots.push(p1.to_path_buf());
-            if let Some(p2) = p1.parent() {
-                search_roots.push(p2.to_path_buf());
-                if let Some(p3) = p2.parent() {
-                    search_roots.push(p3.to_path_buf());
-                }
-            }
-        }
-    }
+    let mut search_roots: Vec<PathBuf> = exe_dir.ancestors().take(4).map(PathBuf::from).collect();
     if let Some(d) = cwd {
-        search_roots.push(d.clone());
-        if let Some(p1) = d.parent() {
-            search_roots.push(p1.to_path_buf());
-            if let Some(p2) = p1.parent() {
-                search_roots.push(p2.to_path_buf());
-            }
-        }
+        search_roots.extend(d.ancestors().take(3).map(PathBuf::from));
     }
 
     let script = search_roots
@@ -707,11 +724,10 @@ mod win_pipe {
                 .map_err(|e| format!("CreateEventW(write) failed: {e}"))?
         });
 
-        // Launch Python Sidecar with pipe name only; secret token is NEVER placed in argv.
+        // Launch Python Sidecar with pipe name + parent PID; secret token is NEVER placed in argv.
+        let spawn_args = build_sidecar_spawn_args(script_path, &pipe_name, std::process::id());
         let mut child = Command::new(python_exe)
-            .arg(script_path)
-            .arg("--pipe")
-            .arg(&pipe_name)
+            .args(&spawn_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -744,7 +760,7 @@ mod win_pipe {
         write_all_overlapped(pipe_handle, write_ev.0, hello_line.as_bytes())?;
 
         let mut read_buf = vec![0u8; 8192];
-        let mut line_acc = String::new();
+        let mut line_acc = Vec::new();
         let mut authenticated = false;
 
         while !authenticated {
@@ -752,11 +768,9 @@ mod win_pipe {
             if n == 0 {
                 return Err("sidecar closed pipe during auth.hello".to_string());
             }
-            line_acc.push_str(&String::from_utf8_lossy(&read_buf[..n]));
-            while let Some(pos) = line_acc.find('\n') {
-                let line: String = line_acc.drain(..=pos).collect();
-                if let Ok(IncomingFrame::Response { id, result, error }) = parse_ndjson_line(&line)
-                {
+            line_acc.extend_from_slice(&read_buf[..n]);
+            while let Some(frame) = take_ndjson_frame(&mut line_acc) {
+                if let Ok(IncomingFrame::Response { id, result, error }) = frame {
                     if id == hello_id {
                         if let Some(err) = error {
                             return Err(format!("auth.hello rejected: {err}"));
@@ -801,10 +815,9 @@ mod win_pipe {
             if n == 0 {
                 break;
             }
-            line_acc.push_str(&String::from_utf8_lossy(&read_buf[..n]));
-            while let Some(pos) = line_acc.find('\n') {
-                let line: String = line_acc.drain(..=pos).collect();
-                match parse_ndjson_line(&line) {
+            line_acc.extend_from_slice(&read_buf[..n]);
+            while let Some(frame) = take_ndjson_frame(&mut line_acc) {
+                match frame {
                     Ok(IncomingFrame::Response { id, result, error }) => {
                         let sender = shared
                             .pending
@@ -878,6 +891,27 @@ mod tests {
     }
 
     #[test]
+    fn cumulative_reply_frame_preserves_a_full_name_split_across_reads() {
+        let line = concat!(
+            r#"{"jsonrpc":"2.0","id":7,"result":{"sent_records":[{"candidate_name":"样本甲乙"}]}}"#,
+            "\n"
+        );
+        let split = line.find('样').unwrap() + 1;
+        let mut pending = line.as_bytes()[..split].to_vec();
+        assert!(take_ndjson_frame(&mut pending).is_none());
+        pending.extend_from_slice(&line.as_bytes()[split..]);
+        assert_eq!(
+            take_ndjson_frame(&mut pending),
+            Some(Ok(IncomingFrame::Response {
+                id: 7,
+                result: Some(json!({"sent_records": [{"candidate_name": "样本甲乙"}]})),
+                error: None,
+            }))
+        );
+        assert!(pending.is_empty());
+    }
+
+    #[test]
     fn test_backoff_schedule_caps_at_three_restarts() {
         assert_eq!(backoff_delay_ms(0), None);
         assert_eq!(backoff_delay_ms(1), Some(1000));
@@ -927,6 +961,9 @@ mod tests {
             "boss.sync_yesterday_performance",
             "display.install_virtual_display",
             "display.verify_switch",
+            "run.start",
+            "run.force_start_from_current_resume",
+            "reply.force_current_dialog",
             "updater.download",
             "updater.check",
         ] {
@@ -942,6 +979,9 @@ mod tests {
                 Duration::from_secs(30),
                 "expected 30s timeout for {fast_method}"
             );
+        }
+        for method in ["run.greeting_records", "reply.records.list"] {
+            assert_eq!(rpc_timeout_for_method(method), Duration::from_secs(12));
         }
     }
 
@@ -967,5 +1007,19 @@ mod tests {
                 "invalid Tauri 2 event name: {mapped}"
             );
         }
+    }
+
+    #[test]
+    fn test_build_sidecar_spawn_args_includes_parent_pid_and_no_secret() {
+        let args = build_sidecar_spawn_args(
+            std::path::Path::new("C:\\app\\engine\\hosting_sidecar\\server.py"),
+            r"\\.\pipe\BossHostingDesktop_1234_abcd",
+            1234,
+        );
+        assert_eq!(args[1], "--pipe");
+        assert_eq!(args[2], r"\\.\pipe\BossHostingDesktop_1234_abcd");
+        assert_eq!(args[3], "--parent-pid");
+        assert_eq!(args[4], "1234");
+        assert!(!args.iter().any(|a| a.contains("token")));
     }
 }

@@ -1,14 +1,18 @@
 """Unit tests for dual-channel auto-updater, anti-v0.1.0 rollback guard, SHA-256 & hot-swap scripts."""
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -230,20 +234,21 @@ class TestUpdaterLogic(unittest.TestCase):
             # Build valid portable zip in memory
             buf = io.BytesIO()
             with ZipFile(buf, "w") as zf:
-                zf.writestr("boss-hosting-desktop.exe", b"NEW-EXE-0.0.2")
-                zf.writestr("engine/version.json", json.dumps({"version": "0.0.2", "channel": "stable"}))
+                zf.writestr("boss-hosting-desktop.exe", b"NEW-EXE-0.0.1")
+                zf.writestr("engine/hosting_sidecar/server.py", "# new")
+                zf.writestr("engine/version.json", json.dumps({"version": "0.0.1", "channel": "stable"}))
             zip_bytes = buf.getvalue()
             good_sha = hashlib.sha256(zip_bytes).hexdigest()
 
             def fake_get_json(url, _headers, _timeout):
                 return {
                     "has_update": True,
-                    "latest_version": "0.0.2",
+                    "latest_version": "0.0.1",
                     "channel": "stable",
                     "epoch": 2,
                     "published_at": "2026-12-15T10:00:00Z",
-                    "portable_url": "https://example.test/BossHostingDesktop-0.0.2-win64-portable.zip",
-                    "download_url": "https://example.test/BossHostingDesktop-Setup-0.0.2-x64.exe",
+                    "portable_url": "https://example.test/BossHostingDesktop-0.0.1-win64-portable.zip",
+                    "download_url": "https://example.test/BossHostingDesktop-Setup-0.0.1-x64.exe",
                     "sha256": good_sha,
                     "release_notes": "Bugfixes",
                 }
@@ -259,9 +264,9 @@ class TestUpdaterLogic(unittest.TestCase):
                 platform_base_url_getter=lambda: "https://platform.example.test",
                 updates_dir=root / "updates",
                 install_dir=install_dir,
-                current_version="0.0.1",
+                current_version="0.0.1-beta.20",
                 http_get_json=fake_get_json,
-                http_get_text=lambda *_a: f"{good_sha}  BossHostingDesktop-0.0.2-win64-portable.zip",
+                http_get_text=lambda *_a: f"{good_sha}  BossHostingDesktop-0.0.1-win64-portable.zip",
                 http_download=fake_download,
                 process_launcher=lambda cmd: launched_cmds.append(cmd),
             )
@@ -295,7 +300,7 @@ class TestUpdaterLogic(unittest.TestCase):
                 platform_base_url_getter=lambda: "https://platform.example.test",
                 updates_dir=root / "updates_bad",
                 install_dir=install_dir,
-                current_version="0.0.1",
+                current_version="0.0.1-beta.20",
                 http_get_json=fake_get_json,
                 http_get_text=lambda *_a: "0" * 64,
                 http_download=fake_download,
@@ -303,7 +308,7 @@ class TestUpdaterLogic(unittest.TestCase):
             with self.assertRaises(updater.UpdateError) as ctx:
                 bad_upd.download_and_prepare_update(check_res)
             self.assertEqual(ctx.exception.code, "sha256_mismatch")
-            bad_zip = root / "updates_bad" / "0.0.2" / "BossHostingDesktop-0.0.2-win64-portable.zip"
+            bad_zip = root / "updates_bad" / "0.0.1" / "BossHostingDesktop-0.0.1-win64-portable.zip"
             self.assertFalse(bad_zip.exists())
 
     def test_zip_slip_protection(self) -> None:
@@ -326,7 +331,8 @@ class TestUpdaterLogic(unittest.TestCase):
             buf = io.BytesIO()
             with ZipFile(buf, "w") as zf:
                 zf.writestr("boss-hosting-desktop.exe", b"NEW")
-                zf.writestr("engine/version.json", json.dumps({"version": "0.0.2", "channel": "stable"}))
+                zf.writestr("engine/hosting_sidecar/server.py", "# new")
+                zf.writestr("engine/version.json", json.dumps({"version": "0.0.1", "channel": "stable"}))
             zip_bytes = buf.getvalue()
             good_sha = hashlib.sha256(zip_bytes).hexdigest()
 
@@ -336,11 +342,11 @@ class TestUpdaterLogic(unittest.TestCase):
                 seen_queries.append(url)
                 return {
                     "has_update": True,
-                    "latest_version": "0.0.2",
+                    "latest_version": "0.0.1",
                     "channel": "stable",
                     "epoch": 2,
                     "published_at": "2026-12-15T10:00:00Z",
-                    "portable_url": "https://example.test/BossHostingDesktop-0.0.2-win64-portable.zip",
+                    "portable_url": "https://example.test/BossHostingDesktop-0.0.1-win64-portable.zip",
                     "sha256": good_sha,
                 }
 
@@ -348,7 +354,7 @@ class TestUpdaterLogic(unittest.TestCase):
                 platform_base_url_getter=lambda: "https://platform.example.test",
                 updates_dir=root / "updates",
                 install_dir=install_dir,
-                current_version="0.0.1",
+                current_version="0.0.1-beta.20",
                 http_get_json=fake_get_json,
                 http_get_text=lambda *_a: good_sha,
                 http_download=lambda _u, dest, _h, _t, prog: (dest.write_bytes(zip_bytes), prog(len(zip_bytes), len(zip_bytes))),
@@ -372,11 +378,17 @@ class TestUpdaterLogic(unittest.TestCase):
                 error_reporter=err_rep,
             )
 
-            # Default config has check_beta_updates == False
+            # Default config follows installed channel (beta builds default check_beta_updates=True;
+            # user can explicitly toggle it off to query stable channel).
+            installed_ch = updater.load_installed_version_info().get("channel")
             cfg = srv.dispatch("config.get", {})
-            self.assertFalse(cfg["behavior"]["check_beta_updates"])
+            self.assertEqual(cfg["behavior"]["check_beta_updates"], installed_ch == "beta")
 
-            # system.self_check automatically checks stable channel and downloads & stages 0.0.2!
+            # Explicitly disabling beta updates persists and queries channel=stable
+            saved_stable = srv.dispatch("config.save", {"behavior": {"check_beta_updates": False}})
+            self.assertFalse(saved_stable["behavior"]["check_beta_updates"])
+
+            # system.self_check automatically checks stable channel and downloads & stages 0.0.1!
             sc = srv.dispatch("system.self_check", {"include_screenshot": False, "fetch_jobs": False})
             self.assertTrue(any("channel=stable" in q for q in seen_queries))
             self.assertTrue(sc["update_check"]["ready_to_restart"])
@@ -389,6 +401,478 @@ class TestUpdaterLogic(unittest.TestCase):
             seen_queries.clear()
             srv.dispatch("updater.check", {"auto_download": False})
             self.assertTrue(any("channel=beta" in q for q in seen_queries))
+
+
+@unittest.skipUnless(sys.platform == "win32", "executes the Windows portable update script")
+class TestPortableUpdateScript(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="portable-host-fixture-")
+        cls.addClassCleanup(tmp.cleanup)
+        cls.hosts = Path(tmp.name)
+        compiler = cls.hosts / "build.ps1"
+        compiler.write_text(
+            r"""
+param($Directory)
+$ErrorActionPreference = 'Stop'
+foreach ($release in 20, 23, 300) {
+    $version = if ($release -eq 300) { "0.3.0" } else { "0.0.2-beta.$release" }
+    $source = @"
+using System.Reflection;
+[assembly: AssemblyInformationalVersion("$version")]
+public static class PortableFixture$release {
+    public static int Main(string[] args) {
+        if (args.Length != 1 || args[0] != "--verify-installed-pair") return 17;
+        string root = System.AppDomain.CurrentDomain.BaseDirectory;
+        if (System.IO.Directory.GetCurrentDirectory() != root.TrimEnd((char)92)) return 18;
+        if (!System.IO.File.Exists(System.IO.Path.Combine(root, "runtime/python/python.exe"))) return 1;
+        string module = System.IO.File.ReadAllText(System.IO.Path.Combine(root, "engine/hosting_sidecar/server.py"));
+        if (module == "hang") System.Threading.Thread.Sleep(60000);
+        return module == "new" ? 0 : 1;
+    }
+}
+"@
+    Add-Type -TypeDefinition $source -OutputType ConsoleApplication -OutputAssembly (Join-Path $Directory "$release.exe")
+}
+""", encoding="utf-8",
+        )
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(compiler), str(cls.hosts)],
+            check=True, capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(prefix="portable-update-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.install = self.root / "便携 [fixture]"
+        self.source = self.root / "package-source"
+        self.exe = self.install / "boss-hosting-desktop.exe"
+        self.engine = self.install / "engine" / "hosting_sidecar" / "server.py"
+        self.work = self.install / ".portable-update"
+        for directory, version, revision in ((self.install, "old", 20), (self.source, "new", 23)):
+            sidecar = directory / "engine" / "hosting_sidecar" / "server.py"
+            sidecar.parent.mkdir(parents=True)
+            sidecar.write_text(version, encoding="utf-8")
+            release = f"0.0.2-beta.{revision}"
+            self.write_release_fixture(directory, release, revision)
+        self.runtime = self.install / "runtime" / "python" / "python.exe"
+        self.runtime.parent.mkdir(parents=True)
+        self.runtime.write_bytes(b"runtime")
+        new_runtime = self.source / "runtime/python/python.exe"
+        new_runtime.parent.mkdir(parents=True)
+        new_runtime.write_bytes(b"new-runtime")
+        self.config = self.install / "settings.json"
+        self.config.write_bytes(b"settings")
+        self.package = self.root / "package.zip"
+        self.package.write_bytes(b"retained artifact")
+        self.generate_script()
+        self.launched = self.root / "launched.txt"
+
+    def write_release_fixture(self, directory: Path, release: str, host_id: int) -> None:
+        (directory / "engine/version.json").write_text(json.dumps({
+            "name": "boss-hosting-desktop", "version": release, "epoch": 2,
+            "channel": updater.infer_release_channel(release),
+        }), encoding="utf-8-sig")
+        (directory / "engine/updater.py").write_text(f'APP_VERSION = "{release}"\n', encoding="utf-8")
+        shutil.copyfile(self.hosts / f"{host_id}.exe", directory / self.exe.name)
+
+    def build_archive(self) -> Path:
+        work = Path(tempfile.mkdtemp(dir=self.root))
+        archive = work / "release.zip"
+        with ZipFile(archive, "w") as package:
+            for path in self.source.rglob("*"):
+                if path.is_file():
+                    package.write(path, path.relative_to(self.source))
+        return archive
+
+    def generate_script(self, *, timeout_ms: int = 15000) -> None:
+        archive = self.build_archive()
+        self.staged = archive.parent / "staged"
+        with patch.object(updater, "PAIR_PREFLIGHT_TIMEOUT_MS", timeout_ms):
+            scripts = updater.generate_portable_apply_scripts(
+                staged_dir=self.staged, install_dir=self.install, target_version="0.0.2-beta.23",
+                archive=archive, trusted_sha256=updater.compute_file_sha256(archive),
+            )
+        self.script = Path(scripts["ps1_path"])
+        self.command = Path(scripts["cmd_path"])
+        self.log = Path(scripts["log_path"])
+
+    def apply(self, fault: str = "") -> subprocess.CompletedProcess:
+        # Execute the generated script with real filesystem operations. Intercept only
+        # the selected fault and record the relaunch instead of starting an app.
+        wrapper = self.root / "run.ps1"
+        wrapper.write_text(
+            r"""
+param($ApplyScript, $TargetExe, $LaunchLog, $Fault, $StagedEngine)
+$ErrorActionPreference = 'Stop'
+if ($Fault -eq 'hash-command-unavailable') {
+    function Throw-UnavailableFileHash { throw 'Get-FileHash is unavailable in this session' }
+    Set-Alias -Name Get-FileHash -Value Throw-UnavailableFileHash
+}
+function Start-Process($FilePath, $WorkingDirectory) {
+    if ($FilePath -ne $TargetExe -or $WorkingDirectory -ne (Split-Path -Parent $TargetExe)) {
+        throw 'Unexpected portable launch location'
+    }
+    $workspace = Join-Path $WorkingDirectory '.portable-update'
+    foreach ($name in 'pending', 'RECOVERY.txt') {
+        if (Test-Path -LiteralPath (Join-Path $workspace $name)) {
+            throw "Unexpected launch with $name marker present"
+        }
+    }
+    if ($Fault -eq 'launch-locked') {
+        $script:fileLock = [IO.File]::Open($TargetExe, 'Open', 'Read', 'Read')
+        throw 'injected relaunch failure with locked new host'
+    }
+    if ($Fault -eq 'launch') { throw 'injected relaunch failure' }
+    Set-Content -LiteralPath $LaunchLog -Value $FilePath -Encoding UTF8
+}
+function Copy-Item {
+    [CmdletBinding()]
+    param([string]$LiteralPath, [string]$Destination, [switch]$Recurse, [switch]$Force)
+    if ($Fault -eq 'stage-engine' -and $Destination.EndsWith('next-engine')) {
+        [IO.Directory]::CreateDirectory($Destination) | Out-Null
+        [IO.File]::WriteAllText((Join-Path $Destination 'partial'), 'partial')
+        throw 'injected engine copy failure'
+    }
+    Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters
+}
+$fileLock = $null
+try {
+    if ($Fault -eq 'locked') {
+        $fileLock = [IO.File]::Open($TargetExe, 'Open', 'Read', 'Read')
+    }
+    if ($Fault -eq 'old-engine-locked') {
+        $fileLock = [IO.File]::Open((Join-Path (Split-Path -Parent $TargetExe) 'engine/version.json'), 'Open', 'Read', 'None')
+    }
+    if ($Fault -eq 'staged-engine-locked') {
+        $fileLock = [IO.File]::Open($StagedEngine, 'Open', 'Read', 'None')
+    }
+    if ($Fault -eq 'update-locked') {
+        $lock = Join-Path (Split-Path -Parent $TargetExe) '.portable-update.lock'
+        $fileLock = [IO.File]::Open($lock, 'OpenOrCreate', 'ReadWrite', 'None')
+    }
+    & $ApplyScript
+} finally {
+    if ($fileLock) { $fileLock.Dispose() }
+}
+""", encoding="utf-8",
+        )
+        script = self.root / "instrumented.ps1"
+        declaration = "function Move-PortableComponent($LiteralPath, $Destination) {"
+        fault_injection = r"""
+    $item = Split-Path -Leaf $LiteralPath
+    if ($Fault -eq 'late-engine-lock' -and $item -eq 'engine') {
+        $script:fileLock = [IO.File]::Open((Join-Path $LiteralPath 'version.json'), 'Open', 'Read', 'None')
+    }
+    if ($Fault -in 'publish-engine', 'restore-engine' -and $item -eq 'next-engine') {
+        throw 'injected engine publish failure'
+    }
+    if ($Fault -eq 'restore-engine' -and $item -eq 'previous-engine') {
+        throw 'injected engine restore failure'
+    }
+    if ($Fault -eq 'interrupt' -and $item -eq 'next-engine') { Stop-Process -Id $PID -Force }
+"""
+        script.write_text(self.script.read_text(encoding="utf-8-sig").replace(
+            declaration, declaration + fault_injection
+        ), encoding="utf-8-sig")
+        return subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-File", str(wrapper), str(script), str(self.exe), str(self.launched), fault,
+             str(self.staged / "engine/hosting_sidecar/server.py")],
+            capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+    def assert_pair(self, version: str) -> None:
+        expected_host = self.hosts / "20.exe" if version == "old" else self.source / self.exe.name
+        self.assertEqual(self.exe.read_bytes(), expected_host.read_bytes())
+        self.assertEqual(self.engine.read_text(encoding="utf-8"), version)
+        self.assertEqual(self.runtime.read_bytes(), b"runtime")
+        self.assertEqual(self.config.read_bytes(), b"settings")
+        self.assertEqual(self.package.read_bytes(), b"retained artifact")
+
+    def assert_success(self, fault: str = "") -> None:
+        result = self.apply(fault)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_pair("new")
+        self.assert_relaunch_target(self.exe)
+        self.assertFalse(self.work.exists())
+
+    def assert_relaunch_target(self, expected: Path) -> None:
+        launched = Path(self.launched.read_text(encoding="utf-8-sig").strip())
+        self.assertTrue(launched.is_absolute(), launched)
+        self.assertTrue(launched.is_file(), launched)
+        # Resolve existing paths to expand Windows 8.3 aliases while still
+        # requiring the exact installed location (even for hard links).
+        self.assertEqual(launched.resolve(strict=True), expected.resolve(strict=True))
+
+    def test_success_preserves_fixed_path_runtime_configuration_and_package(self) -> None:
+        self.assert_success()
+
+    def test_installed_version_lock_and_interrupted_commit(self) -> None:
+        self.assertNotEqual(self.apply("old-engine-locked").returncode, 0)
+        self.assert_pair("old")
+        self.assertFalse((self.work / "pending").exists())
+        self.assertNotEqual(self.apply("interrupt").returncode, 0)
+        self.assertTrue((self.work / "previous-engine/version.json").is_file())
+        self.assert_success()
+        self.assert_success()
+        backups = list(self.install.glob(".portable-backup-*/previous.exe"))
+        self.assertTrue(any(path.read_bytes() == (self.hosts / "20.exe").read_bytes()
+                            and (path.parent / "previous-engine/hosting_sidecar/server.py").read_bytes() == b"old"
+                            for path in backups))
+
+    def test_lock_acquired_after_old_host_rename_never_splits_engine(self) -> None:
+        old_files = {p.relative_to(self.install / "engine"): p.read_bytes()
+                     for p in (self.install / "engine").rglob("*") if p.is_file()}
+        self.assertNotEqual(self.apply("late-engine-lock").returncode, 0)
+        self.assertTrue((self.work / "pending").is_file())
+        self.assertFalse((self.work / "previous-engine").exists())
+        self.assertEqual({p.relative_to(self.install / "engine"): p.read_bytes()
+                          for p in (self.install / "engine").rglob("*") if p.is_file()}, old_files)
+        self.assert_success()
+
+    def test_relaunch_target_accepts_windows_path_alias(self) -> None:
+        self.assert_success()
+        long_path = self.exe.resolve(strict=True)
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(long_path), buffer, len(buffer))
+        self.assertTrue(0 < length < len(buffer), long_path)
+        alias = buffer.value
+        if alias == str(long_path):
+            # Volumes without short names still have the extended DOS spelling.
+            alias = "\\\\?\\" + str(long_path)
+        self.assertNotEqual(str(long_path), alias)
+        self.assert_relaunch_target(Path(alias))
+
+    def test_installed_mismatch_refuses_swap_and_preserves_both_components(self) -> None:
+        shutil.copyfile(self.hosts / "23.exe", self.exe)
+        result = self.apply()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.exe.read_bytes(), (self.hosts / "23.exe").read_bytes())
+        self.assertEqual(self.engine.read_bytes(), b"old")
+        self.assertFalse(self.work.exists())
+        self.assertFalse(self.launched.exists())
+
+    def test_unknown_legacy_host_is_never_probed_with_a_new_switch(self) -> None:
+        version = self.install / "engine/version.json"
+        original = version.read_bytes()
+        version.unlink()
+        try:
+            self.generate_script()
+        finally:
+            version.write_bytes(original)
+        self.assertNotEqual(self.apply().returncode, 0)
+        self.assertIn("Cannot establish the installed host version", self.log.read_text(encoding="utf-8-sig"))
+        self.assert_pair("old")
+        self.assertFalse(self.work.exists())
+
+    def test_relaunch_target_rejects_wrong_location(self) -> None:
+        wrong_install = self.source / self.exe.name
+        shutil.copyfile(self.exe, wrong_install)
+        hard_link = self.install / "other-host.exe"
+        os.link(self.exe, hard_link)
+        for wrong_target in (wrong_install, hard_link, self.install / "missing.exe"):
+            with self.subTest(target=wrong_target):
+                self.launched.write_text(str(wrong_target), encoding="utf-8-sig")
+                with self.assertRaises(AssertionError):
+                    self.assert_relaunch_target(self.exe)
+
+    def test_update_succeeds_when_get_file_hash_is_unavailable(self) -> None:
+        self.assert_success("hash-command-unavailable")
+        self.assertIn("host pair preflight passed", self.log.read_text(encoding="utf-8-sig"))
+
+    def test_preflight_passes_before_attempting_install_lock_and_can_retry(self) -> None:
+        self.assertNotEqual(self.apply("update-locked").returncode, 0)
+        self.assertIn("host pair preflight passed", self.log.read_text(encoding="utf-8-sig"))
+        self.assertFalse(self.work.exists())
+        self.assert_pair("old")
+        self.assert_success()
+
+    def test_recovery_marker_without_pending_is_preserved(self) -> None:
+        self.work.mkdir()
+        marker = self.work / "RECOVERY.txt"
+        marker.write_bytes(b"recovery material")
+        backup = self.work / "previous.exe"
+        backup.write_bytes(b"backup host")
+        self.assertNotEqual(self.apply().returncode, 0)
+        self.assertEqual(marker.read_bytes(), b"recovery material")
+        self.assertEqual(backup.read_bytes(), b"backup host")
+        self.assert_pair("old")
+        self.assertFalse(self.launched.exists())
+
+    def test_preflight_timeout_preserves_recovery_and_retry_finishes(self) -> None:
+        self.assertNotEqual(self.apply("restore-engine").returncode, 0)
+        self.assertIn("injected engine restore failure", self.log.read_text(encoding="utf-8-sig"))
+        material = ["pending", "RECOVERY.txt", "previous.exe", "previous-engine/hosting_sidecar/server.py"]
+        saved = [(self.work / name).read_bytes() for name in material]
+        module = self.source / "engine/hosting_sidecar/server.py"
+        module.write_text("hang", encoding="utf-8")
+        self.generate_script(timeout_ms=500)
+        self.assertNotEqual(self.apply().returncode, 0)
+        self.assertIn("preflight timed out", self.log.read_text(encoding="utf-8-sig"))
+        self.assertEqual([(self.work / name).read_bytes() for name in material], saved)
+        self.assertFalse(self.exe.exists())
+        self.assertFalse(self.launched.exists())
+        module.write_text("new", encoding="utf-8")
+        self.generate_script()
+        self.assert_success()
+
+    def test_automatic_portable_preflight_requires_official_digest_and_good_pair(self) -> None:
+        version = "0.0.2-beta.23"
+        name = f"BossHostingDesktop-{version}-win64-portable.zip"
+        digest_url = f"https://github.com/{updater.DEFAULT_GITHUB_REPO}/releases/download/v{version}/{name}.sha256"
+        module = self.source / "engine/hosting_sidecar/server.py"
+        module.write_text("corrupt", encoding="utf-8")
+        archive = self.build_archive()
+        official_digest = "0" * 64
+
+        def get_text(url, *_args):
+            self.assertEqual(url, digest_url)
+            return f"{official_digest}  {name}"
+
+        client = updater.DesktopUpdater(
+            install_dir=self.install, updates_dir=self.root / "downloads", current_version="0.0.2-beta.20",
+            http_get_text=get_text, http_download=lambda _url, dest, *_: shutil.copyfile(archive, dest),
+        )
+        info = {
+            "has_update": True, "latest_version": version, "portable_url": "https://example.test/mirror.zip",
+            "portable_sha256_url": "https://example.test/mirror.zip.sha256",
+            "sha256": updater.compute_file_sha256(archive),
+        }
+        with self.assertRaisesRegex(updater.UpdateError, "SHA-256"):
+            client.download_and_prepare_update(info, wait_pids=[])
+        self.assert_pair("old")
+
+        def prepare_and_use_script():
+            prepared = client.download_and_prepare_update(info, wait_pids=[])
+            self.script = Path(prepared["apply_ps1_path"])
+            self.staged = Path(prepared["staged_dir"])
+            self.log = Path(prepared["apply_log_path"])
+
+        official_digest = updater.compute_file_sha256(archive)
+        prepare_and_use_script()
+        self.assertNotEqual(self.apply().returncode, 0)
+        self.assertIn("preflight rejected the staged payload (exit 1)", self.log.read_text(encoding="utf-8-sig"))
+        self.assert_pair("old")
+        self.assertFalse(self.work.exists())
+        failed_stage = self.staged
+        module.write_text("new", encoding="utf-8")
+        archive = self.build_archive()
+        official_digest = updater.compute_file_sha256(archive)
+        prepare_and_use_script()
+        self.assertNotEqual(self.staged, failed_stage)
+        self.assertTrue(failed_stage.is_dir())
+        self.assert_success()
+
+    def test_locked_executable_leaves_old_pair_and_retry_succeeds(self) -> None:
+        self.assertNotEqual(self.apply("locked").returncode, 0)
+        self.assert_pair("old")
+        self.assertFalse(self.launched.exists())
+        self.assert_success()
+
+    def test_engine_copy_failure_keeps_old_pair_and_retry_succeeds(self) -> None:
+        self.assertNotEqual(self.apply("stage-engine").returncode, 0)
+        self.assert_pair("old")
+        self.assertFalse(self.launched.exists())
+        self.assert_success()
+
+    def test_first_migration_with_staged_engine_lock_preserves_old_pair_and_retries(self) -> None:
+        self.write_release_fixture(self.source, updater.APP_VERSION, 300)
+        archive = self.build_archive()
+        checksum = updater.compute_file_sha256(archive)
+        work_dir = self.root / "migration"
+        fixture = (
+            f"import sys; sys.path.insert(0, {str(ENGINE)!r}); import updater; "
+            f"updater.DesktopUpdater._default_http_get_text = lambda *_: "
+            f"'{checksum}  BossHostingDesktop-{updater.APP_VERSION}-win64-portable.zip'; "
+            "from prepare_portable_migration import main; main()"
+        )
+        command = [
+            sys.executable, "-E", "-s", "-c", fixture,
+            "--archive", str(archive), "--install-dir", str(self.install), "--work-dir", str(work_dir),
+        ]
+        rejected = subprocess.run([*command, "--sha256", "0" * 64], capture_output=True, timeout=15)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertFalse(work_dir.exists())
+        unofficial = command.copy()
+        unofficial[4] = fixture.replace(checksum, "0" * 64)
+        rejected = subprocess.run([*unofficial, "--sha256", checksum], capture_output=True, timeout=15)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b"does not match the official release", rejected.stderr)
+        self.assertFalse(work_dir.exists())
+        subprocess.run([*command, "--sha256", checksum], check=True, capture_output=True, timeout=15)
+        self.staged = work_dir / "staged"
+        self.script = work_dir / self.script.name
+        self.assertNotEqual(self.apply("staged-engine-locked").returncode, 0)
+        self.assert_pair("old")
+        self.assertFalse(self.launched.exists())
+        self.assert_success()
+        self.assertEqual(updater.compute_file_sha256(archive), checksum)
+
+    def test_matching_hashes_reject_wrong_host_or_engine_prerelease(self) -> None:
+        for relative in (self.exe.name, "engine/version.json", "engine/updater.py"):
+            with self.subTest(component=relative):
+                path = self.source / relative
+                original = path.read_bytes()
+                shutil.copyfile(self.install / relative, path)
+                self.generate_script()
+                self.assertNotEqual(self.apply().returncode, 0)
+                self.assert_pair("old")
+                self.assertFalse(self.launched.exists())
+                self.assertFalse((self.work / "pending").exists())
+                self.assertIn("component version mismatch", self.log.read_text(encoding="utf-8-sig"))
+                path.write_bytes(original)
+        self.generate_script()
+        self.assert_success()
+
+    def test_engine_hash_checked_before_moving_old_pair(self) -> None:
+        (self.staged / "engine" / "hosting_sidecar" / "server.py").write_text("changed", encoding="utf-8")
+        result = subprocess.run(
+            ["cmd.exe", "/d", "/c", str(self.command)],
+            capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("payload hash mismatch", self.log.read_text(encoding="utf-8-sig"))
+        self.assert_pair("old")
+        self.assertFalse(self.launched.exists())
+
+    def test_engine_publish_failure_restores_old_pair(self) -> None:
+        self.assertNotEqual(self.apply("publish-engine").returncode, 0)
+        self.assert_pair("old")
+        self.assertFalse(self.launched.exists())
+        self.assertIn("Restored the previous executable and engine", self.log.read_text(encoding="utf-8-sig"))
+        self.assert_success()
+
+    def test_relaunch_failure_restores_old_pair(self) -> None:
+        self.assertNotEqual(self.apply("launch").returncode, 0)
+        self.assert_pair("old")
+        self.assertFalse(self.launched.exists())
+        self.assert_success()
+
+    def test_recovery_failure_keeps_backups_disables_launch_and_allows_retry(self) -> None:
+        self.assertNotEqual(self.apply("restore-engine").returncode, 0)
+        self.assertFalse(self.exe.exists())
+        self.assertFalse(self.launched.exists())
+        self.assertTrue((self.work / "pending").is_file())
+        self.assertEqual((self.work / "previous.exe").read_bytes(), (self.hosts / "20.exe").read_bytes())
+        previous = self.work / "previous-engine" / "hosting_sidecar" / "server.py"
+        self.assertEqual(previous.read_bytes(), b"old")
+        self.assertIn("Do not start the app", (self.work / "RECOVERY.txt").read_text(encoding="utf-8-sig"))
+        self.assert_success()
+
+    def test_launch_failure_with_locked_new_host_keeps_evidence_and_retries(self) -> None:
+        self.assertNotEqual(self.apply("launch-locked").returncode, 0)
+        self.assert_pair("new")
+        self.assertFalse(self.launched.exists())
+        self.assertTrue((self.work / "pending").is_file())
+        recovery = self.work / "RECOVERY.txt"
+        self.assertIn("Do not start the app", recovery.read_text(encoding="utf-8-sig"))
+        self.assertEqual((self.work / "previous.exe").read_bytes(), (self.hosts / "20.exe").read_bytes())
+        self.assertEqual((self.work / "previous-engine/hosting_sidecar/server.py").read_bytes(), b"old")
+        self.assert_success()
+        self.assertIn("injected relaunch failure with locked new host", self.log.read_text(encoding="utf-8-sig"))
 
 
 if __name__ == "__main__":

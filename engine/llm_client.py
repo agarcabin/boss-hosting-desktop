@@ -21,7 +21,20 @@ import urllib.error
 import urllib.request
 
 DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
-DEFAULT_MODEL = "deepseek-chat"
+DEFAULT_MODEL = "deepseek-flash"
+DEEPSEEK_PRO_MODEL = "deepseek-v4-pro"
+DEPRECATED_DEEPSEEK_MODEL_ALIASES: dict[str, str] = {
+    "deepseek-chat": DEFAULT_MODEL,
+    "deepseek-reasoner": DEEPSEEK_PRO_MODEL,
+}
+
+
+def normalize_llm_model_name(model: str | None, *, default: str = DEFAULT_MODEL) -> str:
+    """Upgrade deprecated DeepSeek model aliases while preserving active and custom models."""
+    raw = str(model or "").strip()
+    if not raw:
+        return default
+    return DEPRECATED_DEEPSEEK_MODEL_ALIASES.get(raw.lower(), raw)
 DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_CONFIDENCE_THRESHOLD = 0.65
 DEFAULT_CIRCUIT_BREAKER_THRESHOLD = 2
@@ -148,6 +161,9 @@ class LLMConfig:
     circuit_breaker_threshold: int = DEFAULT_CIRCUIT_BREAKER_THRESHOLD
     temperature: float = 0.1
     max_tokens: int = 1200
+
+    def __post_init__(self) -> None:
+        self.model = normalize_llm_model_name(self.model, default=DEFAULT_MODEL)
 
 
 @dataclass

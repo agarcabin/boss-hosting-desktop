@@ -26,11 +26,24 @@ import secrets_dpapi
 import state_paths
 import workspace_paths
 
+_DEPRECATED_DEEPSEEK_MODEL_ALIASES: dict[str, str] = {
+    "deepseek-chat": "deepseek-flash",
+    "deepseek-reasoner": "deepseek-v4-pro",
+}
+
+
+def normalize_llm_model(model: Any, *, default: str = "deepseek-flash") -> str:
+    raw = str(model or "").strip()
+    if not raw:
+        return default
+    return _DEPRECATED_DEEPSEEK_MODEL_ALIASES.get(raw.lower(), raw)
+
+
 DEFAULT_LLM_PRESETS: dict[str, dict[str, str]] = {
     "deepseek": {
         "label": "DeepSeek (默认)",
         "base_url": "https://api.deepseek.com/v1",
-        "model": "deepseek-chat",
+        "model": "deepseek-flash",
     },
     "openai": {
         "label": "OpenAI",
@@ -48,7 +61,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "version": 1,
     "llm_preset": "deepseek",
     "llm_base_url": "https://api.deepseek.com/v1",
-    "llm_model": "deepseek-chat",
+    "llm_model": "deepseek-flash",
     "llm_timeout_seconds": 30,
     "llm_confidence_threshold": 0.65,
     "mouse_trajectory_enabled": False,
@@ -382,12 +395,23 @@ class LocalDesktopConfigProvider(ConfigProvider):
 
     def _load_raw_settings(self) -> dict[str, Any]:
         merged = copy.deepcopy(DEFAULT_SETTINGS)
+        has_explicit_beta_pref = False
         if self.settings_file.is_file():
             data = json.loads(self.settings_file.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict):
+                has_explicit_beta_pref = "check_beta_updates" in data
                 for key, value in data.items():
                     if key not in SENSITIVE_KEYS:
                         merged[key] = value
+        if not has_explicit_beta_pref:
+            try:
+                import updater as updater_mod
+                ver_info = updater_mod.load_installed_version_info()
+                if str(ver_info.get("channel") or "").strip().lower() == "beta":
+                    merged["check_beta_updates"] = True
+            except Exception:
+                pass
+        merged["llm_model"] = normalize_llm_model(merged.get("llm_model"))
         return merged
 
     def get_settings(self) -> dict[str, Any]:
@@ -427,6 +451,8 @@ class LocalDesktopConfigProvider(ConfigProvider):
                 if url and not url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
                     raise ValueError("invalid_llm_base_url")
                 current[key] = url.rstrip("/")
+            elif key == "llm_model":
+                current[key] = normalize_llm_model(value)
             else:
                 current[key] = value
 

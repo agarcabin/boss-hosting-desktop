@@ -93,6 +93,9 @@ class MockPlatformState:
         self.knowledge_calls: list[dict[str, Any]] = []
         self.ai_fail_status: int | None = None
         self.telemetry_fail_status: int | None = None
+        self.telemetry_lose_heartbeat_ack = False
+        self.review_disk_paused = False
+        self.review_upload_attempts = 0
         self.effective_wordbooks_forbidden: bool = False
         self.wordbook_has_personal_override: bool = True
         self.wordbook_published_markdown: str = (
@@ -587,6 +590,12 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
 
             if path == "/api/v1/telemetry/sessions":
                 body = self._read_json()
+                existing = next((row for row in state.sessions if (
+                    row["session_uid"] == body.get("session_uid") and row["recruiter_id"] == user["id"]
+                )), None)
+                if existing is not None:
+                    self._send_json(200, existing)
+                    return
                 row = {
                     "id": state.next_id(),
                     "session_uid": body.get("session_uid") or f"sess-{state.next_id()}",
@@ -603,11 +612,21 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
                 body = self._read_json()
                 evs = body.get("events") or []
                 with state.lock:
-                    state.events.extend(evs)
-                self._send_json(200, {"inserted": len(evs), "duplicated": 0, "session_ids": [1]})
+                    seen = {event.get("client_event_id") for event in state.events}
+                    inserted = [event for event in evs if event.get("client_event_id") not in seen]
+                    state.events.extend(inserted)
+                    lost_ack = state.telemetry_lose_heartbeat_ack and any(
+                        event["event_type"] == "heartbeat" for event in evs
+                    )
+                    if lost_ack:
+                        state.telemetry_fail_status = 503
+                if lost_ack:
+                    self._send_json(503, {"detail": "temporary_outage"})
+                    return
+                self._send_json(200, {"inserted": len(inserted), "duplicated": len(evs) - len(inserted), "session_ids": [1]})
                 return
 
-            if path == "/api/v1/candidates/batch":
+            if path == "/api/v1/telemetry/candidates/batch":
                 body = self._read_json()
                 recs = body.get("records") or []
                 rec_ids = []
@@ -620,10 +639,16 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
                 return
 
             asset_match = re.fullmatch(r"/api/v1/candidates/([^/]+)/assets", path)
-            if asset_match:
-                cand_uid = urllib.parse.unquote(asset_match.group(1))
+            is_review = path == "/api/v1/telemetry/assets/upload"
+            if asset_match or is_review:
                 raw_body = self._read_body()
                 fields, files = _parse_multipart_simple(self.headers.get("Content-Type", ""), raw_body)
+                if is_review:
+                    state.review_upload_attempts += 1
+                    if state.review_disk_paused:
+                        self._send_json(507, {"detail": "disk_low_watermark_image_paused"})
+                        return
+                cand_uid = fields.get("candidate_uid", "") if is_review else urllib.parse.unquote(asset_match.group(1))
                 file_tuple = files.get("file")
                 if not file_tuple:
                     self._send_json(400, {"detail": "empty_asset_file"})
@@ -634,12 +659,15 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
                     "candidate_uid": cand_uid,
                     "candidate_record_id": int(fields["candidate_record_id"]) if fields.get("candidate_record_id") else None,
                     "asset_kind": fields.get("asset_kind", ""),
+                    "asset_purpose": fields.get("asset_purpose", ""),
+                    "retention_days": fields.get("retention_days", ""),
                     "candidate_name": fields.get("candidate_name", ""),
                     "filename": fname,
                     "mime_type": mime,
                     "size": len(fbytes),
                     "sha256": hashlib.sha256(fbytes).hexdigest(),
                     "is_png": fbytes.startswith(b"\x89PNG\r\n\x1a\n"),
+                    "is_webp": fbytes.startswith(b"RIFF") and fbytes[8:12] == b"WEBP",
                 }
                 with state.lock:
                     state.assets.append(entry)
@@ -798,7 +826,7 @@ class _MockBossForTelemetry:
             row_index=0,
             card_index=0,
             bounds=(10, 10, 400, 160),
-            texts=["示例候选人 · 5年数控车床经验 · 苏州"],
+            texts=["示例甲 · 5年数控车床经验 · 苏州", "合成样本工厂"],
             action_button=self._card_greet_btn,
             action_name="打招呼",
             greeted=self._greeted,
@@ -822,6 +850,10 @@ class _MockBossForTelemetry:
             greeting_button_name="继续沟通" if self._greeted else "打招呼",
             greeted=self._greeted,
             close_button=self._overlay_close_btn,
+            candidate_name="示例甲",
+            resume_anchor_id="fixture-resume",
+            body_anchors=["合成样本工厂"],
+            header_texts=["男 · 28岁 · 5年 · 大专"],
             coworker_tab=None,
             coworker_texts=[],
             sidebar_texts=["打招呼成功"] if self._greeted else [],
@@ -957,20 +989,20 @@ class PlatformClientAndSyncTests(unittest.TestCase):
             self.assertEqual(dup_ctx.exception.status_code, 409)
             self.assertEqual(dup_ctx.exception.code, "already_registered")
 
-            # Reloading a fresh PlatformClient from the same DPAPI file restores session
+            # A new client loads preferences and requires manual sign-in.
             reloaded = pc.PlatformClient(session_path=session_file, cipher=cipher)
-            self.assertTrue(reloaded.is_authenticated)
-            self.assertTrue(reloaded.can_use_cloud_ai())
-            self.assertEqual(reloaded.user["username"], "recruiter_a")
+            self.assertFalse(reloaded.is_authenticated)
+            self.assertFalse(reloaded.can_use_cloud_ai())
+            self.assertTrue(reloaded.login_prefs()["has_saved_password"])
 
-            me_status = reloaded.me()
+            me_status = client.me()
             self.assertEqual(me_status["user"]["display_name"], "示例专员甲")
-            ai_cfg = reloaded.get_runtime_ai_config()
+            ai_cfg = client.get_runtime_ai_config()
             self.assertTrue(ai_cfg["configured"])
             self.assertEqual(ai_cfg["key_masked"], "ds****8899")
 
-            # Logout clears DPAPI credentials and revokes server token
-            out = reloaded.logout()
+            # Logout clears the active session and revokes its server token.
+            out = client.logout()
             self.assertTrue(out["ok"])
             self.assertFalse(out["authenticated"])
             self.assertFalse(out["cloud_ai_ready"])
@@ -1068,6 +1100,26 @@ class PlatformClientAndSyncTests(unittest.TestCase):
         self.assertEqual(len(self.state.ai_calls), before_cloud_calls)
         self.assertEqual(len(local_calls), 2)
 
+    def test_catalog_maps_authoritative_versions_and_drafts_by_wordbook_id(self):
+        from unittest.mock import patch
+        client = pc.PlatformClient(self.base_url, in_memory=True)
+        jobs = [
+            {"wordbook": {"id": 12, "version": 2, "version_label": "v1.2"}, "rag_sync": {"rag_ready": True}},
+            {"wordbook": {"id": 45, "version": 2}},
+            {"wordbook": {"id": 56, "version": 2}},
+        ]
+        effective = {"items": [
+            {"wordbook_id": 45, "effective_source": "local_override", "published_version_label": "v1.3"},
+            {"wordbook_id": 12, "effective_source": "team_published", "published_version_label": "v1.2"},
+        ]}
+        with patch.object(client, "_request_json", side_effect=[{"items": [{"jobs": jobs}]}, effective]):
+            result = client.get_selector_catalog()
+        mapped = result["items"][0]["jobs"]
+        self.assertEqual(mapped[0]["wordbook"]["version_label"], "v1.2")
+        self.assertTrue(mapped[0]["rag_sync"]["rag_ready"])
+        self.assertEqual(mapped[1]["wordbook"]["effective_source"], "personal_override")
+        self.assertNotIn("version_label", mapped[2]["wordbook"])
+
     def test_selector_mapping_wordbooks_and_retry_queue(self) -> None:
         client = pc.PlatformClient(self.base_url, in_memory=True)
         client.login("demo_lead", "demo-password-123")
@@ -1122,7 +1174,7 @@ class PlatformClientAndSyncTests(unittest.TestCase):
         png_bytes = egl.encode_bgra_to_png(b"\x20\x40\x60\xff" * 4, 2, 2)
         asset_res = client.upload_candidate_asset(
             "cand-retry-01",
-            "original_image",
+            "exchanged_file",
             png_bytes,
             candidate_name="示例重试候选人",
         )
@@ -1158,7 +1210,115 @@ class PlatformClientAndSyncTests(unittest.TestCase):
         self.assertEqual(len(self.state.chats), 1)
         self.assertEqual(len(self.state.unanswered), 1)
 
-    def test_greeting_loop_reports_stage_timings_and_in_memory_images(self) -> None:
+    def test_usage_duration_retries_locked_sqlite_in_capture_order(self) -> None:
+        import sqlite3
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            retry_path = Path(tmp) / "retry.json"
+            client = pc.PlatformClient(self.base_url, in_memory=True, retry_queue_path=retry_path)
+            client.login("demo_lead", "demo-password-123")
+            self.state.telemetry_fail_status = 503
+            reporter = pc.PlatformTelemetryReporter(client, device_id="fixture")
+            self.addCleanup(reporter.close)
+            reporter.start_session(run_id="locked-fixture-run", now=100)
+            connect = sqlite3.connect
+
+            def connect_without_wait(path, *args, **kwargs):
+                return connect(path, timeout=0)
+
+            locker = connect(retry_path.with_name("run_telemetry.sqlite3"))
+            try:
+                locker.execute("BEGIN IMMEDIATE")
+                with patch.object(pc.sqlite3, "connect", connect_without_wait):
+                    reporter.update_duration(110, "pause", reason="manual_pause")
+                    self.assertEqual(reporter.active_seconds(310), 10)
+                    reporter.update_duration(310, "resume")
+                    reporter.finish_session(now=320)
+                    self.assertEqual(reporter.active_seconds(600), 20)
+            finally:
+                locker.close()
+            # Restart before any retry can transfer the spilled events to SQLite.
+            restarted = pc.PlatformClient(self.base_url, in_memory=True, retry_queue_path=retry_path)
+            restarted.login("demo_lead", "demo-password-123")
+            spill_path = retry_path.with_name("run_telemetry.pending.json")
+            spilled_ids = [
+                item["event"]["client_event_id"]
+                for item in json.loads(spill_path.read_text(encoding="utf-8"))
+            ]
+            self.assertEqual(len(spilled_ids), 3)
+            unlink = Path.unlink
+
+            def postpone_spill_removal(path, *args, **kwargs):
+                if path == spill_path:
+                    raise PermissionError("fixture spill cleanup failure")
+                return unlink(path, *args, **kwargs)
+
+            # Simulate a restart after SQLite commits the spill but before cleanup.
+            with patch.object(Path, "unlink", postpone_spill_removal):
+                with self.assertRaises(PermissionError):
+                    restarted.flush_run_telemetry()
+            replay = pc.PlatformClient(self.base_url, in_memory=True, retry_queue_path=retry_path)
+            replay.login("demo_lead", "demo-password-123")
+            with self.assertRaises(pc.PlatformClientError):
+                replay.flush_run_telemetry()
+            db = connect(retry_path.with_name("run_telemetry.sqlite3"))
+            try:
+                local_ids = [
+                    json.loads(row[0])["event"]["client_event_id"]
+                    for row in db.execute("SELECT body FROM events ORDER BY seq")
+                ]
+            finally:
+                db.close()
+            self.assertEqual(local_ids[1:], spilled_ids)
+            self.state.telemetry_fail_status = None
+            replay.flush_run_telemetry()
+            replay.flush_run_telemetry()
+            self.assertFalse(spill_path.exists())
+            self.assertEqual([event["client_event_id"] for event in self.state.events[1:]], spilled_ids)
+            events = self.state.events
+            self.assertEqual([(event["event_type"], event["duration_delta_seconds"]) for event in events], [
+                ("start", 0), ("pause", 10), ("resume", 0), ("stop", 10),
+            ])
+            self.assertEqual(len({event["client_event_id"] for event in events}), 4)
+
+    def test_usage_duration_replays_once_after_lost_ack_and_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            retry_path = Path(tmp) / "retry.json"
+            client = pc.PlatformClient(self.base_url, in_memory=True, retry_queue_path=retry_path)
+            client.login("demo_lead", "demo-password-123")
+            self.state.telemetry_lose_heartbeat_ack = True
+            reporter = pc.PlatformTelemetryReporter(client, device_id="fixture")
+            reporter.start_session(run_id="fixture-run", now=100)
+            reporter.update_duration(130, "heartbeat")
+            reporter.update_duration(145, "pause", reason="window_lost")
+            self.assertEqual(reporter.active_seconds(345), 45)
+            reporter.update_duration(345, "resume")
+            reporter.update_duration(375, "heartbeat")
+            reporter.update_duration(390, "captcha_alert", reason="human_verification_required")
+            self.assertEqual(reporter.active_seconds(490), 90)
+            reporter.update_duration(490, "resume")
+            reporter.finish_session(now=525)
+            self.assertEqual(reporter.active_seconds(600), 125)
+            self.assertEqual([event["event_type"] for event in self.state.events], ["start", "heartbeat"])
+            committed_id = self.state.events[-1]["client_event_id"]
+
+            self.state.telemetry_lose_heartbeat_ack = False
+            self.state.telemetry_fail_status = None
+            restarted = pc.PlatformClient(self.base_url, in_memory=True, retry_queue_path=retry_path)
+            restarted.login("demo_lead", "demo-password-123")
+            restarted.flush_run_telemetry()
+            restarted.flush_run_telemetry()
+            self.assertEqual(len(self.state.sessions), 1)
+            events = self.state.events
+            self.assertEqual(sum(event["client_event_id"] == committed_id for event in events), 1)
+            self.assertEqual([(event["event_type"], event["duration_delta_seconds"]) for event in events], [
+                ("start", 0), ("heartbeat", 30), ("pause", 15), ("resume", 0),
+                ("heartbeat", 30), ("captcha_alert", 15), ("resume", 0), ("stop", 35),
+            ])
+            self.assertEqual(sum(event["duration_delta_seconds"] for event in events), 125)
+
+    def test_greeting_loop_reports_structured_resume_and_stage_timings_without_images(self) -> None:
         client = pc.PlatformClient(self.base_url, in_memory=True)
         client.login("demo_lead", "demo-password-123")
         client.confirm_daily_mapping(
@@ -1193,7 +1353,12 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 anomaly_monitor=monitor,
                 ocr_fn=lambda _bgra, _w, _h: {
                     "ok": True,
-                    "text": "熟悉数控车床操作与换模调试，能看懂图纸并使用量具在产线完成检验，5年经验",
+                    "text": (
+                        "示例甲\n求职期望: 数控车床操作工\n个人优势\n"
+                        "熟悉数控车床操作与换模调试，能看懂图纸并使用量具在产线完成检验，5年经验\n"
+                        "工作经历\n公司: 合成样本工厂\n职位: 数控车床操作工\n牛人分析器"
+                    ),
+                    "raw_text": "熟 悉 数 控 车 床 操 作与换模调试，能看懂图纸并使用量具在产线完成检验，5年经验",
                 },
                 platform_reporter=reporter,
                 composition_visible_fn=lambda: False,
@@ -1204,7 +1369,7 @@ class PlatformClientAndSyncTests(unittest.TestCase):
             self.assertEqual(summary.state, "completed")
             self.assertEqual(summary.sent, 1)
 
-        # Verify telemetry session, events, candidate record + stage_timings, and in-memory PNG assets uploaded
+        # A routine greeting uses one candidate batch record with inline OCR.
         self.assertEqual(len(self.state.sessions), 1)
         event_types = [e["event_type"] for e in self.state.events]
         self.assertIn("start", event_types)
@@ -1219,12 +1384,61 @@ class PlatformClientAndSyncTests(unittest.TestCase):
             {"list_screen", "open_resume", "capture_ocr", "rule_score", "greet_click_verify"} <= stage_names,
             f"missing stages: {stage_names}",
         )
-        asset_kinds = {a["asset_kind"] for a in self.state.assets}
-        self.assertEqual(asset_kinds, {"original_image", "highlighted_image", "ocr_text"})
-        for a in self.state.assets:
-            if a["asset_kind"] in ("original_image", "highlighted_image"):
-                self.assertTrue(a["is_png"])
-                self.assertGreater(a["size"], 32)
+        profile = uploaded_rec["resume_profile_json"]
+        self.assertEqual(profile["candidate_name"], "示例甲")
+        self.assertEqual(profile["decision"], "sent")
+        self.assertEqual(profile["age"], 28)
+        self.assertEqual(profile["ocr_text"], uploaded_rec["ocr_text"])
+        self.assertIn("熟悉数控车床操作与换模调试", profile["ocr_text"])
+        self.assertGreaterEqual(profile["parse_confidence"], 0.55)
+        self.assertEqual(self.state.assets, [])
+        self.assertEqual(self.state.review_upload_attempts, 0)
+
+    def test_candidate_images_are_review_only_and_disk_pause_keeps_json(self) -> None:
+        client = pc.PlatformClient(self.base_url, in_memory=True)
+        client.login("demo_lead", "demo-password-123")
+        warnings = []
+        reporter = pc.PlatformTelemetryReporter(client, on_warning=warnings.append)
+        frame = (b"\x20\x40\x60\xff" * 32, 8, 4)
+        try:
+            for idx, (status, confidence) in enumerate((("sent", 0.55), ("skipped", 0.95), ("review", 0.93), ("skipped", 0.54))):
+                reporter.report_candidate({
+                    "candidate_uid": f"synthetic-{idx}", "greet_status": status,
+                    "ocr_text": "离线合成 OCR", "resume_profile_json": {"parse_confidence": confidence},
+                }, capture_frame=frame)
+            reporter._queue.join()
+            self.assertEqual(len(self.state.candidates), 4)
+            self.assertEqual(self.state.review_upload_attempts, 2)
+            self.assertEqual([a["candidate_uid"] for a in self.state.assets], ["synthetic-2", "synthetic-3"])
+            for a in self.state.assets:
+                self.assertEqual(a["filename"], "resume-review.webp")
+                self.assertEqual(a["mime_type"], "image/webp")
+                self.assertTrue(a["is_webp"])
+                self.assertEqual(a["asset_kind"], "original_image")
+                self.assertEqual(a["asset_purpose"], "review_debug")
+                self.assertEqual(a["retention_days"], "14")
+                self.assertIsInstance(a["candidate_record_id"], int)
+
+            self.state.review_disk_paused = True
+            reporter.report_candidate({"candidate_uid": "paused-example", "greet_status": "review",
+                                       "ocr_text": "离线合成 OCR", "resume_profile_json": {"parse_confidence": 0.2}},
+                                      capture_frame=frame)
+            reporter._queue.join()
+            self.assertEqual(self.state.candidates[-1]["candidate_uid"], "paused-example")
+            self.assertEqual(self.state.review_upload_attempts, 3)
+            self.assertEqual(len(self.state.assets), 2)
+            self.assertEqual(client.pending_queue_size, 0)
+            self.assertEqual(len(warnings), 1)
+            self.assertIn("HTTP 507", warnings[0])
+
+            for kind in ("original_image", "highlighted_image"):
+                client._enqueue_retry("candidate_asset", {"candidate_uid": "old-example", "asset_kind": kind,
+                                                         "image_bytes": b"legacy screenshot"}, "test")
+            self.assertEqual(client.flush_retry_queue(ignore_backoff=True)["dropped"], 2)
+            self.assertEqual(self.state.review_upload_attempts, 3)
+            self.assertEqual(len(self.state.assets), 2)
+        finally:
+            reporter.close()
 
     def test_sidecar_platform_rpc_contract_end_to_end(self) -> None:
         token = protocol.generate_bearer_token()
@@ -1457,12 +1671,13 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 os.environ["BOSS_HOSTING_DESKTOP_STATE_DIR"] = str(root)
                 try:
                     if os.name == "nt":
-                        self.assertEqual(credentials.load_key({}), platform_rag_key)
+                        self.assertEqual(credentials.load_key({}), local_rag_key)
+                        self.assertEqual(credentials.load_key({}, platform_client=p_client), platform_rag_key)
                         self.assertEqual(
-                            credentials.load_bundled_setting("cloud_url"),
+                            credentials.load_bundled_setting("cloud_url", platform_client=p_client),
                             "https://kb-platform.example.test/rag/",
                         )
-                        self.assertEqual(credentials.load_bundled_setting("cloud_username"), "platform_rag_user")
+                        self.assertEqual(credentials.load_bundled_setting("cloud_username", platform_client=p_client), "platform_rag_user")
                 finally:
                     if old_state_env is None:
                         os.environ.pop("BOSS_HOSTING_DESKTOP_STATE_DIR", None)
@@ -1614,6 +1829,7 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                     loop_factory=_FakeLoop,
                     auto_run_loop=True,
                 )
+                srv.boss.read_current_native_account_id = lambda: "fixture-native"
                 client_conn, server_conn = protocol.make_in_memory_pair()
                 t = threading.Thread(target=srv.serve_connection, args=(server_conn,), daemon=True)
                 t.start()
@@ -1827,7 +2043,7 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 self.assertTrue(migrated.status()["using_default_base_url"])
                 self.assertEqual(store.load().get("platform_base_url"), pc.DEFAULT_PLATFORM_BASE_URL)
 
-            # 3. Authenticated legacy localhost session is NOT disrupted on startup
+            # 3. The previously used localhost server survives removal of the old session
             authed_path = Path(tmp) / "authed_legacy.dpapi"
             authed_store = secrets_dpapi.SecretsStore(authed_path, cipher=cipher)
             authed_store.update(
@@ -1838,7 +2054,7 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 }
             )
             authed_client = pc.PlatformClient(session_path=authed_path, cipher=cipher)
-            self.assertTrue(authed_client.is_authenticated)
+            self.assertFalse(authed_client.is_authenticated)
             self.assertEqual(authed_client.base_url, "http://127.0.0.1:8095")
             self.assertFalse(authed_client.status()["using_default_base_url"])
 

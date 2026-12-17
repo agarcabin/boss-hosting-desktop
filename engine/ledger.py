@@ -88,6 +88,11 @@ def connect(db_path: Path) -> sqlite3.Connection:
             updated_at TEXT NOT NULL,
             FOREIGN KEY(run_id) REFERENCES runs(run_id)
         );
+        CREATE TABLE IF NOT EXISTS greeting_record_owners (
+            run_id TEXT NOT NULL, record_key TEXT NOT NULL, owner TEXT NOT NULL,
+            PRIMARY KEY(run_id, record_key)
+        );
+        CREATE INDEX IF NOT EXISTS greeting_records_by_owner ON greeting_record_owners(owner, run_id);
         CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS candidate_progress (
             run_id TEXT NOT NULL,

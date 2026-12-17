@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+from concurrent.futures import Future
 import io
 import json
 import os
@@ -36,6 +37,9 @@ TEMPLATE = (ENGINE / "templates" / "HR-JOB-TEMPLATE.md").read_text(encoding="utf
 class _StubBossAdapter(be.BossElectronAdapter):
     def __init__(self) -> None:
         self.woke_calls = 0
+
+    def read_current_native_account_id(self):
+        return "fixture-native"
 
     def detect_state(self, *, ax_timeout_s: float = 0.2):
         return {
@@ -81,6 +85,27 @@ def _rpc_call(client_conn, method: str, params: dict | None = None, req_id: int 
         notifications.append(msg)
 
 
+def _start_pipe_operation(operation):
+    # Synchronous Win32 pipe calls can outlive the caller's test deadline.
+    future = Future()
+
+    def run():
+        try:
+            future.set_result(operation())
+        except Exception as exc:
+            future.set_exception(exc)
+
+    threading.Thread(target=run, daemon=True).start()
+    return future
+
+
+def _await_pipe_operation(future, stage, timeout=10):
+    try:
+        return future.result(timeout=timeout)
+    except TimeoutError:
+        raise AssertionError(f"named pipe timed out during {stage}") from None
+
+
 class SidecarProtocolAndRpcTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -89,6 +114,9 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         self.configs = self.root / "Desktop" / "自动招呼" / "02 招呼配置"
         self.configs.mkdir(parents=True)
         self.state = self.root / "state"
+        self._prev_state_dir = os.environ.get("BOSS_HOSTING_DESKTOP_STATE_DIR")
+        os.environ["BOSS_HOSTING_DESKTOP_STATE_DIR"] = str(self.state)
+        self.addCleanup(self._restore_state_dir_env)
         self.token = protocol.generate_bearer_token()
 
         job_dir = self.configs / "01 示例企业"
@@ -128,6 +156,13 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
             rag_tester=lambda sec: {"ok": bool(sec.get("rag_api_key")), "latency_ms": 12.5},
             display_switcher=lambda db, run_id: {"state": "moved", "display": "副屏", "device": r"\\.\DISPLAY2"},
         )
+        self.server.platform_client.candidate_name_scope = lambda: "fixture-platform"
+
+    def _restore_state_dir_env(self):
+        if self._prev_state_dir is None:
+            os.environ.pop("BOSS_HOSTING_DESKTOP_STATE_DIR", None)
+        else:
+            os.environ["BOSS_HOSTING_DESKTOP_STATE_DIR"] = self._prev_state_dir
 
     def _connect_pair(self):
         srv_conn, cli_conn = protocol.make_in_memory_pair()
@@ -135,6 +170,39 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         t.start()
         self.addCleanup(cli_conn.close)
         return cli_conn, t
+
+    def test_daily_quota_rpc_preserves_target_and_zero_does_not_stop_reply(self):
+        self.server.platform_client.set_offline_mode(True)
+        job_id = self.provider.list_jobs()["jobs"][0]["project_id"]
+        calls = []
+        reply = self.server.auto_reply_controller
+        reply.is_standalone_active_or_stopping = lambda: bool(calls)
+        reply.start_standalone = lambda: calls.append("start")
+        reply.stop_standalone = lambda **_kwargs: calls.append("stop")
+        cli, _ = self._connect_pair()
+        _rpc_call(cli, "auth.hello", {"token": self.token}, req_id=1)
+        scope = {"job_id": job_id}
+        params = {**scope, "target_count": 150, "daily_quota": True, "auto_reply_enabled": True}
+
+        first, _ = _rpc_call(cli, "run.start", params, req_id=40)
+        self.assertEqual(first["result"]["phase"], "idle")
+        self.assertEqual(first["result"]["target_count"], 0)
+        self.assertEqual(calls, ["start"])
+        response, _ = _rpc_call(cli, "run.set_greeting_quota", {**scope, "target": 35}, req_id=41)
+        self.assertEqual(response["result"]["target"], 35)
+        invalid, _ = _rpc_call(cli, "run.set_greeting_quota", {**scope, "target": 2.5}, req_id=42)
+        self.assertIn("error", invalid)
+        for index in range(10):
+            attempt, _ = self.server.greeting_quotas.reserve("local", job_id, f"fixture-{index}")
+            self.server.greeting_quotas.resolve("local", attempt, "sent")
+        snapshot, _ = _rpc_call(cli, "run.greeting_quota", scope, req_id=43)
+        self.assertEqual(snapshot["result"]["remaining"], 25)
+        self.assertEqual(snapshot["result"]["completed"], 10)
+        self.assertEqual(snapshot["result"]["target"], 35)
+        _rpc_call(cli, "run.set_greeting_quota", {**scope, "target": 0}, req_id=44)
+        second, _ = _rpc_call(cli, "run.start", params, req_id=45)
+        self.assertEqual(second["result"]["target_count"], 0)
+        self.assertEqual(calls, ["start"])
 
     def test_pipe_name_sddl_and_stdin_token_helpers(self):
         pipe = protocol.build_pipe_name(pid=4321, nonce="abc123def456")
@@ -689,71 +757,89 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         cli.close()
         t.join(timeout=2)
 
-    @unittest.skipUnless(os.name == "nt", "Windows Named Pipe end-to-end handshake test requires Windows")
-    def test_windows_real_named_pipe_rust_host_handshake_subprocess(self):
-        """Real Windows Named Pipe integration test simulating Rust `sidecar.rs` host <-> Python subprocess."""
+    @contextlib.contextmanager
+    def _isolated_named_pipe(self, probe="ready"):
+        import _winapi
+
         token = protocol.generate_bearer_token()
         pipe_name = protocol.build_pipe_name(pid=os.getpid())
-        server_handle = protocol.create_secured_named_pipe(pipe_name)
-
-        accepted: dict[str, object] = {}
-
-        def _accept_worker():
-            try:
-                accepted["conn"] = protocol.accept_named_pipe(server_handle)
-            except Exception as exc:  # pragma: no cover
-                accepted["error"] = exc
-
-        accept_thread = threading.Thread(target=_accept_worker, daemon=True)
-        accept_thread.start()
-
-        env = dict(os.environ)
-        env["BOSS_HOSTING_DESKTOP_STATE_DIR"] = str(self.state)
-        env["BOSS_DESKTOP_DIR"] = str(self.root / "Desktop")
-        env["PYTHONUTF8"] = "1"
-
+        env = {key: os.environ[key] for key in ("SystemRoot", "WINDIR") if key in os.environ}
+        env.update(
+            BOSS_HOSTING_DESKTOP_STATE_DIR=str(self.state),
+            BOSS_HOSTING_REPLY_STATE_DIR=str(self.root / "reply"),
+            BOSS_DESKTOP_DIR=str(self.root / "Desktop"),
+            APPDATA=str(self.root),
+            LOCALAPPDATA=str(self.root),
+            TEMP=str(self.root),
+            TMP=str(self.root),
+            PIPE_TEST_PROBE=probe,
+        )
+        fixture = Path(__file__).with_name("fixtures") / "sidecar_pipe_peer.py"
+        # Launch the interpreter directly so killing it also closes the peer handle.
         proc = subprocess.Popen(
-            [sys.executable, str(ENGINE / "hosting_sidecar" / "server.py"), "--pipe", pipe_name],
+            [sys._base_executable, "-I", "-X", "utf8", str(fixture), "--pipe", pipe_name],
             stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             env=env,
         )
-        self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
-
-        # Exact Rust sidecar.rs stdin bootstrap JSON payload followed by EOF
-        assert proc.stdin is not None
-        bootstrap_line = (json.dumps({"token": token, "pipe": pipe_name}) + "\n").encode("utf-8")
-        proc.stdin.write(bootstrap_line)
-        proc.stdin.flush()
-        proc.stdin.close()
-
-        accept_thread.join(timeout=10.0)
-        self.assertFalse(accept_thread.is_alive(), "sidecar did not connect to host Named Pipe within 10s")
-        self.assertNotIn("error", accepted, f"accept_named_pipe failed: {accepted.get('error')}")
-        server_conn = accepted["conn"]
-        assert isinstance(server_conn, protocol.WindowsNamedPipeConnection)
+        handle = None
+        accept = None
+        conn = None
 
         try:
-            # 1. Rust exact auth.hello
-            res, _ = _rpc_call(
-                server_conn,
+            handle = protocol.create_secured_named_pipe(pipe_name)
+            accept = _start_pipe_operation(lambda: protocol.accept_named_pipe(handle))
+            # The host sends the Rust bootstrap payload through stdin followed by EOF.
+            with proc.stdin:
+                proc.stdin.write((json.dumps({"token": token, "pipe": pipe_name}) + "\n").encode("utf-8"))
+            conn = _await_pipe_operation(accept, "accept")
+
+            def call(method, params=None, *, req_id, timeout=10):
+                request = _start_pipe_operation(lambda: _rpc_call(conn, method, params, req_id))
+                return _await_pipe_operation(request, method, timeout)
+
+            res, _ = call(
                 "auth.hello",
                 {"token": token, "client": "boss-hosting-desktop", "protocol": "2.0"},
                 req_id=1,
             )
             self.assertNotIn("error", res)
             self.assertTrue(res["result"]["authenticated"])
+            self.assertEqual(res["result"]["protocol_version"], "2.0")
+            yield call
+            _await_pipe_operation(_start_pipe_operation(conn.close), "close")
+            self.assertEqual(proc.wait(timeout=8), 0)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+            if conn is None and accept is not None:
+                if not accept.done():
+                    # Release a pending synchronous accept if the peer never connected.
+                    with contextlib.suppress(OSError, TimeoutError):
+                        protocol.connect_named_pipe_client(pipe_name, timeout_sec=0.2).close()
+                with contextlib.suppress(OSError, TimeoutError):
+                    conn = accept.result(timeout=2)
+            if conn is not None:
+                _await_pipe_operation(_start_pipe_operation(conn.close), "cleanup", timeout=3)
+            elif handle is not None:
+                _winapi.CloseHandle(handle)
+            if proc.stdin is not None:
+                proc.stdin.close()
 
-            # 2. system.health
-            res, _ = _rpc_call(server_conn, "system.health", {}, req_id=2)
+    @unittest.skipUnless(os.name == "nt", "Windows Named Pipe end-to-end handshake test requires Windows")
+    def test_windows_real_named_pipe_rust_host_handshake_subprocess(self):
+        """Real Windows Named Pipe integration test simulating Rust `sidecar.rs` host <-> Python subprocess."""
+        with self._isolated_named_pipe() as call:
+            res, _ = call("system.health", req_id=2)
             self.assertNotIn("error", res)
             self.assertTrue(res["result"]["ok"])
             self.assertIn("sidecar_version", res["result"])
-            self.assertIn("boss_state", res["result"])
+            self.assertEqual(res["result"]["boss_state"], "not_running")
 
             # 3. config.get & config.save (real Windows DPAPI inside subprocess)
-            res, _ = _rpc_call(server_conn, "config.get", {}, req_id=3)
+            res, _ = call("config.get", req_id=3)
             self.assertNotIn("error", res)
             self.assertIn("configured", res["result"])
             self.assertIn("llm", res["result"])
@@ -761,8 +847,7 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
             self.assertIn("behavior", res["result"])
 
             fake_dpapi_sk = "sk" + "-win-pipe-dpapi-test-1234567890efab"
-            res, _ = _rpc_call(
-                server_conn,
+            res, _ = call(
                 "config.save",
                 {
                     "llm": {
@@ -781,33 +866,52 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
             self.assertNotIn(fake_dpapi_sk, json.dumps(res))
 
             # 4. jobs.list (reads our isolated Desktop/自动招呼/02 招呼配置/01 示例企业/仓管.md)
-            res, _ = _rpc_call(server_conn, "jobs.list", {}, req_id=5)
+            res, _ = call("jobs.list", req_id=5)
             self.assertNotIn("error", res)
             self.assertIsInstance(res["result"], list)
             self.assertEqual(len(res["result"]), 1)
             self.assertEqual(res["result"][0]["title"], "仓管")
 
             # 5. run.status
-            res, _ = _rpc_call(server_conn, "run.status", {}, req_id=6)
+            res, _ = call("run.status", req_id=6)
             self.assertNotIn("error", res)
             self.assertEqual(res["result"]["phase"], "idle")
             self.assertEqual(res["result"]["state"], "idle")
             self.assertIn("greeted", res["result"]["stats"])
-        finally:
-            server_conn.close()
 
-        # Closing host pipe must cause Python sidecar subprocess to exit cleanly with code 0
-        rc = proc.wait(timeout=8.0)
-        stderr_out = ""
-        try:
-            if proc.stderr is not None:
-                stderr_out = proc.stderr.read().decode("utf-8", errors="replace")
-        finally:
-            if proc.stdout is not None:
-                proc.stdout.close()
-            if proc.stderr is not None:
-                proc.stderr.close()
-        self.assertEqual(rc, 0, f"sidecar exited with {rc}, stderr={stderr_out}")
+    @unittest.skipUnless(os.name == "nt", "Windows Named Pipe deadline test requires Windows")
+    def test_windows_real_named_pipe_blocked_health_fails_at_the_request_deadline(self):
+        with self.assertRaisesRegex(AssertionError, r"named pipe timed out during system\.health"):
+            with self._isolated_named_pipe(probe="health") as call:
+                call("system.health", req_id=2, timeout=2)
+        self.assertTrue((self.state / "health-probe-entered").exists())
+
+    @unittest.skipUnless(os.name == "nt", "Windows Named Pipe record test requires Windows")
+    def test_windows_real_named_pipe_without_platform_identity_denies_both_record_pages(self):
+        with self._isolated_named_pipe() as call:
+            for request_id, method in enumerate(("run.greeting_records", "reply.records.list"), start=2):
+                with self.subTest(method=method):
+                    res, _ = call(method, {"scope": "all", "offset": 0, "limit": 1}, req_id=request_id)
+                    self.assertEqual(res, {
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "error": {"code": -32020, "message": "records_platform_unavailable"},
+                    })
+            res, _ = call("system.health", req_id=4)
+            self.assertTrue(res["result"]["ok"])
+            self.assertEqual(res["result"]["boss_state"], "not_running")
+
+    @unittest.skipUnless(os.name == "nt", "Windows Named Pipe record test requires Windows")
+    def test_windows_real_named_pipe_blocked_identity_returns_rpc_error_and_keeps_serving(self):
+        with self._isolated_named_pipe(probe="records") as call:
+            for request_id, method in enumerate(("run.greeting_records", "reply.records.list"), start=2):
+                res, _ = call(method, req_id=request_id)
+                self.assertEqual(res["error"], {"code": -32603, "message": "records_identity_unavailable"})
+                self.assertNotIn("result", res)
+            observations = (self.state / "record-probe-entered").read_text(encoding="ascii").splitlines()
+            self.assertEqual(observations, ["entered"])
+            res, _ = call("system.health", req_id=4)
+            self.assertEqual(res["result"]["boss_state"], "not_running")
 
     def test_run_start_background_loop_progress_pause_resume_stop_and_conflict(self):
         """Full Sidecar <-> background loop lifecycle with mock loop_factory (zero real clicks)."""
@@ -919,6 +1023,7 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
             loop_factory=lambda **kw: _ControlledMockLoop(**kw),
             loop_stop_timeout_seconds=3.0,
         )
+        server.platform_client.candidate_name_scope = lambda: "fixture-platform"
         srv_conn, cli = protocol.make_in_memory_pair()
         t = threading.Thread(target=server.serve_connection, args=(srv_conn,), daemon=True)
         t.start()
@@ -1177,6 +1282,7 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
             reply_prefs_root=self.root / "Desktop" / "自动招呼" / "04 回复配置",
             loop_factory=lambda **kw: _FastCompleteLoop(**kw),
         )
+        server.platform_client.candidate_name_scope = lambda: "fixture-platform"
         srv_conn, cli = protocol.make_in_memory_pair()
         t = threading.Thread(target=server.serve_connection, args=(srv_conn,), daemon=True)
         t.start()

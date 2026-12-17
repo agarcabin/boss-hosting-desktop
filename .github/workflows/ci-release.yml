@@ -74,8 +74,10 @@ jobs:
         working-directory: apps/desktop
         run: npm run build
 
-      - name: Setup Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust 1.92.0 toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.92.0'
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
@@ -83,10 +85,10 @@ jobs:
           workspaces: 'apps/desktop/src-tauri -> target'
 
       - name: Check Rust host targets
-        run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets
+        run: cargo check --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets
 
       - name: Run Rust host unit tests
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+        run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml
 
   package-release:
     name: Build Windows NSIS & Portable Release
@@ -108,11 +110,16 @@ jobs:
           $pkg = Get-Content "apps/desktop/package.json" -Raw | ConvertFrom-Json
           $ref = "$env:GITHUB_REF"
           $refName = "$env:GITHUB_REF_NAME"
+          $baseVersion = if ($refName -match '^v(.+)$') { $Matches[1] } else { [string]$pkg.version }
+          # A manually packaged integration branch must expect the bundled Sidecar's channel.
+          $isManualValidationBranch = $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and
+            $ref.StartsWith('refs/heads/') -and $ref -ne 'refs/heads/main'
+          $isPrereleaseVersion = $baseVersion -match '^\s*v?\d+\.\d+\.\d+-[0-9A-Za-z.-]+(?:\+[0-9A-Za-z.-]+)?\s*$'
           $channel = "stable"
-          if ($ref -eq "refs/heads/beta" -or $refName -match '-(?:beta|alpha|rc)') {
+          if ($ref -eq "refs/heads/beta" -or $refName -match '-(?:beta|alpha|rc)' -or
+              ($isManualValidationBranch -and $isPrereleaseVersion)) {
             $channel = "beta"
           }
-          $baseVersion = if ($refName -match '^v(.+)$') { $Matches[1] } else { [string]$pkg.version }
           $artifactVersion = if ($channel -eq "beta" -and $baseVersion -notmatch '-') { "$baseVersion-beta" } else { $baseVersion }
           $artifactName = if ($channel -eq "beta" -and $ref -eq "refs/heads/beta") { "boss-hosting-desktop-windows-x64-beta" } else { "boss-hosting-desktop-windows-x64" }
           "channel=$channel" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
@@ -123,6 +130,7 @@ jobs:
           Write-Host "Resolved release metadata: channel=$channel base_version=$baseVersion artifact_version=$artifactVersion artifact_name=$artifactName"
 
       - name: Setup Python 3.12
+        id: setup-portable-python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -134,8 +142,10 @@ jobs:
           cache: 'npm'
           cache-dependency-path: apps/desktop/package-lock.json
 
-      - name: Setup Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust 1.92.0 toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.92.0'
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
@@ -146,11 +156,18 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
+      - name: Stage shared engine and bundled Python
+        env:
+          PORTABLE_PYTHON_EXECUTABLE: ${{ steps.setup-portable-python.outputs.python-path }}
+          ARTIFACT_VERSION: ${{ steps.meta.outputs.artifact_version }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: ./scripts/stage-windows-sidecar.ps1 -Python $env:PORTABLE_PYTHON_EXECUTABLE -Version $env:ARTIFACT_VERSION -Channel $env:RELEASE_CHANNEL
+
       - name: Build Tauri 2 Windows NSIS installer
         working-directory: apps/desktop
         env:
           BOSS_HOSTING_RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
-        run: npx tauri build --bundles nsis
+        run: npx tauri build --config src-tauri/tauri.release.conf.json --bundles nsis -- --locked
 
       - name: Assemble portable ZIP, release manifest, and SHA-256 checksums
         env:
@@ -160,8 +177,8 @@ jobs:
           $version = $env:ARTIFACT_VERSION
           $channel = $env:RELEASE_CHANNEL
           $releaseOut = Join-Path $PWD "release-artifacts"
-          $portableStage = Join-Path $PWD "portable-stage"
-          New-Item -ItemType Directory -Force -Path $releaseOut, $portableStage | Out-Null
+          $portableStage = Join-Path $PWD "dist/windows-stage"
+          New-Item -ItemType Directory -Force -Path $releaseOut | Out-Null
 
           # Copy NSIS installer(s)
           $nsisDir = "apps/desktop/src-tauri/target/release/bundle/nsis"
@@ -175,34 +192,19 @@ jobs:
             Copy-Item $_.FullName -Destination $dest -Force
           }
 
-          # Stage portable bundle (host EXE + engine source without caches)
+          # Add the same host to the shared bundle for ZIP distribution
           $hostExe = "apps/desktop/src-tauri/target/release/boss-hosting-desktop.exe"
           if (-not (Test-Path $hostExe)) {
             throw "Expected compiled Tauri host executable at $hostExe"
           }
           Copy-Item $hostExe -Destination (Join-Path $portableStage "boss-hosting-desktop.exe") -Force
-          if (Test-Path "engine") {
-            Copy-Item "engine" -Destination (Join-Path $portableStage "engine") -Recurse -Force
-            Get-ChildItem -Path (Join-Path $portableStage "engine") -Recurse -Include "__pycache__","*.pyc",".pytest_cache" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-            # Stamp resolved channel & version into staged engine/version.json
-            $stagedVersionPath = Join-Path $portableStage "engine/version.json"
-            if (Test-Path $stagedVersionPath) {
-              $verObj = Get-Content $stagedVersionPath -Raw | ConvertFrom-Json
-              $verObj | Add-Member -NotePropertyName "channel" -NotePropertyValue $channel -Force
-              $verObj | Add-Member -NotePropertyName "version" -NotePropertyValue $version -Force
-              $verObj | Add-Member -NotePropertyName "epoch" -NotePropertyValue 2 -Force
-              $verObj | ConvertTo-Json -Depth 4 | Out-File -FilePath $stagedVersionPath -Encoding utf8
-            }
+          if ($env:GITHUB_REF.StartsWith('refs/heads/') -and $channel -eq 'beta' -and $version -eq '0.0.2-beta.23') {
+            New-Item -ItemType Directory -Path (Join-Path $portableStage 'docs') | Out-Null
+            Copy-Item -LiteralPath 'docs/BETA22-PORTABLE-RECOVERY.md' -Destination (Join-Path $portableStage 'docs')
           }
-
-          if (Test-Path "scripts/privacy_gate.py") {
-            python scripts/privacy_gate.py --scan-all --root $portableStage
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-
           $portableName = "BossHostingDesktop-$version-win64-portable.zip"
           $zipPath = Join-Path $releaseOut $portableName
-          Compress-Archive -Path "$portableStage\*" -DestinationPath $zipPath -Force
+          [IO.Compression.ZipFile]::CreateFromDirectory($portableStage, $zipPath)
 
           # Generate .sha256 sidecar files for installer and portable ZIP
           $hashes = @{}
@@ -228,6 +230,48 @@ jobs:
 
           Get-ChildItem -Path $releaseOut -File | Format-Table Name, Length -AutoSize
 
+      - name: Smoke-test Windows ZIP, clean NSIS, and beta.18 upgrade
+        timeout-minutes: 20
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_VERSION: ${{ steps.meta.outputs.artifact_version }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: ./scripts/test-windows-packages.ps1 -Artifacts release-artifacts -Version $env:ARTIFACT_VERSION -Channel $env:RELEASE_CHANNEL
+
+      - name: Require isolated portable package regression
+        if: (github.ref == 'refs/heads/beta' && steps.meta.outputs.artifact_version == '0.0.2-beta.23') || (steps.meta.outputs.channel == 'stable' && steps.meta.outputs.artifact_version == '0.3.0')
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+          ARTIFACT_VERSION: ${{ steps.meta.outputs.artifact_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP "portable-regression-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $root | Out-Null
+          $old = 'BossHostingDesktop-0.0.2-beta.22-win64-portable.zip'
+          gh release download v0.0.2-beta.22 --repo agarcabin/boss-hosting-desktop --pattern $old --dir $root
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the official beta.22 portable baseline' }
+          $new = "BossHostingDesktop-$env:ARTIFACT_VERSION-win64-portable.zip"
+          $manifest = Get-Content -Raw -LiteralPath 'release-artifacts/release-manifest.json' | ConvertFrom-Json
+          if ($manifest.channel -cne $env:RELEASE_CHANNEL -or
+              $manifest.version -cne $env:ARTIFACT_VERSION -or $manifest.epoch -ne 2 -or $manifest.portable_file -cne $new) {
+            throw 'Unexpected portable regression package metadata'
+          }
+          $expected = $manifest.portable_sha256
+          $checksum = Get-Content -Raw -LiteralPath "release-artifacts/$new.sha256"
+          if ($expected -cnotmatch '^[0-9a-f]{64}$' -or $checksum.Trim() -cne "$expected  $new") {
+            throw 'Missing or mismatched portable regression checksum'
+          }
+          $env:TEST_BETA22_ZIP = Join-Path $root $old
+          $env:TEST_PORTABLE_TARGET_ZIP = (Resolve-Path -LiteralPath "release-artifacts/$new").Path
+          $env:TEST_PORTABLE_TARGET_SHA256 = $expected
+          $env:TEMP = $root
+          $env:TMP = $root
+          Remove-Item Env:GH_TOKEN
+          python -I -B tests/test_beta22_portable_packages.py
+          if ($LASTEXITCODE -ne 0) { throw 'Required isolated portable package regression failed' }
+
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -235,8 +279,21 @@ jobs:
           path: release-artifacts/*
           retention-days: 30
 
+      - name: Assemble beta.23 branch-only manual distribution candidate
+        if: startsWith(github.ref, 'refs/heads/') && steps.meta.outputs.channel == 'beta' && steps.meta.outputs.artifact_version == '0.0.2-beta.23'
+        run: python scripts/assemble-beta23-manual.py --artifacts release-artifacts --output manual-candidate --commit "$env:GITHUB_SHA"
+
+      - name: Upload beta.23 manual candidate for CI validation
+        if: startsWith(github.ref, 'refs/heads/') && steps.meta.outputs.channel == 'beta' && steps.meta.outputs.artifact_version == '0.0.2-beta.23'
+        uses: actions/upload-artifact@v4
+        with:
+          name: boss-hosting-desktop-beta23-manual-candidate
+          path: manual-candidate/
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Publish GitHub Release on version tag
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: release-artifacts/*

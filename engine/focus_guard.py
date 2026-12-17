@@ -70,6 +70,7 @@ if os.name == "nt":
     _user32.IsWindow.restype = wintypes.BOOL
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    _kernel32.GetTickCount.restype = wintypes.DWORD
 else:
     _user32 = None
     _kernel32 = None
@@ -129,7 +130,7 @@ def restore_foreground(hwnd, timeout_seconds=0.5) -> bool:
     return _foreground_window() == previous
 
 
-def _composition_visible() -> bool:
+def _composition_visible(*, strict: bool = False) -> bool:
     if _user32 is None:
         return False
     found = False
@@ -153,12 +154,44 @@ def _composition_visible() -> bool:
         return True
 
     callback = callback_type(inspect)
-    _user32.EnumWindows(callback, 0)
+    completed = _user32.EnumWindows(callback, 0)
+    if strict and not completed and not found:
+        raise UserTyping("foreground_ime_state_unknown")
     return found
 
 
-def composition_visible() -> bool:
-    return _composition_visible()
+def composition_visible(*, strict: bool = False) -> bool:
+    return _composition_visible(strict=strict)
+
+
+def foreground_input_ready(hwnd: int, user32, *, focused_editor: bool = False) -> bool:
+    """Check the shared desktop input queue before a foreground-only fallback."""
+    class LastInputInfo(ctypes.Structure):
+        _fields_ = [("size", wintypes.UINT), ("tick", wintypes.DWORD)]
+
+    class GuiThreadInfo(ctypes.Structure):
+        _fields_ = [
+            ("size", wintypes.DWORD), ("flags", wintypes.DWORD),
+            ("active", wintypes.HWND), ("focus", wintypes.HWND),
+            ("capture", wintypes.HWND), ("menu", wintypes.HWND),
+            ("move_size", wintypes.HWND), ("caret", wintypes.HWND),
+            ("caret_rect", wintypes.RECT),
+        ]
+
+    if not hwnd or foreground_window() != hwnd or composition_visible(strict=True):
+        return False
+    activity = LastInputInfo(ctypes.sizeof(LastInputInfo))
+    gui = GuiThreadInfo(ctypes.sizeof(GuiThreadInfo))
+    if not user32.GetLastInputInfo(ctypes.byref(activity)) or not user32.GetGUIThreadInfo(0, ctypes.byref(gui)):
+        return False
+    age = (_kernel32.GetTickCount() - activity.tick) & 0xFFFFFFFF
+    return bool(
+        age >= DEFAULT_QUIET_SECONDS * 1000
+        and gui.active == hwnd and gui.focus and not gui.capture
+        and not (gui.flags & ~1)
+        and (focused_editor or not gui.caret)
+        and foreground_window() == hwnd
+    )
 
 
 def require_resume_scroll_ready():

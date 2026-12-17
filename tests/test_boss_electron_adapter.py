@@ -191,6 +191,23 @@ class _MockRawViewWalker:
 
 
 class BossElectronAdapterTests(unittest.TestCase):
+    def test_reject_wrapper_and_reason_prompt_are_observed_without_dispatch(self):
+        walker = _MockRawViewWalker()
+        reject = _MockUiaNode(
+            be.CT_GROUP, legacy_action="点击", children=[_MockUiaNode(be.CT_TEXT, name="不合适")],
+        )
+        root = _MockUiaNode(be.CT_DOCUMENT, children=[reject])
+        adapter = be.BossElectronAdapter(backend=_FakeBackend())
+        adapter._resolve_walker = lambda *_: walker
+        adapter.bound_layers = be.DocumentLayers(
+            recommend_frame=be.DocumentInfo(runtime_id=(1,), url="", source_hwnd=1, element=root),
+        )
+        with self.assertRaisesRegex(be.BossElectronError, "forbidden_destructive_control"):
+            adapter.dispatch_action(reject)
+        self.assertFalse(adapter.has_resume_rejection_prompt())
+        root.raw_children.append(_MockUiaNode(be.CT_TEXT, name="选择原因，推荐更合适牛人"))
+        self.assertTrue(adapter.has_resume_rejection_prompt())
+
     def test_four_states_and_seamless_login_to_workbench_rebind(self):
         clock = _FakeClock()
         backend = _FakeBackend()
@@ -266,13 +283,13 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertEqual({d.runtime_id for d in docs}, {(42, 99), (42, 100)})
         self.assertEqual(clock.sleeps, [0.2])
 
-    def test_wake_from_tray_single_instance_polling(self):
+    def test_wake_from_tray_launches_only_when_no_main_process(self):
         clock = _FakeClock()
         backend = _FakeBackend()
         exe = Path(r"C:\APP\BOSS直聘\boss-zhipin\boss-zhipin.exe")
-        backend.processes = [be.ProcessInfo(pid=200, exe="boss-zhipin.exe", path=str(exe))]
 
         def become_visible():
+            backend.processes = [be.ProcessInfo(pid=200, exe="boss-zhipin.exe", path=str(exe))]
             backend.windows = [
                 be.WindowInfo(hwnd=0x3102A, pid=200, class_name="Chrome_WidgetWin_1", title="BOSS直聘", is_visible=True, width=1200, height=800)
             ]
@@ -285,6 +302,8 @@ class BossElectronAdapterTests(unittest.TestCase):
         res = adapter.wake_from_tray(timeout_s=5.0, poll_interval_s=0.2)
         self.assertTrue(res["woke"])
         self.assertEqual(res["state"], "workbench_ready")
+        self.assertTrue(res["launched"])
+        self.assertFalse(res["reused_existing"])
         self.assertEqual(backend.launched, [exe])
 
     def test_uia3_action_dispatch_prefers_legacy_then_invoke_fallback(self):
@@ -322,6 +341,22 @@ class BossElectronAdapterTests(unittest.TestCase):
         res2 = be.dispatch_uia3_action(InvokeOnlyElem())
         self.assertEqual(res2["pattern_id"], be.PAT_INVOKE)
         self.assertEqual(called, ["invoke"])
+
+        class UncertainLegacyPat:
+            def DoDefaultAction(self):
+                called.append("legacy_uncertain")
+                raise RuntimeError("dispatch outcome unknown")
+
+        class UncertainLegacyElem(BothElem):
+            def GetCurrentPattern(self, pid):
+                if pid == be.PAT_LEGACY:
+                    return UncertainLegacyPat()
+                return super().GetCurrentPattern(pid)
+
+        called.clear()
+        with self.assertRaisesRegex(be.BossElectronError, "uia3_action_dispatch_failed:legacy"):
+            be.dispatch_uia3_action(UncertainLegacyElem(), retry_after_dispatch=False)
+        self.assertEqual(called, ["legacy_uncertain"])
 
     def test_screenshot_print_window_flag_and_blank_flat_frame_fail_closed(self):
         backend = _FakeBackend()
@@ -558,6 +593,15 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertEqual((cards[2].row_index, cards[2].card_index, cards[2].is_offscreen), (2, 0, True))
         self.assertTrue(cards[2].scroll_item_supported)
 
+        left_card.CurrentClassName = "candidate-card-wrap has-viewed"
+        right_card.raw_children.append(_MockUiaNode(be.CT_TEXT, name="已查看", is_offscreen=True))
+        refreshed = adapter.extract_recommend_cards(recommend_doc, walker=walker)
+        self.assertEqual([card.already_viewed for card in refreshed], [True, False, False])
+        left_card.CurrentClassName = "candidate-card-wrap"
+        right_card.raw_children.append(_MockUiaNode(be.CT_TEXT, name="已查看"))
+        refreshed = adapter.extract_recommend_cards(recommend_doc, walker=walker)
+        self.assertEqual([card.already_viewed for card in refreshed], [False, True, False])
+
         # Scroll offscreen card via Gate 0.5 default ScrollItemPattern (without ScrollPattern)
         scroll_res = adapter.scroll_into_view(cards[2].element)
         self.assertTrue(scroll_res["ok"])
@@ -720,9 +764,9 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertIs(overlay.greeting_button, greet_btn)
         self.assertEqual(overlay.greeting_button_name, "打招呼")
         self.assertFalse(overlay.greeted)
-        self.assertIs(overlay.close_button, close_group)
-        self.assertIs(overlay.next_button, next_group)
-        self.assertIs(overlay.prev_button, prev_group)
+        self.assertIsNone(overlay.close_button)
+        self.assertIsNone(overlay.next_button)
+        self.assertIsNone(overlay.prev_button)
         self.assertIs(overlay.coworker_tab, coworker_tab)
         self.assertEqual(overlay.coworker_tab_name, "同事沟通进度")
         self.assertIn("2026-12-09 10:30 同事向Ta发起沟通", overlay.coworker_texts)

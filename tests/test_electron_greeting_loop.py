@@ -20,13 +20,14 @@ Covers (100% mocked, zero real BOSS clicks, zero network calls, zero PII):
 from __future__ import annotations
 
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -248,7 +249,7 @@ class _MockBossHarness:
                     greeted=cand.card_greeted,
                     is_offscreen=False,
                     bounds={"x": 10, "y": 10 + idx * 60, "width": 100, "height": 50},
-                    texts=list(cand.card_texts),
+                    texts=["样例甲", *cand.card_texts, f"合成工厂{cand.label}"],
                     scroll_item_supported=True,
                 )
             )
@@ -303,6 +304,9 @@ class _MockBossHarness:
             close_button=close_btn,
             coworker_tab=coworker_tab,
             coworker_tab_name="同事沟通进度" if coworker_tab else "",
+            candidate_name="样例甲",
+            body_anchors=[f"合成工厂{cand.label}"],
+            resume_anchor_id=f"fixture:{cand.label}",
             coworker_texts=list(cand.coworker_texts),
             sidebar_texts=list(cand.coworker_texts),
         )
@@ -383,7 +387,10 @@ class _MockBossHarness:
 
     def ocr_fn(self, _bgra: bytes, _w: int, _h: int) -> dict[str, Any]:
         assert self.active_candidate is not None
-        return {"ok": True, "text": self.active_candidate.ocr_text}
+        text = self.active_candidate.ocr_text
+        if text:
+            text = f"样例甲\n个人优势\n{text}\n工作经历\n公司: 合成工厂{self.active_candidate.label}\n牛人分析器"
+        return {"ok": True, "text": text}
 
 
 class _FakeConfigProvider:
@@ -462,6 +469,191 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         )
         loop_ref["loop"] = loop
         return loop
+
+    def test_native_text_read_skips_ocr_and_reports_verified_resume_text(self):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        candidate = _CandidateFixture("uianative", ["电子测试 3年"], "电子测试与产线检验经验。")
+        harness = _MockBossHarness([candidate])
+        uia_text = "\n".join((
+            "样例甲", "个人优势", candidate.ocr_text,
+            "工作经历", f"公司: 合成工厂{candidate.label}", "牛人分析器",
+        ))
+        harness.read_resume_accessibility = Mock(return_value=[("uia_text", uia_text, True)])
+        harness.ocr_fn = Mock(wraps=harness.ocr_fn)
+        loop = self._build_loop(profile, harness, dry_run=True)
+        reporter = Mock()
+        loop._platform_reporter = reporter
+        summary = loop.run()
+        self.assertEqual((summary.dry_run_eligible, harness.open_clicks), (1, 1))
+        harness.ocr_fn.assert_not_called()
+        reporter.report_candidate.assert_called_once()
+        record = reporter.report_candidate.call_args.args[0]
+        self.assertIn("电子测试与产线检验经验", record["ocr_text"])
+        self.assertIn(f"合成工厂{candidate.label}", record["ocr_text"])
+        self.assertNotIn("capture_frame", reporter.report_candidate.call_args.kwargs)
+
+    def test_focus_timeout_pauses_before_any_action_and_normal_focus_recovers(self):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        blocked_harness = _MockBossHarness([
+            _CandidateFixture("blocked", ["电子测试 3年"], "电子测试与产线检验经验。"),
+        ])
+        blocked = self._build_loop(profile, blocked_harness, composition_visible_fn=lambda: True)
+        blocked.config.focus_timeout_seconds = 0.3
+        paused = blocked.run()
+        self.assertEqual((paused.state, paused.stop_reason), ("paused", "focus_guard_timeout"))
+        self.assertEqual((blocked_harness.open_clicks, blocked_harness.greet_clicks), (0, 0))
+
+        clear_harness = _MockBossHarness([
+            _CandidateFixture("clear", ["电子测试 3年"], "电子测试与产线检验经验。"),
+        ])
+        clear = self._build_loop(profile, clear_harness, dry_run=True)
+        resumed = clear.run()
+        self.assertEqual(resumed.dry_run_eligible, 1)
+        self.assertEqual(clear_harness.open_clicks, 1)
+
+    def test_viewed_card_is_skipped_before_dispatch_and_acquisition(self):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        harness = _MockBossHarness([
+            _CandidateFixture("viewed", ["电子测试 3年"], "电子测试与产线检验经验。"),
+        ])
+        card = harness._cards[0]
+        fingerprint = egl.candidate_fingerprint(card)
+        card.already_viewed = True
+        card.texts.append("已查看")
+        self.assertEqual(egl.candidate_fingerprint(card), fingerprint)
+        loop = self._build_loop(profile, harness, dry_run=True)
+        loop._capture_and_ocr_resume = Mock()
+        result = loop.run()
+        self.assertEqual((result.viewed, result.electronic_opened, harness.open_clicks), (0, 0, 0))
+        loop._capture_and_ocr_resume.assert_not_called()
+        with contextlib.closing(ledger.connect(self.db_path)) as db:
+            self.assertEqual(sum(egl.resume_acquisition.attempt_counts(db).values()), 0)
+
+    def test_open_retry_keeps_distinct_attempts_in_one_group(self):
+        self._assert_open_retry_identity(change_identity=False)
+
+    def test_open_retry_changed_identity_stops_before_read_or_score(self):
+        self._assert_open_retry_identity(change_identity=True)
+
+    def test_open_failure_stops_after_two_dispatches_and_records_both(self):
+        self._assert_open_retry_identity(change_identity=False, fail_twice=True)
+
+    def test_card_that_turns_viewed_before_retry_has_no_second_attempt(self):
+        self._assert_open_retry_identity(change_identity=False, viewed_after_failure=True)
+
+    def _assert_open_retry_identity(
+        self, *, change_identity: bool, fail_twice: bool = False, viewed_after_failure: bool = False
+    ):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        candidate = _CandidateFixture("retry", ["电子测试 3年"], "电子测试与产线检验经验。")
+        harness = _MockBossHarness([candidate])
+        actions = []
+
+        def dispatch_once(target):
+            if harness.active_overlay is not None and target is harness.active_overlay.close_button:
+                return harness.dispatch_action(target)
+            actions.append(target)
+            if len(actions) == 1 or fail_twice:
+                if viewed_after_failure:
+                    harness._cards[0].already_viewed = True
+                    harness._cards[0].texts.append("已查看")
+                else:
+                    harness._cards[0].texts.append("刚刚活跃")
+                raise be.BossElectronError("uia3_action_dispatch_failed:legacy")
+            result = harness.dispatch_action(target)
+            if change_identity:
+                harness.active_overlay.body_anchors = ["合成换人工厂"]
+            return result
+
+        harness.dispatch_action_once = dispatch_once
+
+        def coordinate_open(_card, target):
+            if fail_twice:
+                actions.append(target)
+                return True  # A posted click that never opens an overlay.
+            return bool(dispatch_once(target))
+
+        harness.click_resume_open_target = coordinate_open
+        loop = self._build_loop(profile, harness, dry_run=True)
+        loop.config.auto_reply_enabled = False
+        loop.config.open_overlay_timeout_s = 0.25
+        loop._capture_and_ocr_resume = Mock(wraps=loop._capture_and_ocr_resume)
+        loop._score_and_ai_review = Mock(wraps=loop._score_and_ai_review)
+        loop._report_candidate_to_platform = Mock()
+        result = loop.run()
+        self.assertEqual(len(actions), 1 if viewed_after_failure else 2)
+        self.assertEqual(harness.greet_clicks, 0)
+        with contextlib.closing(ledger.connect(self.db_path)) as db:
+            attempts = list(db.execute(
+                "SELECT attempt_id, retry_group_id, status, error_stage FROM resume_attempts ORDER BY rowid"
+            ))
+        self.assertEqual(len(attempts), len(actions))
+        self.assertEqual(tuple(attempts[0])[2:], ("failed", "open"))
+        if viewed_after_failure:
+            self.assertEqual((result.viewed, result.review, result.electronic_opened), (0, 0, 0))
+            loop._capture_and_ocr_resume.assert_not_called()
+            return
+        self.assertNotEqual(attempts[0][0], attempts[1][0])
+        self.assertEqual(attempts[0][1], attempts[1][1])
+        if fail_twice:
+            self.assertEqual(tuple(attempts[1])[2:], ("failed", "open"))
+            self.assertEqual(result.review, 1)
+            loop._capture_and_ocr_resume.assert_not_called()
+        elif change_identity:
+            self.assertEqual(tuple(attempts[1])[2:], ("unknown", "identity"))
+            self.assertEqual((result.review, result.dry_run_eligible), (1, 0))
+            loop._capture_and_ocr_resume.assert_not_called()
+            loop._score_and_ai_review.assert_not_called()
+            loop._report_candidate_to_platform.assert_not_called()
+        else:
+            self.assertEqual(tuple(attempts[1])[2:], ("complete", None))
+            self.assertEqual(result.dry_run_eligible, 1)
+            loop._capture_and_ocr_resume.assert_called_once()
+
+    def test_linked_reply_switch_failure_restores_recommend_unless_manually_stopped(self):
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                harness = _MockBossHarness([])
+                loop = self._build_loop(_write_job_md(self.tmp_dir), harness)
+                loop.config.auto_reply_enabled = True
+                loop._recommend_job_synced = True
+                active_module = "recommend"
+                original_detect = harness.detect_state
+                harness.detect_state = lambda **kwargs: dict(original_detect(**kwargs), active_module=active_module)
+
+                def restore(state, **_kwargs):
+                    nonlocal active_module
+                    self.assertEqual(state["active_module"], "chat")
+                    active_module = "recommend"
+                    return True
+
+                loop._ensure_recommend_ready = Mock(side_effect=restore)
+                loop._reply_accepts_cancel = True
+
+                def failed_reply(_trigger, *, cancel_check_fn):
+                    nonlocal active_module
+                    self.assertIsNone(cancel_check_fn())
+                    active_module = "chat"
+                    if stop:
+                        loop.request_stop()
+                        self.assertEqual(cancel_check_fn(), "greeting_loop_stopped")
+                    return {"navigated_chat": True, "reason": "conversation_switch_timeout"}
+
+                loop._auto_reply_handler = Mock(side_effect=failed_reply)
+                summary = egl.LoopSummary(loop.run_id, "", "running", "", 1, False)
+                if stop:
+                    with self.assertRaises(egl._LoopHalt):
+                        loop._maybe_interleave_auto_reply(summary, trigger="test", force_scan=True)
+                    loop._ensure_recommend_ready.assert_not_called()
+                    self.assertEqual(active_module, "chat")
+                else:
+                    self.assertTrue(loop._maybe_interleave_auto_reply(summary, trigger="test", force_scan=True))
+                    loop._ensure_recommend_ready.assert_called_once()
+                    self.assertTrue(loop._ensure_recommend_ready.call_args.kwargs["force_job_sync"])
+                    self.assertFalse(loop._recommend_job_synced)
+                    self.assertEqual(active_module, "recommend")
+                loop._auto_reply_handler.assert_called_once()
+                self.assertEqual((summary.replied, harness.greet_clicks), (0, 0))
 
     def test_list_prefilter_veto_and_already_greeted_skips_without_opening_resume(self):
         profile = _write_job_md(self.tmp_dir)
@@ -764,7 +956,11 @@ class ElectronGreetingLoopTests(unittest.TestCase):
             return ime_polls["n"] <= 2
 
         loop = self._build_loop(profile, harness, target=5, composition_visible_fn=_ime_visible)
+        from operation_counts import OperationCounts
+        counts = OperationCounts(self.tmp_dir / "operations.db", lambda: ("sample-person", 1), lambda: 1)
+        loop.config.operation_counts = counts
         summary = loop.run()
+        self.assertEqual(counts.current()["greeted"], 1)
 
         self.assertEqual(summary.unknown, 1)
         self.assertEqual(summary.sent, 1)
@@ -805,6 +1001,342 @@ class ElectronGreetingLoopTests(unittest.TestCase):
                 (summary.run_id,),
             ).fetchone()[0]
             self.assertEqual(sent_rows, 10)
+
+    def _quota_loop(self, profile, harness, store, jobs, **kwargs):
+        loop = self._build_loop(profile, harness, **kwargs)
+        loop.config.quota_store = store
+        loop.config.quota_account = "account-a"
+        loop.config.quota_jobs = tuple((key, profile, {"boss_published_title": key}) for key in jobs)
+        loop.boss_job_title = jobs[0]
+        loop.config.boss_job_title = jobs[0]
+        harness.read_current_recommend_job_title = lambda: loop.boss_job_title
+        build_overlay = harness._build_overlay
+
+        def identified_overlay(candidate):
+            overlay = build_overlay(candidate)
+            overlay.resume_anchor_id = candidate.label
+            return overlay
+
+        harness._build_overlay = identified_overlay
+        return loop
+
+    def test_daily_quota_rotates_and_rechecks_zero_before_dispatch(self):
+        profile = _write_job_md(self.tmp_dir)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        for job in ("job-a", "job-b"):
+            store.set_target("account-a", job, 2)
+        harness = _MockBossHarness([
+            _CandidateFixture(
+                f"fixture-{i}",
+                [f"电子测试工程师 第{i}号 5年经验"],
+                "五年电子测试与产线检验经验，熟练操作万用表、示波器执行检验标准。",
+            )
+            for i in range(1, 6)
+        ])
+        loop = self._quota_loop(profile, harness, store, ["job-a", "job-b"])
+        cards = harness.extract_recommend_cards()
+        harness.extract_recommend_cards = lambda: cards[:2] if loop.boss_job_title == "job-a" else cards[2:]
+        observed = []
+        original = loop._on_progress
+
+        def progress(payload):
+            if payload.get("detail") == "sent":
+                observed.append(loop.boss_job_title)
+                if loop.boss_job_title == "job-a":
+                    store.set_target("account-a", "job-a", 0)
+            original(payload)
+
+        loop._on_progress = progress
+        result = loop.run()
+        self.assertEqual(observed, ["job-a", "job-b", "job-b"], result.to_dict())
+        self.assertEqual(result.stop_reason, "job_quotas_finished")
+        self.assertEqual(store.snapshot("account-a", "job-a")["completed"], 1)
+        self.assertEqual(store.snapshot("account-a", "job-b")["completed"], 2)
+
+    def test_native_identity_switch_after_quota_authorization_cancels_dispatch(self):
+        for field, replacement in (
+            ("native_geek_id", "replacement-id"),
+            ("native_account_id", "replacement-id"),
+            ("native_identity_conflict", True),
+        ):
+            with self.subTest(field=field):
+                profile = _write_job_md(self.tmp_dir, min_view_s=0)
+                store = egl.GreetingQuotas(self.tmp_dir / f"quota-{field}.sqlite3")
+                store.set_target("account-a", "job-a", 1)
+                harness = _MockBossHarness([
+                    _CandidateFixture("quota-identity", ["电子测试 3年"], "电子测试与产线检验经验。"),
+                ])
+                loop = self._quota_loop(profile, harness, store, ["job-a"])
+                build_overlay = harness._build_overlay
+
+                def identified_overlay(candidate):
+                    overlay = build_overlay(candidate)
+                    overlay.native_geek_id = "fixture-geek"
+                    overlay.native_account_id = "fixture-native-account"
+                    return overlay
+
+                harness._build_overlay = identified_overlay
+                authorize = store.authorize_dispatch
+
+                def switch_after_authorization(account, token):
+                    result = authorize(account, token)
+                    harness.active_overlay = replace(harness.active_overlay, **{field: replacement})
+                    return result
+
+                store.authorize_dispatch = switch_after_authorization
+                result = loop.run()
+                self.assertEqual(result.stop_reason, "resume_identity_unconfirmed_before_greet")
+                self.assertEqual((harness.greet_clicks, harness.close_clicks), (0, 0))
+                snapshot = store.snapshot("account-a", "job-a")
+                self.assertEqual((snapshot["pending"], snapshot["completed"]), (None, 0))
+                with store.transaction() as db:
+                    self.assertEqual(db.execute("SELECT status FROM receipts").fetchall(), [("not-sent",)])
+                self.assertEqual(result.review, 1)
+                self.assertEqual(result.candidate_outcomes[0]["reason"], result.stop_reason)
+                with contextlib.closing(egl.ledger.connect(self.db_path)) as db:
+                    statuses = db.execute("SELECT status FROM candidates WHERE run_id=?", (result.run_id,))
+                    self.assertEqual([row[0] for row in statuses], ["review"])
+
+    def test_rotation_reloads_a_job_raised_from_zero_during_the_run(self):
+        profile = _write_job_md(self.tmp_dir)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        store.set_target("account-a", "job-a", 2)
+        loop = self._quota_loop(profile, _MockBossHarness([]), store, ["job-a", "job-b"])
+        loop.config.quota_jobs = (
+            loop.config.quota_jobs[0],
+            ("job-b", None, {"boss_published_title": "job-b"}),
+        )
+        loaded = []
+        def load(mapping):
+            loaded.append(mapping["boss_published_title"])
+            return profile
+        loop.config.load_quota_profile = load
+        loop._choose_quota_job()
+        token, _ = store.reserve("account-a", "job-a", "in-flight")
+        store.set_target("account-a", "job-a", 0)
+        store.set_target("account-a", "job-b", 2)
+        self.assertEqual(loaded, [])
+        self.assertTrue(store.resolve("account-a", token, "sent"))
+        self.assertEqual(store.snapshot("account-a", "job-a")["completed"], 1)
+        loop._choose_quota_job()
+        self.assertEqual(loop.boss_job_title, "job-b")
+        self.assertEqual(loaded, ["job-b"])
+        store.set_target("account-a", "job-b", 0)
+        with self.assertRaisesRegex(egl._LoopHalt, "job_quotas_finished"):
+            loop._choose_quota_job()
+
+    def test_verified_display_name_is_suppressed_if_boss_account_changes(self):
+        profile = _write_job_md(self.tmp_dir)
+        for account_reads, expected_name in (
+            (("account-a", "account-a", "account-a"), "样例甲"),
+            (("account-a", "account-b", "account-b"), None),
+            (("", "", ""), "样例甲"),
+        ):
+            with self.subTest(accounts=account_reads):
+                harness = _MockBossHarness([
+                    _CandidateFixture(
+                        "fixture-display", ["电子测试工程师 5年经验"],
+                        "五年电子测试与产线检验经验，熟练操作万用表、示波器执行检验标准。",
+                    ),
+                ])
+                accounts = iter(account_reads)
+                harness.read_bound_native_account_id = lambda: next(accounts, account_reads[-1])
+                loop = self._build_loop(profile, harness, dry_run=True)
+                displayed = []
+                loop.config.on_candidate_display_name = lambda candidate, name, account, geek_id: displayed.append(name)
+                loop.run()
+                self.assertEqual([name for name in displayed if name], [expected_name] if expected_name else [])
+                self.assertEqual(harness.greet_clicks, 0)
+
+    def test_daily_quota_unknown_blocks_restart_and_other_jobs(self):
+        profile = _write_job_md(self.tmp_dir)
+        path = self.tmp_dir / "quota.sqlite3"
+        store = egl.GreetingQuotas(path)
+        for job in ("job-a", "job-b"):
+            store.set_target("account-a", job, 2)
+        harness = _MockBossHarness([
+            _CandidateFixture(
+                "fixture-unknown",
+                ["电子测试工程师 第1号 5年经验"],
+                "五年电子测试与产线检验经验，熟练操作万用表、示波器执行检验标准。",
+                flip_receipt_on_greet=False,
+            ),
+        ])
+        first = self._quota_loop(profile, harness, store, ["job-a", "job-b"]).run()
+        restarted = egl.GreetingQuotas(path)
+        snapshot = restarted.snapshot("account-a", "job-a")
+        self.assertEqual(first.pause_reason, "greeting_receipt_pending")
+        self.assertEqual(snapshot["completed"], 0)
+        self.assertIsNotNone(snapshot["pending"])
+        second_harness = _MockBossHarness([])
+        loop = self._quota_loop(profile, second_harness, restarted, ["job-b"])
+        with self.assertRaisesRegex(egl._LoopHalt, "greeting_receipt_pending"):
+            loop._choose_quota_job()
+        self.assertEqual(harness.greet_clicks, 1)
+        self.assertEqual(second_harness.greet_clicks, 0)
+
+    def test_daily_quota_checks_edit_between_resume_open_and_dispatch(self):
+        profile = _write_job_md(self.tmp_dir)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        store.set_target("account-a", "job-a", 3)
+        harness = _MockBossHarness([
+            _CandidateFixture(
+                "fixture-1", ["电子测试工程师 5年经验"],
+                "五年电子测试与产线检验经验，熟练操作万用表、示波器执行检验标准。",
+            ),
+        ])
+
+        def inspect(_calls, adapter):
+            if adapter.active_overlay and store.snapshot("account-a", "job-a")["target"]:
+                store.set_target("account-a", "job-a", 0)
+
+        harness.on_inspect_hook = inspect
+        summary = self._quota_loop(profile, harness, store, ["job-a"]).run()
+        self.assertEqual(summary.stop_reason, "job_quotas_finished")
+        self.assertEqual(harness.open_clicks, 1)
+        self.assertEqual(harness.greet_clicks, 0)
+
+    def test_resume_during_revocation_requires_fresh_greeting_receipt(self):
+        profile = _write_job_md(self.tmp_dir)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        store.set_target("account-a", "job-a", 1)
+        harness = _MockBossHarness([
+            _CandidateFixture(
+                f"fixture-{i}", [f"电子测试工程师 第{i}号 5年经验"],
+                "五年电子测试与产线检验经验，熟练操作万用表，执行质量判定。",
+            )
+            for i in (1, 2)
+        ])
+        loop = self._quota_loop(profile, harness, store, ["job-a"])
+        authorize = store.authorize_dispatch
+        resolve = store.resolve
+        authorized = []
+        revoked = []
+
+        def authorize_then_pause(account, token):
+            blocked = authorize(account, token)
+            if blocked is None:
+                authorized.append(token)
+                if len(authorized) == 1:
+                    loop.request_pause()
+            return blocked
+
+        def resolve_then_resume(account, token, status):
+            resolve(account, token, status)
+            if status == "not-sent":
+                revoked.append(token)
+                self.assertEqual(harness.greet_clicks, 0)
+                loop.request_resume()
+
+        store.authorize_dispatch = authorize_then_pause
+        store.resolve = resolve_then_resume
+        result = loop.run()
+        self.assertEqual(harness.open_clicks, 2)
+        self.assertEqual((harness.greet_clicks, result.sent), (1, 1), result.to_dict())
+        self.assertEqual(len(set(authorized)), 2)
+        self.assertEqual(revoked, authorized[:1])
+        self.assertEqual([event for event in harness.events_log if event.startswith("greet:")], ["greet:fixture-2"])
+        with store.transaction() as db:
+            receipts = dict(db.execute("SELECT token, status FROM receipts"))
+        self.assertEqual(receipts, {authorized[0]: "not-sent", authorized[1]: "sent"})
+        self.assertEqual([item["status"] for item in result.candidate_outcomes], ["not-sent", "sent"])
+        with contextlib.closing(egl.ledger.connect(self.db_path)) as db:
+            statuses = db.execute("SELECT status FROM candidates WHERE run_id=? ORDER BY rowid", (result.run_id,))
+            self.assertEqual([row[0] for row in statuses], ["not-sent", "sent"])
+
+    def test_pause_resume_before_reserve_returns_revalidates_target(self):
+        for paused_during_reserve in (False, True):
+            with self.subTest(paused_during_reserve=paused_during_reserve):
+                profile = _write_job_md(self.tmp_dir, min_view_s=0)
+                store = egl.GreetingQuotas(self.tmp_dir / f"reserve-{paused_during_reserve}.sqlite3")
+                store.set_target("account-a", "job-a", 1)
+                harness = _MockBossHarness([
+                    _CandidateFixture(f"fixture-{i}", ["电子测试 3年"], "电子测试与产线检验经验。")
+                    for i in (1, 2)
+                ])
+                loop = self._quota_loop(profile, harness, store, ["job-a"])
+                reserve = store.reserve
+                tokens = []
+
+                def reserve_then_pause(*args, **kwargs):
+                    token, blocked = reserve(*args, **kwargs)
+                    tokens.append(token)
+                    if paused_during_reserve and len(tokens) == 1:
+                        self.assertIsNotNone(token)
+                        loop.request_pause()
+                        loop.request_resume()
+                    return token, blocked
+
+                store.reserve = reserve_then_pause
+                result = loop.run()
+                self.assertEqual((harness.greet_clicks, result.sent), (1, 1), result.to_dict())
+                self.assertEqual(harness.open_clicks, 2 if paused_during_reserve else 1)
+                self.assertEqual(len(set(tokens)), 2 if paused_during_reserve else 1)
+                expected = {tokens[-1]: "sent"}
+                if paused_during_reserve:
+                    expected[tokens[0]] = "not-sent"
+                with store.transaction() as db:
+                    self.assertEqual(dict(db.execute("SELECT token, status FROM receipts")), expected)
+                target = "fixture-2" if paused_during_reserve else "fixture-1"
+                self.assertEqual([event for event in harness.events_log if event.startswith("greet:")], [f"greet:{target}"])
+
+    def test_force_current_pause_after_authorization_revokes_before_exit(self):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        store.set_target("account-a", "job-a", 1)
+        candidate = _CandidateFixture("fixture-current", ["电子测试 3年"], "电子测试与产线检验经验。")
+        harness = _MockBossHarness([candidate])
+        loop = self._quota_loop(profile, harness, store, ["job-a"])
+        loop.config.start_mode = "force_current_resume"
+        harness.active_candidate = candidate
+        harness.active_overlay = harness._build_overlay(candidate)
+        authorize = store.authorize_dispatch
+
+        def authorize_then_pause(account, token):
+            self.assertIsNone(authorize(account, token))
+            loop.request_pause()
+
+        store.authorize_dispatch = authorize_then_pause
+        result = loop.run()
+        self.assertEqual((result.state, result.stop_reason), ("paused", "manual_pause"))
+        self.assertEqual(harness.events_log, [])
+        self.assertEqual([item["status"] for item in result.candidate_outcomes], ["not-sent"])
+        snapshot = store.snapshot("account-a", "job-a")
+        self.assertEqual((snapshot["pending"], snapshot["completed"]), (None, 0))
+        with store.transaction() as db:
+            self.assertEqual(db.execute("SELECT status FROM receipts").fetchall(), [("not-sent",)])
+
+    def test_platform_greeting_limit_stops_rotation_account_wide(self):
+        profile = _write_job_md(self.tmp_dir)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        for job in ("job-a", "job-b"):
+            store.set_target("account-a", job, 2)
+        harness = _MockBossHarness([
+            _CandidateFixture(
+                "fixture-1", ["电子测试工程师 5年经验"],
+                "五年电子测试与产线检验经验，熟练操作万用表、示波器执行检验标准。",
+            ),
+        ])
+        loop = self._quota_loop(profile, harness, store, ["job-a", "job-b"])
+
+        def progress(payload):
+            if payload.get("detail") == "sent":
+                harness.anomaly_snapshot.platform_notice_texts = ["今日打招呼次数已达上限"]
+
+        loop._on_progress = progress
+        summary = loop.run()
+        self.assertEqual(summary.pause_reason, "rate_limited")
+        self.assertEqual(harness.greet_clicks, 1)
+        self.assertEqual(store.snapshot("account-a", "job-b")["remaining"], 2)
+
+    def test_daily_quota_zero_stops_before_opening_candidates(self):
+        profile = _write_job_md(self.tmp_dir)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        harness = _MockBossHarness([])
+        summary = self._quota_loop(profile, harness, store, ["job-a", "job-b"]).run()
+        self.assertEqual(summary.stop_reason, "job_quotas_finished")
+        self.assertEqual(harness.open_clicks, 0)
+        self.assertEqual(harness.greet_clicks, 0)
 
     def test_dry_run_mode_never_clicks_greet_and_png_encoder_valid(self):
         profile = _write_job_md(self.tmp_dir, min_view_s=0)
@@ -903,7 +1435,7 @@ class ElectronGreetingLoopTests(unittest.TestCase):
                 greeted=False,
                 is_offscreen=False,
                 bounds={"x": 110, "y": 102, "width": 466, "height": 181},
-                texts=["电子测试 4年"],
+                texts=["样例甲", "电子测试 4年", f"合成工厂{cand.label}"],
                 scroll_item_supported=True,
                 open_target=None,  # Force runtime resolution via resolve_card_open_target
             )

@@ -1,8 +1,10 @@
 pub mod alerts;
 pub mod dock_geometry;
 pub mod dock_manager;
+mod engine_digest;
 pub mod sidecar;
 pub mod single_instance;
+mod startup;
 pub mod tray;
 pub mod updater;
 
@@ -25,6 +27,8 @@ use crate::updater::{verify_release_artifact, UpdateManifest};
 
 pub const TAURI_EVENT_BOSS_WINDOW: &str = "event:boss_window";
 pub const TAURI_EVENT_HEALTH_ALERT: &str = "event:health_alert";
+pub const TAURI_EVENT_HUD_STATE: &str = "event:hud_state";
+pub const HUD_BAR_WINDOW_LABEL: &str = "hud_bar";
 
 /// Convert a JSON-RPC push method name (e.g. `event.boss_window`) into a valid Tauri 2 event name
 /// (`event:boss_window`). Tauri 2 rejects dots `.` and only allows `[A-Za-z0-9\-/:_]`.
@@ -37,6 +41,7 @@ pub struct AppState {
     pub sidecar: SidecarManager,
     pub legacy_conflicts: Mutex<Vec<String>>,
     pub exit_cleanup_started: AtomicBool,
+    pub hud_visible: AtomicBool,
     _single_instance: Mutex<Option<SingleInstanceGuard>>,
 }
 
@@ -307,6 +312,11 @@ fn get_host_info(app: AppHandle, state: State<'_, AppState>) -> HostInfo {
         .map(|s| !s.trim().is_empty())
         .unwrap_or(false);
 
+    let default_channel = if env!("CARGO_PKG_VERSION").contains('-') {
+        "beta"
+    } else {
+        "stable"
+    };
     let release_channel = std::env::var("BOSS_HOSTING_RELEASE_CHANNEL")
         .ok()
         .filter(|s| s.eq_ignore_ascii_case("beta") || s.eq_ignore_ascii_case("stable"))
@@ -315,7 +325,7 @@ fn get_host_info(app: AppHandle, state: State<'_, AppState>) -> HostInfo {
             option_env!("BOSS_HOSTING_RELEASE_CHANNEL")
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| s == "beta" || s == "stable")
-                .unwrap_or_else(|| "stable".to_string())
+                .unwrap_or_else(|| default_channel.to_string())
         });
 
     HostInfo {
@@ -338,6 +348,74 @@ fn verify_update_manifest(
     verify_release_artifact(&pubkey_hex, &manifest, &bytes)
         .map(|_| true)
         .map_err(|e| e.to_string())
+}
+
+/// Show or hide the primary-monitor top floating HUD bar window and broadcast `event:hud_state`.
+pub fn set_hud_bar_visible_inner<R: Runtime>(
+    app: &AppHandle<R>,
+    visible: bool,
+) -> Result<bool, String> {
+    let state = app.state::<AppState>();
+    if let Some(hud_win) = app.get_webview_window(HUD_BAR_WINDOW_LABEL) {
+        if visible {
+            let _ = hud_win.set_skip_taskbar(true);
+            let _ = hud_win.set_always_on_top(true);
+            #[cfg(windows)]
+            if let Ok(hwnd) = hud_win.hwnd() {
+                #[allow(clippy::unnecessary_cast)]
+                crate::dock_manager::position_hud_bar_window(hwnd.0 as isize);
+            }
+            let _ = hud_win.show();
+        } else {
+            let _ = hud_win.hide();
+        }
+    }
+    state.hud_visible.store(visible, Ordering::SeqCst);
+    let _ = app.emit(TAURI_EVENT_HUD_STATE, json!({ "visible": visible }));
+    Ok(visible)
+}
+
+#[tauri::command]
+fn set_hud_bar_visible(app: AppHandle, visible: bool) -> Result<bool, String> {
+    set_hud_bar_visible_inner(&app, visible)
+}
+
+#[tauri::command]
+fn get_hud_bar_visible(state: State<'_, AppState>) -> bool {
+    state.hud_visible.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
+async fn restore_from_hud(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Value, String> {
+    let _ = set_hud_bar_visible_inner(&app, false);
+    let sidecar = state.sidecar.clone();
+    let rpc_res = if sidecar.is_connected() {
+        invoke_sidecar_rpc(
+            sidecar,
+            "run.switch_display".to_string(),
+            json!({ "target": "primary" }),
+        )
+        .await
+    } else {
+        Ok(json!({ "ok": true, "display_target": "primary", "on_secondary_display": false }))
+    };
+    if rpc_res.is_err() {
+        let _ = state.dock.move_boss_to_primary_fallback();
+    }
+    relax_window_min_size_for_docking(&app);
+    if !state.dock.is_standalone_auth() {
+        if let Ok(ev) = state.dock.set_mode(DockMode::DockedDrawer) {
+            let _ = app.emit(TAURI_EVENT_BOSS_WINDOW, &ev);
+        }
+    }
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.show();
+    }
+    state.dock.signal_reconcile();
+    rpc_res
 }
 
 #[tauri::command]
@@ -417,6 +495,9 @@ pub fn run_exit_cleanup<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
 
+    // Step 0: Hide top floating HUD bar cleanly before restoring primary layout.
+    let _ = set_hud_bar_visible_inner(app, false);
+
     // Step 1: Restore pinned BOSS geometry and pull BOSS + app window safely onto primary work area.
     state.dock.prepare_exit_to_primary();
 
@@ -430,12 +511,12 @@ pub fn run_exit_cleanup<R: Runtime>(app: &AppHandle<R>) {
             .spawn(move || {
                 let _ = sidecar_clone.call_rpc_with_timeout(
                     "system.prepare_exit",
-                    json!({ "timeout_seconds": 2.0 }),
-                    Duration::from_secs(4),
+                    json!({ "timeout_seconds": 1.8 }),
+                    Duration::from_secs(9),
                 );
                 let _ = done_tx.send(());
             });
-        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        let _ = done_rx.recv_timeout(Duration::from_secs(10));
     }
 
     // Step 3: Gracefully terminate the Sidecar pipe & child process.
@@ -462,6 +543,18 @@ fn enable_per_monitor_dpi_v2() {
 fn enable_per_monitor_dpi_v2() {}
 
 pub fn run() {
+    let verify_only = std::env::args_os().skip(1).any(|arg| arg == "--verify-installed-pair");
+    if let Err(message) = startup::launch(verify_only, run_application) {
+        if verify_only {
+            eprintln!("{message}");
+        } else {
+            startup::show_recovery(message);
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run_application() {
     enable_per_monitor_dpi_v2();
 
     let single_guard = match SingleInstanceGuard::acquire() {
@@ -480,14 +573,20 @@ pub fn run() {
         sidecar: SidecarManager::new(),
         legacy_conflicts: Mutex::new(initial_conflicts.clone()),
         exit_cleanup_started: AtomicBool::new(false),
+        hud_visible: AtomicBool::new(false),
         _single_instance: Mutex::new(Some(single_guard)),
     };
 
     let app = tauri::Builder::default()
         .manage(app_state)
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { .. } = event {
-                run_exit_cleanup(window.app_handle());
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == HUD_BAR_WINDOW_LABEL {
+                    api.prevent_close();
+                    let _ = set_hud_bar_visible_inner(window.app_handle(), false);
+                } else {
+                    run_exit_cleanup(window.app_handle());
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -511,11 +610,16 @@ pub fn run() {
             check_legacy_conflicts,
             get_host_info,
             verify_update_manifest,
+            set_hud_bar_visible,
+            get_hud_bar_visible,
+            restore_from_hud,
             safe_exit,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
-            tray::setup_tray(&handle)?;
+            if let Err(error) = tray::setup_tray(&handle) {
+                eprintln!("System tray icon registration failed: {error}");
+            }
 
             let state = app.state::<AppState>();
 
@@ -556,7 +660,11 @@ pub fn run() {
         .expect("error while building Boss Hosting Desktop");
 
     app.run(|app_handle, event| match event {
-        RunEvent::ExitRequested { .. } | RunEvent::Exit => {
+        RunEvent::ExitRequested { .. } => {
+            run_exit_cleanup(app_handle);
+        }
+        RunEvent::Exit => {
+            tray::remove_tray();
             run_exit_cleanup(app_handle);
         }
         _ => {}

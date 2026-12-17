@@ -12,7 +12,6 @@ if _ENGINE_ROOT not in sys.path:
     sys.path.insert(0, _ENGINE_ROOT)
 
 import secrets_dpapi  # noqa: E402
-import state_paths  # noqa: E402
 
 
 def _crypt(data, decrypt=False):
@@ -60,27 +59,12 @@ def read_bundled_key(path):
     return token
 
 
-def _load_platform_rag_runtime():
-    """Load platform-delivered cloud RAG credentials from encrypted session when logged in."""
-    try:
-        session_path = state_paths.platform_session_path()
-        if not session_path.is_file():
-            return {}
-        data = secrets_dpapi.SecretsStore(session_path).load()
-        if not str(data.get("platform_access_token") or "").strip():
-            return {}
-        if str(data.get("platform_offline_mode") or "").strip() == "1":
-            return {}
-        raw_rt = str(data.get("platform_rag_runtime_json") or "").strip()
-        if not raw_rt:
-            return {}
-        parsed = json.loads(raw_rt)
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        return {}
+def _load_platform_rag_runtime(platform_client):
+    getter = getattr(platform_client, "get_runtime_rag_config", None)
+    return getter() if callable(getter) else {}
 
 
-def load_bundled_setting(*keys):
+def load_bundled_setting(*keys, platform_client=None):
     """Load non-empty RAG setting, prioritizing platform-delivered defaults over local DPAPI overrides."""
     alias_map = {
         "cloud_url": "rag_base_url",
@@ -93,7 +77,7 @@ def load_bundled_setting(*keys):
         "username": "rag_username",
         "rag_username": "rag_username",
     }
-    platform_rt = _load_platform_rag_runtime()
+    platform_rt = _load_platform_rag_runtime(platform_client)
     if platform_rt:
         for key in keys:
             mapped = alias_map.get(key, key)
@@ -112,10 +96,10 @@ def load_bundled_setting(*keys):
     return ""
 
 
-def load_key(cfg):
+def load_key(cfg, *, platform_client=None):
     if os.environ.get("BOSS_KB_API_KEY"):
         return os.environ["BOSS_KB_API_KEY"].strip()
-    platform_rt = _load_platform_rag_runtime()
+    platform_rt = _load_platform_rag_runtime(platform_client)
     platform_token = str(platform_rt.get("rag_api_key") or "").strip()
     if platform_token:
         return platform_token

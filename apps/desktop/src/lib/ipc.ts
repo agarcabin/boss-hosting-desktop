@@ -22,23 +22,33 @@ import type {
   ErrorReportStatusResult,
   ErrorReportSubmitPayload,
   ErrorReportSubmitResult,
+  ForceCurrentDialogReplyResult,
+  GreetingQuota,
+  GreetingRecordItem,
+  GreetingRecordsResult,
   HealthAlertEvent,
   HostInfo,
+  HudStateEvent,
   JobDetail,
   JobSummary,
   JobSwitches,
   LogEntry,
+  LogsCopyTextResult,
+  LogsExportResult,
   PerformanceSyncStatus,
-  PlatformAutoLoginResult,
+  OperationCounts,
   PlatformDailyMappingsResult,
   PlatformLoginPayload,
   PlatformLoginPrefs,
   PlatformRegisterPayload,
+  PlatformRetryQueueFlushResult,
   PlatformRuntimeAiResult,
   PlatformStatusResult,
   RecallBossResult,
+  ReplyHostingStatus,
   ReplyMappingRow,
   ReplyQueueEvent,
+  ReplyRecordsResult,
   RunPhase,
   RunStatusResult,
   SelectorCatalogResult,
@@ -64,6 +74,9 @@ const LONG_RUNNING_RPC_METHODS = new Set<string>([
   'boss.sync_yesterday_performance',
   'display.install_virtual_display',
   'display.verify_switch',
+  'run.start',
+  'run.force_start_from_current_resume',
+  'reply.force_current_dialog',
   'updater.download',
   'updater.check',
 ]);
@@ -78,6 +91,7 @@ export function isTauriRuntime(): boolean {
 
 const DEFAULT_ALERT_TITLES: Record<string, string> = {
   human_verification_required: '检测到人机验证，已自动暂停托管',
+  boss_app_error: '检测到 BOSS 客户端自身错误弹窗，已自动暂停托管',
   login_expired: 'BOSS 登录态已失效，已自动暂停托管',
   rate_limited: '触发 BOSS 频控或上限限制，已自动暂停托管',
   window_lost: 'BOSS 客户端窗口已关闭或失联，已自动暂停托管',
@@ -187,6 +201,20 @@ export function normalizeRunStatus(
         : typeof rawStats.review === 'number'
           ? rawStats.review
           : fallback.stats.takeover,
+    skipped:
+      typeof rawStats.skipped === 'number' ? rawStats.skipped : (fallback.stats.skipped ?? 0),
+    sent:
+      typeof rawStats.sent === 'number'
+        ? rawStats.sent
+        : typeof rawStats.greeted === 'number'
+          ? rawStats.greeted
+          : (fallback.stats.sent ?? fallback.stats.greeted),
+    review:
+      typeof rawStats.review === 'number'
+        ? rawStats.review
+        : typeof rawStats.takeover === 'number'
+          ? rawStats.takeover
+          : (fallback.stats.review ?? fallback.stats.takeover),
   };
 
   const activeAlertRaw = raw.active_alert as HealthAlertEvent | null | undefined;
@@ -197,6 +225,10 @@ export function normalizeRunStatus(
         ? normalizeHealthAlert(activeAlertRaw)
         : fallback.active_alert ?? null;
 
+  const recentOutcomes = Array.isArray(raw.recent_outcomes)
+    ? (raw.recent_outcomes as GreetingRecordItem[])
+    : (fallback.recent_outcomes ?? []);
+
   return {
     ...fallback,
     ...raw,
@@ -206,6 +238,7 @@ export function normalizeRunStatus(
     pause_reason:
       raw.pause_reason !== undefined ? (raw.pause_reason as string | null) : fallback.pause_reason ?? null,
     active_alert: activeAlert,
+    recent_outcomes: recentOutcomes,
     stats,
   };
 }
@@ -217,6 +250,7 @@ interface PreviewEventHandlers {
   onLog?: (payload: LogEntry) => void;
   onHealthAlert?: (payload: HealthAlertEvent) => void;
   onUpdateStatus?: (payload: UpdateCheckResult) => void;
+  onHudState?: (payload: HudStateEvent) => void;
 }
 
 const previewSubscribers = new Set<PreviewEventHandlers>();
@@ -272,7 +306,7 @@ const previewState: {
     llm: {
       provider_preset: 'deepseek',
       base_url: 'https://api.deepseek.com/v1',
-      model: 'deepseek-chat',
+      model: 'deepseek-flash',
       api_key_masked: '',
       api_key_set: false,
     },
@@ -407,11 +441,9 @@ const previewState: {
     pending_queue_size: 0,
     login_prefs: {
       remember_password: true,
-      auto_login: true,
       auto_launch_boss: true,
       saved_username: '',
       has_saved_password: false,
-      auto_login_paused: false,
     },
   },
   selectorCatalog: {
@@ -543,6 +575,9 @@ const previewState: {
         job_title: '数控车床操作工（示例）',
         effective_source: 'team_published',
         published_version: 3,
+        version_label: 'v3',
+        version_changed: false,
+        has_personal_override: false,
         override_base_version: null,
         has_newer_team_version: false,
       },
@@ -556,6 +591,9 @@ const previewState: {
         job_title: 'SMT 质检员（示例）',
         effective_source: 'local_override',
         published_version: 2,
+        version_label: 'v2',
+        version_changed: false,
+        has_personal_override: true,
         override_base_version: 1,
         has_newer_team_version: true,
         override_note: '预览模式个人调优词库',
@@ -576,9 +614,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '0.0.1',
+        app_version: '0.3.0',
         release_channel: 'stable',
-        sidecar_version: '0.0.1-preview',
+        sidecar_version: '0.3.0',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -999,11 +1037,19 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return structuredClone(target ?? previewState.jobs[0]) as T;
     }
 
+    case 'run.greeting_quota':
+      return { target: 0, completed: 0, remaining: 0, day: '', pending: null } as T;
+    case 'statistics.operations':
+      return null as T;
     case 'run.status':
       return structuredClone(previewState.runStatus) as T;
 
-    case 'run.start': {
-      const jobId = String(params.job_id ?? previewState.jobs[0].id);
+    case 'run.start':
+    case 'run.force_start_from_current_resume': {
+      const isForceCurrent =
+        method === 'run.force_start_from_current_resume' ||
+        params.start_mode === 'force_current_resume';
+      const jobId = String(params.job_id ?? previewState.runStatus.active_job_id ?? previewState.jobs[0].id);
       let resolvedTitle = jobId;
       if (jobId.startsWith('cloud:')) {
         const numericId = Number(jobId.slice('cloud:'.length));
@@ -1018,11 +1064,19 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         const job = previewState.jobs.find((j) => j.id === jobId);
         resolvedTitle = job?.title ?? jobId;
       }
+      if (isForceCurrent && previewState.activeAlert?.code !== 'human_verification_required') {
+        previewState.activeAlert = null;
+        previewState.runStatus.active_alert = null;
+        previewState.runStatus.pause_reason = null;
+      }
       previewState.runStatus.phase = 'running';
       previewState.runStatus.active_job_id = jobId;
       previewState.runStatus.active_job_title = resolvedTitle;
       previewState.runStatus.target_count = Number(params.target_count ?? 25);
-      previewState.runStatus.current_step = '预览模式：模拟托管运行中';
+      previewState.runStatus.start_mode = isForceCurrent ? 'force_current_resume' : 'normal';
+      previewState.runStatus.current_step = isForceCurrent
+        ? '预览模式：强制从当前简历开始打招呼推进中'
+        : '预览模式：模拟托管运行中';
       return structuredClone(previewState.runStatus) as T;
     }
 
@@ -1084,6 +1138,63 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       } as T;
     }
 
+    case 'reply.status':
+    case 'reply.start':
+    case 'reply.pause':
+    case 'reply.resume':
+    case 'reply.stop': {
+      const stateMap: Record<string, 'idle' | 'running' | 'paused'> = {
+        'reply.start': 'running',
+        'reply.resume': 'running',
+        'reply.pause': 'paused',
+        'reply.stop': 'idle',
+      };
+      const nextState = stateMap[method] ?? (previewState.runStatus.phase === 'running' ? 'running' : 'idle');
+      return {
+        ok: true,
+        state: previewState.runStatus.phase === 'running' && method === 'reply.status' ? 'combined' : nextState,
+        standalone_state: nextState,
+        combined_active: previewState.runStatus.phase === 'running',
+        poll_interval_sec: 4,
+        last_scan_at: new Date().toLocaleTimeString(),
+        last_activity:
+          nextState === 'running'
+            ? '[auto_reply] 高频监听 BOSS「消息」未读红点与候选人对话中'
+            : '自动回复待机中',
+        active_candidate_label: null,
+        stats: {
+          scanned_rounds: 6,
+          unread_detected: 1,
+          replied: previewState.runStatus.stats.replied,
+          fallback_replied: 0,
+          handoffs: previewState.takeovers.length,
+          skipped: 0,
+        },
+      } satisfies ReplyHostingStatus as T;
+    }
+
+    case 'reply.force_current_dialog': {
+      const previewOnly = Boolean(params.preview_only);
+      if (!previewOnly) {
+        previewState.runStatus.stats.replied += 1;
+      }
+      return {
+        ok: true,
+        preview_only: previewOnly,
+        action: previewOnly ? 'preview' : 'replied',
+        candidate_alias: '张*',
+        job_title: previewState.platformStatus.active_mapping?.boss_published_title ?? '示例岗位',
+        question_summary: '请问上班时间和薪资怎么算？',
+        reply_text: '您好，本岗位长白班 8:00-17:30，综合薪资按计件与补贴按月准时发放，方便可以详细聊聊',
+        segments: ['您好，本岗位长白班 8:00-17:30，综合薪资按计件与补贴按月准时发放，方便可以详细聊聊'],
+        needs_verification: false,
+        cleared_anomalies: [],
+        message: previewOnly
+          ? '预览模式：已生成当前对话框拟回复内容'
+          : '预览模式：已直接向当前打开的聊天对话框发送回复',
+      } satisfies ForceCurrentDialogReplyResult as T;
+    }
+
     case 'reply.mappings.get':
       return structuredClone(previewState.mappings) as T;
 
@@ -1100,6 +1211,27 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
 
     case 'logs.recent':
       return structuredClone(previewState.logs) as T;
+
+    case 'logs.copy_text': {
+      const lines = previewState.logs.map((e) => `[${e.timestamp}] [${e.stage}] ${e.message}`);
+      return {
+        ok: true,
+        text: lines.join('\n'),
+        count: lines.length,
+        sanitized: true,
+      } satisfies LogsCopyTextResult as T;
+    }
+
+    case 'logs.export':
+      return {
+        ok: true,
+        path: '%USERPROFILE%\\Desktop\\boss-hosting-log-preview.log',
+        output_path: '%USERPROFILE%\\Desktop\\boss-hosting-log-preview.log',
+        filename: 'boss-hosting-log-preview.log',
+        line_count: previewState.logs.length,
+        bytes: 256,
+        sanitized: true,
+      } satisfies LogsExportResult as T;
 
     case 'diagnostics.export':
       return {
@@ -1154,7 +1286,6 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const username = String(params.username ?? '').trim() || 'demo_recruiter';
       const password = String(params.password ?? '');
       const rememberPwd = params.remember_password !== false;
-      const autoLogin = params.auto_login !== false && rememberPwd;
       const autoLaunchBoss = params.auto_launch_boss !== false;
       const baseUrl =
         String(params.base_url ?? previewState.platformStatus.base_url)
@@ -1170,7 +1301,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ? {
             configured: false,
             provider: 'deepseek',
-            model: 'deepseek-chat',
+            model: 'deepseek-flash',
             base_url: '',
             key_masked: '',
             masked_key: '',
@@ -1179,7 +1310,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         : {
             configured: true,
             provider: 'deepseek',
-            model: 'deepseek-chat',
+            model: 'deepseek-flash',
             base_url: 'https://api.deepseek.com/v1',
             key_masked: 'ds****mock',
             masked_key: 'ds****mock',
@@ -1225,11 +1356,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         cloud_rag_ready: !isGuest,
         login_prefs: {
           remember_password: rememberPwd,
-          auto_login: autoLogin,
           auto_launch_boss: autoLaunchBoss,
           saved_username: username,
           has_saved_password: Boolean(rememberPwd && previewState.savedPasswordInMemory),
-          auto_login_paused: false,
         },
         message: isGuest
           ? '当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限'
@@ -1238,55 +1367,17 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return structuredClone(previewState.platformStatus) as T;
     }
 
-    case 'platform.auto_login': {
-      const prefs = previewState.platformStatus.login_prefs;
-      if (
-        !prefs ||
-        prefs.auto_login_paused ||
-        !prefs.auto_login ||
-        !prefs.has_saved_password ||
-        !prefs.saved_username
-      ) {
-        return {
-          ...structuredClone(previewState.platformStatus),
-          ok: false,
-          auto_logged_in: false,
-          skipped: true,
-          reason: prefs?.auto_login_paused ? 'paused_after_logout' : 'no_saved_credentials',
-        } satisfies PlatformAutoLoginResult as T;
-      }
-      const logged = previewRpc<PlatformStatusResult>('platform.login', {
-        username: prefs.saved_username,
-        use_saved_password: true,
-        remember_password: prefs.remember_password,
-        auto_login: prefs.auto_login,
-        auto_launch_boss: prefs.auto_launch_boss,
-      });
-      return {
-        ...logged,
-        auto_logged_in: true,
-        skipped: false,
-        reason: 'credentials_auto_login',
-      } satisfies PlatformAutoLoginResult as T;
-    }
-
     case 'platform.login_prefs.save': {
       const prev = previewState.platformStatus.login_prefs ?? {
         remember_password: true,
-        auto_login: true,
         auto_launch_boss: true,
         saved_username: '',
         has_saved_password: false,
-        auto_login_paused: false,
       };
       const nextRemember =
         typeof params.remember_password === 'boolean'
           ? params.remember_password
           : prev.remember_password;
-      const nextAuto =
-        typeof params.auto_login === 'boolean'
-          ? params.auto_login && nextRemember
-          : prev.auto_login && nextRemember;
       const nextBoss =
         typeof params.auto_launch_boss === 'boolean'
           ? params.auto_launch_boss
@@ -1297,7 +1388,6 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const updated: PlatformLoginPrefs = {
         ...prev,
         remember_password: nextRemember,
-        auto_login: nextAuto,
         auto_launch_boss: nextBoss,
         has_saved_password: Boolean(nextRemember && previewState.savedPasswordInMemory),
       };
@@ -1321,7 +1411,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const aiProfile = {
         configured: true,
         provider: 'deepseek',
-        model: 'deepseek-chat',
+        model: 'deepseek-flash',
         base_url: 'https://api.deepseek.com/v1',
         key_masked: 'ds****mock',
         masked_key: 'ds****mock',
@@ -1377,16 +1467,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         rag_profile: null,
         cloud_rag_ready: false,
         active_mapping: null,
-        login_prefs: prevPrefs
-          ? { ...prevPrefs, auto_login_paused: true }
-          : {
-              remember_password: true,
-              auto_login: true,
-              auto_launch_boss: true,
-              saved_username: '',
-              has_saved_password: false,
-              auto_login_paused: true,
-            },
+        login_prefs: prevPrefs ?? {
+          remember_password: true,
+          auto_launch_boss: true,
+          saved_username: '',
+          has_saved_password: false,
+        },
       };
       return structuredClone(previewState.platformStatus) as T;
     }
@@ -1407,7 +1493,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const profile = previewState.platformStatus.ai_profile ?? {
         configured: false,
         provider: 'deepseek',
-        model: 'deepseek-chat',
+        model: 'deepseek-flash',
         base_url: '',
         key_masked: '',
         masked_key: '',
@@ -1443,7 +1529,10 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         source: isPersonal ? 'personal_override' : 'team_published',
         effective_source: isPersonal ? 'personal_override' : 'team_published',
         is_personal_override: isPersonal,
+        has_personal_override: isPersonal,
         published_version: pubVer,
+        version_label: syncedMatch?.version_label ?? `v${pubVer}`,
+        version_changed: Boolean(syncedMatch?.version_changed),
         override_base_version: syncedMatch?.override_base_version ?? null,
         has_newer_team_version: Boolean(syncedMatch?.has_newer_team_version),
         display_label: isPersonal
@@ -1498,7 +1587,10 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         source: 'team_published',
         effective_source: 'team_published',
         is_personal_override: false,
+        has_personal_override: false,
         published_version: 3,
+        version_label: 'v3',
+        version_changed: false,
         override_base_version: null,
         has_newer_team_version: false,
         display_label: '云端实时词库（正式版 v3）',
@@ -1511,7 +1603,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '0.0.1',
+        current_version: '0.3.0',
         current_channel: 'stable',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -1535,18 +1627,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '0.0.1',
+        current_version: '0.3.0',
         current_channel: 'stable',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '0.0.1',
+        latest_version: '0.3.0',
         target_channel: 'stable',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v0.0.1（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v0.3.0（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -1554,12 +1646,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '0.0.1',
+        current_version: '0.3.0',
         current_channel: 'stable',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '0.0.1',
+        latest_version: '0.3.0',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -1569,7 +1661,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '0.0.1',
+        version: '0.3.0',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -1587,12 +1679,85 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '0.0.1',
+        app_version: '0.3.0',
         release_channel: 'stable',
         pending_count: 0,
         online_ready: true,
         last_report: null,
       } satisfies ErrorReportStatusResult as T;
+
+    case 'records.account':
+      return '' as T;
+    case 'run.recent_outcome_names':
+      return {} as T;
+    case 'run.greeting_records': {
+      const dec = String(params.decision || 'all');
+      const sample: GreetingRecordItem[] = [
+        {
+          id: 'preview-rec-1',
+          run_id: 'preview-run',
+          timestamp: new Date().toISOString(),
+          candidate_alias: '王**',
+          job_title: previewState.runStatus.active_job_title || '示例在招岗位',
+          decision: 'sent',
+          score: 78,
+          hits: ['装配', '检验'],
+          negative_hits: [],
+          reason_code: 'hr_job_eligible|button_flipped_to:继续沟通',
+          reason_zh: '命中电子简历正向词库且分值达标，已确认打招呼成功',
+          duration_seconds: 9.2,
+          ai_decision: '',
+        },
+        {
+          id: 'preview-rec-2',
+          run_id: 'preview-run',
+          timestamp: new Date().toISOString(),
+          candidate_alias: '李**',
+          job_title: previewState.runStatus.active_job_title || '示例在招岗位',
+          decision: 'skipped',
+          score: 40,
+          hits: [],
+          negative_hits: ['兼职'],
+          reason_code: 'list_veto',
+          reason_zh: '命中列表卡片否决词，自动跳过',
+          duration_seconds: 0.2,
+          ai_decision: '',
+        },
+      ];
+      const scope = String(params.scope || 'all');
+      const filtered = dec === 'all' ? sample : sample.filter((x) => x.decision === dec);
+      return {
+        ok: true,
+        items: filtered.slice(Number(params.offset || 0), Number(params.offset || 0) + Number(params.limit || 100)),
+        counts: { all: sample.length, sent: 1, skipped: 1, review: 0, unknown: 0 },
+        filter: dec,
+        scope: scope === 'recent' || scope === 'today' ? scope : 'all',
+        effective_scope: scope,
+        scope_label: scope === 'recent' ? '本次' : scope === 'today' ? '今日' : '累计',
+        latest_run_id: 'preview-run',
+        total_history: sample.length,
+      } satisfies GreetingRecordsResult as T;
+    }
+
+    case 'reply.records.list':
+      return {
+        ok: true,
+        sent_records: [],
+        total: 0,
+        takeovers: structuredClone(previewState.takeovers),
+        quiet_queue: [],
+        rag_channel: 'external',
+      } satisfies ReplyRecordsResult as T;
+
+    case 'platform.retry_queue.flush':
+      return {
+        ok: true,
+        flushed: 0,
+        succeeded: 0,
+        remaining: 0,
+        pending_queue_size: 0,
+        message: '当前无积压的离线待上报记录',
+      } satisfies PlatformRetryQueueFlushResult as T;
 
     case 'error_report.flush':
       return {
@@ -1733,23 +1898,98 @@ export const ipc = {
     rpcCall<JobSummary>('jobs.update_switches', { id, switches }),
 
   // --- Run control ---
+  operationCounts: () => rpcCall<OperationCounts | null>('statistics.operations'),
+  onOperationSessionChange: (callback: () => void): Promise<UnlistenFn> =>
+    isTauriRuntime() ? listen('event:operation_session', callback) : Promise.resolve(() => {}),
   runStatus: () => rpcCall<RunStatusResult>('run.status'),
-  runStart: (jobId: string, targetCount: number) =>
-    rpcCall<RunStatusResult>('run.start', { job_id: jobId, target_count: targetCount }),
+  greetingQuota: (jobId: string, title: string) =>
+    rpcCall<GreetingQuota>('run.greeting_quota', { job_id: jobId, boss_published_title: title }),
+  setGreetingQuota: (jobId: string, title: string, target: number) =>
+    rpcCall<GreetingQuota>('run.set_greeting_quota', { job_id: jobId, boss_published_title: title, target }),
+  resolveGreetingReceipt: (attempt: string, result: 'sent' | 'not-sent') =>
+    rpcCall<{ ok: boolean }>('run.resolve_greeting_receipt', { attempt, result }),
+  runStart: (
+    jobId: string,
+    targetCount: number | undefined,
+    options?: {
+      boss_published_title?: string;
+      auto_reply_enabled?: boolean;
+      start_mode?: 'normal' | 'force_current_resume';
+      clear_anomalies?: boolean;
+    },
+  ) =>
+    rpcCall<RunStatusResult>('run.start', {
+      job_id: jobId,
+      ...(targetCount === undefined ? { daily_quota: true } : { target_count: targetCount }),
+      ...(options?.boss_published_title ? { boss_published_title: options.boss_published_title } : {}),
+      ...(options?.auto_reply_enabled !== undefined
+        ? { auto_reply_enabled: options.auto_reply_enabled }
+        : {}),
+      ...(options?.start_mode ? { start_mode: options.start_mode } : {}),
+      ...(options?.clear_anomalies !== undefined ? { clear_anomalies: options.clear_anomalies } : {}),
+    }),
+  runForceStartFromCurrentResume: (options?: {
+    job_id?: string;
+    boss_published_title?: string;
+    allow_auto_align_mapping?: boolean;
+    target_count?: number;
+    auto_reply_enabled?: boolean;
+  }) =>
+    rpcCall<RunStatusResult>('run.force_start_from_current_resume', {
+      ...(options?.job_id ? { job_id: options.job_id } : {}),
+      ...(options?.boss_published_title ? { boss_published_title: options.boss_published_title } : {}),
+      ...(options?.allow_auto_align_mapping !== undefined
+        ? { allow_auto_align_mapping: options.allow_auto_align_mapping }
+        : {}),
+      ...(options?.target_count !== undefined ? { target_count: options.target_count } : { daily_quota: true }),
+      ...(options?.auto_reply_enabled !== undefined
+        ? { auto_reply_enabled: options.auto_reply_enabled }
+        : {}),
+    }),
   runPause: () => rpcCall<RunStatusResult>('run.pause'),
   runResume: () => rpcCall<RunStatusResult>('run.resume'),
   runStop: () => rpcCall<RunStatusResult>('run.stop'),
   runSwitchDisplay: (target?: 'primary' | 'secondary') =>
     rpcCall<RunStatusResult>('run.switch_display', target ? { target } : {}),
+  recordsAccount: () => rpcCall<string>('records.account', {}),
+  runRecentOutcomeNames: (ids: string[], records_account: string, run_id?: string | null) =>
+    rpcCall<Record<string, string>>('run.recent_outcome_names', { ids, records_account, run_id }),
+  runGreetingRecords: (options?: {
+    records_account?: string;
+    run_id?: string;
+    decision?: string;
+    scope?: 'recent' | 'today' | 'all';
+    limit?: number;
+    offset?: number;
+  }) => rpcCall<GreetingRecordsResult>('run.greeting_records', options ?? {}),
 
-  // --- Reply mappings & takeovers ---
+  // --- Reply hosting, force-current dialog, mappings, takeovers & records ---
+  replyStatus: () => rpcCall<ReplyHostingStatus>('reply.status'),
+  replyStart: () => rpcCall<ReplyHostingStatus>('reply.start'),
+  replyPause: () => rpcCall<ReplyHostingStatus>('reply.pause'),
+  replyResume: () => rpcCall<ReplyHostingStatus>('reply.resume'),
+  replyStop: () => rpcCall<ReplyHostingStatus>('reply.stop'),
+  replyForceCurrentDialog: (options?: { preview_only?: boolean }) =>
+    rpcCall<ForceCurrentDialogReplyResult>('reply.force_current_dialog', {
+      preview_only: options?.preview_only ?? false,
+    }),
   replyMappingsGet: () => rpcCall<ReplyMappingRow[]>('reply.mappings.get'),
   replyMappingsSave: (mappings: ReplyMappingRow[]) =>
     rpcCall<ReplyMappingRow[]>('reply.mappings.save', { mappings }),
-  replyTakeoversList: () => rpcCall<TakeoverItem[]>('reply.takeovers.list'),
+  replyTakeoversList: (recordsAccount?: string) =>
+    rpcCall<TakeoverItem[]>('reply.takeovers.list', recordsAccount === undefined ? {} : { records_account: recordsAccount }),
+  replyRecordsList: (options?: { records_account?: string; limit?: number; offset?: number; scope?: 'recent' | 'today' | 'all' }) =>
+    rpcCall<ReplyRecordsResult>('reply.records.list', options ?? {}),
 
   // --- Logs, diagnostics, auto-updater & error reports ---
   logsRecent: (limit = 80) => rpcCall<LogEntry[]>('logs.recent', { limit }),
+  logsCopyText: (limit = 500) => rpcCall<LogsCopyTextResult>('logs.copy_text', { limit }),
+  logsExport: (options?: { limit?: number; output_path?: string; prefer_desktop?: boolean }) =>
+    rpcCall<LogsExportResult>('logs.export', {
+      ...(options?.limit !== undefined ? { limit: options.limit } : {}),
+      ...(options?.output_path ? { output_path: options.output_path } : {}),
+      ...(options?.prefer_desktop !== undefined ? { prefer_desktop: options.prefer_desktop } : {}),
+    }),
   diagnosticsExport: () => rpcCall<DiagnosticsExportResult>('diagnostics.export'),
   updaterStatus: () => rpcCall<UpdaterStatusResult>('updater.status'),
   updaterCheck: (options?: { check_beta_updates?: boolean; auto_download?: boolean }) =>
@@ -1798,14 +2038,8 @@ export const ipc = {
       'platform.login',
       payload as unknown as Record<string, unknown>,
     ),
-  platformAutoLogin: (options?: { base_url?: string }) =>
-    rpcCall<PlatformAutoLoginResult>(
-      'platform.auto_login',
-      options?.base_url ? { base_url: options.base_url } : {},
-    ),
   platformSaveLoginPrefs: (prefs: {
     remember_password?: boolean;
-    auto_login?: boolean;
     auto_launch_boss?: boolean;
     clear_saved_password?: boolean;
   }) =>
@@ -1853,6 +2087,30 @@ export const ipc = {
       ...(options?.job_id !== undefined ? { job_id: options.job_id } : {}),
       ...(options?.wordbook_id !== undefined ? { wordbook_id: options.wordbook_id } : {}),
     }),
+  platformRetryQueueFlush: () =>
+    rpcCall<PlatformRetryQueueFlushResult>('platform.retry_queue.flush'),
+
+  // --- Top Floating HUD Bar Window ---
+  setHudBarVisible: async (visible: boolean): Promise<boolean> => {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('set_hud_bar_visible', { visible });
+    }
+    emitPreviewEvent('onHudState', { visible });
+    return visible;
+  },
+  getHudBarVisible: async (): Promise<boolean> => {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('get_hud_bar_visible');
+    }
+    return false;
+  },
+  restoreFromHud: async (): Promise<RunStatusResult> => {
+    if (isTauriRuntime()) {
+      return invoke<RunStatusResult>('restore_from_hud');
+    }
+    emitPreviewEvent('onHudState', { visible: false });
+    return previewRpc<RunStatusResult>('run.switch_display', { target: 'primary' });
+  },
 
   // --- Native Tauri Rust Host commands ---
   setDockMode: async (mode: DockMode): Promise<BossWindowEvent> => {
@@ -2074,7 +2332,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '0.0.1',
+      app_version: '0.3.0',
       release_channel: 'stable',
       sidecar_connected: true,
       legacy_conflicts: [],
@@ -2166,6 +2424,7 @@ export const ipc = {
     onLog?: (payload: LogEntry) => void;
     onHealthAlert?: (payload: HealthAlertEvent) => void;
     onUpdateStatus?: (payload: UpdateCheckResult) => void;
+    onHudState?: (payload: HudStateEvent) => void;
   }): Promise<() => void> => {
     if (!isTauriRuntime()) {
       previewSubscribers.add(handlers);
@@ -2204,6 +2463,11 @@ export const ipc = {
         await listen<UpdateCheckResult>('event:update_status', (e) =>
           handlers.onUpdateStatus?.(e.payload),
         ),
+      );
+    }
+    if (handlers.onHudState) {
+      unlisteners.push(
+        await listen<HudStateEvent>('event:hud_state', (e) => handlers.onHudState?.(e.payload)),
       );
     }
     return () => {

@@ -230,6 +230,10 @@ class WindowLostVddExitTests(unittest.TestCase):
         r1 = monitor.inspect_once()
         self.assertTrue(r1.anomaly_detected)
         self.assertEqual(monitor.active_alert.code, am.AnomalyCode.WINDOW_LOST)
+        self.assertEqual(adapter.detect_state()["window_unavailable_reason"], "hidden")
+        main_win.is_visible = True
+        main_win.is_iconic = True
+        self.assertEqual(adapter.detect_state()["window_unavailable_reason"], "minimized")
 
         # Step 2: BOSS becomes visible on primary -> inspect_once auto-clears window_lost!
         main_win.is_visible = True

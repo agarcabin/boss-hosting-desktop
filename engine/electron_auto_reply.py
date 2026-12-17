@@ -1,0 +1,2035 @@
+"""Native BOSS Electron auto-reply controller (standalone hosting + greeting-interleaved + force-current dialog).
+
+Deeply aligns Boss Hosting Desktop with the proven closed-loop logic of ``boss-auto-reply`` and ``boss-recruiting``:
+1. Standalone Reply Hosting Mode (``ReplyTab``): high-frequency polling of BOSS「消息」unread badges &
+   unread conversation rows -> enter conversation -> extract dialogue context -> anti-duplicate turn
+   fingerprint -> query Unified Platform public-track knowledge base (``POST /api/v1/knowledge/query``,
+   ``channel="external"``, ``include_internal=False``) -> send verified reply segments (or send safe
+   verification fallback phrase + report ``/api/v1/unanswered-questions`` + archive ``/api/v1/chats/ingest``).
+2. Combined Greeting + Auto-Reply Mode (``ElectronGreetingLoop``): interleaved at safe candidate boundaries
+   whenever unread badge > 0, every N candidates, or during rest intervals, automatically returning to
+   the「推荐」page afterward.
+3. Force Current Dialog Reply (``reply.force_current_dialog``): clears stale non-CAPTCHA anomalies,
+   does NOT switch conversations and does NOT require an unread red badge, reads the currently open
+   BOSS chat dialog directly, queries cloud knowledge base, and sends (or previews) the reply while
+   preserving the ironclad CAPTCHA freeze redline.
+"""
+from __future__ import annotations
+
+import contextlib
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import threading
+import time
+from typing import Any, Callable
+import uuid
+
+_ENGINE_ROOT = Path(__file__).resolve().parent
+_REPLY_SCRIPTS = _ENGINE_ROOT / "combined_reply" / "backend" / "scripts"
+for _p in (str(_ENGINE_ROOT), str(_REPLY_SCRIPTS)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from adapters import boss_electron as be  # noqa: E402
+import anomaly_monitor as anomaly_mod  # noqa: E402
+from chat_archive import can_archive_chat_dialog, chat_archive_keys, chat_candidate_uid  # noqa: E402
+from candidate_names import full_name
+from operation_counts import OperationCounts, OperationSession
+import config_provider as cfg_mod  # noqa: E402
+import focus_guard  # noqa: E402
+import llm_client  # noqa: E402
+import state_paths  # noqa: E402
+import updater  # noqa: E402
+
+CN_TZ = timezone(timedelta(hours=8))
+
+
+def sent_reply_chat_linkage(dialog: dict[str, Any], archive_scope: str) -> dict[str, Any]:
+    """Derive stable chat linkage fields for a locally persisted sent reply."""
+    source_candidate_name = dialog.get("source_candidate_name")
+    if not isinstance(source_candidate_name, str) or not source_candidate_name.strip():
+        source_candidate_name = dialog.get("candidate_name")
+    source_name_masked = dialog.get("source_name_masked")
+    if not isinstance(source_name_masked, bool):
+        source_name_masked = None
+    account_key = ""
+    conversation_key = ""
+    candidate_uid = ""
+    native_account_id = str(dialog.get("native_account_id") or "").strip()
+    native_conversation_id = str(dialog.get("native_conversation_id") or "").strip()
+    if archive_scope and native_account_id and native_conversation_id:
+        account_key, conversation_key = chat_archive_keys(
+            archive_scope, native_account_id, native_conversation_id,
+        )
+        native_candidate_id = str(dialog.get("native_candidate_id") or "").strip()
+        if native_candidate_id:
+            candidate_uid = chat_candidate_uid(account_key, native_candidate_id)
+    return {
+        "candidate_name": str(source_candidate_name or "").strip()[:128] or None,
+        "source_name_masked": source_name_masked,
+        "account_key": account_key or None,
+        "conversation_key": conversation_key or None,
+        "candidate_uid": candidate_uid or None,
+    }
+
+
+_CHAT_DIAGNOSTIC_REASONS = frozenset({
+    "ok", "chat_document_missing", "chat_page_not_open", "no_open_chat_dialog", "dialog_unavailable",
+    "conversation_identity_ambiguous", "conversation_identity_incomplete", "conversation_selection_mismatch",
+    "conversation_row_not_clickable", "conversation_not_opened", "conversation_switch_timeout",
+    "foreground_input_deferred",
+    "conversation_mismatch", "conversation_candidate_mismatch", "conversation_job_mismatch",
+    "conversation_account_mismatch",
+    "conversation_id_mismatch", "missing_candidate_identity", "missing_job_identity",
+    "missing_conversation_id", "anomaly:human_verification_required", "anomaly:login_expired",
+    "boss_app_error", "anomaly:boss_app_error", "boss_error_dialog_blocks_chat_pane",
+    "conversation_selection_mismatch",
+})
+
+
+def _chat_diagnostic_reason(reason: Any) -> str:
+    return reason if isinstance(reason, str) and reason in _CHAT_DIAGNOSTIC_REASONS else "other"
+
+
+def _chat_title_state(title: str) -> str:
+    if not title:
+        return "missing"
+    if title in be._PLACEHOLDER_CHAT_JOB_TITLES:
+        return "placeholder"
+    return "truncated" if title.endswith(("...", "…")) else "present"
+
+
+# Stale non-CAPTCHA anomaly codes safe to auto-clear on explicit operator force-start
+STALE_CLEARABLE_ANOMALY_CODES: frozenset[str] = frozenset(
+    {
+        anomaly_mod.AnomalyCode.WINDOW_LOST.value,
+        anomaly_mod.AnomalyCode.CAPTURE_BLACK_FRAME.value,
+        anomaly_mod.AnomalyCode.SELECTOR_MISMATCH.value,
+    }
+)
+
+
+def mask_candidate_alias(raw_name: str) -> str:
+    """Return a PII-safe masked candidate alias (e.g. ``张*``, ``李先生``) for UI logs and records."""
+    s = llm_client.redact_pii(str(raw_name or "").strip())
+    if not s:
+        return "候选人"
+    if re.fullmatch(r"[\u4e00-\u9fa5]\*+", s):
+        return s
+    if re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", s):
+        return f"{s[0]}{'*' * (len(s) - 1)}"
+    return "候选人"
+
+
+def extract_latest_candidate_question(messages: list[dict[str, Any]], *, allow_fallback: bool = False) -> str:
+    """Extract the trailing candidate burst question text from ordered dialog messages."""
+    dialogue = [m for m in (messages or []) if m.get("role") in ("candidate", "recruiter") and str(m.get("text") or "").strip()]
+    if not dialogue:
+        return "请结合岗位信息礼貌跟进候选人" if allow_fallback else ""
+    if dialogue[-1]["role"] == "candidate":
+        idx = len(dialogue) - 1
+        while idx > 0 and dialogue[idx - 1]["role"] == "candidate":
+            idx -= 1
+        return "\n".join(str(m["text"]).strip() for m in dialogue[idx:] if str(m.get("text") or "").strip())[:1500]
+    if not allow_fallback:
+        return ""
+    for idx in range(len(dialogue) - 1, -1, -1):
+        if dialogue[idx]["role"] == "candidate":
+            start = idx
+            while start > 0 and dialogue[start - 1]["role"] == "candidate":
+                start -= 1
+            return "\n".join(
+                str(m["text"]).strip() for m in dialogue[start : idx + 1] if str(m.get("text") or "").strip()
+            )[:1500]
+    return "请结合岗位信息礼貌跟进这位候选人"
+
+
+def compute_turn_fingerprint(conversation_id: str, messages: list[dict[str, Any]]) -> str:
+    """Deterministic fingerprint for a candidate's latest message turn to prevent duplicate replies."""
+    dialogue = [m for m in (messages or []) if m.get("role") in ("candidate", "recruiter")]
+    tail = [{"role": m.get("role", ""), "text": " ".join(str(m.get("text") or "").split())} for m in dialogue[-4:]]
+    raw = f"{conversation_id}\x1f{len(dialogue)}\x1f" + "\x1e".join(f"{t['role']}:{t['text']}" for t in tail)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def clear_stale_anomalies_safely(
+    anomaly_monitor: anomaly_mod.AnomalyMonitor,
+    *,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Read-only precheck live BOSS state first, then clear stale non-CAPTCHA latches if safe."""
+    latched_before = anomaly_monitor.active_alert_dict()
+    prev_code = str(latched_before.get("code") or "").strip() if isinstance(latched_before, dict) else ""
+
+    # Step 1: Read-only live inspection FIRST so live CAPTCHA / login-expiry / missing window
+    # blocks immediately without prematurely emitting any cleared events or killing paused runs.
+    insp = anomaly_monitor.inspect_once(
+        check_screenshot=False,
+        check_selectors=False,
+        run_id=run_id,
+        preflight=True,
+    )
+    if insp.anomaly_detected and insp.alert is not None:
+        live_alert = insp.alert.to_dict()
+        live_code = str(live_alert.get("code") or "")
+        if (
+            live_code not in STALE_CLEARABLE_ANOMALY_CODES
+            or live_code == anomaly_mod.AnomalyCode.WINDOW_LOST.value
+        ):
+            return {
+                "ok": False,
+                "cleared_codes": [],
+                "cleared_code": None,
+                "active_alert": live_alert,
+            }
+
+    # Step 2: Live state is clear of critical anomalies; record any auto-cleared code or clear stale latches
+    cleared_codes: list[str] = []
+    latched = anomaly_monitor.active_alert_dict()
+    if prev_code and latched is None:
+        cleared_codes.append(prev_code)
+    if latched is not None:
+        code = str(latched.get("code") or "").strip()
+        if code in STALE_CLEARABLE_ANOMALY_CODES:
+            anomaly_monitor.acknowledge(code=code)
+            if code not in cleared_codes:
+                cleared_codes.append(code)
+        else:
+            res = anomaly_monitor.clear_if_resolved(
+                run_id=run_id,
+                check_screenshot=False,
+                check_selectors=False,
+            )
+            c_code = str(res.get("cleared_code") or "").strip()
+            if res.get("cleared") and c_code and c_code not in cleared_codes:
+                cleared_codes.append(c_code)
+
+    active_after = anomaly_monitor.active_alert_dict()
+    blocked = active_after is not None
+    return {
+        "ok": not blocked,
+        "cleared_codes": cleared_codes if not blocked else [],
+        "cleared_code": (cleared_codes[0] if (cleared_codes and not blocked) else None),
+        "active_alert": active_after,
+    }
+
+
+class ElectronAutoReplyController:
+    """Unified auto-reply runtime for standalone ReplyTab hosting, combined greeting loop, and force-current dialog."""
+
+    def __init__(
+        self,
+        *,
+        boss_adapter: be.BossElectronAdapter,
+        anomaly_monitor: anomaly_mod.AnomalyMonitor,
+        platform_client: Any,
+        config_provider: cfg_mod.ConfigProvider,
+        reply_db_path: Path | None = None,
+        reply_prefs_root: Path | None = None,
+        ui_lock: threading.RLock | None = None,
+        on_log: Callable[[str, str], None] | None = None,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        on_health_alert: Callable[[dict[str, Any]], None] | None = None,
+        poll_interval_s: float = 4.0,
+        cloud_factory: Callable[[dict[str, Any], Any], Any] | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        monotonic_fn: Callable[[], float] = time.monotonic,
+        clock_fn: Callable[[], datetime] | None = None,
+        operation_counts: OperationCounts | None = None,
+    ) -> None:
+        self.app_version = updater.load_installed_version_info()["version"]
+        self.boss = boss_adapter
+        self.anomaly_monitor = anomaly_monitor
+        self.boss_job_title_is_ambiguous: Callable[[str], bool] = lambda _title: False
+        self.boss_job_recruiting_status: Callable[[str], bool | None] = lambda _title: None
+        self.platform_client = platform_client
+        self.operation_counts = operation_counts
+        self._latest_run_id: str | None = None
+        self.provider = config_provider
+        self.reply_db_path = Path(reply_db_path) if reply_db_path is not None else state_paths.reply_db_path()
+        self.reply_prefs_root = Path(reply_prefs_root) if reply_prefs_root is not None else None
+        self.ui_lock = ui_lock or threading.RLock()
+        self._on_log = on_log
+        self._on_event = on_event
+        self._on_health_alert = on_health_alert
+        self.poll_interval_s = max(0.2, float(poll_interval_s))
+        self._cloud_factory = cloud_factory
+        self._sleep = sleep_fn
+        self._monotonic = monotonic_fn
+        self._clock = clock_fn or (lambda: datetime.now(timezone.utc))
+
+        self._state_lock = threading.RLock()
+        self._standalone_state: str = "idle"  # "idle" | "running" | "paused"
+        self._run_cancel_event: threading.Event | None = None
+        self._pause_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        self._replied_fingerprints: set[str] = set()
+        self._unconfirmed_turns: dict[str, dict[str, Any]] = {}
+        self._pending_retry_conversations: dict[str, dict[str, Any]] = {}
+        self._pending_retry_ttl_s: float = 600.0
+        self._pending_retry_max_attempts: int = 3
+        self._stats: dict[str, int] = {
+            "scanned_rounds": 0,
+            "unread_detected": 0,
+            "replied": 0,
+            "fallback_replied": 0,
+            "handoffs": 0,
+            "skipped": 0,
+        }
+        self._last_scan_at: str = ""
+        self._last_activity: str = "自动回复待机中"
+        self._active_candidate_label: str | None = None
+        self._load_persisted_fingerprints()
+
+    # ------------------------------------------------------------------ Persistence & Logging
+
+    def _open_preferences(self):
+        import preferences
+
+        return preferences.Preferences(root=self.reply_prefs_root)
+
+    def _open_store(self):
+        import engine as reply_engine
+
+        return reply_engine.Store(self.reply_db_path)
+
+    def _load_persisted_fingerprints(self) -> None:
+        try:
+            prefs = self._open_preferences()
+            rows = prefs.data.get("sent_replies") or []
+            if isinstance(rows, list):
+                for r in rows[-300:]:
+                    if isinstance(r, dict) and r.get("turn_fingerprint"):
+                        self._replied_fingerprints.add(str(r["turn_fingerprint"]))
+        except Exception:
+            pass
+
+    def _log(self, level: str, message: str, *, update_activity: bool = True) -> None:
+        clean = llm_client.redact_pii(str(message or ""))
+        if update_activity:
+            with self._state_lock:
+                self._last_activity = clean[:180]
+        if self._on_log is not None:
+            try:
+                self._on_log(level, clean)
+            except Exception:
+                pass
+
+    def _log_job_diagnostic(self, trace_id: str, stage: str, *, ok: bool, **fields: Any) -> None:
+        if trace_id:
+            # Callers pass only fixed labels, counts and flags. Never serialize UI text or IDs.
+            record = {"app_version": self.app_version, "trace_id": trace_id, "stage": stage, "ok": ok, **fields}
+            self._log("info", "reply_job_diagnostic " + json.dumps(record, separators=(",", ":")),
+                      update_activity=False)
+
+    def _emit_queue_event(self, *, pending_count: int = 0, candidate_label: str | None = None) -> None:
+        with self._state_lock:
+            self._active_candidate_label = candidate_label
+            st = self._standalone_state
+            stats_copy = dict(self._stats)
+            last_act = self._last_activity
+        if self._on_event is not None:
+            try:
+                self._on_event(
+                    "event.reply_queue",
+                    {
+                        "pending_count": max(0, int(pending_count)),
+                        "silence_remaining_sec": 0,
+                        "silence_total_sec": 4,
+                        "active_candidate_label": candidate_label,
+                        "state": st,
+                        "stats": stats_copy,
+                        "last_activity": last_act,
+                    },
+                )
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ Safety Gate
+
+    def _safety_check(self, *, preflight: bool = False) -> dict[str, Any] | None:
+        """Return blocking alert dict if an anomaly (e.g. CAPTCHA) is active; None when safe to proceed."""
+        insp = self.anomaly_monitor.inspect_once(check_screenshot=False, check_selectors=False, preflight=preflight)
+        if insp.anomaly_detected and insp.alert is not None:
+            alert_dict = insp.alert.to_dict()
+            if self._on_health_alert is not None and not (preflight or insp.emitted or insp.deduplicated):
+                with contextlib.suppress(Exception):
+                    self._on_health_alert(alert_dict)
+            return alert_dict
+        latched = self.anomaly_monitor.active_alert_dict()
+        if latched is not None and latched.get("requires_manual_resume"):
+            return latched
+        if focus_guard.ENABLED:
+            deadline = self._monotonic() + 5.0
+            while bool(focus_guard.composition_visible()) and self._monotonic() < deadline:
+                self._sleep(0.1)
+        return None
+
+    # ------------------------------------------------------------------ Mapping & Cloud RAG
+
+    def _known_boss_job_titles(self) -> tuple[str, ...]:
+        """Collect locally known BOSS published titles for row title/preview disambiguation."""
+        titles: set[str] = set()
+        if self.platform_client is not None:
+            with contextlib.suppress(Exception):
+                for mapping in self.platform_client.daily_mappings_list() or []:
+                    if isinstance(mapping, dict):
+                        title = str(mapping.get("boss_published_title") or mapping.get("job_title") or "").strip()
+                        if title:
+                            titles.add(title)
+            with contextlib.suppress(Exception):
+                active = dict(self.platform_client.active_mapping or {})
+                title = str(active.get("boss_published_title") or active.get("job_title") or "").strip()
+                if title:
+                    titles.add(title)
+        with contextlib.suppress(Exception):
+            prefs = self._open_preferences()
+            for _acc, entry in (prefs.data.get("accounts") or {}).items():
+                if not isinstance(entry, dict):
+                    continue
+                for rec in entry.get("records") or []:
+                    if isinstance(rec, dict):
+                        title = str(rec.get("boss_title") or "").strip()
+                        if title:
+                            titles.add(title)
+        return tuple(sorted(titles, key=len, reverse=True))
+
+    def _resolve_job_mapping(
+        self,
+        dialog_job_title: str,
+        *,
+        allow_active_fallback: bool = False,
+        trace_id: str = "",
+        stage: str = "job_mapping",
+    ) -> dict[str, Any]:
+        """Map BOSS conversation job title -> Unified Platform ``(company_id, job_id, reply_enabled)``."""
+        clean_title = " ".join(str(dialog_job_title or "").split()).strip()
+        daily_list: list[dict[str, Any]] = []
+        active_map: dict[str, Any] = {}
+        daily_read = active_read = "no_client"
+        if self.platform_client is not None:
+            daily_read = active_read = "read_failed"
+            try:
+                daily_list = list(self.platform_client.daily_mappings_list() or [])
+                daily_read = "ok"
+            except Exception:
+                pass
+            try:
+                active_map = dict(self.platform_client.active_mapping or {})
+                active_read = "ok"
+            except Exception:
+                pass
+
+        # Check local Preferences overrides as well
+        local_disabled: set[str] = set()
+        local_lookup: list[dict[str, Any]] = []
+        local_read = "read_failed"
+        try:
+            prefs = self._open_preferences()
+            for _acc, entry in (prefs.data.get("accounts") or {}).items():
+                if not isinstance(entry, dict):
+                    continue
+                for rec in entry.get("records") or []:
+                    if not isinstance(rec, dict):
+                        continue
+                    bt = str(rec.get("boss_title") or "").strip()
+                    if bt:
+                        local_lookup.append(rec)
+                        if rec.get("enabled") is False:
+                            local_disabled.add(bt)
+            local_read = "ok"
+        except Exception:
+            pass
+
+        candidates = list(daily_list)
+        active_included = bool(active_map) and all(
+            m.get("job_id") != active_map.get("job_id") for m in candidates if isinstance(m, dict)
+        )
+        if active_included:
+            candidates.insert(0, active_map)
+
+        compatible_count = exact_count = match_count = None
+        local_exact_count = 0
+
+        def finish(result: dict[str, Any], *, source: str = "none", reason: str = "matched") -> dict[str, Any]:
+            if trace_id:
+                # Summarize cache candidates by shape, including matching titles with a missing job ID.
+                matching_without_job_id = sum(
+                    1 for m in candidates if isinstance(m, dict) and m.get("job_id") is None
+                    and be._chat_job_titles_compatible(
+                        str(m.get("boss_published_title") or m.get("job_title") or ""), clean_title
+                    )
+                )
+                self._log_job_diagnostic(
+                    trace_id, stage, ok=bool(result.get("mapped")),
+                    reason=reason, title_state=_chat_title_state(clean_title), source=source,
+                    has_job_id=result.get("job_id") is not None, has_company_id=result.get("company_id") is not None,
+                    reply_enabled=bool(result.get("reply_enabled")), allow_active_fallback=allow_active_fallback,
+                    compatible_count=compatible_count, exact_count=exact_count, match_count=match_count,
+                    candidates={
+                        "daily": {"read": daily_read, "count": len(daily_list)},
+                        "active": {"read": active_read, "present": bool(active_map), "included": active_included,
+                                   "has_job_id": active_map.get("job_id") is not None,
+                                   "has_title": bool(active_map.get("boss_published_title") or active_map.get("job_title"))},
+                        "local": {"read": local_read, "count": len(local_lookup),
+                                  "examined_exact_count": local_exact_count},
+                        "matching_without_job_id": matching_without_job_id,
+                    },
+                )
+            return result
+
+        if clean_title and self.boss_job_title_is_ambiguous(clean_title):
+            return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"},
+                          reason="ambiguous_published_title")
+        best_map: dict[str, Any] | None = None
+        source = "none"
+        compatible_count = exact_count = match_count = 0
+        if clean_title:
+            matches = [
+                m for m in candidates if isinstance(m, dict) and m.get("job_id") is not None
+                and be._chat_job_titles_compatible(
+                    str(m.get("boss_published_title") or m.get("job_title") or ""), clean_title
+                )
+            ]
+            exact = [m for m in matches if str(m.get("boss_published_title") or m.get("job_title") or "").strip() == clean_title]
+            compatible_count, exact_count = len(matches), len(exact)
+            matches = exact
+            match_count = len(matches)
+            if len(matches) > 1:
+                return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"},
+                              reason="ambiguous_mapping")
+            if matches:
+                best_map = matches[0]
+                source = "active_title_match" if best_map is active_map else "daily"
+
+        if best_map is None and allow_active_fallback:
+            if active_map and active_map.get("job_id") is not None:
+                best_map = active_map
+            elif candidates:
+                best_map = next((m for m in candidates if isinstance(m, dict) and m.get("job_id") is not None), None)
+            source = "active_fallback" if best_map is active_map else "daily_fallback"
+
+        if best_map is not None:
+            m_title = str(best_map.get("boss_published_title") or best_map.get("job_title") or clean_title or "当前绑定岗位")
+            reply_enabled = bool(best_map.get("reply_enabled", True))
+            if m_title in local_disabled and not allow_active_fallback:
+                reply_enabled = False
+            return finish({
+                "mapped": True,
+                "reply_enabled": True if allow_active_fallback else reply_enabled,
+                "company_id": best_map.get("company_id"),
+                "job_id": best_map.get("job_id"),
+                "job_title": clean_title or m_title,
+                "mapped_boss_title": m_title,
+            }, source=source, reason="matched" if reply_enabled or allow_active_fallback else "reply_disabled")
+
+        # Check local preferences fallback (strictly requires non-empty clean_title match)
+        if clean_title and local_lookup:
+            records = [rec for rec in local_lookup if str(rec.get("boss_title") or "").strip() == clean_title]
+            local_exact_count = len(records)
+            targets = {(str(rec.get("greeting_position") or ""), str(rec.get("cloud_company") or ""))
+                       for rec in records}
+            if len(targets) > 1:
+                return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"},
+                              reason="ambiguous_mapping")
+            if targets:
+                position, company = targets.pop()
+                prefix, _, job_id = position.partition(":")
+                if prefix == "cloud" and job_id.isdigit():
+                    enabled = allow_active_fallback or clean_title not in local_disabled
+                    return finish({
+                        "mapped": True,
+                        "reply_enabled": enabled,
+                        "company_id": int(company) if company.isdigit() else None,
+                        "job_id": int(job_id),
+                        "job_title": clean_title,
+                        "mapped_boss_title": clean_title,
+                    }, source="local", reason="matched" if enabled else "reply_disabled")
+
+        if allow_active_fallback:
+            return finish({
+                "mapped": bool(self.platform_client and self.platform_client.can_use_cloud_rag()),
+                "reply_enabled": True,
+                "company_id": active_map.get("company_id") if active_map else None,
+                "job_id": active_map.get("job_id") if active_map else None,
+                "job_title": clean_title or "当前对话岗位",
+                "mapped_boss_title": clean_title or "当前对话岗位",
+            }, source="cloud_context_fallback", reason="no_scoped_match")
+
+        reason = "missing_job_title" if not clean_title else "job_not_mapped"
+        return finish({
+            "mapped": False,
+            "reply_enabled": False,
+            "unmapped_reason": reason,
+            "company_id": None,
+            "job_id": None,
+            "job_title": clean_title,
+            "mapped_boss_title": "",
+        }, reason=reason)
+
+    def _build_cloud_engine(self) -> tuple[Any, Callable[[], None]]:
+        """Instantiate ``combined_reply`` ``Cloud`` wired to ``PlatformClient`` (or local DPAPI RAG fallback)."""
+        import cloud as cloud_mod
+
+        raw_cfg = self.provider.get_settings()
+        if hasattr(self.provider, "get_runtime_secrets"):
+            sec_plain = self.provider.get_runtime_secrets()
+        elif hasattr(self.provider, "get_decrypted_secrets"):
+            sec_plain = self.provider.get_decrypted_secrets()
+        else:
+            sec_plain = {}
+        rag_url = str((sec_plain or {}).get("rag_base_url") or "").strip()
+        rag_user = str((sec_plain or {}).get("rag_username") or "").strip()
+        rag_key = str((sec_plain or {}).get("rag_api_key") or "").strip()
+
+        old_env_key = os.environ.get("BOSS_KB_API_KEY")
+        if rag_key:
+            os.environ["BOSS_KB_API_KEY"] = rag_key
+
+        def _cleanup() -> None:
+            if rag_key:
+                if old_env_key is None:
+                    os.environ.pop("BOSS_KB_API_KEY", None)
+                else:
+                    os.environ["BOSS_KB_API_KEY"] = old_env_key
+
+        cfg = {
+            "cloud_url": rag_url,
+            "cloud_username": rag_user,
+            "reply_identity": str(((raw_cfg.get("settings") or {}).get("reply_identity")) or "hr-sim"),
+        }
+        if self._cloud_factory is not None:
+            return self._cloud_factory(cfg, self.platform_client), _cleanup
+        return cloud_mod.Cloud(cfg, platform_client=self.platform_client), _cleanup
+
+    def _persist_sent_reply(
+        self,
+        *,
+        candidate_alias: str,
+        job_title: str,
+        question_summary: str,
+        reply_text: str,
+        needs_verification: bool,
+        turn_fingerprint: str,
+        candidate_name: str | None = None,
+        source_name_masked: bool | None = None,
+        account_key: str | None = None,
+        conversation_key: str | None = None,
+        candidate_uid: str | None = None,
+        run_id: str | None = None,
+        name_source: dict[str, Any] | None = None,
+        name_owner: str = "",
+    ) -> None:
+        now_dt = self._clock().astimezone()
+        now_cn = now_dt.astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
+        sent_at_iso = now_dt.replace(microsecond=0).isoformat()
+        record_id = f"reply-{uuid.uuid4().hex[:12]}"
+        if name_source is not None:
+            self._observe_chat_name(name_owner, name_source, record=record_id)
+        record_owner = self._business_record_owner(name_owner, name_source)
+        display_name = None if name_source is not None else full_name(candidate_name) or None
+        track_label = "公开轨 · 保底待核实" if needs_verification else "公开轨 (external)"
+        try:
+            prefs = self._open_preferences()
+            sent_list = prefs.data.setdefault("sent_replies", [])
+            if not isinstance(sent_list, list):
+                sent_list = []
+                prefs.data["sent_replies"] = sent_list
+            sent_list.append(
+                {
+                    "id": record_id,
+                    "record_owner": record_owner,
+                    "run_id": run_id,
+                    "timestamp": now_cn,
+                    "sent_at": sent_at_iso,
+                    "candidate_alias": llm_client.redact_pii(candidate_alias),
+                    "candidate_name": display_name,
+                    "candidate_name_local": name_source is not None,
+                    "source_name_masked": source_name_masked if isinstance(source_name_masked, bool) else None,
+                    "account_key": account_key or None,
+                    "conversation_key": conversation_key or None,
+                    "candidate_uid": candidate_uid or None,
+                    "job_title": str(job_title or ""),
+                    "question_summary": llm_client.redact_pii(question_summary)[:160],
+                    "reply_text": llm_client.redact_pii(reply_text)[:260],
+                    "knowledge_track": track_label,
+                    "needs_verification": bool(needs_verification),
+                    "turn_fingerprint": turn_fingerprint,
+                }
+            )
+            if len(sent_list) > 500:
+                del sent_list[:-500]
+            prefs.flush()
+        except Exception:
+            pass
+
+    def _persist_handoff(
+        self,
+        *,
+        conversation_id: str,
+        candidate_alias: str,
+        job_title: str,
+        question_summary: str,
+        reason: str,
+        name_source: dict[str, Any] | None = None,
+        name_owner: str = "",
+    ) -> None:
+        now_ts = time.time()
+        key = llm_client.redact_pii(candidate_alias or conversation_id)
+        if name_source is not None:
+            chat_key = self._observe_chat_name(name_owner, name_source)
+            key = f"chat:{chat_key}" if chat_key else f"handoff-{uuid.uuid4().hex}"
+            if not chat_key:
+                self._observe_chat_name(name_owner, name_source, record=key)
+        record_owner = self._business_record_owner(name_owner, name_source)
+        try:
+            store = self._open_store()
+            with store.db() as db:
+                db.execute(
+                    """INSERT INTO handoffs(conversation, question, reason, source, request, created, updated)
+                       VALUES (?, ?, ?, ?, '', ?, ?)
+                       ON CONFLICT(conversation) DO UPDATE SET
+                           question = excluded.question,
+                           reason = excluded.reason,
+                           source = excluded.source,
+                           updated = excluded.updated""",
+                    (
+                        key,
+                        llm_client.redact_pii(question_summary)[:240],
+                        llm_client.redact_pii(reason)[:240],
+                        str(job_title or "待确认岗位"),
+                        now_ts,
+                        now_ts,
+                    ),
+                )
+                db.execute("INSERT OR REPLACE INTO handoff_owners VALUES (?, ?)", (key, record_owner))
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ Core Dialog Execution
+
+    def _chat_archive_scope(self) -> str:
+        get_scope = getattr(self.platform_client, "chat_archive_scope", None)
+        return get_scope() if get_scope else ""
+
+    def _candidate_name_scope(self) -> str:
+        get_scope = getattr(self.platform_client, "candidate_name_scope", None)
+        return get_scope() if get_scope else ""
+
+    def _platform_reply_session(self) -> tuple[str, int]:
+        get_stamp = getattr(self.platform_client, "reply_session_stamp", None)
+        return get_stamp() if get_stamp else (self._candidate_name_scope(), 0)
+
+    def _read_name_account(self) -> str:
+        with contextlib.suppress(Exception):
+            return str(self.boss.read_bound_native_account_id() or "")
+        return ""
+
+    def _business_record_owner(self, owner, dialog) -> str:
+        account = str((dialog or {}).get("native_account_id") or "")
+        if not (owner and account and dialog.get("ok", True)
+                and not (dialog.get("identity_ambiguous") or dialog.get("native_identity_conflict"))
+                and account == self._read_name_account() and owner == self._candidate_name_scope()):
+            return ""
+        return chat_archive_keys(owner, account, "")[0]
+
+    def _dialog_display_name(self, owner, dialog):
+        account_key = self._business_record_owner(owner, dialog)
+        if not account_key:
+            return ""
+        linkage = sent_reply_chat_linkage(dialog, owner)
+        if linkage["source_name_masked"] is not True and (name := full_name(linkage["candidate_name"])):
+            return name
+        store = getattr(self.platform_client, "candidate_names", None)
+        if store and linkage["conversation_key"]:
+            name = store.lookup(owner, f"chat:{linkage['conversation_key']}", account_key=account_key,
+                                source_name=linkage["candidate_name"] or "", account=dialog["native_account_id"],
+                                geek_id=dialog.get("native_geek_id", ""))
+            return name if name and self._business_record_owner(owner, dialog) == account_key else ""
+        return ""
+
+    def _observe_chat_name(self, owner, dialog, *, record=""):
+        store = getattr(self.platform_client, "candidate_names", None)
+        if not store or not self._business_record_owner(owner, dialog):
+            return ""
+        account = str(dialog.get("native_account_id") or "")
+        geek_id = str(dialog.get("native_geek_id") or "")
+        linkage = sent_reply_chat_linkage(dialog, owner)
+        name = full_name(linkage["candidate_name"]) if linkage["source_name_masked"] is not True else ""
+        conversation_key = linkage["conversation_key"]
+        for key in (record, f"chat:{conversation_key}" if conversation_key else ""):
+            if not key:
+                continue
+            store.observe(owner, key, name, account=account, geek_id=geek_id)
+        return conversation_key or ""
+
+    def _capture_chat_archive(self, scope, dialog, *, cancel_check_fn=None, automatic_ids=()) -> None:
+        if not scope or not can_archive_chat_dialog(dialog):
+            return
+        try:
+            if (cancel_check_fn is not None and cancel_check_fn()) or self._safety_check() is not None:
+                return
+            self.platform_client.capture_chat_archive(scope, dialog, automatic_ids=automatic_ids)
+        except Exception:
+            self._log("warning", "chat_archive_capture_failed")
+
+    def _prune_pending_retry_conversations(self) -> None:
+        now_m = self._monotonic()
+        with self._state_lock:
+            expired = [
+                cid
+                for cid, meta in self._pending_retry_conversations.items()
+                if (now_m - float(meta.get("updated_at") or 0.0)) > self._pending_retry_ttl_s
+            ]
+            for cid in expired:
+                self._pending_retry_conversations.pop(cid, None)
+
+    def _record_pending_retry_conversation(
+        self,
+        conversation_id: str,
+        *,
+        candidate_name: str,
+        job_title: str,
+        question_summary: str,
+        reason: str,
+        name_source: dict[str, Any] | None = None,
+        name_owner: str = "",
+    ) -> None:
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return
+        alias = mask_candidate_alias(candidate_name)
+        escalate_handoff = False
+        with self._state_lock:
+            prev = self._pending_retry_conversations.get(cid)
+            attempts = int((prev or {}).get("attempts") or 0) + 1
+            if attempts >= self._pending_retry_max_attempts:
+                self._pending_retry_conversations.pop(cid, None)
+                self._stats["handoffs"] += 1
+                escalate_handoff = True
+            else:
+                self._pending_retry_conversations[cid] = {
+                    "conversation_id": cid,
+                    "candidate_name": candidate_name,
+                    "job_title": job_title,
+                    "attempts": attempts,
+                    "last_reason": reason,
+                    "updated_at": self._monotonic(),
+                }
+        if escalate_handoff:
+            self._persist_handoff(
+                conversation_id=cid,
+                candidate_alias=alias,
+                job_title=job_title,
+                question_summary=question_summary,
+                reason=f"已读会话自动重试达到上限（{reason}），转人工跟进",
+                name_source=name_source,
+                name_owner=name_owner,
+            )
+            self._log("warning", f"会话 {alias}（{job_title}）重试已达上限，已转人工跟进")
+
+    def _clear_pending_retry_conversation(self, conversation_id: str) -> None:
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return
+        with self._state_lock:
+            self._pending_retry_conversations.pop(cid, None)
+
+    def _execute_dialog_reply(
+        self,
+        dialog: dict[str, Any],
+        mapping_info: dict[str, Any],
+        *,
+        force: bool = False,
+        preview_only: bool = False,
+        allow_active_mapping_fallback: bool = False,
+        cancel_check_fn: Callable[[], str | None] | None = None,
+        trace_id: str = "",
+        archive_scope: str = "",
+        name_owner: str = "",
+        run_id: str | None = None,
+        target_row: dict[str, Any] | None = None,
+        platform_session: tuple[str, int] | None = None,
+        operation_session: OperationSession | None = None,
+    ) -> dict[str, Any]:
+        if platform_session is None:
+            platform_session = self._platform_reply_session()
+
+        def session_is_current() -> bool:
+            return self._platform_reply_session() == platform_session
+
+        def check_cancel(*, check_run: bool = True) -> str | None:
+            if not session_is_current():
+                return "platform_session_changed"
+            return cancel_check_fn() if check_run and cancel_check_fn is not None else None
+
+        valid_id, id_reason = be._has_valid_chat_identity(dialog)
+        native_identity = be._chat_native_expectations(dialog)
+        if target_row is not None:
+            for key, value in be._chat_native_expectations(target_row).items():
+                if value:
+                    native_identity[key] = value
+        # The cloud request must carry the mapping resolved for this exact
+        # conversation. Never let a partially populated mapping fall through to
+        # the platform client's active-job context.
+        if not mapping_info.get("mapped") or mapping_info.get("job_id") is None:
+            self._log_job_diagnostic(
+                trace_id, "reply_request", ok=False, reason="job_mapping_required",
+                has_job_id=mapping_info.get("job_id") is not None,
+            )
+            return {
+                "ok": False,
+                "action": "manual",
+                "reason": str(mapping_info.get("unmapped_reason") or "job_mapping_required"),
+                "message": "当前会话未解析到明确岗位映射，已转人工处理",
+            }
+        candidate_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
+        alias = mask_candidate_alias(candidate_name)
+        job_title = " ".join(str(dialog.get("job_title") or "").split()).strip()
+        # Same masked name + same job can legitimately appear twice on one screen;
+        # the unique row identity (native id or composite position slot) must key
+        # dedupe fingerprints and pending retries instead of the shared base id.
+        conv_id = (
+            str(dialog.get("selected_row_id") or "").strip()
+            or str(dialog.get("conversation_id") or "").strip()
+        )
+        if not valid_id:
+            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason=_chat_diagnostic_reason(id_reason))
+            msg = f"聊天会话身份不完整（{id_reason}），为防止错发已中止自动回复"
+            self._log("warning", msg)
+            return {"ok": False, "action": "manual", "reason": id_reason, "message": msg}
+
+        if not preview_only:
+            self._observe_chat_name(name_owner, dialog)
+        selected_row_id = str(dialog.get("selected_row_id") or "").strip()
+        pane_conversation_id = str(dialog.get("conversation_id") or "").strip()
+        message_identity = be._chat_message_identity(dialog)
+        messages = list(dialog.get("messages") or [])
+        draft = str(dialog.get("draft") or "").strip()
+
+        if dialog.get("closed"):
+            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="conversation_closed")
+            msg = f"会话已关闭（{alias}），无法发送回复"
+            self._log("warning", msg)
+            return {"ok": False, "action": "skipped", "reason": "conversation_closed", "message": msg}
+
+        if draft and not preview_only:
+            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="human_draft_present")
+            msg = f"检测到聊天输入框内已有人工草稿（{alias}），为避免误发已保留草稿"
+            self._log("warning", msg)
+            return {"ok": False, "action": "manual", "reason": "human_draft_present", "message": msg}
+
+        question = extract_latest_candidate_question(messages, allow_fallback=force)
+        if not question and not force:
+            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="latest_message_not_candidate")
+            return {
+                "ok": False,
+                "action": "skipped",
+                "reason": "latest_message_not_candidate",
+                "message": f"会话 {alias} 最新消息不是候选人提问，无需重复回复",
+            }
+
+        turn_fp = compute_turn_fingerprint(conv_id, messages)
+        if not force and not preview_only:
+            if turn_fp in self._replied_fingerprints:
+                self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="already_replied_turn")
+                return {
+                    "ok": False,
+                    "action": "skipped",
+                    "reason": "already_replied_turn",
+                    "message": f"会话 {alias} 当前轮次已回复过，防重跳过",
+                }
+            if turn_fp in self._unconfirmed_turns:
+                self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="pending_receipt_verification")
+                return {
+                    "ok": False,
+                    "action": "skipped",
+                    "reason": "pending_receipt_verification",
+                    "message": f"会话 {alias} 上次发送回执待核对，避免盲目重复发送",
+                }
+
+        if creason := check_cancel():
+            self._log_job_diagnostic(trace_id, "reply_request", ok=False, reason="cancelled")
+            return {
+                "ok": False,
+                "action": "cancelled",
+                "reason": f"cancelled:{creason}",
+                "question_summary": llm_client.redact_pii(question)[:160],
+                "message": f"自动回复已取消（{creason}）",
+            }
+
+        # Ensure messages is non-empty for Cloud.generate even when force=True on an empty/new dialog
+        effective_messages = (
+            messages
+            if messages
+            else [{"id": "synthetic-force-0", "role": "candidate", "text": question or "您好，我想了解这个岗位", "kind": "text"}]
+        )
+        snapshot = {
+            "_candidate_owner": name_owner,
+            "conversation_id": conv_id,
+            "candidate_name": candidate_name,
+            "candidate_uid": conv_id,
+            "candidate_gender": str(dialog.get("candidate_gender") or ""),
+            "job_id": str(mapping_info.get("job_id") or "global"),
+            "job_title": job_title,
+            "platform_job_id": mapping_info.get("job_id"),
+            "platform_company_id": mapping_info.get("company_id"),
+            "job_recruiting_active": self.boss_job_recruiting_status(job_title),
+            "messages": effective_messages,
+            "draft": "" if preview_only else draft,
+        }
+        request = {
+            "conversation_id": conv_id,
+            "snapshot": snapshot,
+            "force_reply": bool(force),
+            "preview_only": bool(preview_only),
+            "defer_side_effects": True,
+            "allow_active_mapping_fallback": bool(allow_active_mapping_fallback),
+            "platform_job_id": mapping_info.get("job_id"),
+            "platform_company_id": mapping_info.get("company_id"),
+        }
+        self._log_job_diagnostic(
+            trace_id, "reply_request", ok=True, title_state=_chat_title_state(snapshot["job_title"]),
+            has_job_id=request["platform_job_id"] is not None,
+            has_company_id=request["platform_company_id"] is not None,
+            snapshot_has_job_id=snapshot["platform_job_id"] is not None,
+            snapshot_has_company_id=snapshot["platform_company_id"] is not None,
+            scope_matches_snapshot=(request["platform_job_id"], request["platform_company_id"])
+            == (snapshot["platform_job_id"], snapshot["platform_company_id"]),
+            allow_active_fallback=request["allow_active_mapping_fallback"], preview_only=preview_only,
+        )
+
+        self._emit_queue_event(pending_count=1, candidate_label=f"{alias} · {job_title}")
+        self._log("info", f"正在为 {alias}（{job_title}）检索云端公开轨知识库生成回复...")
+
+        cloud_cli, cleanup = self._build_cloud_engine()
+        try:
+            try:
+                gen_result = dict(cloud_cli.generate(request) or {})
+                # In explicit force-current-dialog mode, never silently skip courtesy/greeting openers ("您好")
+                if (force and gen_result.get("action") == "skip"
+                        and session_is_current()
+                        and hasattr(cloud_cli, "_generate_via_platform_knowledge")):
+                    if cloud_cli.use_platform_knowledge():
+                        gen_result = dict(cloud_cli._generate_via_platform_knowledge(request) or {})
+            except Exception as exc:
+                self._log_job_diagnostic(trace_id, "cloud_generate", ok=False, reason="cloud_generate_failed")
+                err_msg = f"云端知识库生成回复失败（{alias}）：{llm_client.redact_pii(str(exc))[:120]}"
+                self._log("error", "云端知识库生成回复失败")
+                return {
+                    "ok": False,
+                    "action": "error",
+                    "reason": f"cloud_generate_failed:{exc}",
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "message": err_msg,
+                }
+
+            action = str(gen_result.get("action") or "manual")
+            self._log_job_diagnostic(
+                trace_id, "cloud_generate", ok=True, outcome=action if action in {"reply", "skip"} else "manual",
+            )
+
+            # Discard stale generations before displaying them or acting on them.
+            creason = check_cancel(check_run=not preview_only)
+            current = None
+            if not creason and "pane_native_conversation_id" in dialog:
+                current = self.boss.read_current_chat_dialog(known_job_titles=self._known_boss_job_titles())
+                creason = check_cancel(check_run=not preview_only)
+            if creason:
+                msg = f"自动回复已在生成返回后取消（{creason}）"
+                self._log("info", msg)
+                return {
+                    "ok": False,
+                    "action": "cancelled",
+                    "reason": f"cancelled:{creason}",
+                    "candidate_alias": alias,
+                    "job_title": job_title,
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "message": msg,
+                }
+
+            if current is not None:
+                matched, reason = be._chat_dialog_matches_expected(
+                    current, expected_name=candidate_name, expected_job=job_title,
+                    expected_conv_id=pane_conversation_id, require_native_ids=True, **native_identity,
+                )
+                if not current.get("ok") or not matched:
+                    return {
+                        "ok": False,
+                        "action": "manual",
+                        "reason": (current.get("reason") or reason) if not current.get("ok") else reason,
+                        "message": "回复生成期间会话身份发生变化，已转人工处理",
+                    }
+
+            if action == "skip":
+                skip_reason = str(gen_result.get("reason") or "skipped_by_policy")
+                with self._state_lock:
+                    self._stats["skipped"] += 1
+                self._replied_fingerprints.add(turn_fp)
+                self._log("info", f"会话 {alias} 无需自动追发")
+                return {"ok": True, "action": "skipped", "reason": skip_reason, "candidate_alias": alias, "job_title": job_title}
+
+            if action != "reply":
+                handoff_reason = str(gen_result.get("text") or gen_result.get("reason") or "需人工确认后回复")
+                with self._state_lock:
+                    self._stats["handoffs"] += 1
+                if not preview_only:
+                    self._replied_fingerprints.add(turn_fp)
+                    self._persist_handoff(
+                        conversation_id=conv_id,
+                        candidate_alias=alias,
+                        job_title=job_title,
+                        question_summary=question,
+                        reason=handoff_reason,
+                        name_source=dialog,
+                        name_owner=name_owner,
+                    )
+                self._log("warning", f"已转人工接管 {alias}（{job_title}）")
+                return {
+                    "ok": False,
+                    "action": "manual",
+                    "reason": str(gen_result.get("reason") or "manual_handoff"),
+                    "candidate_alias": alias,
+                    "job_title": job_title,
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "reply_text": "",
+                    "message": f"已转人工处理（{alias}）：{handoff_reason}",
+                }
+
+            raw_segments = gen_result.get("segments")
+            if isinstance(raw_segments, list) and raw_segments:
+                segments = [str(s).strip() for s in raw_segments if str(s).strip()]
+            else:
+                txt = str(gen_result.get("text") or "").strip()
+                segments = [txt] if txt else []
+            if not segments:
+                return {
+                    "ok": False,
+                    "action": "error",
+                    "reason": "empty_reply_segments",
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "message": f"知识库未返回可发送的回复文本（{alias}）",
+                }
+            while len(segments) > 3:
+                if len(segments[0]) <= 16:
+                    segments = [f"{segments[0]}，{segments[1]}", *segments[2:]]
+                else:
+                    segments = [*segments[:2], " ".join(segments[2:])]
+
+            full_reply_text = " ".join(segments)
+            needs_verification = bool(gen_result.get("needs_verification", False))
+
+            if preview_only:
+                self._log("info", f"[预览] 已生成 {alias}（{job_title}）的回复")
+                return {
+                    "ok": True,
+                    "preview_only": True,
+                    "action": "preview",
+                    "candidate_alias": alias,
+                    "job_title": job_title,
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "reply_text": llm_client.redact_pii(full_reply_text),
+                    "segments": [llm_client.redact_pii(s) for s in segments],
+                    "needs_verification": needs_verification,
+                    "message": f"已生成预览回复（{alias}）：{llm_client.redact_pii(full_reply_text)[:120]}",
+                }
+
+            if creason := check_cancel():
+                msg = f"发送前收到取消/暂停信号（{creason}），已中止发送"
+                self._log("info", msg)
+                return {
+                    "ok": False,
+                    "action": "cancelled",
+                    "reason": f"cancelled:{creason}",
+                    "candidate_alias": alias,
+                    "job_title": job_title,
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "message": msg,
+                }
+
+            safety_check = (lambda: self._safety_check(preflight=True)) if force else self._safety_check
+            alert = safety_check()
+            if alert is not None:
+                msg = f"发送前检测到异常/人机验证（{alert.get('code')}），已立即安全冻结"
+                self._log("warning", msg)
+                return {
+                    "ok": False,
+                    "action": "frozen",
+                    "reason": f"anomaly:{alert.get('code')}",
+                    "active_alert": alert,
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "message": msg,
+                }
+
+            def archive_receipt(after, automatic_ids):
+                if (
+                    after.get("native_account_id") == dialog.get("native_account_id")
+                    and after.get("native_conversation_id") == dialog.get("native_conversation_id")
+                ):
+                    self._capture_chat_archive(
+                        archive_scope, after, cancel_check_fn=check_cancel, automatic_ids=automatic_ids,
+                    )
+
+            archive_args = {"on_archive_receipt": archive_receipt} if archive_scope else {}
+            operation_id = uuid.uuid4().hex
+            send_res = self.boss.send_chat_reply_segments(
+                segments,
+                expected_candidate_name=candidate_name,
+                expected_job_title=job_title,
+                expected_conversation_id=pane_conversation_id,
+                expected_selected_row_id=selected_row_id,
+                expected_messages=message_identity,
+                **native_identity,
+                safety_check_fn=safety_check,
+                cancel_check_fn=check_cancel,
+                **archive_args,
+            )
+            if not send_res.get("ok"):
+                err_reason = str(send_res.get("reason") or "send_failed")
+                partial_sent = list(send_res.get("sent_texts") or [])
+                pending_verification = (
+                    bool(send_res.get("pending_verification"))
+                    or bool(send_res.get("submit_unconfirmed"))
+                    or err_reason == "send_receipt_unconfirmed"
+                    or bool(partial_sent)
+                )
+                if pending_verification:
+                    with self._state_lock:
+                        self._unconfirmed_turns[turn_fp] = {
+                            "conversation_id": conv_id,
+                            "candidate_alias": alias,
+                            "job_title": job_title,
+                            "reason": err_reason,
+                            "sent_texts": partial_sent,
+                            "recorded_at": self._monotonic(),
+                        }
+                        self._stats["handoffs"] += 1
+                    self._persist_handoff(
+                        conversation_id=conv_id,
+                        candidate_alias=alias,
+                        job_title=job_title,
+                        question_summary=question,
+                        reason=f"发送回执待人工核对（{err_reason}），已锁定该轮防重避免重复发信",
+                        name_source=dialog,
+                        name_owner=name_owner,
+                    )
+                if send_res.get("frozen") or err_reason.startswith("anomaly:"):
+                    active_al = send_res.get("active_alert") or self.anomaly_monitor.active_alert_dict()
+                    msg = f"分段发送期间检测到异常/人机验证（{err_reason}），已立即阻断后续发送并冻结"
+                    self._log("warning", msg)
+                    return {
+                        "ok": False,
+                        "action": "frozen",
+                        "reason": err_reason,
+                        "active_alert": active_al,
+                        "sent_texts": partial_sent,
+                        "pending_verification": pending_verification,
+                        "candidate_alias": alias,
+                        "job_title": job_title,
+                        "question_summary": llm_client.redact_pii(question)[:160],
+                        "message": msg,
+                    }
+                if send_res.get("cancelled") or err_reason.startswith("cancelled:"):
+                    msg = f"分段发送期间收到停止/取消信号（{err_reason}），已立即终止后续发送"
+                    self._log("info", msg)
+                    return {
+                        "ok": False,
+                        "action": "cancelled",
+                        "reason": err_reason,
+                        "sent_texts": partial_sent,
+                        "pending_verification": pending_verification,
+                        "candidate_alias": alias,
+                        "job_title": job_title,
+                        "question_summary": llm_client.redact_pii(question)[:160],
+                        "message": msg,
+                    }
+                if not pending_verification and err_reason in (
+                    "conversation_changed_before_send", "conversation_changed_before_submit",
+                    "conversation_selection_mismatch", "conversation_account_mismatch",
+                    "conversation_identity_ambiguous",
+                ):
+                    msg = "发送前无法重新确认会话身份，已转人工处理"
+                    self._log("warning", msg)
+                    with self._state_lock:
+                        self._stats["handoffs"] += 1
+                    self._persist_handoff(
+                        conversation_id=conv_id, candidate_alias=alias, job_title=job_title,
+                        question_summary=question, reason=msg, name_source=dialog, name_owner=name_owner,
+                    )
+                    return {"ok": False, "action": "manual", "reason": err_reason, "message": msg}
+                msg = f"发送回复未确认成功（{alias}）：{err_reason}"
+                self._log("warning", f"发送回复未确认成功（{alias}）：{_chat_diagnostic_reason(err_reason)}")
+                return {
+                    "ok": False,
+                    "action": "unconfirmed" if pending_verification else "error",
+                    "reason": err_reason,
+                    "sent_texts": partial_sent,
+                    "pending_verification": pending_verification,
+                    "candidate_alias": alias,
+                    "job_title": job_title,
+                    "question_summary": llm_client.redact_pii(question)[:160],
+                    "reply_text": llm_client.redact_pii(full_reply_text),
+                    "message": msg,
+                }
+
+            # Commit cloud side effects (chats/ingest(sent) & unanswered-questions) ONLY after verified send receipt!
+            if self.operation_counts and session_is_current():
+                self.operation_counts.confirm(operation_session, "replied", operation_id)
+            if session_is_current() and hasattr(cloud_cli, "commit_deferred_side_effects"):
+                with contextlib.suppress(Exception):
+                    effects = gen_result.get("deferred_platform_effects")
+                    if archive_scope and isinstance(effects, dict):
+                        effects["ingest_chat"] = False
+                    cloud_cli.commit_deferred_side_effects(gen_result, sent_reply_text=full_reply_text)
+            if hasattr(cloud_cli, "flush_platform_hooks"):
+                with contextlib.suppress(Exception):
+                    cloud_cli.flush_platform_hooks(timeout=1.5)
+        finally:
+            if hasattr(cloud_cli, "flush_platform_hooks"):
+                with contextlib.suppress(Exception):
+                    cloud_cli.flush_platform_hooks(timeout=1.5)
+            cleanup()
+
+        self._clear_pending_retry_conversation(conv_id)
+        with self._state_lock:
+            self._unconfirmed_turns.pop(turn_fp, None)
+            self._replied_fingerprints.add(turn_fp)
+            self._stats["replied"] += 1
+            if needs_verification:
+                self._stats["fallback_replied"] += 1
+        linkage = sent_reply_chat_linkage(dialog, name_owner or archive_scope)
+        self._persist_sent_reply(
+            candidate_alias=alias,
+            candidate_name=linkage["candidate_name"],
+            source_name_masked=linkage["source_name_masked"],
+            account_key=linkage["account_key"],
+            conversation_key=linkage["conversation_key"],
+            candidate_uid=linkage["candidate_uid"],
+            job_title=job_title,
+            question_summary=question,
+            reply_text=full_reply_text,
+            needs_verification=needs_verification,
+            turn_fingerprint=turn_fp,
+            run_id=run_id,
+            name_source=dialog,
+            name_owner=name_owner,
+        )
+        self._emit_queue_event(pending_count=0, candidate_label=None)
+
+        if needs_verification:
+            log_msg = f"知识库待核实，已向 {alias}（{job_title}）发送保底话术并上报未答问题单"
+        else:
+            log_msg = f"已自动回复 {alias}（{job_title}）"
+        self._log("info", log_msg)
+
+        return {
+            "ok": True,
+            "preview_only": False,
+            "action": "replied",
+            "candidate_alias": alias,
+            "job_title": job_title,
+            "question_summary": llm_client.redact_pii(question)[:160],
+            "reply_text": llm_client.redact_pii(full_reply_text),
+            "segments": [llm_client.redact_pii(s) for s in segments],
+            "needs_verification": needs_verification,
+            "message": llm_client.redact_pii(log_msg),
+        }
+
+    # ------------------------------------------------------------------ Public Operations
+
+    def process_unread_round(
+        self,
+        *,
+        trigger: str = "poll",
+        run_id: str | None = None,
+        max_conversations: int = 6,
+        cancel_check_fn: Callable[[], str | None] | None = None,
+    ) -> dict[str, Any]:
+        """Scan BOSS「消息」unread conversations and reply to all eligible threads in one round."""
+        with self.ui_lock:
+            if cancel_check_fn is not None:
+                creason = cancel_check_fn()
+                if creason:
+                    return {
+                        "ok": False,
+                        "reason": f"cancelled:{creason}",
+                        "replied_count": 0,
+                        "navigated_chat": False,
+                    }
+
+            alert = self._safety_check()
+            if alert is not None:
+                return {
+                    "ok": False,
+                    "reason": f"anomaly:{alert.get('code')}",
+                    "active_alert": alert,
+                    "replied_count": 0,
+                    "navigated_chat": False,
+                }
+
+            self._prune_pending_retry_conversations()
+            platform_session = self._platform_reply_session()
+            archive_scope = self._chat_archive_scope()
+            name_owner = platform_session[0]
+            badge_count = 0
+            with contextlib.suppress(Exception):
+                badge_count = max(0, int(self.boss.read_unread_chat_badge(refresh_state=True) or 0))
+
+            nav_res = self.boss.ensure_chat_page()
+            if not nav_res.get("ok"):
+                if trigger != "standalone_poll":
+                    self._log("warning", f"自动回复切换「消息」页未就绪：{_chat_diagnostic_reason(nav_res.get('reason'))}")
+                return {
+                    "ok": False,
+                    "reason": str(nav_res.get("reason") or "chat_page_unavailable"),
+                    "replied_count": 0,
+                    "navigated_chat": bool(nav_res.get("navigated")),
+                }
+
+            navigated_chat = bool(nav_res.get("navigated")) or nav_res.get("previous_module") != "chat"
+            known_titles = self._known_boss_job_titles()
+            operation_session = self.operation_counts.observe() if self.operation_counts else None
+            name_account = self._read_name_account()
+            conversations = self.boss.scan_chat_conversations(
+                recover_unread_tab=(badge_count > 0), known_job_titles=known_titles,
+            )
+            if name_account != self._read_name_account():
+                return {"ok": False, "reason": "conversation_account_mismatch", "replied_count": 0}
+            if name_account:
+                for row in conversations:
+                    row["native_account_id"] = name_account
+            unread_items = [c for c in conversations if c.get("is_unread")]
+
+            with self._state_lock:
+                self._stats["scanned_rounds"] += 1
+                self._stats["unread_detected"] += len(unread_items)
+                self._last_scan_at = self._clock().astimezone(CN_TZ).strftime("%H:%M:%S")
+                rounds = self._stats["scanned_rounds"]
+                pending_retry_ids = set(self._pending_retry_conversations.keys())
+
+            if unread_items or pending_retry_ids or badge_count > 0 or trigger != "standalone_poll" or rounds == 1 or rounds % 15 == 0:
+                self._log(
+                    "info",
+                    f"扫描消息列表（{trigger}）：未读红点={badge_count}，可见会话={len(conversations)}，待处理未读={len(unread_items)}",
+                )
+
+            # Retry a previously opened thread only while it remains selected.
+            targets: list[dict[str, Any]] = list(unread_items)
+            target_ids = {str(t.get("conversation_id") or "") for t in targets if t.get("conversation_id")}
+            if pending_retry_ids:
+                for conv_row in conversations:
+                    cid = str(conv_row.get("conversation_id") or "").strip()
+                    if cid and conv_row.get("is_selected") and cid in pending_retry_ids and cid not in target_ids:
+                        targets.append(conv_row)
+                        target_ids.add(cid)
+
+            selected_item = next(
+                (
+                    c
+                    for c in conversations
+                    if c.get("is_selected")
+                    and not c.get("is_unread")
+                    and str(c.get("conversation_id") or "") not in target_ids
+                ),
+                None,
+            )
+            if (archive_scope or name_owner) and (cancel_check_fn is None or not cancel_check_fn()):
+                selected_rows = [row for row in conversations if row.get("is_selected")]
+                if len(selected_rows) == 1 and selected_rows[0].get("native_conversation_id") and self._safety_check() is None:
+                    current = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
+                    if (not selected_rows[0].get("native_identity_conflict")
+                            and current.get("native_conversation_id") == selected_rows[0]["native_conversation_id"]
+                            and not be._chat_native_conflict(selected_rows[0], current)):
+                        self._capture_chat_archive(archive_scope, current, cancel_check_fn=cancel_check_fn)
+                        if current.get("ok"):
+                            self._observe_chat_name(name_owner, current)
+            if selected_item is not None and not targets:
+                cur_dlg = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
+                if cur_dlg.get("ok") and not cur_dlg.get("closed") and not str(cur_dlg.get("draft") or "").strip():
+                    msgs = cur_dlg.get("messages") or []
+                    if msgs and msgs[-1].get("role") == "candidate":
+                        fp = compute_turn_fingerprint(str(cur_dlg.get("conversation_id") or ""), msgs)
+                        if fp not in self._replied_fingerprints and fp not in self._unconfirmed_turns:
+                            targets.append(selected_item)
+
+            replied_count = 0
+            aborted_reason: str | None = None
+            active_alert_out: dict[str, Any] | None = None
+            outcomes: list[dict[str, Any]] = []
+            for idx, item in enumerate(targets[: max(1, int(max_conversations))]):
+                if cancel_check_fn is not None:
+                    creason = cancel_check_fn()
+                    if creason:
+                        aborted_reason = f"cancelled:{creason}"
+                        break
+                alert = self._safety_check()
+                if alert is not None:
+                    aborted_reason = f"anomaly:{alert.get('code')}"
+                    active_alert_out = alert
+                    break
+
+                cand_name = " ".join(str(item.get("candidate_name") or "").split()).strip()
+                row_job = " ".join(str(item.get("job_title") or "").split()).strip()
+                row_conv_id = str(item.get("conversation_id") or "").strip()
+                alias = mask_candidate_alias(cand_name)
+                trace_id = uuid.uuid4().hex[:8]
+
+                has_name = bool(cand_name) and cand_name not in be._PLACEHOLDER_CHAT_CANDIDATE_NAMES
+                identity_ok = has_name and bool(row_conv_id) and not item.get("identity_ambiguous")
+                diagnostics = item.get("chat_diagnostics") or {}
+                self._log_job_diagnostic(
+                    trace_id, "conversation_row", ok=bool(identity_ok),
+                    reason="ok" if identity_ok else "conversation_identity_incomplete",
+                    selected=bool(item.get("is_selected")), unread=bool(item.get("is_unread")),
+                    has_name=has_name, has_conversation_id=bool(row_conv_id),
+                    identity_ambiguous=bool(item.get("identity_ambiguous")),
+                    identity_source=str(item.get("identity_source") or "unknown"),
+                    identity_conflict_source=str(item.get("identity_conflict_source") or ""),
+                    identity_slot=int(item.get("identity_slot") or 0),
+                    has_native_row_id=bool(item.get("native_conversation_id")),
+                    title_state=_chat_title_state(row_job),
+                    title_source=str(diagnostics.get("title_source") or "none"),
+                    title_conflict=bool(item.get("title_conflict")),
+                    parser=diagnostics,
+                )
+                if not identity_ok:
+                    msg = f"会话列表项缺少稳定身份标识（{alias}），已转人工处理"
+                    self._log("warning", msg)
+                    outcomes.append({"ok": False, "action": "manual", "reason": "conversation_identity_incomplete", "message": msg})
+                    continue
+
+                self._observe_chat_name(name_owner, item)
+
+                if not row_job and item.get("is_selected"):
+                    current = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
+                    valid, id_reason = be._has_valid_chat_identity(current)
+                    same_row = current.get("selected_row_id") == row_conv_id
+                    same_name = current.get("candidate_name") == cand_name
+                    recovered = bool(current.get("ok") and valid and same_row and same_name)
+                    reason = current.get("reason") if not current.get("ok") else id_reason
+                    if current.get("ok") and valid and not recovered:
+                        reason = "conversation_selection_mismatch"
+                    self._log_job_diagnostic(
+                        trace_id, "selected_dialog_read", ok=recovered, reason=_chat_diagnostic_reason(reason),
+                        same_row=same_row, same_name=same_name, parser=current.get("chat_diagnostics", {}),
+                        title_state=_chat_title_state(str(current.get("job_title") or "").strip()),
+                    )
+                    if recovered:
+                        row_job = str(current["job_title"])
+                        item = {**item, "job_title": row_job}
+                        diagnostics["title_source"] = str((current.get("chat_diagnostics") or {}).get("title_source") or "selected_row")
+
+                if not row_job or row_job in be._PLACEHOLDER_CHAT_JOB_TITLES:
+                    self._log_job_diagnostic(
+                        trace_id, "job_handoff", ok=False, reason="missing_job_title",
+                        title_state=_chat_title_state(row_job), mapping_attempted=False,
+                        identity_source=str(item.get("identity_source") or "unknown"),
+                        title_source=str(diagnostics.get("title_source") or "none"),
+                        title_conflict=bool(item.get("title_conflict")),
+                        has_preview=bool(str(item.get("preview") or "").strip()),
+                    )
+                    self._clear_pending_retry_conversation(row_conv_id)
+                    with self._state_lock:
+                        self._stats["handoffs"] += 1
+                    msg = "会话缺少职位标题，禁止静默回退其他岗位映射，已转人工处理"
+                    self._persist_handoff(
+                        conversation_id=row_conv_id,
+                        candidate_alias=alias,
+                        job_title="未识别岗位",
+                        question_summary=str(item.get("preview") or item.get("snippet") or "")[:160],
+                        reason="会话缺少岗位标题，禁止串岗自动回复",
+                        name_source=item,
+                        name_owner=name_owner,
+                    )
+                    self._log("warning", msg)
+                    outcomes.append({"ok": False, "action": "manual", "reason": "missing_job_title", "candidate_alias": alias, "message": msg})
+                    continue
+
+                mapping_info = self._resolve_job_mapping(
+                    row_job, trace_id=trace_id, stage="row_mapping", allow_active_fallback=False,
+                )
+                if not mapping_info.get("mapped"):
+                    self._clear_pending_retry_conversation(row_conv_id)
+                    with self._state_lock:
+                        self._stats["handoffs"] += 1
+                    msg = f"会话 {alias}（{row_job}）未匹配到明确云端岗位映射，禁止回退默认岗位，已转人工处理"
+                    self._persist_handoff(
+                        conversation_id=row_conv_id,
+                        candidate_alias=alias,
+                        job_title=row_job,
+                        question_summary=str(item.get("preview") or item.get("snippet") or "")[:160],
+                        reason=f"岗位「{row_job}」未绑定云端映射，禁止串岗自动回复",
+                        name_source=item,
+                        name_owner=name_owner,
+                    )
+                    self._log("warning", msg)
+                    outcomes.append({"ok": False, "action": "manual", "reason": "job_not_mapped", "candidate_alias": alias, "job_title": row_job, "message": msg})
+                    continue
+
+                if not mapping_info.get("reply_enabled"):
+                    self._clear_pending_retry_conversation(row_conv_id)
+                    self._log("info", f"跳过未启用自动回复的岗位会话：{alias}（{row_job}）")
+                    continue
+
+                if cancel_check_fn is not None:
+                    creason = cancel_check_fn()
+                    if creason:
+                        aborted_reason = f"cancelled:{creason}"
+                        break
+
+                was_unread_or_retry = bool(item.get("is_unread")) or (row_conv_id in pending_retry_ids)
+                self._emit_queue_event(pending_count=max(1, len(targets) - idx), candidate_label=f"{alias} · {row_job}")
+                self._log("info", f"进入未读候选人会话：{alias}（{row_job}）")
+                if item.get("is_selected") and not item.get("is_unread"):
+                    dialog = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
+                else:
+                    dialog = self.boss.open_chat_conversation(
+                        {**item, "require_unread": True}, known_job_titles=known_titles, cancel_check_fn=cancel_check_fn,
+                    )
+                if not dialog.get("ok"):
+                    open_reason = str(dialog.get("reason") or "conversation_switch_timeout")
+                    self._log_job_diagnostic(
+                        trace_id, "dialog_identity", ok=False, reason=_chat_diagnostic_reason(open_reason),
+                        detail_reason=_chat_diagnostic_reason(dialog.get("detail_reason")),
+                        parser=dialog.get("chat_diagnostics", {}),
+                    )
+                    if open_reason.startswith("cancelled:"):
+                        aborted_reason = open_reason
+                        break
+                    if open_reason == "boss_app_error" or open_reason.startswith("anomaly:"):
+                        code = open_reason.removeprefix("anomaly:")
+                        if open_reason == "boss_app_error":
+                            inspection = self.anomaly_monitor.report_boss_app_error(dialog.get("boss_error") or {})
+                            alert = inspection.alert.to_dict()
+                            self._log("warning", "检测到 BOSS 客户端自身异常弹窗，已暂停自动化")
+                        else:
+                            alert = self._safety_check()
+                        msg = f"BOSS 环境异常（{code}），已冻结自动回复等待人工处理"
+                        self._log("warning", msg)
+                        aborted_reason = f"anomaly:{code}"
+                        active_alert_out = alert
+                        outcomes.append({
+                            "ok": False, "action": "frozen", "reason": aborted_reason,
+                            "candidate_alias": alias, "job_title": row_job, "active_alert": alert, "message": msg,
+                        })
+                        break
+                    self._log("warning", f"未能打开目标会话 {alias}（已拦截防错发）：{_chat_diagnostic_reason(open_reason)}")
+                    outcomes.append(
+                        {
+                            "ok": False,
+                            "action": "manual",
+                            "reason": open_reason,
+                            "candidate_alias": alias,
+                            "job_title": row_job,
+                        }
+                    )
+                    continue
+
+                # Strict post-open identity verification: dialog MUST match the clicked row item!
+                matched_open, mismatch_reason = be._chat_dialog_matches_expected(
+                    dialog,
+                    expected_name=cand_name,
+                    expected_job=row_job,
+                    expected_conv_id=row_conv_id,
+                    **be._chat_native_expectations(item),
+                )
+                dlg_job = " ".join(str(dialog.get("job_title") or "").split()).strip()
+                self._log_job_diagnostic(
+                    trace_id, "dialog_identity", ok=matched_open, reason=_chat_diagnostic_reason(mismatch_reason),
+                    title_state=_chat_title_state(dlg_job), title_changed=dlg_job != row_job,
+                    has_conversation_id=bool(dialog.get("conversation_id")), parser=dialog.get("chat_diagnostics", {}),
+                )
+                if not matched_open:
+                    msg = f"打开会话后右侧窗口身份与目标不一致（{alias}：{mismatch_reason}），已立即中止发送"
+                    self._log("warning", msg)
+                    outcomes.append(
+                        {
+                            "ok": False,
+                            "action": "manual",
+                            "reason": "conversation_mismatch",
+                            "detail_reason": mismatch_reason,
+                            "candidate_alias": alias,
+                            "job_title": row_job,
+                            "message": msg,
+                        }
+                    )
+                    continue
+
+                dlg_conv_id = str(dialog.get("conversation_id") or row_conv_id).strip()
+                self._capture_chat_archive(archive_scope, dialog, cancel_check_fn=cancel_check_fn)
+                self._observe_chat_name(name_owner, dialog)
+                if not dlg_job or dlg_job in be._PLACEHOLDER_CHAT_JOB_TITLES:
+                    self._clear_pending_retry_conversation(row_conv_id)
+                    self._clear_pending_retry_conversation(dlg_conv_id)
+                    with self._state_lock:
+                        self._stats["handoffs"] += 1
+                    self._persist_handoff(
+                        conversation_id=dlg_conv_id,
+                        candidate_alias=alias,
+                        job_title=row_job,
+                        question_summary="",
+                        reason="右侧对话窗口缺少明确职位标识，已转人工处理",
+                        name_source=dialog,
+                        name_owner=name_owner,
+                    )
+                    outcomes.append({"ok": False, "action": "manual", "reason": "missing_job_identity", "candidate_alias": alias})
+                    continue
+
+                # Re-resolve mapping if dialog header revealed full (untruncated) job title; NEVER keep stale mapping on miss!
+                if dlg_job != row_job:
+                    mapping_info = self._resolve_job_mapping(
+                        dlg_job, trace_id=trace_id, stage="dialog_mapping", allow_active_fallback=False,
+                    )
+                    if not mapping_info.get("mapped"):
+                        self._clear_pending_retry_conversation(row_conv_id)
+                        self._clear_pending_retry_conversation(dlg_conv_id)
+                        with self._state_lock:
+                            self._stats["handoffs"] += 1
+                        msg = f"会话右侧完整岗位「{dlg_job}」未绑定云端映射，已转人工处理防止串岗"
+                        self._persist_handoff(
+                            conversation_id=dlg_conv_id,
+                            candidate_alias=alias,
+                            job_title=dlg_job,
+                            question_summary="",
+                            reason=msg,
+                            name_source=dialog,
+                            name_owner=name_owner,
+                        )
+                        self._log("warning", msg)
+                        outcomes.append({"ok": False, "action": "manual", "reason": "job_not_mapped", "candidate_alias": alias, "job_title": dlg_job, "message": msg})
+                        continue
+                    if not mapping_info.get("reply_enabled"):
+                        self._clear_pending_retry_conversation(row_conv_id)
+                        self._clear_pending_retry_conversation(dlg_conv_id)
+                        continue
+
+                res = self._execute_dialog_reply(
+                    dialog,
+                    mapping_info,
+                    force=False,
+                    preview_only=False,
+                    allow_active_mapping_fallback=False,
+                    cancel_check_fn=cancel_check_fn,
+                    trace_id=trace_id,
+                    archive_scope=archive_scope,
+                    name_owner=name_owner,
+                    run_id=run_id,
+                    target_row=item,
+                    platform_session=platform_session,
+                    operation_session=operation_session,
+                )
+                outcomes.append(res)
+                if res.get("ok") and res.get("action") == "replied":
+                    replied_count += 1
+                    self._clear_pending_retry_conversation(row_conv_id)
+                    self._clear_pending_retry_conversation(dlg_conv_id)
+                elif res.get("action") in ("skipped", "manual", "unconfirmed") or res.get("pending_verification"):
+                    self._clear_pending_retry_conversation(row_conv_id)
+                    self._clear_pending_retry_conversation(dlg_conv_id)
+                elif was_unread_or_retry and not res.get("sent_texts"):
+                    # Unread badge was cleared when BOSS opened the thread, but reply did not send (e.g. cloud timeout):
+                    # remember this thread so the next poll round re-checks it instead of losing follow-up!
+                    self._record_pending_retry_conversation(
+                        row_conv_id,
+                        candidate_name=cand_name,
+                        job_title=dlg_job,
+                        question_summary=str(res.get("question_summary") or ""),
+                        reason=str(res.get("reason") or "reply_incomplete"),
+                        name_source=dialog,
+                        name_owner=name_owner,
+                    )
+
+                if res.get("action") == "frozen" or str(res.get("reason") or "").startswith("anomaly:"):
+                    aborted_reason = str(res.get("reason") or "anomaly:active")
+                    active_alert_out = res.get("active_alert") or self.anomaly_monitor.active_alert_dict()
+                    break
+                if res.get("action") == "cancelled" or str(res.get("reason") or "").startswith("cancelled:"):
+                    aborted_reason = str(res.get("reason") or "cancelled:requested")
+                    break
+
+            self._emit_queue_event(pending_count=0, candidate_label=None)
+            out: dict[str, Any] = {
+                "ok": aborted_reason is None,
+                "badge_count": badge_count,
+                "scanned_count": len(conversations),
+                "unread_count": len(unread_items),
+                "replied_count": replied_count,
+                "navigated_chat": navigated_chat,
+                "outcomes": outcomes,
+            }
+            if aborted_reason is not None:
+                out["reason"] = aborted_reason
+            if active_alert_out is not None:
+                out["active_alert"] = active_alert_out
+            return out
+
+    def force_reply_current_dialog(
+        self,
+        *,
+        preview_only: bool = False,
+        active_run_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Force-generate and send (or preview) a reply directly in the currently open BOSS chat dialog."""
+        with self.ui_lock:
+            clear_res = clear_stale_anomalies_safely(self.anomaly_monitor, run_id=active_run_id)
+            if clear_res["cleared_codes"]:
+                self._log("info", f"已自动清理残留异常状态：{', '.join(clear_res['cleared_codes'])}")
+            if not clear_res["ok"]:
+                alert = clear_res["active_alert"] or {}
+                code = str(alert.get("code") or "anomaly_active")
+                msg = f"检测到未解除的真实异常/人机验证（{alert.get('title') or code}），已按安全红线保持冻结"
+                self._log("warning", msg)
+                return {
+                    "ok": False,
+                    "action": "frozen",
+                    "reason": f"anomaly_active:{code}",
+                    "active_alert": alert,
+                    "cleared_anomalies": clear_res["cleared_codes"],
+                    "message": msg,
+                }
+
+            state_info = self.boss.detect_state(ax_timeout_s=0.4)
+            if state_info.get("state") != "workbench_ready":
+                msg = f"BOSS 客户端当前未就绪（{state_info.get('state')}），请先登录并打开聊天对话框"
+                self._log("warning", msg)
+                return {
+                    "ok": False,
+                    "action": "error",
+                    "reason": f"boss_not_ready:{state_info.get('state')}",
+                    "cleared_anomalies": clear_res["cleared_codes"],
+                    "message": msg,
+                }
+
+            platform_session = self._platform_reply_session()
+            archive_scope = "" if preview_only else self._chat_archive_scope()
+            name_owner = platform_session[0]
+            operation_session = self.operation_counts.observe() if self.operation_counts and not preview_only else None
+            trace_id = uuid.uuid4().hex[:8]
+            dialog = self.boss.read_current_chat_dialog(known_job_titles=self._known_boss_job_titles())
+            valid_id, id_reason = be._has_valid_chat_identity(dialog)
+            self._log_job_diagnostic(
+                trace_id, "force_dialog_read", ok=bool(dialog.get("ok") and valid_id),
+                reason=_chat_diagnostic_reason(id_reason if dialog.get("ok") else dialog.get("reason")),
+                title_state=_chat_title_state(str(dialog.get("job_title") or "").strip()),
+                has_conversation_id=bool(dialog.get("conversation_id")), parser=dialog.get("chat_diagnostics", {}),
+            )
+            if not dialog.get("ok"):
+                msg = str(
+                    dialog.get("message")
+                    or "未读取到当前打开的 BOSS 聊天对话框，请先在 BOSS「消息」页点开目标候选人对话"
+                )
+                self._log("warning", msg)
+                return {
+                    "ok": False,
+                    "action": "manual" if str(dialog.get("reason") or "").startswith("conversation_") else "error",
+                    "reason": str(dialog.get("reason") or "no_open_chat_dialog"),
+                    "cleared_anomalies": clear_res["cleared_codes"],
+                    "message": msg,
+                }
+
+            self._capture_chat_archive(archive_scope, dialog)
+            mapping_info = self._resolve_job_mapping(
+                str(dialog.get("job_title") or ""),
+                allow_active_fallback=False,
+                trace_id=trace_id,
+            )
+            if not valid_id or not mapping_info.get("mapped"):
+                reason = id_reason if not valid_id else str(mapping_info.get("unmapped_reason") or "job_not_mapped")
+                msg = "当前会话身份或岗位映射无法确认，已转人工处理"
+                self._log("warning", f"{msg}（{reason}）")
+                return {
+                    "ok": False, "action": "manual", "reason": reason, "message": msg,
+                    "cleared_anomalies": clear_res["cleared_codes"],
+                    "candidate_name": self._dialog_display_name(name_owner, dialog) if valid_id else "",
+                }
+            res = self._execute_dialog_reply(
+                dialog,
+                mapping_info,
+                force=True,
+                preview_only=preview_only,
+                allow_active_mapping_fallback=False,
+                trace_id=trace_id,
+                archive_scope=archive_scope,
+                name_owner=name_owner,
+                platform_session=platform_session,
+                operation_session=operation_session,
+            )
+            res["cleared_anomalies"] = clear_res["cleared_codes"]
+            res["candidate_name"] = self._dialog_display_name(name_owner, dialog)
+            return res
+
+    # ------------------------------------------------------------------ Standalone Background Hosting
+
+    def is_standalone_active_or_stopping(self) -> bool:
+        with self._state_lock:
+            return bool(self._standalone_state != "idle" or (self._thread is not None and self._thread.is_alive()))
+
+    def note_combined_run(self, run_id: str) -> None:
+        with self._state_lock:
+            self._latest_run_id = run_id
+
+    def status(self, *, combined_active: bool = False) -> dict[str, Any]:
+        with self._state_lock:
+            st = self._standalone_state
+            stopping = bool(st == "idle" and self._thread is not None and self._thread.is_alive())
+            effective_state = "combined" if (combined_active and st == "idle") else st
+            return {
+                "ok": True,
+                "state": effective_state,
+                "latest_run_id": self._latest_run_id,
+                "standalone_state": st,
+                "stopping": stopping,
+                "combined_active": bool(combined_active),
+                "poll_interval_sec": self.poll_interval_s,
+                "last_scan_at": self._last_scan_at,
+                "last_activity": self._last_activity,
+                "active_candidate_label": self._active_candidate_label,
+                "stats": dict(self._stats),
+            }
+
+    def start_standalone(self) -> dict[str, Any]:
+        stale_thread: threading.Thread | None = None
+        with self._state_lock:
+            if (
+                self._thread is not None
+                and self._thread.is_alive()
+                and self._run_cancel_event is not None
+                and self._run_cancel_event.is_set()
+            ):
+                stale_thread = self._thread
+        if stale_thread is not None and stale_thread is not threading.current_thread():
+            stale_thread.join(timeout=0.05)
+
+        with self.anomaly_monitor.hosting_transition(), self._state_lock:
+            live_thread = self._thread is not None and self._thread.is_alive()
+            token_active = self._run_cancel_event is not None and not self._run_cancel_event.is_set()
+            if live_thread:
+                if self._standalone_state == "running" and token_active:
+                    return self.status()
+                if self._standalone_state == "paused" and token_active:
+                    self._pause_event.clear()
+                    self._standalone_state = "running"
+                    self._wake_event.set()
+                    self._log("info", "已恢复独立自动回复托管监听")
+                    return self.status()
+                # Previous thread has been cancelled via stop_standalone() but is still exiting — refuse second thread!
+                if self._run_cancel_event is not None:
+                    self._run_cancel_event.set()
+                st = self.status()
+                st["ok"] = False
+                st["reason"] = "previous_worker_still_stopping"
+                st["stopping"] = True
+                st["message"] = "上一轮自动回复线程正在安全退出中，请稍候再试"
+                return st
+
+            # Allocate a brand-new per-run cancellation event (NEVER clear() an old run's Event!)
+            run_cancel = threading.Event()
+            self._latest_run_id = uuid.uuid4().hex
+            self._run_cancel_event = run_cancel
+            self._pause_event.clear()
+            self._wake_event.clear()
+            self._standalone_state = "running"
+            t = threading.Thread(
+                target=self._standalone_worker,
+                args=(run_cancel, self._latest_run_id),
+                name="electron-auto-reply-loop",
+                daemon=True,
+            )
+            self._thread = t
+            t.start()
+        self._log("info", f"已启动独立自动回复托管 v{self.app_version}：高频监听 BOSS「消息」未读红点与候选人新消息")
+        self._emit_queue_event(pending_count=0, candidate_label=None)
+        return self.status()
+
+    def pause_standalone(self) -> dict[str, Any]:
+        with self.anomaly_monitor.hosting_transition(), self._state_lock:
+            if self._standalone_state == "running":
+                self._pause_event.set()
+                self._standalone_state = "paused"
+                self._wake_event.set()
+                self._log("info", "独立自动回复托管已暂停")
+        self._emit_queue_event(pending_count=0, candidate_label=None)
+        return self.status()
+
+    def resume_standalone(self) -> dict[str, Any]:
+        return self.start_standalone()
+
+    def stop_standalone(self, *, join_timeout: float = 2.0) -> dict[str, Any]:
+        t: threading.Thread | None = None
+        with self.anomaly_monitor.hosting_transition(), self._state_lock:
+            was_active = self._standalone_state != "idle" or (self._thread is not None and self._thread.is_alive())
+            if self._run_cancel_event is not None:
+                self._run_cancel_event.set()
+            self._pause_event.clear()
+            self._wake_event.set()
+            self._standalone_state = "idle"
+            t = self._thread
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=max(0.05, float(join_timeout)))
+        with self._state_lock:
+            if self._thread is t and (t is None or not t.is_alive()):
+                self._thread = None
+        if was_active:
+            self._log("info", "独立自动回复托管已终止")
+        self._emit_queue_event(pending_count=0, candidate_label=None)
+        return self.status()
+
+    def _standalone_worker(self, run_cancel: threading.Event, run_id: str) -> None:
+        current = threading.current_thread()
+
+        def _check_cancel() -> str | None:
+            if run_cancel.is_set():
+                return "standalone_stopped"
+            with self._state_lock:
+                if self._thread is not current:
+                    return "standalone_superseded"
+                if self._pause_event.is_set() or self._standalone_state != "running":
+                    return "standalone_paused"
+            return None
+
+        try:
+            while not run_cancel.is_set():
+                with self._state_lock:
+                    if self._thread is not current:
+                        break
+                    is_paused = self._pause_event.is_set() or self._standalone_state == "paused"
+                if is_paused:
+                    self._wake_event.wait(timeout=0.4)
+                    self._wake_event.clear()
+                    continue
+                try:
+                    res = self.process_unread_round(
+                        trigger="standalone_poll",
+                        run_id=run_id,
+                        cancel_check_fn=_check_cancel,
+                    )
+                    if run_cancel.is_set():
+                        break
+                    if str(res.get("reason") or "").startswith("anomaly:"):
+                        with self._state_lock:
+                            if not run_cancel.is_set() and self._thread is current:
+                                self._pause_event.set()
+                                self._standalone_state = "paused"
+                        self._log("warning", f"自动回复检测到异常冻结，已自动暂停：{res.get('reason')}")
+                        self._emit_queue_event(pending_count=0, candidate_label=None)
+                except Exception as exc:
+                    if run_cancel.is_set():
+                        break
+                    self._log("warning", f"自动回复轮询异常：{type(exc).__name__}")
+                if run_cancel.is_set():
+                    break
+                self._wake_event.wait(timeout=self.poll_interval_s)
+                self._wake_event.clear()
+        finally:
+            with self._state_lock:
+                if self._thread is current:
+                    self._thread = None
+                    if run_cancel.is_set():
+                        self._standalone_state = "idle"

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import http.cookiejar
 import json
+import logging
 import os
 from pathlib import Path
 import random
@@ -15,6 +16,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import nullcontext
 from difflib import SequenceMatcher
 from credentials import load_bundled_setting, load_key
 from segmentation import split_reply_text
@@ -23,6 +25,58 @@ _ENGINE_ROOT = str(Path(__file__).resolve().parents[3])
 if _ENGINE_ROOT not in sys.path:
     sys.path.insert(0, _ENGINE_ROOT)
 
+_RAG_LOGGER = logging.getLogger('boss_hosting.cloud_reply')
+_VALID_RAG_TRACKS = ('job_core', 'supplemental_qa', 'reference_doc')
+
+
+def _normalize_rag_track_name(raw_value):
+    val = str(raw_value or '').strip().lower()
+    if not val:
+        return ''
+    if val in _VALID_RAG_TRACKS:
+        return val
+    if val in ('core', 'job_jd', 'jd', 'job_profile', 'job_info', 'position_core'):
+        return 'job_core'
+    if val in ('qa', 'faq', 'supplemental', 'unanswered_qa', 'qa_pair', 'qa_supplement'):
+        return 'supplemental_qa'
+    if val in ('reference', 'doc', 'document', 'company_doc', 'external_doc', 'ref_doc', 'reference_document'):
+        return 'reference_doc'
+    return ''
+
+
+def _is_internal_rag_source(src):
+    if not isinstance(src, dict):
+        return False
+    if src.get('is_internal') is True or src.get('internal') is True:
+        return True
+    for key in ('visibility', 'channel', 'audience', 'access_level', 'exposure'):
+        val = str(src.get(key) or '').strip().lower()
+        if val in ('internal', 'private', 'internal_only', 'staff_only'):
+            return True
+    return False
+
+
+def _extract_rag_source_tracks(resp, sources):
+    tracks = []
+    if isinstance(resp, dict):
+        for top_key in ('source_tracks', 'hit_tracks', 'tracks'):
+            vals = resp.get(top_key)
+            if isinstance(vals, list):
+                for item in vals:
+                    norm = _normalize_rag_track_name(item)
+                    if norm and norm not in tracks:
+                        tracks.append(norm)
+    for src in sources or []:
+        if not isinstance(src, dict):
+            continue
+        for field in ('track', 'source_track', 'track_type', 'source_type', 'doc_type', 'kind', 'layer', 'type'):
+            norm = _normalize_rag_track_name(src.get(field))
+            if norm:
+                if norm not in tracks:
+                    tracks.append(norm)
+                break
+    return tracks
+
 
 def _resolve_platform_client(cfg, explicit_client=None):
     """Resolve an authenticated Unified Recruiting Platform client when available (never raises)."""
@@ -30,19 +84,6 @@ def _resolve_platform_client(cfg, explicit_client=None):
         return explicit_client
     if isinstance(cfg, dict) and cfg.get('platform_client') is not None:
         return cfg['platform_client']
-    if isinstance(cfg, dict) and cfg.get('disable_platform_knowledge'):
-        return None
-    try:
-        import platform_client as pc_mod
-        import state_paths
-
-        if not state_paths.platform_session_path().is_file():
-            return None
-        client = pc_mod.PlatformClient()
-        if client.is_authenticated and not client.offline_mode and not client.is_guest:
-            return client
-    except Exception:
-        return None
     return None
 
 
@@ -119,11 +160,11 @@ def validate_cloud_url(value):
     return raw.rstrip('/') + '/'
 
 
-def resolve_cloud_url(cfg):
+def resolve_cloud_url(cfg, *, platform_client=None):
     raw = (
         (cfg or {}).get('cloud_url')
         or os.environ.get('BOSS_KB_URL')
-        or load_bundled_setting('rag_base_url', 'cloud_url', 'base_url')
+        or load_bundled_setting('rag_base_url', 'cloud_url', 'base_url', platform_client=platform_client)
     )
     url = validate_cloud_url(raw)
     if not url:
@@ -133,24 +174,24 @@ def resolve_cloud_url(cfg):
     return url
 
 
-def resolve_console_url(cfg, base_url=None):
+def resolve_console_url(cfg, base_url=None, *, platform_client=None):
     raw = (
         (cfg or {}).get('cloud_console_url')
         or os.environ.get('BOSS_KB_CONSOLE_URL')
-        or load_bundled_setting('rag_console_url', 'cloud_console_url', 'console_url')
+        or load_bundled_setting('rag_console_url', 'cloud_console_url', 'console_url', platform_client=platform_client)
     )
     if raw:
         return validate_cloud_url(raw)
-    base = base_url or resolve_cloud_url(cfg)
+    base = base_url or resolve_cloud_url(cfg, platform_client=platform_client)
     parsed = urllib.parse.urlparse(base)
     return f'{parsed.scheme}://{parsed.netloc}/console/'
 
 
-def resolve_cloud_username(cfg):
+def resolve_cloud_username(cfg, *, platform_client=None):
     username = str(
         (cfg or {}).get('cloud_username')
         or os.environ.get('BOSS_KB_USERNAME')
-        or load_bundled_setting('rag_username', 'cloud_username', 'username')
+        or load_bundled_setting('rag_username', 'cloud_username', 'username', platform_client=platform_client)
         or ''
     ).strip()
     if not username:
@@ -165,26 +206,32 @@ class Cloud:
         self.cfg = cfg or {}
         self.platform_client = _resolve_platform_client(self.cfg, platform_client)
         self._hook_threads = []
+        with getattr(self.platform_client, '_lock', nullcontext()):
+            scope = getattr(self.platform_client, 'candidate_name_scope', None)
+            self._candidate_owner = scope() if scope else ''
+            self._configure_connection()
+        self.jar = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(self.jar))
+        self.logged_at = 0
+        self.request_attempts = 4
+
+    def _configure_connection(self):
         self._legacy_configured = False
         if self.use_platform_knowledge():
             try:
-                self.base = resolve_cloud_url(self.cfg)
-                self.console_base = resolve_console_url(self.cfg, self.base)
-                self.username = resolve_cloud_username(self.cfg)
+                self.base = resolve_cloud_url(self.cfg, platform_client=self.platform_client)
+                self.console_base = resolve_console_url(self.cfg, self.base, platform_client=self.platform_client)
+                self.username = resolve_cloud_username(self.cfg, platform_client=self.platform_client)
                 self._legacy_configured = True
             except ValueError:
                 self.base = self.platform_client.base_url.rstrip('/') + '/'
                 self.console_base = self.base
                 self.username = str((self.platform_client.user or {}).get('username') or 'platform')
         else:
-            self.base = resolve_cloud_url(self.cfg)
-            self.console_base = resolve_console_url(self.cfg, self.base)
-            self.username = resolve_cloud_username(self.cfg)
+            self.base = resolve_cloud_url(self.cfg, platform_client=self.platform_client)
+            self.console_base = resolve_console_url(self.cfg, self.base, platform_client=self.platform_client)
+            self.username = resolve_cloud_username(self.cfg, platform_client=self.platform_client)
             self._legacy_configured = True
-        self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPCookieProcessor(self.jar))
-        self.logged_at = 0
-        self.request_attempts = 4
 
     def use_platform_knowledge(self):
         client = self.platform_client
@@ -217,25 +264,29 @@ class Cloud:
         thread.start()
         return thread
 
-    def request(self, route, payload=None, api=False, attempts=None):
+    def request(self, route, payload=None, api=False, attempts=None, *, candidate_owner=None):
         with timed_phase(self.cfg, 'cloud.request', route=route) as event:
-            result = self._request(route, payload, api, attempts)
+            result = self._request(route, payload, api, attempts, candidate_owner=candidate_owner)
             elapsed = result.get('elapsed_ms')
             if type(elapsed) in (int, float):
                 event['server_ms'] = elapsed
             return result
 
-    def _request(self, route, payload, api, attempts, *, base=None, timeout=45):
+    def _request(self, route, payload, api, attempts, *, base=None, timeout=45, candidate_owner=None):
         attempts = self.request_attempts if attempts is None else attempts
         data = None if payload is None else json.dumps(payload, ensure_ascii=False).encode('utf-8')
         headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
-        if api:
-            token = load_key(self.cfg)
-            if not token:
-                raise ValueError('cloud_api_key_required')
-            headers['X-API-Key'] = token
+        client = self.platform_client
+        with (client._lock if candidate_owner is not None else nullcontext()):
+            self._check_legacy_owner(candidate_owner)
+            if api:
+                token = load_key(self.cfg, platform_client=client)
+                if not token:
+                    raise ValueError('cloud_api_key_required')
+                headers['X-API-Key'] = token
         req = urllib.request.Request((base or self.base) + route, data=data, headers=headers)
         for attempt in range(max(1, int(attempts))):
+            self._check_legacy_owner(candidate_owner)
             started = time.perf_counter()
             try:
                 with self.opener.open(req, timeout=timeout) as response:
@@ -260,6 +311,21 @@ class Cloud:
                     time.sleep(1.5 * (attempt + 1))
                     continue
                 raise ValueError('cloud_unavailable') from None
+
+    def _check_legacy_owner(self, owner):
+        if owner is not None:
+            if owner != self._candidate_owner:
+                raise ValueError('candidate_owner_changed')
+            self.platform_client._check_candidate_owner(owner)
+
+    def request_knowledge(self, route, payload, snapshot, *, api=False):
+        if getattr(self.platform_client, 'candidate_name_scope', None):
+            owner = self._snapshot_owner(snapshot)
+            return self.request(route, payload, api=api, candidate_owner=owner)
+        return self.request(route, payload, api=api)
+
+    def _snapshot_owner(self, snapshot):
+        return snapshot.get('_candidate_owner', self._candidate_owner) or ''
 
     def login(self):
         if time.monotonic() - self.logged_at < 21600 and self.logged_at:
@@ -338,7 +404,7 @@ class Cloud:
     def search(self, project, question):
         self._scope(project)
         self.login()
-        data = self.request('api/search', {'project': project, 'question': question[:2000], 'limit': 8})
+        data = self.request_knowledge('api/search', {'project': project, 'question': question[:2000], 'limit': 8}, {})
         # Existing search endpoint also returns internal records. Never feed them into candidate replies.
         return [s for s in data.get('results', [])
                 if s.get('visibility') == 'public' and s.get('project') == project]
@@ -382,7 +448,13 @@ class Cloud:
             local_intro = not substantive and any(_platform_intro(text) for text in burst)
             local_status = len(substantive) == 1 and RECRUITING_QUESTION.fullmatch(substantive[0].strip())
             if local_intro or local_status:
-                if local_status and request.get('completed_questions'):
+                if local_status and self.use_platform_knowledge():
+                    company_id, job_id, _ = self._resolve_atomic_platform_scope(request, request['snapshot'])
+                    if company_id is None or job_id is None:
+                        return {'action': 'manual', 'text': '会话岗位映射未核实，请人工确认', 'sources': []}
+                    message = next(message for message in active if message['text'] == substantive[0])
+                    local = self.recruiting_reply(request['snapshot'], message)
+                elif local_status and request.get('completed_questions'):
                     if request['snapshot'].get('job_recruiting_active') is not True:
                         return {'action': 'manual', 'text': '当天的岗位招聘状态未核实，请人工确认', 'sources': []}
                     local = {'action': 'reply', 'text': '这个岗位目前还在招',
@@ -399,6 +471,8 @@ class Cloud:
                 try:
                     return self._generate_via_platform_knowledge(request)
                 except Exception as exc:
+                    if getattr(exc, 'code', None) == 'candidate_owner_changed':
+                        raise
                     if not self._legacy_configured:
                         raise ValueError('cloud_unavailable') from exc
             caps = self.capabilities()
@@ -419,6 +493,8 @@ class Cloud:
             try:
                 return self._generate_via_platform_knowledge(request)
             except Exception as exc:
+                if getattr(exc, 'code', None) == 'candidate_owner_changed':
+                    raise
                 if not self._legacy_configured:
                     raise ValueError('cloud_unavailable') from exc
         result = self._generate(request)
@@ -467,11 +543,11 @@ class Cloud:
             or snapshot.get('conversation_id')
             or ''
         ).strip() or None
-        job_title = str(
-            snapshot.get('job_title')
-            or (client.active_mapping or {}).get('boss_published_title')
-            or ''
-        ).strip()
+        job_title = str(snapshot.get('job_title') or '').strip()
+        if not job_title and job_id is not None:
+            active_map = client.active_mapping or {}
+            if active_map.get('job_id') == job_id:
+                job_title = str(active_map.get('boss_published_title') or '').strip()
         outbound_msgs = []
         if str(question or '').strip():
             outbound_msgs.append({
@@ -499,6 +575,7 @@ class Cloud:
                 job_id=job_id,
                 job_title=job_title,
                 enqueue_on_failure=True,
+                candidate_owner=self._snapshot_owner(snapshot),
             )
 
         self._spawn_platform_hook('platform-chat-ingest', _send)
@@ -527,9 +604,115 @@ class Cloud:
                 topic_category=str(topic_category or 'general').strip() or 'general',
                 context_messages=context_msgs,
                 enqueue_on_failure=True,
+                candidate_owner=self._snapshot_owner(snapshot),
             )
 
         self._spawn_platform_hook('platform-unanswered-report', _send)
+
+    def commit_deferred_side_effects(self, gen_result, *, sent_reply_text=None):
+        """Commit deferred chats/ingest(sent) and unanswered-question hooks ONLY after verified send receipt."""
+        if not isinstance(gen_result, dict):
+            return False
+        eff = gen_result.get('deferred_platform_effects')
+        if not isinstance(eff, dict):
+            return False
+        actual_text = str(
+            sent_reply_text if sent_reply_text is not None else (gen_result.get('text') or '')
+        ).strip()
+        question = str(eff.get('question') or '').strip()
+        snapshot = eff.get('snapshot') if isinstance(eff.get('snapshot'), dict) else {}
+        dialogue = eff.get('dialogue') if isinstance(eff.get('dialogue'), list) else []
+        job_id = eff.get('job_id')
+        company_id = eff.get('company_id')
+        if eff.get('report_unanswered'):
+            self._dispatch_unanswered_question(
+                question=question,
+                snapshot=snapshot,
+                dialogue=dialogue,
+                job_id=job_id,
+                company_id=company_id,
+                topic_category=eff.get('topic_category') or 'general',
+            )
+        if eff.get('ingest_chat', True) and (actual_text or question):
+            self._dispatch_chat_ingest(
+                snapshot=snapshot,
+                question=question,
+                reply_text=actual_text,
+                reply_source=str(eff.get('reply_source') or 'auto_rag'),
+                job_id=job_id,
+                company_id=company_id,
+            )
+        return True
+
+    def _resolve_atomic_platform_scope(self, request, snapshot):
+        """Resolve ``(company_id, job_id, has_scope)`` as an atomic pair without cross-mapping splicing."""
+        allow_active_fallback = bool(request.get('allow_active_mapping_fallback', True))
+
+        def _lookup_company_for_same_job(target_jid):
+            if target_jid is None or self.platform_client is None:
+                return None
+            try:
+                target_int = int(target_jid)
+            except (TypeError, ValueError):
+                return None
+            candidates = []
+            active_m = getattr(self.platform_client, 'active_mapping', None)
+            if isinstance(active_m, dict):
+                candidates.append(active_m)
+            daily_fn = getattr(self.platform_client, 'daily_mappings_list', None)
+            if callable(daily_fn):
+                try:
+                    candidates.extend(m for m in (daily_fn() or []) if isinstance(m, dict))
+                except Exception:
+                    pass
+            for m in candidates:
+                try:
+                    if m.get('job_id') is not None and int(m.get('job_id')) == target_int:
+                        if m.get('company_id') is not None:
+                            return int(m.get('company_id'))
+                except (TypeError, ValueError):
+                    continue
+            return None
+
+        req_has_pair = (
+            request.get('platform_job_id') is not None
+            or request.get('platform_company_id') is not None
+        )
+        snap_has_pair = (
+            snapshot.get('platform_job_id') is not None
+            or snapshot.get('platform_company_id') is not None
+        )
+        cfg_has_pair = (
+            self.cfg.get('platform_job_id') is not None
+            or self.cfg.get('platform_company_id') is not None
+        )
+
+        if req_has_pair:
+            job_id = request.get('platform_job_id')
+            company_id = request.get('platform_company_id')
+            if job_id is not None and company_id is None:
+                company_id = _lookup_company_for_same_job(job_id)
+            return company_id, job_id, True
+
+        if snap_has_pair:
+            job_id = snapshot.get('platform_job_id')
+            company_id = snapshot.get('platform_company_id')
+            if job_id is not None and company_id is None:
+                company_id = _lookup_company_for_same_job(job_id)
+            return company_id, job_id, True
+
+        if cfg_has_pair:
+            job_id = self.cfg.get('platform_job_id')
+            company_id = self.cfg.get('platform_company_id')
+            if job_id is not None and company_id is None:
+                company_id = _lookup_company_for_same_job(job_id)
+            return company_id, job_id, True
+
+        if allow_active_fallback:
+            mapping = (self.platform_client.active_mapping or {}) if self.platform_client is not None else {}
+            return mapping.get('company_id'), mapping.get('job_id'), True
+
+        return None, None, False
 
     def _generate_via_platform_knowledge(self, request):
         """Primary cloud auto-reply path: query Unified Platform SQL Knowledge Base
@@ -574,61 +757,146 @@ class Cloud:
         if len(question) > 2000:
             raise ValueError('candidate_question_too_long')
 
-        mapping = self.platform_client.active_mapping or {}
-        job_id = (
-            snapshot.get('platform_job_id')
-            or request.get('platform_job_id')
-            or mapping.get('job_id')
-            or self.cfg.get('platform_job_id')
-        )
-        company_id = (
-            snapshot.get('platform_company_id')
-            or request.get('platform_company_id')
-            or mapping.get('company_id')
-            or self.cfg.get('platform_company_id')
-        )
-        scope = 'job' if job_id is not None else ('company' if company_id is not None else 'global')
+        preview_only = bool(request.get('preview_only'))
+        defer_side_effects = bool(request.get('defer_side_effects') or preview_only)
+        company_id, job_id, has_valid_scope = self._resolve_atomic_platform_scope(request, snapshot)
+        if not has_valid_scope:
+            return {
+                'action': 'manual',
+                'reason': 'job_mapping_required',
+                'text': '会话岗位未匹配到明确云端映射，已转人工处理，避免串岗回复',
+                'sources': [],
+                'source_tracks': [],
+                'rag_channel': 'external',
+                'include_internal': False,
+                'knowledge_source': 'platform_sql_knowledge',
+                'needs_verification': False,
+            }
+        norm_job_id = int(job_id) if job_id is not None else None
+        norm_company_id = int(company_id) if company_id is not None else None
+        scope = 'job' if norm_job_id is not None else ('company' if norm_company_id is not None else 'global')
         identity_id = str(self.cfg.get('reply_identity') or 'hr-sim').strip() or 'hr-sim'
         conversation = [
-            {'role': m['role'], 'text': m['text']}
+            {'role': 'hr' if m['role'] == 'recruiter' else 'candidate', 'text': m['text']}
             for m in dialogue[-20:]
         ]
 
+        started = time.perf_counter()
         resp = self.platform_client.query_knowledge(
             question,
-            job_id=int(job_id) if job_id is not None else None,
-            company_id=int(company_id) if company_id is not None else None,
+            job_id=norm_job_id,
+            company_id=norm_company_id,
             scope=scope,
             identity_id=identity_id,
             conversation=conversation,
             limit=6,
+            channel='external',
+            include_internal=False,
+            candidate_owner=self._snapshot_owner(snapshot),
         )
-        sources = resp.get('sources') if isinstance(resp.get('sources'), list) else []
+        raw_sources = resp.get('sources') if isinstance(resp.get('sources'), list) else []
+        leaked_internal_count = int(resp.get('blocked_internal_sources') or 0)
+        sources = []
+        for src in raw_sources:
+            if _is_internal_rag_source(src):
+                leaked_internal_count += 1
+                continue
+            if isinstance(src, dict):
+                item = dict(src)
+                for field in ('track', 'source_track', 'track_type', 'source_type', 'doc_type', 'kind', 'layer', 'type'):
+                    norm = _normalize_rag_track_name(item.get(field))
+                    if norm:
+                        item.setdefault('track', norm)
+                        break
+                sources.append(item)
+            else:
+                sources.append(src)
+
+        source_tracks = _extract_rag_source_tracks(resp, sources)
+        tracks_csv = ','.join(source_tracks) if source_tracks else 'none'
+        emit(
+            self.cfg,
+            'platform.knowledge_query',
+            started,
+            channel='external',
+            include_internal=False,
+            scope=scope,
+            job_id=int(job_id) if job_id is not None else None,
+            company_id=int(company_id) if company_id is not None else None,
+            source_tracks=source_tracks,
+            source_count=len(sources),
+            blocked_internal_sources=leaked_internal_count,
+            needs_verification=bool(resp.get('needs_verification')),
+        )
+        _RAG_LOGGER.info(
+            'platform_rag_query channel=external include_internal=False scope=%s job_id=%s tracks=%s sources=%d blocked_internal=%d needs_verification=%s',
+            scope,
+            job_id,
+            tracks_csv,
+            len(sources),
+            leaked_internal_count,
+            bool(resp.get('needs_verification')),
+        )
+
+        if leaked_internal_count > 0:
+            _RAG_LOGGER.warning(
+                'platform_rag_internal_source_blocked channel=external job_id=%s blocked_internal=%d',
+                job_id,
+                leaked_internal_count,
+            )
+            return {
+                'action': 'manual',
+                'text': '命中内部参考文档，已拦截对外自动回复，请人工处理',
+                'sources': sources,
+                'source_tracks': source_tracks,
+                'rag_channel': 'external',
+                'include_internal': False,
+                'blocked_internal_sources': leaked_internal_count,
+                'knowledge_source': 'platform_sql_knowledge',
+                'needs_verification': True,
+            }
 
         if resp.get('needs_verification'):
             fallback_result = self.verification_reply(request, dialogue, question)
             fallback_result['knowledge_source'] = 'platform_sql_knowledge'
             fallback_result['needs_verification'] = True
+            fallback_result['source_tracks'] = source_tracks
+            fallback_result['rag_channel'] = 'external'
+            fallback_result['include_internal'] = False
             if sources:
                 fallback_result['sources'] = sources
             if not request.get('_single') and fallback_result.get('action') == 'reply':
                 fallback_result = finalize_reply(snapshot, fallback_result)
-            self._dispatch_unanswered_question(
-                question=question,
-                snapshot=snapshot,
-                dialogue=dialogue,
-                job_id=int(job_id) if job_id is not None else None,
-                company_id=int(company_id) if company_id is not None else None,
-                topic_category=resp.get('topic_category') or 'general',
-            )
-            self._dispatch_chat_ingest(
-                snapshot=snapshot,
-                question=question,
-                reply_text=fallback_result.get('text', '') if fallback_result.get('action') == 'reply' else '',
-                reply_source='fallback',
-                job_id=int(job_id) if job_id is not None else None,
-                company_id=int(company_id) if company_id is not None else None,
-            )
+            if not preview_only:
+                if defer_side_effects:
+                    fallback_result['deferred_platform_effects'] = {
+                        'question': question,
+                        'snapshot': snapshot,
+                        'dialogue': dialogue,
+                        'job_id': norm_job_id,
+                        'company_id': norm_company_id,
+                        'reply_source': 'fallback',
+                        'report_unanswered': True,
+                        'ingest_chat': fallback_result.get('action') == 'reply',
+                        'topic_category': resp.get('topic_category') or 'general',
+                    }
+                else:
+                    self._dispatch_unanswered_question(
+                        question=question,
+                        snapshot=snapshot,
+                        dialogue=dialogue,
+                        job_id=norm_job_id,
+                        company_id=norm_company_id,
+                        topic_category=resp.get('topic_category') or 'general',
+                    )
+                    self._dispatch_chat_ingest(
+                        snapshot=snapshot,
+                        question=question,
+                        reply_text=fallback_result.get('text', '') if fallback_result.get('action') == 'reply' else '',
+                        reply_source='fallback',
+                        job_id=norm_job_id,
+                        company_id=norm_company_id,
+                    )
             return fallback_result
 
         segments = self._extract_platform_reply_segments(resp)
@@ -636,14 +904,31 @@ class Cloud:
             fallback_result = self.verification_reply(request, dialogue, question)
             fallback_result['knowledge_source'] = 'platform_sql_knowledge'
             fallback_result['needs_verification'] = True
-            self._dispatch_unanswered_question(
-                question=question,
-                snapshot=snapshot,
-                dialogue=dialogue,
-                job_id=int(job_id) if job_id is not None else None,
-                company_id=int(company_id) if company_id is not None else None,
-                topic_category=resp.get('topic_category') or 'general',
-            )
+            fallback_result['source_tracks'] = source_tracks
+            fallback_result['rag_channel'] = 'external'
+            fallback_result['include_internal'] = False
+            if not preview_only:
+                if defer_side_effects:
+                    fallback_result['deferred_platform_effects'] = {
+                        'question': question,
+                        'snapshot': snapshot,
+                        'dialogue': dialogue,
+                        'job_id': norm_job_id,
+                        'company_id': norm_company_id,
+                        'reply_source': 'fallback',
+                        'report_unanswered': True,
+                        'ingest_chat': fallback_result.get('action') == 'reply',
+                        'topic_category': resp.get('topic_category') or 'general',
+                    }
+                else:
+                    self._dispatch_unanswered_question(
+                        question=question,
+                        snapshot=snapshot,
+                        dialogue=dialogue,
+                        job_id=norm_job_id,
+                        company_id=norm_company_id,
+                        topic_category=resp.get('topic_category') or 'general',
+                    )
             return fallback_result
 
         text = ' '.join(segments)
@@ -652,6 +937,9 @@ class Cloud:
                 'action': 'manual',
                 'text': '生成内容包含内部提示或引用标记，需要人工处理',
                 'sources': sources,
+                'source_tracks': source_tracks,
+                'rag_channel': 'external',
+                'include_internal': False,
                 'knowledge_source': 'platform_sql_knowledge',
                 'needs_verification': False,
             }
@@ -661,19 +949,36 @@ class Cloud:
             'text': text,
             'segments': segments,
             'sources': sources,
+            'source_tracks': source_tracks,
+            'rag_channel': 'external',
+            'include_internal': False,
             'knowledge_source': 'platform_sql_knowledge',
             'needs_verification': False,
         }
         if not request.get('_single'):
             result = add_reply_guidance(request, finalize_reply(snapshot, result))
-        self._dispatch_chat_ingest(
-            snapshot=snapshot,
-            question=question,
-            reply_text=result.get('text', ''),
-            reply_source='auto_rag',
-            job_id=int(job_id) if job_id is not None else None,
-            company_id=int(company_id) if company_id is not None else None,
-        )
+        if not preview_only:
+            if defer_side_effects:
+                result['deferred_platform_effects'] = {
+                    'question': question,
+                    'snapshot': snapshot,
+                    'dialogue': dialogue,
+                    'job_id': norm_job_id,
+                    'company_id': norm_company_id,
+                    'reply_source': 'auto_rag',
+                    'report_unanswered': False,
+                    'ingest_chat': True,
+                    'topic_category': resp.get('topic_category') or 'general',
+                }
+            else:
+                self._dispatch_chat_ingest(
+                    snapshot=snapshot,
+                    question=question,
+                    reply_text=result.get('text', ''),
+                    reply_source='auto_rag',
+                    job_id=norm_job_id,
+                    company_id=norm_company_id,
+                )
         return result
 
     def recruiting_reply(self, snapshot, message):
@@ -729,11 +1034,11 @@ class Cloud:
                    '一条消息包含多个问题时必须拆成多个独立问题回复。' + REPLY_GUIDANCE)[-6000:]
         raw_items, evidence = [], []
         if cloud_questions:
-            result = self.request('api/v1/reply', {
+            result = self.request_knowledge('api/v1/reply', {
                 'company': project, 'position': position, 'question': cloud_questions[-1]['text'],
                 'turn_messages': [m['text'] for m in cloud_questions], 'background_context': context,
                 'identity': self.cfg.get('reply_identity', 'hr-sim'), 'include_sources': True, 'limit': 8,
-            }, api=True)
+            }, snapshot, api=True)
             scope = result.get('scope') or {}
             if (result.get('ok') is not True or result.get('mode') != 'hr'
                     or scope.get('company') != project or scope.get('position') != position):
@@ -972,17 +1277,17 @@ class Cloud:
             position = snapshot.get('knowledge_position')
             if not position:
                 raise ValueError('cloud_position_mapping_required')
-            result = self.request('api/v1/reply', {'company': project, 'position': position,
+            result = self.request_knowledge('api/v1/reply', {'company': project, 'position': position,
                 'question': question, 'conversation': context, 'identity': self.cfg.get('reply_identity', 'hr-sim'),
-                'include_sources': True, 'limit': 8}, api=True)
+                'include_sources': True, 'limit': 8}, snapshot, api=True)
             scope = result.get('scope', {})
             if (not result.get('ok') or result.get('mode') != 'hr' or
                     scope.get('company') != project or scope.get('position') != position):
                 raise ValueError('cloud_reply_target_mismatch')
         else:
             # Compatibility only for an explicitly capability-verified isolated legacy service.
-            result = self.request('api/hr-reply', {'project': project, 'question': question,
-                                  'conversation': context, 'stateless': True, 'limit': 8})
+            result = self.request_knowledge('api/hr-reply', {'project': project, 'question': question,
+                                  'conversation': context, 'stateless': True, 'limit': 8}, snapshot)
         if result.get('context_scope') != 'request' or result.get('conversation_saved') is not False:
             raise ValueError('cloud_context_isolation_not_confirmed')
         if result.get('needs_verification') is not False:

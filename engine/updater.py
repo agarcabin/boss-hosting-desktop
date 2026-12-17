@@ -28,9 +28,10 @@ import shutil
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, BinaryIO, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,11 +39,13 @@ from zipfile import ZipFile
 
 import state_paths
 
-APP_VERSION = "0.0.1"
+APP_VERSION = "0.3.0"
 DEFAULT_RELEASE_CHANNEL = "stable"
 DEFAULT_GITHUB_REPO = "agarcabin/boss-hosting-desktop"
 DEFAULT_UPDATE_TIMEOUT_SECONDS = 8.0
 DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 120.0
+PAIR_PREFLIGHT_MIN_VERSION = "0.0.2-beta.21"
+PAIR_PREFLIGHT_TIMEOUT_MS = 15000
 
 # Legacy pre-reset archived v0.1.0 guards
 LEGACY_PRE_RESET_VERSIONS = frozenset({"0.1.0"})
@@ -211,6 +214,14 @@ def infer_release_channel(version: str, explicit_channel: str = "", prerelease: 
     return "stable"
 
 
+def _has_valid_http_url(raw: Any) -> bool:
+    text = str(raw or "").strip()
+    if not text:
+        return False
+    parsed = urllib.parse.urlparse(text)
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+
+
 def is_candidate_eligible(
     *,
     current_version: str,
@@ -223,6 +234,7 @@ def is_candidate_eligible(
     manifest_epoch: Any = None,
     download_url: str = "",
     portable_url: str = "",
+    require_installable_asset: bool = False,
 ) -> tuple[bool, str]:
     """Evaluate whether a candidate release should be offered to ``current_version``.
 
@@ -254,6 +266,14 @@ def is_candidate_eligible(
 
     if compare_versions(cur.normalized, cand.normalized) >= 0:
         return False, "up_to_date"
+
+    if require_installable_asset:
+        if not (_has_valid_http_url(download_url) or _has_valid_http_url(portable_url)):
+            return False, "no_installable_asset"
+    elif cur.is_prerelease and (not cand.is_prerelease) and cur.core == cand.core:
+        # Never treat a same-core stable placeholder (e.g. 0.0.1 with empty URL) as newer than 0.0.1-beta.N
+        if not (_has_valid_http_url(download_url) or _has_valid_http_url(portable_url)):
+            return False, "no_installable_asset"
 
     return True, "update_available"
 
@@ -320,14 +340,15 @@ def detect_install_layout(install_dir: Path | str | None = None) -> dict[str, An
 
 
 def compute_file_sha256(file_path: Path | str) -> str:
-    h = hashlib.sha256()
     with Path(file_path).open("rb") as fh:
-        while True:
-            chunk = fh.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest().lower()
+        return _stream_sha256(fh)
+
+
+def _stream_sha256(stream: BinaryIO) -> str:
+    h = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(65536), b""):
+        h.update(chunk)
+    return h.hexdigest()
 
 
 def verify_file_sha256(file_path: Path | str, expected_sha256: str) -> str:
@@ -346,7 +367,7 @@ def verify_file_sha256(file_path: Path | str, expected_sha256: str) -> str:
     return actual_hex
 
 
-def safe_extract_zip(zip_path: Path | str, target_dir: Path | str) -> list[str]:
+def safe_extract_zip(zip_path: Path | str | BinaryIO, target_dir: Path | str) -> list[str]:
     """Extract ZIP archive into ``target_dir`` with strict Zip-Slip path traversal protection."""
     dest_root = Path(target_dir).resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
@@ -373,6 +394,10 @@ def _ps_quote(value: str) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
+def requires_pair_preflight(version: str) -> bool:
+    return parse_version(version) is not None and compare_versions(version, PAIR_PREFLIGHT_MIN_VERSION) >= 0
+
+
 def generate_portable_apply_scripts(
     *,
     staged_dir: Path | str,
@@ -381,6 +406,10 @@ def generate_portable_apply_scripts(
     wait_pids: list[int] | None = None,
     relaunch_exe_name: str = "boss-hosting-desktop.exe",
     script_dir: Path | str | None = None,
+    archive: Path | str | None = None,
+    trusted_sha256: str = "",
+    previous_host_sha256: str = "",
+    previous_engine_hashes: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Generate safe Windows PowerShell + CMD updater scripts for portable hot-swap.
 
@@ -392,6 +421,56 @@ def generate_portable_apply_scripts(
     """
     staged = Path(staged_dir).resolve()
     install = Path(install_dir).resolve()
+    target_version = target_version.strip().removeprefix("v")
+    if parse_version(target_version) is None:
+        raise UpdateError("便携更新目标版本无效", code="invalid_target_version")
+    preflight = requires_pair_preflight(target_version)
+    if preflight:
+        if archive is None or not _SHA256_RE.fullmatch(trusted_sha256):
+            raise UpdateError("便携更新缺少可信发行包及摘要", code="untrusted_portable_release")
+        if staged.is_relative_to(install) or install.is_relative_to(staged):
+            raise UpdateError("预检暂存目录须与安装目录隔离", code="unsafe_portable_staging")
+        with Path(archive).open("rb") as stream:
+            if _stream_sha256(stream) != trusted_sha256.lower():
+                raise UpdateError("便携更新包与可信发行摘要不符", code="sha256_mismatch")
+            stream.seek(0)
+            staged.mkdir()
+            safe_extract_zip(stream, staged)
+    staged_exe = staged / relaunch_exe_name
+    staged_engine = staged / "engine"
+    if (
+        not staged_exe.is_file()
+        or staged_exe.stat().st_size == 0
+        or not (staged_engine / "hosting_sidecar" / "server.py").is_file()
+    ):
+        raise UpdateError("便携更新包缺少完整宿主或引擎", code="incomplete_portable_payload")
+    hash_root = staged if preflight else staged_engine
+    file_hashes = {
+        path.relative_to(staged).as_posix(): compute_file_sha256(path)
+        for path in sorted(hash_root.rglob("*")) if path.is_file()
+    }
+    engine_hashes = [
+        {"path": path.removeprefix("engine/"), "sha256": digest}
+        for path, digest in file_hashes.items() if path.startswith("engine/")
+    ]
+    stage_hashes = [
+        {"path": path, "sha256": digest} for path, digest in file_hashes.items()
+    ] if preflight else []
+    host_hash = file_hashes[relaunch_exe_name] if preflight else compute_file_sha256(staged_exe)
+    previous_files = [{"path": path, "sha256": digest} for path, digest in (previous_engine_hashes or {}).items()]
+    # Older hosts do not understand the verify-only switch. Grant that exemption
+    # only to the exact legacy version found at prepare time and matched at apply.
+    prepared_source_version = ""
+    try:
+        installed = json.loads((install / "engine/version.json").read_text(encoding="utf-8-sig"))
+        version = installed["version"]
+        if parse_version(version) and version not in LEGACY_PRE_RESET_VERSIONS:
+            prepared_source_version = version
+    except (OSError, KeyError, ValueError, TypeError):
+        # The deployed engine can still identify its own build while version.json
+        # is locked. At apply time both the PE and engine must match this value.
+        prepared_source_version = APP_VERSION
+    legacy_host = prepared_source_version if not requires_pair_preflight(prepared_source_version) else ""
     out_dir = Path(script_dir).resolve() if script_dir is not None else staged.parent
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -400,26 +479,39 @@ def generate_portable_apply_scripts(
     log_path = out_dir / "apply-portable-update.log"
 
     pid_literals = ",".join(str(int(p)) for p in (wait_pids or []) if int(p) > 0)
-    ps1_content = f"""# Boss Hosting Desktop Safe Portable Hot-Updater (v{target_version})
+    ps1_content = f"""# Boss Hosting Desktop Portable Updater
 $ErrorActionPreference = 'Stop'
 $StagedDir = {_ps_quote(str(staged))}
 $InstallDir = {_ps_quote(str(install))}
 $ExeName = {_ps_quote(relaunch_exe_name)}
+$TargetVersion = {_ps_quote(target_version)}
+$TargetChannel = {_ps_quote(infer_release_channel(target_version))}
 $LogPath = {_ps_quote(str(log_path))}
 $WaitPids = @({pid_literals})
+$HostHash = '{host_hash}'
+$PreviousHostHash = {_ps_quote(previous_host_sha256)}
+$PreviousFiles = ConvertFrom-Json -InputObject {_ps_quote(json.dumps(previous_files))}
+$EngineHashes = ConvertFrom-Json -InputObject {_ps_quote(json.dumps(engine_hashes, ensure_ascii=False))}
+$StageHashes = ConvertFrom-Json -InputObject {_ps_quote(json.dumps(stage_hashes, ensure_ascii=False))}
+$RunPairPreflight = {'$true' if preflight else '$false'}
 
 function Write-Log($msg) {{
     $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
-    Add-Content -Path $LogPath -Value "[$ts] $msg" -Encoding UTF8
+    Add-Content -LiteralPath $LogPath -Value "[$ts] $msg" -Encoding UTF8 -ErrorAction Continue
 }}
 
-Write-Log "Starting portable update to v{target_version}"
+Write-Log "Starting portable update to v$TargetVersion"
 foreach ($procId in $WaitPids) {{
     $deadline = (Get-Date).AddSeconds(30)
     while ((Get-Date) -lt $deadline) {{
         $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
         if (-not $p) {{ break }}
         Start-Sleep -Milliseconds 300
+    }}
+    if (Get-Process -Id $procId -ErrorAction SilentlyContinue) {{
+        $message = "Portable update aborted: process $procId is still running. Close it before retrying."
+        Write-Log $message
+        throw $message
     }}
 }}
 # Also wait for any remaining host EXE in InstallDir to release file lock
@@ -432,62 +524,310 @@ while ((Get-Date) -lt $lockDeadline) {{
     if (-not $running) {{ break }}
     Start-Sleep -Milliseconds 350
 }}
-Start-Sleep -Milliseconds 400
-
-# Replace host EXE atomically with backup rollback on failure
-$stagedExe = Join-Path $StagedDir $ExeName
-if (Test-Path $stagedExe) {{
-    $backupExe = "$targetExe.bak"
-    if (Test-Path $targetExe) {{
-        Copy-Item -Path $targetExe -Destination $backupExe -Force
-    }}
-    try {{
-        Copy-Item -Path $stagedExe -Destination $targetExe -Force
-        if (Test-Path $backupExe) {{ Remove-Item -Path $backupExe -Force -ErrorAction SilentlyContinue }}
-        Write-Log "Replaced host executable successfully"
-    }} catch {{
-        Write-Log "Failed to replace host executable: $_"
-        if (Test-Path $backupExe) {{ Copy-Item -Path $backupExe -Destination $targetExe -Force -ErrorAction SilentlyContinue }}
-        throw
-    }}
+if ($running) {{
+    $message = 'Portable update aborted: host is still running. Close it before retrying.'
+    Write-Log $message
+    throw $message
 }}
 
-# Replace engine/ directory while strictly preserving runtime/ and any user files
-$stagedEngine = Join-Path $StagedDir 'engine'
 $targetEngine = Join-Path $InstallDir 'engine'
-if (Test-Path $stagedEngine) {{
-    $backupEngine = Join-Path $InstallDir 'engine.bak'
-    if (Test-Path $backupEngine) {{ Remove-Item -Path $backupEngine -Recurse -Force -ErrorAction SilentlyContinue }}
-    if (Test-Path $targetEngine) {{
-        Move-Item -Path $targetEngine -Destination $backupEngine -Force
-    }}
+$work = Join-Path $InstallDir '.portable-update'
+$pending = Join-Path $work 'pending'
+$recovery = Join-Path $work 'RECOVERY.txt'
+$nextExe = Join-Path $work 'next.exe'
+$nextEngine = Join-Path $work 'next-engine'
+$backupExe = Join-Path $work 'previous.exe'
+$backupEngine = Join-Path $work 'previous-engine'
+$saved = $null
+$recoveredJournal = $false
+
+function Get-Digest($path) {{
+    if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw "Unexpected file reparse point." }}
+    # A Windows PowerShell child can inherit pwsh's incompatible Utility module.
+    $stream = [IO.File]::OpenRead($path)
     try {{
-        Copy-Item -Path $stagedEngine -Destination $targetEngine -Recurse -Force
-        if (Test-Path $backupEngine) {{ Remove-Item -Path $backupEngine -Recurse -Force -ErrorAction SilentlyContinue }}
-        Write-Log "Replaced engine directory successfully (runtime/ preserved)"
-    }} catch {{
-        Write-Log "Failed to replace engine directory: $_"
-        if (Test-Path $backupEngine) {{
-            if (Test-Path $targetEngine) {{ Remove-Item -Path $targetEngine -Recurse -Force -ErrorAction SilentlyContinue }}
-            Move-Item -Path $backupEngine -Destination $targetEngine -Force -ErrorAction SilentlyContinue
+        $sha256 = [Security.Cryptography.SHA256]::Create()
+        try {{
+            $actual = [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '')
+        }} finally {{
+            $sha256.Dispose()
         }}
-        throw
+    }} finally {{
+        $stream.Dispose()
+    }}
+    return $actual
+}}
+
+function Assert-Hash($path, $expected) {{
+    if ((Get-Digest $path) -ne $expected) {{
+        throw "Portable update payload hash mismatch: $path"
     }}
 }}
 
-if (Test-Path $targetExe) {{
-    Write-Log "Relaunching $targetExe"
-    Start-Process -FilePath $targetExe -WorkingDirectory $InstallDir
+function Assert-TargetVersion($exe, $engine) {{
+    $hostVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion
+    $engineVersion = Get-Content -LiteralPath (Join-Path $engine 'version.json') -Raw | ConvertFrom-Json
+    $engineUpdater = Get-Content -LiteralPath (Join-Path $engine 'updater.py') -Raw
+    $appVersion = [regex]::Match($engineUpdater, '(?m)^APP_VERSION = "([^"]+)"\\r?$').Groups[1].Value
+    if ($hostVersion -cne $TargetVersion -or $engineVersion.version -cne $TargetVersion -or
+        $appVersion -cne $TargetVersion -or $engineVersion.name -cne 'boss-hosting-desktop' -or
+        $engineVersion.channel -cne $TargetChannel -or $engineVersion.epoch -ne 2) {{
+        throw "Portable update component version mismatch for $TargetChannel v${{TargetVersion}}: host='$hostVersion', engine='$($engineVersion.version)', updater='$appVersion'."
+    }}
 }}
-Write-Log "Portable update to v{target_version} finished"
+
+function Invoke-PairPreflight {{
+    $entries = @(Get-Item -LiteralPath $StagedDir -Force) + @(Get-ChildItem -LiteralPath $StagedDir -Recurse -Force)
+    if ($entries | Where-Object {{ $_.Attributes -band [IO.FileAttributes]::ReparsePoint }}) {{
+        throw 'Portable preflight payload contains a reparse point.'
+    }}
+    if (@($entries | Where-Object {{ -not $_.PSIsContainer }}).Count -ne @($StageHashes).Count) {{
+        throw 'Portable preflight payload file count mismatch.'
+    }}
+    foreach ($entry in $StageHashes) {{
+        Assert-Hash (Join-Path $StagedDir $entry.path) $entry.sha256
+    }}
+    Assert-TargetVersion (Join-Path $StagedDir $ExeName) (Join-Path $StagedDir 'engine')
+    Invoke-HostCheck $StagedDir 'staged payload'
+}}
+
+function Invoke-HostCheck($directory, $description) {{
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = Join-Path $directory $ExeName
+    $start.WorkingDirectory = $directory
+    $start.Arguments = '--verify-installed-pair'
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $process = [Diagnostics.Process]::Start($start)
+    try {{
+        if (-not $process.WaitForExit({PAIR_PREFLIGHT_TIMEOUT_MS})) {{
+            if (-not $process.HasExited) {{ $process.Kill() }}
+            throw 'Portable host pair preflight timed out.'
+        }}
+        if ($process.ExitCode -ne 0) {{
+            throw "Portable host pair preflight rejected the $description (exit $($process.ExitCode))."
+        }}
+    }} finally {{
+        $process.Dispose()
+    }}
+}}
+
+# The filesystem provider's Move-Item falls back to moving children individually on
+# Windows sharing violations. These same-volume renames either move one name or fail.
+function Move-PortableComponent($LiteralPath, $Destination) {{
+    if ([IO.Directory]::Exists($LiteralPath)) {{
+        [IO.Directory]::Move($LiteralPath, $Destination)
+    }} else {{
+        [IO.File]::Move($LiteralPath, $Destination)
+    }}
+}}
+
+function Save-Workspace {{
+    $destination = Join-Path $InstallDir ('.portable-backup-' + [guid]::NewGuid().ToString('N'))
+    Move-PortableComponent $work $destination
+    Write-Log "Retained portable transaction at $destination"
+    return $destination
+}}
+
+function Get-TreeManifest($root) {{
+    $rootItem = Get-Item -LiteralPath $root -Force
+    if (-not $rootItem.PSIsContainer -or ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{
+        throw 'Expected an ordinary engine directory.'
+    }}
+    foreach ($item in Get-ChildItem -LiteralPath $root -Recurse -Force) {{
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw 'Unexpected engine reparse point.' }}
+        if (-not $item.PSIsContainer) {{
+            [pscustomobject]@{{path=$item.FullName.Substring($rootItem.FullName.Length + 1); sha256=(Get-Digest $item.FullName)}}
+        }}
+    }}
+}}
+
+function Assert-Tree($root, $manifest) {{
+    $entries = @(Get-TreeManifest $root)
+    if ($entries.Count -ne @($manifest).Count) {{ throw 'Engine file set mismatch.' }}
+    $expected = @{{}}
+    foreach ($entry in $manifest) {{ $expected.Add($entry.path.Replace('/', '\\'), $entry.sha256) }}
+    foreach ($entry in $entries) {{
+        if ($expected[$entry.path] -ne $entry.sha256) {{ throw 'Engine file set or hash mismatch.' }}
+    }}
+}}
+
+function Restore-Previous {{
+    try {{
+        $directories = @('previous-engine','next-engine','failed-engine')
+        $files = @('pending','RECOVERY.txt','atomic-v1.json','previous.exe','next.exe','failed.exe')
+        foreach ($item in Get-ChildItem -LiteralPath $work -Force) {{
+            $allowed = if ($item.PSIsContainer) {{ $directories }} else {{ $files }}
+            if ($item.Name -notin $allowed -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{
+                throw 'Unknown or ambiguous recovery material.'
+            }}
+        }}
+        $journal = Get-Content -LiteralPath (Join-Path $work 'atomic-v1.json') -Encoding UTF8 -Raw | ConvertFrom-Json
+        if ($journal.install -ne $InstallDir -or -not $journal.hostHash -or -not $journal.files) {{
+            throw 'Unknown portable transaction.'
+        }}
+        # Authenticate both old components before displacing anything. Atomic rename
+        # makes each original component indivisible, including during a second recovery.
+        $oldExe = if ([IO.File]::Exists($backupExe)) {{ $backupExe }} else {{ $targetExe }}
+        $oldEngine = if ([IO.Directory]::Exists($backupEngine)) {{ $backupEngine }} else {{ $targetEngine }}
+        Assert-Hash $oldExe $journal.hostHash
+        Assert-Tree $oldEngine $journal.files
+        if ($oldExe -eq $backupExe -and [IO.File]::Exists($targetExe)) {{
+            Assert-Hash $targetExe $journal.nextHostHash
+        }}
+        if ($oldEngine -eq $backupEngine -and [IO.Directory]::Exists($targetEngine)) {{
+            Assert-Tree $targetEngine $journal.nextFiles
+        }}
+        if ($oldExe -eq $backupExe -and [IO.File]::Exists($targetExe)) {{
+            Move-PortableComponent $targetExe (Join-Path $work 'failed.exe')
+        }}
+        if ($oldEngine -eq $backupEngine) {{
+            if ([IO.Directory]::Exists($targetEngine)) {{
+                Move-PortableComponent $targetEngine (Join-Path $work 'failed-engine')
+            }}
+            Move-PortableComponent $backupEngine $targetEngine
+        }}
+        if ($oldExe -eq $backupExe) {{ Move-PortableComponent $backupExe $targetExe }}
+        Assert-InstalledPair
+        if (Test-Path -LiteralPath $recovery) {{ Write-Log (Get-Content -LiteralPath $recovery -Raw) }}
+        $null = Save-Workspace
+    }} catch {{
+        $message = "Portable update recovery failed: $_. Do not start the app. Keep $work and both packages. Release file locks and retry this script."
+        Write-Log $message
+        Set-Content -LiteralPath $recovery -Value $message -Encoding UTF8 -ErrorAction SilentlyContinue
+        throw $message
+    }}
+    Write-Log 'Restored the previous executable and engine.'
+}}
+
+function Assert-InstalledEngine {{
+    $sidecar = Join-Path $targetEngine 'hosting_sidecar/server.py'
+    if (-not (Test-Path -LiteralPath $sidecar -PathType Leaf)) {{
+        throw 'The existing portable engine is missing.'
+    }}
+}}
+
+function Assert-InstalledPair {{
+    Assert-InstalledEngine
+    if (-not (Test-Path -LiteralPath $targetExe -PathType Leaf)) {{
+        throw 'The existing portable executable is missing.'
+    }}
+}}
+
+$lockPath = Join-Path $InstallDir '.portable-update.lock'
+if ($RunPairPreflight) {{
+    try {{
+        Invoke-PairPreflight
+        Write-Log 'Portable host pair preflight passed.'
+        if (-not $PreviousHostHash -and -not (Test-Path -LiteralPath $pending) -and -not (Test-Path -LiteralPath $recovery)) {{
+            $installedVersion = (Get-Content -LiteralPath (Join-Path $targetEngine 'version.json') -Raw | ConvertFrom-Json).version
+            $productVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($targetExe).ProductVersion
+            if (-not $installedVersion -or $productVersion -cne $installedVersion) {{ throw 'Installed portable pair version mismatch.' }}
+            $PreviousHostHash = Get-Digest $targetExe
+            $PreviousFiles = @(Get-TreeManifest $targetEngine)
+            if ($productVersion -cne {_ps_quote(prepared_source_version)} -and
+                -not ($productVersion -ceq $TargetVersion -and $PreviousHostHash -eq $HostHash)) {{
+                throw 'Cannot establish the installed host version for a verify-only launch. Prepare the update again.'
+            }}
+            if ($productVersion -cne {_ps_quote(legacy_host)}) {{ Invoke-HostCheck $InstallDir 'installed pair' }}
+        }}
+    }} catch {{
+        Write-Log "Portable update failed: $_"
+        throw
+    }}
+}}
+if ((Test-Path -LiteralPath $lockPath) -and
+    ((Get-Item -LiteralPath $lockPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {{
+    throw 'Portable update lock is a reparse point.'
+}}
+$updateLock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+try {{
+    if ($RunPairPreflight -and -not (Test-Path -LiteralPath (Join-Path $InstallDir 'runtime/python/python.exe') -PathType Leaf)) {{
+        throw 'The bundled runtime is missing from the existing portable installation.'
+    }}
+    if (Test-Path -LiteralPath $work) {{
+        if ((Get-Item -LiteralPath $work -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{
+            throw "Portable update workspace is a reparse point: $work"
+        }}
+        if (Test-Path -LiteralPath $pending) {{
+            if (-not [IO.File]::Exists((Join-Path $work 'atomic-v1.json'))) {{ throw 'Legacy portable transaction. Keep all files and use the external beta.22 recovery tool.' }}
+            Restore-Previous
+            $recoveredJournal = $true
+        }} elseif ((Test-Path -LiteralPath $recovery) -or (Test-Path -LiteralPath $backupExe) -or
+                  (Test-Path -LiteralPath $backupEngine)) {{
+            throw "Portable update recovery materials are present without a pending marker. Keep $work for recovery."
+        }}
+        if ([IO.Directory]::Exists($work)) {{
+            if (Get-ChildItem -LiteralPath $work -Force | Where-Object {{ $_.Name -notin 'next.exe','next-engine','atomic-v1.json' }}) {{
+                throw 'Unknown files in an incomplete portable transaction. Keep all materials for review.'
+            }}
+            $null = Save-Workspace
+        }}
+    }}
+    Assert-InstalledPair
+
+    if ($RunPairPreflight -and -not $PreviousHostHash -and -not $recoveredJournal) {{
+        throw 'Portable transaction changed while acquiring the update lock. Retry the script.'
+    }}
+    if ($PreviousHostHash) {{
+        if ((Get-Digest $targetExe) -eq $HostHash) {{
+            Assert-Tree $targetEngine $EngineHashes
+            Write-Log 'Verified target is already installed.'
+            return
+        }}
+        Assert-Hash $targetExe $PreviousHostHash
+        Assert-Tree $targetEngine $PreviousFiles
+    }}
+    $journal = @{{install=$InstallDir; hostHash=(Get-Digest $targetExe); files=@(Get-TreeManifest $targetEngine);
+                 nextHostHash=$HostHash; nextFiles=@(foreach ($entry in $EngineHashes) {{ $entry }})}}
+
+    # Stage and check both components on the install volume before moving the installed pair.
+    New-Item -Path $work -ItemType Directory | Out-Null
+    Copy-Item -LiteralPath (Join-Path $StagedDir $ExeName) -Destination $nextExe
+    Copy-Item -LiteralPath (Join-Path $StagedDir 'engine') -Destination $nextEngine -Recurse -Force
+    Assert-Hash $nextExe $HostHash
+    if (@(Get-ChildItem -LiteralPath $nextEngine -Recurse -File -Force).Count -ne @($EngineHashes).Count) {{
+        throw 'Portable update engine file count mismatch.'
+    }}
+    foreach ($entry in $EngineHashes) {{
+        Assert-Hash (Join-Path $nextEngine $entry.path) $entry.sha256
+    }}
+    Assert-TargetVersion $nextExe $nextEngine
+
+    $journal | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath (Join-Path $work 'atomic-v1.json') -Encoding UTF8
+    New-Item -Path $pending -ItemType File | Out-Null
+    try {{
+        Move-PortableComponent -LiteralPath $targetExe -Destination $backupExe
+        Move-PortableComponent -LiteralPath $targetEngine -Destination $backupEngine
+        Move-PortableComponent -LiteralPath $nextEngine -Destination $targetEngine
+        Move-PortableComponent -LiteralPath $nextExe -Destination $targetExe
+        Write-Log 'Replaced the executable and engine (runtime/ preserved).'
+        # Startup checks the install directory for recovery markers. Publish the
+        # verified pair before launching, but keep both backups until launch returns.
+        $saved = Save-Workspace
+        Write-Log "Relaunching $targetExe"
+        Start-Process -FilePath $targetExe -WorkingDirectory $InstallDir
+    }} catch {{
+        Write-Log "Failed to install or launch the portable update: $_"
+        if ($saved) {{ Move-PortableComponent $saved $work }}
+        Restore-Previous
+        throw
+    }}
+    Write-Log "Portable update to v$TargetVersion finished"
+}} catch {{
+    Write-Log "Portable update failed: $_"
+    throw
+}} finally {{
+    $updateLock.Dispose()
+}}
 """
-    ps1_path.write_text(ps1_content, encoding="utf-8")
+    ps1_path.write_text(ps1_content, encoding="utf-8-sig")
 
     cmd_content = (
         "@echo off\r\n"
         "setlocal\r\n"
-        f'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{ps1_path}"\r\n'
-        "endlocal\r\n"
+        'powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0apply-portable-update.ps1"\r\n'
+        "exit /b %errorlevel%\r\n"
     )
     cmd_path.write_text(cmd_content, encoding="utf-8")
 
@@ -579,6 +919,8 @@ class DesktopUpdater:
     def _default_http_get_text(self, url: str, headers: dict[str, str], timeout: float) -> str:
         req = urllib.request.Request(url, headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context) as resp:
+            if url.startswith("https://") and not resp.geturl().startswith("https://"):
+                raise UpdateError("发行摘要必须通过 HTTPS 获取", code="untrusted_portable_release")
             return resp.read().decode("utf-8", errors="replace")
 
     def _default_http_download(
@@ -829,22 +1171,29 @@ class DesktopUpdater:
                 manifest_epoch=manifest_epoch,
                 download_url=download_url,
                 portable_url=portable_url,
+                require_installable_asset=True,
             )
             if reason == "ignored_legacy_v010":
                 ignored_legacy = cand_ver
 
-        # If platform API returned the legacy v0.1.0 archive, try GitHub Releases fallback
-        # in case a newer post-reset release (e.g. v0.0.2) already exists on GitHub.
-        if reason == "ignored_legacy_v010" and source == "platform_api":
+        # If platform API returned the legacy v0.1.0 archive or an empty-asset placeholder,
+        # try GitHub Releases fallback in case a real installable build already exists.
+        if reason in ("ignored_legacy_v010", "no_installable_asset") and source == "platform_api":
             try:
                 gh_raw = self._query_github_releases_fallback(requested_channel)
-                if gh_raw.get("has_update") and gh_raw.get("latest_version"):
+                gh_dl = str(gh_raw.get("download_url") or "")
+                gh_port = str(gh_raw.get("portable_url") or "")
+                if (
+                    gh_raw.get("has_update")
+                    and gh_raw.get("latest_version")
+                    and (_has_valid_http_url(gh_dl) or _has_valid_http_url(gh_port))
+                ):
                     raw = gh_raw
                     source = "github_releases"
                     cand_ver = str(raw.get("latest_version") or "")
                     cand_channel = str(raw.get("channel") or requested_channel)
-                    download_url = str(raw.get("download_url") or "")
-                    portable_url = str(raw.get("portable_url") or "")
+                    download_url = gh_dl
+                    portable_url = gh_port
                     sha256 = str(raw.get("sha256") or "")
                     published_at = str(raw.get("published_at") or "")
                     release_notes = str(raw.get("release_notes") or "")
@@ -918,6 +1267,22 @@ class DesktopUpdater:
         # 2) Fall back to explicit sha256 field in manifest/API response
         return _extract_sha256_from_text(str(update_info.get("sha256") or ""))
 
+    def official_portable_sha256(self, version: str) -> str:
+        """Get the exact portable ZIP digest from the project's GitHub release."""
+        version = version.strip().removeprefix("v")
+        if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?", version):
+            raise UpdateError("便携更新目标版本无效", code="invalid_target_version")
+        name = f"BossHostingDesktop-{version}-win64-portable.zip"
+        url = f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/v{version}/{name}.sha256"
+        try:
+            text = self._http_get_text(url, self._default_headers(), min(self.timeout_seconds, 6.0))
+        except Exception as exc:
+            raise UpdateError("无法获取官方便携发行摘要", code="untrusted_portable_release") from exc
+        match = re.fullmatch(r"([a-fA-F0-9]{64})[ \t]+" + re.escape(name), text.strip())
+        if match is None:
+            raise UpdateError("官方发行摘要与便携包文件名不符", code="untrusted_portable_release")
+        return match.group(1).lower()
+
     def download_and_prepare_update(
         self,
         update_info: dict[str, Any] | None = None,
@@ -957,15 +1322,28 @@ class DesktopUpdater:
         else:
             raise UpdateError("更新清单中缺少有效下载地址", code="missing_download_url")
 
+        pair_preflight = is_portable_pkg and requires_pair_preflight(target_version)
+        if is_portable_pkg and parse_version(target_version) is None:
+            raise UpdateError("便携更新目标版本无效", code="invalid_target_version")
+        if pair_preflight and urllib.parse.urlsplit(artifact_url).scheme != "https":
+            raise UpdateError("便携发行包必须通过 HTTPS 下载", code="untrusted_portable_release")
+        official_sha = self.official_portable_sha256(target_version) if pair_preflight else ""
         safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", target_version or "unknown")
         version_dir = self.updates_dir / safe_ver
+        if pair_preflight:
+            resolved_version_dir = version_dir.resolve()
+            install_dir = Path(layout["install_dir"]).resolve()
+            if resolved_version_dir.is_relative_to(install_dir):
+                raise UpdateError("预检暂存目录须与安装目录隔离", code="unsafe_portable_staging")
         version_dir.mkdir(parents=True, exist_ok=True)
+        if pair_preflight:
+            version_dir = Path(tempfile.mkdtemp(prefix="portable-", dir=version_dir))
         parsed_url = urllib.parse.urlparse(artifact_url)
-        filename = Path(parsed_url.path).name or (
-            f"BossHostingDesktop-{safe_ver}-win64-portable.zip"
-            if is_portable_pkg
-            else f"BossHostingDesktop-Setup-{safe_ver}-x64.exe"
-        )
+        filename = f"BossHostingDesktop-Setup-{safe_ver}-x64.exe"
+        if is_portable_pkg:
+            filename = f"BossHostingDesktop-{safe_ver}-win64-portable.zip"
+        if not pair_preflight:
+            filename = Path(parsed_url.path).name or filename
         dest_file = version_dir / filename
 
         def _emit_prog(stage: str, downloaded: int, total: int) -> None:
@@ -999,7 +1377,7 @@ class DesktopUpdater:
             raise UpdateError(f"下载更新包失败：{exc}", code="download_failed") from exc
 
         _emit_prog("verifying", dest_file.stat().st_size, dest_file.stat().st_size)
-        expected_sha = self._resolve_expected_sha256(info, artifact_url, is_portable=is_portable_pkg)
+        expected_sha = official_sha or self._resolve_expected_sha256(info, artifact_url, is_portable=is_portable_pkg)
         try:
             verified_sha = verify_file_sha256(dest_file, expected_sha)
         except UpdateError:
@@ -1014,9 +1392,10 @@ class DesktopUpdater:
         apply_scripts: dict[str, str] = {}
         if is_portable_pkg:
             staged_path = version_dir / "staged"
-            if staged_path.exists():
-                shutil.rmtree(staged_path, ignore_errors=True)
-            safe_extract_zip(dest_file, staged_path)
+            if not pair_preflight:
+                if staged_path.exists():
+                    shutil.rmtree(staged_path, ignore_errors=True)
+                safe_extract_zip(dest_file, staged_path)
             staged_dir = str(staged_path)
             pids = list(wait_pids) if wait_pids is not None else [os.getpid()]
             apply_scripts = generate_portable_apply_scripts(
@@ -1025,6 +1404,8 @@ class DesktopUpdater:
                 target_version=target_version,
                 wait_pids=pids,
                 script_dir=version_dir,
+                archive=dest_file if pair_preflight else None,
+                trusted_sha256=official_sha,
             )
 
         prepared = {

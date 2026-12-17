@@ -42,6 +42,8 @@ function resolveBadgeLabel(alert: ActiveAlert): string {
   switch (alert.code) {
     case 'human_verification_required':
       return '人机验证拦截';
+    case 'boss_app_error':
+      return 'BOSS 自身异常';
     case 'login_expired':
       return '登录态失效';
     case 'rate_limited':
@@ -161,7 +163,9 @@ export function AnomalyAlertBanner({
       {alert.detail && <div className="anomaly-banner__detail">{alert.detail}</div>}
 
       <div className="anomaly-banner__policy">
-        系统已冻结所有操作，绝不自动绕过验证，请人工完成后再恢复
+        {alert.code === 'boss_app_error'
+          ? '请手动关闭 BOSS 错误弹窗或重启 BOSS；系统不会自动操作该弹窗'
+          : '系统已冻结所有操作，绝不自动绕过验证，请人工完成后再恢复'}
       </div>
 
       {resumeRejectedMessage && (
@@ -197,7 +201,9 @@ export function AnomalyAlertBanner({
           {busyAction === 'resume' ? <Play size={14} /> : <CheckCircle2 size={14} />}
           {busyAction === 'resume'
             ? '正在复查页面状态...'
-            : '我已完成验证，继续托管'}
+            : alert.code === 'boss_app_error'
+              ? '已处理，继续托管'
+              : '我已完成验证，继续托管'}
         </button>
 
         {onReportIssue && (

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import io
 from pathlib import Path
@@ -97,6 +98,126 @@ class _FakeBossBackendForMonitor:
 
 
 class AnomalyMonitorTests(unittest.TestCase):
+    def test_hidden_login_document_does_not_expire_visible_workbench(self):
+        backend = _FakeBossBackendForMonitor()
+        hwnd = backend.windows[0].hwnd
+        workbench = be.DocumentInfo(
+            runtime_id=(1,), url="https://www.zhipin.com/web/client/recommend", source_hwnd=hwnd,
+        )
+        login = be.DocumentInfo(
+            runtime_id=(2,), url="https://www.zhipin.com/web/user/passport",
+            source_hwnd=hwnd, is_offscreen=True,
+        )
+        docs = backend.docs_by_hwnd[hwnd] = [workbench]
+        boss = be.BossElectronAdapter(backend=backend)
+        collector = am.BossElectronSignalCollector(boss)
+        monitor = am.AnomalyMonitor(collector=collector, is_hosting_active=lambda: False)
+
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+        docs.append(login)
+        self.assertEqual(collector.collect().boss_state, "workbench_ready")
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+
+        popup = replace(backend.windows[0], hwnd=hwnd + 1, title="Fixture popup")
+        backend.windows.append(popup)
+        backend.docs_by_hwnd[popup.hwnd] = [replace(login, source_hwnd=popup.hwnd, is_offscreen=False)]
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+
+        login.is_offscreen = False
+        self.assertEqual(monitor.inspect_once().alert.code, am.AnomalyCode.LOGIN_EXPIRED)
+
+    def test_web_login_route_never_counts_as_first_workbench(self):
+        def snapshot(*urls):
+            docs = [be.DocumentInfo(runtime_id=(i,), url=url, source_hwnd=1) for i, url in enumerate(urls)]
+            return am.BossSignalSnapshot(
+                boss_state=be.BossElectronAdapter.classify_documents(docs),
+                document_urls=list(urls),
+            )
+
+        shell = "file:///fixture/index.html#/main/webview"
+        login = snapshot("https://www.zhipin.com/web/user/passport?fixture=1")
+        self.assertEqual(login.boss_state, "login_page")
+        self.assertEqual(snapshot(shell, *login.document_urls).boss_state, "login_page")
+        collector = _StubCollector(login)
+        alerts = []
+        monitor = am.AnomalyMonitor(collector=collector, is_hosting_active=lambda: False, on_alert=alerts.append)
+        for _ in range(2):
+            self.assertFalse(monitor.inspect_once().anomaly_detected)
+        collector.snapshot = snapshot("https://www.zhipin.com/")
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+        collector.snapshot = login
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+        collector.snapshot = snapshot(shell, "https://www.zhipin.com/web/client/recommend")
+        self.assertFalse(monitor.inspect_once().anomaly_detected)
+        collector.snapshot = login
+        self.assertEqual(monitor.inspect_once().alert.code, am.AnomalyCode.LOGIN_EXPIRED)
+        self.assertTrue(monitor.inspect_once().deduplicated)
+        self.assertEqual(len(alerts), 1)
+
+        collector.snapshot = snapshot(
+            shell, *login.document_urls, "https://www.zhipin.com/web/user/safe/verify",
+        )
+        first_login = am.AnomalyMonitor(collector=collector, is_hosting_active=lambda: False)
+        self.assertEqual(first_login.inspect_once().alert.code, am.AnomalyCode.HUMAN_VERIFICATION_REQUIRED)
+
+    def test_first_login_is_quiet_and_later_logout_is_immediate(self):
+        login = am.BossSignalSnapshot(
+            boss_state="login_page",
+            document_urls=["file:///<path>/index.html#/login"],
+            webview_texts=["扫码登录", "发送验证码"],
+        )
+        alerts = []
+        collector = _StubCollector()
+        monitor = am.AnomalyMonitor(
+            collector=collector,
+            is_hosting_active=lambda: False,
+            on_alert=alerts.append,
+        )
+        for snapshot in (
+            am.BossSignalSnapshot(boss_state="not_running"),
+            login,
+            am.BossSignalSnapshot(boss_state="workbench_ready"),
+        ):
+            collector.snapshot = snapshot
+            self.assertFalse(monitor.inspect_once().anomaly_detected)
+        self.assertEqual(alerts, [])
+        collector.snapshot = login
+        self.assertEqual(monitor.inspect_once().alert.code, am.AnomalyCode.LOGIN_EXPIRED)
+        self.assertEqual(len(alerts), 1)
+
+    def test_verification_on_first_login_freezes_immediately_and_latches(self):
+        alerts = []
+        freezes = []
+        collector = _StubCollector(
+            am.BossSignalSnapshot(boss_state="login_page", webview_texts=["拖动滑块"]),
+        )
+        hosting = False
+        monitor = am.AnomalyMonitor(
+            collector=collector,
+            is_hosting_active=lambda: hosting,
+            on_alert=alerts.append,
+            on_freeze=lambda alert, run_id: freezes.append(alert),
+        )
+        alert = monitor.inspect_once().alert
+        self.assertEqual(alert.code, am.AnomalyCode.HUMAN_VERIFICATION_REQUIRED)
+        hosting = True
+        collector.snapshot = am.BossSignalSnapshot(boss_state="not_running")
+        self.assertIs(monitor.inspect_once().alert, alert)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(len(freezes), 1)
+
+    def test_first_observation_can_still_detect_explicit_logout_or_block_preflight(self):
+        logout = am.BossSignalSnapshot(boss_state="login_page", webview_texts=["账号已下线"])
+        monitor = am.AnomalyMonitor(
+            collector=_StubCollector(logout), is_hosting_active=lambda: False,
+        )
+        self.assertEqual(monitor.inspect_once().alert.code, am.AnomalyCode.LOGIN_EXPIRED)
+        monitor = am.AnomalyMonitor(
+            collector=_StubCollector(am.BossSignalSnapshot(boss_state="login_page")),
+            is_hosting_active=lambda: False,
+        )
+        self.assertFalse(monitor.check_before_resume()["can_resume"])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -167,7 +288,7 @@ class AnomalyMonitorTests(unittest.TestCase):
         # 3. Rate limited
         rate_snap = am.BossSignalSnapshot(
             boss_state="workbench_ready",
-            webview_texts=["提示", "今日打招呼上限已满，操作频繁请明日再试"],
+            platform_notice_texts=["提示", "今日打招呼上限已满，操作频繁请明日再试"],
         )
         rate_alert = am.detect_anomaly_from_snapshot(rate_snap)
         self.assertEqual(rate_alert.code, am.AnomalyCode.RATE_LIMITED)
@@ -378,6 +499,52 @@ class AnomalyMonitorTests(unittest.TestCase):
         self.assertTrue(gate_ok["cleared"])
         self.assertEqual(gate_ok["cleared_code"], "human_verification_required")
         self.assertIsNone(monitor.active_alert)
+
+    def test_rate_notice_freezes_only_the_running_ledger_generation(self):
+        run_id = self._create_running_run()
+        emitted = []
+        monitor = am.AnomalyMonitor(
+            collector=_StubCollector(am.BossSignalSnapshot(platform_notice_texts=["今日打招呼次数已达上限"])),
+            db_path=self.db_path,
+            get_active_run_id=lambda: run_id,
+            on_alert=emitted.append,
+        )
+        self.assertTrue(monitor.inspect_once().frozen)
+        monitor.inspect_once()
+        with contextlib.closing(ledger.connect(self.db_path)) as db:
+            self.assertEqual(ledger.control_state(db, run_id), "paused")
+            self.assertEqual(ledger.pause_reason(db, run_id), "rate_limited")
+            freezes = db.execute(
+                "SELECT COUNT(*) FROM run_audit WHERE run_id=? AND event='anomaly_freeze'", (run_id,),
+            ).fetchone()[0]
+        self.assertEqual(freezes, 1)
+        self.assertEqual(len(emitted), 1)
+
+    def test_timed_out_stop_does_not_restart_a_second_listener_or_publish_an_old_result(self):
+        entered, release = threading.Event(), threading.Event()
+        rate = am.BossSignalSnapshot(platform_notice_texts=["操作过于频繁，请稍后再试"])
+        emitted = []
+
+        class BlockedCollector:
+            def collect(self, **_kwargs):
+                entered.set()
+                release.wait(timeout=2)
+                return rate
+
+        monitor = am.AnomalyMonitor(collector=BlockedCollector(), on_alert=emitted.append)
+        monitor.start()
+        try:
+            self.assertTrue(entered.wait(timeout=2))
+            worker = monitor._thread
+            monitor.stop(timeout_s=0.01)
+            monitor.start()
+            self.assertIs(monitor._thread, worker)
+        finally:
+            release.set()
+            monitor.stop()
+        self.assertEqual(emitted, [])
+        self.assertIsNone(monitor.active_alert)
+        self.assertFalse(monitor.status()["running"])
 
     def test_background_monitor_thread_detects_and_stops_cleanly(self):
         run_id = self._create_running_run()

@@ -65,6 +65,7 @@ describe('minimal standalone login gate and external register URL', () => {
     assert.ok(!src.includes('自动同步云端企业岗位、实时词库与专属 DeepSeek 引擎'));
     assert.ok(!src.includes('账号注册'));
     assert.ok(!src.includes('花名册姓名'));
+    assert.ok(!src.includes('自动登录'));
 
     // Required minimal login controls must exist in exact top-to-bottom order
     const markers = [
@@ -75,7 +76,6 @@ describe('minimal standalone login gate and external register URL', () => {
       '立即登录',
       '高级设置',
       '平台服务器地址',
-      '自动登录',
       '登录时打开 BOSS',
       'DPAPI 加密保护 · 无明文落盘',
       '本机离线模式',
@@ -88,5 +88,28 @@ describe('minimal standalone login gate and external register URL', () => {
     }
     // Advanced settings must default to collapsed
     assert.ok(src.includes('useState<boolean>(false)') && src.includes('advancedOpen'));
+  });
+  it('hydrates platform status after waiting for the sidecar without requesting login', () => {
+    const app = readFileSync(path.join(DESKTOP_ROOT, 'src', 'App.tsx'), 'utf-8');
+    const rpc = readFileSync(path.join(DESKTOP_ROOT, 'src', 'lib', 'ipc.ts'), 'utf-8');
+    const waitForSidecar = app.indexOf('!infoRes.value.sidecar_connected');
+    const getStatus = app.indexOf('ipc.platformStatus()');
+    assert.ok(waitForSidecar >= 0 && waitForSidecar < getStatus);
+    assert.ok(getStatus < app.indexOf('setPlatformHydrated(true)'));
+    assert.doesNotMatch(app, /platformAutoLogin|autoLoggingIn/);
+    assert.doesNotMatch(rpc, /platform\.auto_login/);
+  });
+
+  it('keeps login disabled until saved settings arrive after a delayed sidecar connection', () => {
+    const app = readFileSync(path.join(DESKTOP_ROOT, 'src', 'App.tsx'), 'utf-8');
+    const gate = readFileSync(
+      path.join(DESKTOP_ROOT, 'src', 'components', 'PlatformAuthGate.tsx'),
+      'utf-8',
+    );
+    assert.match(app, /while \(active && !resolvedPlat\)[\s\S]*?resolvedPlat = await ipc\.platformStatus\(\)/);
+    assert.match(app, /setPlatformStatus\(resolvedPlat\);\s*setPlatformStatusReady\(true\)/);
+    assert.match(app, /connectionPending=\{!platformStatusReady\}/);
+    assert.match(gate, /const formDisabled = busy \|\| connectionPending/);
+    assert.match(gate, /type="submit"[\s\S]*?disabled=\{formDisabled\}/);
   });
 });

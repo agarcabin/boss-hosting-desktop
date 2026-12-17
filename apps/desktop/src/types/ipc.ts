@@ -12,6 +12,7 @@ export type AlertSeverity = 'info' | 'warning' | 'error' | 'critical';
 
 export type AnomalyCode =
   | 'human_verification_required'
+  | 'boss_app_error'
   | 'login_expired'
   | 'rate_limited'
   | 'window_lost'
@@ -108,7 +109,10 @@ export interface PerformanceSyncStatus {
   boss_account_label?: string;
   records_count?: number;
   per_job_count?: number;
-  all_jobs_metrics?: Partial<PerformanceMetrics8>;
+  owner?: string;
+  dashboard_uploaded?: boolean;
+  dashboard_result?: 'applied' | 'not_applied' | 'unconfirmed' | 'unavailable';
+  all_jobs_metrics?: Partial<Record<keyof PerformanceMetrics8, number | null>>;
   skipped_jobs?: string[];
   upload_error?: string;
   code?: string;
@@ -118,6 +122,8 @@ export interface PerformanceSyncStatus {
 export interface BossPublishedJob {
   key: string;
   title: string;
+  boss_job_id?: string;
+  title_aliases?: string[];
   raw_title?: string;
   company?: string;
   city?: string;
@@ -285,9 +291,142 @@ export interface TodayStats {
   greeted: number;
   replied: number;
   takeover: number;
+  skipped?: number;
+  sent?: number;
+  review?: number;
+}
+
+export interface GreetingRecordItem {
+  id: string;
+  run_id: string;
+  timestamp: string;
+  candidate_name?: string;
+  candidate_name_state?: 'source_full' | 'source_masked' | 'missing' | string;
+  conversation_key?: string;
+  chat_link_state?: 'linked' | 'unlinked' | string;
+  candidate_alias: string;
+  job_title: string;
+  decision: 'sent' | 'skipped' | 'review' | 'unknown' | string;
+  score: number | null;
+  hits: string[];
+  negative_hits: string[];
+  reason_code: string;
+  reason_zh: string;
+  duration_seconds: number | null;
+  ai_decision: string;
+}
+
+export interface GreetingRecordsResult {
+  ok: boolean;
+  items: GreetingRecordItem[];
+  counts: {
+    all: number;
+    sent: number;
+    skipped: number;
+    review: number;
+    unknown: number;
+  };
+  filter: string;
+  scope?: 'recent' | 'today' | 'all';
+  effective_scope?: string;
+  scope_label?: string;
+  latest_run_id?: string | null;
+  total_history?: number;
+}
+
+export interface SentReplyRecordItem {
+  run_id?: string | null;
+  id: string;
+  timestamp: string;
+  sent_at?: string | null;
+  candidate_alias: string;
+  candidate_name?: string | null;
+  source_name_masked?: boolean | null;
+  account_key?: string | null;
+  conversation_key?: string | null;
+  candidate_uid?: string | null;
+  job_title: string;
+  question_summary: string;
+  reply_text: string;
+  knowledge_track: string;
+}
+
+export type ReplyHostingPhase = 'idle' | 'running' | 'paused' | 'combined';
+
+export interface ReplyHostingStats {
+  scanned_rounds: number;
+  unread_detected: number;
+  replied: number;
+  fallback_replied: number;
+  handoffs: number;
+  skipped: number;
+}
+
+export interface ReplyHostingStatus {
+  ok: boolean;
+  state: ReplyHostingPhase;
+  standalone_state?: 'idle' | 'running' | 'paused';
+  stopping?: boolean;
+  combined_active?: boolean;
+  poll_interval_sec?: number;
+  last_scan_at?: string;
+  last_activity?: string;
+  active_candidate_label?: string | null;
+  stats: ReplyHostingStats;
+  message?: string;
+}
+
+export interface ForceCurrentDialogReplyResult {
+  ok: boolean;
+  preview_only?: boolean;
+  action: 'replied' | 'preview' | 'manual' | 'skipped' | 'frozen' | 'error' | string;
+  reason?: string;
+  candidate_alias?: string;
+  candidate_name?: string;
+  job_title?: string;
+  question_summary?: string;
+  reply_text?: string;
+  segments?: string[];
+  needs_verification?: boolean;
+  cleared_anomalies?: string[];
+  active_alert?: ActiveAlert | null;
+  message: string;
+}
+
+export interface ReplyRecordsResult {
+  ok: boolean;
+  sent_records: SentReplyRecordItem[];
+  total: number;
+  takeovers: TakeoverItem[];
+  quiet_queue: Array<Record<string, unknown>>;
+  rag_channel: string;
+  reply_status?: ReplyHostingStatus;
+}
+
+export interface HudStateEvent {
+  visible: boolean;
+}
+
+export interface PlatformRetryQueueFlushResult {
+  ok: boolean;
+  flushed?: number;
+  succeeded?: number;
+  remaining?: number;
+  pending_queue_size?: number;
+  message?: string;
+}
+
+export interface GreetingQuota {
+  target: number;
+  completed: number;
+  remaining: number;
+  day: string;
+  pending: { token: string; day: string; opened_at: string } | null;
 }
 
 export interface RunStatusResult {
+  records_account?: string;
+  active_seconds?: number;
   ok?: boolean;
   code?: string;
   message?: string;
@@ -307,6 +446,11 @@ export interface RunStatusResult {
   secondary_display_available?: boolean;
   pause_reason?: string | null;
   active_alert?: ActiveAlert | null;
+  started_at?: string | null;
+  start_mode?: 'normal' | 'force_current_resume';
+  cleared_anomalies?: string[];
+  aligned_boss_job?: string;
+  recent_outcomes?: GreetingRecordItem[];
   stats: TodayStats;
 }
 
@@ -322,11 +466,15 @@ export interface ReplyQueueEvent {
   silence_remaining_sec: number;
   silence_total_sec: number;
   active_candidate_label: string | null;
+  state?: ReplyHostingPhase;
+  stats?: ReplyHostingStats;
+  last_activity?: string;
 }
 
 export interface TakeoverItem {
   id: string;
   candidate_alias: string;
+  candidate_name?: string | null;
   job_title: string;
   reason: string;
   created_at: string;
@@ -414,6 +562,23 @@ export interface DiagnosticsExportResult {
   redacted_items: number;
 }
 
+export interface LogsCopyTextResult {
+  ok: boolean;
+  text: string;
+  count: number;
+  sanitized: boolean;
+}
+
+export interface LogsExportResult {
+  ok: boolean;
+  path: string;
+  output_path: string;
+  filename: string;
+  line_count: number;
+  bytes: number;
+  sanitized: boolean;
+}
+
 export type PlatformRole =
   | 'super_admin'
   | 'admin'
@@ -432,7 +597,12 @@ export interface EffectiveWordbookInfo {
   source: 'personal_override' | 'team_published';
   effective_source: 'personal_override' | 'team_published';
   is_personal_override: boolean;
+  has_personal_override?: boolean;
   published_version: number;
+  version_label?: string;
+  previous_published_version?: number | null;
+  previous_version_label?: string;
+  version_changed?: boolean;
   override_base_version: number | null;
   has_newer_team_version: boolean;
   override_note?: string;
@@ -472,11 +642,9 @@ export interface PlatformRagProfile {
 
 export interface PlatformLoginPrefs {
   remember_password: boolean;
-  auto_login: boolean;
   auto_launch_boss: boolean;
   saved_username: string;
   has_saved_password: boolean;
-  auto_login_paused: boolean;
 }
 
 export interface DailyMappingResult {
@@ -502,7 +670,14 @@ export interface DailyMappingResult {
   updated_at?: string | null;
 }
 
+export interface OperationCounts {
+  owner: string;
+  greeted: number;
+  replied: number;
+}
+
 export interface PlatformStatusResult {
+  operation_stats_owner?: string;
   ok?: boolean;
   authenticated: boolean;
   is_guest?: boolean;
@@ -528,12 +703,6 @@ export interface PlatformStatusResult {
   refreshed?: boolean;
 }
 
-export interface PlatformAutoLoginResult extends PlatformStatusResult {
-  auto_logged_in: boolean;
-  skipped?: boolean;
-  reason?: string;
-}
-
 export interface PlatformDailyMappingsResult {
   ok: boolean;
   source: string;
@@ -548,7 +717,6 @@ export interface PlatformLoginPayload {
   username: string;
   password: string;
   remember_password?: boolean;
-  auto_login?: boolean;
   auto_launch_boss?: boolean;
   use_saved_password?: boolean;
 }
@@ -560,7 +728,6 @@ export interface PlatformRegisterPayload {
   username: string;
   password: string;
   remember_password?: boolean;
-  auto_login?: boolean;
   auto_launch_boss?: boolean;
 }
 
@@ -571,6 +738,8 @@ export interface PlatformRuntimeAiResult extends PlatformAiProfile {
 }
 
 export interface SelectorWordbookInfo {
+  version_label?: string | null;
+  effective_source?: "personal_override" | "team_published";
   id: number;
   code: string;
   title: string;
@@ -636,6 +805,12 @@ export interface SyncedWordbookItem {
   job_title: string;
   effective_source: 'local_override' | 'team_published';
   published_version: number;
+  version_label?: string;
+  previous_published_version?: number | null;
+  previous_version_label?: string;
+  version_changed?: boolean;
+  has_personal_override?: boolean;
+  is_personal_override?: boolean;
   override_base_version: number | null;
   has_newer_team_version: boolean;
   override_note?: string;
@@ -646,6 +821,21 @@ export interface WordbooksSyncResult {
   source: string;
   count: number;
   items: SyncedWordbookItem[];
+  version_changed?: boolean;
+  has_personal_override?: boolean;
+  changed_wordbooks?: Array<{
+    wordbook_id?: number | null;
+    job_id?: number | null;
+    title?: string;
+    job_title?: string;
+    published_version: number;
+    version_label?: string;
+    previous_published_version?: number | null;
+    previous_version_label?: string;
+    version_changed?: boolean;
+    has_personal_override?: boolean;
+    has_newer_team_version?: boolean;
+  }>;
   synced_at: string;
 }
 

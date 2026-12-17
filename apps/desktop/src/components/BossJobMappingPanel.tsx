@@ -1,3 +1,4 @@
+import { mappingWordbookLabel } from '../lib/wordbookNotice';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
@@ -27,12 +28,15 @@ import type {
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
+import { WordbookVersionNotice } from './WordbookVersionNotice';
+import { GreetingQuotaField } from './GreetingQuotaField';
 
 interface BossJobMappingPanelProps {
   platformStatus: PlatformStatusResult;
   catalog: SelectorCatalogResult | null;
   publishedJobs: BossPublishedJob[];
   publishedJobsMeta: Omit<BossPublishedJobsResult, 'jobs'> | null;
+  publishedJobsLoading?: boolean;
   performanceSync: PerformanceSyncStatus | null;
   performanceSyncing?: boolean;
   isHostingRunning?: boolean;
@@ -110,6 +114,7 @@ export function BossJobMappingPanel({
   catalog,
   publishedJobs,
   publishedJobsMeta,
+  publishedJobsLoading = false,
   performanceSync,
   performanceSyncing = false,
   isHostingRunning = false,
@@ -120,8 +125,8 @@ export function BossJobMappingPanel({
   onMappingConfirmed,
   onNotify,
 }: BossJobMappingPanelProps): React.JSX.Element {
-  const companies = catalog?.items ?? [];
-  const dailyMappings = platformStatus.daily_mappings ?? [];
+  const companies = useMemo(() => catalog?.items ?? [], [catalog?.items]);
+  const dailyMappings = useMemo(() => platformStatus.daily_mappings ?? [], [platformStatus.daily_mappings]);
   const activeMapping = platformStatus.active_mapping;
   const isPlatformOnline = Boolean(
     platformStatus.authenticated && !platformStatus.offline_mode && !platformStatus.is_guest,
@@ -129,6 +134,34 @@ export function BossJobMappingPanel({
 
   const [busyTop, setBusyTop] = useState<'fetch' | 'catalog' | 'wake' | null>(null);
   const [drafts, setDrafts] = useState<Record<string, RowDraft>>({});
+
+  const titleCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const job of publishedJobs) {
+      for (const title of new Set([job.title, ...(job.title_aliases ?? [])])) {
+        counts.set(title, (counts.get(title) ?? 0) + 1);
+      }
+    }
+    return counts;
+  }, [publishedJobs]);
+
+  const savedByJobKey = useMemo(() => {
+    const saved = new Map<string, DailyMappingResult>();
+    const available = [...dailyMappings, ...(activeMapping ? [activeMapping] : [])];
+    for (const job of publishedJobs) {
+      if (titleCounts.get(job.title) !== 1) continue;
+      const exact = available.find((mapping) => mapping.boss_published_title === job.title);
+      const aliases = new Set(available.filter((mapping) => (
+        titleCounts.get(mapping.boss_published_title) === 1 &&
+        job.title_aliases?.includes(mapping.boss_published_title)
+      )).map((mapping) => mapping.boss_published_title));
+      const match = exact ?? (aliases.size === 1
+        ? available.find((mapping) => aliases.has(mapping.boss_published_title))
+        : undefined);
+      if (match) saved.set(job.key, match);
+    }
+    return saved;
+  }, [publishedJobs, titleCounts, dailyMappings, activeMapping]);
 
   const companyOptions: SearchableSelectOption[] = useMemo(
     () =>
@@ -165,9 +198,7 @@ export function BossJobMappingPanel({
     setDrafts((prev) => {
       const next: Record<string, RowDraft> = { ...prev };
       for (const bJob of publishedJobs) {
-        const saved =
-          dailyMappings.find((m) => m.boss_published_title === bJob.title) ??
-          (activeMapping?.boss_published_title === bJob.title ? activeMapping : undefined);
+        const saved = savedByJobKey.get(bJob.key);
         const existing = next[bJob.key];
 
         if (saved) {
@@ -197,7 +228,7 @@ export function BossJobMappingPanel({
       }
       return next;
     });
-  }, [publishedJobs, dailyMappings, activeMapping, companies]);
+  }, [publishedJobs, savedByJobKey, companies]);
 
   const applyLiveMapping = async (
     bJob: BossPublishedJob,
@@ -205,6 +236,7 @@ export function BossJobMappingPanel({
     jobId: number,
     replyEnabled: boolean,
   ) => {
+    if (titleCounts.get(bJob.title) !== 1) return;
     const comp = companies.find((c) => c.company_id === companyId);
     const job = comp?.jobs.find((j) => j.job_id === jobId);
     if (!comp || !job) return;
@@ -226,7 +258,7 @@ export function BossJobMappingPanel({
       const accLabel = publishedJobsMeta?.account_label || '当前BOSS账号';
       const mapping = await ipc.platformConfirmMapping({
         boss_account_label: accLabel,
-        boss_published_title: bJob.title,
+        boss_published_title: savedByJobKey.get(bJob.key)?.boss_published_title ?? bJob.title,
         company_id: comp.company_id,
         job_id: job.job_id,
         wordbook_id: job.wordbook?.id ?? null,
@@ -396,11 +428,11 @@ export function BossJobMappingPanel({
           <button
             type="button"
             className="btn btn-secondary btn-xs"
-            disabled={busyTop !== null || performanceSyncing}
+            disabled={busyTop !== null || performanceSyncing || publishedJobsLoading}
             onClick={() => void handleFetchClick()}
             title="从当前已登录的 BOSS 账号拉取全部已发布岗位、实时指标与昨日业绩"
           >
-            <RefreshCw size={11} className={busyTop === 'fetch' ? 'spin' : ''} />
+            <RefreshCw size={11} className={publishedJobsLoading ? 'spin' : ''} />
             拉取岗位
           </button>
           <button
@@ -425,11 +457,19 @@ export function BossJobMappingPanel({
         </span>
       </div>
 
+      <WordbookVersionNotice
+        platformBaseUrl={platformStatus.base_url}
+        activeWordbook={platformStatus.active_wordbook}
+        onNotify={onNotify}
+      />
+
       {publishedJobs.length === 0 ? (
         <div className="boss-mapping-empty">
-          <div className="boss-mapping-empty__text">
-            {publishedJobsMeta?.message ||
-              '点击上方「一键自检」或「拉取岗位」自动获取 BOSS 已发布岗位列表。'}
+          <div className="boss-mapping-empty__text" role="status">
+            {publishedJobsLoading
+              ? '正在读取 BOSS 岗位…'
+              : publishedJobsMeta?.message ||
+                '请先通过「一键自检」或「拉取岗位」读取 BOSS 岗位，再确认云端映射以设置今日总目标。'}
           </div>
           <div className="btn-inline">
             {(publishedJobsMeta?.action_hint === 'wake_boss' ||
@@ -448,7 +488,7 @@ export function BossJobMappingPanel({
             <button
               type="button"
               className="btn btn-primary btn-xs"
-              disabled={busyTop !== null}
+              disabled={busyTop !== null || publishedJobsLoading}
               onClick={() => void handleFetchClick()}
             >
               <RefreshCw size={11} className={busyTop === 'fetch' ? 'spin' : ''} />
@@ -459,12 +499,12 @@ export function BossJobMappingPanel({
       ) : (
         <div className="boss-mapping-list">
           {publishedJobs.map((bJob) => {
-            const draft = drafts[bJob.key];
-            const savedRecord = dailyMappings.find(
-              (m) => m.boss_published_title === bJob.title,
-            );
+            const ambiguous = titleCounts.get(bJob.title) !== 1;
+            const draft = ambiguous ? undefined : drafts[bJob.key];
+            const savedRecord = savedByJobKey.get(bJob.key);
             const isCurrentTarget =
-              activeMapping?.boss_published_title === bJob.title &&
+              Boolean(savedRecord) &&
+              activeMapping?.boss_published_title === savedRecord?.boss_published_title &&
               activeMapping?.job_id === (draft?.jobId ?? savedRecord?.job_id);
             const isSynced =
               Boolean(savedRecord) &&
@@ -537,7 +577,9 @@ export function BossJobMappingPanel({
                   </div>
 
                   <div className="boss-map-row__status">
-                    {draft?.saving ? (
+                    {ambiguous ? (
+                      <span className="cloud-pill cloud-pill--warn">同名岗位需人工核对</span>
+                    ) : draft?.saving ? (
                       <span className="cloud-pill cloud-pill--brand">
                         <Loader2 size={10} className="spin" />
                         同步中
@@ -569,7 +611,7 @@ export function BossJobMappingPanel({
                       options={companyOptions}
                       placeholder="搜企业（支持首字母）"
                       searchPlaceholder="输中文 / 拼音 / 首字母..."
-                      disabled={draft?.saving || companies.length === 0}
+                      disabled={ambiguous || draft?.saving || companies.length === 0}
                       onChange={(val) => handleCompanySelect(bJob, val)}
                     />
                   </div>
@@ -584,11 +626,29 @@ export function BossJobMappingPanel({
                         draft?.companyId == null ? '请先选企业' : '搜岗位（支持首字母）'
                       }
                       searchPlaceholder="输岗位名 / 首字母..."
-                      disabled={draft?.saving || draft?.companyId == null || jobOpts.length === 0}
+                      disabled={ambiguous || draft?.saving || draft?.companyId == null || jobOpts.length === 0}
                       onChange={(val) => handleJobSelect(bJob, val)}
                     />
                   </div>
                 </div>
+
+                {savedRecord ? (
+                  <GreetingQuotaField
+                    key={JSON.stringify([platformStatus.base_url, platformStatus.user?.id, platformStatus.user?.username, savedRecord.job_id, savedRecord.boss_published_title])}
+                    jobId={`cloud:${savedRecord.job_id}`}
+                    jobTitle={savedRecord.boss_published_title}
+                    showReceipt={isCurrentTarget}
+                    onNotify={onNotify}
+                  />
+                ) : (
+                  <small role="status">
+                    {ambiguous
+                      ? '请先核对同名岗位，确认唯一映射后可设置今日总目标。'
+                      : draft?.saving
+                        ? '正在保存岗位映射，保存后可设置今日总目标。'
+                        : '请确认云端企业和岗位映射，再设置今日总目标。'}
+                  </small>
+                )}
 
                 <div className="boss-map-row__foot">
                   <div className="boss-map-row__foot-left">
@@ -626,8 +686,8 @@ export function BossJobMappingPanel({
                     <label className="boss-map-row__reply-toggle">
                       <input
                         type="checkbox"
-                        checked={draft?.replyEnabled ?? true}
-                        disabled={draft?.saving}
+                        checked={!ambiguous && (draft?.replyEnabled ?? true)}
+                        disabled={ambiguous || draft?.saving}
                         onChange={(e) => handleReplyToggle(bJob, e.target.checked)}
                       />
                       <span>自动回复</span>
@@ -642,9 +702,7 @@ export function BossJobMappingPanel({
                         }`}
                       >
                         <BookOpen size={10} />
-                        {selectedCloudJob.wordbook
-                          ? `词库 v${selectedCloudJob.wordbook.version}`
-                          : '无词库'}
+                        {mappingWordbookLabel(selectedCloudJob.wordbook)}
                         {selectedCloudJob.rag_sync.rag_ready ? ' · RAG 就绪' : ''}
                       </span>
                     )}
@@ -691,7 +749,7 @@ export function BossJobMappingPanel({
           className="perf-sync-bar__info"
           title={
             performanceSync?.all_jobs_metrics
-              ? `我看过 ${performanceSync.all_jobs_metrics.viewed_by_me ?? 0} · 看过我 ${performanceSync.all_jobs_metrics.viewed_me ?? 0} · 我打招呼 ${performanceSync.all_jobs_metrics.greeted_by_me ?? 0} · 牛人新招呼 ${performanceSync.all_jobs_metrics.candidate_new_greetings ?? 0} · 我沟通 ${performanceSync.all_jobs_metrics.chatted_by_me ?? 0} · 收获简历 ${performanceSync.all_jobs_metrics.resumes_received ?? 0} · 交换电话微信 ${performanceSync.all_jobs_metrics.exchanged_contact ?? 0} · 接受面试 ${performanceSync.all_jobs_metrics.interview_accepted ?? 0}`
+              ? `我看过 ${performanceSync.all_jobs_metrics.viewed_by_me ?? '未采集'} · 看过我 ${performanceSync.all_jobs_metrics.viewed_me ?? '未采集'} · 我打招呼 ${performanceSync.all_jobs_metrics.greeted_by_me ?? '未采集'} · 牛人新招呼 ${performanceSync.all_jobs_metrics.candidate_new_greetings ?? '未采集'} · 我沟通 ${performanceSync.all_jobs_metrics.chatted_by_me ?? '未采集'} · 收获简历 ${performanceSync.all_jobs_metrics.resumes_received ?? '未采集'} · 交换电话微信 ${performanceSync.all_jobs_metrics.exchanged_contact ?? '未采集'} · 接受面试 ${performanceSync.all_jobs_metrics.interview_accepted ?? '未采集'}`
               : '采集 BOSS「数据」页昨日全部 8 项业绩并上报云端 SQL'
           }
         >

@@ -4,6 +4,8 @@ real-time cloud mapping hot-swap, and virtual display install + switchability ve
 from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import contextlib
+import os
 import json
 from pathlib import Path
 import sys
@@ -243,7 +245,17 @@ def _rpc_call(client_conn, method: str, params: dict | None = None, req_id: int 
         notifications.append(msg)
 
 
-class LoginPrefsAndDpapiAutoLoginTests(unittest.TestCase):
+def _shutdown_http_server(httpd: ThreadingHTTPServer, timeout_s: float = 5.0) -> None:
+    """Bound the test-server shutdown so a stuck handler can never hang the whole suite."""
+    worker = threading.Thread(target=httpd.shutdown, daemon=True)
+    worker.start()
+    worker.join(timeout_s)
+    if worker.is_alive():
+        with contextlib.suppress(Exception):
+            httpd.server_close()
+
+
+class LoginPrefsAndDpapiManualLoginTests(unittest.TestCase):
     def setUp(self) -> None:
         _StubPlatformHandler.state = {"login_calls": 0, "mappings": {}}
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _StubPlatformHandler)
@@ -254,66 +266,71 @@ class LoginPrefsAndDpapiAutoLoginTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.addCleanup(self.httpd.server_close)
-        self.addCleanup(self.httpd.shutdown)
+        self.addCleanup(_shutdown_http_server, self.httpd)
 
-    def test_dpapi_remember_password_auto_login_and_logout_pause(self) -> None:
-        session_file = Path(self.temp.name) / "platform_session.dpapi"
+    @unittest.skipUnless(os.name == "nt", "Windows DPAPI required")
+    def test_windows_dpapi_round_trip_preserves_password_whitespace(self):
+        import uuid
+        session = Path(self.temp.name) / "credentials.dpapi"
+        password = f" {uuid.uuid4().hex} "
+        store = secrets_dpapi.SecretsStore(session)
+        store.update({"platform_saved_password": password})
+        self.assertNotIn(password.encode(), session.read_bytes())
+        self.assertEqual(secrets_dpapi.SecretsStore(session).get("platform_saved_password"), password)
+
+    def test_manual_login_after_restart_honors_remembered_credentials(self):
+        session = Path(self.temp.name) / "session.dpapi"
         cipher = _MemoryXorCipher()
+        first = pc.PlatformClient(self.base_url, session_path=session, cipher=cipher)
+        first.login("recruiter_a", "SecretPass123!", remember_password=True)
+        second = pc.PlatformClient(session_path=session, cipher=cipher)
+        self.assertFalse(second.is_authenticated)
+        with self.assertRaises(ValueError):
+            second.login("recruiter_a", "", base_url="https://example.invalid", use_saved_password=True)
+        self.assertTrue(second.login("recruiter_a", "", use_saved_password=True)["authenticated"])
+        second.update_login_prefs(remember_password=False)
+        third = pc.PlatformClient(session_path=session, cipher=cipher)
+        self.assertFalse(third.login_prefs()["has_saved_password"])
+        self.assertFalse(third.is_authenticated)
 
-        client1 = pc.PlatformClient(self.base_url, session_path=session_file, cipher=cipher)
-        # All 3 checkboxes default to True
-        prefs0 = client1.status()["login_prefs"]
-        self.assertTrue(prefs0["remember_password"])
-        self.assertTrue(prefs0["auto_login"])
-        self.assertTrue(prefs0["auto_launch_boss"])
-        self.assertFalse(prefs0["has_saved_password"])
+    def test_legacy_startup_state_cannot_authenticate_or_skip_login_gate(self):
+        session = Path(self.temp.name) / "legacy_session.dpapi"
+        cipher = _MemoryXorCipher()
+        old = secrets_dpapi.SecretsStore(session, cipher=cipher)
+        old.update({
+            "platform_base_url": self.base_url,
+            "platform_access_token": "fixture",
+            "platform_user_json": json.dumps({"id": 1, "role": "recruiter"}),
+            "platform_auto_login": "1",
+            "platform_offline_mode": "1",
+            "platform_saved_username": "recruiter_a",
+            "platform_saved_password": "SecretPass123!",
+            "platform_auto_launch_boss": "0",
+            "unrelated_setting": "keep",
+        })
 
-        # Login with all 3 enabled -> encrypted on disk, zero plaintext leak!
-        res = client1.login(
-            "recruiter_a",
-            "SecretPass123!",
-            remember_password=True,
-            auto_login=True,
-            auto_launch_boss=True,
-        )
-        self.assertTrue(res["authenticated"])
-        self.assertTrue(res["login_prefs"]["has_saved_password"])
-        self.assertEqual(res["login_prefs"]["saved_username"], "recruiter_a")
-        self.assertNotIn("SecretPass123!", json.dumps(res, ensure_ascii=False))
-        raw_disk = session_file.read_bytes()
-        self.assertNotIn(b"SecretPass123!", raw_disk)
+        client = pc.PlatformClient(session_path=session, cipher=cipher)
+        server = SidecarServer.__new__(SidecarServer)
+        server.platform_client = client
+        with patch.object(client, "_request_json") as request:
+            status = server._rpc_platform_status({"refresh": True})
+            request.assert_not_called()
+        self.assertFalse(status["authenticated"])
+        self.assertFalse(status["offline_mode"])
+        self.assertIsNone(status["user"])
+        self.assertFalse(status["login_prefs"]["auto_launch_boss"])
+        self.assertTrue(status["login_prefs"]["has_saved_password"])
+        self.assertFalse(old.load().get("platform_access_token"))
+        self.assertEqual(old.load()["unrelated_setting"], "keep")
 
-        # Logout pauses auto-login in-memory (no infinite loop) while keeping saved DPAPI password!
-        logged_out = client1.logout(revoke_remote=True)
-        self.assertFalse(logged_out["authenticated"])
-        self.assertTrue(logged_out["login_prefs"]["auto_login_paused"])
-        self.assertTrue(logged_out["login_prefs"]["has_saved_password"])
-        self.assertEqual(logged_out["login_prefs"]["saved_username"], "recruiter_a")
-
-        auto_after_logout = client1.auto_login()
-        self.assertFalse(auto_after_logout["auto_logged_in"])
-        self.assertEqual(auto_after_logout["reason"], "paused_after_logout")
-
-        # User can click Login directly using saved DPAPI password without retyping plaintext
-        relogin = client1.login("recruiter_a", "", use_saved_password=True)
-        self.assertTrue(relogin["authenticated"])
-        self.assertFalse(relogin["login_prefs"]["auto_login_paused"])
-
-        # Simulate cold restart after logout: token cleared, fresh PlatformClient auto-logins silently!
-        client1.logout(revoke_remote=False)
-        client2 = pc.PlatformClient(self.base_url, session_path=session_file, cipher=cipher)
-        self.assertFalse(client2.is_authenticated)
-        self.assertFalse(client2.status()["login_prefs"]["auto_login_paused"])
-        auto_cold = client2.auto_login()
-        self.assertTrue(auto_cold["ok"])
-        self.assertTrue(auto_cold["auto_logged_in"])
-        self.assertTrue(auto_cold["authenticated"])
-
-        # Turning off remember_password clears saved password and disables auto_login
-        updated = client2.update_login_prefs(remember_password=False)
-        self.assertFalse(updated["remember_password"])
-        self.assertFalse(updated["auto_login"])
-        self.assertFalse(updated["has_saved_password"])
+        self.assertTrue(client.login("recruiter_a", use_saved_password=True)["authenticated"])
+        self.assertTrue(client.me()["authenticated"])
+        self.assertFalse(old.load().get("platform_access_token"))
+        self.assertTrue(client.set_offline_mode(True)["offline_mode"])
+        restarted = pc.PlatformClient(session_path=session, cipher=cipher)
+        self.assertFalse(restarted.status()["authenticated"])
+        self.assertFalse(restarted.status()["offline_mode"])
+        self.assertFalse(restarted.login_prefs()["auto_launch_boss"])
 
 
 class BossPublishedJobsParsingTests(unittest.TestCase):
@@ -413,7 +430,7 @@ class LiveMappingHotSwapAndVddSelfCheckTests(unittest.TestCase):
         )
         self.addCleanup(self.temp.cleanup)
         self.addCleanup(self.httpd.server_close)
-        self.addCleanup(self.httpd.shutdown)
+        self.addCleanup(_shutdown_http_server, self.httpd)
 
     def test_vdd_install_and_mandatory_switch_verification_in_self_check(self) -> None:
         primary_mon = {

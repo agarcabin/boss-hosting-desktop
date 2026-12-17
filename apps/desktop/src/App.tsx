@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  Briefcase,
   Bug,
   ChevronLeft,
+  Hand,
   MessageSquareText,
   Pin,
   PinOff,
@@ -21,13 +21,11 @@ import type {
   HostInfo,
   JobSummary,
   LogEntry,
-  PerformanceSyncStatus,
   PlatformStatusResult,
   ReplyMappingRow,
   ReplyQueueEvent,
   RunStatusResult,
   SelectorCatalogResult,
-  TakeoverItem,
   UpdateCheckResult,
 } from './types/ipc';
 import {
@@ -37,17 +35,19 @@ import {
   normalizeHealthAlert,
   normalizeRunStatus,
 } from './lib/ipc';
+import { resolveAlertAfterClearEvent } from './lib/alertProtocol';
 import { EdgeStrip } from './components/EdgeStrip';
 import { AnomalyAlertBanner, type AlertBusyAction } from './components/AnomalyAlertBanner';
 import { OnboardingBanner } from './components/OnboardingBanner';
-import { PlatformAuthGate, PlatformStatusBar } from './components/PlatformAuthGate';
+import { PlatformAuthGate } from './components/PlatformAuthGate';
 import { HostingTab } from './components/HostingTab';
+import { GreetingTab, type GreetingSubTab } from './components/GreetingTab';
 import { ReplyTab } from './components/ReplyTab';
-import { JobsTab } from './components/JobsTab';
 import { SettingsTab } from './components/SettingsTab';
 import { ErrorReportModal, type ErrorReportPrefill } from './components/ErrorReportModal';
+import { BrandCloudIcon } from './components/BrandCloudIcon';
 
-type TabKey = 'hosting' | 'reply' | 'jobs' | 'settings';
+type TabKey = 'hosting' | 'greeting' | 'reply' | 'settings';
 
 interface ToastMessage {
   id: number;
@@ -91,7 +91,7 @@ const DEFAULT_CONFIG: AppConfigResult = {
   llm: {
     provider_preset: 'deepseek',
     base_url: 'https://api.deepseek.com/v1',
-    model: 'deepseek-chat',
+    model: 'deepseek-flash',
     api_key_masked: '',
     api_key_set: false,
   },
@@ -137,6 +137,8 @@ const DEFAULT_PLATFORM_STATUS: PlatformStatusResult = {
 
 export function App(): React.JSX.Element {
   const [activeTab, setActiveTab] = useState<TabKey>('hosting');
+  const [greetingSubTab, setGreetingSubTab] = useState<GreetingSubTab>('records');
+  const [hudVisible, setHudVisible] = useState<boolean>(false);
   const [bossWindow, setBossWindow] = useState<BossWindowEvent>(DEFAULT_BOSS_WINDOW);
   const [hostInfo, setHostInfo] = useState<HostInfo | null>(null);
   const [config, setConfig] = useState<AppConfigResult>(DEFAULT_CONFIG);
@@ -144,7 +146,7 @@ export function App(): React.JSX.Element {
     DEFAULT_PLATFORM_STATUS,
   );
   const [platformHydrated, setPlatformHydrated] = useState<boolean>(false);
-  const [autoLoggingIn, setAutoLoggingIn] = useState<boolean>(false);
+  const [platformStatusReady, setPlatformStatusReady] = useState<boolean>(false);
   const [showAuthGateOverride, setShowAuthGateOverride] = useState<boolean>(false);
   const [selectorCatalog, setSelectorCatalog] = useState<SelectorCatalogResult | null>(null);
   const [publishedJobs, setPublishedJobs] = useState<BossPublishedJob[]>([]);
@@ -152,13 +154,12 @@ export function App(): React.JSX.Element {
     BossPublishedJobsResult,
     'jobs'
   > | null>(null);
-  const [performanceSync, setPerformanceSync] = useState<PerformanceSyncStatus | null>(null);
   const [runStatus, setRunStatus] = useState<RunStatusResult>(DEFAULT_RUN_STATUS);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string>('');
   const [mappings, setMappings] = useState<ReplyMappingRow[]>([]);
   const [replyQueue, setReplyQueue] = useState<ReplyQueueEvent>(DEFAULT_REPLY_QUEUE);
-  const [takeovers, setTakeovers] = useState<TakeoverItem[]>([]);
+  const [recordAccess, setRecordAccess] = useState<{ platform: string; account: string; takeoverCount: number }>();
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [activeAlert, setActiveAlert] = useState<ActiveAlert | null>(null);
   const [alertBusyAction, setAlertBusyAction] = useState<AlertBusyAction>(null);
@@ -274,13 +275,17 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     let active = true;
     const bootstrap = async () => {
-      const [dockRes, infoRes] = await Promise.allSettled([
+      const [dockRes, infoRes, hudRes] = await Promise.allSettled([
         ipc.getDockStatus(),
         ipc.getHostInfo(),
+        ipc.getHudBarVisible(),
       ]);
       if (!active) return;
       if (dockRes.status === 'fulfilled') {
         setBossWindow(dockRes.value);
+      }
+      if (hudRes.status === 'fulfilled') {
+        setHudVisible(Boolean(hudRes.value));
       }
       if (infoRes.status === 'fulfilled') {
         setHostInfo(infoRes.value);
@@ -299,35 +304,43 @@ export function App(): React.JSX.Element {
         }
       }
 
+      // The host starts Python asynchronously. Its named pipe may still be
+      // authenticating when the webview mounts on a cold launch.
+      if (infoRes.status === 'fulfilled' && !infoRes.value.sidecar_connected) {
+        const deadline = Date.now() + 30000;
+        while (active && Date.now() < deadline) {
+          await new Promise((resolve) => window.setTimeout(resolve, 250));
+          if (!active) return;
+          const host = await ipc.getHostInfo().catch(() => null);
+          if (host?.sidecar_connected) {
+            setHostInfo(host);
+            break;
+          }
+        }
+      }
+      if (!active) return;
       const [
         cfgRes,
         jobsRes,
         statusRes,
         anomalyRes,
         mapRes,
-        takeRes,
         logRes,
         platRes,
         errStatRes,
         updStatRes,
-        perfStatRes,
       ] = await Promise.allSettled([
         ipc.configGet(),
         ipc.jobsList(),
         ipc.runStatus(),
         ipc.getAnomalyStatus(),
         ipc.replyMappingsGet(),
-        ipc.replyTakeoversList(),
         ipc.logsRecent(60),
         ipc.platformStatus(),
         ipc.errorReportStatus(),
         ipc.updaterStatus(),
-        ipc.bossPerformanceSyncStatus(),
       ]);
       if (!active) return;
-      if (perfStatRes.status === 'fulfilled') {
-        setPerformanceSync(perfStatRes.value);
-      }
       if (errStatRes.status === 'fulfilled') {
         setErrorReportsPending(errStatRes.value.pending_count || 0);
       }
@@ -336,63 +349,43 @@ export function App(): React.JSX.Element {
         if (prepared) setUpdateState(prepared);
       }
       if (cfgRes.status === 'fulfilled') setConfig(cfgRes.value);
-      if (platRes.status === 'fulfilled') {
-        let resolvedPlat = platRes.value;
-        const lp = resolvedPlat.login_prefs;
-        const shouldTryAutoLogin = Boolean(
-          !resolvedPlat.authenticated &&
-            !resolvedPlat.offline_mode &&
-            lp?.auto_login &&
-            lp?.has_saved_password &&
-            !lp?.auto_login_paused,
-        );
-
-        if (shouldTryAutoLogin) {
-          setAutoLoggingIn(true);
-          try {
-            const autoRes = await ipc.platformAutoLogin();
-            if (!active) return;
-            if (autoRes.auto_logged_in && autoRes.authenticated) {
-              resolvedPlat = autoRes;
-              const autoGuest = Boolean(autoRes.is_guest || autoRes.user?.role === 'guest');
-              if (!autoGuest && (autoRes.login_prefs?.auto_launch_boss ?? true)) {
-                void ensureBossLaunchedAfterLogin();
-              }
+      let resolvedPlat = platRes.status === 'fulfilled' ? platRes.value : null;
+      if (!resolvedPlat) {
+        // Show the login window even if the sidecar exceeds the startup wait.
+        setPlatformHydrated(true);
+        while (active && !resolvedPlat) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1000));
+          if (!active) return;
+          resolvedPlat = await ipc.platformStatus().catch(() => null);
+        }
+      }
+      if (!active || !resolvedPlat) return;
+      setPlatformStatus(resolvedPlat);
+      setPlatformStatusReady(true);
+      const hydratedGuest = resolvedPlat.is_guest || resolvedPlat.user?.role === 'guest';
+      if (resolvedPlat.authenticated && !hydratedGuest) {
+        void ipc
+          .platformSelectorCatalog()
+          .then((cat) => {
+            if (active) setSelectorCatalog(cat);
+          })
+          .catch(() => {
+            // Keep UI responsive even if catalog fetch fails transiently.
+          });
+        void ipc
+          .platformDailyMappings()
+          .then((dm) => {
+            if (active && dm.items.length > 0) {
+              setPlatformStatus((prev) => ({
+                ...prev,
+                daily_mappings: dm.items,
+                active_mapping: dm.active_mapping ?? prev.active_mapping,
+              }));
             }
-          } catch {
-            // Silent auto-login failed -> fall through cleanly to centered login window.
-          } finally {
-            if (active) setAutoLoggingIn(false);
-          }
-        }
-
-        setPlatformStatus(resolvedPlat);
-        const hydratedGuest =
-          resolvedPlat.is_guest || resolvedPlat.user?.role === 'guest';
-        if (resolvedPlat.authenticated && !hydratedGuest) {
-          void ipc
-            .platformSelectorCatalog()
-            .then((cat) => {
-              if (active) setSelectorCatalog(cat);
-            })
-            .catch(() => {
-              // Keep UI responsive even if catalog fetch fails transiently.
-            });
-          void ipc
-            .platformDailyMappings()
-            .then((dm) => {
-              if (active && dm.items.length > 0) {
-                setPlatformStatus((prev) => ({
-                  ...prev,
-                  daily_mappings: dm.items,
-                  active_mapping: dm.active_mapping ?? prev.active_mapping,
-                }));
-              }
-            })
-            .catch(() => {
-              // Ignore transient mapping sync errors on bootstrap.
-            });
-        }
+          })
+          .catch(() => {
+            // Ignore transient mapping sync errors on bootstrap.
+          });
       }
       setPlatformHydrated(true);
       if (jobsRes.status === 'fulfilled') {
@@ -419,7 +412,6 @@ export function App(): React.JSX.Element {
         setActiveAlert(hydratedAlert);
       }
       if (mapRes.status === 'fulfilled') setMappings(mapRes.value);
-      if (takeRes.status === 'fulfilled') setTakeovers(takeRes.value);
       if (logRes.status === 'fulfilled') setLogs(logRes.value);
     };
 
@@ -481,11 +473,13 @@ export function App(): React.JSX.Element {
           if (!active) return;
           const rawObj = rawAlert as unknown as Record<string, unknown>;
           if (rawObj && rawObj.cleared === true) {
-            const clearedCode = typeof rawObj.cleared_code === 'string' ? rawObj.cleared_code : '';
-            setActiveAlert((prev) =>
-              !prev || !clearedCode || prev.code === clearedCode ? null : prev,
-            );
-            setResumeRejectedMessage(null);
+            setActiveAlert((prev) => {
+              const { nextAlert, didClear } = resolveAlertAfterClearEvent(prev, rawObj);
+              if (didClear) {
+                setResumeRejectedMessage(null);
+              }
+              return nextAlert;
+            });
             return;
           }
           const normalized = normalizeHealthAlert(rawAlert);
@@ -502,6 +496,9 @@ export function App(): React.JSX.Element {
         },
         onUpdateStatus: (upd) => {
           if (active) setUpdateState(upd);
+        },
+        onHudState: (st) => {
+          if (active) setHudVisible(Boolean(st?.visible));
         },
       })
       .then((fn) => {
@@ -828,14 +825,13 @@ export function App(): React.JSX.Element {
     Boolean(platformStatus.cloud_rag_ready);
   const shouldShowAuthGate =
     platformHydrated &&
-    !autoLoggingIn &&
     ((!platformStatus.authenticated && !platformStatus.offline_mode) ||
       isGuestOnline ||
       showAuthGateOverride);
 
   // Sync Tauri window geometry between centered standalone login window and docked BOSS sidebar.
   useEffect(() => {
-    if (!platformHydrated || autoLoggingIn) return;
+    if (!platformHydrated) return;
     if (lastStandaloneSyncRef.current === shouldShowAuthGate) return;
     lastStandaloneSyncRef.current = shouldShowAuthGate;
     void ipc
@@ -844,7 +840,24 @@ export function App(): React.JSX.Element {
       .catch(() => {
         // Ignore transient host errors in browser preview.
       });
-  }, [platformHydrated, autoLoggingIn, shouldShowAuthGate]);
+  }, [platformHydrated, shouldShowAuthGate]);
+
+  const handleToggleHudBar = useCallback(
+    async (visible: boolean) => {
+      try {
+        const next = await ipc.setHudBarVisible(visible);
+        setHudVisible(Boolean(next));
+      } catch (err) {
+        notify(err instanceof Error ? err.message : String(err), 'error');
+      }
+    },
+    [notify],
+  );
+
+  const handleOpenGreetingRecords = useCallback(() => {
+    setGreetingSubTab('records');
+    setActiveTab('greeting');
+  }, []);
 
   const handlePublishedJobsChange = useCallback(
     (
@@ -878,16 +891,63 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
-  const appVersion = hostInfo?.app_version ?? '0.0.1';
+  const appVersion = hostInfo?.app_version ?? '0.3.0';
+  const recordsPlatform = JSON.stringify([
+    platformStatus.base_url,
+    platformStatus.authenticated,
+    platformStatus.offline_mode,
+    platformStatus.user?.id,
+    platformStatus.user?.username,
+    platformStatus.user?.role,
+  ]);
+  const recordsNative = recordAccess?.platform === recordsPlatform ? recordAccess.account : '';
+  const takeoverCount = recordAccess?.platform === recordsPlatform ? recordAccess.takeoverCount : 0;
+  const recordsAccount = JSON.stringify([recordsPlatform, recordsNative]);
+  useEffect(() => {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout>;
+    let previous: string | undefined;
+    let nextCountRefresh = 0;
+    async function refreshRecordAccess() {
+      const account = await ipc.recordsAccount().catch(() => '');
+      if (stopped) return;
+      const changed = account !== previous;
+      if (changed) {
+        previous = account;
+        setRecordAccess({ platform: recordsPlatform, account, takeoverCount: 0 });
+      }
+      if (account && (changed || Date.now() >= nextCountRefresh)) {
+        const [status, rows] = await Promise.all([
+          changed ? ipc.runStatus().catch(() => null) : null,
+          ipc.replyTakeoversList(account).catch(() => []),
+        ]);
+        const confirmed = await ipc.recordsAccount().catch(() => '');
+        if (stopped) return;
+        if (confirmed === account) {
+          setRecordAccess({ platform: recordsPlatform, account, takeoverCount: rows.length });
+          nextCountRefresh = Date.now() + 5000;
+          if (status?.records_account === account) {
+            setRunStatus((current) => normalizeRunStatus({ ...status }, current));
+          }
+        } else {
+          previous = undefined;
+          setRecordAccess({ platform: recordsPlatform, account: '', takeoverCount: 0 });
+        }
+      }
+      timer = setTimeout(() => { void refreshRecordAccess(); }, 1000);
+    }
+    void refreshRecordAccess();
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [recordsPlatform]);
   const releaseChannel: 'stable' | 'beta' =
-    hostInfo?.release_channel === 'beta' ? 'beta' : 'stable';
+    hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
-  if (autoLoggingIn) {
+  if (!platformHydrated) {
     return (
       <div className="shell-root shell-root--auth">
         <div className="auth-splash" role="status" aria-live="polite">
           <div className="auth-splash__spinner" />
-          <div className="auth-splash__title">正在安全自动登录...</div>
+          <div className="auth-splash__title">正在读取登录设置...</div>
           <div className="auth-splash__sub">正在校验 DPAPI 加密凭据并同步云端引擎</div>
         </div>
       </div>
@@ -900,8 +960,10 @@ export function App(): React.JSX.Element {
     return (
       <div className="shell-root shell-root--auth">
         <PlatformAuthGate
+          key={platformStatusReady ? 'ready' : 'connecting'}
           standalone
           status={platformStatus}
+          connectionPending={!platformStatusReady}
           appVersion={appVersion}
           releaseChannel={releaseChannel}
           onAuthenticated={handlePlatformAuthenticated}
@@ -935,19 +997,23 @@ export function App(): React.JSX.Element {
   return (
     <div
       className="shell-root shell-root--drawer"
+      data-external-pinned={isPinned && !bossWindow.is_fullscreen_embedded}
       onMouseEnter={clearLeaveCollapseTimer}
       onMouseLeave={scheduleDrawerLeaveCollapse}
     >
       {/* Top Bar */}
       <header className="drawer-header">
         <div className="brand-block">
+          <BrandCloudIcon size={18} />
           <span className={`brand-dot brand-dot--${healthLevel}`} />
           <h1 className="brand-title">招呼托管</h1>
           <span
             className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}
             title={`当前版本 v${appVersion}（${releaseChannel === 'beta' ? '测试版 beta' : '正式版 stable'}）`}
           >
-            {releaseChannel === 'beta' ? `v${appVersion}-beta` : `v${appVersion}`}
+            {releaseChannel === 'beta' && !appVersion.includes('-beta')
+              ? `v${appVersion}-beta`
+              : `v${appVersion}`}
           </span>
           <span
             className={`conn-capsule ${
@@ -978,7 +1044,7 @@ export function App(): React.JSX.Element {
                   : '重新固定在联合全屏右侧并列位置'
                 : isPinned
                   ? '取消固定（恢复鼠标移出自动缩回外缘条）'
-                  : '固定展开（外挂在 BOSS 窗口右侧不自动缩回）'
+                  : '固定展开（贴在 BOSS 窗口外侧，不自动缩回）'
             }
             aria-label={isPinned ? '取消固定' : '固定展开'}
             onClick={() => void toggleDockPinned(!isPinned)}
@@ -1021,7 +1087,7 @@ export function App(): React.JSX.Element {
         />
       )}
 
-      {/* 4 Primary Navigation Tabs */}
+      {/* 4 Primary Navigation Tabs (strict order: 托管 / 招呼 / 回复 / 设置) */}
       <nav className="tab-bar" aria-label="主功能导航">
         <button
           type="button"
@@ -1033,24 +1099,29 @@ export function App(): React.JSX.Element {
         </button>
         <button
           type="button"
-          className={`tab-btn ${activeTab === 'reply' ? 'is-active' : ''}`}
-          onClick={() => setActiveTab('reply')}
+          className={`tab-btn ${activeTab === 'greeting' ? 'is-active' : ''}`}
+          onClick={() => setActiveTab('greeting')}
         >
-          <MessageSquareText size={13} />
-          <span>回复</span>
-          {(replyQueue.pending_count > 0 || takeovers.length > 0) && (
+          <Hand size={13} />
+          <span>招呼</span>
+          {(runStatus.stats.review ?? runStatus.stats.takeover) > 0 && (
             <span className="tab-badge">
-              {replyQueue.pending_count + takeovers.length}
+              {runStatus.stats.review ?? runStatus.stats.takeover}
             </span>
           )}
         </button>
         <button
           type="button"
-          className={`tab-btn ${activeTab === 'jobs' ? 'is-active' : ''}`}
-          onClick={() => setActiveTab('jobs')}
+          className={`tab-btn ${activeTab === 'reply' ? 'is-active' : ''}`}
+          onClick={() => setActiveTab('reply')}
         >
-          <Briefcase size={13} />
-          <span>岗位</span>
+          <MessageSquareText size={13} />
+          <span>回复</span>
+          {(replyQueue.pending_count > 0 || takeoverCount > 0) && (
+            <span className="tab-badge">
+              {replyQueue.pending_count + takeoverCount}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -1065,55 +1136,43 @@ export function App(): React.JSX.Element {
 
       {/* Main Scrollable Content */}
       <main className="drawer-body">
-        <PlatformStatusBar
-          status={platformStatus}
-          onOpenAuthGate={() => setShowAuthGateOverride(true)}
-          onRefreshPermissions={handleRefreshPlatformPermissions}
-          onLogout={() => void handlePlatformLogout()}
-        />
-
         {!effectiveConfigured && activeTab !== 'settings' && (
           <OnboardingBanner onGoToSettings={() => setActiveTab('settings')} />
         )}
 
         {activeTab === 'hosting' && (
           <HostingTab
+            recordsAccount={recordsNative}
             bossWindow={bossWindow}
             runStatus={runStatus}
             jobs={jobs}
-            logs={logs}
             selectedJobId={selectedJobId}
             platformStatus={platformStatus}
             selectorCatalog={selectorCatalog}
             publishedJobs={publishedJobs}
             publishedJobsMeta={publishedJobsMeta}
-            performanceSync={performanceSync}
+            hudVisible={hudVisible}
+            takeoverCount={takeoverCount}
+            onToggleHudBar={handleToggleHudBar}
+            onOpenGreetingRecords={handleOpenGreetingRecords}
             onPublishedJobsChange={handlePublishedJobsChange}
-            onPerformanceSyncChange={setPerformanceSync}
             onSelectJobId={setSelectedJobId}
             onRunStatusChange={setRunStatus}
             onRefreshSelectorCatalog={refreshSelectorCatalog}
             onRefreshEffectiveWordbook={handleRefreshEffectiveWordbook}
-            onRefreshPermissions={handleRefreshPlatformPermissions}
             onMappingConfirmed={handleMappingConfirmed}
             onOpenAuthGate={() => setShowAuthGateOverride(true)}
+            onClearStaleAlert={() => setActiveAlert(null)}
             onNotify={notify}
           />
         )}
 
-        {activeTab === 'reply' && (
-          <ReplyTab
-            mappings={mappings}
-            jobs={jobs}
-            replyQueue={replyQueue}
-            takeovers={takeovers}
-            onMappingsChange={setMappings}
-            onNotify={notify}
-          />
-        )}
-
-        {activeTab === 'jobs' && (
-          <JobsTab
+        {activeTab === 'greeting' && (
+          <GreetingTab
+            key={recordsAccount}
+            recordsAccount={recordsNative}
+            initialSubTab={greetingSubTab}
+            runStatus={runStatus}
             jobs={jobs}
             selectedJobId={selectedJobId}
             platformStatus={platformStatus}
@@ -1123,8 +1182,27 @@ export function App(): React.JSX.Element {
               setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)))
             }
             onRefreshSelectorCatalog={refreshSelectorCatalog}
+            onRefreshEffectiveWordbook={handleRefreshEffectiveWordbook}
             onMappingConfirmed={handleMappingConfirmed}
             onOpenAuthGate={() => setShowAuthGateOverride(true)}
+            onNotify={notify}
+          />
+        )}
+
+        {activeTab === 'reply' && (
+          <ReplyTab
+            key={recordsAccount}
+            recordsAccount={recordsNative}
+            mappings={mappings}
+            jobs={jobs}
+            replyQueue={replyQueue}
+            isGuestOnline={Boolean(
+              platformStatus.authenticated &&
+                !platformStatus.offline_mode &&
+                (platformStatus.is_guest || platformStatus.user?.role === 'guest'),
+            )}
+            onClearStaleAlert={() => setActiveAlert(null)}
+            onMappingsChange={setMappings}
             onNotify={notify}
           />
         )}
@@ -1132,6 +1210,7 @@ export function App(): React.JSX.Element {
         {activeTab === 'settings' && (
           <SettingsTab
             config={config}
+            logs={logs}
             platformStatus={platformStatus}
             hostInfo={hostInfo}
             updateState={updateState}
@@ -1142,6 +1221,8 @@ export function App(): React.JSX.Element {
             onErrorPendingChange={setErrorReportsPending}
             onOpenAuthGate={() => setShowAuthGateOverride(true)}
             onOpenErrorReport={() => openErrorReport()}
+            onRefreshPermissions={handleRefreshPlatformPermissions}
+            onLogout={() => void handlePlatformLogout()}
             onNotify={notify}
           />
         )}

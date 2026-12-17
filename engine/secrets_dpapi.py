@@ -270,7 +270,7 @@ class SecretsStore:
         result = {field: "" for field in SECRET_FIELDS}
         for key, value in payload.items():
             if isinstance(key, str) and value is not None:
-                result[key] = str(value).strip()
+                result[key] = str(value) if key == "platform_saved_password" else str(value).strip()
         return result
 
     def save(self, secrets: dict[str, Any]) -> dict[str, Any]:
@@ -281,7 +281,9 @@ class SecretsStore:
         for key, value in secrets.items():
             if not isinstance(key, str):
                 continue
-            text = "" if value is None else str(value).strip()
+            text = "" if value is None else str(value)
+            if key != "platform_saved_password":
+                text = text.strip()
             if key in ("rag_base_url", "rag_console_url") and text:
                 text = validate_https_url(text)
             normalized[key] = text
@@ -301,7 +303,7 @@ class SecretsStore:
         for key, value in (patch or {}).items():
             if value is None:
                 continue
-            current[key] = str(value).strip()
+            current[key] = str(value)
         return self.save(current)
 
     def clear_field(self, field: str) -> dict[str, Any]:

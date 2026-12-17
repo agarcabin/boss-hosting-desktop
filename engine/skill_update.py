@@ -38,9 +38,9 @@ LIMIT = 32 * 1024 * 1024
 
 
 def release_base_version(value: str) -> str:
-    """Return the numeric release version, preserving an optional beta channel."""
+    """Return the numeric release version, preserving an optional prerelease suffix."""
     value = value.removeprefix('v')
-    return value[:-5] if value.endswith('-beta') else value
+    return re.sub(r'-(?:beta|alpha|rc)(?:\.\d+)?$', '', value)
 
 
 def version_key(value: str) -> tuple[int, int, int]:

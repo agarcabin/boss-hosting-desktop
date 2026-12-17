@@ -14,7 +14,6 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldCheck,
-  Sparkles,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -24,6 +23,7 @@ import {
   buildPlatformRegisterUrl,
   STANDALONE_LOGIN_WINDOW_TITLE,
 } from '../lib/authLinks';
+import { BrandCloudIcon } from './BrandCloudIcon';
 import { FocusSafeInput } from './FocusSafeField';
 
 const ROLE_LABELS: Record<PlatformRole, string> = {
@@ -38,6 +38,7 @@ const ROLE_LABELS: Record<PlatformRole, string> = {
 interface PlatformAuthGateProps {
   status: PlatformStatusResult;
   standalone?: boolean;
+  connectionPending?: boolean;
   appVersion?: string;
   releaseChannel?: 'stable' | 'beta';
   onAuthenticated: (
@@ -52,13 +53,13 @@ interface PlatformAuthGateProps {
 
 /**
  * Standalone centered desktop login & whitelist registration window (and guest gate).
- * Includes 3 default-checked startup options persisted via Windows DPAPI (never plaintext):
- * 1) Remember Password, 2) Auto Login, 3) Launch BOSS on Login.
+ * Windows DPAPI stores the remembered password and launch preferences.
  */
 export function PlatformAuthGate({
   status,
   standalone = false,
-  appVersion = '0.0.1',
+  connectionPending = false,
+  appVersion = '0.3.0',
   releaseChannel = 'stable',
   onAuthenticated,
   onEnterOffline,
@@ -78,18 +79,15 @@ export function PlatformAuthGate({
     Boolean(prefs?.has_saved_password),
   );
 
-  // Three startup options — ALL checked (true) by default per spec!
   const [rememberPassword, setRememberPassword] = useState<boolean>(
     prefs ? prefs.remember_password : true,
-  );
-  const [autoLogin, setAutoLogin] = useState<boolean>(
-    prefs ? prefs.auto_login : true,
   );
   const [autoLaunchBoss, setAutoLaunchBoss] = useState<boolean>(
     prefs ? prefs.auto_launch_boss : true,
   );
 
   const [busy, setBusy] = useState<boolean>(false);
+  const formDisabled = busy || connectionPending;
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [needsScroll, setNeedsScroll] = useState<boolean>(false);
 
@@ -117,7 +115,6 @@ export function PlatformAuthGate({
   useEffect(() => {
     if (!prefs) return;
     setRememberPassword(prefs.remember_password);
-    setAutoLogin(prefs.auto_login);
     setAutoLaunchBoss(prefs.auto_launch_boss);
     if (prefs.saved_username) {
       setUsername((prev) => prev || prefs.saved_username);
@@ -129,14 +126,14 @@ export function PlatformAuthGate({
     }
   }, [
     prefs?.remember_password,
-    prefs?.auto_login,
     prefs?.auto_launch_boss,
     prefs?.saved_username,
     prefs?.has_saved_password,
   ]);
 
   const savedCredReadyForCurrentUser = Boolean(
-    useSavedPassword &&
+    normalizedBaseUrl === (status.base_url || defaultUrl).replace(/\/+$/, '') &&
+      useSavedPassword &&
       prefs?.has_saved_password &&
       !password &&
       username.trim() !== '' &&
@@ -239,18 +236,19 @@ export function PlatformAuthGate({
     busy,
   ]);
 
-  const handleToggleRemember = (checked: boolean) => {
-    setRememberPassword(checked);
-    if (!checked) {
-      setAutoLogin(false);
-      setUseSavedPassword(false);
-    }
+  const preferenceWrite = useRef(Promise.resolve());
+  const persistPrefs = (patch: Parameters<typeof ipc.platformSaveLoginPrefs>[0]) => {
+    preferenceWrite.current = preferenceWrite.current
+      .then(() => ipc.platformSaveLoginPrefs(patch))
+      .then(() => {})
+      .catch(() => setErrorMsg('登录设置保存失败，请重新选择或登录后再试'));
   };
 
-  const handleToggleAutoLogin = (checked: boolean) => {
-    setAutoLogin(checked);
-    if (checked) {
-      setRememberPassword(true);
+  const handleToggleRemember = (checked: boolean) => {
+    persistPrefs({ remember_password: checked });
+    setRememberPassword(checked);
+    if (!checked) {
+      setUseSavedPassword(false);
     }
   };
 
@@ -268,6 +266,7 @@ export function PlatformAuthGate({
         onNotify('当前仍为游客身份，请联系管理员在平台升级为正式角色后再刷新', 'warn');
       } else {
         onAuthenticated(next, { autoLaunchBoss });
+      onNotify('云端平台登录成功', 'info');
         onNotify(
           `权限已升级为「${next.user ? ROLE_LABELS[next.user.role] ?? next.user.role : '正式成员'}」，已解锁全部托管功能`,
           'info',
@@ -283,6 +282,7 @@ export function PlatformAuthGate({
 
   const handleOpenExternalRegister = async (e: React.MouseEvent<HTMLAnchorElement>) => {
     e.preventDefault();
+    if (connectionPending) return;
     try {
       await ipc.openExternalUrl(registerUrl);
     } catch (err) {
@@ -293,6 +293,7 @@ export function PlatformAuthGate({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (formDisabled) return;
     setErrorMsg(null);
     const trimmedUrl = baseUrl.trim() || (advancedOpen ? '' : defaultUrl);
     const trimmedUser = username.trim();
@@ -311,27 +312,17 @@ export function PlatformAuthGate({
 
     setBusy(true);
     try {
+      await preferenceWrite.current;
       const next = await ipc.platformLogin({
         base_url: trimmedUrl,
         username: trimmedUser,
         password,
         remember_password: rememberPassword,
-        auto_login: autoLogin,
         auto_launch_boss: autoLaunchBoss,
         use_saved_password: savedCredReadyForCurrentUser,
       });
       setPassword('');
       onAuthenticated(next, { autoLaunchBoss });
-      const isGuestResp = Boolean(next.is_guest || next.user?.role === 'guest');
-      onNotify(
-        next.message ||
-          (isGuestResp
-            ? '当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限'
-            : next.cloud_ai_ready
-              ? '云端登录成功，已自动匹配专属 DeepSeek AI 引擎'
-              : '云端平台登录成功'),
-        isGuestResp ? 'warn' : 'info',
-      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMsg(msg);
@@ -368,15 +359,15 @@ export function PlatformAuthGate({
         onMouseDown={handleTitlebarMouseDown}
       >
         <div className="auth-titlebar__brand">
-          <span className="auth-titlebar__mark" aria-hidden="true">
-            <Cloud size={13} />
-          </span>
+          <BrandCloudIcon size={20} className="auth-titlebar__mark-svg" />
           <span className="auth-titlebar__name">{STANDALONE_LOGIN_WINDOW_TITLE}</span>
           <span
             className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}
             title={`当前版本 v${appVersion}（${releaseChannel === 'beta' ? '测试版通道 beta' : '正式版通道 stable'}）`}
           >
-            {releaseChannel === 'beta' ? `v${appVersion}-beta` : `v${appVersion}`}
+            {releaseChannel === 'beta' && !appVersion.includes('-beta')
+              ? `v${appVersion}-beta`
+              : `v${appVersion}`}
           </span>
         </div>
         <div className="auth-titlebar__controls">
@@ -508,7 +499,7 @@ export function PlatformAuthGate({
                 className="text-input text-input--auth"
                 placeholder="请输入平台用户名"
                 value={username}
-                disabled={busy}
+                disabled={formDisabled}
                 autoComplete="username"
                 onChange={(e) => {
                   const val = e.target.value;
@@ -544,7 +535,7 @@ export function PlatformAuthGate({
                       : '请输入密码'
                   }
                   value={password}
-                  disabled={busy}
+                  disabled={formDisabled}
                   autoComplete="current-password"
                   onChange={(e) => {
                     setPassword(e.target.value);
@@ -569,7 +560,8 @@ export function PlatformAuthGate({
             {/* Same-row left/right: Register web hyperlink on left, Remember Password on right */}
             <div className="auth-inline-row">
               <a
-                href={registerUrl}
+                href={connectionPending ? undefined : registerUrl}
+                aria-disabled={connectionPending}
                 className="auth-register-link"
                 title={`在浏览器中打开网页端注册页面（${registerUrl}）`}
                 onClick={(e) => void handleOpenExternalRegister(e)}
@@ -585,7 +577,7 @@ export function PlatformAuthGate({
                 <input
                   type="checkbox"
                   checked={rememberPassword}
-                  disabled={busy}
+                  disabled={formDisabled}
                   onChange={(e) => handleToggleRemember(e.target.checked)}
                 />
                 <span>记住密码</span>
@@ -599,10 +591,12 @@ export function PlatformAuthGate({
               </div>
             )}
 
+            {connectionPending && <div role="status">正在连接托管内核…</div>}
+
             <button
               type="submit"
               className="btn btn-primary btn-auth-submit full-width"
-              disabled={busy}
+              disabled={formDisabled}
             >
               <LogIn size={15} />
               {busy ? '正在安全登录...' : '立即登录'}
@@ -615,7 +609,7 @@ export function PlatformAuthGate({
                 className="auth-advanced-toggle"
                 aria-expanded={advancedOpen}
                 aria-controls="platform-login-advanced"
-                disabled={busy}
+                disabled={formDisabled}
                 onClick={() => setAdvancedOpen((prev) => !prev)}
               >
                 <span>高级设置</span>
@@ -658,26 +652,16 @@ export function PlatformAuthGate({
                   <div className="auth-advanced-options" role="group" aria-label="高级启动选项">
                     <label
                       className="auth-checkbox"
-                      title="下次打开应用时自动静默登录进入主工作区"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={autoLogin}
-                        disabled={busy}
-                        onChange={(e) => handleToggleAutoLogin(e.target.checked)}
-                      />
-                      <span>自动登录</span>
-                    </label>
-
-                    <label
-                      className="auth-checkbox"
                       title="登录成功后自动启动 BOSS 官方客户端并平滑磁吸"
                     >
                       <input
                         type="checkbox"
                         checked={autoLaunchBoss}
                         disabled={busy}
-                        onChange={(e) => setAutoLaunchBoss(e.target.checked)}
+                        onChange={(e) => {
+                          setAutoLaunchBoss(e.target.checked);
+                          persistPrefs({ auto_launch_boss: e.target.checked });
+                        }}
                       />
                       <span>登录时打开 BOSS</span>
                     </label>
@@ -716,7 +700,7 @@ interface PlatformStatusBarProps {
 }
 
 /**
- * Compact status bar displayed in the drawer when authenticated or in local offline mode.
+ * Account and permission controls for Settings.
  */
 export function PlatformStatusBar({
   status,
@@ -746,7 +730,6 @@ export function PlatformStatusBar({
   const user = status.user;
   const isGuest = Boolean(status.is_guest || user?.role === 'guest');
   const roleLabel = user ? ROLE_LABELS[user.role] ?? user.role : '';
-  const keyMasked = status.ai_profile?.key_masked || status.ai_profile?.masked_key || '';
 
   return (
     <div className="platform-strip platform-strip--online">
@@ -762,29 +745,13 @@ export function PlatformStatusBar({
           </span>
           {roleLabel && <span className="platform-role-tag">{roleLabel}</span>}
         </div>
-        <div className="platform-strip__row">
-          {isGuest ? (
-            <span className="platform-ai-pill platform-ai-pill--fallback">
-              游客仅可浏览 · 升级正式角色后可托管
-            </span>
-          ) : status.cloud_ai_ready ? (
-            <span
-              className="platform-ai-pill platform-ai-pill--ready"
-              title={keyMasked ? `已自动匹配云端 DeepSeek 密钥：${keyMasked}` : '已自动匹配云端 DeepSeek 引擎'}
-            >
-              <Sparkles size={11} />
-              云端 DeepSeek 已就绪{keyMasked ? ` (${keyMasked})` : ''}
-            </span>
-          ) : (
-            <span className="platform-ai-pill platform-ai-pill--fallback">
-              云端 Key 未绑定 · 回退本机模型
-            </span>
-          )}
-        </div>
+        {isGuest && (
+          <div className="platform-strip__row">游客仅可浏览 · 升级正式角色后可托管</div>
+        )}
       </div>
 
       <div className="btn-inline">
-        {isGuest && onRefreshPermissions && (
+        {onRefreshPermissions && (
           <button
             type="button"
             className="btn btn-secondary btn-xs"
@@ -796,12 +763,13 @@ export function PlatformStatusBar({
         )}
         <button
           type="button"
-          className="icon-btn"
+          className="btn btn-secondary btn-xs"
           title="退出云端登录（保留已记住账号密码，返回登录窗）"
           aria-label="退出登录"
           onClick={onLogout}
         >
           <LogOut size={13} />
+          退出登录
         </button>
       </div>
     </div>
