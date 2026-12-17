@@ -31,6 +31,49 @@ def record_server_fixture():
 
 
 class AccountScopeTests(unittest.TestCase):
+    def test_both_record_pages_check_live_account_for_populated_and_empty_scopes(self):
+        def account_document(account):
+            button = SimpleNamespace(CurrentClassName="ui-dropmenu-label", CurrentIsOffscreen=False,
+                                     CurrentAutomationId=f"boss-account-id:{account}")
+            return [DocumentInfo((1,), "https://www.zhipin.com/web/client/", 1,
+                                 element=SimpleNamespace(children=[button]))]
+
+        server = record_server_fixture()
+        server.boss = BossElectronAdapter(backend=SimpleNamespace(list_boss_processes=lambda: []))
+        server.boss.find_main_windows = Mock(return_value=[SimpleNamespace(hwnd=1)])
+        discover = server.boss.discover_documents = Mock()
+        server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "owner")
+        server._active_run_id = "run"
+        server._records_today = lambda: "2026-01-01"
+        server.auto_reply_controller = SimpleNamespace(status=lambda **kwargs: {"latest_run_id": "run"})
+        server._is_combined_reply_active = lambda: False
+        with tempfile.TemporaryDirectory() as root:
+            server.db_path = Path(root) / "ledger.sqlite3"
+            server.reply_db_path = Path(root) / "reply.sqlite3"
+            server.reply_prefs_root = Path(root) / "reply-config"
+            self._ledger_fixture(server)
+            prefs = server._open_reply_preferences()
+            prefs.data["sent_replies"] = [{
+                "record_owner": chat_archive_keys("owner", "boss-a", "")[0], "id": "fixture",
+                "run_id": "run", "sent_at": "2026-01-01T12:00:00+08:00",
+            }]
+            prefs.flush()
+            owner, other = account_document("boss-a"), account_document("boss-b")
+            for read, field, counts in ((server._rpc_run_greeting_records, "items", (1, 2, 3)),
+                                        (server._rpc_reply_records_list, "sent_records", (1, 1, 1))):
+                for scope, count in zip(("recent", "today", "all"), counts):
+                    with self.subTest(page=field, scope=scope):
+                        for docs, expected in ((owner, count), (other, 0)):
+                            discover.reset_mock()
+                            discover.side_effect = (docs, docs)
+                            result = read({"scope": scope})
+                            self.assertTrue(result["ok"])
+                            self.assertEqual(len(result[field]), expected)
+                            self.assertEqual(discover.call_count, 2)
+                        discover.side_effect = (owner, other)
+                        with self.assertRaisesRegex(ProtocolError, "records_identity_changed"):
+                            read({"scope": scope})
+
     def test_greeting_records_wait_for_healthy_background_identity_read(self):
         server = record_server_fixture()
         server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "owner")

@@ -18,6 +18,22 @@ from test_beta13_dialog_identity import _FakeClock
 
 
 class NativeIdentityTests(unittest.TestCase):
+    def test_account_scan_stops_at_embedded_documents(self):
+        def document(children):
+            root = SimpleNamespace(CurrentControlType=be.CT_DOCUMENT, children=children)
+            return SimpleNamespace(is_offscreen=False, element=root)
+
+        def account(value):
+            return SimpleNamespace(CurrentControlType=be.CT_BUTTON, CurrentClassName="ui-dropmenu-label",
+                                   CurrentAutomationId=f"boss-account-id:{value}", CurrentIsOffscreen=False)
+
+        embedded = document([account("fixture-foreign")])
+        host = document([embedded.element])
+        shell = document([host.element])
+        self.assertEqual(be._extract_boss_account_id([shell, host], None), "")
+        host.element.children.append(account("fixture-owner"))
+        self.assertEqual(be._extract_boss_account_id([shell, host], None), "fixture-owner")
+
     def test_account_scan_checks_visibility_only_for_account_controls(self):
         class Node:
             def __init__(self, css, account, offscreen=False):

@@ -3389,7 +3389,12 @@ def _extract_boss_account_id(docs: list[Any], walker: Any) -> str:
     for doc in docs:
         if doc.is_offscreen:
             continue
-        for node in iter_raw_descendants(doc.element, walker=walker, max_nodes=350):
+        # A renderer can nest a business document beneath the shell or client host.
+        # Each trusted document is supplied separately by the caller.
+        for node in iter_raw_descendants(
+            doc.element, walker=walker, max_nodes=350,
+            skip_subtree=lambda child: _element_control_type(child) == CT_DOCUMENT,
+        ):
             # Only account controls need a separate live visibility read.
             if "ui-dropmenu-label" not in _element_class_name(node).split() or _element_is_offscreen(node):
                 continue
