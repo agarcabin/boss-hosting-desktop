@@ -533,22 +533,13 @@ function Copy-Item {
     }
     Microsoft.PowerShell.Management\Copy-Item @PSBoundParameters
 }
-function Move-Item {
-    [CmdletBinding()]
-    param([string]$LiteralPath, [string]$Destination)
-    $item = Split-Path -Leaf $LiteralPath
-    if ($Fault -in 'publish-engine', 'restore-engine' -and $item -eq 'next-engine') {
-        throw 'injected engine publish failure'
-    }
-    if ($Fault -eq 'restore-engine' -and $item -eq 'previous-engine') {
-        throw 'injected engine restore failure'
-    }
-    Microsoft.PowerShell.Management\Move-Item @PSBoundParameters
-}
 $fileLock = $null
 try {
     if ($Fault -eq 'locked') {
         $fileLock = [IO.File]::Open($TargetExe, 'Open', 'Read', 'Read')
+    }
+    if ($Fault -eq 'old-engine-locked') {
+        $fileLock = [IO.File]::Open((Join-Path (Split-Path -Parent $TargetExe) 'engine/version.json'), 'Open', 'Read', 'None')
     }
     if ($Fault -eq 'staged-engine-locked') {
         $fileLock = [IO.File]::Open($StagedEngine, 'Open', 'Read', 'None')
@@ -563,9 +554,27 @@ try {
 }
 """, encoding="utf-8",
         )
+        script = self.root / "instrumented.ps1"
+        declaration = "function Move-PortableComponent($LiteralPath, $Destination) {"
+        fault_injection = r"""
+    $item = Split-Path -Leaf $LiteralPath
+    if ($Fault -eq 'late-engine-lock' -and $item -eq 'engine') {
+        $script:fileLock = [IO.File]::Open((Join-Path $LiteralPath 'version.json'), 'Open', 'Read', 'None')
+    }
+    if ($Fault -in 'publish-engine', 'restore-engine' -and $item -eq 'next-engine') {
+        throw 'injected engine publish failure'
+    }
+    if ($Fault -eq 'restore-engine' -and $item -eq 'previous-engine') {
+        throw 'injected engine restore failure'
+    }
+    if ($Fault -eq 'interrupt' -and $item -eq 'next-engine') { Stop-Process -Id $PID -Force }
+"""
+        script.write_text(self.script.read_text(encoding="utf-8-sig").replace(
+            declaration, declaration + fault_injection
+        ), encoding="utf-8-sig")
         return subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-File", str(wrapper), str(self.script), str(self.exe), str(self.launched), fault,
+             "-File", str(wrapper), str(script), str(self.exe), str(self.launched), fault,
              str(self.staged / "engine/hosting_sidecar/server.py")],
             capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW,
         )
@@ -595,6 +604,29 @@ try {
     def test_success_preserves_fixed_path_runtime_configuration_and_package(self) -> None:
         self.assert_success()
 
+    def test_installed_version_lock_and_interrupted_commit(self) -> None:
+        self.assertNotEqual(self.apply("old-engine-locked").returncode, 0)
+        self.assert_pair("old")
+        self.assertFalse((self.work / "pending").exists())
+        self.assertNotEqual(self.apply("interrupt").returncode, 0)
+        self.assertTrue((self.work / "previous-engine/version.json").is_file())
+        self.assert_success()
+        self.assert_success()
+        backups = list(self.install.glob(".portable-backup-*/previous.exe"))
+        self.assertTrue(any(path.read_bytes() == (self.hosts / "20.exe").read_bytes()
+                            and (path.parent / "previous-engine/hosting_sidecar/server.py").read_bytes() == b"old"
+                            for path in backups))
+
+    def test_lock_acquired_after_old_host_rename_never_splits_engine(self) -> None:
+        old_files = {p.relative_to(self.install / "engine"): p.read_bytes()
+                     for p in (self.install / "engine").rglob("*") if p.is_file()}
+        self.assertNotEqual(self.apply("late-engine-lock").returncode, 0)
+        self.assertTrue((self.work / "pending").is_file())
+        self.assertFalse((self.work / "previous-engine").exists())
+        self.assertEqual({p.relative_to(self.install / "engine"): p.read_bytes()
+                          for p in (self.install / "engine").rglob("*") if p.is_file()}, old_files)
+        self.assert_success()
+
     def test_relaunch_target_accepts_windows_path_alias(self) -> None:
         self.assert_success()
         long_path = self.exe.resolve(strict=True)
@@ -607,6 +639,28 @@ try {
             alias = "\\\\?\\" + str(long_path)
         self.assertNotEqual(str(long_path), alias)
         self.assert_relaunch_target(Path(alias))
+
+    def test_installed_mismatch_refuses_swap_and_preserves_both_components(self) -> None:
+        shutil.copyfile(self.hosts / "23.exe", self.exe)
+        result = self.apply()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.exe.read_bytes(), (self.hosts / "23.exe").read_bytes())
+        self.assertEqual(self.engine.read_bytes(), b"old")
+        self.assertFalse(self.work.exists())
+        self.assertFalse(self.launched.exists())
+
+    def test_unknown_legacy_host_is_never_probed_with_a_new_switch(self) -> None:
+        version = self.install / "engine/version.json"
+        original = version.read_bytes()
+        version.unlink()
+        try:
+            self.generate_script()
+        finally:
+            version.write_bytes(original)
+        self.assertNotEqual(self.apply().returncode, 0)
+        self.assertIn("Cannot establish the installed host version", self.log.read_text(encoding="utf-8-sig"))
+        self.assert_pair("old")
+        self.assertFalse(self.work.exists())
 
     def test_relaunch_target_rejects_wrong_location(self) -> None:
         wrong_install = self.source / self.exe.name

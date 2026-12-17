@@ -408,6 +408,8 @@ def generate_portable_apply_scripts(
     script_dir: Path | str | None = None,
     archive: Path | str | None = None,
     trusted_sha256: str = "",
+    previous_host_sha256: str = "",
+    previous_engine_hashes: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Generate safe Windows PowerShell + CMD updater scripts for portable hot-swap.
 
@@ -455,6 +457,20 @@ def generate_portable_apply_scripts(
         {"path": path, "sha256": digest} for path, digest in file_hashes.items()
     ] if preflight else []
     host_hash = file_hashes[relaunch_exe_name] if preflight else compute_file_sha256(staged_exe)
+    previous_files = [{"path": path, "sha256": digest} for path, digest in (previous_engine_hashes or {}).items()]
+    # Older hosts do not understand the verify-only switch. Grant that exemption
+    # only to the exact legacy version found at prepare time and matched at apply.
+    prepared_source_version = ""
+    try:
+        installed = json.loads((install / "engine/version.json").read_text(encoding="utf-8-sig"))
+        version = installed["version"]
+        if parse_version(version) and version not in LEGACY_PRE_RESET_VERSIONS:
+            prepared_source_version = version
+    except (OSError, KeyError, ValueError, TypeError):
+        # The deployed engine can still identify its own build while version.json
+        # is locked. At apply time both the PE and engine must match this value.
+        prepared_source_version = APP_VERSION
+    legacy_host = prepared_source_version if not requires_pair_preflight(prepared_source_version) else ""
     out_dir = Path(script_dir).resolve() if script_dir is not None else staged.parent
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -473,6 +489,8 @@ $TargetChannel = {_ps_quote(infer_release_channel(target_version))}
 $LogPath = {_ps_quote(str(log_path))}
 $WaitPids = @({pid_literals})
 $HostHash = '{host_hash}'
+$PreviousHostHash = {_ps_quote(previous_host_sha256)}
+$PreviousFiles = ConvertFrom-Json -InputObject {_ps_quote(json.dumps(previous_files))}
 $EngineHashes = ConvertFrom-Json -InputObject {_ps_quote(json.dumps(engine_hashes, ensure_ascii=False))}
 $StageHashes = ConvertFrom-Json -InputObject {_ps_quote(json.dumps(stage_hashes, ensure_ascii=False))}
 $RunPairPreflight = {'$true' if preflight else '$false'}
@@ -520,8 +538,11 @@ $nextExe = Join-Path $work 'next.exe'
 $nextEngine = Join-Path $work 'next-engine'
 $backupExe = Join-Path $work 'previous.exe'
 $backupEngine = Join-Path $work 'previous-engine'
+$saved = $null
+$recoveredJournal = $false
 
-function Assert-Hash($path, $expected) {{
+function Get-Digest($path) {{
+    if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw "Unexpected file reparse point." }}
     # A Windows PowerShell child can inherit pwsh's incompatible Utility module.
     $stream = [IO.File]::OpenRead($path)
     try {{
@@ -534,7 +555,11 @@ function Assert-Hash($path, $expected) {{
     }} finally {{
         $stream.Dispose()
     }}
-    if ($actual -ne $expected) {{
+    return $actual
+}}
+
+function Assert-Hash($path, $expected) {{
+    if ((Get-Digest $path) -ne $expected) {{
         throw "Portable update payload hash mismatch: $path"
     }}
 }}
@@ -562,13 +587,17 @@ function Invoke-PairPreflight {{
     foreach ($entry in $StageHashes) {{
         Assert-Hash (Join-Path $StagedDir $entry.path) $entry.sha256
     }}
+    Assert-TargetVersion (Join-Path $StagedDir $ExeName) (Join-Path $StagedDir 'engine')
+    Invoke-HostCheck $StagedDir 'staged payload'
+}}
+
+function Invoke-HostCheck($directory, $description) {{
     $start = New-Object Diagnostics.ProcessStartInfo
-    $start.FileName = Join-Path $StagedDir $ExeName
-    $start.WorkingDirectory = $StagedDir
+    $start.FileName = Join-Path $directory $ExeName
+    $start.WorkingDirectory = $directory
     $start.Arguments = '--verify-installed-pair'
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
-    Assert-TargetVersion $start.FileName (Join-Path $StagedDir 'engine')
     $process = [Diagnostics.Process]::Start($start)
     try {{
         if (-not $process.WaitForExit({PAIR_PREFLIGHT_TIMEOUT_MS})) {{
@@ -576,40 +605,95 @@ function Invoke-PairPreflight {{
             throw 'Portable host pair preflight timed out.'
         }}
         if ($process.ExitCode -ne 0) {{
-            throw "Portable host pair preflight rejected the staged payload (exit $($process.ExitCode))."
+            throw "Portable host pair preflight rejected the $description (exit $($process.ExitCode))."
         }}
     }} finally {{
         $process.Dispose()
     }}
 }}
 
+# The filesystem provider's Move-Item falls back to moving children individually on
+# Windows sharing violations. These same-volume renames either move one name or fail.
+function Move-PortableComponent($LiteralPath, $Destination) {{
+    if ([IO.Directory]::Exists($LiteralPath)) {{
+        [IO.Directory]::Move($LiteralPath, $Destination)
+    }} else {{
+        [IO.File]::Move($LiteralPath, $Destination)
+    }}
+}}
+
+function Save-Workspace {{
+    $destination = Join-Path $InstallDir ('.portable-backup-' + [guid]::NewGuid().ToString('N'))
+    Move-PortableComponent $work $destination
+    Write-Log "Retained portable transaction at $destination"
+    return $destination
+}}
+
+function Get-TreeManifest($root) {{
+    $rootItem = Get-Item -LiteralPath $root -Force
+    if (-not $rootItem.PSIsContainer -or ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{
+        throw 'Expected an ordinary engine directory.'
+    }}
+    foreach ($item in Get-ChildItem -LiteralPath $root -Recurse -Force) {{
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {{ throw 'Unexpected engine reparse point.' }}
+        if (-not $item.PSIsContainer) {{
+            [pscustomobject]@{{path=$item.FullName.Substring($rootItem.FullName.Length + 1); sha256=(Get-Digest $item.FullName)}}
+        }}
+    }}
+}}
+
+function Assert-Tree($root, $manifest) {{
+    $entries = @(Get-TreeManifest $root)
+    if ($entries.Count -ne @($manifest).Count) {{ throw 'Engine file set mismatch.' }}
+    $expected = @{{}}
+    foreach ($entry in $manifest) {{ $expected.Add($entry.path.Replace('/', '\\'), $entry.sha256) }}
+    foreach ($entry in $entries) {{
+        if ($expected[$entry.path] -ne $entry.sha256) {{ throw 'Engine file set or hash mismatch.' }}
+    }}
+}}
+
 function Restore-Previous {{
     try {{
-        # Keep the executable out of the launch path until its matching engine is in place.
-        if ((Test-Path -LiteralPath $backupExe) -and (Test-Path -LiteralPath $targetExe)) {{
-            Move-Item -LiteralPath $targetExe -Destination (Join-Path $work 'failed.exe')
-        }}
-        if (Test-Path -LiteralPath $backupEngine) {{
-            if (Test-Path -LiteralPath $targetEngine) {{
-                Move-Item -LiteralPath $targetEngine -Destination (Join-Path $work 'failed-engine')
+        $directories = @('previous-engine','next-engine','failed-engine')
+        $files = @('pending','RECOVERY.txt','atomic-v1.json','previous.exe','next.exe','failed.exe')
+        foreach ($item in Get-ChildItem -LiteralPath $work -Force) {{
+            $allowed = if ($item.PSIsContainer) {{ $directories }} else {{ $files }}
+            if ($item.Name -notin $allowed -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {{
+                throw 'Unknown or ambiguous recovery material.'
             }}
-            Move-Item -LiteralPath $backupEngine -Destination $targetEngine
         }}
-        Assert-InstalledEngine
-        if (Test-Path -LiteralPath $backupExe) {{
-            Move-Item -LiteralPath $backupExe -Destination $targetExe
+        $journal = Get-Content -LiteralPath (Join-Path $work 'atomic-v1.json') -Encoding UTF8 -Raw | ConvertFrom-Json
+        if ($journal.install -ne $InstallDir -or -not $journal.hostHash -or -not $journal.files) {{
+            throw 'Unknown portable transaction.'
         }}
+        # Authenticate both old components before displacing anything. Atomic rename
+        # makes each original component indivisible, including during a second recovery.
+        $oldExe = if ([IO.File]::Exists($backupExe)) {{ $backupExe }} else {{ $targetExe }}
+        $oldEngine = if ([IO.Directory]::Exists($backupEngine)) {{ $backupEngine }} else {{ $targetEngine }}
+        Assert-Hash $oldExe $journal.hostHash
+        Assert-Tree $oldEngine $journal.files
+        if ($oldExe -eq $backupExe -and [IO.File]::Exists($targetExe)) {{
+            Assert-Hash $targetExe $journal.nextHostHash
+        }}
+        if ($oldEngine -eq $backupEngine -and [IO.Directory]::Exists($targetEngine)) {{
+            Assert-Tree $targetEngine $journal.nextFiles
+        }}
+        if ($oldExe -eq $backupExe -and [IO.File]::Exists($targetExe)) {{
+            Move-PortableComponent $targetExe (Join-Path $work 'failed.exe')
+        }}
+        if ($oldEngine -eq $backupEngine) {{
+            if ([IO.Directory]::Exists($targetEngine)) {{
+                Move-PortableComponent $targetEngine (Join-Path $work 'failed-engine')
+            }}
+            Move-PortableComponent $backupEngine $targetEngine
+        }}
+        if ($oldExe -eq $backupExe) {{ Move-PortableComponent $backupExe $targetExe }}
         Assert-InstalledPair
-        if (Test-Path -LiteralPath $recovery) {{
-            # Keep the previous failure in the persistent log before clearing its marker.
-            Write-Log (Get-Content -LiteralPath $recovery -Raw)
-            Remove-Item -LiteralPath $recovery
-        }}
-        Remove-Item -LiteralPath $pending
+        if (Test-Path -LiteralPath $recovery) {{ Write-Log (Get-Content -LiteralPath $recovery -Raw) }}
+        $null = Save-Workspace
     }} catch {{
-        $message = "Portable update recovery failed: $_. Do not start the app. Keep $work and the update packages. Close any process locking these files, then rerun the update script to retry recovery. Details: $LogPath"
+        $message = "Portable update recovery failed: $_. Do not start the app. Keep $work and both packages. Release file locks and retry this script."
         Write-Log $message
-        # The normal launcher hides PowerShell, so also leave instructions beside the backups.
         Set-Content -LiteralPath $recovery -Value $message -Encoding UTF8 -ErrorAction SilentlyContinue
         throw $message
     }}
@@ -635,10 +719,26 @@ if ($RunPairPreflight) {{
     try {{
         Invoke-PairPreflight
         Write-Log 'Portable host pair preflight passed.'
+        if (-not $PreviousHostHash -and -not (Test-Path -LiteralPath $pending) -and -not (Test-Path -LiteralPath $recovery)) {{
+            $installedVersion = (Get-Content -LiteralPath (Join-Path $targetEngine 'version.json') -Raw | ConvertFrom-Json).version
+            $productVersion = [Diagnostics.FileVersionInfo]::GetVersionInfo($targetExe).ProductVersion
+            if (-not $installedVersion -or $productVersion -cne $installedVersion) {{ throw 'Installed portable pair version mismatch.' }}
+            $PreviousHostHash = Get-Digest $targetExe
+            $PreviousFiles = @(Get-TreeManifest $targetEngine)
+            if ($productVersion -cne {_ps_quote(prepared_source_version)} -and
+                -not ($productVersion -ceq $TargetVersion -and $PreviousHostHash -eq $HostHash)) {{
+                throw 'Cannot establish the installed host version for a verify-only launch. Prepare the update again.'
+            }}
+            if ($productVersion -cne {_ps_quote(legacy_host)}) {{ Invoke-HostCheck $InstallDir 'installed pair' }}
+        }}
     }} catch {{
         Write-Log "Portable update failed: $_"
         throw
     }}
+}}
+if ((Test-Path -LiteralPath $lockPath) -and
+    ((Get-Item -LiteralPath $lockPath -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {{
+    throw 'Portable update lock is a reparse point.'
 }}
 $updateLock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
 try {{
@@ -650,14 +750,36 @@ try {{
             throw "Portable update workspace is a reparse point: $work"
         }}
         if (Test-Path -LiteralPath $pending) {{
+            if (-not [IO.File]::Exists((Join-Path $work 'atomic-v1.json'))) {{ throw 'Legacy portable transaction. Keep all files and use the external beta.22 recovery tool.' }}
             Restore-Previous
+            $recoveredJournal = $true
         }} elseif ((Test-Path -LiteralPath $recovery) -or (Test-Path -LiteralPath $backupExe) -or
                   (Test-Path -LiteralPath $backupEngine)) {{
             throw "Portable update recovery materials are present without a pending marker. Keep $work for recovery."
         }}
-        Remove-Item -LiteralPath $work -Recurse -Force
+        if ([IO.Directory]::Exists($work)) {{
+            if (Get-ChildItem -LiteralPath $work -Force | Where-Object {{ $_.Name -notin 'next.exe','next-engine','atomic-v1.json' }}) {{
+                throw 'Unknown files in an incomplete portable transaction. Keep all materials for review.'
+            }}
+            $null = Save-Workspace
+        }}
     }}
     Assert-InstalledPair
+
+    if ($RunPairPreflight -and -not $PreviousHostHash -and -not $recoveredJournal) {{
+        throw 'Portable transaction changed while acquiring the update lock. Retry the script.'
+    }}
+    if ($PreviousHostHash) {{
+        if ((Get-Digest $targetExe) -eq $HostHash) {{
+            Assert-Tree $targetEngine $EngineHashes
+            Write-Log 'Verified target is already installed.'
+            return
+        }}
+        Assert-Hash $targetExe $PreviousHostHash
+        Assert-Tree $targetEngine $PreviousFiles
+    }}
+    $journal = @{{install=$InstallDir; hostHash=(Get-Digest $targetExe); files=@(Get-TreeManifest $targetEngine);
+                 nextHostHash=$HostHash; nextFiles=@(foreach ($entry in $EngineHashes) {{ $entry }})}}
 
     # Stage and check both components on the install volume before moving the installed pair.
     New-Item -Path $work -ItemType Directory | Out-Null
@@ -672,27 +794,25 @@ try {{
     }}
     Assert-TargetVersion $nextExe $nextEngine
 
+    $journal | ConvertTo-Json -Depth 4 -Compress | Set-Content -LiteralPath (Join-Path $work 'atomic-v1.json') -Encoding UTF8
     New-Item -Path $pending -ItemType File | Out-Null
     try {{
-        Move-Item -LiteralPath $targetExe -Destination $backupExe
-        Move-Item -LiteralPath $targetEngine -Destination $backupEngine
-        Move-Item -LiteralPath $nextEngine -Destination $targetEngine
-        Move-Item -LiteralPath $nextExe -Destination $targetExe
+        Move-PortableComponent -LiteralPath $targetExe -Destination $backupExe
+        Move-PortableComponent -LiteralPath $targetEngine -Destination $backupEngine
+        Move-PortableComponent -LiteralPath $nextEngine -Destination $targetEngine
+        Move-PortableComponent -LiteralPath $nextExe -Destination $targetExe
         Write-Log 'Replaced the executable and engine (runtime/ preserved).'
         # Startup checks the install directory for recovery markers. Publish the
         # verified pair before launching, but keep both backups until launch returns.
-        Remove-Item -LiteralPath $pending
+        $saved = Save-Workspace
         Write-Log "Relaunching $targetExe"
         Start-Process -FilePath $targetExe -WorkingDirectory $InstallDir
     }} catch {{
         Write-Log "Failed to install or launch the portable update: $_"
-        if (-not (Test-Path -LiteralPath $pending)) {{
-            New-Item -Path $pending -ItemType File | Out-Null
-        }}
+        if ($saved) {{ Move-PortableComponent $saved $work }}
         Restore-Previous
         throw
     }}
-    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     Write-Log "Portable update to v$TargetVersion finished"
 }} catch {{
     Write-Log "Portable update failed: $_"
