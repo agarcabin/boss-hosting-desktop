@@ -2,14 +2,16 @@
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import tempfile
+from threading import Event
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from adapters.boss_electron import BossElectronAdapter, DocumentInfo, yesterday_china_iso
+from current_performance import SnapshotIntent
 from hosting_sidecar import protocol
 from hosting_sidecar.server import SidecarServer
-from platform_client import PlatformClient, PlatformClientError, _PERFORMANCE_COUNTS
+from platform_client import PlatformClient, PlatformClientError, _normalize_user, _PERFORMANCE_COUNTS
 
 
 class SessionEndpoint:
@@ -28,7 +30,7 @@ class SessionEndpoint:
             if body["expected_revision"] != self.revision:
                 raise PlatformClientError("stale", status_code=409)
             self.revision += 1
-            self.session_id = f"fixture-{self.revision}" if body["state"] == "active" else None
+            self.session_id = f"{self.revision:032x}" if body["state"] == "active" else None
             self.metrics = None
             self.snapshot_seq = self.heartbeat_seq = 0
             return {"revision": self.revision, "session_id": self.session_id}
@@ -63,6 +65,8 @@ class PersonnelStatisticsTests(unittest.TestCase):
         self.client._request_json = self.endpoint.request
         self.client.ingest_daily_performance = Mock(return_value={"ok": True})
         self.control_id = 1
+        self.account_label = "相同显示名"
+        self.native_id = ""
         self.boss = BossElectronAdapter(backend=SimpleNamespace(list_boss_processes=lambda: []))
         self.boss.find_main_windows = Mock(return_value=[SimpleNamespace(pid=4, hwnd=3)])
         self.boss.discover_documents = self.documents
@@ -79,8 +83,8 @@ class PersonnelStatisticsTests(unittest.TestCase):
     def documents(self, *args, **kwargs):
         if not self.control_id:
             return [DocumentInfo((2,), "file:///fixture/#/login", 3)]
-        control = SimpleNamespace(CurrentClassName="ui-dropmenu-label", CurrentName="相同显示名",
-                                  CurrentIsOffscreen=False, GetRuntimeId=lambda: (10, self.control_id))
+        control = SimpleNamespace(CurrentClassName="ui-dropmenu-label", CurrentName=self.account_label,
+                                  CurrentAutomationId=self.native_id, CurrentIsOffscreen=False, GetRuntimeId=lambda: (10, self.control_id))
         return [DocumentInfo((1,), "https://www.zhipin.com/web/client/", 3,
                              element=SimpleNamespace(children=[control]))]
 
@@ -122,6 +126,121 @@ class PersonnelStatisticsTests(unittest.TestCase):
         self.client._user.pop("id")
         self.assertIsNone(self.counts.observe())
         self.assertIsNone(self.srv.dispatch("statistics.operations"))
+
+    def test_reused_control_text_change_invalidates_old_work_and_accepts_new_account(self):
+        first = self.counts.observe()
+        self.assertIsNotNone(first)
+        self.counts.confirm(first, "greeted", "shared-event")
+        self.assertTrue(self.collect(dict.fromkeys(_PERFORMANCE_COUNTS, 7))["dashboard_uploaded"])
+        old_collector = self.boss.collect_daily_performance.return_value
+        started, release = Event(), Event()
+
+        def delayed_collection(**kwargs):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return old_collector
+
+        self.client.ingest_daily_performance.reset_mock()
+        self.boss.collect_daily_performance = delayed_collection
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.srv.dispatch, "boss.sync_yesterday_performance")
+            try:
+                self.assertTrue(started.wait(5))
+                stale_intent = SnapshotIntent(self.publish.lease, self.publish.snapshot_seq)
+                self.account_label = "合成切换名称"
+                fresh = self.counts.observe()
+                self.assertIsNotNone(fresh)
+                self.assertNotEqual(first, fresh)
+                self.assertEqual(first.person, fresh.person)
+                status = self.srv.dispatch("boss.performance_sync_status")
+                self.assertEqual(status["all_jobs_metrics"], dict.fromkeys(_PERFORMANCE_COUNTS))
+                self.counts.confirm(first, "replied", "late-old-event")
+                self.counts.confirm(fresh, "greeted", "shared-event")
+                self.counts.confirm(fresh, "replied", "new-event")
+                self.assertEqual((self.counts.current()["greeted"], self.counts.current()["replied"]), (1, 1))
+                snapshots = sum(route == "snapshot" for _, route, _ in self.endpoint.calls)
+                self.assertFalse(self.publish.publish(stale_intent, yesterday_china_iso(),
+                                                      dict.fromkeys(_PERFORMANCE_COUNTS, 77)))
+                self.assertEqual(sum(route == "snapshot" for _, route, _ in self.endpoint.calls), snapshots)
+                self.assertNotIn(self.account_label, repr(self.boss._operation_surface))
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=5)["code"], "performance_session_unavailable")
+        self.client.ingest_daily_performance.assert_not_called()
+        expected = dict.fromkeys(_PERFORMANCE_COUNTS)
+        expected["viewed_me"] = 0
+        self.assertTrue(self.collect({"viewed_me": 0})["dashboard_uploaded"])
+        self.assertEqual(self.endpoint.metrics, expected)
+        self.assertEqual(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"], expected)
+        with self.assertRaisesRegex(protocol.ProtocolError, "records_identity_unavailable"):
+            self.srv.dispatch("reply.records.list", {"scope": "all"})
+
+    def test_text_continuity_loss_with_reused_control_requires_fresh_collection(self):
+        first = self.counts.observe()
+        self.assertTrue(self.collect({"viewed_me": 7})["dashboard_uploaded"])
+        # An indistinguishable same-name switch has no observable signal.
+        self.assertEqual(self.counts.observe(), first)
+        self.account_label = ""
+        no_label = self.counts.observe()
+        self.assertNotEqual(first, no_label)
+        self.assertIsNotNone(no_label)
+        self.assertIsNone(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"]["viewed_me"])
+        # An always-unreadable label is also supported for fresh collection.
+        self.assertTrue(self.collect({"viewed_me": 0})["dashboard_uploaded"])
+        self.assertEqual(no_label, self.counts.observe())
+        self.account_label = "相同显示名"
+        self.assertNotEqual(first, self.counts.observe())
+        self.assertIsNone(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"]["viewed_me"])
+
+    def test_same_label_across_distinct_native_ids_and_rename_with_same_id(self):
+        self.native_id = "boss_account_id=fixture-first"
+        first = self.counts.observe()
+        self.account_label = "合成更名"
+        self.assertEqual(first, self.counts.observe())
+        self.native_id = "boss_account_id=fixture-second"
+        self.assertNotEqual(first, self.counts.observe())
+
+    def test_switch_during_snapshot_ack_retires_old_session(self):
+        self.assertTrue(self.collect({"viewed_me": 7})["dashboard_uploaded"])
+
+        def change_on_ack(method, url, **kwargs):
+            receipt = self.endpoint.request(method, url, **kwargs)
+            if url.endswith("/snapshot"):
+                self.account_label = "合成切换名称"
+            return receipt
+
+        self.client._request_json = change_on_ack
+        self.assertEqual(self.collect({"viewed_me": 8})["code"], "performance_session_unavailable")
+        self.assertIsNone(self.endpoint.metrics)
+        self.assertIsNone(self.endpoint.session_id)
+        self.assertIsNone(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"]["viewed_me"])
+        self.client._request_json = self.endpoint.request
+        self.assertTrue(self.collect({"viewed_me": 0})["dashboard_uploaded"])
+
+    def test_reads_expire_lease_before_maintenance_without_http(self):
+        self.assertTrue(self.collect({"viewed_me": 12})["dashboard_uploaded"])
+        self.now = self.publish.expires_at - 1
+        self.assertEqual(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"]["viewed_me"], 12)
+        calls = list(self.endpoint.calls)
+        self.now += 1
+        result = self.srv.dispatch("boss.performance_sync_status")
+        self.assertFalse(result["synced"])
+        self.assertEqual(result["all_jobs_metrics"], dict.fromkeys(_PERFORMANCE_COUNTS))
+        self.assertEqual(self.endpoint.calls, calls)
+        self.assertIsNone(self.srv._last_performance)
+
+    def test_platform_employee_name_and_legacy_login_fallback(self):
+        for fields, expected in (
+            ({"display_name": "合成员工"}, "合成员工"),
+            ({"employee_name": "合成员工", "full_name": "合成全名", "display_name": "fixture-login"}, "合成员工"),
+            ({"employee_name": " ", "full_name": "合成全名"}, "合成全名"),
+            ({"display_name": "  Fixture-Login  "}, ""),
+            ({}, ""),
+        ):
+            with self.subTest(fields=fields):
+                normalized = _normalize_user({"id": 17, "username": "fixture-login", **fields})
+                self.assertEqual(normalized["display_name"], expected)
+                self.assertEqual((normalized["id"], normalized["username"]), (17, "fixture-login"))
 
     def test_replace_without_merging_or_replaying_previous_session(self):
         self.collect({"viewed_me": 7, "chatted_by_me": 2})

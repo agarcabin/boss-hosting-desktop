@@ -52,8 +52,11 @@ describe('per-job daily greeting quota contracts', () => {
     );
   });
 
-  it('shows quota prerequisites and renders inputs for both mapped jobs while hosting', async () => {
-    const vite = await createServer({ server: { middlewareMode: true, ws: false, watch: null } });
+  it('renders mapped job quotas and all eight yesterday metrics, preserving zero and missing', async () => {
+    const vite = await createServer({
+      server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true },
+    });
     try {
       const { BossJobMappingPanel: Panel } = await vite.ssrLoadModule('/src/components/BossJobMappingPanel.tsx');
       const action = async () => {};
@@ -92,6 +95,16 @@ describe('per-job daily greeting quota contracts', () => {
       const running = render({ publishedJobs, platformStatus, isHostingRunning: true });
       assert.equal((running.match(/inputMode="numeric"/gi) ?? []).length, 2);
       assert.equal((running.match(/正在读取今日额度/g) ?? []).length, 2);
+
+      const metrics = {
+        viewed_by_me: 1, viewed_me: 0, greeted_by_me: 3, candidate_new_greetings: 4,
+        chatted_by_me: 5, resumes_received: 6, exchanged_contact: 7, interview_accepted: null,
+      };
+      const snapshot = render({
+        performanceSync: { ok: true, synced: true, stat_date: '2026-01-01', all_jobs_metrics: metrics },
+      });
+      assert.match(snapshot, /我看过 1 · 看过我 0 · 我打招呼 3 · 牛人新招呼 4 · 我沟通 5 · 收获简历 6 · 交换电话微信 7 · 接受面试 未采集/);
+      assert.doesNotMatch(render({ performanceSync: null }), /看过我 0/);
 
       const ambiguous = render({
         publishedJobs: [publishedJobs[0], { ...publishedJobs[0], key: 'other' }],

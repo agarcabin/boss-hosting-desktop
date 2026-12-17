@@ -1288,6 +1288,7 @@ class SidecarServer:
         return enriched
 
     def _begin_performance_request(self):
+        self.current_performance.expire_lease()
         interruptions = self.current_performance.interruption_count
         with self._lock:
             self._performance_request_seq += 1
@@ -1306,9 +1307,9 @@ class SidecarServer:
         sequence, origin, interruptions = request if request is not None else self._begin_performance_request()
 
         def current():
-            return (origin is not None and sequence == self._performance_request_seq
-                    and interruptions == self.current_performance.interruption_count
-                    and origin == self.operation_counts.observe())
+            return (origin is not None and origin == self.operation_counts.observe()
+                    and sequence == self._performance_request_seq
+                    and interruptions == self.current_performance.interruption_count)
 
         with self._performance_sync_lock:
             if not current():
@@ -1349,6 +1350,7 @@ class SidecarServer:
                 "ok": False, "synced": False, "uploaded": False, "stat_date": target_date,
                 "code": "performance_invalid_stat_date", "message": "回查日期必须为昨天或更早的日期",
             }
+        self.current_performance.expire_lease()
         with self._lock:
             last = self._last_performance
             cached = dict(last[1]) if last and last[0] == origin else {}
@@ -1448,6 +1450,8 @@ class SidecarServer:
                 "metric_status": collected.get("metric_status") or {},
             }]
         records = self._enrich_performance_records_with_mappings(records)
+        if not collection_current():
+            return self._performance_unavailable()
 
         uploaded = False
         queued = False
@@ -1534,10 +1538,8 @@ class SidecarServer:
         }
         if not collected_ok:
             state_record["message"] = f"昨日业绩({target_date})采集未完成"
-        if not current():
-            return self._performance_unavailable()
         with self.current_performance.lock:
-            if intent is not None and not self.current_performance.accepts(intent):
+            if not collection_current():
                 return self._performance_unavailable()
             with self._lock:
                 self._last_performance = origin, dict(state_record)
@@ -1554,16 +1556,16 @@ class SidecarServer:
 
     def _rpc_boss_performance_sync_status(self, _params: dict[str, Any]) -> dict[str, Any]:
         origin = self.operation_counts.observe()
+        self.current_performance.expire_lease()
         with self._lock:
             cached = dict(self._performance_sync_state) if self._performance_sync_origin == origin else {}
-        if (origin is not None and cached.get("stat_date") == yesterday_china_iso()
-                and self.operation_counts.observe() == origin):
-            result = {key: cached[key] for key in ("ok", "owner", "stat_date", "all_jobs_metrics",
-                                                    "dashboard_uploaded", "synced_at")}
-            result["synced"] = result["dashboard_uploaded"]
-            result["message"] = ("当前会话昨日业绩已同步至人员看板" if result["synced"]
-                                 else "人员看板尚未同步")
-            return result
+            if origin is not None and cached.get("stat_date") == yesterday_china_iso():
+                result = {key: cached[key] for key in ("ok", "owner", "stat_date", "all_jobs_metrics",
+                                                        "dashboard_uploaded", "synced_at")}
+                result["synced"] = result["dashboard_uploaded"]
+                result["message"] = ("当前会话昨日业绩已同步至人员看板" if result["synced"]
+                                     else "人员看板尚未同步")
+                return result
         return self._performance_unavailable()
 
     def _rpc_boss_sync_yesterday_performance(self, params: dict[str, Any]) -> dict[str, Any]:

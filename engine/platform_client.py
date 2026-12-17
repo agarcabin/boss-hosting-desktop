@@ -416,10 +416,17 @@ def _normalize_user(raw: Any) -> dict[str, Any] | None:
     role = str(raw.get("role") or "recruiter").strip()
     if role not in PLATFORM_ROLES:
         role = "recruiter"
+    username = str(raw.get("username") or "").strip()
+    employee_name = str(raw.get("employee_name") or "").strip() or str(raw.get("full_name") or "").strip()
+    display_name = str(raw.get("display_name") or "").strip()
+    # The platform serializes the employee name as display_name. Its guest
+    # registration can seed the same field with the login name.
+    if display_name.casefold() == username.casefold():
+        display_name = ""
     user = {
         "id": raw.get("id"),
-        "username": str(raw.get("username") or "").strip(),
-        "display_name": str(raw.get("display_name") or raw.get("username") or "").strip(),
+        "username": username,
+        "display_name": employee_name or display_name,
         "role": role,
         "team_id": raw.get("team_id"),
         "team_name": str(raw.get("team_name") or raw.get("team_id") or "未分组"),

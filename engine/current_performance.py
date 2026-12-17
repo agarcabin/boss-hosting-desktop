@@ -116,6 +116,16 @@ class CurrentPerformancePublisher:
             self.disconnect()
             yield
 
+    def expire_lease(self) -> None:
+        if self.lease is None or self.clock() < self.expires_at:
+            return
+        with self.lock:
+            lease = self.lease
+            if lease is not None and self.clock() >= self.expires_at:
+                self.interruption_count += 1
+                self.uncertain_activation = ActivationGuard(lease.source, lease.revision)
+                self._set_lease(None)
+
     def maintain(self, expected=None) -> Lease | None:
         with self.lock:
             source = self.observe()
@@ -129,9 +139,7 @@ class CurrentPerformancePublisher:
                 self.blocked = None
                 return None
             now = self.clock()
-            if self.lease and now >= self.expires_at:
-                self.uncertain_activation = ActivationGuard(self.lease.source, self.lease.revision)
-                self._set_lease(None)
+            self.expire_lease()
             if self.clock() < self.retry_at:
                 return None
             if source == self.blocked:
@@ -215,11 +223,19 @@ class CurrentPerformancePublisher:
                 return "unavailable"
             lease = intent.lease
             if self.observe() != lease.source:
+                self.disconnect()
+                return "unavailable"
+            if not self.accepts(intent):
                 return "unavailable"
             try:
                 receipt = self._request(lease.source.person, "POST", "snapshot", {
                     **lease.fields(), "snapshot_seq": intent.sequence, "stat_date": day, "metrics": metrics,
                 })
+                if self.observe() != lease.source:
+                    self.disconnect()
+                    return "unavailable"
+                if not self.accepts(intent):
+                    return "unavailable"
                 if receipt.get("applied") is True:
                     return "applied"
                 if receipt.get("applied") is False:

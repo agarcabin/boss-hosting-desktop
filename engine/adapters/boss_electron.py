@@ -36,6 +36,7 @@ from ctypes import wintypes
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -4792,6 +4793,7 @@ class BossElectronAdapter:
         self.bound_documents: list[DocumentInfo] = []
         self.bound_layers: DocumentLayers = DocumentLayers()
         self._operation_lock = threading.Lock()
+        self._operation_label_key = os.urandom(32)
         self._operation_tracking = False
         self._operation_surface = None
         self._operation_generation = 0
@@ -5561,11 +5563,26 @@ class BossElectronAdapter:
     def invalidate_operation_session(self) -> None:
         self._set_operation_surface(None)
 
+    def _operation_label_digest(self, control: Any, walker: Any) -> bytes | None:
+        names = [_element_name(control).strip()]
+        names.extend(
+            _element_name(child).strip()
+            for child in iter_raw_descendants(
+                control, walker=walker, max_nodes=12,
+                skip_subtree=lambda child: _element_control_type(child) == CT_DOCUMENT,
+            )
+            if _element_control_type(child) == CT_TEXT and not _element_is_offscreen(child)
+        )
+        visible_text = tuple(dict.fromkeys(name for name in names if name))
+        if not visible_text:
+            return None
+        return hmac.digest(self._operation_label_key, json.dumps(visible_text).encode("ascii"), "sha256")
+
     def _observe_operation_surface(self, window, docs) -> int | None:
         surface = None
         if window is not None and self._visible_document_state(docs) == "workbench_ready":
             # Pin the live account control and its enclosing authenticated document.
-            # Window handles alone can survive logout. Never use the control's text.
+            # With no native ID, compare a process-local digest only for continuity.
             trusted = [
                 doc for doc in docs if not doc.is_offscreen and (
                     (doc.url.startswith("file:") and WORKBENCH_SHELL_RE.search(doc.url))
@@ -5575,11 +5592,14 @@ class BossElectronAdapter:
             ]
             try:
                 controls = set()
-                for doc, node in _visible_account_controls(trusted, self._resolve_walker()):
+                walker = self._resolve_walker()
+                for doc, node in _visible_account_controls(trusted, walker):
                     runtime_id = tuple(node.GetRuntimeId() or ())
                     if not doc.runtime_id or not runtime_id:
                         return self._set_operation_surface(None)
-                    controls.add((doc.runtime_id, runtime_id, _explicit_account_id(node)))
+                    native_id = _explicit_account_id(node)
+                    label_digest = None if native_id else self._operation_label_digest(node, walker)
+                    controls.add((doc.runtime_id, runtime_id, native_id, label_digest))
                 if len(controls) == 1:
                     surface = (window.pid, window.hwnd, controls.pop())
             except Exception:
