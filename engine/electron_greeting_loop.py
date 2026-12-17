@@ -57,6 +57,7 @@ import config_provider as cfg_mod  # noqa: E402
 import coworker_progress  # noqa: E402
 import focus_guard  # noqa: E402
 from greeting_quotas import GreetingQuotas  # noqa: E402
+from operation_counts import OperationCounts
 import hr_job  # noqa: E402
 import ledger  # noqa: E402
 import llm_client  # noqa: E402
@@ -262,6 +263,7 @@ class LoopConfig:
     auto_reply_enabled: bool = False
     reply_check_every_n: int = 3
     reply_backstop_seconds: float = 40.0
+    operation_counts: OperationCounts | None = None
 
 
 @dataclass
@@ -2313,6 +2315,8 @@ class ElectronGreetingLoop:
         pause_generation = self._pause_generation
         summary.electronic_opened += 1
         attempt_id = attempt_id or uuid.uuid4().hex
+        counts = self.config.operation_counts
+        operation_session = counts.observe() if counts and not self.config.dry_run else None
         self._verified_outcome_identity = None
         name = full_name(be._chat_source_name_metadata(overlay.candidate_name)[0])
         name_account = self._read_display_name_account()
@@ -2884,6 +2888,8 @@ class ElectronGreetingLoop:
         )
         if final_status == "sent":
             summary.sent += 1
+            if counts:
+                counts.confirm(operation_session, "greeted", attempt_id)
         else:
             summary.unknown += 1
 

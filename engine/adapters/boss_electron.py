@@ -3383,9 +3383,7 @@ def extract_boss_account_name(
     return ""
 
 
-def _extract_boss_account_id(docs: list[Any], walker: Any) -> str:
-    """Only accept an explicitly labelled native ID on the signed-in account control."""
-    ids = set()
+def _visible_account_controls(docs: list[Any], walker: Any):
     for doc in docs:
         if doc.is_offscreen:
             continue
@@ -3398,12 +3396,20 @@ def _extract_boss_account_id(docs: list[Any], walker: Any) -> str:
             # Only account controls need a separate live visibility read.
             if "ui-dropmenu-label" not in _element_class_name(node).split() or _element_is_offscreen(node):
                 continue
-            match = re.fullmatch(
-                r"(?:encrypt[_-]?boss[_-]?id|boss[_-]?account[_-]?id)[=:_-]([A-Za-z0-9_-]{1,180})",
-                _element_automation_id(node), re.I,
-            )
-            if match:
-                ids.add(match[1])
+            yield doc, node
+
+
+def _explicit_account_id(node: Any) -> str:
+    match = re.fullmatch(
+        r"(?:encrypt[_-]?boss[_-]?id|boss[_-]?account[_-]?id)[=:_-]([A-Za-z0-9_-]{1,180})",
+        _element_automation_id(node), re.I,
+    )
+    return match[1] if match else ""
+
+
+def _extract_boss_account_id(docs: list[Any], walker: Any) -> str:
+    """Only accept an explicitly labelled native ID on the signed-in account control."""
+    ids = {value for _, node in _visible_account_controls(docs, walker) if (value := _explicit_account_id(node))}
     return next(iter(ids)) if len(ids) == 1 else ""
 
 
@@ -4785,6 +4791,11 @@ class BossElectronAdapter:
         self.bound_state: str = "not_running"
         self.bound_documents: list[DocumentInfo] = []
         self.bound_layers: DocumentLayers = DocumentLayers()
+        self._operation_lock = threading.Lock()
+        self._operation_tracking = False
+        self._operation_surface = None
+        self._operation_generation = 0
+        self.on_operation_session_change = None
 
     def register_selectors(self, table: dict[str, Any]) -> None:
         """Replace or merge the pluggable selector table (e.g. after Gate 0.5)."""
@@ -5015,6 +5026,7 @@ class BossElectronAdapter:
         daemon_procs = [p for p in procs if p.exe.lower() == BOSS_DAEMON_EXE]
 
         if not main_procs and not daemon_procs:
+            self.invalidate_operation_session()
             self.bound_window = None
             self.bound_state = "not_running"
             self.bound_documents = []
@@ -5032,6 +5044,7 @@ class BossElectronAdapter:
 
         eligible = self.find_main_windows(procs)
         if not eligible:
+            self.invalidate_operation_session()
             recoverable = self.find_recoverable_boss_windows(procs)
             if any(w.is_iconic for w in recoverable):
                 window_unavailable_reason = "minimized"
@@ -5099,6 +5112,8 @@ class BossElectronAdapter:
                         chosen_win.rect = chosen_win.monitor_work
 
         layers = classify_document_layers(chosen_docs)
+        if self._operation_tracking:
+            self._observe_operation_surface(chosen_win if len(eligible) == 1 else None, chosen_docs)
         previous_hwnd = self.bound_window.hwnd if self.bound_window else None
         rebound = previous_hwnd is not None and previous_hwnd != chosen_win.hwnd
         self.bound_window = chosen_win
@@ -5532,14 +5547,67 @@ class BossElectronAdapter:
             "bgra": cropped,
         }
 
+    def _set_operation_surface(self, surface) -> int | None:
+        with self._operation_lock:
+            changed = surface != self._operation_surface
+            if changed:
+                self._operation_surface = surface
+                self._operation_generation += 1
+            generation = self._operation_generation if surface is not None else None
+        if changed and self.on_operation_session_change:
+            self.on_operation_session_change()
+        return generation
+
+    def invalidate_operation_session(self) -> None:
+        self._set_operation_surface(None)
+
+    def _observe_operation_surface(self, window, docs) -> int | None:
+        surface = None
+        if window is not None and self._visible_document_state(docs) == "workbench_ready":
+            # Pin the live account control and its enclosing authenticated document.
+            # Window handles alone can survive logout. Never use the control's text.
+            trusted = [
+                doc for doc in docs if not doc.is_offscreen and (
+                    (doc.url.startswith("file:") and WORKBENCH_SHELL_RE.search(doc.url))
+                    or BOSS_CLIENT_HOST_URL_RE.match(doc.url) or BOSS_RECOMMEND_HOST_URL_RE.match(doc.url)
+                    or BOSS_CHAT_URL_RE.match(doc.url)
+                )
+            ]
+            try:
+                controls = set()
+                for doc, node in _visible_account_controls(trusted, self._resolve_walker()):
+                    runtime_id = tuple(node.GetRuntimeId() or ())
+                    if not doc.runtime_id or not runtime_id:
+                        return self._set_operation_surface(None)
+                    controls.add((doc.runtime_id, runtime_id, _explicit_account_id(node)))
+                if len(controls) == 1:
+                    surface = (window.pid, window.hwnd, controls.pop())
+            except Exception:
+                pass
+        return self._set_operation_surface(surface)
+
+    def read_operation_session(self) -> int | None:
+        self._operation_tracking = True
+        try:
+            windows = self.find_main_windows(self.backend.list_boss_processes())
+            if len(windows) == 1:
+                docs = self.discover_documents(windows[0].hwnd, timeout_s=0.1)
+                return self._observe_operation_surface(windows[0], docs)
+        except Exception:
+            pass
+        self.invalidate_operation_session()
+        return None
+
     def read_current_native_account_id(self) -> str:
         """Read the current account without changing the adapter's window binding."""
         windows = self.find_main_windows(self.backend.list_boss_processes())
         if len(windows) != 1:
+            self.invalidate_operation_session()
             return ""
         docs = self.discover_documents(windows[0].hwnd, timeout_s=0.1)
         state = self._visible_document_state(docs)
         if state == "login_page":
+            self.invalidate_operation_session()
             raise NativeLoginRequired()
         if state != "workbench_ready":
             return ""

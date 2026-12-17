@@ -109,7 +109,10 @@ export interface PerformanceSyncStatus {
   boss_account_label?: string;
   records_count?: number;
   per_job_count?: number;
-  all_jobs_metrics?: Partial<PerformanceMetrics8>;
+  owner?: string;
+  dashboard_uploaded?: boolean;
+  dashboard_result?: 'applied' | 'not_applied' | 'unconfirmed' | 'unavailable';
+  all_jobs_metrics?: Partial<Record<keyof PerformanceMetrics8, number | null>>;
   skipped_jobs?: string[];
   upload_error?: string;
   code?: string;
@@ -667,7 +670,14 @@ export interface DailyMappingResult {
   updated_at?: string | null;
 }
 
+export interface OperationCounts {
+  owner: string;
+  greeted: number;
+  replied: number;
+}
+
 export interface PlatformStatusResult {
+  operation_stats_owner?: string;
   ok?: boolean;
   authenticated: boolean;
   is_guest?: boolean;

@@ -749,7 +749,7 @@ export function BossJobMappingPanel({
           className="perf-sync-bar__info"
           title={
             performanceSync?.all_jobs_metrics
-              ? `我看过 ${performanceSync.all_jobs_metrics.viewed_by_me ?? 0} · 看过我 ${performanceSync.all_jobs_metrics.viewed_me ?? 0} · 我打招呼 ${performanceSync.all_jobs_metrics.greeted_by_me ?? 0} · 牛人新招呼 ${performanceSync.all_jobs_metrics.candidate_new_greetings ?? 0} · 我沟通 ${performanceSync.all_jobs_metrics.chatted_by_me ?? 0} · 收获简历 ${performanceSync.all_jobs_metrics.resumes_received ?? 0} · 交换电话微信 ${performanceSync.all_jobs_metrics.exchanged_contact ?? 0} · 接受面试 ${performanceSync.all_jobs_metrics.interview_accepted ?? 0}`
+              ? `我看过 ${performanceSync.all_jobs_metrics.viewed_by_me ?? '未采集'} · 看过我 ${performanceSync.all_jobs_metrics.viewed_me ?? '未采集'} · 我打招呼 ${performanceSync.all_jobs_metrics.greeted_by_me ?? '未采集'} · 牛人新招呼 ${performanceSync.all_jobs_metrics.candidate_new_greetings ?? '未采集'} · 我沟通 ${performanceSync.all_jobs_metrics.chatted_by_me ?? '未采集'} · 收获简历 ${performanceSync.all_jobs_metrics.resumes_received ?? '未采集'} · 交换电话微信 ${performanceSync.all_jobs_metrics.exchanged_contact ?? '未采集'} · 接受面试 ${performanceSync.all_jobs_metrics.interview_accepted ?? '未采集'}`
               : '采集 BOSS「数据」页昨日全部 8 项业绩并上报云端 SQL'
           }
         >

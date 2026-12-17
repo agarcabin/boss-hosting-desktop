@@ -36,6 +36,7 @@ import type {
   LogsCopyTextResult,
   LogsExportResult,
   PerformanceSyncStatus,
+  OperationCounts,
   PlatformDailyMappingsResult,
   PlatformLoginPayload,
   PlatformLoginPrefs,
@@ -1038,6 +1039,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
 
     case 'run.greeting_quota':
       return { target: 0, completed: 0, remaining: 0, day: '', pending: null } as T;
+    case 'statistics.operations':
+      return null as T;
     case 'run.status':
       return structuredClone(previewState.runStatus) as T;
 
@@ -1895,6 +1898,9 @@ export const ipc = {
     rpcCall<JobSummary>('jobs.update_switches', { id, switches }),
 
   // --- Run control ---
+  operationCounts: () => rpcCall<OperationCounts | null>('statistics.operations'),
+  onOperationSessionChange: (callback: () => void): Promise<UnlistenFn> =>
+    isTauriRuntime() ? listen('event:operation_session', callback) : Promise.resolve(() => {}),
   runStatus: () => rpcCall<RunStatusResult>('run.status'),
   greetingQuota: (jobId: string, title: string) =>
     rpcCall<GreetingQuota>('run.greeting_quota', { job_id: jobId, boss_published_title: title }),
