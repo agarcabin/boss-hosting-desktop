@@ -15,6 +15,7 @@ test('shows only allowlisted record failure reasons from the host', () => {
   assert.equal(recordReadFailure('greeting_records_read_failed'), recordReadFailure('reply_records_read_failed'));
   assert.match(recordReadFailure('RPC `reply.records.list` timed out after 12s'), /响应超时/);
   assert.match(recordReadFailure('sidecar transport channel closed'), /连接已断开/);
+  assert.equal(recordReadFailure('sidecar disconnected'), recordReadFailure('sidecar transport channel closed'));
   for (const error of [new Error('private fixture'), 'records_identity_changed: private fixture', {}]) {
     assert.equal(recordReadFailure(error), '读取记录失败，请刷新重试。');
   }

@@ -18,6 +18,7 @@ export function recordReadFailure(error: unknown): string {
       return '等待记录响应超时，请刷新重试。';
     case 'Python 托管内核未连接，请稍候或检查自检状态':
     case 'sidecar transport channel closed':
+    case 'sidecar disconnected':
       return '与托管内核的连接已断开，连接恢复后请刷新。';
     default:
       return '读取记录失败，请刷新重试。';
