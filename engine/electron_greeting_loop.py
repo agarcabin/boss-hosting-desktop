@@ -927,6 +927,11 @@ class ElectronGreetingLoop:
         self._last_processed_overlay: be.ResumeOverlay | None = None
         self._last_open_failure_reason: str = ""
         self._last_clean_gate_mono: float = -999.0
+        self._auto_reply_no_progress_until: float = 0.0
+        self._auto_reply_no_progress_badge: int = 0
+        self._auto_reply_no_progress_cooldown_s: float = 75.0
+        self._last_auto_reply_interleave_at: float = -999.0
+        self._last_interleave_no_progress: bool = False
 
         if anomaly_monitor is not None:
             self.anomaly_monitor = anomaly_monitor
@@ -1864,10 +1869,16 @@ class ElectronGreetingLoop:
             self._last_open_failure_reason = "previous_resume_overlay_not_closed"
         return None
 
+    def _pre_action_gate_recent(self) -> None:
+        try:
+            self._pre_action_gate(allow_recent_scan=True)
+        except TypeError:
+            self._pre_action_gate()
+
     def _open_resume_overlay(self, card: be.RecommendCard, *, retry: bool = False) -> be.ResumeOverlay | None:
         """Zero-focus click card open-target via LegacyIAccessible/Invoke and wait for resume overlay."""
         self._last_open_failure_reason = ""
-        self._pre_action_gate()
+        self._pre_action_gate_recent()
         stale_overlay = self.boss.extract_resume_overlay()
         if stale_overlay is not None:
             recovered = self._recover_existing_resume(card, stale_overlay)
@@ -1887,19 +1898,23 @@ class ElectronGreetingLoop:
                     if expected[0] and _card_relocation_key(current) == expected]
 
         reacquired_visible = False
+        reacquire_checked_overlay = True
         if retry or callable(dispatch_once):
             # Live BOSS Electron UIA card traversal takes ~1.4-2.3s per pass; allow enough budget
             # and always perform at least one post-scroll verification pass after scroll_into_view.
             deadline = self._monotonic() + max(3.5, float(self.config.poll_interval_s) * 12.0)
             scrolled = False
             needs_post_scroll_check = False
+            first_pass = True
             while True:
-                self._pre_action_gate()
-                late_overlay = self.boss.extract_resume_overlay()
-                if late_overlay is not None:
-                    recovered = self._recover_existing_resume(card, late_overlay)
-                    if recovered is not None or self._last_open_failure_reason:
-                        return recovered
+                self._pre_action_gate_recent()
+                if not first_pass:
+                    late_overlay = self.boss.extract_resume_overlay()
+                    if late_overlay is not None:
+                        recovered = self._recover_existing_resume(card, late_overlay)
+                        if recovered is not None or self._last_open_failure_reason:
+                            return recovered
+                first_pass = False
                 matches = find_matches()
                 needs_post_scroll_check = False
                 if len(matches) > 1:
@@ -1918,18 +1933,21 @@ class ElectronGreetingLoop:
                         self.boss.scroll_into_view(card.element)
                         scrolled = True
                         needs_post_scroll_check = True
+                        reacquire_checked_overlay = False
                         self._sleep(min(0.15, self.config.poll_interval_s))
                         continue
                 if self._monotonic() >= deadline and not needs_post_scroll_check:
                     self._last_open_failure_reason = "resume_card_reacquire_unverified"
                     return None
+                reacquire_checked_overlay = False
                 self._sleep(min(0.15, self.config.poll_interval_s))
         elif card.is_offscreen and card.scroll_item_supported:
             self.boss.scroll_into_view(card.element)
+            reacquire_checked_overlay = False
             self._sleep(min(0.15, self.config.poll_interval_s))
 
-        self._pre_action_gate()
-        late_overlay = self.boss.extract_resume_overlay()
+        self._pre_action_gate_recent()
+        late_overlay = None if (reacquired_visible and reacquire_checked_overlay) else self.boss.extract_resume_overlay()
         if late_overlay is not None:
             recovered = self._recover_existing_resume(card, late_overlay)
             if recovered is not None or self._last_open_failure_reason:
@@ -2060,20 +2078,23 @@ class ElectronGreetingLoop:
         if not be.same_resume_dialog_for_close(overlay or target_ov, target_ov):
             return False
         dispatched = False
+        dispatch_failed_uncertain = False
         dispatch_once = getattr(self.boss, "dispatch_action_once", None)
         if target_ov.close_button is not None:
             try:
                 dispatched = bool((dispatch_once or self.boss.dispatch_action)(target_ov.close_button).get("ok"))
             except be.BossElectronError as exc:
-                dispatched = str(exc).startswith("uia3_action_dispatch_failed")
+                dispatch_failed_uncertain = str(exc).startswith("uia3_action_dispatch_failed")
+                dispatched = dispatch_failed_uncertain
         if dispatched:
-            closed, unchanged = wait_for_close(min(deadline, self._monotonic() + 1.5))
+            initial_wait = 0.35 if dispatch_failed_uncertain else 1.5
+            closed, unchanged = wait_for_close(min(deadline, self._monotonic() + initial_wait))
             if closed or unchanged is None:
                 return closed
         else:
             unchanged = target_ov
 
-        self._pre_action_gate()
+        self._pre_action_gate_recent()
         fallback = getattr(self.boss, "dismiss_resume_overlay_fallback", None)
         fallback_ok = bool(callable(fallback) and fallback(unchanged))
         if not fallback_ok:
@@ -3457,6 +3478,24 @@ class ElectronGreetingLoop:
                     unread = 0
             if unread <= 0 and not force_scan:
                 return False
+            now_m = self._monotonic()
+            no_progress_until = float(getattr(self, "_auto_reply_no_progress_until", 0.0) or 0.0)
+            no_progress_badge = int(getattr(self, "_auto_reply_no_progress_badge", 0) or 0)
+            last_interleave = float(getattr(self, "_last_auto_reply_interleave_at", -999.0) or -999.0)
+            last_no_progress = bool(getattr(self, "_last_interleave_no_progress", False))
+            if not force_scan:
+                # If a recent auto-reply round made zero progress due to failure/cooldown,
+                # back off for 60-90s unless a brand-new unread message arrives (badge increases).
+                if now_m < no_progress_until and unread <= no_progress_badge:
+                    return False
+                # Prevent immediate batch_boundary bounce right after returning to Recommend page.
+                if (
+                    trigger == "batch_boundary"
+                    and last_no_progress
+                    and (now_m - last_interleave) < 20.0
+                    and unread <= no_progress_badge
+                ):
+                    return False
             if self.boss.extract_resume_overlay() is not None:
                 return False
             trig_label = f"{trigger}:unread_badge={unread}"
@@ -3469,12 +3508,30 @@ class ElectronGreetingLoop:
                 reply_res = self._auto_reply_handler(trig_label)
 
             navigated_away = False
+            replied_delta = 0
+            had_retryable_failure = False
+            all_cooled_down = False
             if isinstance(reply_res, dict):
                 replied_delta = max(0, int(reply_res.get("replied_count") or 0))
                 if replied_delta > 0:
                     summary.replied += replied_delta
                     self._emit_progress(summary, stage="auto_reply_interleaved", detail=f"replied={replied_delta}")
                 navigated_away = bool(reply_res.get("navigated_chat"))
+                all_cooled_down = bool(reply_res.get("all_unread_cooled_down"))
+                outcomes = reply_res.get("outcomes") or ()
+                had_retryable_failure = any(
+                    isinstance(o, dict)
+                    and not o.get("ok")
+                    and str(o.get("reason") or "") in (
+                        "foreground_input_deferred",
+                        "conversation_switch_timeout",
+                        "conversation_row_not_clickable",
+                        "conversation_mismatch",
+                        "chat_editor_write_failed",
+                        "chat_submit_unavailable",
+                    )
+                    for o in outcomes
+                )
 
             self._pre_action_gate()
             state_after = self.boss.detect_state(ax_timeout_s=0.4)
@@ -3485,6 +3542,26 @@ class ElectronGreetingLoop:
                 self._recommend_job_synced = False
                 if state_after.get("state") == "workbench_ready":
                     self._ensure_recommend_ready(state_after, force_job_sync=True)
+
+            # Record cooldown / boundary timestamps AFTER returning to Recommend page so the
+            # window does not get consumed by navigation itself.
+            finished_m = self._monotonic()
+            self._last_auto_reply_interleave_at = finished_m
+            if replied_delta > 0:
+                self._auto_reply_no_progress_until = 0.0
+                self._auto_reply_no_progress_badge = 0
+                self._last_interleave_no_progress = False
+            elif had_retryable_failure or all_cooled_down:
+                cooldown_s = max(
+                    1.0,
+                    float(getattr(self, "_auto_reply_no_progress_cooldown_s", 75.0) or 75.0),
+                )
+                self._auto_reply_no_progress_until = finished_m + cooldown_s
+                self._auto_reply_no_progress_badge = max(unread, 1)
+                self._last_interleave_no_progress = True
+            elif unread > 0:
+                self._auto_reply_no_progress_badge = unread
+                self._last_interleave_no_progress = True
             return navigated_away
 
     def _run_force_current_resume_entry(

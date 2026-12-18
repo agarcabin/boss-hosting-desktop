@@ -1,10 +1,12 @@
 """Defer background UIA actions while the user is still typing."""
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import json
 import os
 import sys
+import threading
 import time
 from ctypes import wintypes
 from pathlib import Path
@@ -15,6 +17,14 @@ DEFAULT_TIMEOUT_SECONDS = 20.0
 ENABLED = True
 RESUME_IME_WAIT = "resume_scroll_ime_wait"
 RESUME_IME_QUIET_SECONDS = 0.45
+SELF_INPUT_GRACE_MS = 450
+COMPANION_PROCESS_NAMES = frozenset({"boss-hosting-desktop.exe"})
+SHELL_FOREGROUND_CLASSES = frozenset({
+    "progman",
+    "workerw",
+    "shell_traywnd",
+    "shell_secondarytraywnd",
+})
 COMPOSITION_CLASS_HINTS = (
     "composition",
     "msctfime",
@@ -68,12 +78,223 @@ if os.name == "nt":
     _user32.AttachThreadInput.restype = wintypes.BOOL
     _user32.IsWindow.argtypes = [wintypes.HWND]
     _user32.IsWindow.restype = wintypes.BOOL
+    _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    _user32.GetAncestor.restype = wintypes.HWND
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _kernel32.GetCurrentThreadId.restype = wintypes.DWORD
     _kernel32.GetTickCount.restype = wintypes.DWORD
+    _kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _kernel32.OpenProcess.restype = wintypes.HANDLE
+    _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    _kernel32.CloseHandle.restype = wintypes.BOOL
+    _kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.LPWSTR,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    _kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 else:
     _user32 = None
     _kernel32 = None
+
+
+_self_input_lock = threading.Lock()
+_self_input_spans: list[tuple[int, int]] = []
+_self_input_ticks: list[int] = []
+_companion_pids: set[int] = set()
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def _tick_now() -> int:
+    if _kernel32 is None:
+        return 0
+    return int(_kernel32.GetTickCount()) & 0xFFFFFFFF
+
+
+def _tick_diff(later: int, earlier: int) -> int:
+    return (int(later) - int(earlier)) & 0xFFFFFFFF
+
+
+def register_companion_pid(pid: int) -> None:
+    """Register the desktop host PID (e.g. boss-hosting-desktop.exe) as our own companion window."""
+    val = int(pid or 0)
+    if val > 0:
+        with _self_input_lock:
+            _companion_pids.add(val)
+
+
+def reset_self_input_state() -> None:
+    """Reset recorded self-input ticks/spans and companion PIDs (primarily for tests)."""
+    with _self_input_lock:
+        _self_input_spans.clear()
+        _self_input_ticks.clear()
+        _companion_pids.clear()
+
+
+def record_self_input(
+    *,
+    start_tick: int | None = None,
+    end_tick: int | None = None,
+    observed_input_tick: int | None = None,
+) -> None:
+    """Record a Win32 GetTickCount window produced by our own automation or companion handoff."""
+    now = _tick_now()
+    s_tick = now if start_tick is None else (int(start_tick) & 0xFFFFFFFF)
+    e_tick = now if end_tick is None else (int(end_tick) & 0xFFFFFFFF)
+    with _self_input_lock:
+        _self_input_spans.append((s_tick, e_tick))
+        if len(_self_input_spans) > 16:
+            del _self_input_spans[:-16]
+        if observed_input_tick is not None:
+            _self_input_ticks.append(int(observed_input_tick) & 0xFFFFFFFF)
+            if len(_self_input_ticks) > 16:
+                del _self_input_ticks[:-16]
+
+
+@contextlib.contextmanager
+def self_input_scope():
+    """Wrap automation-injected clicks/focus/key events so GetLastInputInfo() is not misclassified as user input."""
+    start = _tick_now()
+    try:
+        yield
+    finally:
+        record_self_input(start_tick=start, end_tick=_tick_now())
+
+
+def is_self_input_tick(input_tick: int, *, grace_ms: int = SELF_INPUT_GRACE_MS) -> bool:
+    """Return True if ``input_tick`` matches a recent automation-injected action or companion handoff."""
+    tick = int(input_tick) & 0xFFFFFFFF
+    grace = max(0, int(grace_ms))
+    with _self_input_lock:
+        if tick in _self_input_ticks:
+            return True
+        for start, end in reversed(_self_input_spans):
+            # Allow slight timer granularity before start and async delivery after end.
+            before_start = _tick_diff(start, tick)
+            after_start = _tick_diff(tick, start)
+            span = _tick_diff(end, start)
+            if before_start <= 60:
+                return True
+            if after_start <= span + grace:
+                return True
+    return False
+
+
+def _process_image_basename(pid: int) -> str:
+    if _kernel32 is None or int(pid or 0) <= 0:
+        return ""
+    handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(512)
+        buf = ctypes.create_unicode_buffer(512)
+        if not _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return ""
+        return Path(buf.value).name.casefold()
+    except Exception:
+        return ""
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def _window_pid(hwnd: int, user32=None) -> int:
+    api = user32 or _user32
+    if api is None or not int(hwnd or 0):
+        return 0
+    pid = wintypes.DWORD()
+    try:
+        api.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+        return int(pid.value or 0)
+    except Exception:
+        return 0
+
+
+def is_own_companion_window(hwnd: int, user32=None) -> bool:
+    """Return True if ``hwnd`` belongs to our own desktop host (sidebar/HUD/WebView2)."""
+    target = int(hwnd or 0)
+    if not target:
+        return False
+    api = user32 or _user32
+    candidates = [target]
+    if api is not None and hasattr(api, "GetAncestor"):
+        with contextlib.suppress(Exception):
+            root_owner = int(api.GetAncestor(target, 3) or 0)  # GA_ROOTOWNER
+            if root_owner and root_owner != target:
+                candidates.append(root_owner)
+    with _self_input_lock:
+        known_pids = set(_companion_pids)
+    known_pids.add(os.getpid())
+    for win_hwnd in candidates:
+        pid = _window_pid(win_hwnd, api)
+        if not pid:
+            continue
+        if pid in known_pids:
+            return True
+        if _process_image_basename(pid) in COMPANION_PROCESS_NAMES:
+            return True
+    return False
+
+
+def _is_shell_foreground_window(hwnd: int, user32=None) -> bool:
+    api = user32 or _user32
+    if api is None or not int(hwnd or 0) or not hasattr(api, "GetClassNameW"):
+        return False
+    try:
+        buf = ctypes.create_unicode_buffer(128)
+        if not api.GetClassNameW(int(hwnd), buf, len(buf)):
+            return False
+        return buf.value.casefold() in SHELL_FOREGROUND_CLASSES
+    except Exception:
+        return False
+
+
+def ensure_foreground_for_input(hwnd: int, user32=None) -> bool:
+    """Safely bring BOSS ``hwnd`` to foreground when our own companion or Windows shell holds focus.
+
+    Never steals focus from an active third-party application or while IME/drag/menu is active.
+    """
+    target = int(hwnd or 0)
+    if not target or composition_visible(strict=True):
+        return False
+    fg = foreground_window()
+    if fg == target:
+        return True
+    api = user32 or _user32
+    if fg and not is_own_companion_window(fg, api) and not _is_shell_foreground_window(fg, api):
+        # A third-party application currently holds foreground: defer politely.
+        return False
+    if api is not None and hasattr(api, "GetGUIThreadInfo"):
+        class GuiThreadInfo(ctypes.Structure):
+            _fields_ = [
+                ("size", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("active", wintypes.HWND), ("focus", wintypes.HWND),
+                ("capture", wintypes.HWND), ("menu", wintypes.HWND),
+                ("move_size", wintypes.HWND), ("caret", wintypes.HWND),
+                ("caret_rect", wintypes.RECT),
+            ]
+
+        gui = GuiThreadInfo(ctypes.sizeof(GuiThreadInfo))
+        if not api.GetGUIThreadInfo(0, ctypes.byref(gui)):
+            return False
+        if gui.capture or (gui.flags & ~1):
+            return False
+    observed_tick: int | None = None
+    if fg and is_own_companion_window(fg, api) and api is not None and hasattr(api, "GetLastInputInfo"):
+        class LastInputInfo(ctypes.Structure):
+            _fields_ = [("size", wintypes.UINT), ("tick", wintypes.DWORD)]
+
+        li = LastInputInfo(ctypes.sizeof(LastInputInfo))
+        if api.GetLastInputInfo(ctypes.byref(li)):
+            observed_tick = int(li.tick) & 0xFFFFFFFF
+    with self_input_scope():
+        restored = restore_foreground(target, timeout_seconds=0.35)
+    if restored and observed_tick is not None:
+        # Clicking a button on our own companion sidebar should not make the
+        # immediately handed-off BOSS action wait 3 seconds as "human typing".
+        record_self_input(observed_input_tick=observed_tick)
+    return bool(restored and foreground_window() == target)
 
 
 def _bound_window() -> int:
@@ -164,7 +385,14 @@ def composition_visible(*, strict: bool = False) -> bool:
     return _composition_visible(strict=strict)
 
 
-def foreground_input_ready(hwnd: int, user32, *, focused_editor: bool = False) -> bool:
+def foreground_input_ready(
+    hwnd: int,
+    user32,
+    *,
+    focused_editor: bool = False,
+    allow_caret: bool = False,
+    allow_self_input: bool = True,
+) -> bool:
     """Check the shared desktop input queue before a foreground-only fallback."""
     class LastInputInfo(ctypes.Structure):
         _fields_ = [("size", wintypes.UINT), ("tick", wintypes.DWORD)]
@@ -185,11 +413,14 @@ def foreground_input_ready(hwnd: int, user32, *, focused_editor: bool = False) -
     if not user32.GetLastInputInfo(ctypes.byref(activity)) or not user32.GetGUIThreadInfo(0, ctypes.byref(gui)):
         return False
     age = (_kernel32.GetTickCount() - activity.tick) & 0xFFFFFFFF
+    quiet_ok = age >= DEFAULT_QUIET_SECONDS * 1000 or (
+        allow_self_input and is_self_input_tick(activity.tick)
+    )
     return bool(
-        age >= DEFAULT_QUIET_SECONDS * 1000
+        quiet_ok
         and gui.active == hwnd and gui.focus and not gui.capture
         and not (gui.flags & ~1)
-        and (focused_editor or not gui.caret)
+        and (focused_editor or allow_caret or not gui.caret)
         and foreground_window() == hwnd
     )
 

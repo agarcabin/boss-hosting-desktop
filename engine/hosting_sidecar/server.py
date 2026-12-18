@@ -407,13 +407,16 @@ class SidecarServer:
             not self.platform_client.is_authenticated
             or self.platform_client.offline_mode
             or self.platform_client.is_guest
-            or self.platform_client.pending_queue_size <= 0
         ):
             return None
         try:
-            flushed = self.platform_client.flush_retry_queue(
-                max_items=max_items,
-                ignore_backoff=ignore_backoff,
+            flushed = (
+                self.platform_client.flush_retry_queue(
+                    max_items=max_items,
+                    ignore_backoff=ignore_backoff,
+                )
+                if self.platform_client.pending_queue_size > 0
+                else {"succeeded": 0, "requeued": 0, "dropped": 0, "remaining": 0}
             )
             if int(flushed.get("succeeded") or 0) > 0 or int(flushed.get("dropped") or 0) > 0:
                 self.log(
@@ -427,6 +430,10 @@ class SidecarServer:
                         f"remaining={flushed.get('remaining', 0)}"
                     ),
                 )
+            with contextlib.suppress(Exception):
+                history_flush = self.flush_boss_history_cache()
+                if history_flush.get("attempted"):
+                    flushed["boss_history"] = history_flush
             return flushed
         except Exception as exc:
             self.log("warning", "platform", f"retry_queue_flush_failed trigger={trigger} err={type(exc).__name__}: {exc}")
@@ -1686,16 +1693,31 @@ class SidecarServer:
                 "boss_account_id": monthly.get("boss_account_id"), "records": records,
                 "per_job_count": sum(record["scope_type"] == "per_job" for record in records)}
 
+    @staticmethod
+    def _format_boss_history_upload_diag(upload: dict[str, Any]) -> str:
+        parts = [f"code={upload.get('code')}"]
+        if upload.get("status_code") is not None:
+            parts.append(f"status={upload.get('status_code')}")
+        detail = str(upload.get("detail") or "").strip()
+        if detail:
+            parts.append(f"detail={detail}")
+        return " ".join(parts)
+
     def _save_boss_history(self, kind, body, person, period):
         if not body["items"] or person != self.platform_client.operation_person_stamp():
             return
         label = self._effective_boss_account_label(str(body.get("boss_account_label") or ""))
-        body = {**body, "boss_account_label": label}
+        body = platform_mod.PlatformClient._normalize_boss_history_body(
+            kind, {**body, "boss_account_label": label},
+        )
+        if not body.get("items"):
+            return
         account = body.get("boss_account_id") or label
         identity = (person[0], kind, bool(body.get("boss_account_id")), account, period,
                     body.get("boss_job_id") or body.get("boss_job_title") or "")
         key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
         path = state_paths.state_dir() / "boss_history" / f"{key}.json"
+        pending_path = path.with_suffix(".pending.json")
         with self._boss_history_lock:
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -1706,15 +1728,114 @@ class SidecarServer:
                 except (OSError, ValueError, KeyError, TypeError):
                     pass
                 items.update((self._boss_history_item_key(kind, row), row) for row in body["items"])
+                merged_body = {**body, "items": list(items.values())}
                 temp = path.with_suffix(".tmp")
-                temp.write_text(json.dumps({**body, "items": list(items.values())}, ensure_ascii=False), encoding="utf-8")
+                temp.write_text(json.dumps(merged_body, ensure_ascii=False), encoding="utf-8")
                 temp.replace(path)
             except OSError as exc:
                 self.log("warn", "boss_electron", f"boss_history_cache_failed type={type(exc).__name__}")
                 return
             upload = self.platform_client.ingest_boss_history(kind, body, expected_person=person)
+            if upload.get("ok"):
+                with contextlib.suppress(OSError):
+                    pending_path.unlink(missing_ok=True)
+            else:
+                with contextlib.suppress(OSError):
+                    pending_meta = {
+                        "kind": kind,
+                        "owner": person[0],
+                        "code": upload.get("code"),
+                        "status_code": upload.get("status_code"),
+                        "detail": upload.get("detail") or "",
+                    }
+                    ptemp = pending_path.with_suffix(".tmp")
+                    ptemp.write_text(json.dumps(pending_meta, ensure_ascii=False), encoding="utf-8")
+                    ptemp.replace(pending_path)
         if not upload.get("ok"):
-            self.log("warn", "platform", f"boss_history_{kind} cached code={upload.get('code')}")
+            self.log(
+                "warn",
+                "platform",
+                f"boss_history_{kind} cached {self._format_boss_history_upload_diag(upload)}",
+            )
+
+    def flush_boss_history_cache(self, *, max_files: int = 20) -> dict[str, Any]:
+        """Replay pending cached real BOSS history batches for the current authenticated owner."""
+        person = self.platform_client.operation_person_stamp()
+        if (
+            not person[0]
+            or not self.platform_client.is_authenticated
+            or self.platform_client.offline_mode
+            or self.platform_client.is_guest
+        ):
+            return {"attempted": 0, "uploaded": 0, "failed": 0}
+        history_dir = state_paths.state_dir() / "boss_history"
+        if not history_dir.is_dir():
+            return {"attempted": 0, "uploaded": 0, "failed": 0}
+        attempted = 0
+        uploaded = 0
+        failed = 0
+        last_status: int | None = None
+        last_detail = ""
+        with self._boss_history_lock:
+            pending_files = sorted(history_dir.glob("*.pending.json"))[: max(1, int(max_files))]
+            for pending_path in pending_files:
+                try:
+                    meta = json.loads(pending_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(meta, dict) or meta.get("owner") != person[0]:
+                    continue
+                kind = str(meta.get("kind") or "")
+                if kind not in ("open-jobs", "monthly"):
+                    continue
+                data_path = pending_path.with_name(pending_path.name.removesuffix(".pending.json") + ".json")
+                if not data_path.is_file():
+                    with contextlib.suppress(OSError):
+                        pending_path.unlink(missing_ok=True)
+                    continue
+                try:
+                    cached_body = json.loads(data_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(cached_body, dict) or not cached_body.get("items"):
+                    continue
+                attempted += 1
+                upload = self.platform_client.ingest_boss_history(kind, cached_body, expected_person=person)
+                if upload.get("ok"):
+                    uploaded += 1
+                    with contextlib.suppress(OSError):
+                        pending_path.unlink(missing_ok=True)
+                else:
+                    failed += 1
+                    last_status = upload.get("status_code")
+                    last_detail = str(upload.get("detail") or "")
+                    with contextlib.suppress(OSError):
+                        meta.update({
+                            "code": upload.get("code"),
+                            "status_code": last_status,
+                            "detail": last_detail,
+                        })
+                        ptemp = pending_path.with_suffix(".tmp")
+                        ptemp.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+                        ptemp.replace(pending_path)
+                    # Stop immediately on deterministic server/auth rejection to avoid hammering.
+                    if last_status in (401, 403, 404, 405) or upload.get("code") in (
+                        "local_only", "endpoint_unavailable", "performance_owner_changed",
+                    ):
+                        break
+        if uploaded > 0:
+            self.log("info", "platform", f"boss_history_cache_flushed uploaded={uploaded} failed={failed}")
+        elif failed > 0:
+            status_part = f" status={last_status}" if last_status is not None else ""
+            detail_part = f" detail={last_detail}" if last_detail else ""
+            self.log("warn", "platform", f"boss_history_cache_flush_failed failed={failed}{status_part}{detail_part}")
+        return {
+            "attempted": attempted,
+            "uploaded": uploaded,
+            "failed": failed,
+            "last_status_code": last_status,
+            "last_detail": last_detail,
+        }
 
     @staticmethod
     def _boss_history_item_key(kind, row):
@@ -1728,9 +1849,13 @@ class SidecarServer:
         label = self._effective_boss_account_label(str(monthly.get("boss_account_label") or ""))
         account = monthly.get("boss_account_id")
         for scope in monthly.get("scopes", []):
-            body = {**scope, "boss_account_label": label}
+            body: dict[str, Any] = {"boss_account_label": label}
             if account:
                 body["boss_account_id"] = account
+            if scope.get("boss_job_id"):
+                body["boss_job_id"] = scope["boss_job_id"]
+            if scope.get("boss_job_title"):
+                body["boss_job_title"] = scope["boss_job_title"]
             body["items"] = [
                 {key: row[key] for key in ("stat_date", *MONTHLY_METRIC_COLUMNS.values())}
                 for row in scope["items"]
@@ -5507,7 +5632,8 @@ class SidecarServer:
             max_items=int(max_items) if max_items is not None else None,
             ignore_backoff=ignore_backoff,
         )
-        return {"ok": True, **flushed}
+        history_flush = self.flush_boss_history_cache()
+        return {"ok": True, **flushed, "boss_history": history_flush}
 
     # ------------------------------------------------------------------ RPC: updater.*
 
@@ -5774,6 +5900,9 @@ def main(*, server_factory: Callable[..., SidecarServer] = SidecarServer) -> Non
         os._exit(0)
 
     if int(args.parent_pid or 0) > 0:
+        import focus_guard
+
+        focus_guard.register_companion_pid(int(args.parent_pid))
         _start_parent_process_watchdog(int(args.parent_pid), _on_parent_gone)
 
     _orig_excepthook = sys.excepthook

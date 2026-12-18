@@ -1971,6 +1971,7 @@ def find_element_by_automation_id_prefix(
     control_types: tuple[int, ...] | None = None,
     max_nodes: int = 4000,
     visible_only: bool = False,
+    skip_subtree: Callable[[Any], bool] | None = None,
 ) -> Any | None:
     """Locate a node whose RawView ``CurrentAutomationId`` starts with ``prefix``."""
     if not _is_live_element(root) or not prefix:
@@ -1981,6 +1982,8 @@ def find_element_by_automation_id_prefix(
         node = q.popleft()
         visited += 1
         if visible_only and _element_is_offscreen(node):
+            continue
+        if skip_subtree is not None and node is not root and skip_subtree(node):
             continue
         if _element_automation_id(node).startswith(prefix):
             if control_types is None or _element_control_type(node) in control_types:
@@ -2038,6 +2041,8 @@ def extract_resume_overlay(
             walker=walker,
             control_types=(CT_GROUP,),
             visible_only=True,
+            max_nodes=400,
+            skip_subtree=lambda n: _element_automation_id(n) in ("recommend-list", "headerWrap"),
         )
     if not _is_live_element(dialog):
         return None
@@ -4549,7 +4554,9 @@ class Win32BossBackend:
 
         if not user32.IsWindowEnabled(hwnd):
             return False
-        if not self._foreground_input_ready(hwnd, user32):
+        if not self._foreground_input_ready(
+            hwnd, user32, allow_navigation_focus=True, prepare_foreground=True,
+        ):
             raise BossElectronError("foreground_input_deferred")
         point = wintypes.POINT(x, y)
         hit = user32.WindowFromPoint(point)
@@ -4562,14 +4569,19 @@ class Win32BossBackend:
             return False
         if verify_target is not None and not verify_target():
             return False
-        if user32.WindowFromPoint(wintypes.POINT(x, y)) != hit or not self._foreground_input_ready(hwnd, user32):
+        if user32.WindowFromPoint(wintypes.POINT(x, y)) != hit or not self._foreground_input_ready(
+            hwnd, user32, allow_navigation_focus=True, prepare_foreground=False,
+        ):
             raise BossElectronError("foreground_input_deferred")
+        import focus_guard
+
         user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
         lparam = (point.y << 16) | point.x
-        if not user32.PostMessageW(hit, 0x0201, 1, lparam):
-            return False
-        # Once down was queued, inspect selection and never repeat an ambiguous click.
-        user32.PostMessageW(hit, 0x0202, 0, lparam)
+        with focus_guard.self_input_scope():
+            if not user32.PostMessageW(hit, 0x0201, 1, lparam):
+                return False
+            # Once down was queued, inspect selection and never repeat an ambiguous click.
+            user32.PostMessageW(hit, 0x0202, 0, lparam)
         return True
 
     def click_element_point(self, hwnd: int, element: Any, point: tuple[int, int] | None = None) -> bool:
@@ -4578,7 +4590,9 @@ class Win32BossBackend:
             return False
         self._enable_dpi()
         user32 = ctypes.WinDLL("user32", use_last_error=True)
-        if not self._foreground_input_ready(hwnd, user32):
+        if not self._foreground_input_ready(
+            hwnd, user32, allow_navigation_focus=True, prepare_foreground=True,
+        ):
             raise BossElectronError("foreground_input_deferred")
         bounds = _element_bounds(element)
         if bounds["width"] <= 0 or bounds["height"] <= 0:
@@ -4681,46 +4695,220 @@ class Win32BossBackend:
             return False
         user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
         lparam = (int(pt.y) << 16) | (int(pt.x) & 0xFFFF)
-        if not user32.PostMessageW(render_hwnd, 0x0201, 1, lparam):
-            return False
-        user32.PostMessageW(render_hwnd, 0x0202, 0, lparam)
+        with focus_guard.self_input_scope():
+            if not user32.PostMessageW(render_hwnd, 0x0201, 1, lparam):
+                return False
+            user32.PostMessageW(render_hwnd, 0x0202, 0, lparam)
         return True
 
-    def _foreground_input_ready(self, hwnd: int, user32, *, editor: Any = None) -> bool:
+    @staticmethod
+    def _element_is_or_within(uia: Any, candidate: Any, target: Any, *, max_depth: int = 6) -> bool:
+        if candidate is None or target is None:
+            return False
+        try:
+            if uia.CompareElements(candidate, target):
+                return True
+        except Exception:
+            return False
+        walker = getattr(uia, "RawViewWalker", None)
+        if walker is None:
+            return False
+        node = candidate
+        for _ in range(max_depth):
+            try:
+                parent = walker.GetParentElement(node)
+            except Exception:
+                return False
+            if not parent:
+                return False
+            try:
+                if uia.CompareElements(parent, target):
+                    return True
+            except Exception:
+                return False
+            node = parent
+        return False
+
+    def _focus_chat_editor(self, hwnd: int, user32: Any, uia: Any, editor: Any) -> bool:
+        """Focus a verified BOSS chat editor without touching any send/destructive control."""
+        import focus_guard
+
+        if not _is_live_element(editor) or _element_is_offscreen(editor):
+            return False
+        walker = getattr(uia, "RawViewWalker", None)
+        try:
+            assert_safe_action_target(editor, walker=walker)
+        except Exception:
+            return False
+        set_focus = getattr(editor, "SetFocus", None)
+        if callable(set_focus):
+            with focus_guard.self_input_scope():
+                with contextlib.suppress(Exception):
+                    set_focus()
+            time.sleep(0.05)
+            try:
+                focused = uia.GetFocusedElement()
+                if focused and getattr(focused, "CurrentHasKeyboardFocus", False) and self._element_is_or_within(
+                    uia, focused, editor
+                ):
+                    return True
+            except Exception:
+                pass
+        # Chromium contenteditable Group sometimes ignores UIA SetFocus; click verified editor center.
+        bounds = _element_bounds(editor)
+        if bounds["width"] <= 0 or bounds["height"] <= 0:
+            return False
+        x = bounds["x"] + bounds["width"] // 2
+        y = bounds["y"] + bounds["height"] // 2
+        renderers = [child for child in self.list_render_child_hwnds(hwnd) if user32.GetAncestor(child, 2) == hwnd]
+        if len(renderers) != 1:
+            return False
+        hit = user32.WindowFromPoint(wintypes.POINT(x, y)) if hasattr(user32, "WindowFromPoint") else renderers[0]
+        if hit != renderers[0]:
+            return False
+        try:
+            import comtypes.gen.UIAutomationClient as U
+
+            uia_hit = uia.ElementFromPoint(U.tagPOINT(x, y))
+            if not self._element_is_or_within(uia, uia_hit, editor, max_depth=8):
+                return False
+            if _element_control_type(uia_hit) == CT_BUTTON:
+                return False
+        except Exception:
+            return False
+        pt = wintypes.POINT(int(x), int(y))
+        user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+        if not user32.ScreenToClient(renderers[0], ctypes.byref(pt)):
+            return False
+        if not (0 <= pt.x <= 32767 and 0 <= pt.y <= 32767):
+            return False
+        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        lparam = (int(pt.y) << 16) | (int(pt.x) & 0xFFFF)
+        with focus_guard.self_input_scope():
+            if not user32.PostMessageW(renderers[0], 0x0201, 1, lparam):
+                return False
+            user32.PostMessageW(renderers[0], 0x0202, 0, lparam)
+        time.sleep(0.06)
+        try:
+            focused = uia.GetFocusedElement()
+            return bool(
+                focused
+                and getattr(focused, "CurrentHasKeyboardFocus", False)
+                and self._element_is_or_within(uia, focused, editor)
+            )
+        except Exception:
+            return False
+
+    def _foreground_input_ready(
+        self,
+        hwnd: int,
+        user32,
+        *,
+        editor: Any = None,
+        allow_navigation_focus: bool = False,
+        prepare_foreground: bool = False,
+    ) -> bool:
         import focus_guard
 
         try:
-            if not focus_guard.foreground_input_ready(hwnd, user32, focused_editor=editor is not None):
+            if prepare_foreground and not focus_guard.ensure_foreground_for_input(hwnd, user32):
+                return False
+            if not focus_guard.foreground_input_ready(
+                hwnd,
+                user32,
+                focused_editor=editor is not None,
+                allow_caret=allow_navigation_focus,
+            ):
                 return False
             uia = self._get_uia()
             focused = uia.GetFocusedElement()
-            if not focused.CurrentHasKeyboardFocus:
-                return False
             if editor is not None:
-                return bool(uia.CompareElements(focused, editor))
+                if (
+                    focused
+                    and getattr(focused, "CurrentHasKeyboardFocus", False)
+                    and self._element_is_or_within(uia, focused, editor)
+                ):
+                    return True
+                if not prepare_foreground:
+                    return False
+                if not self._focus_chat_editor(hwnd, user32, uia, editor):
+                    return False
+                if not focus_guard.foreground_input_ready(hwnd, user32, focused_editor=True):
+                    return False
+                focused = uia.GetFocusedElement()
+                return bool(
+                    focused
+                    and getattr(focused, "CurrentHasKeyboardFocus", False)
+                    and self._element_is_or_within(uia, focused, editor)
+                )
+            if not focused or not getattr(focused, "CurrentHasKeyboardFocus", False):
+                return False
+            if allow_navigation_focus:
+                # Verified safe coordinate clicks (e.g. selecting a chat row) do not type keys;
+                # idle Chromium/Electron pages commonly leave focus on Document/Group/Pane.
+                return int(focused.CurrentControlType) in (
+                    CT_BUTTON,
+                    CT_HYPERLINK,
+                    CT_LIST_ITEM,
+                    CT_TAB_ITEM,
+                    CT_DOCUMENT,
+                    CT_GROUP,
+                    CT_PANE,
+                    CT_LIST,
+                    CT_TEXT,
+                    CT_WINDOW,
+                )
             # Groups and documents can host Chromium contenteditable and IME.
             return int(focused.CurrentControlType) in (CT_BUTTON, CT_HYPERLINK, CT_LIST_ITEM, CT_TAB_ITEM)
         except Exception:
             return False
 
-    def write_focused_chat_editor(self, hwnd: int, editor: Any, text: str) -> bool:
-        """Queue Unicode only to a unique live renderer and the verified focused editor."""
-        if os.name != "nt":
+    def prepare_chat_editor_focus(self, hwnd: int, editor: Any) -> bool:
+        """Non-destructively verify BOSS foreground and focus readiness on ``editor`` without writing."""
+        if os.name != "nt" or not int(hwnd or 0) or not _is_live_element(editor):
             return False
+        import focus_guard
+
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
         user32.GetAncestor.restype = wintypes.HWND
         renderers = [child for child in self.list_render_child_hwnds(hwnd) if user32.GetAncestor(child, 2) == hwnd]
-        if len(renderers) != 1 or not self._foreground_input_ready(hwnd, user32, editor=editor):
+        if not renderers:
+            if focus_guard.ensure_foreground_for_input(hwnd, user32):
+                time.sleep(0.06)
+                renderers = [
+                    child for child in self.list_render_child_hwnds(hwnd) if user32.GetAncestor(child, 2) == hwnd
+                ]
+        if len(renderers) != 1:
+            return False
+        return self._foreground_input_ready(hwnd, user32, editor=editor, prepare_foreground=True)
+
+    def write_focused_chat_editor(self, hwnd: int, editor: Any, text: str) -> bool:
+        """Queue Unicode only to a unique live renderer and the verified focused editor."""
+        if os.name != "nt":
+            return False
+        import focus_guard
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        user32.GetAncestor.restype = wintypes.HWND
+        renderers = [child for child in self.list_render_child_hwnds(hwnd) if user32.GetAncestor(child, 2) == hwnd]
+        if not renderers and focus_guard.ensure_foreground_for_input(hwnd, user32):
+            time.sleep(0.06)
+            renderers = [child for child in self.list_render_child_hwnds(hwnd) if user32.GetAncestor(child, 2) == hwnd]
+        if len(renderers) != 1 or not self._foreground_input_ready(
+            hwnd, user32, editor=editor, prepare_foreground=True,
+        ):
             raise BossElectronError("foreground_input_deferred")
         user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
         units = text.encode("utf-16-le")
         for offset in range(0, len(units), 2):
-            if not self._foreground_input_ready(hwnd, user32, editor=editor):
+            if not self._foreground_input_ready(hwnd, user32, editor=editor, prepare_foreground=False):
                 return False
             value = int.from_bytes(units[offset:offset + 2], "little")
-            if not user32.PostMessageW(renderers[0], 0x0102, value, 1):
-                return False
+            with focus_guard.self_input_scope():
+                if not user32.PostMessageW(renderers[0], 0x0102, value, 1):
+                    return False
         return True
 
     def wake_window(self, hwnd: int) -> bool:
@@ -6975,15 +7163,24 @@ class BossElectronAdapter:
         if layers is None:
             return False
         walker = self._resolve_walker(None)
-        def contains_prompt(root, *, walker):
-            # Modal rejection prompts never live inside the heavy recommend-list or headerWrap subtrees.
+
+        def contains_prompt(root, *, walker, skip_nested_docs: bool = False):
+            # Modal rejection prompts never live inside the heavy recommend-list or headerWrap subtrees;
+            # walking the live RawViewWalker directly avoids copying 14+ cards via BuildUpdatedCache.
+            def _skip(n: Any) -> bool:
+                if _element_automation_id(n) in ("recommend-list", "headerWrap"):
+                    return True
+                if skip_nested_docs and n is not root and _element_control_type(n) == CT_DOCUMENT:
+                    return True
+                return False
+
             labels = {
                 re.sub(r"[\s，,。]", "", _element_name(node))
                 for node in iter_raw_descendants(
                     root,
                     walker=walker,
-                    max_nodes=800,
-                    skip_subtree=lambda n: _element_automation_id(n) in ("recommend-list", "headerWrap"),
+                    max_nodes=320,
+                    skip_subtree=_skip,
                 )
                 if _element_control_type(node) in (CT_TEXT, CT_GROUP) and not _element_is_offscreen(node)
             }
@@ -6992,9 +7189,16 @@ class BossElectronAdapter:
                     return True
             return False
 
-        return any(self._read_uia(contains_prompt, doc.element, walker=walker)
-                   for doc in (layers.recommend_frame, layers.client_host, layers.resume_frame)
-                   if doc is not None and not doc.is_offscreen and _is_live_element(doc.element))
+        docs_to_scan = (
+            (layers.recommend_frame, False),
+            (layers.client_host, True),
+            (layers.resume_frame, False),
+        )
+        return any(
+            contains_prompt(doc.element, walker=walker, skip_nested_docs=skip_docs)
+            for doc, skip_docs in docs_to_scan
+            if doc is not None and not doc.is_offscreen and _is_live_element(doc.element)
+        )
 
     def dismiss_resume_overlay_fallback(self, overlay: ResumeOverlay | None = None) -> bool:
         """Close the same live resume via fresh UIA close, render-child close click, or Escape."""

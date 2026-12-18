@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v0.3.1-beta.4`（`beta`，纪元 2）。
+- **本机快测版**：`v0.3.1-beta.5`（`beta`，纪元 2）。
 - **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
@@ -22,7 +22,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.4）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.5）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -69,9 +69,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.4）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.4）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.4）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.5）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.5）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.5）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -82,7 +82,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.1-beta.4、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.3.1-beta.5、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -125,7 +125,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.4`，Windows 清单为 `0.3.1.4`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.5`，Windows 清单为 `0.3.1.5`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -138,7 +138,7 @@ boss-hosting-desktop/
 
 - 已发布 beta.22 的内置升级入口遇到引擎锁可能拆散旧目录。固定路径安装使用独立恢复工具和官方发行包。恢复工具使用 Windows 扩展路径读取旧包、保存快照并原子归档事务，支持含中文和空格的深目录。修复版脚本使用同卷原子重命名和旧组件摘要清单，成功后保留完整旧配对备份。操作说明见[便携版升级与恢复](BETA22-PORTABLE-RECOVERY.md)。
 - **Beta 更新开关**：设置页新增「检测 Beta 版本更新」（`check_beta_updates`），默认不勾选（`false`），持久化保存在 `settings.json`。
-- **一键自检自动检查与准备**：每次 `system.self_check` 自动调用云端 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.4`（云端不可达时自动兜底查询 GitHub Releases API）。
+- **一键自检自动检查与准备**：每次 `system.self_check` 自动调用云端 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.5`（云端不可达时自动兜底查询 GitHub Releases API）。
 - **关键防回退保护**：明确拦截历史预重置归档 `v0.1.0`（结合已知旧包 SHA-256、纪元截止时间 `2026-12-11T04:00:00Z` 与 `epoch >= 2` 校验），确保 `v0.0.1+` 绝不会误判旧 `v0.1.0` 为新版触发回退。
 - **安全下载与热更新**。便携 Beta.21 及后续版本从官方发布校验文件取得 ZIP 的 SHA-256。脚本在隔离暂存目录检查文件清单和摘要，再运行暂存宿主的只读配对预检。预检通过后才获取安装锁并成对替换宿主与引擎，保留 `runtime/` 和引擎目录外的配置。替换或启动调用失败时恢复上一对文件。恢复受阻时保留备份及恢复说明，释放锁后可用同一脚本重试。安装版启动已校验的 NSIS 升级包。
 - **Windows PowerShell 摘要兼容性**。应用脚本使用 .NET 流式计算 SHA-256，避免 Windows PowerShell 5.1 从 `pwsh` 继承模块路径时无法解析 `Get-FileHash`。暂存全量文件和安装卷上的宿主及引擎副本均须通过原有摘要比对。
@@ -201,6 +201,8 @@ boss-hosting-desktop/
 ---
 
 ## 三、当前待办与端云联调注意事项
+
+**0.3.1-beta.5 本机快测**。修复自动回复连续触发 `foreground_input_deferred`（支持识别桌面端自身侧边栏前景安全拉回 BOSS、隔离自注入输入 `GetLastInputInfo()` 误判、发送前自动聚焦聊天输入框、放宽导航点击对空闲 Chromium `Document`/`Group` 的误拒，以及未读失败 75 秒单会话冷却退避与切回推荐页后重置 `batch_boundary` 计时）；补充 `boss_history` 载荷白名单规范化、脱敏错误诊断日志（`status`/`detail`，定位线上 `super_admin` 无 `organization_id` 触发 403 `organization_assignment_required` 服务端缺口）及待补传缓存队列刷新；优化 `extract_resume_overlay()` 空态跳过 `recommend-list`/`headerWrap`、`has_resume_rejection_prompt()` 直走活树免全树 `BuildUpdatedCache`、关闭失败快速兜底与 `_open_resume_overlay()` 去重扫描，显著降低单人筛选耗时。完整 Windows 制品仍走双分支打包流程。
 
 **0.3.1-beta.4 本机快测**。修复 `<canvas id="resume">` 电子简历评估误拒（`resume_identity_unconfirmed`）与不关闭残留浮层、慢速滚动重定位超时（`resume_card_reacquire_unverified`）、Chromium 后台停泊渲染子窗点击失效、画布左侧目录与隐私页脚 OCR 解析截断、易变活跃标签重复入库，以及无原生 BOSS 账号控件时 `read_operation_session` 为空导致业绩采集直接中止、月报 `Edit` 月份取值与分离表头/表体（含越界可见行及尾空列）解析失效、职位页 `job_v2/list` 导航误读「未读」控件等问题；按当前已登录托管平台用户标识兜底会话标签。完整 Windows 制品仍走双分支打包流程。
 
@@ -279,6 +281,20 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.3.1-beta.5` — `2026-12-18`（自动回复前台焦点与冷却、历史业绩诊断补传及单人耗时优化）
+
+- **P0 修复自动回复 `foreground_input_deferred` 与 9 秒切页死循环**：
+  - `engine/focus_guard.py` 新增自身伴生宿主窗口识别（`register_companion_pid` / `is_own_companion_window` 识别 `boss-hosting-desktop.exe` 与 `--parent-pid` 宿主及 Windows 桌面外壳）、安全前台拉回 `ensure_foreground_for_input()`（仅在自身伴生窗/外壳位于前台且无 IME/拖拽/菜单时拉回 BOSS，第三方应用前台继续礼让）以及 `self_input_scope()` 自注入输入节拍窗口，避免自身点击/聚焦/侧栏交接刷新 `GetLastInputInfo()` 被误判为人类正在输入；
+  - `engine/adapters/boss_electron.py` 在 `click_screen_point` / `click_element_point` 中放宽导航点击对空闲 Chromium `Document`/`Group`/`Pane` 及光标的误拒；`write_focused_chat_editor()` 与 `_foreground_input_ready()` 在发送前自动尝试拉回停泊渲染子窗并聚焦聊天编辑器（`SetFocus()` + 安全中心点兜底，兼容焦点落于编辑区子文本节点），新增非破坏性焦点就绪检查 `prepare_chat_editor_focus()`；
+  - `engine/electron_auto_reply.py` 对 `foreground_input_deferred` 及打开/发送失败的未读会话增加 75 秒单会话冷却退避并输出 `all_unread_cooled_down`；`engine/electron_greeting_loop.py` 在 `_maybe_interleave_auto_reply()` 切回推荐页后刷新计时并对零进展失败执行 75 秒退避（新未读红点增加立即唤醒），消除 9 秒后 `batch_boundary` 反复切页死磕。
+- **P1 历史业绩上传诊断、载荷白名单与缓存补传**：
+  - `engine/platform_client.py` `ingest_boss_history()` 严格按 OpenAPI `BossOpenJobBatch`/`BossMonthlyBatch` 白名单规范化载荷并剥离空可选串，异常返回脱敏 `status_code` 与 `detail`（零凭据/零 PII）；实机取证确认桌面端载荷符合契约，但线上平台对未分配 `organization_id` 的 `super_admin` 账号返回 HTTP `403 organization_assignment_required`（待平台侧放行）；
+  - `engine/hosting_sidecar/server.py` 为 `boss_history_{kind}` 失败日志补齐 `status=` 与 `detail=`，写入 `.pending.json` 待补传标记并新增 `flush_boss_history_cache()` 接入重试队列刷新（遇 401/403/404/405 短路防刷）。
+- **单人筛选耗时优化**：
+  - `find_element_by_automation_id_prefix()` 支持 `skip_subtree`，`extract_resume_overlay()` 空态兜底不再全树遍历 `recommend-list`/`headerWrap`；
+  - `has_resume_rejection_prompt()` 改为活树轻量扫描并跳过 `client_host` 内嵌 `Document`，消除每次 `_pre_action_gate()` 3 次全树 `BuildUpdatedCache`；
+  - `_open_resume_overlay()` 复用近期干净门禁并去除重复空浮层扫描，`_close_resume_overlay()` 在 UIA `COM` 派发失败时缩短初等等待至 `0.35s` 快速进入兜底关闭。
 
 ### `v0.3.1-beta.4` — `2026-12-18`（全转人工与业绩采集真机闭环修复）
 

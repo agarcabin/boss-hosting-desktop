@@ -277,6 +277,8 @@ class ElectronAutoReplyController:
         self._pending_retry_conversations: dict[str, dict[str, Any]] = {}
         self._pending_retry_ttl_s: float = 600.0
         self._pending_retry_max_attempts: int = 3
+        self._failed_conversation_cooldowns: dict[str, dict[str, Any]] = {}
+        self._failed_conversation_cooldown_s: float = 75.0
         self._stats: dict[str, int] = {
             "scanned_rounds": 0,
             "unread_detected": 0,
@@ -857,6 +859,60 @@ class ElectronAutoReplyController:
         with self._state_lock:
             self._pending_retry_conversations.pop(cid, None)
 
+    def _prune_failed_conversation_cooldowns(self) -> None:
+        now_m = self._monotonic()
+        with self._state_lock:
+            expired = [
+                cid
+                for cid, meta in self._failed_conversation_cooldowns.items()
+                if now_m >= float(meta.get("until") or 0.0)
+            ]
+            for cid in expired:
+                self._failed_conversation_cooldowns.pop(cid, None)
+
+    def _record_failed_conversation_cooldown(
+        self,
+        conversation_id: str,
+        *,
+        reason: str,
+        cooldown_s: float | None = None,
+    ) -> None:
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return
+        duration = max(1.0, float(self._failed_conversation_cooldown_s if cooldown_s is None else cooldown_s))
+        now_m = self._monotonic()
+        with self._state_lock:
+            prev = self._failed_conversation_cooldowns.get(cid)
+            attempts = int((prev or {}).get("attempts") or 0) + 1
+            self._failed_conversation_cooldowns[cid] = {
+                "until": now_m + duration,
+                "reason": str(reason or "open_or_send_failed"),
+                "attempts": attempts,
+                "recorded_at": now_m,
+            }
+
+    def _is_conversation_in_cooldown(self, conversation_id: str) -> bool:
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return False
+        now_m = self._monotonic()
+        with self._state_lock:
+            meta = self._failed_conversation_cooldowns.get(cid)
+            if not meta:
+                return False
+            if now_m >= float(meta.get("until") or 0.0):
+                self._failed_conversation_cooldowns.pop(cid, None)
+                return False
+            return True
+
+    def _clear_failed_conversation_cooldown(self, conversation_id: str) -> None:
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return
+        with self._state_lock:
+            self._failed_conversation_cooldowns.pop(cid, None)
+
     def _execute_dialog_reply(
         self,
         dialog: dict[str, Any],
@@ -1433,6 +1489,7 @@ class ElectronAutoReplyController:
                 }
 
             self._prune_pending_retry_conversations()
+            self._prune_failed_conversation_cooldowns()
             platform_session = self._platform_reply_session()
             archive_scope = self._chat_archive_scope()
             name_owner = platform_session[0]
@@ -1479,14 +1536,32 @@ class ElectronAutoReplyController:
                 )
 
             # Retry a previously opened thread only while it remains selected.
-            targets: list[dict[str, Any]] = list(unread_items)
+            cooldown_skipped_count = 0
+            targets: list[dict[str, Any]] = []
+            for row in unread_items:
+                cid = str(row.get("conversation_id") or "").strip()
+                if cid and self._is_conversation_in_cooldown(cid):
+                    cooldown_skipped_count += 1
+                    continue
+                targets.append(row)
             target_ids = {str(t.get("conversation_id") or "") for t in targets if t.get("conversation_id")}
             if pending_retry_ids:
                 for conv_row in conversations:
                     cid = str(conv_row.get("conversation_id") or "").strip()
                     if cid and conv_row.get("is_selected") and cid in pending_retry_ids and cid not in target_ids:
+                        if self._is_conversation_in_cooldown(cid):
+                            cooldown_skipped_count += 1
+                            continue
                         targets.append(conv_row)
                         target_ids.add(cid)
+            all_unread_cooled_down = bool(
+                (unread_items or pending_retry_ids) and not targets and cooldown_skipped_count > 0
+            )
+            if all_unread_cooled_down and trigger != "standalone_poll":
+                self._log(
+                    "info",
+                    f"未读会话处于失败冷却退避中（{cooldown_skipped_count} 条），暂不重复切页重试",
+                )
 
             selected_item = next(
                 (
@@ -1678,6 +1753,7 @@ class ElectronAutoReplyController:
                             "candidate_alias": alias, "job_title": row_job, "active_alert": alert, "message": msg,
                         })
                         break
+                    self._record_failed_conversation_cooldown(row_conv_id, reason=open_reason)
                     self._log("warning", f"未能打开目标会话 {alias}（已拦截防错发）：{_chat_diagnostic_reason(open_reason)}")
                     outcomes.append(
                         {
@@ -1788,18 +1864,33 @@ class ElectronAutoReplyController:
                     replied_count += 1
                     self._clear_pending_retry_conversation(row_conv_id)
                     self._clear_pending_retry_conversation(dlg_conv_id)
+                    self._clear_failed_conversation_cooldown(row_conv_id)
+                    self._clear_failed_conversation_cooldown(dlg_conv_id)
                 elif res.get("action") in ("skipped", "manual", "unconfirmed") or res.get("pending_verification"):
                     self._clear_pending_retry_conversation(row_conv_id)
                     self._clear_pending_retry_conversation(dlg_conv_id)
+                    if res.get("action") == "skipped":
+                        self._clear_failed_conversation_cooldown(row_conv_id)
+                        self._clear_failed_conversation_cooldown(dlg_conv_id)
                 elif was_unread_or_retry and not res.get("sent_texts"):
                     # Unread badge was cleared when BOSS opened the thread, but reply did not send (e.g. cloud timeout):
                     # remember this thread so the next poll round re-checks it instead of losing follow-up!
+                    err_r = str(res.get("reason") or "reply_incomplete")
+                    if err_r in (
+                        "foreground_input_deferred",
+                        "chat_editor_write_failed",
+                        "chat_submit_unavailable",
+                        "conversation_switch_timeout",
+                        "conversation_row_not_clickable",
+                    ):
+                        self._record_failed_conversation_cooldown(row_conv_id, reason=err_r)
+                        self._record_failed_conversation_cooldown(dlg_conv_id, reason=err_r)
                     self._record_pending_retry_conversation(
                         row_conv_id,
                         candidate_name=cand_name,
                         job_title=dlg_job,
                         question_summary=str(res.get("question_summary") or ""),
-                        reason=str(res.get("reason") or "reply_incomplete"),
+                        reason=err_r,
                         name_source=dialog,
                         name_owner=name_owner,
                     )
@@ -1819,6 +1910,8 @@ class ElectronAutoReplyController:
                 "scanned_count": len(conversations),
                 "unread_count": len(unread_items),
                 "replied_count": replied_count,
+                "cooldown_skipped_count": cooldown_skipped_count,
+                "all_unread_cooled_down": all_unread_cooled_down,
                 "navigated_chat": navigated_chat,
                 "outcomes": outcomes,
             }

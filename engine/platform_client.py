@@ -3125,6 +3125,93 @@ class PlatformClient:
             raise ValueError("error_report_title_required")
         return self._request_json("POST", "/error-reports", body=payload, auth_required=True)
 
+    @staticmethod
+    def _sanitize_boss_history_error_detail(exc: PlatformClientError) -> str:
+        """Return a short, PII-free, credential-free diagnostic token for history upload errors."""
+        safe_token_re = re.compile(r"^[A-Za-z0-9_.:/-]{1,80}$")
+        detail = exc.detail
+        if isinstance(detail, str):
+            clean = detail.strip()
+            if clean and safe_token_re.fullmatch(clean):
+                return clean
+        elif isinstance(detail, dict):
+            nested_code = str(detail.get("code") or detail.get("error") or "").strip()
+            if nested_code and safe_token_re.fullmatch(nested_code):
+                return nested_code
+        elif isinstance(detail, list) and detail:
+            parts: list[str] = []
+            for item in detail[:3]:
+                if not isinstance(item, dict):
+                    continue
+                loc = ".".join(str(seg) for seg in (item.get("loc") or ()) if str(seg))[:36]
+                err_type = str(item.get("type") or "").strip()[:24]
+                seg = f"{loc}:{err_type}" if loc and err_type else (loc or err_type)
+                if seg and safe_token_re.fullmatch(seg):
+                    parts.append(seg)
+            if parts:
+                return ",".join(parts)[:80]
+        code = str(exc.code or "").strip()
+        if code and safe_token_re.fullmatch(code):
+            return code
+        if exc.status_code is not None:
+            return f"http_{exc.status_code}"
+        return "request_failed"
+
+    @staticmethod
+    def _normalize_boss_history_body(kind: str, body: dict[str, Any]) -> dict[str, Any]:
+        """Whitelist fields strictly matching OpenAPI BossOpenJobBatch / BossMonthlyBatch."""
+        label = str(body.get("boss_account_label") or "").strip()[:128]
+        out: dict[str, Any] = {"boss_account_label": label}
+        account_id = str(body.get("boss_account_id") or "").strip()[:180]
+        if account_id:
+            out["boss_account_id"] = account_id
+        if kind == "open-jobs":
+            allowed_item_keys = (
+                "boss_job_id",
+                "boss_job_title",
+                "company_name",
+                "city",
+                "salary",
+                "status",
+                "viewed_me_count",
+                "chatted_count",
+                "interested_count",
+            )
+            items_out: list[dict[str, Any]] = []
+            for raw in body.get("items") or ():
+                if not isinstance(raw, dict):
+                    continue
+                item = {k: raw[k] for k in allowed_item_keys if k in raw and raw[k] is not None}
+                if "boss_job_id" in item and not str(item["boss_job_id"]).strip():
+                    item.pop("boss_job_id", None)
+                items_out.append(item)
+            out["items"] = items_out
+        else:
+            job_id = str(body.get("boss_job_id") or "").strip()[:180]
+            job_title = str(body.get("boss_job_title") or "").strip()[:180]
+            if job_id:
+                out["boss_job_id"] = job_id
+            if job_title:
+                out["boss_job_title"] = job_title
+            allowed_item_keys = (
+                "stat_date",
+                "viewed_by_me",
+                "viewed_me",
+                "chatted_by_me",
+                "greeted_by_me",
+                "candidate_new_greetings",
+                "resumes_received",
+                "exchanged_phone",
+                "exchanged_wechat",
+            )
+            items_out = [
+                {k: raw[k] for k in allowed_item_keys if k in raw}
+                for raw in (body.get("items") or ())
+                if isinstance(raw, dict)
+            ]
+            out["items"] = items_out
+        return out
+
     def ingest_boss_history(self, kind: str, body: dict[str, Any], *, expected_person) -> dict[str, Any]:
         """Submit a verified BOSS history batch and recognize older platform deployments."""
         if kind not in ("open-jobs", "monthly"):
@@ -3134,16 +3221,23 @@ class PlatformClient:
             return {"ok": False, "code": "local_only"}
         if expected_person != self.operation_person_stamp():
             return {"ok": False, "code": "performance_owner_changed"}
+        payload = PlatformClient._normalize_boss_history_body(kind, body)
         try:
             result = self._request_json(
-                "POST", f"/performance/boss/{kind}/ingest", body=body,
+                "POST", f"/performance/boss/{kind}/ingest", body=payload,
                 telemetry_owner=owner, operation_person=expected_person, timeout_seconds=5,
             )
         except PlatformClientError as exc:
             code = "endpoint_unavailable" if exc.status_code in (404, 405) else "upload_failed"
-            return {"ok": False, "code": code, "status_code": exc.status_code}
+            detail = PlatformClient._sanitize_boss_history_error_detail(exc)
+            return {
+                "ok": False,
+                "code": code,
+                "status_code": exc.status_code,
+                "detail": detail,
+            }
         count = result.get("saved_count") if isinstance(result, dict) else None
-        if type(count) is not int or count != len(body["items"]):
+        if type(count) is not int or count != len(payload["items"]):
             return {"ok": False, "code": "receipt_unverified"}
         return {"ok": True, "saved_count": count}
 
