@@ -135,6 +135,60 @@ class ChatFixture:
 
 
 class PanelIdentityTests(unittest.TestCase):
+    def test_classless_profile_list_is_not_a_second_conversation_history(self):
+        fixture = ChatFixture(row_id="", pane_id="")
+        fixture.row.CurrentClassName = ""
+        fixture.row._children[1].CurrentName = "Demo甲"
+        box = lambda x, y, w, h: dict(x=x, y=y, width=w, height=h)
+        fixture.header = Node(be.CT_GROUP, bounds=box(460, 0, 630, 165), children=[
+            Node(be.CT_TEXT, name="Demo甲", bounds=box(470, 22, 110, 24)),
+            Node(be.CT_LIST, bounds=box(480, 100, 130, 25), children=[
+                Node(be.CT_LIST_ITEM, name="Synthetic profile", bounds=box(480, 100, 130, 25)),
+            ]),
+            Node(be.CT_TEXT, name="沟通职位：", bounds=box(700, 100, 80, 25)),
+            Node(be.CT_TEXT, name="合成岗位", bounds=box(790, 100, 120, 25)),
+        ])
+        fixture.bubbles[:] = [Node(be.CT_LIST, bounds=box(460, 200, 630, 420), children=[
+            Node(be.CT_LIST_ITEM, bounds=box(460, 250, 630, 80), children=[
+                Node(be.CT_TEXT, name="Synthetic question?", bounds=box(490, 270, 120, 30)),
+            ]),
+        ])]
+        result = fixture.read()
+        self.assertEqual(result["candidate_name"], "Demo甲")
+        self.assertEqual(result["chat_diagnostics"]["header_name_masked"], "D***")
+        self.assertFalse(result["selected_row_id"])
+        self.assertEqual(result["chat_diagnostics"]["same_header_identity_count"], 1)
+        self.assertEqual([(m["role"], m["text"]) for m in result["messages"]], [("candidate", "Synthetic question?")])
+
+    def test_reply_with_unique_unselected_header_requires_unchanged_turn(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed):
+                fixture = ChatFixture(row_id="", pane_id="")
+                fixture.row.CurrentClassName = ""
+                def generate(_):
+                    if changed:
+                        fixture.bubbles.append(_bubble("extra-001", 2, "item-friend", "New question", y=300))
+                    return {"action": "reply", "segments": ["Fixture answer"]}
+
+                result, *_ = self.force_reply(fixture, generate)
+                self.assertEqual(result["action"], "manual" if changed else "replied")
+                self.assertEqual(fixture.submits, [] if changed else ["Fixture answer"])
+
+    def test_row_only_id_can_be_absent_from_pane_but_cannot_conflict(self):
+        for switches in (False, True):
+            with self.subTest(switches=switches):
+                fixture = ChatFixture(row_id="conversationId=list-only", pane_id="")
+                fixture.row.CurrentClassName = ""
+                if switches:
+                    fixture.on_write = lambda: setattr(fixture.header, "CurrentAutomationId", "conversationId=new-pane")
+                with (patch.object(fixture.adapter, "_write_chat_editor_text", side_effect=fixture.write),
+                      patch.object(be, "_invoke_chat_submit", side_effect=fixture.submit)):
+                    result = fixture.send("Fixture answer", expected_row_identity={
+                        "expected_native_conv_id": be._chat_native_conversation_id("list-only"),
+                    })
+                self.assertEqual(result["ok"], not switches)
+                self.assertEqual(fixture.submits, [] if switches else ["Fixture answer"])
+
     def force_reply(self, fixture, generate):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)

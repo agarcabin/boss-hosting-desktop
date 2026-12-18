@@ -30,6 +30,7 @@ from __future__ import annotations
 
 from collections import deque
 import contextlib
+from contextvars import ContextVar
 import copy
 import ctypes
 from ctypes import wintypes
@@ -1008,6 +1009,26 @@ def is_same_candidate_overlay(prev_ov: ResumeOverlay | None, cur_ov: ResumeOverl
     return True
 
 
+def same_resume_dialog_for_close(expected: ResumeOverlay, current: ResumeOverlay) -> bool:
+    if (not expected.dialog_bounds or expected.native_identity_conflict or current.native_identity_conflict
+            or expected.dialog_automation_id != current.dialog_automation_id
+            or expected.native_account_id != current.native_account_id):
+        return False
+    if expected.native_geek_id or current.native_geek_id:
+        return bool(expected.native_geek_id and expected.native_geek_id == current.native_geek_id)
+    if expected.identity_signature() or current.identity_signature():
+        return is_same_candidate_overlay(expected, current)
+    # A canvas-only resume can have no name or profile yet. Close only the same
+    # live dialog instance, never an unrelated popup at the previous position.
+    if expected.dialog_automation_id.startswith(RESUME_DIALOG_AUTOMATION_ID_PREFIX):
+        try:
+            rid = tuple(expected.dialog_element.GetRuntimeId() or ())
+            return bool(rid and rid == tuple(current.dialog_element.GetRuntimeId() or ()))
+        except Exception:
+            pass
+    return False
+
+
 @dataclass
 class FrameHealthResult:
     ok: bool
@@ -1629,8 +1650,67 @@ def _is_live_element(element: Any) -> bool:
         return True
 
 
+# Cache membership only lasts for one parser call. Returned controls remain live
+# COM elements for dispatch, and the next observation gets a new provider snapshot.
+_UIA_READ_PROPERTIES = {
+    "CurrentBoundingRectangle": 30001, "CurrentControlType": 30003, "CurrentName": 30005,
+    "CurrentAutomationId": 30011, "CurrentClassName": 30012, "CurrentIsOffscreen": 30022,
+    "CurrentAriaRole": 30101,
+}
+
+
+class _RawViewRead:
+    def __init__(self, snapshot: Callable[[Any], Any]):
+        self.snapshot = snapshot
+        self.roots: dict[int, tuple[Any, Any]] = {}
+        self.children: dict[int, list[Any] | None] = {}
+
+    def bind(self, root: Any) -> Any:
+        if id(root) not in self.roots:
+            try:
+                cached = self.snapshot(root)
+            except Exception:
+                cached = None
+            if _is_live_element(cached):
+                self.children[id(cached)] = None
+            else:
+                cached = root
+            self.roots[id(root)] = (root, cached)
+        return self.roots[id(root)][1]
+
+    def cached_children(self, node: Any) -> list[Any]:
+        children = self.children[id(node)]
+        if children is None:
+            array = node.GetCachedChildren()
+            children = [array.GetElement(i) for i in range(array.Length)] if array else []
+            self.children[id(node)] = children
+            self.children.update((id(child), None) for child in children)
+        return children
+
+
+_uia_read_tree: ContextVar[_RawViewRead | None] = ContextVar("uia_read_tree", default=None)
+
+
+@contextlib.contextmanager
+def uia_observation(boss):
+    """Share document reads for the duration of one synchronous observation."""
+    snapshot = getattr(getattr(boss, "backend", None), "snapshot_raw_tree", None)
+    if not callable(snapshot):
+        yield None
+        return
+    read = _RawViewRead(snapshot)
+    token = _uia_read_tree.set(read)
+    try:
+        yield read
+    finally:
+        _uia_read_tree.reset(token)
+
+
 def _element_prop(element: Any, attr: str, default: Any = None) -> Any:
     try:
+        tree = _uia_read_tree.get()
+        if tree is not None and id(element) in tree.children and attr in _UIA_READ_PROPERTIES:
+            attr = "Cached" + attr[7:]
         val = getattr(element, attr)
         return default if val is None else val
     except Exception:
@@ -1707,6 +1787,10 @@ def _element_legacy_default_action(element: Any) -> str:
 
 
 def _element_value(element: Any) -> str:
+    tree = _uia_read_tree.get()
+    if tree is not None and id(element) in tree.children:
+        val = element.GetCachedPropertyValue(30045)
+        return val if isinstance(val, str) else ""
     try:
         pat = element.GetCurrentPattern(PAT_VALUE)
         if pat is not None:
@@ -1744,6 +1828,13 @@ def iter_raw_children(element: Any, walker: Any = None, *, prefer_tail: bool = F
     """
     if not _is_live_element(element):
         return []
+    tree = _uia_read_tree.get()
+    if tree is not None:
+        if (id(element) not in tree.children and hasattr(element, "BuildUpdatedCache")
+                and _element_control_type(element) == CT_DOCUMENT):
+            element = tree.bind(element)
+        if id(element) in tree.children:
+            return tree.cached_children(element)
     if walker is not None:
         out: list[Any] = []
         last = getattr(walker, "GetLastChildElement", None) if prefer_tail else None
@@ -1828,6 +1919,7 @@ def find_element_by_automation_id_prefix(
     walker: Any = None,
     control_types: tuple[int, ...] | None = None,
     max_nodes: int = 4000,
+    visible_only: bool = False,
 ) -> Any | None:
     """Locate a node whose RawView ``CurrentAutomationId`` starts with ``prefix``."""
     if not _is_live_element(root) or not prefix:
@@ -1837,6 +1929,8 @@ def find_element_by_automation_id_prefix(
     while q and visited < max_nodes:
         node = q.popleft()
         visited += 1
+        if visible_only and _element_is_offscreen(node):
+            continue
         if _element_automation_id(node).startswith(prefix):
             if control_types is None or _element_control_type(node) in control_types:
                 return node
@@ -1868,6 +1962,7 @@ def extract_resume_overlay(
         RESUME_DIALOG_AUTOMATION_ID_PREFIX,
         walker=walker,
         control_types=(CT_GROUP,),
+        visible_only=True,
     )
     if not _is_live_element(dialog):
         return None
@@ -1889,6 +1984,7 @@ def extract_resume_overlay(
     greeting_btn = None
     greeting_name = ""
     navigation: dict[str, list[Any]] = {"close": [], "next": [], "prev": []}
+    shell_close_buttons = []
     coworker_tab = None
     coworker_tab_name = ""
     coworker_tab_bounds: dict[str, int] = {}
@@ -1948,6 +2044,12 @@ def extract_resume_overlay(
                 navigation["next"].append(desc)
             elif name in _OVERLAY_PREV_NAMES:
                 navigation["prev"].append(desc)
+        if not off and set(_element_class_name(desc).split()) & {"lib-standard-resume", "boss-layer__lock-scroll"}:
+            shell_close_buttons.extend(
+                child for child in iter_raw_children(desc, walker)
+                if "close-btn" in _element_class_name(child).split() and not _element_is_offscreen(child)
+                and _element_name(child).strip() in ("", *_OVERLAY_CLOSE_NAMES)
+            )
 
         # Track right-sidebar List containers for structured coworker record extraction
         if ct == CT_LIST and not off and _is_within_dialog(b):
@@ -2011,6 +2113,30 @@ def extract_resume_overlay(
                     ) and name not in body_anchors and len(body_anchors) < 8:
                         body_anchors.append(name)
 
+    if not navigation["close"] and _is_live_element(found_resume_doc):
+        navigation["close"] = shell_close_buttons
+    if not navigation["close"] and _is_live_element(found_resume_doc):
+        # The MSAA proxy exposes the outer close icon as an unnamed sibling
+        # of the resume content with one offscreen Image. The CTA and sidebar
+        # actions are nested inside the content and must never be candidates.
+        for node in iter_raw_children(dialog, walker):
+            if _element_control_type(node) != CT_GROUP or _element_is_offscreen(node):
+                continue
+            label = _element_name(node).strip()
+            box = _element_bounds(node)
+            if (not 0 < box["width"] <= dw * 0.06 or not 0 < box["height"] <= dh * 0.08
+                    or abs(box["width"] - box["height"]) > box["height"] * 0.25
+                    or not dx + dw * 0.90 <= box["x"] <= dx + dw - box["width"]
+                    or not dy <= box["y"] <= dy + dh * 0.08):
+                continue
+            if label in _OVERLAY_CLOSE_NAMES:
+                navigation["close"].append(node)
+                continue
+            children = iter_raw_children(node, walker)
+            if (not label and len(children) == 1 and _element_control_type(children[0]) == CT_IMAGE
+                    and not _element_name(children[0]).strip() and _element_is_offscreen(children[0])
+                    and _element_legacy_default_action(node).casefold() in {"点击", "click"}):
+                navigation["close"].append(node)
     close_btn, next_btn, prev_btn = (
         nodes[0] if len(nodes) == 1 else None for nodes in navigation.values()
     )
@@ -3389,16 +3515,19 @@ def extract_boss_account_name(
     return ""
 
 
-def _visible_account_controls(docs: list[Any], walker: Any):
+def _visible_account_controls(docs: list[Any], walker: Any, finder=None):
     for doc in docs:
         if doc.is_offscreen:
             continue
         # A renderer can nest a business document beneath the shell or client host.
         # Each trusted document is supplied separately by the caller.
-        for node in iter_raw_descendants(
-            doc.element, walker=walker, max_nodes=350,
-            skip_subtree=lambda child: _element_control_type(child) == CT_DOCUMENT,
-        ):
+        nodes = finder(doc.element, walker) if finder and hasattr(doc.element, "FindAllBuildCache") else None
+        if nodes is None:
+            nodes = iter_raw_descendants(
+                doc.element, walker=walker, max_nodes=350,
+                skip_subtree=lambda child: _element_control_type(child) == CT_DOCUMENT,
+            )
+        for node in nodes:
             # Only account controls need a separate live visibility read.
             if "ui-dropmenu-label" not in _element_class_name(node).split() or _element_is_offscreen(node):
                 continue
@@ -3413,9 +3542,9 @@ def _explicit_account_id(node: Any) -> str:
     return match[1] if match else ""
 
 
-def _extract_boss_account_id(docs: list[Any], walker: Any) -> str:
+def _extract_boss_account_id(docs: list[Any], walker: Any, finder=None) -> str:
     """Only accept an explicitly labelled native ID on the signed-in account control."""
-    ids = {value for _, node in _visible_account_controls(docs, walker) if (value := _explicit_account_id(node))}
+    ids = {value for _, node in _visible_account_controls(docs, walker, finder) if (value := _explicit_account_id(node))}
     return next(iter(ids)) if len(ids) == 1 else ""
 
 
@@ -4413,6 +4542,37 @@ class Win32BossBackend:
         if os.name != "nt":
             return None
         return self._get_uia().RawViewWalker
+
+    def snapshot_raw_tree(self, root: Any) -> Any:
+        uia = self._get_uia()
+        request = uia.CreateCacheRequest()
+        request.TreeScope = 7  # Element | Children | Descendants
+        request.TreeFilter = uia.RawViewCondition
+        for prop in (*_UIA_READ_PROPERTIES.values(), 30045, 30079):
+            request.AddProperty(prop)
+        return root.BuildUpdatedCache(request)
+
+    def find_account_controls(self, root: Any, walker: Any) -> list[Any] | None:
+        """Filter in the provider and check ownership at the first Document ancestor."""
+        try:
+            uia = self._get_uia()
+            request = uia.CreateCacheRequest()
+            request.TreeFilter = uia.RawViewCondition
+            condition = uia.CreatePropertyConditionEx(30012, "ui-dropmenu-label", 2)  # MatchSubstring
+            matches = root.FindAllBuildCache(SCOPE_DESCENDANTS, condition, request)
+            owned = []
+            for index in range(matches.Length):
+                node = matches.GetElement(index)
+                if _element_control_type(node) == CT_DOCUMENT:
+                    continue
+                parent = walker.GetParentElement(node)
+                while _is_live_element(parent) and _element_control_type(parent) != CT_DOCUMENT:
+                    parent = walker.GetParentElement(parent)
+                if _is_live_element(parent) and uia.CompareElements(parent, root):
+                    owned.append(node)
+            return owned
+        except Exception:
+            return None
 
     def list_display_monitors(self) -> list[dict[str, Any]]:
         return list_display_monitors()
@@ -5598,7 +5758,8 @@ class BossElectronAdapter:
             try:
                 controls = set()
                 walker = self._resolve_walker()
-                for doc, node in _visible_account_controls(trusted, walker):
+                finder = getattr(self.backend, "find_account_controls", None)
+                for doc, node in _visible_account_controls(trusted, walker, finder):
                     runtime_id = tuple(node.GetRuntimeId() or ())
                     if not doc.runtime_id or not runtime_id:
                         return self._set_operation_surface(None)
@@ -5638,7 +5799,8 @@ class BossElectronAdapter:
             return ""
         layers = self.classify_document_layers(docs)
         account_docs = [doc for doc in (layers.client_host, layers.shell) if doc is not None]
-        return _extract_boss_account_id(account_docs, self._resolve_walker()) if account_docs else ""
+        finder = getattr(self.backend, "find_account_controls", None)
+        return _extract_boss_account_id(account_docs, self._resolve_walker(), finder) if account_docs else ""
 
     def read_bound_native_account_id(self) -> str:
         """Resolve the signed-in account control in the already bound BOSS workbench."""
@@ -5646,7 +5808,16 @@ class BossElectronAdapter:
         if layers is None:
             return ""
         docs = [doc for doc in (layers.client_host, layers.shell) if doc is not None]
-        return _extract_boss_account_id(docs, self._resolve_walker()) if docs else ""
+        finder = getattr(getattr(self, "backend", None), "find_account_controls", None)
+        return _extract_boss_account_id(docs, self._resolve_walker(), finder) if docs else ""
+
+    def _read_uia(self, reader, root, *args, walker=None, **kwargs):
+        """Batch provider property and child reads without caching across UI actions."""
+        walker = self._resolve_walker(walker)
+        with uia_observation(self) as read:
+            if read is not None and hasattr(root, "BuildUpdatedCache"):
+                root = read.bind(root)
+            return reader(root, *args, walker=walker, **kwargs)
 
     def extract_resume_overlay(
         self,
@@ -5673,10 +5844,10 @@ class BossElectronAdapter:
         )
         names = tuple(sel.get("names") or GREETING_BUTTON_NAMES)
         account = self.read_bound_native_account_id()
-        overlay = extract_resume_overlay(
+        overlay = self._read_uia(extract_resume_overlay,
             rec_root,
             res_root,
-            walker=self._resolve_walker(walker),
+            walker=walker,
             resume_doc_url=res_url,
             greeting_names=names,
         )
@@ -5820,7 +5991,7 @@ class BossElectronAdapter:
         sel = (getattr(self, "selectors", None) or ELECTRON_SELECTORS).get("controls", {}).get("recommendation_card", {})
         names = tuple(sel.get("required_button_names") or GREETING_BUTTON_NAMES)
         account = self.read_bound_native_account_id()
-        cards = extract_recommend_cards(root, walker=self._resolve_walker(walker), greeting_names=names)
+        cards = self._read_uia(extract_recommend_cards, root, walker=walker, greeting_names=names)
         if cards and self.read_bound_native_account_id() != account:
             return []
         for card in cards:
@@ -5849,7 +6020,7 @@ class BossElectronAdapter:
                 "current_job_title": "",
                 "filter_button": None,
             }
-        return extract_recommend_header(root, walker=self._resolve_walker(walker))
+        return self._read_uia(extract_recommend_header, root, walker=walker)
 
     def extract_left_nav(
         self,
@@ -5872,7 +6043,7 @@ class BossElectronAdapter:
                 "nav_jobs": None,
                 "nav_data": None,
             }
-        return extract_left_nav(root, walker=self._resolve_walker(walker))
+        return self._read_uia(extract_left_nav, root, walker=walker)
 
     def read_current_recommend_job_title(self) -> str:
         """Read-only snapshot of the currently selected job title in BOSS Recommend top dropdown."""
@@ -6314,18 +6485,20 @@ class BossElectronAdapter:
         if layers is None:
             return False
         walker = self._resolve_walker(None)
-        for doc in (layers.recommend_frame, layers.client_host, layers.resume_frame):
-            if doc is None or doc.is_offscreen or not _is_live_element(doc.element):
-                continue
+        def contains_prompt(root, *, walker):
             labels = {
                 re.sub(r"[\s，,。]", "", _element_name(node))
-                for node in iter_raw_descendants(doc.element, walker=walker, max_nodes=2200)
+                for node in iter_raw_descendants(root, walker=walker, max_nodes=2200)
                 if _element_control_type(node) in (CT_TEXT, CT_GROUP) and not _element_is_offscreen(node)
             }
             for subtitle in ("推荐更合适牛人", "推荐更合适的牛人"):
                 if f"选择原因{subtitle}" in labels or {"选择原因", subtitle} <= labels:
                     return True
-        return False
+            return False
+
+        return any(self._read_uia(contains_prompt, doc.element, walker=walker)
+                   for doc in (layers.recommend_frame, layers.client_host, layers.resume_frame)
+                   if doc is not None and not doc.is_offscreen and _is_live_element(doc.element))
 
     def dismiss_resume_overlay_fallback(self, overlay: ResumeOverlay | None = None) -> bool:
         """Try Escape for the same live resume and renderer, with no pointer fallback."""
@@ -6337,12 +6510,15 @@ class BossElectronAdapter:
         win = self.bound_window
         if (win is None or win.hwnd != previous.hwnd or win.rect != previous.rect
                 or state.get("active_module") != "recommend" or _detect_state_chat_abort_reason(state)
-                or self.detect_boss_app_error_window() or self.has_resume_rejection_prompt()
-                or current is None or current.dialog_automation_id != overlay.dialog_automation_id
-                or current.dialog_bounds != overlay.dialog_bounds
-                or current.native_identity_conflict or overlay.native_identity_conflict
-                or current.native_account_id != overlay.native_account_id
-                or not overlay.identity_signature() or current.identity_signature() != overlay.identity_signature()):
+                or self.detect_boss_app_error_window() or self.has_resume_rejection_prompt()):
+            return False
+        if current is None:
+            # The close button may finish while the fallback is checking the
+            # surface. Leave the newly exposed page alone; the caller observes it again.
+            frame = self.bound_layers.recommend_frame
+            return bool(frame and not frame.is_offscreen and _is_live_element(frame.element)
+                        and (not overlay.native_account_id or self.read_bound_native_account_id() == overlay.native_account_id))
+        if not same_resume_dialog_for_close(overlay, current):
             return False
         esc_fn = getattr(self.backend, "send_escape_key_message", None)
         if callable(esc_fn):
@@ -7538,11 +7714,9 @@ class BossElectronAdapter:
             if not doc.is_offscreen and BOSS_CHAT_URL_RE.match(doc.url or ""):
                 return doc
         layers = getattr(self, "bound_layers", None)
-        if layers is not None and layers.client_host is not None and BOSS_CHAT_URL_RE.match(layers.client_host.url or ""):
+        if (layers is not None and layers.client_host is not None and not layers.client_host.is_offscreen
+                and BOSS_CHAT_URL_RE.match(layers.client_host.url or "")):
             return layers.client_host
-        for doc in docs:
-            if BOSS_CHAT_URL_RE.match(doc.url or ""):
-                return doc
         return None
 
     def read_unread_chat_badge(self, *, refresh_state: bool = True) -> int:
@@ -7559,8 +7733,11 @@ class BossElectronAdapter:
         if host_doc is None or not _is_live_element(host_doc.element):
             return 0
 
-        walker = self._resolve_walker()
-        left_nav = self.extract_left_nav(host_doc, walker=walker)
+        return self._read_uia(self._chat_badge_in_document, host_doc.element)
+
+    @staticmethod
+    def _chat_badge_in_document(root, *, walker):
+        left_nav = extract_left_nav(root, walker=walker)
         nav_chat = left_nav.get("nav_chat")
         chat_bounds = _element_bounds(nav_chat) if _is_live_element(nav_chat) else {"x": 0, "y": 0, "width": 0, "height": 0}
 
@@ -7586,7 +7763,7 @@ class BossElectronAdapter:
                     return v
 
         best_count = 0
-        for desc in iter_raw_descendants(host_doc.element, walker=walker, max_nodes=260):
+        for desc in iter_raw_descendants(root, walker=walker, max_nodes=260):
             if _element_is_offscreen(desc):
                 continue
             ct = _element_control_type(desc)
@@ -7669,7 +7846,7 @@ class BossElectronAdapter:
                 }
 
         deadline = started + max(0.5, float(timeout_s))
-        while True:
+        while navigated or chat_doc is None or not _is_live_element(chat_doc.element):
             state_info = self.detect_state(ax_timeout_s=0.4)
             if state_info.get("state") != "workbench_ready":
                 return {
@@ -7714,7 +7891,7 @@ class BossElectronAdapter:
         if not _is_live_element(root):
             return []
         resolved_walker = self._resolve_walker(walker)
-        items = extract_chat_conversations(
+        items = self._read_uia(extract_chat_conversations,
             root, walker=resolved_walker, max_items=max_items, known_job_titles=known_job_titles,
         )
         if recover_unread_tab and not any(it.get("is_unread") for it in items):
@@ -7732,7 +7909,7 @@ class BossElectronAdapter:
                     self.detect_state(ax_timeout_s=0.3)
                     refreshed_doc = self._find_chat_document()
                     if refreshed_doc is not None and _is_live_element(refreshed_doc.element):
-                        switched_items = extract_chat_conversations(
+                        switched_items = self._read_uia(extract_chat_conversations,
                             refreshed_doc.element, walker=resolved_walker, max_items=max_items,
                             known_job_titles=known_job_titles,
                         )
@@ -8041,8 +8218,8 @@ class BossElectronAdapter:
                 "message": "当前 BOSS 未处于「消息」聊天界面，请先在 BOSS 打开一个聊天对话框",
             }
         account = self.read_bound_native_account_id()
-        dialog = extract_current_chat_dialog(
-            root, walker=self._resolve_walker(walker), known_job_titles=known_job_titles,
+        dialog = self._read_uia(
+            extract_current_chat_dialog, root, walker=walker, known_job_titles=known_job_titles,
         )
         current_account = self.read_bound_native_account_id()
         if account != current_account or (
@@ -8062,6 +8239,7 @@ class BossElectronAdapter:
         expected_conversation_id: str = "",
         expected_selected_row_id: str = "",
         expected_messages: tuple[tuple[str, str, str], ...] | None = None,
+        expected_row_identity: dict[str, str] | None = None,
         expected_native_conv_id: str = "",
         expected_native_candidate_id: str = "",
         expected_native_geek_id: str = "",
@@ -8100,6 +8278,10 @@ class BossElectronAdapter:
         def verify_dialog(
             dialog: dict[str, Any], *, receipt: bool = False, allow_row_refresh: bool = False,
         ) -> tuple[bool, str]:
+            observed = _chat_native_expectations(dialog)
+            if any(expected and observed.get(key) and observed[key] != expected
+                   for key, expected in (expected_row_identity or {}).items()):
+                return False, "conversation_id_mismatch"
             matched, reason = _chat_dialog_matches_expected(
                 dialog, expected_name=locked_name, expected_job=locked_job,
                 expected_conv_id=locked_conv_id, require_native_ids=True, **native_identity,
@@ -8109,10 +8291,15 @@ class BossElectronAdapter:
             if (locked_conv_id.startswith("boss-conv-") or locked_row_id.startswith("boss-conv-")
                     or (not locked_row_id and native_identity["expected_native_conv_id"])):
                 return True, "ok"
-            if (locked_row_id or locked_messages is not None) and (
-                not locked_row_id or dialog.get("selected_row_id") != locked_row_id
-            ) and not allow_row_refresh:
+            if locked_row_id and dialog.get("selected_row_id") != locked_row_id and not allow_row_refresh:
                 return False, "conversation_id_mismatch"
+            if not locked_row_id and locked_messages is not None:
+                diagnostics = dialog.get("chat_diagnostics") or {}
+                matches = diagnostics.get("same_header_identity_count")
+                if ((not (locked_name and locked_job) and locked_conv_id != dialog.get("conversation_id"))
+                        or matches not in (0, 1) or (matches == 0 and not locked_messages)
+                        or diagnostics.get("selected_row_count", 0) > 1):
+                    return False, "conversation_id_mismatch"
             if locked_messages is not None:
                 observed_messages = _chat_message_identity(dialog)
                 if receipt:
@@ -8158,6 +8345,8 @@ class BossElectronAdapter:
                 return cancelled
             st = self.detect_state(ax_timeout_s=0.25)
             st_abort = _detect_state_chat_abort_reason(st)
+            if not st_abort and st.get("active_module") not in (None, "", "unknown", "chat"):
+                return {"ok": False, "reason": "conversation_changed_before_send", "sent_texts": list(sent_texts)}
             if st_abort is not None:
                 alert = None
                 if safety_check_fn is not None:
@@ -8307,10 +8496,10 @@ class BossElectronAdapter:
                     return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": sent_texts}
                 sleep_fn(min(0.1, remaining))
 
-            gate_before_submit = _check_abort_gates()
-            if gate_before_submit is not None:
-                return gate_before_submit
             if locked_row_id or any(native_identity.values()):
+                gate_before_submit = _check_abort_gates()
+                if gate_before_submit is not None:
+                    return gate_before_submit
                 refreshed = self.read_current_chat_dialog()
                 matched, reason = verify_dialog(refreshed)
                 if not refreshed.get("ok") or not matched or refreshed.get("closed"):
@@ -8803,8 +8992,12 @@ def _has_valid_chat_identity(dialog: dict[str, Any] | None) -> tuple[bool, str]:
         return False, "dialog_unavailable"
     if dialog.get("native_identity_conflict"):
         return False, "conversation_id_mismatch"
+    if (not dialog.get("selected_row_id") and not dialog.get("pane_native_conversation_id")
+            and (dialog.get("chat_diagnostics") or {}).get("same_header_identity_count", 0) > 1):
+        return False, "conversation_identity_ambiguous"
     cname = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
-    if not cname or cname in _PLACEHOLDER_CHAT_CANDIDATE_NAMES:
+    if (not cname or cname in _PLACEHOLDER_CHAT_CANDIDATE_NAMES
+            or (re.fullmatch(r"[*＊•·\s]+", cname) and not _chat_native_expectations(dialog)["expected_native_conv_id"])):
         return False, "missing_candidate_identity"
     jtitle = " ".join(str(dialog.get("job_title") or "").split()).strip()
     if not jtitle or jtitle in _PLACEHOLDER_CHAT_JOB_TITLES or jtitle.endswith(("...", "…")):
@@ -9243,8 +9436,13 @@ def _is_element_selected(node: Any, walker: Any = None) -> bool:
     if any(k in cls.split() for k in ("selected", "current", "active", "is-active")):
         return True
     try:
-        sp = node.GetCurrentPattern(10010)  # SelectionItemPattern
-        if sp is not None and bool(getattr(sp, "CurrentIsSelected", False)):
+        tree = _uia_read_tree.get()
+        if tree is not None and id(node) in tree.children:
+            selected = node.GetCachedPropertyValue(30079)  # SelectionItem.IsSelected
+        else:
+            sp = node.GetCurrentPattern(10010)
+            selected = getattr(sp, "CurrentIsSelected", False)
+        if selected in (True, -1):
             return True
     except Exception:
         pass
@@ -9965,12 +10163,12 @@ def _chat_scoped_descendants(
         in_title = in_title or bool(classes & _CHAT_TITLE_CLASSES)
         # A sidebar or selection popup owns its rows, even when their preview
         # exposes a native message ID or uses the same CSS as a chat bubble.
-        if classes & _CHAT_CONTACT_COLLECTION_CLASSES:
+        if not visible or classes & _CHAT_CONTACT_COLLECTION_CLASSES:
             continue
         if branch and ct in (CT_LIST, CT_LIST_ITEM) and doc["width"] > 0:
             box = _element_bounds(node)
             if box["width"] > 0 and box["x"] + box["width"] / 2 < doc["x"] + doc["width"] * 0.30:
-                branch = None
+                continue
         in_scope = in_scope and visible and not _unrelated_chat_identity_subtree(node, ct, classes)
         children = iter_raw_children(
             node, walker, prefer_tail=bool(branch and transcript and (
@@ -10117,6 +10315,7 @@ def _read_chat_panel_header(
     name = job = ""
     name_path = ()
     job_path = ()
+    positioned_job_path = ()
     job_runs = []
     owned = {}
     source = "none"
@@ -10132,6 +10331,7 @@ def _read_chat_panel_header(
             job = position.group(1).strip()
             if job:
                 source = "header_position_card"
+                positioned_job_path = path
 
     top_texts = [
         (path, box, label) for path, box, label in text_nodes
@@ -10158,12 +10358,12 @@ def _read_chat_panel_header(
             if label.rstrip("：:") != "沟通职位":
                 continue
             candidates = [
-                (other["x"], text) for _, other, text in top_texts
+                (other["x"], text, path) for path, other, text in top_texts
                 if other["x"] >= box["x"] + box["width"] - 2
                 and abs(other["y"] - box["y"]) <= max(4, box["height"] // 2)
             ]
             if candidates:
-                job = min(candidates, key=lambda item: item[0])[1]
+                _, job, positioned_job_path = min(candidates, key=lambda item: item[0])
                 source = "header_label"
                 break
 
@@ -10171,6 +10371,16 @@ def _read_chat_panel_header(
     # header (menus, separate panels) cannot vouch for the open conversation.
     title_bottom = bounds["y"] + bounds["height"] * 0.18
     title_boxes = [box for path, box, _, _, _ in visible if path is name_path or path is job_path]
+    # On classless Chromium pages the profile contains a separate work-history
+    # List beside the job label. Its enclosing header ends below both fields.
+    # Do not let that List compete with the conversation transcript.
+    for name_node, job_node in zip(name_path, positioned_job_path or job_path):
+        if name_node is not job_node:
+            break
+        box = _element_bounds(name_node)
+        if (box["x"] >= bounds["x"] + bounds["width"] * 0.30 and box["height"] > 0
+                and box["y"] + box["height"] <= bounds["y"] + bounds["height"] * 0.35):
+            title_boxes.append(box)
     scope = name_path
     for path, box, ct, classes, _ in visible:
         if len(path) >= len(name_path) or name_path[len(path) - 1] is not path[-1]:
@@ -10262,18 +10472,17 @@ def extract_current_chat_dialog(
     doc_h = max(1, doc_b["height"])
     has_doc_bounds = doc_b["width"] > 0 and doc_b["height"] > 0
 
-    conversations = extract_chat_conversations(
-        chat_doc_element, walker=walker, max_items=40, known_job_titles=known_job_titles,
-    )
-    selected_rows = [c for c in conversations if c.get("is_selected")]
-    selected_conv = selected_rows[0] if len(selected_rows) == 1 else None
-
     editor_el: Any = None
     send_btn: Any = None
     header = _read_chat_panel_header(chat_doc_element, doc_b, walker=walker)
     if header is None:
         return {"ok": False, "reason": "conversation_identity_unverified"}
     header_name, header_job, title_source, pane_conversation_ids, header_candidate_ids, header_bottom = header
+    conversations = extract_chat_conversations(
+        chat_doc_element, walker=walker, max_items=40, known_job_titles=known_job_titles,
+    )
+    selected_rows = [c for c in conversations if c.get("is_selected")]
+    selected_conv = selected_rows[0] if len(selected_rows) == 1 else None
     gender = ""
     closed = False
     account_ids: set[str] = set()
@@ -10371,7 +10580,7 @@ def extract_current_chat_dialog(
             for row in conversations
         ),
         "header_name_masked": (
-            header_name[0] + "***" if len(header_name) > 1 and "\u4e00" <= header_name[0] <= "\u9fff" else "***"
+            header_name[0] + "***" if len(header_name) > 1 and header_name[0].isalpha() else "***"
         ) if header_name else "",
     }
     if selected_conv is not None:
@@ -10407,6 +10616,8 @@ def extract_current_chat_dialog(
     raw_msg_containers, list_timestamps, history_box = _chat_message_rows(
         transcript, doc_b, header_bottom, _element_bounds(editor_el),
     )
+    diagnostics["transcript_list_count"] = len(transcript.lists)
+    diagnostics["message_row_count"] = len(raw_msg_containers)
     if (has_doc_bounds and history_box.get("width", 0) >= doc_w * 0.30
             and history_box["x"] >= doc_x + doc_w * 0.30
             and history_box["x"] + history_box["width"] <= pane_right):

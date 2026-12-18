@@ -1443,11 +1443,10 @@ class ElectronGreetingLoop:
             raise _LoopHalt(reason or f"ledger_{db_state}", state="paused")
 
         # Real-time read-only anomaly check (human verification, login expired, rate limit, window lost, etc.)
-        inspection = self.anomaly_monitor.inspect_once(
-            check_screenshot=check_screenshot,
-            check_selectors=False,
-            run_id=self._run_id,
-        )
+        with be.uia_observation(self.boss):
+            inspection = self.anomaly_monitor.inspect_once(
+                check_screenshot=check_screenshot, check_selectors=False, run_id=self._run_id,
+            )
         if inspection.anomaly_detected and inspection.alert is not None:
             self._pause_duration(inspection.alert.code.value)
             alert_dict = inspection.alert.to_dict()
@@ -1688,7 +1687,6 @@ class ElectronGreetingLoop:
         confirmation_granted = False
         while True:
             self._pre_action_gate()
-            self.boss.detect_state(ax_timeout_s=0.3)
             overlay = self.boss.extract_resume_overlay()
             if overlay is not None and (
                 overlay.resume_canvas_element is not None
@@ -1779,7 +1777,6 @@ class ElectronGreetingLoop:
             scrolled = False
             while True:
                 self._pre_action_gate()
-                self.boss.detect_state(ax_timeout_s=0.3)
                 late_overlay = self.boss.extract_resume_overlay()
                 if late_overlay is not None:
                     recovered = self._recover_existing_resume(card, late_overlay)
@@ -1888,30 +1885,21 @@ class ElectronGreetingLoop:
         if target_ov is None:
             return True
 
-        def same_dialog(expected: be.ResumeOverlay, current: be.ResumeOverlay) -> bool:
-            signature = expected.identity_signature()
-            return bool(signature and expected.dialog_bounds
-                        and not expected.native_identity_conflict and not current.native_identity_conflict
-                        and expected.dialog_automation_id == current.dialog_automation_id
-                        and expected.dialog_bounds == current.dialog_bounds
-                        and expected.native_account_id == current.native_account_id
-                        and signature == current.identity_signature())
+        deadline = self._monotonic() + max(0.1, float(self.config.close_overlay_timeout_s))
 
-        def wait_for_close() -> tuple[bool, be.ResumeOverlay | None]:
-            deadline = self._monotonic() + max(0.1, float(self.config.close_overlay_timeout_s))
+        def wait_for_close(until: float) -> tuple[bool, be.ResumeOverlay | None]:
             while True:
-                self._pre_action_gate()
                 current = self.boss.extract_resume_overlay()
                 if current is None:
                     return True, None
-                if not same_dialog(target_ov, current):
+                if not be.same_resume_dialog_for_close(target_ov, current):
                     return False, None
-                remaining = deadline - self._monotonic()
+                remaining = until - self._monotonic()
                 if remaining <= 0:
                     return False, current
                 self._sleep(min(self.config.poll_interval_s, remaining))
 
-        if not same_dialog(overlay or target_ov, target_ov):
+        if not be.same_resume_dialog_for_close(overlay or target_ov, target_ov):
             return False
         dispatched = False
         dispatch_once = getattr(self.boss, "dispatch_action_once", None)
@@ -1921,21 +1909,17 @@ class ElectronGreetingLoop:
             except be.BossElectronError as exc:
                 dispatched = str(exc).startswith("uia3_action_dispatch_failed")
         if dispatched:
-            closed, unchanged = wait_for_close()
+            closed, unchanged = wait_for_close(min(deadline, self._monotonic() + 0.5))
             if closed or unchanged is None:
                 return closed
         else:
-            unchanged = self.boss.extract_resume_overlay()
-            if unchanged is None:
-                return True
-            if not same_dialog(target_ov, unchanged):
-                return False
+            unchanged = target_ov
 
         self._pre_action_gate()
         fallback = getattr(self.boss, "dismiss_resume_overlay_fallback", None)
         if not callable(fallback) or not fallback(unchanged):
             return False
-        closed, _ = wait_for_close()
+        closed, _ = wait_for_close(deadline)
         return closed
 
     def _advance_overlay_to_next_candidate(self, current_overlay: be.ResumeOverlay) -> be.ResumeOverlay | None:

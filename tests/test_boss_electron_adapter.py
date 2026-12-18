@@ -1,8 +1,10 @@
 """Offline unit tests for engine/adapters/boss_electron.py (Gate 0 contract)."""
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -191,6 +193,45 @@ class _MockRawViewWalker:
 
 
 class BossElectronAdapterTests(unittest.TestCase):
+    def test_provider_account_query_stops_at_embedded_document(self):
+        root = SimpleNamespace(CurrentControlType=be.CT_DOCUMENT)
+        nested = SimpleNamespace(CurrentControlType=be.CT_DOCUMENT, parent=root)
+        owned = SimpleNamespace(CurrentControlType=be.CT_GROUP, parent=root)
+        foreign = SimpleNamespace(CurrentControlType=be.CT_GROUP, parent=nested)
+        matches = [owned, nested, foreign]
+        root.FindAllBuildCache = lambda *_: SimpleNamespace(Length=len(matches), GetElement=matches.__getitem__)
+        backend = be.Win32BossBackend()
+        backend._get_uia = lambda: SimpleNamespace(
+            CreateCacheRequest=SimpleNamespace, RawViewCondition=None,
+            CreatePropertyConditionEx=lambda *_: None, CompareElements=lambda a, b: a is b,
+        )
+        walker = SimpleNamespace(GetParentElement=lambda node: node.parent)
+        self.assertEqual(backend.find_account_controls(root, walker), [owned])
+
+    def test_provider_snapshot_is_reused_within_one_read_and_discarded_before_actions(self):
+        source = SimpleNamespace(CurrentControlType=be.CT_DOCUMENT, BuildUpdatedCache=True)
+        child = SimpleNamespace(CurrentName="live value")
+        calls = []
+
+        def snapshot(root):
+            self.assertIs(root, source)
+            calls.append(True)
+            child.CachedName = child.CurrentName
+            children = SimpleNamespace(Length=1, GetElement=lambda _: child)
+            return SimpleNamespace(GetCachedChildren=lambda: children)
+
+        adapter = be.BossElectronAdapter(backend=SimpleNamespace(snapshot_raw_tree=snapshot))
+        with be.uia_observation(adapter):
+            cached_child, = be.iter_raw_children(source)
+            child.CurrentName = "updated value"
+            self.assertEqual(be._element_name(cached_child), "live value")
+            self.assertEqual(be.iter_raw_children(source), [cached_child])
+        self.assertEqual(calls, [True])
+        self.assertEqual(be._element_name(cached_child), "updated value")
+        with be.uia_observation(adapter):
+            self.assertEqual(be._element_name(be.iter_raw_children(source)[0]), "updated value")
+        self.assertEqual(calls, [True, True])
+
     def test_reject_wrapper_and_reason_prompt_are_observed_without_dispatch(self):
         walker = _MockRawViewWalker()
         reject = _MockUiaNode(
@@ -764,9 +805,18 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertIs(overlay.greeting_button, greet_btn)
         self.assertEqual(overlay.greeting_button_name, "打招呼")
         self.assertFalse(overlay.greeted)
-        self.assertIsNone(overlay.close_button)
+        self.assertIs(overlay.close_button, close_group)
         self.assertIsNone(overlay.next_button)
         self.assertIsNone(overlay.prev_button)
+        dialog_node.raw_children.append(copy.copy(close_group))
+        self.assertIsNone(adapter.extract_resume_overlay(recommend_doc, walker=walker).close_button)
+        dialog_node.raw_children.pop()
+        dialog_node.raw_children.remove(close_group)
+        close_group.CurrentClassName = "close-btn"
+        shell = _MockUiaNode(be.CT_GROUP, children=[close_group])
+        shell.CurrentClassName = "lib-standard-resume"
+        dialog_node.raw_children.append(shell)
+        self.assertIs(adapter.extract_resume_overlay(recommend_doc, walker=walker).close_button, close_group)
         self.assertIs(overlay.coworker_tab, coworker_tab)
         self.assertEqual(overlay.coworker_tab_name, "同事沟通进度")
         self.assertIn("2026-12-09 10:30 同事向Ta发起沟通", overlay.coworker_texts)

@@ -123,6 +123,8 @@ def mask_candidate_alias(raw_name: str) -> str:
         return s
     if re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", s):
         return f"{s[0]}{'*' * (len(s) - 1)}"
+    if len(s) > 1 and s[0].isalpha():
+        return s[0] + "***"
     return "候选人"
 
 
@@ -356,7 +358,8 @@ class ElectronAutoReplyController:
 
     def _safety_check(self, *, preflight: bool = False) -> dict[str, Any] | None:
         """Return blocking alert dict if an anomaly (e.g. CAPTCHA) is active; None when safe to proceed."""
-        insp = self.anomaly_monitor.inspect_once(check_screenshot=False, check_selectors=False, preflight=preflight)
+        with be.uia_observation(self.boss):
+            insp = self.anomaly_monitor.inspect_once(check_screenshot=False, check_selectors=False, preflight=preflight)
         if insp.anomaly_detected and insp.alert is not None:
             alert_dict = insp.alert.to_dict()
             if self._on_health_alert is not None and not (preflight or insp.emitted or insp.deduplicated):
@@ -895,10 +898,12 @@ class ElectronAutoReplyController:
 
         valid_id, id_reason = be._has_valid_chat_identity(dialog)
         native_identity = be._chat_native_expectations(dialog)
-        if target_row is not None:
-            for key, value in be._chat_native_expectations(target_row).items():
-                if value:
-                    native_identity[key] = value
+        # Row IDs and pane IDs can be exposed by different providers. Keep the
+        # original pane evidence mandatory and compare row-only IDs when visible.
+        row_identity = be._chat_native_expectations(target_row or {})
+        if row_identity["expected_native_account_id"]:
+            native_identity["expected_native_account_id"] = row_identity["expected_native_account_id"]
+        row_only_ids = {key: value for key, value in row_identity.items() if value and not native_identity[key]}
         # The cloud request must carry the mapping resolved for this exact
         # conversation. Never let a partially populated mapping fall through to
         # the platform client's active-job context.
@@ -950,7 +955,9 @@ class ElectronAutoReplyController:
 
         question = extract_latest_candidate_question(messages, allow_fallback=force)
         last_text_role = messages[-1].get("role") if messages else None
-        if not force and (not question or last_text_role != "candidate" or last_kind in card_kinds):
+        unverified_empty_turn = (not messages and not archive_messages and not selected_row_id
+                                 and not native_identity["expected_native_conv_id"])
+        if unverified_empty_turn or (not force and (not question or last_text_role != "candidate" or last_kind in card_kinds)):
             if not messages and not archive_messages:
                 skip_reason = "no_messages_extracted"
                 detail = "未读取到聊天消息"
@@ -1071,7 +1078,7 @@ class ElectronAutoReplyController:
             # Discard stale generations before displaying them or acting on them.
             creason = check_cancel(check_run=not preview_only)
             current = None
-            if not creason and "pane_native_conversation_id" in dialog:
+            if not creason and (preview_only or action != "reply") and "pane_native_conversation_id" in dialog:
                 current = self.boss.read_current_chat_dialog(known_job_titles=self._known_boss_job_titles())
                 creason = check_cancel(check_run=not preview_only)
             if creason:
@@ -1092,6 +1099,8 @@ class ElectronAutoReplyController:
                     current, expected_name=candidate_name, expected_job=job_title,
                     expected_conv_id=pane_conversation_id, require_native_ids=True, **native_identity,
                 )
+                if target_row and be._chat_native_conflict(target_row, current):
+                    matched, reason = False, "conversation_id_mismatch"
                 if not current.get("ok") or not matched:
                     return {
                         "ok": False,
@@ -1209,7 +1218,9 @@ class ElectronAutoReplyController:
                         archive_scope, after, cancel_check_fn=check_cancel, automatic_ids=automatic_ids,
                     )
 
-            archive_args = {"on_archive_receipt": archive_receipt} if archive_scope else {}
+            send_options: dict[str, Any] = {"on_archive_receipt": archive_receipt} if archive_scope else {}
+            if row_only_ids:
+                send_options["expected_row_identity"] = row_only_ids
             operation_id = uuid.uuid4().hex
             send_res = self.boss.send_chat_reply_segments(
                 segments,
@@ -1221,7 +1232,7 @@ class ElectronAutoReplyController:
                 **native_identity,
                 safety_check_fn=safety_check,
                 cancel_check_fn=check_cancel,
-                **archive_args,
+                **send_options,
             )
             if not send_res.get("ok"):
                 err_reason = str(send_res.get("reason") or "send_failed")
@@ -1287,6 +1298,8 @@ class ElectronAutoReplyController:
                     "conversation_selection_mismatch", "conversation_account_mismatch",
                     "conversation_identity_ambiguous",
                 ):
+                    detail = _chat_diagnostic_reason(send_res.get("detail_reason") or err_reason)
+                    self._log_job_diagnostic(trace_id, "before_send", ok=False, reason=detail)
                     msg = "发送前无法重新确认会话身份，已转人工处理"
                     self._log("warning", msg)
                     with self._state_lock:
@@ -1295,7 +1308,8 @@ class ElectronAutoReplyController:
                         conversation_id=conv_id, candidate_alias=alias, job_title=job_title,
                         question_summary=question, reason=msg, name_source=dialog, name_owner=name_owner,
                     )
-                    return {"ok": False, "action": "manual", "reason": err_reason, "message": msg}
+                    reason = detail if dialog.get("pane_native_conversation_id") and detail != "other" else err_reason
+                    return {"ok": False, "action": "manual", "reason": reason, "message": msg}
                 msg = f"发送回复未确认成功（{alias}）：{err_reason}"
                 self._log("warning", f"发送回复未确认成功（{alias}）：{_chat_diagnostic_reason(err_reason)}")
                 return {
@@ -1412,7 +1426,7 @@ class ElectronAutoReplyController:
             name_owner = platform_session[0]
             badge_count = 0
             with contextlib.suppress(Exception):
-                badge_count = max(0, int(self.boss.read_unread_chat_badge(refresh_state=True) or 0))
+                badge_count = max(0, int(self.boss.read_unread_chat_badge(refresh_state=False) or 0))
 
             nav_res = self.boss.ensure_chat_page()
             if not nav_res.get("ok"):
