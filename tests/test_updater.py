@@ -388,12 +388,15 @@ class TestUpdaterLogic(unittest.TestCase):
             saved_stable = srv.dispatch("config.save", {"behavior": {"check_beta_updates": False}})
             self.assertFalse(saved_stable["behavior"]["check_beta_updates"])
 
-            # system.self_check automatically checks stable channel and downloads & stages 0.0.1!
+            # system.self_check schedules non-blocking update check on stable channel and downloads & stages 0.0.1!
             sc = srv.dispatch("system.self_check", {"include_screenshot": False, "fetch_jobs": False})
+            self.assertTrue(sc.get("update_check_scheduled"))
+            self.assertFalse(any(i["key"] == "desktop_update" for i in sc["items"]))
+            if srv._bg_update_thread is not None:
+                srv._bg_update_thread.join(timeout=5.0)
             self.assertTrue(any("channel=stable" in q for q in seen_queries))
-            self.assertTrue(sc["update_check"]["ready_to_restart"])
-            upd_item = next(i for i in sc["items"] if i["key"] == "desktop_update")
-            self.assertEqual(upd_item["action"], "apply_update")
+            upd_status = srv.dispatch("updater.status", {})
+            self.assertTrue((upd_status.get("prepared_update") or {}).get("ready_to_restart"))
 
             # Enabling check_beta_updates persists and switches channel=beta
             saved = srv.dispatch("config.save", {"behavior": {"check_beta_updates": True}})

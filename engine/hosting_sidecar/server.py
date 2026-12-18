@@ -181,6 +181,7 @@ class SidecarServer:
         self._started_at = time.time()
         self._session_run_ids: set[str] = set()
         self._reply_only_hosting_active: bool = False
+        self._self_check_in_progress = 0
         self._self_check_state: dict[str, Any] = {
             "running": False,
             "ok": None,
@@ -214,6 +215,14 @@ class SidecarServer:
         self._retry_flush_interval_seconds: float = max(0.05, float(retry_flush_interval_seconds))
         self._retry_flush_stop = threading.Event()
         self._retry_flush_thread: threading.Thread | None = None
+        self._bg_perf_stop = threading.Event()
+        self._bg_perf_thread: threading.Thread | None = None
+        self._bg_perf_last_attempt_at: float = 0.0
+        self._bg_perf_delay_seconds: float = 15.0
+        self._bg_perf_cooldown_seconds: float = 600.0
+        self._bg_perf_auto_schedule: bool = "unittest" not in sys.modules
+        self._bg_update_thread: threading.Thread | None = None
+        self._bg_flush_thread: threading.Thread | None = None
         self._resume_cache_cleanup_day: str | None = None
 
         ver_info = _load_version()
@@ -404,6 +413,7 @@ class SidecarServer:
         self._presence_stop.set()
         self._presence_wake.set()
         self._retry_flush_stop.set()
+        self._bg_perf_stop.set()
         with self._lock:
             thread = self._retry_flush_thread
             self._retry_flush_thread = None
@@ -478,6 +488,16 @@ class SidecarServer:
                     self.error_reporter.flush_queue(max_items=10)
                 except Exception:
                     pass
+            if (
+                self._bg_perf_auto_schedule
+                and self.platform_client.is_authenticated
+                and not self.platform_client.offline_mode
+                and not self.platform_client.is_guest
+                and self.is_idle_for_background_boss_ui()
+                and not self._is_yesterday_performance_synced_today()
+                and (time.monotonic() - self._bg_perf_last_attempt_at) >= self._bg_perf_cooldown_seconds
+            ):
+                self.schedule_background_yesterday_performance_sync(delay_seconds=0.0)
 
     @property
     def _should_run_loop(self) -> bool:
@@ -486,6 +506,158 @@ class SidecarServer:
     def has_active_loop(self) -> bool:
         with self._lock:
             return bool(self._loop_starting or (self._loop_thread is not None and self._loop_thread.is_alive()))
+
+    def is_self_check_running(self) -> bool:
+        with self._lock:
+            return bool(
+                getattr(self, "_self_check_in_progress", 0) > 0
+                or (getattr(self, "_self_check_state", None) or {}).get("running", False)
+            )
+
+    def is_idle_for_background_boss_ui(self) -> bool:
+        return (
+            not self.has_active_loop()
+            and not self.is_hosting_active()
+            and not self.is_self_check_running()
+        )
+
+    def _is_yesterday_performance_synced_today(self) -> bool:
+        today_iso = platform_mod._china_today_iso()
+        yesterday = (datetime.fromisoformat(today_iso).date() - timedelta(days=1)).isoformat()
+        origin = self.operation_counts.observe()
+        with self._lock:
+            last = self._last_performance
+            cached = dict(last[1]) if last and last[0] == origin else {}
+        return bool(
+            cached.get("stat_date") == yesterday
+            and cached.get("synced_on_date") == today_iso
+            and cached.get("uploaded")
+            and cached.get("dashboard_uploaded")
+        )
+
+    def _run_background_yesterday_performance_once(
+        self,
+        *,
+        force: bool = False,
+        delay_seconds: float = 0.0,
+    ) -> dict[str, Any]:
+        if delay_seconds > 0 and self._bg_perf_stop.wait(max(0.0, float(delay_seconds))):
+            return {"ok": False, "skipped": True, "code": "shutdown"}
+        if self._bg_perf_stop.is_set():
+            return {"ok": False, "skipped": True, "code": "shutdown"}
+        if not self.is_idle_for_background_boss_ui():
+            return {
+                "ok": False,
+                "skipped": True,
+                "code": "busy_deferred",
+                "message": "自检或托管运行中，已跳过本次后台昨日业绩采集",
+            }
+        if not callable(getattr(self.boss, "collect_daily_performance", None)):
+            return {
+                "ok": False,
+                "skipped": True,
+                "code": "performance_collector_unavailable",
+            }
+        if not force and self._is_yesterday_performance_synced_today():
+            return {"ok": True, "skipped": True, "skipped_cached": True, "code": "already_synced"}
+        with self._lock:
+            self._bg_perf_last_attempt_at = time.monotonic()
+        try:
+            return self._sync_yesterday_performance(
+                force=force,
+                allow_navigation=True,
+                require_idle=True,
+                backfill_monthly=True,
+                non_blocking_ui_lock=True,
+            )
+        except Exception as exc:
+            self.log("warn", "boss_electron", f"bg_yesterday_performance_failed err={type(exc).__name__}")
+            return {"ok": False, "code": "bg_performance_error", "error": type(exc).__name__}
+
+    def schedule_background_yesterday_performance_sync(
+        self,
+        *,
+        delay_seconds: float | None = None,
+        force: bool = False,
+    ) -> bool:
+        if self._bg_perf_stop.is_set():
+            return False
+        if not callable(getattr(self.boss, "collect_daily_performance", None)):
+            return False
+        wait_s = self._bg_perf_delay_seconds if delay_seconds is None else max(0.0, float(delay_seconds))
+        with self._lock:
+            if self._bg_perf_thread is not None and self._bg_perf_thread.is_alive():
+                return False
+            thread = threading.Thread(
+                target=self._run_background_yesterday_performance_once,
+                kwargs={"force": force, "delay_seconds": wait_s},
+                name="bg-yesterday-performance",
+                daemon=True,
+            )
+            self._bg_perf_thread = thread
+            thread.start()
+        return True
+
+    def _schedule_background_update_check(
+        self,
+        *,
+        check_beta_updates: bool,
+        auto_download: bool = True,
+    ) -> bool:
+        with self._lock:
+            if self._bg_update_thread is not None and self._bg_update_thread.is_alive():
+                return False
+
+            def _worker() -> None:
+                try:
+                    self._run_update_check(
+                        check_beta_updates=check_beta_updates,
+                        auto_download=auto_download,
+                    )
+                except Exception as exc:
+                    self.log("warn", "updater", f"bg_update_check_failed err={type(exc).__name__}")
+
+            thread = threading.Thread(
+                target=_worker,
+                name="bg-update-check",
+                daemon=True,
+            )
+            self._bg_update_thread = thread
+            thread.start()
+        return True
+
+    def _schedule_background_queue_flush(self, *, trigger: str = "self_check") -> bool:
+        can_flush_platform = bool(
+            self.platform_client.is_authenticated
+            and not self.platform_client.offline_mode
+            and not self.platform_client.is_guest
+        )
+        has_err_reports = self.error_reporter.pending_count > 0
+        if not can_flush_platform and not has_err_reports:
+            return False
+        with self._lock:
+            if self._bg_flush_thread is not None and self._bg_flush_thread.is_alive():
+                return False
+
+            def _worker() -> None:
+                if can_flush_platform:
+                    self._flush_platform_retry_queue_safe(
+                        trigger=trigger,
+                        max_items=20,
+                        ignore_backoff=True,
+                    )
+                if self.error_reporter.pending_count > 0:
+                    with contextlib.suppress(Exception):
+                        self.error_reporter.flush_queue(max_items=10)
+
+            thread = threading.Thread(
+                target=_worker,
+                name="bg-queue-flush",
+                daemon=True,
+            )
+            self._bg_flush_thread = thread
+            thread.start()
+        return True
 
     @staticmethod
     def _boss_ui_hosting_busy() -> dict[str, Any]:
@@ -1337,7 +1509,17 @@ class SidecarServer:
         request=None,
         require_idle: bool = False,
         backfill_monthly: bool = False,
+        non_blocking_ui_lock: bool = False,
     ) -> dict[str, Any]:
+        if require_idle:
+            if self.has_active_loop() or self.is_hosting_active():
+                return {**self._performance_unavailable(), **self._boss_ui_hosting_busy()}
+            if self.is_self_check_running():
+                return {
+                    **self._performance_unavailable(),
+                    "code": "self_check_active",
+                    "message": "一键自检进行中，已延后昨日业绩采集",
+                }
         sequence, origin, interruptions = request if request is not None else self._begin_performance_request()
 
         def current():
@@ -1351,6 +1533,7 @@ class SidecarServer:
             return self._collect_and_sync_performance(
                 force=force, stat_date=stat_date, collect_per_job=collect_per_job, allow_navigation=allow_navigation,
                 origin=origin, current=current, require_idle=require_idle, backfill_monthly=backfill_monthly,
+                non_blocking_ui_lock=non_blocking_ui_lock,
             )
 
     def _clear_performance_snapshot(self):
@@ -1370,6 +1553,7 @@ class SidecarServer:
     def _collect_and_sync_performance(
         self, *, force: bool, stat_date: str | None, collect_per_job: bool, allow_navigation: bool,
         origin, current, require_idle: bool = False, backfill_monthly: bool = False,
+        non_blocking_ui_lock: bool = False,
     ) -> dict[str, Any]:
         requested_date = str(stat_date or "").strip()
         today_iso = platform_mod._china_today_iso()
@@ -1436,9 +1620,23 @@ class SidecarServer:
                 today_iso = platform_mod._china_today_iso()
                 yesterday = (datetime.fromisoformat(today_iso).date() - timedelta(days=1)).isoformat()
                 target_date = requested_date or yesterday
-            with self._boss_ui_lock:
-                if require_idle and self.has_active_loop():
-                    return {**self._performance_unavailable(), **self._boss_ui_hosting_busy()}
+            acquired_ui = self._boss_ui_lock.acquire(blocking=not non_blocking_ui_lock)
+            if not acquired_ui:
+                return {
+                    **self._performance_unavailable(),
+                    "code": "boss_ui_busy",
+                    "message": "BOSS 页面正忙，已跳过本次后台昨日业绩采集",
+                }
+            try:
+                if require_idle:
+                    if self.has_active_loop() or self.is_hosting_active():
+                        return {**self._performance_unavailable(), **self._boss_ui_hosting_busy()}
+                    if self.is_self_check_running():
+                        return {
+                            **self._performance_unavailable(),
+                            "code": "self_check_active",
+                            "message": "一键自检进行中，已延后昨日业绩采集",
+                        }
                 if not collection_current():
                     return self._performance_unavailable()
                 if (attempt == 0 and backfill_monthly and require_idle and allow_navigation
@@ -1470,6 +1668,8 @@ class SidecarServer:
                         allow_navigation=allow_navigation,
                     )
                 )
+            finally:
+                self._boss_ui_lock.release()
             if not collection_current():
                 return self._performance_unavailable()
             if monthly and platform_mod._china_today_iso() == today_iso:
@@ -2128,20 +2328,6 @@ class SidecarServer:
                 item_pub["action"] = pub_action
             items.append(item_pub)
 
-        perf_sync = report.get("performance_sync")
-        if isinstance(perf_sync, dict) and perf_sync.get("stat_date"):
-            monthly_ok = bool(perf_sync.get("monthly_yesterday_metrics"))
-            perf_ok = bool(perf_sync.get("synced") or perf_sync.get("ok") or monthly_ok)
-            items.append(
-                {
-                    "key": "yesterday_performance",
-                    "label": f"昨日业绩采集（{perf_sync.get('stat_date')}）",
-                    "status": "pass" if perf_ok else "warn",
-                    "detail": ("已读取昨日月报八项指标" if monthly_ok
-                               else str(perf_sync.get("message") or "昨日业绩待同步")),
-                }
-            )
-
         shot = report.get("screenshot_check")
         if isinstance(shot, dict):
             items.append(
@@ -2226,43 +2412,6 @@ class SidecarServer:
                     "detail": str(active_alert.get("title") or active_alert.get("code") or "存在未解除异常"),
                 }
             )
-        update_info = report.get("update_check")
-        if isinstance(update_info, dict) and update_info.get("checked"):
-            if update_info.get("ready_to_restart"):
-                upd_item: dict[str, Any] = {
-                    "key": "desktop_update",
-                    "label": "客户端自动更新",
-                    "status": "warn",
-                    "detail": str(
-                        update_info.get("message")
-                        or f"v{update_info.get('latest_version', '')} 已下载并校验通过，请重启应用更新"
-                    ),
-                    "action": "apply_update",
-                }
-            elif update_info.get("has_update"):
-                upd_item = {
-                    "key": "desktop_update",
-                    "label": "客户端自动更新",
-                    "status": "warn",
-                    "detail": str(update_info.get("message") or "发现新版本可供更新"),
-                    "action": "download_update",
-                }
-            elif update_info.get("ok") is False:
-                upd_item = {
-                    "key": "desktop_update",
-                    "label": "客户端自动更新",
-                    "status": "warn",
-                    "detail": str(update_info.get("message") or "检查更新暂不可用"),
-                    "action": "check_update",
-                }
-            else:
-                upd_item = {
-                    "key": "desktop_update",
-                    "label": "客户端自动更新",
-                    "status": "pass",
-                    "detail": str(update_info.get("message") or f"当前已是最新版本 v{APP_VERSION}"),
-                }
-            items.append(upd_item)
         return items
 
     def _self_check_hosting_busy(self) -> dict[str, Any]:
@@ -2337,8 +2486,6 @@ class SidecarServer:
         include_screenshot: bool,
         fetch_jobs_flag: bool,
         allow_navigation: bool,
-        sync_performance: bool,
-        should_check_updates: bool,
     ) -> list[dict[str, Any]]:
         steps: list[dict[str, Any]] = [
             {"id": "boss_proc", "key": "boss_proc", "title": "BOSS 官方客户端进程", "label": "BOSS 官方客户端进程", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
@@ -2350,12 +2497,8 @@ class SidecarServer:
         steps.append({"id": "anomaly", "key": "anomaly", "title": "页面异常 / 人机验证", "label": "页面异常 / 人机验证", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
         if fetch_jobs_flag:
             steps.append({"id": "boss_published_jobs", "key": "boss_published_jobs", "title": "BOSS 已发布岗位拉取", "label": "BOSS 已发布岗位拉取", "status": "pending", "detail": "等待检查", "will_navigate": bool(allow_navigation), "duration_ms": None})
-        if sync_performance:
-            steps.append({"id": "yesterday_performance", "key": "yesterday_performance", "title": "昨日业绩采集", "label": "昨日业绩采集", "status": "pending", "detail": "等待检查", "will_navigate": bool(allow_navigation), "duration_ms": None})
         steps.append({"id": "secondary_display", "key": "secondary_display", "title": "副屏 / 虚拟副屏检测", "label": "副屏 / 虚拟副屏检测", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
         steps.append({"id": "config", "key": "config", "title": "AI 复盘与云端 RAG 凭据", "label": "AI 复盘与云端 RAG 凭据", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
-        if should_check_updates:
-            steps.append({"id": "desktop_update", "key": "desktop_update", "title": "客户端自动更新", "label": "客户端自动更新", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
         with self._lock:
             self._self_check_state = {
                 "running": True,
@@ -2412,273 +2555,236 @@ class SidecarServer:
         else:
             should_check_updates = True
 
-        self._init_self_check_progress(
-            include_screenshot=include_screenshot,
-            fetch_jobs_flag=fetch_jobs_flag,
-            allow_navigation=allow_nav,
-            sync_performance=sync_perf_flag,
-            should_check_updates=should_check_updates,
-        )
-        t0 = time.monotonic()
-        for sid in ("boss_proc", "boss_login", "uia3", *(["screenshot"] if include_screenshot else [])):
-            self._update_self_check_step(sid, status="running", detail="正在检测...")
-        with self._boss_ui_lock:
-            if self.has_active_loop():
-                return self._self_check_hosting_busy()
-            perf_request = self._begin_performance_request() if sync_perf_flag else None
-            report = dict(self.boss.self_check(include_screenshot=include_screenshot))
-            dt_base_ms = int((time.monotonic() - t0) * 1000)
-            state_name_now = str(report.get("state") or "not_running")
-            main_procs_now = int(report.get("main_process_count") or 0)
-            doc_count_now = int(report.get("document_count") or 0)
-            self._update_self_check_step(
-                "boss_proc",
-                status="passed" if state_name_now != "not_running" else "failed",
-                detail=(
-                    f"检测到 {main_procs_now} 个主进程（{self._boss_state_summary(state_name_now)}）"
-                    if state_name_now != "not_running"
-                    else "未运行，请点击「唤起 BOSS」"
-                ),
-                duration_ms=dt_base_ms,
+        with self._lock:
+            self._self_check_in_progress += 1
+        try:
+            self._init_self_check_progress(
+                include_screenshot=include_screenshot,
+                fetch_jobs_flag=fetch_jobs_flag,
+                allow_navigation=allow_nav,
             )
-            self._update_self_check_step(
-                "boss_login",
-                status="passed" if state_name_now == "workbench_ready" else "failed",
-                detail=self._boss_state_summary(state_name_now),
-                duration_ms=dt_base_ms,
-            )
-            self._update_self_check_step(
-                "uia3",
-                status="passed" if doc_count_now > 0 else "failed",
-                detail=f"已挂载 {doc_count_now} 个网页文档节点" if doc_count_now > 0 else "暂未读取到工作台文档",
-                duration_ms=dt_base_ms,
-            )
-            if include_screenshot:
-                shot_now = report.get("screenshot_check") or {}
+            t0 = time.monotonic()
+            for sid in ("boss_proc", "boss_login", "uia3", *(["screenshot"] if include_screenshot else [])):
+                self._update_self_check_step(sid, status="running", detail="正在检测...")
+            with self._boss_ui_lock:
+                if self.has_active_loop():
+                    return self._self_check_hosting_busy()
+                report = dict(self.boss.self_check(include_screenshot=include_screenshot))
+                dt_base_ms = int((time.monotonic() - t0) * 1000)
+                state_name_now = str(report.get("state") or "not_running")
+                main_procs_now = int(report.get("main_process_count") or 0)
+                doc_count_now = int(report.get("document_count") or 0)
                 self._update_self_check_step(
-                    "screenshot",
-                    status="passed" if shot_now.get("ok") else "failed",
-                    detail="窗口渲染帧正常" if shot_now.get("ok") else f"捕获异常：{shot_now.get('reason', 'unknown')}",
+                    "boss_proc",
+                    status="passed" if state_name_now != "not_running" else "failed",
+                    detail=(
+                        f"检测到 {main_procs_now} 个主进程（{self._boss_state_summary(state_name_now)}）"
+                        if state_name_now != "not_running"
+                        else "未运行，请点击「唤起 BOSS」"
+                    ),
                     duration_ms=dt_base_ms,
                 )
-            t_anom = time.monotonic()
-            self._update_self_check_step("anomaly", status="running", detail="正在检查安全验证与异常弹窗...")
-            anomaly_check = self.anomaly_monitor.clear_if_resolved(
-                run_id=self._active_run_id,
-                check_screenshot=False,
+                self._update_self_check_step(
+                    "boss_login",
+                    status="passed" if state_name_now == "workbench_ready" else "failed",
+                    detail=self._boss_state_summary(state_name_now),
+                    duration_ms=dt_base_ms,
+                )
+                self._update_self_check_step(
+                    "uia3",
+                    status="passed" if doc_count_now > 0 else "failed",
+                    detail=f"已挂载 {doc_count_now} 个网页文档节点" if doc_count_now > 0 else "暂未读取到工作台文档",
+                    duration_ms=dt_base_ms,
+                )
+                if include_screenshot:
+                    shot_now = report.get("screenshot_check") or {}
+                    self._update_self_check_step(
+                        "screenshot",
+                        status="passed" if shot_now.get("ok") else "failed",
+                        detail="窗口渲染帧正常" if shot_now.get("ok") else f"捕获异常：{shot_now.get('reason', 'unknown')}",
+                        duration_ms=dt_base_ms,
+                    )
+                t_anom = time.monotonic()
+                self._update_self_check_step("anomaly", status="running", detail="正在检查安全验证与异常弹窗...")
+                anomaly_check = self.anomaly_monitor.clear_if_resolved(
+                    run_id=self._active_run_id,
+                    check_screenshot=False,
+                )
+            active_alert = anomaly_check.get("active_alert")
+            self._update_self_check_step(
+                "anomaly",
+                status="failed" if active_alert is not None else "passed",
+                detail=(
+                    str(active_alert.get("title") or active_alert.get("code") or "存在未解除异常")
+                    if isinstance(active_alert, dict)
+                    else "未检测到滑块/人机验证或页面异常"
+                ),
+                duration_ms=int((time.monotonic() - t_anom) * 1000),
             )
-        active_alert = anomaly_check.get("active_alert")
-        self._update_self_check_step(
-            "anomaly",
-            status="failed" if active_alert is not None else "passed",
-            detail=(
-                str(active_alert.get("title") or active_alert.get("code") or "存在未解除异常")
-                if isinstance(active_alert, dict)
-                else "未检测到滑块/人机验证或页面异常"
-            ),
-            duration_ms=int((time.monotonic() - t_anom) * 1000),
-        )
-        if active_alert is not None:
-            report["blocking_issues"] = list(report.get("blocking_issues") or [])
-            code_tag = f"anomaly_active:{active_alert['code']}"
-            if code_tag not in report["blocking_issues"]:
-                report["blocking_issues"].append(code_tag)
-            report["healthy"] = False
-        report["active_alert"] = active_alert
+            if active_alert is not None:
+                report["blocking_issues"] = list(report.get("blocking_issues") or [])
+                code_tag = f"anomaly_active:{active_alert['code']}"
+                if code_tag not in report["blocking_issues"]:
+                    report["blocking_issues"].append(code_tag)
+                report["healthy"] = False
+            report["active_alert"] = active_alert
 
-        # 1) Auto-fetch BOSS published jobs during self-check
-        if fetch_jobs_flag:
-            t_jobs = time.monotonic()
-            self._update_self_check_step("boss_published_jobs", status="running", detail="正在读取 BOSS 已上架在招岗位...")
-            if hasattr(self.boss, "fetch_published_jobs"):
-                jobs_res = self._rpc_boss_fetch_published_jobs(
+            # 1) Auto-fetch BOSS published jobs during self-check (max 1 jump to 职位, never jumps to 数据)
+            if fetch_jobs_flag:
+                t_jobs = time.monotonic()
+                self._update_self_check_step("boss_published_jobs", status="running", detail="正在读取 BOSS 已上架在招岗位...")
+                if hasattr(self.boss, "fetch_published_jobs"):
+                    jobs_res = self._rpc_boss_fetch_published_jobs(
+                        {
+                            "allow_navigation": allow_nav,
+                            "include_closed": False,
+                        }
+                    )
+                    if jobs_res.get("code") == "hosting_run_active":
+                        return self._self_check_hosting_busy()
+                    report["published_jobs"] = list(jobs_res.get("jobs") or [])
+                    report["published_jobs_meta"] = {k: v for k, v in jobs_res.items() if k != "jobs"}
+                else:
+                    report["published_jobs"] = list(self._published_jobs)
+                    report["published_jobs_meta"] = dict(self._published_jobs_meta)
+                pub_cnt = len(report.get("published_jobs") or [])
+                pub_ok = bool((report.get("published_jobs_meta") or {}).get("ok", True)) and (
+                    pub_cnt > 0 or str(report.get("state") or "") == "workbench_ready"
+                )
+                self._update_self_check_step(
+                    "boss_published_jobs",
+                    status="passed" if (pub_cnt > 0 or not hasattr(self.boss, "fetch_published_jobs")) else ("passed" if pub_ok else "failed"),
+                    detail=(
+                        f"已读取 {pub_cnt} 个已上架在招岗位"
+                        if pub_cnt > 0
+                        else str((report.get("published_jobs_meta") or {}).get("message") or "当前未读取到在招岗位")
+                    ),
+                    duration_ms=int((time.monotonic() - t_jobs) * 1000),
+                )
+
+            # 2) Monitor topology & virtual display readiness check ONLY (never auto-moves BOSS to secondary)
+            t_disp = time.monotonic()
+            self._update_self_check_step("secondary_display", status="running", detail="正在检测副屏与虚拟副屏驱动...")
+            monitors = report.get("monitors")
+            if not isinstance(monitors, list):
+                try:
+                    monitors = list(self.boss.list_display_monitors())
+                except Exception:
+                    monitors = []
+                report["monitors"] = monitors
+            secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
+            secondary_available = len(monitors) >= 2 and len(secondary_monitors) > 0
+            mon_sig = self._monitors_signature(monitors)
+            vdd_status = self._vdd_driver_status_safe()
+
+            if secondary_available:
+                with self._lock:
+                    self._secondary_switch_verified = True
+                    self._secondary_switch_verified_sig = mon_sig
+                    self._secondary_switch_verified_at = time.time()
+                    self._secondary_switch_last_error = ""
+                switch_error = ""
+            else:
+                with self._lock:
+                    self._secondary_switch_verified = False
+                    self._secondary_switch_verified_sig = ""
+                switch_error = "未检测到副屏"
+
+            report["monitor_count"] = len(monitors)
+            report["secondary_display_available"] = secondary_available
+            report["secondary_switch_verified"] = secondary_available
+            report["secondary_display_ready"] = secondary_available
+            report["secondary_switch_error"] = switch_error
+            report["vdd_driver_installed"] = bool(vdd_status.get("installed"))
+            report["virtual_display_active"] = bool(vdd_status.get("virtual_active"))
+            report["display_target"] = self._display_side
+            report["on_secondary_display"] = self._display_side == "secondary"
+            report["ok"] = bool(report.get("healthy"))
+            report["checked_at"] = time.strftime("%H:%M:%S")
+            self._update_self_check_step(
+                "secondary_display",
+                status="passed" if (secondary_available or report["vdd_driver_installed"]) else "passed",
+                detail=(
+                    f"已检测到 {len(monitors)} 块显示器，副屏已就绪"
+                    if secondary_available
+                    else ("虚拟副屏驱动已安装，需要切副屏时自动启用" if report["vdd_driver_installed"] else "虚拟副屏未安装（可选，不影响主屏托管）")
+                ),
+                duration_ms=int((time.monotonic() - t_disp) * 1000),
+            )
+
+            t_cfg = time.monotonic()
+            self._update_self_check_step("config", status="running", detail="正在校验云端 AI 与 RAG 知识库凭据...")
+            cfg_view_now = self._format_config_response(self.provider.get_settings(), platform_client=self.platform_client)
+            ai_ok_now = bool(cfg_view_now["configured"] or self.platform_client.can_use_cloud_ai() or self.platform_client.can_use_cloud_rag())
+            self._update_self_check_step(
+                "config",
+                status="passed" if ai_ok_now else "failed",
+                detail="云端 RAG 知识库与 AI 引擎已就绪" if ai_ok_now else "尚未配置云端登录或 API Key",
+                duration_ms=int((time.monotonic() - t_cfg) * 1000),
+            )
+
+            open_jobs_cached = self._cached_open_jobs_list()
+            report["cached_open_jobs"] = open_jobs_cached
+            if "published_jobs" not in report:
+                report["published_jobs"] = open_jobs_cached
+            legacy_items = self._build_self_check_items(report)
+            nav_keys = {"boss_published_jobs"}
+            for legacy_it in legacy_items:
+                k_str = str(legacy_it.get("key") or "")
+                legacy_it.setdefault("id", k_str)
+                legacy_it.setdefault("title", str(legacy_it.get("label") or k_str))
+                legacy_it.setdefault("will_navigate", bool(allow_nav and k_str in nav_keys))
+                legacy_it.setdefault("light_status", "failed" if legacy_it.get("status") == "fail" else "passed")
+            report["items"] = legacy_items
+            with self._lock:
+                self._self_check_state["running"] = False
+                self._self_check_state["ok"] = bool(report.get("healthy"))
+                self._self_check_state["checked_at"] = report["checked_at"]
+                self._self_check_state["cached_open_jobs"] = open_jobs_cached
+                progress_items = [dict(it) for it in self._self_check_state.get("items", [])]
+            report["check_items"] = progress_items
+            self.emit_event("event.self_check_progress", self._rpc_system_self_check_status({}))
+            self.emit_event("event.boss_window", {"state": report["state"], "window": report.get("window")})
+            if report["blocking_issues"] and active_alert is None:
+                self.emit_health_alert(
                     {
-                        "allow_navigation": allow_nav,
-                        "include_closed": False,
+                        "code": "boss_self_check_blocked",
+                        "severity": "warning",
+                        "issues": report["blocking_issues"],
+                        "at": time.time(),
                     }
                 )
-                if jobs_res.get("code") == "hosting_run_active":
-                    return self._self_check_hosting_busy()
-                report["published_jobs"] = list(jobs_res.get("jobs") or [])
-                report["published_jobs_meta"] = {k: v for k, v in jobs_res.items() if k != "jobs"}
-            else:
-                report["published_jobs"] = list(self._published_jobs)
-                report["published_jobs_meta"] = dict(self._published_jobs_meta)
-            pub_cnt = len(report.get("published_jobs") or [])
-            pub_ok = bool((report.get("published_jobs_meta") or {}).get("ok", True)) and (
-                pub_cnt > 0 or str(report.get("state") or "") == "workbench_ready"
-            )
-            self._update_self_check_step(
-                "boss_published_jobs",
-                status="passed" if (pub_cnt > 0 or not hasattr(self.boss, "fetch_published_jobs")) else ("passed" if pub_ok else "failed"),
-                detail=(
-                    f"已读取 {pub_cnt} 个已上架在招岗位"
-                    if pub_cnt > 0
-                    else str((report.get("published_jobs_meta") or {}).get("message") or "当前未读取到在招岗位")
-                ),
-                duration_ms=int((time.monotonic() - t_jobs) * 1000),
-            )
-
-        # 1b) Auto-collect & ingest yesterday's performance once per day (idempotent)
-        if sync_perf_flag:
-            t_perf = time.monotonic()
-            if (
-                perf_request is not None
-                and str(report.get("state") or "") == "workbench_ready"
-                and callable(getattr(self.boss, "collect_daily_performance", None))
-            ):
-                self._update_self_check_step("yesterday_performance", status="running", detail="正在同步昨日招聘业绩数据...")
-                report["performance_sync"] = self._sync_yesterday_performance(
-                    request=perf_request,
-                    force=bool(params.get("force_performance", False)),
-                    allow_navigation=allow_nav,
-                    require_idle=True,
-                    backfill_monthly=True,
-                )
-                if report["performance_sync"].get("code") == "hosting_run_active":
-                    return self._self_check_hosting_busy()
-                ps = report["performance_sync"]
-                p_ok = bool(ps.get("synced") or ps.get("ok") or ps.get("monthly_yesterday_metrics"))
-                self._update_self_check_step(
-                    "yesterday_performance",
-                    status="passed" if p_ok else "failed",
-                    detail="昨日业绩已同步" if p_ok else str(ps.get("message") or "昨日业绩待同步"),
-                    duration_ms=int((time.monotonic() - t_perf) * 1000),
-                )
-            else:
-                self._update_self_check_step(
-                    "yesterday_performance",
-                    status="passed",
-                    detail="当前无需采集昨日业绩",
-                    duration_ms=int((time.monotonic() - t_perf) * 1000),
-                )
-
-        # 2) Monitor topology & virtual display readiness check ONLY (never auto-moves BOSS to secondary)
-        t_disp = time.monotonic()
-        self._update_self_check_step("secondary_display", status="running", detail="正在检测副屏与虚拟副屏驱动...")
-        monitors = report.get("monitors")
-        if not isinstance(monitors, list):
-            try:
-                monitors = list(self.boss.list_display_monitors())
-            except Exception:
-                monitors = []
-            report["monitors"] = monitors
-        secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
-        secondary_available = len(monitors) >= 2 and len(secondary_monitors) > 0
-        mon_sig = self._monitors_signature(monitors)
-        vdd_status = self._vdd_driver_status_safe()
-
-        if secondary_available:
+        finally:
             with self._lock:
-                self._secondary_switch_verified = True
-                self._secondary_switch_verified_sig = mon_sig
-                self._secondary_switch_verified_at = time.time()
-                self._secondary_switch_last_error = ""
-            switch_error = ""
-        else:
-            with self._lock:
-                self._secondary_switch_verified = False
-                self._secondary_switch_verified_sig = ""
-            switch_error = "未检测到副屏"
+                self._self_check_in_progress = max(0, self._self_check_in_progress - 1)
+                if self._self_check_in_progress == 0 and self._self_check_state.get("running"):
+                    self._self_check_state["running"] = False
 
-        report["monitor_count"] = len(monitors)
-        report["secondary_display_available"] = secondary_available
-        report["secondary_switch_verified"] = secondary_available
-        report["secondary_display_ready"] = secondary_available
-        report["secondary_switch_error"] = switch_error
-        report["vdd_driver_installed"] = bool(vdd_status.get("installed"))
-        report["virtual_display_active"] = bool(vdd_status.get("virtual_active"))
-        report["display_target"] = self._display_side
-        report["on_secondary_display"] = self._display_side == "secondary"
-        report["ok"] = bool(report.get("healthy"))
-        report["checked_at"] = time.strftime("%H:%M:%S")
-        self._update_self_check_step(
-            "secondary_display",
-            status="passed" if (secondary_available or report["vdd_driver_installed"]) else "passed",
-            detail=(
-                f"已检测到 {len(monitors)} 块显示器，副屏已就绪"
-                if secondary_available
-                else ("虚拟副屏驱动已安装，需要切副屏时自动启用" if report["vdd_driver_installed"] else "虚拟副屏未安装（可选，不影响主屏托管）")
-            ),
-            duration_ms=int((time.monotonic() - t_disp) * 1000),
-        )
-
-        t_cfg = time.monotonic()
-        self._update_self_check_step("config", status="running", detail="正在校验云端 AI 与 RAG 知识库凭据...")
-        cfg_view_now = self._format_config_response(self.provider.get_settings(), platform_client=self.platform_client)
-        ai_ok_now = bool(cfg_view_now["configured"] or self.platform_client.can_use_cloud_ai() or self.platform_client.can_use_cloud_rag())
-        self._update_self_check_step(
-            "config",
-            status="passed" if ai_ok_now else "failed",
-            detail="云端 RAG 知识库与 AI 引擎已就绪" if ai_ok_now else "尚未配置云端登录或 API Key",
-            duration_ms=int((time.monotonic() - t_cfg) * 1000),
-        )
-
-        # 3) Automatic desktop update check (respecting check_beta_updates setting & anti-v0.1.0 rollback)
+        # 3) Non-blocking background tasks launched AFTER self-check completes:
+        #    (a) GitHub Releases / cloud update check (with anti-v0.1.0 rollback protection)
         if should_check_updates:
-            t_upd = time.monotonic()
-            self._update_self_check_step("desktop_update", status="running", detail="正在检查客户端版本更新...")
             raw_settings = (self.provider.get_settings().get("settings") or {})
             check_beta = bool(params.get("check_beta_updates", raw_settings.get("check_beta_updates", False)))
             auto_download = bool(params.get("auto_download_update", True))
-            update_info = self._run_update_check(
+            self._schedule_background_update_check(
                 check_beta_updates=check_beta,
                 auto_download=auto_download,
             )
-            report["update_check"] = update_info
-            self._update_self_check_step(
-                "desktop_update",
-                status="passed",
-                detail=str(update_info.get("message") or f"当前版本 v{APP_VERSION}"),
-                duration_ms=int((time.monotonic() - t_upd) * 1000),
-            )
+            report["update_check_scheduled"] = True
 
-        # 4) Opportunistically flush queued offline platform retry tasks & error reports during self-check
-        platform_retry_flushed = self._flush_platform_retry_queue_safe(
-            trigger="self_check",
-            max_items=20,
-            ignore_backoff=True,
-        )
-        if platform_retry_flushed is not None:
-            report["platform_retry_flushed"] = platform_retry_flushed
+        #    (b) Async offline retry queue & error reports flush
+        if self._schedule_background_queue_flush(trigger="self_check"):
+            report["queue_flush_scheduled"] = True
 
-        if self.error_reporter.pending_count > 0:
-            try:
-                report["error_reports_flushed"] = self.error_reporter.flush_queue(max_items=10)
-            except Exception:
-                pass
+        #    (c) Idle background silent yesterday performance sync (never blocks self-check or hosting)
+        if (
+            sync_perf_flag
+            and str(report.get("state") or "") == "workbench_ready"
+            and (self._bg_perf_auto_schedule or bool(params.get("schedule_background_performance")))
+        ):
+            self.schedule_background_yesterday_performance_sync()
+            report["yesterday_performance_scheduled"] = True
 
-        open_jobs_cached = self._cached_open_jobs_list()
-        report["cached_open_jobs"] = open_jobs_cached
-        if "published_jobs" not in report:
-            report["published_jobs"] = open_jobs_cached
-        legacy_items = self._build_self_check_items(report)
-        nav_keys = {"boss_published_jobs", "yesterday_performance"}
-        for legacy_it in legacy_items:
-            k_str = str(legacy_it.get("key") or "")
-            legacy_it.setdefault("id", k_str)
-            legacy_it.setdefault("title", str(legacy_it.get("label") or k_str))
-            legacy_it.setdefault("will_navigate", bool(allow_nav and k_str in nav_keys))
-            legacy_it.setdefault("light_status", "failed" if legacy_it.get("status") == "fail" else "passed")
-        report["items"] = legacy_items
-        with self._lock:
-            self._self_check_state["running"] = False
-            self._self_check_state["ok"] = bool(report.get("healthy"))
-            self._self_check_state["checked_at"] = report["checked_at"]
-            self._self_check_state["cached_open_jobs"] = open_jobs_cached
-            progress_items = [dict(it) for it in self._self_check_state.get("items", [])]
-        report["check_items"] = progress_items
-        self.emit_event("event.self_check_progress", self._rpc_system_self_check_status({}))
-        self.emit_event("event.boss_window", {"state": report["state"], "window": report.get("window")})
-        if report["blocking_issues"] and active_alert is None:
-            self.emit_health_alert(
-                {
-                    "code": "boss_self_check_blocked",
-                    "severity": "warning",
-                    "issues": report["blocking_issues"],
-                    "at": time.time(),
-                }
-            )
         return report
 
     def _rpc_anomaly_status(self, params: dict[str, Any]) -> dict[str, Any]:

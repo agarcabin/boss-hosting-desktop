@@ -560,7 +560,26 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
     assert.doesNotMatch(ipcSrc, /reply\.mappings\.get|reply\.mappings\.save/);
     assert.doesNotMatch(replySrc, /来源已脱敏/);
 
-    // 4) Preview IPC supports new Stage-1/Stage-2 RPCs cleanly
+    // 4) Preview IPC supports new Stage-1/Stage-2 & beta.7 8-item self-check RPCs cleanly
+    const previewSc = await ipc.systemSelfCheck({
+      include_screenshot: true,
+      fetch_jobs: true,
+      check_updates: true,
+    });
+    const previewIds = (previewSc.check_items ?? []).map((it) => it.id);
+    assert.deepEqual(previewIds, [
+      'boss_proc',
+      'boss_login',
+      'uia3',
+      'screenshot',
+      'anomaly',
+      'boss_published_jobs',
+      'secondary_display',
+      'config',
+    ]);
+    assert.equal(previewIds.includes('yesterday_performance'), false);
+    assert.equal(previewIds.includes('desktop_update'), false);
+
     const cached = await ipc.bossCachedPublishedJobs();
     assert.equal(cached.ok, true);
     assert.ok(cached.cached_open_jobs.length > 0);

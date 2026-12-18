@@ -510,7 +510,9 @@ class RetryPersistRagGuardLexiconTests(unittest.TestCase):
                 self.assertEqual(c1.pending_queue_size, 1)
                 self.state.fail_status = None
                 sc_res = srv._rpc_system_self_check({"check_updates": False, "sync_performance": False})
-                self.assertEqual(sc_res["platform_retry_flushed"]["succeeded"], 1)
+                self.assertTrue(sc_res.get("queue_flush_scheduled"))
+                if srv._bg_flush_thread is not None:
+                    srv._bg_flush_thread.join(timeout=3.0)
                 self.assertEqual(c1.pending_queue_size, 0)
 
                 # 3) Periodic background worker flushes queued items automatically

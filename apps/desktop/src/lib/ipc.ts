@@ -718,9 +718,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '0.3.1-beta.6',
+        app_version: '0.3.1-beta.7',
         release_channel: 'beta',
-        sidecar_version: '0.3.1-beta.6',
+        sidecar_version: '0.3.1-beta.7',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -973,14 +973,14 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           duration_ms: 28,
         },
         {
-          id: 'boss_published_jobs',
-          key: 'boss_published_jobs',
-          title: 'BOSS 已发布岗位拉取',
-          label: 'BOSS 已发布岗位拉取',
+          id: 'boss_login',
+          key: 'boss_login',
+          title: 'BOSS 工作台登录状态',
+          label: 'BOSS 工作台登录状态',
           status: 'passed',
-          detail: `已拉取 ${previewState.publishedJobs.length} 个已发布在招岗位（账号：演示BOSS账号）`,
-          will_navigate: true,
-          duration_ms: 420,
+          detail: '工作台已登录就绪',
+          will_navigate: false,
+          duration_ms: 22,
         },
         {
           id: 'uia3',
@@ -991,6 +991,48 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           detail: 'LegacyIAccessible 优先',
           will_navigate: false,
           duration_ms: 35,
+        },
+        {
+          id: 'screenshot',
+          key: 'screenshot',
+          title: 'PrintWindow 画面捕获',
+          label: 'PrintWindow 画面捕获',
+          status: 'passed',
+          detail: '窗口渲染帧正常',
+          will_navigate: false,
+          duration_ms: 42,
+        },
+        {
+          id: 'anomaly',
+          key: 'anomaly',
+          title: '页面异常 / 人机验证',
+          label: '页面异常 / 人机验证',
+          status: 'passed',
+          detail: '未检测到滑块/人机验证或页面异常',
+          will_navigate: false,
+          duration_ms: 16,
+        },
+        {
+          id: 'boss_published_jobs',
+          key: 'boss_published_jobs',
+          title: 'BOSS 已发布岗位拉取',
+          label: 'BOSS 已发布岗位拉取',
+          status: 'passed',
+          detail: `已拉取 ${previewState.publishedJobs.length} 个已发布在招岗位（账号：演示BOSS账号）`,
+          will_navigate: true,
+          duration_ms: 420,
+        },
+        {
+          id: 'secondary_display',
+          key: 'secondary_display',
+          title: '副屏 / 虚拟副屏检测',
+          label: '副屏 / 虚拟副屏检测',
+          status: hasSec ? 'passed' : 'failed',
+          detail: hasSec
+            ? '已检测到 2 块显示器，副屏已就绪（分辨率 1920x1080），可随时手动切副屏'
+            : '当前仅检测到 1 块主显示器（无副屏），请点击「安装/启用虚拟副屏」自动部署并检测就绪',
+          will_navigate: false,
+          duration_ms: 18,
         },
         {
           id: 'config',
@@ -1005,18 +1047,6 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
               : '预览模式配置就绪',
           will_navigate: false,
           duration_ms: 12,
-        },
-        {
-          id: 'secondary_display',
-          key: 'secondary_display',
-          title: '副屏 / 虚拟副屏检测',
-          label: '副屏 / 虚拟副屏检测',
-          status: hasSec ? 'passed' : 'failed',
-          detail: hasSec
-            ? '已检测到 2 块显示器，副屏已就绪（分辨率 1920x1080），可随时手动切副屏'
-            : '当前仅检测到 1 块主显示器（无副屏），请点击「安装/启用虚拟副屏」自动部署并检测就绪',
-          will_navigate: false,
-          duration_ms: 18,
         },
       ];
       const checkedAt = new Date().toLocaleTimeString();
@@ -1855,7 +1885,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '0.3.1-beta.6',
+        current_version: '0.3.1-beta.7',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -1879,18 +1909,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '0.3.1-beta.6',
+        current_version: '0.3.1-beta.7',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '0.3.1-beta.6',
+        latest_version: '0.3.1-beta.7',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v0.3.1-beta.6（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v0.3.1-beta.7（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -1898,12 +1928,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '0.3.1-beta.6',
+        current_version: '0.3.1-beta.7',
         current_channel: 'beta',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '0.3.1-beta.6',
+        latest_version: '0.3.1-beta.7',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -1913,7 +1943,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '0.3.1-beta.6',
+        version: '0.3.1-beta.7',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -1931,7 +1961,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '0.3.1-beta.6',
+        app_version: '0.3.1-beta.7',
         release_channel: 'beta',
         pending_count: 0,
         online_ready: true,
@@ -2603,7 +2633,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '0.3.1-beta.6',
+      app_version: '0.3.1-beta.7',
       release_channel: 'beta',
       sidecar_connected: true,
       legacy_conflicts: [],

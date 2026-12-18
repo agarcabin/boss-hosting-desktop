@@ -278,6 +278,9 @@ export interface SelfCheckResult {
   published_jobs_meta?: Omit<BossPublishedJobsResult, 'jobs'>;
   performance_sync?: PerformanceSyncStatus;
   update_check?: UpdateCheckResult;
+  update_check_scheduled?: boolean;
+  queue_flush_scheduled?: boolean;
+  yesterday_performance_scheduled?: boolean;
 }
 
 export interface LlmConfig {

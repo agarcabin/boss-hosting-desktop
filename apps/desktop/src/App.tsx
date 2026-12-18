@@ -172,6 +172,7 @@ export function App(): React.JSX.Element {
   const lastStandaloneSyncRef = useRef<boolean | null>(null);
   const lastGlobalErrTsRef = useRef<number>(0);
   const activeAlertCodeRef = useRef<string | null>(null);
+  const lastNotifiedUpdateVersionRef = useRef<string>('');
 
   useEffect(() => {
     activeAlertCodeRef.current = activeAlert?.code ?? null;
@@ -461,7 +462,19 @@ export function App(): React.JSX.Element {
           }
         },
         onUpdateStatus: (upd) => {
-          if (active) setUpdateState(upd);
+          if (!active) return;
+          setUpdateState(upd);
+          if (
+            upd?.ready_to_restart &&
+            upd.latest_version &&
+            lastNotifiedUpdateVersionRef.current !== upd.latest_version
+          ) {
+            lastNotifiedUpdateVersionRef.current = upd.latest_version;
+            notify(
+              `后台检测到新版本 v${upd.latest_version} 并已校验就绪，可前往「设置」重启更新`,
+              'info',
+            );
+          }
         },
         onHudState: (st) => {
           if (active) setHudVisible(Boolean(st?.visible));
@@ -852,7 +865,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.6';
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.7';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,

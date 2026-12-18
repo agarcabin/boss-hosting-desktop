@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v0.3.1-beta.6`（`beta`，纪元 2）。
+- **本机快测版**：`v0.3.1-beta.7`（`beta`，纪元 2）。
 - **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
@@ -22,7 +22,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.6）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.7）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -70,9 +70,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.6）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.6）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.6）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.7）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.7）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.7）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -83,7 +83,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.1-beta.6、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.3.1-beta.7、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -127,7 +127,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.6`，Windows 清单为 `0.3.1.6`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.7`，Windows 清单为 `0.3.1.7`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -140,7 +140,7 @@ boss-hosting-desktop/
 
 - 已发布 beta.22 的内置升级入口遇到引擎锁可能拆散旧目录。固定路径安装使用独立恢复工具和官方发行包。恢复工具使用 Windows 扩展路径读取旧包、保存快照并原子归档事务，支持含中文和空格的深目录。修复版脚本使用同卷原子重命名和旧组件摘要清单，成功后保留完整旧配对备份。操作说明见[便携版升级与恢复](BETA22-PORTABLE-RECOVERY.md)。
 - **Beta 更新开关**：设置页新增「检测 Beta 版本更新」（`check_beta_updates`），默认不勾选（`false`），持久化保存在 `settings.json`。
-- **一键自检自动检查与准备**：每次 `system.self_check` 自动调用云端 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.6`（云端不可达时自动兜底查询 GitHub Releases API）。
+- **后台非阻塞自动更新检查与准备**：`system.self_check` 在 8 项快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.7`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
 - **关键防回退保护**：明确拦截历史预重置归档 `v0.1.0`（结合已知旧包 SHA-256、纪元截止时间 `2026-12-11T04:00:00Z` 与 `epoch >= 2` 校验），确保 `v0.0.1+` 绝不会误判旧 `v0.1.0` 为新版触发回退。
 - **安全下载与热更新**。便携 Beta.21 及后续版本从官方发布校验文件取得 ZIP 的 SHA-256。脚本在隔离暂存目录检查文件清单和摘要，再运行暂存宿主的只读配对预检。预检通过后才获取安装锁并成对替换宿主与引擎，保留 `runtime/` 和引擎目录外的配置。替换或启动调用失败时恢复上一对文件。恢复受阻时保留备份及恢复说明，释放锁后可用同一脚本重试。安装版启动已校验的 NSIS 升级包。
 - **Windows PowerShell 摘要兼容性**。应用脚本使用 .NET 流式计算 SHA-256，避免 Windows PowerShell 5.1 从 `pwsh` 继承模块路径时无法解析 `Get-FileHash`。暂存全量文件和安装卷上的宿主及引擎副本均须通过原有摘要比对。
@@ -203,6 +203,8 @@ boss-hosting-desktop/
 ---
 
 ## 三、当前待办与端云联调注意事项
+
+**0.3.1-beta.7 本机快测**。完成一键自检极速精简（保留 8 项核心快检：`boss_proc` / `boss_login` / `uia3` / `screenshot` / `anomaly` / `boss_published_jobs` / `secondary_display` / `config`，冷启动约 1.5–3 秒）：① `fetch_published_jobs` 从「职位」（`/job/list`）读到开放中岗位时绝不再二次跳「数据」页下拉框（当前在职位页 0 次切页、其余页最多 1 次切页，仅在职位页失败或空时兜底），继续缓存至 `cached_open_jobs` 供第二步零切页复用；② 将 `yesterday_performance` 移出阻塞式一键自检，改为后台独立异步任务在空闲且未运行托管、未执行自检时加锁静默抓取并上报平台；③ 将 `desktop_update`（保留防 `v0.1.0` 回退保护）与离线重试队列 flush 改为后台非阻塞线程执行，发现新版本通过 `event.update_status` 异步推送前端，不拖慢自检全绿与自动折叠流转；全仓版本号同步升至 `0.3.1-beta.7`（`app.manifest` `0.3.1.7`）。完整 Windows 制品仍走双分支打包流程。
 
 **0.3.1-beta.6 本机快测**。完成前后端全部 9 项优化：后端解除自动回复前台检测与暂缓并根治 `other`/回执误转人工、同事沟通仅读第一条与打招呼全链路提速、全链路保留 BOSS 候选人准确原名并格式化待人工时间戳、补齐自检逐项实时进度推送与上架岗位缓存复用、提供 `metrics_by_scope` 三维度统计与多岗独立复选/纯自动回复挂机并停用旧回复映射库回退；前端全面引入可折叠大标题卡片、改造托管页三步自动流转（一键自检实时指示灯 → 岗位映射多岗独立复选与目标步进器 → 操作台「运行看板 / 托管操作 / 候选人判断摘要」严格排序）、移除顶部 8 项昨日业绩块并在运行看板右上角新增 `本次 / 今日 / 累计` 切换、彻底清除 `来源已脱敏` 原样展示准确姓名、美化待人工时间戳并彻底移除旧「回复映射库」卡片。完整 Windows 制品仍走双分支打包流程。
 
@@ -285,6 +287,13 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.3.1-beta.7` — `2026-12-18`（一键自检极速精简：最多 1 次职位页跳转、昨日业绩后台空闲静默抓取与非阻塞更新检查）
+
+- **砍掉 `boss_published_jobs` 二次「数据」页下拉跳转**：`engine/adapters/boss_electron.py` `fetch_published_jobs()` 在 `职位`（`/job/list`）成功读到开放中在招岗位（`>= 1` 条）后直接跳过 `/data-recruit` 下拉二次合并（仅当 `职位` 页读取失败或返回空时兜底）；当前已在 `职位` 页时 `0` 次切页，其余页面最多 `1` 次切页并自动返回原页，继续写入 `cached_open_jobs` 供第二步零切页复用。
+- **昨日业绩移出一键自检改为后台空闲静默异步执行**：`engine/hosting_sidecar/server.py` 将 `yesterday_performance` 彻底移出 `system.self_check` / `system.self_check_status` 阻塞检查项；新增 `is_self_check_running()`、`is_idle_for_background_boss_ui()`、`schedule_background_yesterday_performance_sync()` 与 `_run_background_yesterday_performance_once()`，仅在未执行自检、未运行托管且非阻塞获取 `_boss_ui_lock` 时静默抓取昨日业绩并上报平台（自检后延迟空闲调度 + 周期空闲兜底），绝不抢占自检或托管页面。
+- **更新检查与离线重试队列非阻塞化**：`desktop_update` 移出阻塞式自检队列，改为后台线程异步调用 `_run_update_check()`（保留防 `v0.1.0` 回退保护）并经 `event.update_status` 推送前端；离线平台重试队列与错误报告队列 flush 同步改为后台线程异步触发。
+- **前后端 8 项快检清单与全仓版本对齐**：一键自检精简保留 8 项核心快检（`boss_proc`、`boss_login`、`uia3`、`screenshot`、`anomaly`、`boss_published_jobs`、`secondary_display`、`config`），前端 `HostingTab.tsx`、`App.tsx`、`ipc.ts`、`types/ipc.ts` 与预览 Mock 全面对齐；新增定向单测 `tests/test_beta7_self_check_streamline.py`；全仓版本同步升至 `0.3.1-beta.7`（`app.manifest` `0.3.1.7`）。
 
 ### 未发版集成更新 — `2026-12-18`（双引擎本地 OCR 升级与永久人才池 WebP 全量归档）
 

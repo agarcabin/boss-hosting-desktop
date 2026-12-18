@@ -7652,9 +7652,9 @@ class BossElectronAdapter:
            strictly extracts Row-1 published job title (stripping ``集``/``竞`` badges), Row-2
            company/city/salary subtitle, status (``开放中``/``待开放``/``已关闭``), and real-time
            counts (``看过我``, ``沟通过``, ``感兴趣``) while rejecting promo banners.
-        3. Position A (complement & dedup merge): When ``include_data_dropdown=True`` and
-           ``nav_data`` (or an open ``/data-recruit`` doc) is available, read the「数据」page
-           top-right「全部职位」dropdown and merge/deduplicate in-use titles with Position B.
+        3. Position A (fallback only): When ``include_data_dropdown=True`` and Position B
+           (「职位」/job/list) failed or returned no usable jobs, read the「数据」page
+           top-right「全部职位」dropdown as a fallback.
         4. Fallback: Recommend job selector dropdown or active recommend header.
         """
         state_info = self.detect_state(ax_timeout_s=0.35)
@@ -7821,8 +7821,14 @@ class BossElectronAdapter:
                     except Exception:
                         pass
 
-            # 2) Position A: Read「数据」page top-right「全部职位」dropdown to complement & dedup
-            if include_data_dropdown:
+            # 2) Position A (fallback only): Skip「数据」page dropdown completely whenever
+            # Position B (「职位」/job/list) already yielded usable jobs, preventing an extra jump.
+            has_primary_jobs = bool(
+                job_list_items
+                if include_closed
+                else [j for j in job_list_items if is_open_boss_job(j)]
+            )
+            if include_data_dropdown and not has_primary_jobs:
                 if win is not None and backend is not None and unsafe(self.discover_documents(win.hwnd, timeout_s=0.25)):
                     return {"ok": False, "code": "boss_operation_blocked", "jobs": []}
                 open_data_doc = self._find_doc_matching(

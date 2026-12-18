@@ -544,7 +544,6 @@ export function HostingTab({
       const result = await ipc.systemSelfCheck({
         include_screenshot: true,
         fetch_jobs: true,
-        sync_performance: true,
         verify_display_switch: false,
         check_updates: true,
         auto_download_update: true,
