@@ -50,28 +50,30 @@ _CANDIDATE_DECLINE_RE = re.compile(
     r"不考虑|不用了|暂不考虑|不感兴趣|不需要了|已经?找到(?:工作)?了|找到工作|不去|算了|太远了不想|不用联系"
 )
 _RECRUITER_FOLLOWUP_NUDGE_RE = re.compile(
-    r"刚才(?:给您)?发|看到吗|有看到|已读消息|还考虑|方便看|加个?微信|加一下微信|换个?微信|发您参考|随时联系|方便的话|有什么顾虑|担心哪方面"
+    r"刚才(?:给您)?发|看到吗|有看到|已读(?:消息|没回)|还没回|还考虑|方便看|加(?:一下|个|下)?微(?![博软信度波笑妙粒])|加(?:一下|个|下)?微信|换(?:一下|个|下)?微|发您参考|发您.{0,6}实拍|随时联系|方便的话|有(?:什么|啥)顾虑|担心哪方面|哪里不放心"
 )
 
-_CONCERN_INQUIRY_RE = re.compile(r"顾虑|担心|犹豫|考虑哪|哪方面|卡在|介意|不合适的地方")
+_CONCERN_INQUIRY_RE = re.compile(
+    r"顾虑|担心|犹豫|不放心|拿不准|不清楚|疑问|想了解|想确认|考虑哪|哪方面|卡在|介意|不合适|纠结|还有哪"
+)
 
 _PEER_READ_CONCERN_WECHAT_TEMPLATES: tuple[str, ...] = (
-    "您好，请问这边是有什么顾虑吗？{supplement}方便的话可以加一下微信，我把车间现场图和岗位详情单发您看看，细节都能细聊确认",
-    "您好，方便问下您主要担心哪方面吗，我可以再跟您对一下。{supplement}要不先加个微信，我把具体岗位说明、工作环境实拍发给您参考",
-    "您好，看您这边看了消息还没回复，是还有什么顾虑或者想了解的地方吗？{supplement}方便换个微信详聊一下，我把岗位详情单和现场视频发您看看",
+    "看您已读没回，是有啥顾虑吗？{supplement}方便加个微信？发您车间实拍看看",
+    "看您还没回，主要担心哪方面？{supplement}方便加微信发您岗位详情看看吗？",
+    "对岗位有啥顾虑都可以先问我。{supplement}加个微信发您现场实拍参考下？",
 )
 _PEER_READ_CONCERN_GENTLE_TEMPLATES: tuple[str, ...] = (
-    "您好，请问这边是有什么顾虑吗？{supplement}有任何担心的地方都可以直接跟我说，我帮您核实清楚",
-    "您好，方便问下您主要担心哪方面吗，我可以再跟您对一下。{supplement}有想确认的细节随时问我",
-    "您好，看您刚才看了消息，是还有什么顾虑或者不太确定的地方吗？{supplement}我这边都可以帮您补充说明",
+    "看您已读没回，是有啥顾虑吗？{supplement}有担心的地方随时问我",
+    "看您还没回，主要担心哪方面？{supplement}细节都可以跟您对一下",
+    "对岗位还有啥顾虑尽管说。{supplement}我帮您核实清楚",
 )
 
 _CONTEXT_TOPIC_SUPPLEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"工资|薪资|底薪|发薪|多少钱|综合|绩效|计件"), "薪资结构和发薪方式这边都可以给您列清楚，"),
-    (re.compile(r"住|宿舍|吃|餐|食堂|食宿"), "食宿和宿舍环境这块也可以先发实拍给您看看，"),
-    (re.compile(r"白班|夜班|倒班|班次|工时|几点|加班|休息|月休"), "排班节奏和作息时间都能提前跟您核对明白，"),
-    (re.compile(r"地址|在哪|位置|远|通勤|交通|厂址|地点"), "具体上班定位和周边通勤情况也能发您确认，"),
-    (re.compile(r"经验|年龄|学历|体检|面试|入职|要求"), "岗位上岗要求和面试流程都可以提前帮您对好，"),
+    (re.compile(r"工资|薪资|底薪|发薪|多少钱|综合|绩效|计件"), "薪资和发薪日都能给您列清楚。"),
+    (re.compile(r"住|宿舍|吃|餐|食堂|食宿"), "吃住和宿舍环境都有实拍。"),
+    (re.compile(r"白班|夜班|倒班|班次|工时|几点|加班|休息|月休"), "班次和工时都能提前对清楚。"),
+    (re.compile(r"地址|在哪|位置|远|通勤|交通|厂址|地点"), "上班定位和通勤都能发您看。"),
+    (re.compile(r"经验|年龄|学历|体检|面试|入职|要求"), "没经验也能带，入职很简单。"),
 )
 
 
@@ -80,7 +82,7 @@ def _extract_peer_read_context_supplement(
     *,
     job_title: str = "",
 ) -> str:
-    """Derive a brief, natural job/context supplement from recent chat messages and job title."""
+    """Derive a brief, spoken-HR job/context supplement (10-18 chars) from recent chat and job title."""
     recent_cand = " ".join(str(m.get("text") or "") for m in dialogue[-8:] if m.get("role") == "candidate")
     recent_all = " ".join(str(m.get("text") or "") for m in dialogue[-8:])
     for text_scope in (recent_cand, recent_all):
@@ -91,8 +93,11 @@ def _extract_peer_read_context_supplement(
                 return supplement
     clean_job = " ".join(str(job_title or "").split()).strip()
     if clean_job and clean_job not in ("岗位", "职位", "当前对话岗位"):
-        return f"关于「{clean_job}」的岗位核心条件和现场情况都可以再跟您细对，"
-    return "这个岗位的核心条件和工作环境都可以再跟您细对，"
+        short_job = clean_job.split("+")[-1].strip() if "+" in clean_job else clean_job
+        if len(short_job) > 10:
+            short_job = short_job[:10]
+        return f"{short_job}班次吃住都能细对。"
+    return "薪资班次和吃住都能跟您细对。"
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -706,11 +711,12 @@ class FollowUpController:
                 conv_key = str(dialog.get("native_conversation_id") or conv_id or "").strip()
                 ex_counts = self.auto_reply._get_exchange_counts(conv_key) if conv_key else {}
                 guidance_prompt = (
-                    "对方已读未回，请先自然询问对方有什么顾虑或担心哪方面，再结合当前聊天上下文与该岗位核心条件稍作补充回应"
+                    "对方已读未回。请用真人HR微信口语短句（1-2条、至多3条短气泡，单条10-24字，总字数不超过46字，禁客套套话、禁连续两句问顾虑）："
+                    "简短问一句有什么顾虑，点出1个岗位亮点（薪资/班次/吃住/经验门槛）"
                     + (
-                        "，不要重复索要已有联系方式。"
+                        "，不重复索要已有联系方式。"
                         if has_wechat
-                        else "，最后重点自然引导加微信（可发车间现场图、岗位详情单并细聊确认细节）。"
+                        else "，顺带一句简短加微信发实拍或岗位详情（整轮只允许提1次加微）。"
                     )
                 )
                 snapshot = {
@@ -769,17 +775,43 @@ class FollowUpController:
             except Exception:
                 sim_fn = lambda a, b: a.strip() == b.strip()
             if not any(sim_fn(seg, prev) for seg in cloud_segments for prev in recruiter_recent):
-                joined = " ".join(cloud_segments)
-                enriched = list(cloud_segments)
-                if not _CONCERN_INQUIRY_RE.search(joined):
-                    enriched.insert(0, "您好，请问这边是有什么顾虑吗？方便问下您主要担心哪方面，我可以再跟您对一下")
-                if not has_wechat and not ear.WECHAT_GUIDANCE_RE.search(" ".join(enriched)):
-                    enriched.append("方便的话可以加一下微信，我把车间现场图和岗位详情单发您细聊确认")
                 try:
-                    from segmentation import balance_reply_segments
-
-                    enriched = balance_reply_segments(enriched, max_segments=3)
+                    from segmentation import (
+                        WECHAT_INTENT_RE,
+                        balance_reply_segments,
+                        deduplicate_reply_segments,
+                    )
                 except Exception:
+                    WECHAT_INTENT_RE = ear.WECHAT_GUIDANCE_RE  # type: ignore[assignment]
+                    balance_reply_segments = None  # type: ignore[assignment]
+                    deduplicate_reply_segments = None  # type: ignore[assignment]
+
+                max_wx = 0 if has_wechat else 1
+                enriched = list(cloud_segments)
+                if deduplicate_reply_segments is not None:
+                    enriched = deduplicate_reply_segments(
+                        enriched,
+                        max_wechat=max_wx,
+                        dedup_concern=True,
+                    )
+                joined = " ".join(enriched)
+                if not _CONCERN_INQUIRY_RE.search(joined):
+                    enriched.insert(0, "看您已读没回，是有啥顾虑吗？")
+                joined_after_concern = " ".join(enriched)
+                has_wx_intent = bool(
+                    ear.WECHAT_GUIDANCE_RE.search(joined_after_concern)
+                    or WECHAT_INTENT_RE.search(joined_after_concern)
+                )
+                if not has_wechat and not has_wx_intent:
+                    enriched.append("方便加个微信？发您车间实拍看看")
+                if balance_reply_segments is not None:
+                    enriched = balance_reply_segments(
+                        enriched,
+                        max_segments=3,
+                        max_wechat=max_wx,
+                        dedup_concern=True,
+                    )
+                else:
                     enriched = enriched[:3]
                 gen_result = {
                     **gen_result,
@@ -904,6 +936,17 @@ class FollowUpController:
             return {"ok": False, "action": "error", "reason": err_reason}
 
         full_text = " ".join(segments)
+        self.auto_reply.record_auto_sent_ledger(
+            dialog=dialog,
+            conv_id=conv_id,
+            segments=list(send_res.get("sent_texts") or segments),
+            full_text=full_text,
+            reply_source="auto_followup",
+            name_owner=name_owner,
+            candidate_name=candidate_name,
+            job_title=job_title,
+            native_msg_ids=tuple(send_res.get("automatic_ids") or ()),
+        )
         if conv_key:
             self.state_store.mark_followup_sent(
                 conv_key,
@@ -940,9 +983,11 @@ class FollowUpController:
             )
 
         # Re-sync updated dialog history (including follow-up reply & exchange card)
+        post_dialog_for_flags: dict[str, Any] = dialog
         with contextlib.suppress(Exception):
             post_dialog = self.boss.read_current_chat_dialog(known_job_titles=self.auto_reply._known_boss_job_titles())
             if post_dialog.get("ok") and not post_dialog.get("native_identity_conflict"):
+                post_dialog_for_flags = post_dialog
                 self.auto_reply.sync_opened_dialog_history(
                     post_dialog,
                     mapping_info=mapping_info,
@@ -954,6 +999,11 @@ class FollowUpController:
                 )
 
         linkage = ear.sent_reply_chat_linkage(dialog, name_owner or archive_scope)
+        merged_ex_details = ear.extract_dialog_exchange_details(
+            post_dialog_for_flags,
+            exchange_result=exchange_result,
+            existing=ear.extract_dialog_exchange_details(dialog),
+        )
         self.auto_reply._persist_sent_reply(
             candidate_alias=alias,
             candidate_name=linkage["candidate_name"],
@@ -970,6 +1020,8 @@ class FollowUpController:
             name_source=dialog,
             name_owner=name_owner,
             exchange_result=exchange_result,
+            exchange_flags=merged_ex_details,
+            reply_source="auto_followup",
         )
         self._log("info", f"已发送已读未回跟进回复：{alias}（{job_title}）")
         return {

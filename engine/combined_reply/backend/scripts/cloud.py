@@ -19,7 +19,7 @@ import urllib.request
 from contextlib import nullcontext
 from difflib import SequenceMatcher
 from credentials import load_bundled_setting, load_key
-from segmentation import balance_reply_segments, split_reply_text
+from segmentation import WECHAT_INTENT_RE, balance_reply_segments, deduplicate_reply_segments, split_reply_text
 
 _ENGINE_ROOT = str(Path(__file__).resolve().parents[3])
 if _ENGINE_ROOT not in sys.path:
@@ -98,7 +98,10 @@ DEFAULT_FALLBACK_REPLIES = (
 )
 FALLBACK_SELECTOR = random.choice
 CONTACT_REQUEST = re.compile(
-    r'联系(?:方式|电话)|微信|手机号|电话号码|留个?号|加个?[vV]|'
+    r'联系(?:方式|电话)|微信|微信号|企微|企业微信|绿泡泡|[vV]信|威信|薇信|'
+    r'(?:加|换|留|发|给|走)(?:一下|个|下|我|我的|咱|咱们|你|您)?微(?![博软信度波笑妙粒])|'
+    r'手机号|电话号码|留个?号|(?:加|换|留)(?:一下|个|下)?[vV][xX]?|'
+    r'(?<![A-Za-z0-9])[vVwW][xX](?![A-Za-z0-9])|[vV]上(?:聊|联系|沟通|发)|'
     r'留.{0,4}电话|电话联系|交换电话|打个?电话|(?:加我|加个我|加下我)')
 CONTACT_RECEIVED_ACK = '收到，那我们在v上继续联系'
 RECRUITING_ASSISTANT = '我是这边的招聘助理，可以帮您核对岗位信息'
@@ -112,6 +115,7 @@ IDENTITY_DISCLOSURE = re.compile(
     r'(?:机器人|人机|人工智能|自动回复|AI)(?:\b|[助招生回在为，,。！!?？])'
     r'|(?:^|我|这边)(?:不|并非)(?:是)?(?:活人|人类|人)(?:$|[，,。！!?？])', re.I)
 REPLY_GUIDANCE = (
+    '语气像真人一线招聘HR微信短句聊天，通常1-2条、至多3条短气泡（单条尽量10-28字），直答核心亮点或疑虑，禁长篇客套套话，同一轮严禁语义重复或重复引导加微。'
     '身份问题只说明是这边的招聘助理，负责核对岗位信息。'
     '追问工作地点只用岗位资料明确的区、县或县级市，未核实则改问其他筛选项。'
     '工作地点追问不要带公司名称。工作餐是否免费、每天供几顿、每餐价格和支付方式分别判断，'
@@ -1691,8 +1695,11 @@ def similar_reply(left, right):
 def contact_already_available(dialogue):
     from reply_records import extract_contacts
 
-    if any(re.search(r'微信|联系方式|电话|留个号|加个[vV]', message['text'])
-           for message in dialogue if message['role'] == 'recruiter'):
+    if any(
+        CONTACT_REQUEST.search(message.get('text') or '')
+        or WECHAT_INTENT_RE.search(message.get('text') or '')
+        for message in dialogue if message.get('role') == 'recruiter'
+    ):
         return True
     contacts = extract_contacts([
         message for message in dialogue if message.get('role') == 'candidate'])
@@ -1783,6 +1790,11 @@ def can_invite_contact(request, dialogue):
 def add_reply_guidance(request, result):
     result = lead_reply_with_direct_answer(result)
     result = guide_after_fallback(request, result)
+    if result.get('action') == 'reply' and result.get('segments'):
+        max_wx = 0 if request.get('wechat_already_requested') is True else 1
+        deduped_segs = deduplicate_reply_segments(result['segments'], max_wechat=max_wx)
+        if deduped_segs and deduped_segs != list(result['segments']):
+            result = dict(result, segments=deduped_segs, text=' '.join(deduped_segs))
     if result.get('action') != 'reply' or request.get('wechat_already_requested') is not False:
         return result
     groups = result.get('items') or []
@@ -1794,14 +1806,18 @@ def add_reply_guidance(request, result):
     tail = [messages[i]['text'] for i in _burst_indices(snapshot)]
     if not tail or not any(not _smalltalk(text) for text in tail):
         return result
-    if CONTACT_REQUEST.search(result['text']):
+    if CONTACT_REQUEST.search(result['text']) or WECHAT_INTENT_RE.search(result['text']):
         return dict(result, wechat_guided=True)
     if (not can_invite_contact(request, dialogue)
             or result.get('handoff')
             or re.search(r'不用|不考虑|不加|不想|就在平台|平台聊|先不|先别', ' '.join(tail))):
         return result
     phrase = contact_guidance(snapshot)
-    return dict(append_guidance(result, phrase), wechat_guided=True)
+    guided = append_guidance(result, phrase)
+    balanced_segs = balance_reply_segments(guided.get('segments') or [], max_segments=3, max_wechat=1)
+    if balanced_segs:
+        guided = dict(guided, segments=balanced_segs, text=' '.join(balanced_segs))
+    return dict(guided, wechat_guided=True)
 
 
 def contact_guidance(snapshot):
@@ -1810,8 +1826,8 @@ def contact_guidance(snapshot):
     family = next((name for name, pattern in JOB_FAMILY_RULES
                    if pattern.search(job_text)), '')
     if family in ('factory', 'warehouse'):
-        return '要不您加一下我的微信，我把工厂环境和工作内容的照片或视频发给您看看'
-    return '要不您加一下我的微信，我把工作详细内容和工作详细要求发给您看看'
+        return '方便加个微信？发您车间实拍看看'
+    return '方便加个微信？发您岗位详情看看'
 
 
 def lead_reply_with_direct_answer(result):
@@ -2010,6 +2026,7 @@ def finalize_reply(snapshot, result):
             group['text'] = ' '.join(group['segments'])
         segments = [part for part in
                     (strip_salutation(text) for text in segments) if part]
+    segments = deduplicate_reply_segments(segments, max_wechat=1)
     output = dict(result, segments=segments, text=' '.join(segments))
     if result.get('items'):
         output['items'] = kept

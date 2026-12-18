@@ -5949,9 +5949,10 @@ class SidecarServer:
                         item.update(conversation_key=conversation_key, chat_link_state="linked")
         try:
             prefs = self._open_reply_preferences()
-            ex_status_map = prefs.data.get("conversation_exchange_status")
-            if not isinstance(ex_status_map, dict):
-                ex_status_map = {}
+            ex_status_map = dict(prefs.data.get("conversation_exchange_status") or {}) if isinstance(prefs.data.get("conversation_exchange_status"), dict) else {}
+            if hasattr(self.auto_reply_controller, "load_conversation_exchange_map"):
+                with contextlib.suppress(Exception):
+                    ex_status_map.update(self.auto_reply_controller.load_conversation_exchange_map(record_owner=account_key))
             owned_replies: list[dict[str, Any]] = []
             seen_rids: set[str] = set()
             for storage_key in ("sent_replies", "reply_records"):
@@ -5979,6 +5980,9 @@ class SidecarServer:
                     item["wechat_exchanged"] = bool(g_link.get("wechat_exchanged"))
                     item["phone_exchanged"] = bool(g_link.get("phone_exchanged"))
                     item["resume_exchanged"] = bool(g_link.get("resume_exchanged"))
+                    item["exchanged_wechat"] = g_link.get("exchanged_wechat")
+                    item["exchanged_phone"] = g_link.get("exchanged_phone")
+                    item["exchanged_resume"] = g_link.get("exchanged_resume")
                     item["chat_link_state"] = "linked"
                     if not item.get("conversation_key") and g_link.get("conversation_key"):
                         item["conversation_key"] = g_link["conversation_key"]
@@ -5988,6 +5992,9 @@ class SidecarServer:
                     item.setdefault("wechat_exchanged", False)
                     item.setdefault("phone_exchanged", False)
                     item.setdefault("resume_exchanged", False)
+                    item.setdefault("exchanged_wechat", None)
+                    item.setdefault("exchanged_phone", None)
+                    item.setdefault("exchanged_resume", None)
         except Exception:
             for item in items:
                 item.setdefault("replied", False)
@@ -5995,6 +6002,9 @@ class SidecarServer:
                 item.setdefault("wechat_exchanged", False)
                 item.setdefault("phone_exchanged", False)
                 item.setdefault("resume_exchanged", False)
+                item.setdefault("exchanged_wechat", None)
+                item.setdefault("exchanged_phone", None)
+                item.setdefault("exchanged_resume", None)
         if not self._record_account_is_current(owner, account_key, strict=True):
             raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         return {
@@ -6041,9 +6051,10 @@ class SidecarServer:
 
         try:
             prefs = self._open_reply_preferences()
-            ex_status_map = prefs.data.get("conversation_exchange_status")
-            if not isinstance(ex_status_map, dict):
-                ex_status_map = {}
+            ex_status_map = dict(prefs.data.get("conversation_exchange_status") or {}) if isinstance(prefs.data.get("conversation_exchange_status"), dict) else {}
+            if hasattr(self.auto_reply_controller, "load_conversation_exchange_map"):
+                with contextlib.suppress(Exception):
+                    ex_status_map.update(self.auto_reply_controller.load_conversation_exchange_map(record_owner=account_key))
             takeovers_data = self._read_reply_takeovers(account_key, preferences=prefs.data)
             rows = []
             seen = set()
@@ -6078,7 +6089,15 @@ class SidecarServer:
                 source_name = str(row.get("candidate_name") or "").strip()
                 if not name and source_name and source_name != "候选人" and not source_name.startswith(("候选人#", "未知")):
                     name = source_name
-                ex_flags = record_linking.resolve_reply_exchange_flags(row, exchange_status_map=ex_status_map)
+                ex_details = record_linking.resolve_reply_exchange_details(row, exchange_status_map=ex_status_map)
+                q_sum_raw = str(row.get("question_summary") or row.get("question") or "")
+                norm_src = record_linking.normalize_reply_source(
+                    row.get("reply_source") or row.get("source"),
+                    question_summary=q_sum_raw,
+                    needs_verification=bool(row.get("needs_verification")),
+                )
+                src_label = record_linking.format_reply_source_label(norm_src)
+                raw_track = str(row.get("knowledge_track") or "公开轨 (external)").replace("自动 RAG", "托管回复")
                 sent_records.append(
                     {
                         "id": record_id,
@@ -6092,12 +6111,17 @@ class SidecarServer:
                         "conversation_key": str(row.get("conversation_key") or "") or None,
                         "candidate_uid": str(row.get("candidate_uid") or "") or None,
                         "job_title": str(row.get("job_title") or row.get("job") or ""),
-                        "question_summary": llm_client.redact_pii(str(row.get("question_summary") or row.get("question") or ""))[:160],
+                        "question_summary": llm_client.redact_pii(q_sum_raw)[:160],
                         "reply_text": llm_client.redact_pii(str(row.get("reply_text") or row.get("reply") or ""))[:240],
-                        "knowledge_track": str(row.get("knowledge_track") or "公开轨 (external)"),
-                        "wechat_exchanged": bool(ex_flags["wechat_exchanged"]),
-                        "phone_exchanged": bool(ex_flags["phone_exchanged"]),
-                        "resume_exchanged": bool(ex_flags["resume_exchanged"]),
+                        "reply_source": norm_src,
+                        "reply_source_label": src_label,
+                        "knowledge_track": raw_track,
+                        "wechat_exchanged": bool(ex_details["wechat_exchanged"]),
+                        "phone_exchanged": bool(ex_details["phone_exchanged"]),
+                        "resume_exchanged": bool(ex_details["resume_exchanged"]),
+                        "exchanged_wechat": ex_details.get("exchanged_wechat"),
+                        "exchanged_phone": ex_details.get("exchanged_phone"),
+                        "exchanged_resume": ex_details.get("exchanged_resume"),
                     }
                 )
         except (OSError, ValueError, sqlite3.Error):
@@ -6420,7 +6444,7 @@ class SidecarServer:
                     "candidate_alias": clean_cid,
                     "candidate_name": None if clean_cid == "候选人" else clean_cid,
                     "job_title": str(row.get("job") or "未知岗位"),
-                    "reason": llm_client.redact_pii(str(row.get("reason") or "已转人工接管")),
+                    "reason": llm_client.redact_pii(str(row.get("reason") or "已转人工回复")),
                     "created_at": display_time,
                     "created_at_iso": iso_time,
                     "updated_at_ts": epoch_ts,
@@ -6571,26 +6595,35 @@ class SidecarServer:
         with contextlib.closing(sqlite3.connect(database, uri=True, timeout=2)) as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")
-            has_owners = db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'handoff_owners'"
-            ).fetchone()
-            handoff_cols = {row[1] for row in db.execute("PRAGMA table_info(handoffs)").fetchall()}
-            cand_col = ", h.candidate_name" if "candidate_name" in handoff_cols else ""
-            # Legacy stores without an owners table still require a verified chat.
-            owners = "handoff_owners" if has_owners else "(SELECT NULL AS conversation, NULL AS owner WHERE 0)"
-            handoff_rows = [
-                dict(r)
-                for r in db.execute(
-                    f"""SELECT h.conversation, h.question, h.reason, h.source, h.created, h.updated{cand_col}
-                       FROM handoffs h LEFT JOIN {owners} o USING (conversation)
-                       WHERE ? <> '' AND (o.owner = ? OR (
-                           o.conversation IS NULL AND h.conversation IN (SELECT value FROM json_each(?))
-                       ))
-                       ORDER BY h.updated DESC LIMIT 100""",
-                    (account_key, account_key, json.dumps(sorted(verified_chats))),
-                )
-            ]
-            control = db.execute("SELECT value FROM settings WHERE key = 'control'").fetchone()
+            tables = {
+                row[0]
+                for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            }
+            if "handoffs" in tables:
+                has_owners = "handoff_owners" in tables
+                handoff_cols = {row[1] for row in db.execute("PRAGMA table_info(handoffs)").fetchall()}
+                cand_col = ", h.candidate_name" if "candidate_name" in handoff_cols else ""
+                # Legacy stores without an owners table still require a verified chat.
+                owners = "handoff_owners" if has_owners else "(SELECT NULL AS conversation, NULL AS owner WHERE 0)"
+                handoff_rows = [
+                    dict(r)
+                    for r in db.execute(
+                        f"""SELECT h.conversation, h.question, h.reason, h.source, h.created, h.updated{cand_col}
+                           FROM handoffs h LEFT JOIN {owners} o USING (conversation)
+                           WHERE ? <> '' AND (o.owner = ? OR (
+                               o.conversation IS NULL AND h.conversation IN (SELECT value FROM json_each(?))
+                           ))
+                           ORDER BY h.updated DESC LIMIT 100""",
+                        (account_key, account_key, json.dumps(sorted(verified_chats))),
+                    )
+                ]
+            else:
+                handoff_rows = []
+            control = (
+                db.execute("SELECT value FROM settings WHERE key = 'control'").fetchone()
+                if "settings" in tables
+                else None
+            )
         return {
             "control": control[0] if control else None,
             "counts": {},

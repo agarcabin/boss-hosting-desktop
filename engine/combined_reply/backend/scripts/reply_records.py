@@ -53,20 +53,31 @@ def reply_text_matches(body, text):
 _WECHAT = re.compile(
     r'(?:微信|wechat|weixin|vx|wx|v信|威信|薇信)'
     r'\s*(?:账号|号码|号|id)?\s*(?:是|为)?\s*[:：=\s]*'
-    r'([A-Za-z][A-Za-z0-9_-]{5,19}|1[3-9]\d{9})(?![A-Za-z0-9_-])',
+    r'([A-Za-z_][A-Za-z0-9_-]{4,35}|1[3-9]\d{9})(?![A-Za-z0-9_-])',
     re.IGNORECASE,
 )
 _WECHAT_CARD_EXCHANGE = re.compile(
-    r'(?:\[交换微信\]\s*([A-Za-z0-9_-]{5,24})|'
-    r'的微信号\s*[:：]?\s*[\r\n\s]*([A-Za-z0-9_-]{5,24})|'
+    r'(?:\[交换微信\]\s*([A-Za-z0-9_-]{5,36})(?![A-Za-z0-9_-])|'
+    r'(?:的微信号|对方微信号?|微信号|微信已交换)\s*[:：]?\s*[\r\n\s]*([A-Za-z0-9_-]{5,36})(?![A-Za-z0-9_-])|'
+    r'(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{5,36})\s*[\r\n\s]*复制微信号|'
     r'复制微信号)',
     re.IGNORECASE | re.S,
 )
 _PHONE_CARD_EXCHANGE = re.compile(
-    r'(?:\[交换电话\]\s*(1[3-9]\d{9})|'
-    r'(?:的手机号|的手机号码)\s*[:：]?\s*[\r\n\s]*(1[3-9]\d{9})|'
+    r'(?:\[交换(?:电话|手机号?)\]\s*(1[3-9]\d(?:[ -]?\d){8})(?!\d)|'
+    r'(?:的手机号|的手机号码|对方手机号?|电话已交换)\s*[:：]?\s*[\r\n\s]*(1[3-9]\d(?:[ -]?\d){8})(?!\d)|'
+    r'(?<!\d)(1[3-9]\d(?:[ -]?\d){8})\s*[\r\n\s]*复制(?:手机号|电话号码)|'
     r'复制(?:手机号|电话号码))',
     re.IGNORECASE | re.S,
+)
+_RESUME_FILE_RE = re.compile(
+    r'([^\r\n\[\]<>:"/\\|?*]{1,80}\.(?:pdf|docx?|wps|rtf|png|jpe?g))(?![A-Za-z0-9])',
+    re.IGNORECASE,
+)
+_RESUME_TITLE_NOISE_RE = re.compile(
+    r'^(?:\[(?:简历卡片|交换简历|附件卡片|系统消息)\]\s*)+|'
+    r'(?:点击查看(?:附件)?简历|立即查看|查看简历|点击下载|下载简历|预览简历|对方(?:已)?发送了?(?:一份)?(?:附件)?简历|已发送简历|同意|拒绝|\b\d+(?:\.\d+)?\s*[KMGT]?B\b)',
+    re.IGNORECASE,
 )
 _EXCHANGE_PENDING_REQUEST = re.compile(
     r'我想要和您交换(?:微信|电话|手机号|简历|联系方式).*?(?:您是否同意|是否同意)',
@@ -117,24 +128,68 @@ def _phone_value(text):
     return digits if len(digits) == 11 else ''
 
 
+_GENERIC_CONTACT_PLACEHOLDERS = frozenset({'已交换微信', '已交换电话', '已交换简历'})
+
+
 def _wechat_value(text):
     raw = text or ''
-    card_m = _WECHAT_CARD_EXCHANGE.search(raw)
-    if card_m:
-        val = (card_m.group(1) or card_m.group(2) or '').strip('_-')
+    for card_m in _WECHAT_CARD_EXCHANGE.finditer(raw):
+        val = (card_m.group(1) or card_m.group(2) or card_m.group(3) or '').strip('_-')
         if len(val) >= 5:
             return val
-        if '复制微信号' in raw:
-            return '已交换微信'
     match = _WECHAT.search(raw)
-    if not match:
+    if match:
+        value = match.group(1).strip('_-')
+        if len(value) >= 5:
+            return value
+    if '复制微信号' in raw:
+        return '已交换微信'
+    return ''
+
+
+def extract_resume_name_or_status(text, role='', *, kind='', card_type='', exchange_state=''):
+    """Extract a real resume filename/title from an attachment or exchange card, or ``'已交换简历'``."""
+    raw = str(text or '').strip()
+    kind_l = str(kind or '').strip().lower()
+    ctype_l = str(card_type or '').strip().lower()
+    state_l = str(exchange_state or '').strip().lower()
+
+    if state_l == 'request' or _EXCHANGE_PENDING_REQUEST.search(raw):
         return ''
-    value = match.group(1).strip('_-')
-    return value if len(value) >= 6 else ''
+
+    file_m = _RESUME_FILE_RE.search(raw)
+    if file_m:
+        fname = _RESUME_TITLE_NOISE_RE.sub('', file_m.group(1)).strip(' -:：·|_')
+        if fname and (
+            '简历' in raw
+            or kind_l == 'attachment'
+            or ctype_l in ('resume', 'resume_exchange')
+            or fname.lower().endswith(('.pdf', '.doc', '.docx', '.wps'))
+        ):
+            return fname
+
+    is_resume_card = (
+        (kind_l == 'attachment' and (ctype_l == 'resume' or '简历' in raw))
+        or (kind_l == 'contact_exchange' and ctype_l == 'resume_exchange' and state_l == 'exchanged')
+    )
+    if is_resume_card:
+        for line in raw.splitlines():
+            cleaned = _RESUME_TITLE_NOISE_RE.sub('', line).strip(' -:：·|_')
+            if cleaned and '简历' in cleaned and len(cleaned) <= 64 and not _RESUME_ASK.search(cleaned):
+                if cleaned not in ('简历', '附件简历', '在线简历', '交换简历', '交换简历成功'):
+                    return cleaned
+        return '已交换简历'
+
+    return _resume_value(raw, role)
 
 
 def _resume_value(text, role):
     text = text or ''
+    file_m = _RESUME_FILE_RE.search(text)
+    if file_m and ('简历' in text or file_m.group(1).lower().endswith(('.pdf', '.doc', '.docx', '.wps'))):
+        fname = _RESUME_TITLE_NOISE_RE.sub('', file_m.group(1)).strip(' -:：·|_')
+        if fname:
+            return fname
     if '简历' not in text:
         return ''
     if role == 'recruiter' and (
@@ -143,7 +198,7 @@ def _resume_value(text, role):
         return ''
     if role == 'candidate' and re.search(r'(?:发我|给我).{0,6}简历', text):
         return ''
-    if role in ('candidate', 'recruiter') and _RESUME_EXCHANGE.search(text):
+    if role in ('candidate', 'recruiter', 'system') and _RESUME_EXCHANGE.search(text):
         return '已交换简历'
     if role == 'candidate' and re.search(r'(?:这|那就)?是?我的简历|简历如下|简历在这里', text):
         return '已交换简历'
@@ -154,9 +209,14 @@ def _set_contact(contacts, key, value, role, at, evidence):
     if not value:
         return
     current = contacts.get(key) or {}
-    if current.get('value') and current.get('role') == 'candidate':
+    cur_val = str(current.get('value') or '')
+    cur_is_placeholder = cur_val in _GENERIC_CONTACT_PLACEHOLDERS
+    new_is_placeholder = str(value) in _GENERIC_CONTACT_PLACEHOLDERS
+    if cur_val and not cur_is_placeholder and new_is_placeholder:
         return
-    if current.get('value') == value and current.get('role') == role:
+    if cur_val and not cur_is_placeholder and current.get('role') == 'candidate' and cur_val != value:
+        return
+    if cur_val == value and current.get('role') == role:
         return
     contacts[key] = {
         'value': value,
@@ -190,31 +250,39 @@ def extract_contacts(messages, existing=None):
             continue
         phone = _phone_value(text)
         wechat = _wechat_value(text)
-        phone_card_m = _PHONE_CARD_EXCHANGE.search(text)
-        if phone_card_m:
-            phone = (phone_card_m.group(1) or phone_card_m.group(2) or phone or '已交换电话')
+        for phone_card_m in _PHONE_CARD_EXCHANGE.finditer(text):
+            raw_p = phone_card_m.group(1) or phone_card_m.group(2) or phone_card_m.group(3) or ''
+            digits_p = re.sub(r'\D', '', raw_p)
+            if len(digits_p) == 11:
+                phone = digits_p
+                break
+        if not phone and _PHONE_CARD_EXCHANGE.search(text):
+            phone = '已交换电话'
         labeled_phone = _PHONE_LABEL.search(text)
         if labeled_phone:
             phone = re.sub(r'\D', '', labeled_phone.group(1))
         elif phone and phone == wechat:
             phone = ''
-        if phone:
+        if phone and phone != '已交换电话':
             last_phone = phone
         same_number = re.search(r'微信.{0,6}(?:同号|同手机|一样)', text)
-        if not wechat and (phone or last_phone) and same_number:
-            wechat = phone or last_phone
+        if (not wechat or wechat == '已交换微信') and ((phone and phone != '已交换电话') or last_phone) and same_number:
+            wechat = (phone if phone and phone != '已交换电话' else last_phone)
         if kind == 'contact_exchange' and exchange_state == 'exchanged':
             if card_type == 'wechat_exchange' and not wechat:
                 wechat = '已交换微信'
             elif card_type == 'phone_exchange' and not phone:
                 phone = '已交换电话'
             elif card_type == 'resume_exchange':
-                _set_contact(contacts, 'resume', '已交换简历', role or 'candidate', at, text)
+                res_name = extract_resume_name_or_status(
+                    text, role, kind=kind, card_type=card_type, exchange_state=exchange_state
+                )
+                _set_contact(contacts, 'resume', res_name or '已交换简历', role or 'candidate', at, text)
         _set_contact(contacts, 'wechat', wechat, role, at, text)
         _set_contact(contacts, 'phone', phone, role, at, text)
-        resume = _resume_value(text, role)
-        if not resume and kind == 'attachment' and (card_type == 'resume' or '简历' in text):
-            resume = '已交换简历'
+        resume = extract_resume_name_or_status(
+            text, role, kind=kind, card_type=card_type, exchange_state=exchange_state
+        )
         if resume:
             _set_contact(contacts, 'resume', resume, role, at, text)
     for key in ('wechat', 'phone'):

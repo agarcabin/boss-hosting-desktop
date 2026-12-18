@@ -121,12 +121,88 @@ def extract_primary_candidate_uids(row: dict[str, Any]) -> set[str]:
     return ids
 
 
+_EXCHANGE_VALUE_PLACEHOLDERS: frozenset[str] = frozenset({
+    "",
+    "否",
+    "无",
+    "未交换",
+    "none",
+    "null",
+})
+
+
+def normalize_reply_source(raw: Any, *, question_summary: str = "", needs_verification: bool = False) -> str:
+    """Normalize reply source code to ``auto_rag`` / ``auto_followup`` / ``fallback`` / ``manual``."""
+    s = str(raw or "").strip().lower()
+    if s in ("auto_followup", "followup", "peer_read_unreplied") or "自动跟进" in str(question_summary or ""):
+        return "auto_followup"
+    if s in ("fallback",) or (not s and needs_verification):
+        return "fallback"
+    if s in ("manual", "manual_takeover", "human", "人工", "人工接管", "人工回复"):
+        return "manual"
+    return "auto_rag"
+
+
+def format_reply_source_label(raw: Any, *, question_summary: str = "", needs_verification: bool = False) -> str:
+    """Return user-facing Chinese reply source label: ``托管回复`` or ``人工回复``."""
+    norm = normalize_reply_source(raw, question_summary=question_summary, needs_verification=needs_verification)
+    if norm == "manual":
+        return "人工回复"
+    return "托管回复"
+
+
+def _pick_real_exchange_value(
+    sources: list[dict[str, Any]],
+    primary_keys: tuple[str, ...],
+    contact_channel: str,
+    *,
+    allow_status_label: bool = False,
+    status_placeholders: frozenset[str] = frozenset(),
+) -> str | None:
+    best_status: str | None = None
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        candidates: list[Any] = [src.get(k) for k in primary_keys]
+        contacts = src.get("contacts")
+        if isinstance(contacts, dict):
+            ch = contacts.get(contact_channel)
+            if isinstance(ch, dict):
+                candidates.append(ch.get("value"))
+            elif isinstance(ch, str):
+                candidates.append(ch)
+        for val in candidates:
+            text = " ".join(str(val or "").split()).strip()
+            if not text or text.lower() in _EXCHANGE_VALUE_PLACEHOLDERS:
+                continue
+            if text in status_placeholders:
+                if allow_status_label and best_status is None:
+                    best_status = text
+                continue
+            return text
+    return best_status
+
+
 def resolve_reply_exchange_flags(
     row: dict[str, Any],
     *,
     exchange_status_map: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, bool]:
     """Resolve ``wechat_exchanged`` / ``phone_exchanged`` / ``resume_exchanged`` for one reply row."""
+    details = resolve_reply_exchange_details(row, exchange_status_map=exchange_status_map)
+    return {
+        "wechat_exchanged": bool(details["wechat_exchanged"]),
+        "phone_exchanged": bool(details["phone_exchanged"]),
+        "resume_exchanged": bool(details["resume_exchanged"]),
+    }
+
+
+def resolve_reply_exchange_details(
+    row: dict[str, Any],
+    *,
+    exchange_status_map: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Resolve boolean exchange flags + real extracted ``exchanged_wechat`` / ``exchanged_phone`` / ``exchanged_resume``."""
     wechat = bool(row.get("wechat_exchanged"))
     phone = bool(row.get("phone_exchanged"))
     resume = bool(row.get("resume_exchanged"))
@@ -144,26 +220,61 @@ def resolve_reply_exchange_flags(
             elif kind == "resume":
                 resume = True
 
-    # Merge persisted conversation-level exchange status map (covers later cards & agree events)
+    map_entries: list[dict[str, Any]] = []
     if isinstance(exchange_status_map, dict):
         lookup_keys = [
             str(row.get("conversation_key") or "").strip(),
             str(row.get("candidate_uid") or "").strip(),
             str(row.get("native_conversation_id") or "").strip(),
+            str(row.get("conversation_id") or "").strip(),
         ]
         for key in lookup_keys:
             if not key:
                 continue
             entry = exchange_status_map.get(key)
             if isinstance(entry, dict):
+                map_entries.append(entry)
                 wechat = wechat or bool(entry.get("wechat_exchanged"))
                 phone = phone or bool(entry.get("phone_exchanged"))
                 resume = resume or bool(entry.get("resume_exchanged"))
+
+    sources = [row, *map_entries]
+    exchanged_wechat = _pick_real_exchange_value(
+        sources,
+        ("exchanged_wechat", "wechat_id", "wechat"),
+        "wechat",
+        allow_status_label=False,
+        status_placeholders=frozenset({"已交换微信"}),
+    )
+    exchanged_phone = _pick_real_exchange_value(
+        sources,
+        ("exchanged_phone", "phone", "phone_number"),
+        "phone",
+        allow_status_label=False,
+        status_placeholders=frozenset({"已交换电话"}),
+    )
+    exchanged_resume = _pick_real_exchange_value(
+        sources,
+        ("exchanged_resume", "resume_name", "resume_file"),
+        "resume",
+        allow_status_label=True,
+        status_placeholders=frozenset({"已交换简历"}),
+    )
+
+    if exchanged_wechat:
+        wechat = True
+    if exchanged_phone:
+        phone = True
+    if exchanged_resume:
+        resume = True
 
     return {
         "wechat_exchanged": wechat,
         "phone_exchanged": phone,
         "resume_exchanged": resume,
+        "exchanged_wechat": exchanged_wechat,
+        "exchanged_phone": exchanged_phone,
+        "exchanged_resume": exchanged_resume,
     }
 
 
@@ -229,11 +340,11 @@ def link_greetings_and_replies(
     if not greetings or not replies:
         return {}, {}
 
-    # Pre-resolve exchange flags per reply row
-    reply_flags: dict[str, dict[str, bool]] = {}
+    # Pre-resolve exchange flags & extracted values per reply row
+    reply_flags: dict[str, dict[str, Any]] = {}
     for idx, rep in enumerate(replies):
         rid = str(rep.get("id") or f"rep-{idx}")
-        reply_flags[rid] = resolve_reply_exchange_flags(rep, exchange_status_map=exchange_status_map)
+        reply_flags[rid] = resolve_reply_exchange_details(rep, exchange_status_map=exchange_status_map)
 
     # Index greetings by exact ID and by exact unmasked name
     greets_by_uid: dict[str, list[dict[str, Any]]] = {}
@@ -343,6 +454,18 @@ def link_greetings_and_replies(
         wechat = any(reply_flags.get(str(r.get("id") or ""), {}).get("wechat_exchanged") for r in unique_reps)
         phone = any(reply_flags.get(str(r.get("id") or ""), {}).get("phone_exchanged") for r in unique_reps)
         resume = any(reply_flags.get(str(r.get("id") or ""), {}).get("resume_exchanged") for r in unique_reps)
+        ex_wx = next(
+            (reply_flags.get(str(r.get("id") or ""), {}).get("exchanged_wechat") for r in unique_reps if reply_flags.get(str(r.get("id") or ""), {}).get("exchanged_wechat")),
+            None,
+        )
+        ex_ph = next(
+            (reply_flags.get(str(r.get("id") or ""), {}).get("exchanged_phone") for r in unique_reps if reply_flags.get(str(r.get("id") or ""), {}).get("exchanged_phone")),
+            None,
+        )
+        ex_rs = next(
+            (reply_flags.get(str(r.get("id") or ""), {}).get("exchanged_resume") for r in unique_reps if reply_flags.get(str(r.get("id") or ""), {}).get("exchanged_resume")),
+            None,
+        )
         conv_key = next((str(r.get("conversation_key") or "").strip() for r in unique_reps if str(r.get("conversation_key") or "").strip()), "")
         greeting_link_by_id[gid] = {
             "replied": True,
@@ -350,6 +473,9 @@ def link_greetings_and_replies(
             "wechat_exchanged": wechat,
             "phone_exchanged": phone,
             "resume_exchanged": resume,
+            "exchanged_wechat": ex_wx,
+            "exchanged_phone": ex_ph,
+            "exchanged_resume": ex_rs,
             "conversation_key": conv_key or None,
         }
 

@@ -2156,6 +2156,12 @@ class PlatformClient:
             item["has_personal_override"] = has_personal
             item["is_personal_override"] = has_personal
             item["has_newer_team_version"] = has_newer
+            try:
+                import hr_job as _hr_job_mod
+
+                item["list_filters"] = _hr_job_mod.extract_wordbook_list_filters(item)
+            except Exception:
+                pass
             if item["version_changed"]:
                 any_version_changed = True
             if has_personal:
@@ -2234,7 +2240,11 @@ class PlatformClient:
                         )
                     )
                     ov_note = str(ov.get("note") or override_note).strip()
-                    ov_cfg = ov.get("config_json") if isinstance(ov.get("config_json"), dict) else {}
+                    ov_cfg = dict(ov.get("config_json")) if isinstance(ov.get("config_json"), dict) else {}
+                    if isinstance(ov.get("list_filters"), dict) and "list_filters" not in ov_cfg:
+                        ov_cfg["list_filters"] = dict(ov["list_filters"])
+                    elif isinstance(item.get("list_filters"), dict) and "list_filters" not in ov_cfg:
+                        ov_cfg["list_filters"] = dict(item["list_filters"])
                     return (
                         ov_md,
                         True,
@@ -2286,7 +2296,12 @@ class PlatformClient:
             or item.get("effective_markdown")
             or ""
         ).strip()
-        cfg = item.get("published_config_json") or item.get("config_json") or item.get("effective_config_json") or {}
+        raw_cfg = item.get("published_config_json") or item.get("config_json") or item.get("effective_config_json") or {}
+        cfg = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
+        if isinstance(item.get("list_filters"), dict) and "list_filters" not in cfg:
+            cfg["list_filters"] = dict(item["list_filters"])
+        elif isinstance(item.get("config"), dict) and isinstance(item["config"].get("list_filters"), dict) and "list_filters" not in cfg:
+            cfg["list_filters"] = dict(item["config"]["list_filters"])
         return (
             published_md,
             False,
@@ -2294,7 +2309,7 @@ class PlatformClient:
             None,
             False,
             "",
-            cfg if isinstance(cfg, dict) else {},
+            cfg,
         )
 
     @staticmethod
@@ -2308,15 +2323,19 @@ class PlatformClient:
         """Ensure cached cloud wordbook markdown is parseable by ``hr_job.parse``."""
         import hr_job
 
+        cfg = config_json if isinstance(config_json, dict) else {}
+        norm_lf = hr_job.extract_wordbook_list_filters(cfg)
+        lf_comment = f"<!-- boss_list_filters: {json.dumps(norm_lf, ensure_ascii=False, sort_keys=True)} -->"
+
         raw = str(markdown or "").strip()
         if raw and hr_job.is_hr(raw):
             try:
                 hr_job.parse(raw)
+                if "<!-- boss_list_filters:" not in raw:
+                    return f"{raw}\n\n{lf_comment}\n"
                 return raw
             except Exception:
                 pass
-
-        cfg = config_json if isinstance(config_json, dict) else {}
         meta = cfg.get("meta") if isinstance(cfg.get("meta"), dict) else {}
         card = cfg.get("card_screening") if isinstance(cfg.get("card_screening"), dict) else {}
         resume = cfg.get("resume_screening") if isinstance(cfg.get("resume_screening"), dict) else {}
@@ -2440,6 +2459,8 @@ class PlatformClient:
                 "## 三、其他配置",
                 *other_lines,
                 *extra_sections,
+                "",
+                lf_comment,
                 "",
             ]
         )
@@ -2572,16 +2593,30 @@ class PlatformClient:
         company_name = str(matched.get("company_name") or "").strip()
         job_title = str(matched.get("job_title") or active_map.get("boss_published_title") or wb_title).strip()
 
-        text_to_write = (
-            self._compile_hr_compatible_markdown(
+        import hr_job as _hr_job_mod
+
+        resolved_list_filters = _hr_job_mod.extract_wordbook_list_filters(
+            {
+                "list_filters": matched.get("list_filters") if isinstance(matched.get("list_filters"), dict) else None,
+                "config": matched.get("config") if isinstance(matched.get("config"), dict) else None,
+                "config_json": cfg_json,
+            }
+        )
+        cfg_with_filters = dict(cfg_json) if isinstance(cfg_json, dict) else {}
+        cfg_with_filters.setdefault("list_filters", resolved_list_filters)
+        lf_comment = f"<!-- boss_list_filters: {json.dumps(resolved_list_filters, ensure_ascii=False, sort_keys=True)} -->"
+
+        if ensure_hr_format:
+            text_to_write = self._compile_hr_compatible_markdown(
                 markdown,
-                config_json=cfg_json,
+                config_json=cfg_with_filters,
                 title=wb_title,
                 job_title=job_title,
             )
-            if ensure_hr_format
-            else markdown
-        )
+        else:
+            text_to_write = markdown
+            if text_to_write and "<!-- boss_list_filters:" not in text_to_write:
+                text_to_write = f"{text_to_write.rstrip()}\n\n{lf_comment}\n"
 
         target_dir = Path(cache_dir) if cache_dir is not None else state_paths.cloud_wordbooks_dir()
         target_dir.mkdir(parents=True, exist_ok=True)
@@ -2639,6 +2674,7 @@ class PlatformClient:
             "has_newer_team_version": effective_has_newer,
             "override_note": override_note,
             "display_label": display_label,
+            "list_filters": resolved_list_filters,
             "cache_path": str(cache_path),
             "fetched_at": _utc_now_iso(),
         }
@@ -2954,6 +2990,76 @@ class PlatformClient:
             except Exception:
                 pass
 
+    def get_candidate_resume_status(
+        self,
+        *,
+        candidate_uid: str = "",
+        candidate_name: str = "",
+        job_id: int | None = None,
+        boss_job_title: str = "",
+        candidate_owner: str | None = None,
+    ) -> dict[str, Any]:
+        """Query ``GET /api/v1/desktop/candidate-resume-status`` with graceful 404/501/network degradation."""
+        if candidate_owner is None:
+            candidate_owner = self.candidate_name_scope()
+        query: dict[str, Any] = {}
+        clean_uid = str(candidate_uid or "").strip()[:96]
+        clean_name = str(candidate_name or "").strip()[:128]
+        clean_title = str(boss_job_title or "").strip()[:160]
+        if clean_uid:
+            query["candidate_uid"] = clean_uid
+        if clean_name:
+            query["candidate_name"] = clean_name
+        if job_id is not None:
+            try:
+                query["job_id"] = int(job_id)
+            except (TypeError, ValueError):
+                pass
+        if clean_title:
+            query["boss_job_title"] = clean_title
+        try:
+            resp = self._request_json(
+                "GET",
+                "/desktop/candidate-resume-status",
+                query=query,
+                auth_required=True,
+                candidate_owner=candidate_owner,
+                timeout_seconds=6.0,
+            )
+            data = resp if isinstance(resp, dict) else {}
+            return {
+                "ok": True,
+                "degraded": False,
+                "found": bool(data.get("found")),
+                "has_electronic_resume": bool(data.get("has_electronic_resume")),
+                "has_resume_image": bool(data.get("has_resume_image")),
+                "candidate_master_id": (
+                    int(data["candidate_master_id"])
+                    if data.get("candidate_master_id") is not None
+                    else None
+                ),
+                "candidate_uid": str(data.get("candidate_uid") or clean_uid or "") or None,
+                "reason": str(data.get("reason") or "ok"),
+            }
+        except PlatformClientError as exc:
+            if exc.status_code in (404, 405, 501) or exc.retryable:
+                return {
+                    "ok": False,
+                    "degraded": True,
+                    "status_code": exc.status_code,
+                    "found": False,
+                    "has_electronic_resume": False,
+                    "has_resume_image": False,
+                    "candidate_master_id": None,
+                    "candidate_uid": clean_uid or None,
+                    "reason": (
+                        f"degraded_http_{exc.status_code}"
+                        if exc.status_code
+                        else f"degraded_{exc.code or 'network'}"
+                    ),
+                }
+            raise
+
     def upload_candidates_batch(
         self,
         records: list[dict[str, Any]],
@@ -3163,11 +3269,15 @@ class PlatformClient:
                 and user.get("desktop_chat_metadata_v1") is True
             )
 
-    def capture_chat_archive(self, scope, dialog, *, automatic_ids=()) -> int:
+    def capture_chat_archive(self, scope, dialog, *, automatic_ids=(), auto_text_matcher=None) -> int:
         if not scope or self._chat_archive is None or scope != self.chat_archive_scope():
             return 0
         return self._chat_archive.capture(
-            scope, dialog, automatic_ids=automatic_ids, metadata_enabled=self.chat_metadata_enabled(),
+            scope,
+            dialog,
+            automatic_ids=automatic_ids,
+            auto_text_matcher=auto_text_matcher,
+            metadata_enabled=self.chat_metadata_enabled(),
         )
 
     def flush_chat_archive(self) -> int:
@@ -3206,6 +3316,12 @@ class PlatformClient:
         company_id: int | None = None,
         job_id: int | None = None,
         job_title: str = "",
+        wechat_exchanged: bool | None = None,
+        phone_exchanged: bool | None = None,
+        resume_exchanged: bool | None = None,
+        exchanged_wechat: str | None = None,
+        exchanged_phone: str | None = None,
+        exchanged_resume: str | None = None,
         enqueue_on_failure: bool = True,
         candidate_owner: str | None = None,
     ) -> dict[str, Any]:
@@ -3225,10 +3341,20 @@ class PlatformClient:
             raw_dir = str(item.get("direction") or "candidate").strip().lower()
             item["direction"] = raw_dir if raw_dir in valid_directions else "candidate"
             raw_src = str(item.get("source") or "manual").strip().lower()
-            item["source"] = raw_src if raw_src in valid_sources else "manual"
+            if item["direction"] == "candidate":
+                # Candidate messages must NEVER be tagged as manual_takeover
+                item["source"] = "manual"
+                if str(item.get("reply_source") or "").strip().lower() == "manual_takeover":
+                    item.pop("reply_source", None)
+            elif raw_src in ("auto_followup", "auto"):
+                item["source"] = "auto_rag"
+            else:
+                item["source"] = raw_src if raw_src in valid_sources else "manual"
             raw_status = str(item.get("sent_status") or "").strip().lower()
-            if raw_status not in valid_sent_statuses:
-                raw_status = "received" if item["direction"] == "candidate" else "sent"
+            if item["direction"] == "candidate":
+                raw_status = "received"
+            elif raw_status not in valid_sent_statuses:
+                raw_status = "sent"
             item["sent_status"] = raw_status
             explicit_time = str(item.get("message_time") or item.get("sent_at") or item.get("sent_at_text") or "").strip()
             item.setdefault("message_time", _utc_now_iso())
@@ -3252,11 +3378,34 @@ class PlatformClient:
             "job_title": str(job_title or "")[:160],
             "messages": normalized_msgs,
         }
+        extra_exchange_keys: list[str] = []
+        for b_key, b_val in (
+            ("wechat_exchanged", wechat_exchanged),
+            ("phone_exchanged", phone_exchanged),
+            ("resume_exchanged", resume_exchanged),
+        ):
+            if b_val is not None:
+                body[b_key] = bool(b_val)
+                extra_exchange_keys.append(b_key)
+        for s_key, s_val in (
+            ("exchanged_wechat", exchanged_wechat),
+            ("exchanged_phone", exchanged_phone),
+            ("exchanged_resume", exchanged_resume),
+        ):
+            clean_s = str(s_val or "").strip()[:160]
+            if clean_s:
+                body[s_key] = clean_s
+                extra_exchange_keys.append(s_key)
         try:
             resp = self._request_json("POST", "/chats/ingest", body=body, auth_required=True,
                                       candidate_owner=candidate_owner)
             return {"ok": True, "queued": False, **resp}
         except PlatformClientError as exc:
+            if exc.status_code == 422 and extra_exchange_keys and "extra" in str(exc.detail or "").lower():
+                stripped_body = {k: v for k, v in body.items() if k not in extra_exchange_keys}
+                resp = self._request_json("POST", "/chats/ingest", body=stripped_body, auth_required=True,
+                                          candidate_owner=candidate_owner)
+                return {"ok": True, "queued": False, **resp}
             if enqueue_on_failure and exc.retryable:
                 self._enqueue_retry("chat_ingest", body, str(exc), candidate_owner=candidate_owner)
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}

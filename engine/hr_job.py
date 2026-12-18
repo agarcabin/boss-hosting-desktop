@@ -11,6 +11,177 @@ class ConfigError(ValueError):
 
 
 HEADINGS = ('一、列表卡片', '二、电子简历', '三、其他配置')
+HEADING_ALIASES = {
+    '一、列表判断': HEADINGS[0],
+}
+VALID_LIST_FILTER_GENDERS = ('不限', '男', '女')
+VALID_LIST_FILTER_ACTIVITIES = ('不限', '刚刚活跃', '今日活跃', '3日内活跃', '本周活跃', '本月活跃')
+VALID_LIST_FILTER_EDUCATIONS = ('初中及以下', '中专/中技', '高中', '大专', '本科', '硕士', '博士')
+VALID_LIST_FILTER_SALARY_RANGES = ('不限', '3K以下', '3-5K', '5-10K', '10-20K', '20-50K', '50K以上')
+
+DEFAULT_LIST_FILTERS = {
+    'gender': '不限',
+    'age_min': None,
+    'age_max': None,
+    'expected_salary_min': None,
+    'expected_salary_max': None,
+    'activity': '不限',
+    'education': [],
+    'salary_range': '不限',
+}
+_LIST_FILTERS_COMMENT_RE = re.compile(r'<!--\s*boss_list_filters\s*:\s*(\{.*?\})\s*-->', re.S)
+
+
+def default_list_filters():
+    return {
+        'gender': '不限',
+        'age_min': None,
+        'age_max': None,
+        'expected_salary_min': None,
+        'expected_salary_max': None,
+        'activity': '不限',
+        'education': [],
+        'salary_range': '不限',
+    }
+
+
+def _coerce_optional_positive_int(val):
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        n = int(val)
+        return n if n > 0 else None
+    s = str(val).strip()
+    if not s or s in ('不限', '无', 'null', 'None', '-'):
+        return None
+    m = re.search(r'\d+', s)
+    if not m:
+        return None
+    n = int(m.group(0))
+    return n if n > 0 else None
+
+
+def normalize_list_filters(raw):
+    """Normalize ``list_filters`` against exact BOSS filter panel enums with safe defaults."""
+    out = default_list_filters()
+    if not isinstance(raw, dict):
+        return out
+
+    gender = str(raw.get('gender') or '不限').strip()
+    if gender in ('male', '男性'):
+        gender = '男'
+    elif gender in ('female', '女性'):
+        gender = '女'
+    out['gender'] = gender if gender in VALID_LIST_FILTER_GENDERS else '不限'
+
+    age_min = _coerce_optional_positive_int(raw.get('age_min'))
+    age_max = _coerce_optional_positive_int(raw.get('age_max'))
+    if age_min is not None and age_max is not None and age_min > age_max:
+        age_min, age_max = age_max, age_min
+    out['age_min'] = age_min
+    out['age_max'] = age_max
+
+    sal_min = _coerce_optional_positive_int(raw.get('expected_salary_min'))
+    sal_max = _coerce_optional_positive_int(raw.get('expected_salary_max'))
+    if sal_min is not None and sal_max is not None and sal_min > sal_max:
+        sal_min, sal_max = sal_max, sal_min
+    out['expected_salary_min'] = sal_min
+    out['expected_salary_max'] = sal_max
+
+    activity = str(raw.get('activity') or '不限').strip()
+    out['activity'] = activity if activity in VALID_LIST_FILTER_ACTIVITIES else '不限'
+
+    raw_edu = raw.get('education')
+    if isinstance(raw_edu, str):
+        edu_tokens = [x.strip() for x in re.split(r'[、，,；;\s]+', raw_edu) if x.strip()]
+    elif isinstance(raw_edu, (list, tuple, set)):
+        edu_tokens = [str(x or '').strip() for x in raw_edu if str(x or '').strip()]
+    else:
+        edu_tokens = []
+    if '不限' in edu_tokens:
+        edu_list = []
+    else:
+        edu_list = [e for e in VALID_LIST_FILTER_EDUCATIONS if e in edu_tokens]
+    out['education'] = edu_list
+
+    salary_range = str(raw.get('salary_range') or '不限').strip().upper().replace('Ｋ', 'K')
+    salary_map = {s.upper(): s for s in VALID_LIST_FILTER_SALARY_RANGES}
+    out['salary_range'] = salary_map.get(salary_range, '不限')
+    return out
+
+
+def extract_wordbook_list_filters(payload):
+    """Extract ``list_filters`` prioritizing top-level ``list_filters`` then ``config.list_filters``."""
+    if not isinstance(payload, dict):
+        return default_list_filters()
+    if isinstance(payload.get('list_filters'), dict):
+        return normalize_list_filters(payload['list_filters'])
+    for container_key in ('config', 'config_json', 'effective_config_json', 'published_config_json', 'card_screening'):
+        sub = payload.get(container_key)
+        if isinstance(sub, dict) and isinstance(sub.get('list_filters'), dict):
+            return normalize_list_filters(sub['list_filters'])
+    return default_list_filters()
+
+
+def has_active_panel_list_filters(list_filters):
+    """Return True if any BOSS Stage-1 filter panel option (excluding age slider) is non-default."""
+    norm = normalize_list_filters(list_filters)
+    return bool(
+        norm['gender'] != '不限'
+        or norm['activity'] != '不限'
+        or bool(norm['education'])
+        or norm['salary_range'] != '不限'
+    )
+
+
+def _parse_markdown_list_filter_lines(lines):
+    """Parse optional human-readable filter lines under ``一、列表判断`` / ``### 列表筛选``."""
+    patch = {}
+    for raw_line in lines:
+        line = re.sub(r'^\s*(?:>\s*)?(?:[-*]\s+)?', '', str(raw_line or '')).strip()
+        if not line:
+            continue
+        m = re.fullmatch(r'(性别|年龄(?:范围|要求)?|期望薪资|活跃度|学历(?:要求)?|薪资(?:待遇|范围)?)\s*[：:]\s*(.+)', line)
+        if not m:
+            continue
+        key, val = m.group(1), m.group(2).strip()
+        if key == '性别':
+            patch['gender'] = val
+        elif key.startswith('年龄'):
+            if val in ('不限', '无', '-'):
+                patch['age_min'] = None
+                patch['age_max'] = None
+            else:
+                nums = [int(x) for x in re.findall(r'\d+', val)]
+                if '以下' in val and len(nums) == 1:
+                    patch['age_max'] = nums[0]
+                elif '以上' in val and len(nums) == 1:
+                    patch['age_min'] = nums[0]
+                elif len(nums) >= 2:
+                    patch['age_min'], patch['age_max'] = nums[0], nums[1]
+                elif len(nums) == 1:
+                    patch['age_min'] = patch['age_max'] = nums[0]
+        elif key == '期望薪资':
+            if val in ('不限', '无', '-'):
+                patch['expected_salary_min'] = None
+                patch['expected_salary_max'] = None
+            else:
+                nums = [int(x) for x in re.findall(r'\d+', val)]
+                if '以下' in val and len(nums) == 1:
+                    patch['expected_salary_max'] = nums[0]
+                elif '以上' in val and len(nums) == 1:
+                    patch['expected_salary_min'] = nums[0]
+                elif len(nums) >= 2:
+                    patch['expected_salary_min'], patch['expected_salary_max'] = nums[0], nums[1]
+                elif len(nums) == 1:
+                    patch['expected_salary_min'] = patch['expected_salary_max'] = nums[0]
+        elif key == '活跃度':
+            patch['activity'] = val
+        elif key.startswith('学历'):
+            patch['education'] = val
+        elif key.startswith('薪资'):
+            patch['salary_range'] = val
+    return patch
 SETTINGS = ('单简历查看时间（为期望平均值）', '查看十人后休息', '同事几天以上可打招呼', '三句招呼（关闭为单句）', 'AI优缺点判断')
 SETTING_ALIASES = {
     'AI总评': SETTINGS[4],
@@ -105,6 +276,16 @@ def parse(text):
     titles = re.findall(r'^# +(.+?)\s*$', text, re.M)
     if len(titles) != 1 or '{{' in titles[0]:
         raise ConfigError('请在第一行填写实际岗位名称')
+    embedded_list_filters = None
+    comment_m = _LIST_FILTERS_COMMENT_RE.search(text)
+    if comment_m:
+        try:
+            parsed_comment = json.loads(comment_m.group(1))
+            if isinstance(parsed_comment, dict):
+                embedded_list_filters = normalize_list_filters(parsed_comment)
+        except Exception:
+            embedded_list_filters = None
+
     sections, current, sub = {}, None, None
     for line in text.splitlines():
         location_switch = re.fullmatch(r'##\s*偏好地点筛选\s*[：:]\s*(开|关)\s*', line)
@@ -113,16 +294,25 @@ def parse(text):
             sections[current].setdefault(None, []).append(LOCATION_FILTER+'：'+location_switch[1])
             continue
         heading = re.fullmatch(r'##\s*([^#].+?)\s*[：:]?\s*', line)
-        item = re.fullmatch(r'### +([123])\.\s*(初筛词库|减分词库|否决词库|误判复诊)\s*', line)
+        item = re.fullmatch(r'### +(?:([0123])\.\s*)?(初筛词库|减分词库|否决词库|误判复诊|列表筛选|筛选条件)\s*', line)
         if heading:
-            current, sub = heading[1].rstrip('：:').strip(), None
+            raw_heading = heading[1].rstrip('：:').strip()
+            current = HEADING_ALIASES.get(raw_heading, raw_heading)
+            sub = None
             if current not in (*HEADINGS, *TEXT_SECTIONS) or current in sections:
                 raise ConfigError('请保留模板的三个板块，且不要重复')
             sections[current] = {}
         elif item:
-            if current not in HEADINGS[:2] or not ((item[1], item[2]) in (('1', '初筛词库'), ('2', '减分词库')) or (current == HEADINGS[0] and (item[1], item[2]) == ('2', '否决词库')) or (current == HEADINGS[1] and (item[1], item[2]) == ('3', '误判复诊'))):
+            idx_num, sub_label = item[1], item[2]
+            if current == HEADINGS[0] and sub_label in ('列表筛选', '筛选条件') and idx_num in (None, '0', '3'):
+                sub = '列表筛选'
+                if sub in sections[current]:
+                    raise ConfigError('词库小标题不能重复')
+                sections[current][sub] = []
+                continue
+            if current not in HEADINGS[:2] or not ((idx_num, sub_label) in (('1', '初筛词库'), ('2', '减分词库')) or (current == HEADINGS[0] and (idx_num, sub_label) == ('2', '否决词库')) or (current == HEADINGS[1] and (idx_num, sub_label) == ('3', '误判复诊'))):
                 raise ConfigError('词库小标题与模板不一致')
-            sub = '减分词库' if item[2] == '否决词库' else item[2]
+            sub = '减分词库' if sub_label == '否决词库' else sub_label
             if sub in sections[current]:
                 raise ConfigError('词库小标题不能重复')
             sections[current][sub] = []
@@ -133,6 +323,24 @@ def parse(text):
     if not set(HEADINGS) <= set(sections):
         raise ConfigError('请保留列表卡片、电子简历、其他配置三个板块')
     config = dict(format='hr-job/v1', position=titles[0])
+    md_filter_lines = list(sections[HEADINGS[0]].get('列表筛选', []))
+    list_top_lines = sections[HEADINGS[0]].get(None, [])
+    remaining_list_top = []
+    for raw_top in list_top_lines:
+        stripped_top = re.sub(r'^\s*(?:>\s*)?(?:[-*]\s+)?', '', str(raw_top or '')).strip()
+        if re.fullmatch(r'(性别|年龄(?:范围|要求)?|期望薪资|活跃度|学历(?:要求)?|薪资(?:待遇|范围)?)\s*[：:]\s*.+', stripped_top):
+            md_filter_lines.append(raw_top)
+        else:
+            remaining_list_top.append(raw_top)
+    sections[HEADINGS[0]][None] = remaining_list_top
+    md_filter_patch = _parse_markdown_list_filter_lines(md_filter_lines)
+    if embedded_list_filters is not None:
+        merged_lf = dict(embedded_list_filters)
+        if md_filter_patch:
+            merged_lf = normalize_list_filters({**merged_lf, **md_filter_patch})
+        config['list_filters'] = merged_lf
+    else:
+        config['list_filters'] = normalize_list_filters(md_filter_patch)
     for title, stage in zip(HEADINGS[:2], ('list', 'resume')):
         part = sections[title]
         if not {'初筛词库', '减分词库'} <= set(part) or clean('\n'.join(part.get(None, []))):
@@ -375,3 +583,226 @@ def assessment(rules, payload):
                 'location_mismatch', 'location_unknown', 'analyzer_absent'):
             calculated = overall_review.apply(rules, payload, calculated)
     return calculated
+
+
+# ------------------------------------------------------------------ Stage 2: Recommend List Card Demographic & Expected Salary Filters
+
+_CARD_AGE_RE = re.compile(r'(?<!\d)(1[6-9]|[2-6]\d|70)\s*岁')
+_CARD_GENDER_LABEL_RE = re.compile(r'性别\s*[：:]\s*([男女])')
+_CARD_GENDER_TOKEN_RE = re.compile(r'(?:^|[\s|·/，,（(])([男女])(?:性)?(?=[\s|·/，,）)]|\d{2}\s*岁|$)')
+_CARD_HOURLY_DAILY_NOISE_RE = re.compile(
+    r'\d+(?:\.\d+)?\s*(?:-\s*\d+(?:\.\d+)?)?\s*元?\s*/\s*(?:小时|时|天|日)(?:[·\s]|$)',
+    re.IGNORECASE,
+)
+_CARD_SALARY_PATTERNS = (
+    # 6-8K, 6.5-8.5k·13薪, 6K-8K/月
+    (
+        'k_range',
+        re.compile(
+            r'(?<![A-Za-z0-9.])(\d{1,3}(?:\.\d+)?)\s*[kK]?\s*[-~～至]\s*(\d{1,3}(?:\.\d+)?)\s*[kK](?:\s*[·/]\s*\d+\s*薪|\s*/\s*月)?(?![A-Za-z0-9])'
+        ),
+    ),
+    # 1-1.5万, 1.2-1.8万/月
+    (
+        'wan_range',
+        re.compile(
+            r'(?<![\d.])(\d{1,2}(?:\.\d+)?)\s*万?\s*[-~～至]\s*(\d{1,2}(?:\.\d+)?)\s*万(?:\s*/\s*月)?'
+        ),
+    ),
+    # 7000-8000元/月, 6500-7500/月
+    (
+        'yuan_range',
+        re.compile(
+            r'(?<!\d)(\d{4,6})\s*[-~～至]\s*(\d{4,6})\s*(?:元\s*/\s*月|/\s*月|元/月)'
+        ),
+    ),
+    # 5K以下 / 10K以上
+    (
+        'k_bound',
+        re.compile(r'(?<![A-Za-z0-9.])(\d{1,3}(?:\.\d+)?)\s*[kK]\s*(以下|以上|以内)'),
+    ),
+    # Single 7K / 8k/月 (prefer inside 期望 line or standalone token)
+    (
+        'k_single',
+        re.compile(r'(?<![A-Za-z0-9.])(\d{1,3}(?:\.\d+)?)\s*[kK](?:\s*[·/]\s*\d+\s*薪|\s*/\s*月)?(?![A-Za-z0-9])'),
+    ),
+    # Single 7000元/月
+    (
+        'yuan_single',
+        re.compile(r'(?<!\d)(\d{4,6})\s*(?:元\s*/\s*月|元/月)'),
+    ),
+)
+
+
+def parse_card_age(card_texts):
+    """Extract candidate age (int, 16-70) from recommend card summary lines, or ``None``."""
+    lines = [str(t or '').strip() for t in (card_texts if isinstance(card_texts, (list, tuple)) else str(card_texts or '').splitlines())]
+    joined = ' | '.join(ln for ln in lines if ln)
+    m = _CARD_AGE_RE.search(joined)
+    return int(m.group(1)) if m else None
+
+
+def parse_card_gender(card_texts):
+    """Extract explicit candidate gender (``'男'`` / ``'女'``) from recommend card summary lines, or ``None``."""
+    lines = [str(t or '').strip() for t in (card_texts if isinstance(card_texts, (list, tuple)) else str(card_texts or '').splitlines())]
+    for ln in lines:
+        if not ln:
+            continue
+        m_lbl = _CARD_GENDER_LABEL_RE.search(ln)
+        if m_lbl:
+            return m_lbl.group(1)
+        if ln in ('男', '男性'):
+            return '男'
+        if ln in ('女', '女性'):
+            return '女'
+    head = ' | '.join(lines[:4])
+    m_tok = _CARD_GENDER_TOKEN_RE.search(head)
+    if m_tok:
+        return m_tok.group(1)
+    if lines:
+        first_name = lines[0].strip()
+        if re.fullmatch(r'[\u4e00-\u9fa5]{1,3}先生', first_name):
+            return '男'
+        if re.fullmatch(r'[\u4e00-\u9fa5]{1,3}(?:女士|女生)', first_name):
+            return '女'
+    return None
+
+
+def parse_card_expected_salary_k(card_texts):
+    """Parse candidate expected monthly salary range in K/month ``(low_k, high_k, raw_label)`` or ``None``.
+
+    Boundary rules:
+    - ``面议`` / ``薪资面议`` or cards without monthly salary text return ``None`` (pass-through).
+    - Hourly/daily wage tokens (``24元/小时``, ``260元/天``) are stripped first so work-history
+      hourly wages are never misread as monthly expected salary.
+    - Lines mentioning ``期望`` / ``求职期望`` are prioritized over later work-experience lines.
+    """
+    raw_lines = [
+        str(t or '').strip()
+        for t in (card_texts if isinstance(card_texts, (list, tuple)) else str(card_texts or '').splitlines())
+        if str(t or '').strip()
+    ]
+    if not raw_lines:
+        return None
+
+    # Order lines so explicit expectation lines are inspected first
+    expect_lines = [ln for ln in raw_lines if ('期望' in ln or '薪资' in ln or re.search(r'\d+\s*[-~～]\s*\d+\s*[kK万]', ln))]
+    ordered_lines = expect_lines + [ln for ln in raw_lines if ln not in expect_lines]
+
+    for ln in ordered_lines:
+        cleaned = _CARD_HOURLY_DAILY_NOISE_RE.sub(' ', ln)
+        if '面议' in cleaned and not re.search(r'\d+\s*[kK万]', cleaned):
+            return None
+        for kind, pat in _CARD_SALARY_PATTERNS:
+            m = pat.search(cleaned)
+            if not m:
+                continue
+            raw_tok = m.group(0).strip()
+            if kind == 'k_range':
+                lo, hi = float(m.group(1)), float(m.group(2))
+            elif kind == 'wan_range':
+                lo, hi = float(m.group(1)) * 10.0, float(m.group(2)) * 10.0
+            elif kind == 'yuan_range':
+                lo, hi = float(m.group(1)) / 1000.0, float(m.group(2)) / 1000.0
+            elif kind == 'k_bound':
+                val = float(m.group(1))
+                bound_dir = m.group(2)
+                if bound_dir in ('以下', '以内'):
+                    lo, hi = 0.0, val
+                else:
+                    lo, hi = val, 999.0
+            elif kind == 'k_single':
+                val = float(m.group(1))
+                if val <= 0 or val > 250:
+                    continue
+                lo = hi = val
+            elif kind == 'yuan_single':
+                lo = hi = float(m.group(1)) / 1000.0
+            else:
+                continue
+            if lo > hi:
+                lo, hi = hi, lo
+            if hi <= 0 or lo > 300:
+                continue
+            return (round(lo, 2), round(hi, 2), raw_tok)
+    return None
+
+
+def evaluate_card_list_filters(card_texts, list_filters, *, enforce_gender=True):
+    """Evaluate Stage-2 recommend list card filters (age, expected salary K/month, and VIP-fallback gender).
+
+    Boundary semantics:
+    - ``min`` / ``max`` of ``None`` means unbounded on that side.
+    - Expected salary passes whenever the candidate's ``[low_k, high_k]`` overlaps ``[expected_salary_min, expected_salary_max]``;
+      if the card shows ``面议`` or omits expected salary, it passes through to electronic resume evaluation.
+    - If the card omits age or gender text, that field passes through without false rejection.
+    """
+    filters = normalize_list_filters(list_filters)
+    age = parse_card_age(card_texts)
+    gender = parse_card_gender(card_texts)
+    salary_parsed = parse_card_expected_salary_k(card_texts)
+
+    if enforce_gender and filters['gender'] in ('男', '女') and gender in ('男', '女'):
+        if gender != filters['gender']:
+            return {
+                'eligible': False,
+                'reason': 'list_filter_gender',
+                'detail_zh': f"列表卡片性别（{gender}）不符合岗位要求（{filters['gender']}），自动跳过",
+                'parsed_age': age,
+                'parsed_gender': gender,
+                'parsed_salary_k': salary_parsed[:2] if salary_parsed else None,
+            }
+
+    age_min = filters['age_min']
+    age_max = filters['age_max']
+    if age is not None:
+        if age_min is not None and age < age_min:
+            return {
+                'eligible': False,
+                'reason': 'list_filter_age',
+                'detail_zh': f"列表卡片年龄（{age}岁）低于最低要求（{age_min}岁），自动跳过",
+                'parsed_age': age,
+                'parsed_gender': gender,
+                'parsed_salary_k': salary_parsed[:2] if salary_parsed else None,
+            }
+        if age_max is not None and age > age_max:
+            return {
+                'eligible': False,
+                'reason': 'list_filter_age',
+                'detail_zh': f"列表卡片年龄（{age}岁）超过最高上限（{age_max}岁），自动跳过",
+                'parsed_age': age,
+                'parsed_gender': gender,
+                'parsed_salary_k': salary_parsed[:2] if salary_parsed else None,
+            }
+
+    sal_min = filters['expected_salary_min']
+    sal_max = filters['expected_salary_max']
+    if salary_parsed is not None and (sal_min is not None or sal_max is not None):
+        cand_lo, cand_hi, raw_label = salary_parsed
+        if sal_min is not None and cand_hi < float(sal_min):
+            return {
+                'eligible': False,
+                'reason': 'list_filter_expected_salary',
+                'detail_zh': f"列表卡片期望薪资（{raw_label}）低于岗位下限（{sal_min}K），自动跳过",
+                'parsed_age': age,
+                'parsed_gender': gender,
+                'parsed_salary_k': (cand_lo, cand_hi),
+            }
+        if sal_max is not None and cand_lo > float(sal_max):
+            return {
+                'eligible': False,
+                'reason': 'list_filter_expected_salary',
+                'detail_zh': f"列表卡片期望薪资（{raw_label}）高于岗位上限（{sal_max}K），自动跳过",
+                'parsed_age': age,
+                'parsed_gender': gender,
+                'parsed_salary_k': (cand_lo, cand_hi),
+            }
+
+    return {
+        'eligible': True,
+        'reason': 'ok',
+        'detail_zh': '',
+        'parsed_age': age,
+        'parsed_gender': gender,
+        'parsed_salary_k': salary_parsed[:2] if salary_parsed else None,
+    }

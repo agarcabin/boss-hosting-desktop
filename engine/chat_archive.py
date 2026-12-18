@@ -88,7 +88,16 @@ class ChatArchive:
         )
         return db
 
-    def capture(self, scope, dialog, *, automatic_ids=(), captured_at=None, metadata_enabled=True):
+    def capture(
+        self,
+        scope,
+        dialog,
+        *,
+        automatic_ids=(),
+        auto_text_matcher=None,
+        captured_at=None,
+        metadata_enabled=True,
+    ):
         if not can_archive_chat_dialog(dialog):
             return 0
         account_key, conversation_key = chat_archive_keys(scope, dialog["native_account_id"], dialog["native_conversation_id"])
@@ -105,18 +114,28 @@ class ChatArchive:
             if metadata_enabled:
                 self.capture_metadata(scope, dialog, captured_at=captured_iso)
             return 0
+        auto_id_set = set(automatic_ids or ())
         records = []
         for index, (bubble, msg_id) in enumerate(zip(bubbles, ids)):
             if msg_id is None:
                 continue
             observed_at = bubble.get("observed_at") or captured_iso
+            is_auto = bool(
+                bubble["native_id"] in auto_id_set
+                or (
+                    bubble.get("role") == "recruiter"
+                    and bubble.get("kind") == "text"
+                    and callable(auto_text_matcher)
+                    and auto_text_matcher(str(bubble.get("text") or ""), str(bubble.get("native_id") or ""))
+                )
+            )
             record = {
                 "client_message_id": msg_id,
                 "account_key": account_key,
                 "conversation_key": conversation_key,
                 "direction": bubble["role"],
                 "kind": bubble["kind"],
-                "source": "auto" if bubble["native_id"] in automatic_ids else "observed",
+                "source": "auto" if is_auto else "observed",
                 "history_scope": "visible_window",
                 "source_sequence": bubble.get("source_sequence"),
                 "previous_client_message_id": ids[index - 1] if index else None,

@@ -98,11 +98,14 @@ PAT_SCROLL_ITEM = 10017
 PAT_LEGACY = 10018
 
 CT_BUTTON = 50000
+CT_CHECKBOX = 50002
 CT_EDIT = 50004
 CT_HYPERLINK = 50005
 CT_IMAGE = 50006
 CT_LIST_ITEM = 50007
 CT_LIST = 50008
+CT_RADIO_BUTTON = 50013
+CT_SLIDER = 50015
 CT_TAB_ITEM = 50019
 CT_TEXT = 50020
 CT_GROUP = 50026
@@ -123,9 +126,12 @@ _CHAT_COLLECTION_TYPES = {
 CONTROL_TYPE_NAMES: dict[int, str] = {
     **_CHAT_COLLECTION_TYPES,
     CT_BUTTON: "Button",
+    CT_CHECKBOX: "CheckBox",
     CT_EDIT: "Edit",
     CT_HYPERLINK: "Hyperlink",
     CT_IMAGE: "Image",
+    CT_RADIO_BUTTON: "RadioButton",
+    CT_SLIDER: "Slider",
     CT_TEXT: "Text",
     CT_GROUP: "Group",
     CT_DOCUMENT: "Document",
@@ -900,10 +906,17 @@ class ResumeOverlay:
 
     def is_canvas_only(self) -> bool:
         """Return True when BOSS rendered the electronic resume solely on ``<canvas id='resume'>``."""
+        url_ok = bool(
+            BOSS_RESUME_URL_RE.match(self.resume_doc_url or "")
+            or (
+                not self.resume_doc_url
+                and str(self.dialog_automation_id or "").startswith(RESUME_DIALOG_AUTOMATION_ID_PREFIX)
+            )
+        )
         return bool(
             self.resume_canvas_element is not None
             and self.capture_bounds()
-            and BOSS_RESUME_URL_RE.match(self.resume_doc_url or "")
+            and url_ok
             and not self.native_geek_id
             and not self.candidate_name.strip()
             and not any(not _is_volatile_overlay_text(t) for t in self.header_texts)
@@ -1691,6 +1704,76 @@ def classify_document_layers(docs: list[DocumentInfo]) -> DocumentLayers:
     return layers
 
 
+def compute_mixed_dpi_physical_point(
+    uia_x: int,
+    uia_y: int,
+    *,
+    phys_win_rect: tuple[int, int, int, int],
+    uia_win_rect: tuple[int, int, int, int] | None = None,
+    monitor_rect: tuple[int, int, int, int] | None = None,
+    target_dpi: int = 0,
+    primary_dpi: int = 0,
+) -> tuple[int, int]:
+    """Convert a UIA screen point into physical Per-Monitor-V2 virtual-desktop screen coordinates.
+
+    Handles:
+    - Mixed-DPI multi-monitor setups (e.g. 175% Primary 168 DPI + 100% Secondary 96 DPI Parsec VDD)
+      where Chromium UIA reports coordinates inflated by ``primary_dpi / target_dpi``;
+    - Secondary displays placed to the left or above the primary display (negative X/Y coordinates).
+    """
+    wl, wt, wr, wb = (
+        int(phys_win_rect[0]),
+        int(phys_win_rect[1]),
+        int(phys_win_rect[2]),
+        int(phys_win_rect[3]),
+    )
+    phys_w = max(1, wr - wl)
+    phys_h = max(1, wb - wt)
+    ux, uy = int(uia_x), int(uia_y)
+
+    # Strategy 1: Exact linear mapping between UIA root window BoundingRectangle and Win32 GetWindowRect
+    if isinstance(uia_win_rect, (list, tuple)) and len(uia_win_rect) == 4:
+        uwl, uwt, uwr, uwb = (
+            int(uia_win_rect[0]),
+            int(uia_win_rect[1]),
+            int(uia_win_rect[2]),
+            int(uia_win_rect[3]),
+        )
+        uia_w = uwr - uwl
+        uia_h = uwb - uwt
+        if uia_w > 32 and uia_h > 32:
+            tol_x = max(16, int(uia_w * 0.06))
+            tol_y = max(16, int(uia_h * 0.06))
+            in_uia_win = (uwl - tol_x <= ux <= uwr + tol_x) and (uwt - tol_y <= uy <= uwb + tol_y)
+            if in_uia_win:
+                if abs(uia_w - phys_w) <= 6 and abs(uia_h - phys_h) <= 6 and abs(uwl - wl) <= 12 and abs(uwt - wt) <= 12:
+                    return (ux, uy)
+                px = wl + int(round((ux - uwl) * (phys_w / float(uia_w))))
+                py = wt + int(round((uy - uwt) * (phys_h / float(uia_h))))
+                return (px, py)
+
+    # Strategy 2: Monitor topology + DPI ratio conversion
+    if target_dpi <= 0 or primary_dpi <= 0 or abs(primary_dpi - target_dpi) < 6:
+        return (ux, uy)
+
+    dpi_ratio = primary_dpi / float(target_dpi)
+    if isinstance(monitor_rect, (list, tuple)) and len(monitor_rect) == 4:
+        ml, mt = int(monitor_rect[0]), int(monitor_rect[1])
+        if ml < 0 and ux < wl:
+            px = int(round(ux / dpi_ratio))
+        else:
+            px = int(round(ml + (ux - ml) / dpi_ratio))
+        if mt < 0 and uy < wt:
+            py = int(round(uy / dpi_ratio))
+        else:
+            py = int(round(mt + (uy - mt) / dpi_ratio))
+        return (px, py)
+
+    px = int(round(wl + (ux - wl) / dpi_ratio))
+    py = int(round(wt + (uy - wt) / dpi_ratio))
+    return (px, py)
+
+
 def _is_live_element(element: Any) -> bool:
     """Safe null-check for both Python mocks and comtypes UIA COM pointers."""
     if element is None:
@@ -2221,33 +2304,108 @@ def extract_resume_overlay(
                     shell_queue.append((node, depth + 1))
                     continue
                 label = _element_name(node).strip()
-                if (not 0 < box["width"] <= dw * 0.06 or not 0 < box["height"] <= dh * 0.08
-                        or abs(box["width"] - box["height"]) > box["height"] * 0.25
-                        or not dx + dw * 0.90 <= box["x"] <= dx + dw - box["width"]
-                        or not dy <= box["y"] <= dy + dh * 0.08):
+                cls_low = _element_class_name(node).lower()
+                max_close_w = max(64.0, dw * 0.09)
+                max_close_h = max(64.0, dh * 0.10)
+                if (
+                    not 0 < box["width"] <= max_close_w
+                    or not 0 < box["height"] <= max_close_h
+                    or abs(box["width"] - box["height"]) > max(12.0, box["height"] * 0.45)
+                    or not (dx + dw * 0.85) <= box["x"] <= (dx + dw - box["width"] + max(12, box["width"] // 2))
+                    or not (dy - max(12, box["height"] // 2)) <= box["y"] <= (dy + dh * 0.12)
+                ):
                     continue
                 if id(node) in seen_close_ids:
                     continue
-                if label in _OVERLAY_CLOSE_NAMES:
+                if label in _OVERLAY_CLOSE_NAMES or "close-btn" in cls_low.split():
                     seen_close_ids.add(id(node))
                     navigation["close"].append(node)
                     continue
                 children = iter_raw_children(node, walker)
-                if (not label and len(children) == 1 and _element_control_type(children[0]) == CT_IMAGE
-                        and not _element_name(children[0]).strip()
-                        and _element_legacy_default_action(node).casefold() in {"点击", "click"}):
+                has_click_action = (
+                    _element_legacy_default_action(node).casefold() in {"点击", "click", "按", "press"}
+                    or _supports_invoke(node)
+                )
+                if (
+                    not label
+                    and len(children) == 1
+                    and _element_control_type(children[0]) == CT_IMAGE
+                    and not _element_name(children[0]).strip()
+                    and has_click_action
+                ):
                     seen_close_ids.add(id(node))
                     navigation["close"].append(node)
-    close_btn, next_btn, prev_btn = (
-        nodes[0] if len(nodes) == 1 else None for nodes in navigation.values()
-    )
+
+    def _is_descendant_of(parent: Any, target: Any, max_depth: int = 4) -> bool:
+        if parent is target:
+            return False
+        q: deque[tuple[Any, int]] = deque([(parent, 0)])
+        seen: set[int] = {id(parent)}
+        while q:
+            cur, d = q.popleft()
+            if d >= max_depth:
+                continue
+            for ch in iter_raw_children(cur, walker):
+                if ch is target:
+                    return True
+                if id(ch) not in seen:
+                    seen.add(id(ch))
+                    q.append((ch, d + 1))
+        return False
+
+    def _all_on_single_nesting_chain(items: list[Any]) -> bool:
+        for i in range(len(items)):
+            for j in range(i + 1, len(items)):
+                if not (_is_descendant_of(items[i], items[j]) or _is_descendant_of(items[j], items[i])):
+                    return False
+        return True
+
+    def _pick_close_btn(cands: list[Any]) -> Any | None:
+        if not cands:
+            return None
+        if len(cands) == 1:
+            return cands[0]
+        explicit = [
+            el
+            for el in cands
+            if (
+                _element_name(el).strip() in _OVERLAY_CLOSE_NAMES
+                or "close" in _element_class_name(el).lower()
+                or "close" in _element_automation_id(el).lower()
+            )
+        ]
+        pool = explicit if explicit else (cands if _all_on_single_nesting_chain(cands) else [])
+        if not pool:
+            return None
+        if len(pool) == 1:
+            return pool[0]
+        if not _all_on_single_nesting_chain(pool):
+            labeled = [el for el in pool if _element_name(el).strip() in _OVERLAY_CLOSE_NAMES]
+            if len(labeled) == 1:
+                return labeled[0]
+            return None
+
+        def _rank(el: Any) -> tuple[int, int, int]:
+            nm = _element_name(el).strip()
+            b = _element_bounds(el)
+            area = max(1, b["width"] * b["height"]) if (b["width"] > 0 and b["height"] > 0) else 10**8
+            has_label = 1 if nm in _OVERLAY_CLOSE_NAMES else 0
+            has_inv = 1 if (_supports_invoke(el) or _element_legacy_default_action(el)) else 0
+            return (has_label, has_inv, -area)
+
+        return max(pool, key=_rank)
+
+    close_btn = _pick_close_btn(navigation["close"])
+    next_btn = navigation["next"][0] if len(navigation["next"]) == 1 else None
+    prev_btn = navigation["prev"][0] if len(navigation["prev"]) == 1 else None
 
     # Structured coworker record extraction from right-sidebar List -> ListItem groups
     # Preserves pairing between "向Ta发起沟通" text and its sibling timestamp Text node (e.g. "2026-12-10 10:58").
+    # Note: Do NOT require y > 0 because secondary monitors above primary have negative virtual-desktop Y coordinates!
     tab_has_bounds = (
         coworker_tab is not None
+        and int(coworker_tab_bounds.get("width", 0)) > 0
         and int(coworker_tab_bounds.get("height", 0)) > 0
-        and int(coworker_tab_bounds.get("y", 0)) > 0
     )
     tab_top_y = int(coworker_tab_bounds.get("y", 0)) if tab_has_bounds else 0
 
@@ -2568,6 +2726,8 @@ def extract_recommend_header(
     job_selector_width = 0
     current_job_title = ""
     filter_button = None
+    filter_badge_count = 0
+    filter_label_re = re.compile(r"^筛选(?:[·•\s(（]*(\d+)[)）]?)?$")
 
     for desc in iter_raw_descendants(header, walker=walker, max_nodes=300):
         ct = _element_control_type(desc)
@@ -2583,18 +2743,29 @@ def extract_recommend_header(
                         ]
                         label = "".join(txts)
                     sub_tabs.append({"name": label, "element": item})
-        elif ct == CT_GROUP:
+        elif ct in (CT_GROUP, CT_BUTTON):
             b = _element_bounds(desc)
             action = _element_legacy_default_action(desc).strip().lower()
-            if action in ("点击", "按", "click", "press"):
+            own_nm = _element_name(desc).strip()
+            if ct == CT_BUTTON or action in ("点击", "按", "click", "press") or _supports_invoke(desc):
                 child_texts = [
                     _element_name(n).strip()
                     for n in iter_raw_descendants(desc, walker=walker, max_nodes=30)
                     if _element_control_type(n) == CT_TEXT and _element_name(n).strip()
                 ]
-                if "筛选" in child_texts and filter_button is None:
-                    filter_button = desc
-                if b["width"] > 180 and b["width"] > job_selector_width and child_texts:
+                probe_texts = ([own_nm] if own_nm else []) + child_texts
+                if filter_button is None:
+                    joined_filter = "".join(child_texts).strip()
+                    for candidate_lbl in (*probe_texts, joined_filter):
+                        fm = filter_label_re.match(candidate_lbl)
+                        if fm:
+                            filter_button = desc
+                            if fm.group(1):
+                                filter_badge_count = int(fm.group(1))
+                            elif len(child_texts) >= 2 and child_texts[0] == "筛选" and child_texts[1].isdigit():
+                                filter_badge_count = int(child_texts[1])
+                            break
+                if ct == CT_GROUP and b["width"] > 180 and b["width"] > job_selector_width and child_texts:
                     job_selector = desc
                     job_selector_width = b["width"]
                     current_job_title = max(child_texts, key=len)
@@ -2606,6 +2777,7 @@ def extract_recommend_header(
         "job_selector": job_selector,
         "current_job_title": current_job_title,
         "filter_button": filter_button,
+        "filter_badge_count": filter_badge_count,
     }
 
 
@@ -4597,10 +4769,11 @@ class Win32BossBackend:
         bounds = _element_bounds(element)
         if bounds["width"] <= 0 or bounds["height"] <= 0:
             return False
-        x, y = point or (bounds["x"] + bounds["width"] // 2, bounds["y"] + bounds["height"] // 2)
-        if not (bounds["x"] <= x < bounds["x"] + bounds["width"]
-                and bounds["y"] <= y < bounds["y"] + bounds["height"]):
+        uia_x, uia_y = point or (bounds["x"] + bounds["width"] // 2, bounds["y"] + bounds["height"] // 2)
+        if not (bounds["x"] <= uia_x < bounds["x"] + bounds["width"]
+                and bounds["y"] <= uia_y < bounds["y"] + bounds["height"]):
             return False
+        phys_x, phys_y = self.map_uia_point_to_physical_screen(hwnd, uia_x, uia_y)
         user32.GetDpiForWindow.argtypes = (wintypes.HWND,)
         dpi = user32.GetDpiForWindow(hwnd)
         window_rect = self.get_window_rect(hwnd)
@@ -4616,7 +4789,7 @@ class Win32BossBackend:
 
                 walker = uia.RawViewWalker
                 assert_safe_action_target(element, walker=walker)
-                hit = uia.ElementFromPoint(U.tagPOINT(x, y))
+                hit = uia.ElementFromPoint(U.tagPOINT(uia_x, uia_y))
                 for _ in range(24):
                     if not hit:
                         return False
@@ -4630,7 +4803,132 @@ class Win32BossBackend:
                 return False
             return False
 
-        return self.click_screen_point(hwnd, x, y, verify_target=verify_target)
+        return self.click_screen_point(hwnd, phys_x, phys_y, verify_target=verify_target)
+
+    def map_uia_point_to_physical_screen(self, hwnd: int, uia_x: int, uia_y: int) -> tuple[int, int]:
+        """Map a UIA BoundingRectangle coordinate to physical Per-Monitor-V2 screen space for ``hwnd``."""
+        if os.name != "nt" or not int(hwnd or 0):
+            return (int(uia_x), int(uia_y))
+        phys_rect = self.get_window_rect(int(hwnd))
+        if phys_rect is None:
+            return (int(uia_x), int(uia_y))
+        uia_win_rect: tuple[int, int, int, int] | None = None
+        try:
+            uia = self._get_uia()
+            root_el = uia.ElementFromHandle(wintypes.HWND(int(hwnd)))
+            if _is_live_element(root_el):
+                rb = _element_bounds(root_el)
+                if rb["width"] > 32 and rb["height"] > 32:
+                    uia_win_rect = (rb["x"], rb["y"], rb["x"] + rb["width"], rb["y"] + rb["height"])
+        except Exception:
+            uia_win_rect = None
+
+        monitor_rect: tuple[int, int, int, int] | None = None
+        target_dpi = 0
+        primary_dpi = 0
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            if hasattr(user32, "GetDpiForWindow"):
+                user32.GetDpiForWindow.argtypes = (wintypes.HWND,)
+                user32.GetDpiForWindow.restype = ctypes.c_uint
+                target_dpi = int(user32.GetDpiForWindow(wintypes.HWND(int(hwnd))) or 0)
+
+            class RECT(ctypes.Structure):
+                _fields_ = [
+                    ("left", wintypes.LONG),
+                    ("top", wintypes.LONG),
+                    ("right", wintypes.LONG),
+                    ("bottom", wintypes.LONG),
+                ]
+
+            class MONITORINFO(ctypes.Structure):
+                _fields_ = [
+                    ("cbSize", wintypes.DWORD),
+                    ("rcMonitor", RECT),
+                    ("rcWork", RECT),
+                    ("dwFlags", wintypes.DWORD),
+                ]
+
+            hmon = user32.MonitorFromWindow(wintypes.HWND(int(hwnd)), 2)
+            if hmon:
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    monitor_rect = (
+                        int(mi.rcMonitor.left),
+                        int(mi.rcMonitor.top),
+                        int(mi.rcMonitor.right),
+                        int(mi.rcMonitor.bottom),
+                    )
+                shcore = ctypes.WinDLL("shcore", use_last_error=True)
+                dx, dy = ctypes.c_uint(0), ctypes.c_uint(0)
+                if shcore.GetDpiForMonitor(wintypes.HANDLE(hmon), 0, ctypes.byref(dx), ctypes.byref(dy)) == 0:
+                    if int(dx.value) > 0:
+                        target_dpi = int(dx.value)
+            pt_zero = wintypes.POINT(0, 0)
+            hmon_p = user32.MonitorFromPoint(pt_zero, 1)
+            if hmon_p:
+                shcore = ctypes.WinDLL("shcore", use_last_error=True)
+                pdx, pdy = ctypes.c_uint(0), ctypes.c_uint(0)
+                if shcore.GetDpiForMonitor(wintypes.HANDLE(hmon_p), 0, ctypes.byref(pdx), ctypes.byref(pdy)) == 0:
+                    if int(pdx.value) > 0:
+                        primary_dpi = int(pdx.value)
+            if primary_dpi <= 0 and hasattr(user32, "GetDpiForSystem"):
+                user32.GetDpiForSystem.argtypes = ()
+                user32.GetDpiForSystem.restype = ctypes.c_uint
+                primary_dpi = int(user32.GetDpiForSystem() or 0)
+        except Exception:
+            pass
+
+        return compute_mixed_dpi_physical_point(
+            uia_x,
+            uia_y,
+            phys_win_rect=phys_rect,
+            uia_win_rect=uia_win_rect,
+            monitor_rect=monitor_rect,
+            target_dpi=target_dpi,
+            primary_dpi=primary_dpi,
+        )
+
+    def _select_render_target_hwnd(
+        self,
+        user32: Any,
+        hwnd: int,
+        *,
+        phys_point: tuple[int, int] | None = None,
+    ) -> int:
+        """Select the best render HWND for background mouse/char delivery (handles >=2 renderers & parked HWNDs)."""
+        all_renderers = self.list_render_child_hwnds(hwnd)
+        direct_renderers = [child for child in all_renderers if user32.GetAncestor(child, 2) == hwnd]
+        if len(direct_renderers) == 1:
+            return int(direct_renderers[0])
+        if len(direct_renderers) > 1:
+            best_child = int(direct_renderers[0])
+            best_score = (-1, -1)
+            for child in direct_renderers:
+                crect = self.get_window_rect(int(child))
+                vis = 1 if bool(user32.IsWindowVisible(int(child))) else 0
+                if crect is not None:
+                    cw = max(0, crect[2] - crect[0])
+                    ch = max(0, crect[3] - crect[1])
+                    contains = (
+                        1
+                        if (
+                            phys_point is not None
+                            and crect[0] <= phys_point[0] < crect[2]
+                            and crect[1] <= phys_point[1] < crect[3]
+                        )
+                        else 0
+                    )
+                    score = (contains * 2 + vis, cw * ch)
+                else:
+                    score = (vis, 0)
+                if score > best_score:
+                    best_score = score
+                    best_child = int(child)
+            return best_child
+        # Parked under Chromium's hidden 0x0 background window -> post to top-level Chrome_WidgetWin hwnd
+        return int(hwnd)
 
     def click_render_point_for_element(
         self,
@@ -4665,25 +4963,13 @@ class Win32BossBackend:
             or user32.IsIconic(hwnd)
         ):
             return False
-        all_renderers = self.list_render_child_hwnds(hwnd)
-        direct_renderers = [child for child in all_renderers if user32.GetAncestor(child, 2) == hwnd]
-        if len(direct_renderers) == 1:
-            render_hwnd = direct_renderers[0]
-        elif not direct_renderers and len(all_renderers) >= 1:
-            # When BOSS Electron is occluded in the background, Chromium parks
-            # Chrome_RenderWidgetHostHWND under a hidden 0x0 Chrome_WidgetWin window;
-            # posting WM_LBUTTONDOWN/UP to the visible top-level Chrome_WidgetWin_0 hwnd
-            # delivers the click cleanly without stealing focus.
-            render_hwnd = int(hwnd)
-        else:
-            return False
         bounds = _element_bounds(element)
         if bounds["width"] <= 0 or bounds["height"] <= 0:
             return False
-        x, y = point or (bounds["x"] + bounds["width"] // 2, bounds["y"] + bounds["height"] // 2)
+        uia_x, uia_y = point or (bounds["x"] + bounds["width"] // 2, bounds["y"] + bounds["height"] // 2)
         if not (
-            bounds["x"] <= x < bounds["x"] + bounds["width"]
-            and bounds["y"] <= y < bounds["y"] + bounds["height"]
+            bounds["x"] <= uia_x < bounds["x"] + bounds["width"]
+            and bounds["y"] <= uia_y < bounds["y"] + bounds["height"]
         ):
             return False
         try:
@@ -4692,7 +4978,9 @@ class Win32BossBackend:
             assert_safe_action_target(element, walker=walker)
         except Exception:
             return False
-        pt = wintypes.POINT(int(x), int(y))
+        phys_x, phys_y = self.map_uia_point_to_physical_screen(int(hwnd), uia_x, uia_y)
+        render_hwnd = self._select_render_target_hwnd(user32, int(hwnd), phys_point=(phys_x, phys_y))
+        pt = wintypes.POINT(int(phys_x), int(phys_y))
         user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
         if not user32.ScreenToClient(render_hwnd, ctypes.byref(pt)):
             return False
@@ -4750,19 +5038,19 @@ class Win32BossBackend:
         except Exception:
             return False
 
+        bounds = _element_bounds(editor)
+        phys_editor_pt: tuple[int, int] | None = None
+        if bounds["width"] > 0 and bounds["height"] > 0:
+            uia_cx = bounds["x"] + bounds["width"] // 2
+            uia_cy = bounds["y"] + bounds["height"] // 2
+            phys_editor_pt = self.map_uia_point_to_physical_screen(int(hwnd), uia_cx, uia_cy)
+
         all_renderers = self.list_render_child_hwnds(hwnd)
         direct_renderers = [child for child in all_renderers if user32.GetAncestor(child, 2) == hwnd]
-        if not direct_renderers:
+        if not direct_renderers and activate_window:
             focus_guard.restore_foreground(hwnd, timeout_seconds=0.25)
             time.sleep(0.05)
-            all_renderers = self.list_render_child_hwnds(hwnd)
-            direct_renderers = [child for child in all_renderers if user32.GetAncestor(child, 2) == hwnd]
-        if len(direct_renderers) == 1:
-            render_hwnd = direct_renderers[0]
-        elif not direct_renderers and len(all_renderers) == 1:
-            render_hwnd = int(hwnd)
-        else:
-            return False
+        render_hwnd = self._select_render_target_hwnd(user32, int(hwnd), phys_point=phys_editor_pt)
 
         user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
         user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
@@ -4773,11 +5061,8 @@ class Win32BossBackend:
                 with contextlib.suppress(Exception):
                     set_focus()
 
-        bounds = _element_bounds(editor)
-        if bounds["width"] > 0 and bounds["height"] > 0:
-            cx = bounds["x"] + bounds["width"] // 2
-            cy = bounds["y"] + bounds["height"] // 2
-            pt = wintypes.POINT(int(cx), int(cy))
+        if phys_editor_pt is not None:
+            pt = wintypes.POINT(int(phys_editor_pt[0]), int(phys_editor_pt[1]))
             if user32.ScreenToClient(render_hwnd, ctypes.byref(pt)) and 0 <= pt.x <= 32767 and 0 <= pt.y <= 32767:
                 lparam = (int(pt.y) << 16) | (int(pt.x) & 0xFFFF)
                 with focus_guard.self_input_scope():
@@ -5374,7 +5659,7 @@ class Win32BossBackend:
         return bool(queued)
 
     def send_escape_key_to_renderer(self, hwnd: int) -> bool:
-        """Post VK_ESCAPE to BOSS's sole render child without stealing focus (guarded against IME)."""
+        """Post VK_ESCAPE to BOSS's render child / top-level Aura window without stealing focus (guarded against IME)."""
         if os.name != "nt" or not int(hwnd or 0):
             return False
         import focus_guard
@@ -5387,20 +5672,40 @@ class Win32BossBackend:
         user32.IsIconic.argtypes = (wintypes.HWND,)
         user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
         user32.GetAncestor.restype = wintypes.HWND
+        user32.GetForegroundWindow.argtypes = ()
+        user32.GetForegroundWindow.restype = wintypes.HWND
         if (
             not user32.IsWindowVisible(hwnd)
             or not user32.IsWindowEnabled(hwnd)
             or user32.IsIconic(hwnd)
         ):
             return False
-        targets = [child for child in self.list_render_child_hwnds(hwnd) if user32.GetAncestor(child, 2) == hwnd]
-        if len(targets) != 1:
+        all_renderers = self.list_render_child_hwnds(hwnd)
+        direct_renderers = [child for child in all_renderers if user32.GetAncestor(child, 2) == hwnd]
+        is_foreground = int(user32.GetForegroundWindow() or 0) == int(hwnd)
+
+        # Build ordered background VK_ESCAPE targets:
+        # - Primary active renderer child (even when >=2 OOP iframe renderers exist)
+        # - Top-level Chrome_WidgetWin hwnd when BOSS is unfocused/secondary or renderers are parked
+        dispatch_targets: list[int] = []
+        if direct_renderers:
+            primary_render = self._select_render_target_hwnd(user32, int(hwnd))
+            dispatch_targets.append(int(primary_render))
+        if not direct_renderers or not is_foreground:
+            if int(hwnd) not in dispatch_targets:
+                dispatch_targets.append(int(hwnd))
+        if not dispatch_targets:
             return False
+
         user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-        queued = user32.PostMessageW(targets[0], 0x0100, 0x1B, 0x00010001)
-        if queued:
-            user32.PostMessageW(targets[0], 0x0101, 0x1B, 0xC0010001)
-        return bool(queued)
+        any_queued = False
+        with focus_guard.self_input_scope():
+            for target_h in dispatch_targets:
+                queued = bool(user32.PostMessageW(target_h, 0x0100, 0x1B, 0x00010001))
+                if queued:
+                    user32.PostMessageW(target_h, 0x0101, 0x1B, 0xC0010001)
+                    any_queued = True
+        return any_queued
 
     def recall_window_to_primary(self, hwnd: int) -> dict[str, Any]:
         """Move BOSS window onto primary monitor work area, restore if iconic, and bring forward."""
@@ -6531,6 +6836,255 @@ class BossElectronAdapter:
             overlay.native_account_id = account
         return overlay
 
+    def extract_chat_resume_overlay(self, *, walker: Any = None) -> ResumeOverlay | None:
+        """Extract an opened electronic/online resume overlay or drawer on the BOSS Chat page."""
+        with contextlib.suppress(Exception):
+            self.detect_state(ax_timeout_s=0.25)
+        w = self._resolve_walker(walker)
+        layers = getattr(self, "bound_layers", None)
+        chat_doc = self._find_chat_document()
+        chat_root = chat_doc.element if isinstance(chat_doc, DocumentInfo) else chat_doc
+        res_target = layers.resume_frame if (layers is not None and layers.resume_frame is not None) else None
+        res_root = res_target.element if isinstance(res_target, DocumentInfo) else res_target
+        res_url = res_target.sanitized_url() if isinstance(res_target, DocumentInfo) else ""
+        if chat_root is not None:
+            overlay = extract_resume_overlay(
+                chat_root,
+                res_root,
+                walker=w,
+                resume_doc_url=res_url,
+            )
+            if overlay is not None:
+                overlay.native_account_id = self.read_bound_native_account_id()
+                return overlay
+
+        # Fallback for drawer/popup wrappers on Chat page that host /web/frame/c-resume/ or <canvas id="resume">
+        # without a boss-dynamic-dialog-* automation_id prefix.
+        drawer_classes = frozenset({
+            "resume-dialog",
+            "online-resume",
+            "online-resume-dialog",
+            "lib-standard-resume",
+            "boss-popup__wrapper",
+            "boss-dialog__wrapper",
+            "resume-detail-dialog",
+        })
+        dialog_el = None
+        canvas_el = None
+        found_res_doc = res_root if (_is_live_element(res_root) and not _element_is_offscreen(res_root)) else None
+        close_btn = None
+        cand_name = ""
+        header_texts: list[str] = []
+        if _is_live_element(chat_root):
+            for desc in iter_raw_descendants(chat_root, walker=w, max_nodes=900):
+                if _element_is_offscreen(desc):
+                    continue
+                ct = _element_control_type(desc)
+                aid = _element_automation_id(desc)
+                cls_tokens = set(_element_class_name(desc).split())
+                nm = _element_name(desc).strip()
+                if dialog_el is None and ct == CT_GROUP and (cls_tokens & drawer_classes):
+                    dialog_el = desc
+                if aid == RESUME_CANVAS_AUTOMATION_ID and ct in (CT_IMAGE, CT_GROUP) and canvas_el is None:
+                    canvas_el = desc
+                if ct == CT_DOCUMENT and found_res_doc is None:
+                    val = _element_value(desc)
+                    if not val or BOSS_RESUME_URL_RE.match(val):
+                        found_res_doc = desc
+                        if val and not res_url:
+                            res_url = val
+                if dialog_el is not None and close_btn is None:
+                    if (ct in (CT_BUTTON, CT_GROUP, CT_HYPERLINK)) and (
+                        nm in _OVERLAY_CLOSE_NAMES or "close-btn" in cls_tokens or "boss-popup__close" in cls_tokens
+                    ):
+                        close_btn = desc
+        if canvas_el is None and _is_live_element(found_res_doc):
+            for desc in iter_raw_descendants(found_res_doc, walker=w, max_nodes=300):
+                if _element_automation_id(desc) == RESUME_CANVAS_AUTOMATION_ID and not _element_is_offscreen(desc):
+                    canvas_el = desc
+                    break
+        if canvas_el is None and found_res_doc is None:
+            return None
+        eff_dialog = dialog_el or found_res_doc or canvas_el
+        dlg_b = _element_bounds(eff_dialog)
+        doc_b = _element_bounds(found_res_doc) if _is_live_element(found_res_doc) else {}
+        can_b = _element_bounds(canvas_el) if _is_live_element(canvas_el) else {}
+        if not (_bounds_available(can_b) or _bounds_available(doc_b) or _bounds_available(dlg_b)):
+            return None
+        return ResumeOverlay(
+            dialog_element=eff_dialog,
+            dialog_automation_id=_element_automation_id(eff_dialog) or "chat-online-resume",
+            dialog_bounds=dlg_b,
+            resume_doc_element=found_res_doc,
+            resume_doc_url=res_url,
+            resume_doc_bounds=doc_b,
+            resume_canvas_element=canvas_el,
+            resume_canvas_bounds=can_b,
+            close_button=close_btn,
+            candidate_name=cand_name,
+            header_texts=header_texts,
+            resume_anchor_id="chat-online-resume",
+            native_account_id=self.read_bound_native_account_id(),
+        )
+
+    def open_chat_online_resume(
+        self,
+        *,
+        expected_candidate_name: str = "",
+        timeout_s: float = 6.0,
+        poll_interval_s: float = 0.2,
+    ) -> dict[str, Any]:
+        """Locate and click the candidate's online/electronic resume entry in BOSS Chat header/top bar."""
+        existing = self.extract_chat_resume_overlay()
+        if existing is not None:
+            return {"ok": True, "overlay": existing, "route": "already_open"}
+
+        w = self._resolve_walker()
+        chat_doc = self._find_chat_document()
+        chat_root = chat_doc.element if isinstance(chat_doc, DocumentInfo) else chat_doc
+        if not _is_live_element(chat_root):
+            return {"ok": False, "reason": "chat_document_missing"}
+
+        doc_b = _element_bounds(chat_root)
+        dx, dy = doc_b["x"], doc_b["y"]
+        dw, dh = max(1, doc_b["width"]), max(1, doc_b["height"])
+        has_doc_b = doc_b["width"] > 0 and doc_b["height"] > 0
+        clean_expected = " ".join(str(expected_candidate_name or "").split()).strip()
+        online_label_re = re.compile(r"^(?:查看)?(?:在线简历|电子简历|完整简历|个人简历)$|^查看简历$")
+
+        explicit_targets: list[tuple[int, Any, str]] = []
+        name_targets: list[tuple[int, Any, str]] = []
+        transcript_skip_classes = frozenset({"chat-message-list", "message-item", "item-friend", "item-myself", "user-list"})
+
+        queue: deque[tuple[Any, int]] = deque([(chat_root, 0)])
+        visited = 0
+        while queue and visited < 1200:
+            node, depth = queue.popleft()
+            visited += 1
+            cls_tokens = set(_element_class_name(node).split())
+            if cls_tokens & transcript_skip_classes:
+                continue
+            if not _element_is_offscreen(node):
+                ct = _element_control_type(node)
+                nm = " ".join(_element_name(node).split()).strip()
+                b = _element_bounds(node)
+                has_b = b["width"] > 0 and b["height"] > 0
+                rel_x = ((b["x"] - dx) / dw) if (has_doc_b and has_b) else 0.5
+                rel_y = ((b["y"] - dy) / dh) if (has_doc_b and has_b) else 0.15
+                if rel_x >= 0.28 and rel_y <= 0.36:
+                    if nm and online_label_re.match(nm) and ct in (CT_BUTTON, CT_HYPERLINK, CT_TEXT, CT_GROUP):
+                        prio = 0 if "在线简历" in nm or "电子简历" in nm else 1
+                        target_el = node
+                        if ct == CT_TEXT:
+                            with contextlib.suppress(Exception):
+                                parent = w.GetParentElement(node)
+                                if _is_live_element(parent) and _element_control_type(parent) in (CT_BUTTON, CT_HYPERLINK, CT_GROUP):
+                                    target_el = parent
+                        explicit_targets.append((prio, target_el, nm))
+                    elif (
+                        rel_y <= 0.22
+                        and (
+                            (cls_tokens & _CHAT_TITLE_NAME_CLASSES)
+                            or (clean_expected and nm == clean_expected and ct in (CT_BUTTON, CT_HYPERLINK, CT_TEXT, CT_GROUP))
+                        )
+                    ):
+                        target_el = node
+                        if ct == CT_TEXT:
+                            with contextlib.suppress(Exception):
+                                parent = w.GetParentElement(node)
+                                if _is_live_element(parent) and _element_control_type(parent) in (CT_BUTTON, CT_HYPERLINK, CT_GROUP):
+                                    target_el = parent
+                        name_targets.append((2, target_el, nm or "header_name"))
+            if depth < 14:
+                for ch in iter_raw_children(node, w):
+                    queue.append((ch, depth + 1))
+
+        explicit_targets.sort(key=lambda it: it[0])
+        candidates = [*explicit_targets[:3], *name_targets[:2]]
+        if not candidates:
+            return {"ok": False, "reason": "online_resume_entry_not_found"}
+
+        total_deadline = time.monotonic() + max(0.8, float(timeout_s))
+        last_route = ""
+        for idx, (_prio, target_el, label) in enumerate(candidates):
+            if time.monotonic() >= total_deadline:
+                break
+            clicked = False
+            route = ""
+            try:
+                inv = target_el.GetCurrentPattern(PAT_INVOKE)
+                if inv is not None:
+                    if not hasattr(inv, "Invoke"):
+                        import comtypes.gen.UIAutomationClient as U
+                        inv = inv.QueryInterface(U.IUIAutomationInvokePattern)
+                    inv.Invoke()
+                    clicked = True
+                    route = f"uia_invoke:{label}"
+            except Exception:
+                clicked = False
+            if not clicked:
+                try:
+                    leg = target_el.GetCurrentPattern(PAT_LEGACY)
+                    if leg is not None:
+                        if not hasattr(leg, "DoDefaultAction"):
+                            import comtypes.gen.UIAutomationClient as U
+                            leg = leg.QueryInterface(U.IUIAutomationLegacyIAccessiblePattern)
+                        leg.DoDefaultAction()
+                        clicked = True
+                        route = f"uia_legacy:{label}"
+                except Exception:
+                    clicked = False
+            if not clicked:
+                if self.click_render_point_for_element(target_el):
+                    clicked = True
+                    route = f"render_click:{label}"
+            if not clicked:
+                continue
+            last_route = route
+            per_attempt_budget = (
+                min(total_deadline, time.monotonic() + 2.2)
+                if idx + 1 < len(candidates)
+                else total_deadline
+            )
+            while time.monotonic() < per_attempt_budget:
+                self._sleep(max(0.05, float(poll_interval_s)))
+                ov = self.extract_chat_resume_overlay(walker=w)
+                if ov is not None and (ov.is_content_ready() or _bounds_available(ov.capture_bounds())):
+                    return {"ok": True, "overlay": ov, "route": route}
+        ov_final = self.extract_chat_resume_overlay(walker=w)
+        if ov_final is not None:
+            return {"ok": True, "overlay": ov_final, "route": last_route or "late_overlay"}
+        return {"ok": False, "reason": "online_resume_open_timeout", "route": last_route}
+
+    def close_chat_online_resume(
+        self,
+        overlay: ResumeOverlay | None = None,
+        *,
+        timeout_s: float = 3.5,
+        poll_interval_s: float = 0.15,
+    ) -> bool:
+        """Safely close an opened chat online resume overlay/drawer without stealing foreground focus."""
+        cur = overlay or self.extract_chat_resume_overlay()
+        if cur is None:
+            return True
+        deadline = time.monotonic() + max(0.4, float(timeout_s))
+        attempt = 0
+        while time.monotonic() < deadline:
+            attempt += 1
+            with contextlib.suppress(Exception):
+                if cur is not None:
+                    self.dismiss_resume_overlay_fallback(cur)
+                elif attempt > 1:
+                    self.send_escape_key_to_renderer()
+            self._sleep(max(0.05, float(poll_interval_s)))
+            cur = self.extract_chat_resume_overlay()
+            if cur is None:
+                return True
+            if attempt >= 2:
+                with contextlib.suppress(Exception):
+                    self.send_escape_key_to_renderer()
+        return self.extract_chat_resume_overlay() is None
+
     def read_resume_accessibility(self, overlay: ResumeOverlay) -> list[tuple[str, str, bool]]:
         """Read only the scoped resume document, never sidebar controls."""
         root = overlay.resume_doc_element
@@ -7093,13 +7647,19 @@ class BossElectronAdapter:
             return False, "bounds_invalid"
         cx = int(bounds["x"] + bounds["width"] // 2)
         cy = int(bounds["y"] + bounds["height"] // 2)
+        map_fn = getattr(backend, "map_uia_point_to_physical_screen", None)
+        check_cx, check_cy = (
+            map_fn(win.hwnd, cx, cy)
+            if callable(map_fn)
+            else (cx, cy)
+        )
         win_bounds = getattr(win, "bounds", None)
         if isinstance(win_bounds, dict):
             wx = int(win_bounds.get("x") or 0)
             wy = int(win_bounds.get("y") or 0)
             ww = int(win_bounds.get("width") or 0)
             wh = int(win_bounds.get("height") or 0)
-            if ww > 0 and wh > 0 and not (wx <= cx < wx + ww and wy <= cy < wy + wh):
+            if ww > 0 and wh > 0 and not (wx <= check_cx < wx + ww and wy <= check_cy < wy + wh):
                 return False, "point_outside_boss_window"
 
         click_render = getattr(backend, "click_render_point_for_element", None)
@@ -7580,25 +8140,416 @@ class BossElectronAdapter:
             if doc is not None and not doc.is_offscreen and _is_live_element(doc.element)
         )
 
+    def _scan_recommend_filter_panel(self, rec_root: Any, *, walker: Any = None) -> dict[str, Any]:
+        """Scan open BOSS Recommend「筛选」panel controls while strictly ignoring the「年龄」slider."""
+        w = self._resolve_walker(walker)
+        section_headers: dict[str, dict[str, Any]] = {}
+        clear_btn: Any = None
+        confirm_btn: Any = None
+        vip_popup_close: Any = None
+        vip_popup_detected = False
+
+        section_key_patterns: tuple[tuple[str, re.Pattern[str]], ...] = (
+            ("gender", re.compile(r"^性别(?:\s*[\[【(（].*?[\]】)）])?$")),
+            ("age", re.compile(r"^年龄(?:\s*[\[【(（].*?[\]】)）])?$")),
+            ("activity", re.compile(r"^活跃度(?:\s*[\[【(（].*?[\]】)）])?$")),
+            ("education", re.compile(r"^学历(?:要求)?(?:\s*[\[【(（].*?[\]】)）])?$")),
+            ("salary_range", re.compile(r"^薪资(?:待遇)?(?:\s*[\[【(（].*?[\]】)）])?$")),
+            ("experience", re.compile(r"^(?:工作)?经验(?:要求)?(?:\s*[\[【(（].*?[\]】)）])?$")),
+            ("intention", re.compile(r"^求职意向(?:\s*[\[【(（].*?[\]】)）])?$")),
+        )
+        vip_hint_re = re.compile(r"(?:开通|升级|购买).{0,10}(?:VIP|vip|会员|权益)|(?:VIP|vip|专享)权益|会员专享")
+        vip_close_labels = frozenset({"关闭", "取消", "我知道了", "知道了", "暂不开通", "以后再说", "×", "✕", "✖"})
+
+        all_nodes: list[tuple[Any, int, str, dict[str, int], str]] = []
+        for node in iter_raw_descendants(
+            rec_root,
+            walker=w,
+            max_nodes=1400,
+            skip_subtree=lambda n: _element_automation_id(n) == "recommend-list",
+        ):
+            if _element_is_offscreen(node):
+                continue
+            ct = _element_control_type(node)
+            # Ironclad rule: NEVER inspect or interact with BOSS filter panel Slider controls (年龄滑块)
+            if ct == CT_SLIDER:
+                continue
+            nm = " ".join(_element_name(node).split()).strip()
+            b = _element_bounds(node)
+            cls = _element_class_name(node)
+            all_nodes.append((node, ct, nm, b, cls))
+            if nm and vip_hint_re.search(nm):
+                vip_popup_detected = True
+            for sec_key, sec_pat in section_key_patterns:
+                if nm and sec_pat.match(nm) and sec_key not in section_headers:
+                    section_headers[sec_key] = {"node": node, "bounds": b, "label": nm}
+            if ct in (CT_BUTTON, CT_GROUP, CT_HYPERLINK, CT_TEXT):
+                if nm in ("清除", "重置") and clear_btn is None:
+                    clear_btn = node
+                elif nm == "确定" and confirm_btn is None:
+                    confirm_btn = node
+
+        # Also check client_host for top-level VIP paywall modal if triggered outside iframe
+        layers = getattr(self, "bound_layers", None)
+        host_doc = layers.client_host if layers is not None else None
+        scan_roots_for_vip = [rec_root]
+        if host_doc is not None and _is_live_element(host_doc.element):
+            scan_roots_for_vip.append(host_doc.element)
+        for v_root in scan_roots_for_vip:
+            for v_node in iter_raw_descendants(
+                v_root,
+                walker=w,
+                max_nodes=450,
+                skip_subtree=lambda n: _element_control_type(n) == CT_DOCUMENT or _element_automation_id(n) == "recommend-list",
+            ):
+                if _element_is_offscreen(v_node):
+                    continue
+                v_nm = " ".join(_element_name(v_node).split()).strip()
+                v_cls = set(_element_class_name(v_node).split())
+                v_ct = _element_control_type(v_node)
+                if v_nm and vip_hint_re.search(v_nm):
+                    vip_popup_detected = True
+                if vip_popup_detected and vip_popup_close is None:
+                    if v_ct in (CT_BUTTON, CT_GROUP, CT_HYPERLINK) and (
+                        v_nm in vip_close_labels or bool(v_cls & {"close", "close-btn", "boss-popup__close", "dialog-close"})
+                    ) and v_nm not in FORBIDDEN_DESTRUCTIVE_NAMES:
+                        vip_popup_close = v_node
+
+        panel_open = bool(confirm_btn is not None and len(section_headers) >= 2)
+        if clear_btn is not None and _element_control_type(clear_btn) == CT_TEXT:
+            with contextlib.suppress(Exception):
+                p = w.GetParentElement(clear_btn)
+                if _is_live_element(p) and _element_control_type(p) in (CT_BUTTON, CT_GROUP, CT_HYPERLINK):
+                    clear_btn = p
+        if confirm_btn is not None and _element_control_type(confirm_btn) == CT_TEXT:
+            with contextlib.suppress(Exception):
+                p = w.GetParentElement(confirm_btn)
+                if _is_live_element(p) and _element_control_type(p) in (CT_BUTTON, CT_GROUP, CT_HYPERLINK):
+                    confirm_btn = p
+
+        # Partition option nodes into sections by vertical Y band (with DOM subtree fallback when mock bounds are 0)
+        ordered_secs = sorted(
+            [(k, info["bounds"]["y"], info["node"]) for k, info in section_headers.items()],
+            key=lambda it: it[1],
+        )
+        has_y_bands = len(ordered_secs) >= 2 and len({y for _, y, _ in ordered_secs if y != 0}) >= 2
+
+        options_by_section: dict[str, dict[str, dict[str, Any]]] = {
+            "gender": {},
+            "activity": {},
+            "education": {},
+            "salary_range": {},
+        }
+        unique_label_to_sec = {
+            "男": "gender",
+            "女": "gender",
+            "刚刚活跃": "activity",
+            "今日活跃": "activity",
+            "3日内活跃": "activity",
+            "本周活跃": "activity",
+            "本月活跃": "activity",
+            "初中及以下": "education",
+            "中专/中技": "education",
+            "高中": "education",
+            "大专": "education",
+            "本科": "education",
+            "硕士": "education",
+            "博士": "education",
+            "3K以下": "salary_range",
+            "3-5K": "salary_range",
+            "5-10K": "salary_range",
+            "10-20K": "salary_range",
+            "20-50K": "salary_range",
+            "50K以上": "salary_range",
+        }
+
+        for node, ct, nm, b, cls in all_nodes:
+            if not nm or ct not in (CT_BUTTON, CT_LIST_ITEM, CT_CHECKBOX, CT_RADIO_BUTTON, CT_GROUP, CT_TEXT, CT_HYPERLINK):
+                continue
+            clean_opt = re.sub(r"\s*(?:VIP|vip|皇冠|专享)$", "", nm).strip()
+            target_sec = ""
+            if has_y_bands and b["height"] > 0:
+                ny = b["y"]
+                for idx_s, (s_key, s_y, _) in enumerate(ordered_secs):
+                    next_y = ordered_secs[idx_s + 1][1] if idx_s + 1 < len(ordered_secs) else 10**9
+                    if s_y - 10 <= ny < next_y - 4:
+                        target_sec = s_key
+                        break
+            if not target_sec and clean_opt in unique_label_to_sec:
+                target_sec = unique_label_to_sec[clean_opt]
+            if target_sec == "age" or target_sec not in options_by_section:
+                # Strictly never touch options inside the age section
+                continue
+            if any(sec_info["node"] is node for sec_info in section_headers.values()):
+                continue
+
+            click_node = node
+            cls_tokens = set(cls.lower().split())
+            if ct == CT_TEXT:
+                with contextlib.suppress(Exception):
+                    parent = w.GetParentElement(node)
+                    if _is_live_element(parent) and _element_control_type(parent) in (
+                        CT_BUTTON, CT_LIST_ITEM, CT_CHECKBOX, CT_RADIO_BUTTON, CT_GROUP, CT_HYPERLINK
+                    ):
+                        click_node = parent
+                        cls_tokens |= set(_element_class_name(parent).lower().split())
+
+            enabled = bool(_element_prop(click_node, "CurrentIsEnabled", True))
+            vip_locked = (
+                not enabled
+                or bool(cls_tokens & {"disabled", "is-disabled", "vip-disabled", "vip-lock", "locked"})
+                or ("vip" in nm.lower() and clean_opt != nm)
+            )
+            bucket = options_by_section[target_sec]
+            # Prefer clickable button/item over bare text wrapper
+            prev_entry = bucket.get(clean_opt)
+            if prev_entry is None or _element_control_type(prev_entry["element"]) == CT_TEXT:
+                bucket[clean_opt] = {
+                    "element": click_node,
+                    "label": clean_opt,
+                    "vip_locked": vip_locked,
+                }
+
+        return {
+            "open": panel_open,
+            "sections": section_headers,
+            "options": options_by_section,
+            "clear_button": clear_btn,
+            "confirm_button": confirm_btn,
+            "vip_popup_detected": vip_popup_detected,
+            "vip_popup_close": vip_popup_close,
+        }
+
+    def _click_filter_control(self, element: Any, *, walker: Any = None) -> bool:
+        if not _is_live_element(element):
+            return False
+        try:
+            res = self.dispatch_action(element)
+            if isinstance(res, dict) and res.get("ok"):
+                return True
+        except Exception:
+            pass
+        ok, _ = self._click_element_bounds_safe(element, walker=walker)
+        return bool(ok)
+
+    def apply_recommend_filters(
+        self,
+        list_filters: dict[str, Any] | None,
+        *,
+        force_clear: bool = False,
+        timeout_s: float = 6.0,
+        poll_interval_s: float = 0.2,
+    ) -> dict[str, Any]:
+        """Stage 1: Apply wordbook ``list_filters`` via BOSS Recommend top-right「筛选」panel.
+
+        - Clicks「清除」first so residual filters from previous jobs never leak.
+        - Applies exact Chinese labels for ``性别``, ``活跃度``, ``学历要求``, ``薪资待遇``.
+        - NEVER interacts with the BOSS「年龄」slider (handled exclusively in Stage 2 card check).
+        - Detects non-VIP grayed/intercepted ``性别`` or ``活跃度``, safely closes VIP prompts,
+          and reports ``vip_degraded`` so Stage 2 card filtering seamlessly enforces gender.
+        """
+        import hr_job
+
+        norm = hr_job.normalize_list_filters(list_filters)
+        has_active = hr_job.has_active_panel_list_filters(norm)
+        sleep_fn = getattr(self, "_sleep", time.sleep)
+        monotonic_fn = getattr(self, "_monotonic", time.monotonic)
+        walker = self._resolve_walker()
+
+        layers = getattr(self, "bound_layers", None)
+        rec_doc = layers.recommend_frame if layers is not None else None
+        if rec_doc is None or not _is_live_element(rec_doc.element):
+            self.detect_state(ax_timeout_s=0.35)
+            layers = getattr(self, "bound_layers", None)
+            rec_doc = layers.recommend_frame if layers is not None else None
+        if rec_doc is None or not _is_live_element(rec_doc.element):
+            return {"ok": False, "applied": False, "reason": "recommend_frame_missing", "vip_degraded": []}
+
+        hdr = self._extract_live_recommend_header(rec_doc, walker=walker)
+        badge_count = int(hdr.get("filter_badge_count") or 0)
+        if not has_active and not force_clear and badge_count == 0:
+            return {
+                "ok": True,
+                "applied": False,
+                "cleared": False,
+                "selected": {},
+                "vip_degraded": [],
+                "reason": "all_unlimited_no_residual",
+            }
+
+        filter_btn = hdr.get("filter_button")
+        if not _is_live_element(filter_btn):
+            if not has_active:
+                return {
+                    "ok": True,
+                    "applied": False,
+                    "cleared": False,
+                    "selected": {},
+                    "vip_degraded": [],
+                    "reason": "filter_button_not_needed",
+                }
+            return {"ok": False, "applied": False, "reason": "filter_button_not_found", "vip_degraded": []}
+
+        if not self._click_filter_control(filter_btn, walker=walker):
+            return {"ok": False, "applied": False, "reason": "filter_button_click_failed", "vip_degraded": []}
+
+        open_deadline = monotonic_fn() + min(2.2, max(0.6, float(timeout_s) * 0.45))
+        panel = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
+        while not panel["open"] and monotonic_fn() < open_deadline:
+            sleep_fn(max(0.05, float(poll_interval_s)))
+            panel = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
+        if not panel["open"]:
+            return {"ok": False, "applied": False, "reason": "filter_panel_open_timeout", "vip_degraded": []}
+
+        cleared = False
+        if _is_live_element(panel.get("clear_button")):
+            cleared = self._click_filter_control(panel["clear_button"], walker=walker)
+            if cleared:
+                sleep_fn(max(0.05, float(poll_interval_s) * 0.6))
+                panel = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
+
+        vip_degraded: list[str] = []
+        selected: dict[str, Any] = {}
+
+        def _dismiss_vip_if_needed(field_name: str) -> bool:
+            nonlocal panel
+            scan_after = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
+            if not scan_after["vip_popup_detected"]:
+                panel = scan_after
+                return False
+            if field_name not in vip_degraded:
+                vip_degraded.append(field_name)
+            close_el = scan_after.get("vip_popup_close")
+            if _is_live_element(close_el):
+                self._click_filter_control(close_el, walker=walker)
+            else:
+                bg_esc = getattr(self.backend, "send_escape_key_to_renderer", None)
+                win = getattr(self, "bound_window", None)
+                if callable(bg_esc) and win is not None:
+                    with contextlib.suppress(Exception):
+                        bg_esc(win.hwnd)
+            sleep_fn(max(0.05, float(poll_interval_s) * 0.8))
+            panel = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
+            if not panel["open"] and _is_live_element(filter_btn):
+                self._click_filter_control(filter_btn, walker=walker)
+                sleep_fn(max(0.05, float(poll_interval_s)))
+                panel = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
+            return True
+
+        # 1) Gender (single-select, VIP-sensitive)
+        if norm["gender"] != "不限":
+            g_opt = (panel["options"].get("gender") or {}).get(norm["gender"])
+            if g_opt is None or g_opt.get("vip_locked"):
+                vip_degraded.append("gender")
+            else:
+                if self._click_filter_control(g_opt["element"], walker=walker):
+                    sleep_fn(max(0.04, float(poll_interval_s) * 0.5))
+                    if not _dismiss_vip_if_needed("gender"):
+                        selected["gender"] = norm["gender"]
+                else:
+                    vip_degraded.append("gender")
+
+        # 2) Activity (single-select, VIP-sensitive)
+        if norm["activity"] != "不限":
+            a_opt = (panel["options"].get("activity") or {}).get(norm["activity"])
+            if a_opt is None or a_opt.get("vip_locked"):
+                vip_degraded.append("activity")
+            else:
+                if self._click_filter_control(a_opt["element"], walker=walker):
+                    sleep_fn(max(0.04, float(poll_interval_s) * 0.5))
+                    if not _dismiss_vip_if_needed("activity"):
+                        selected["activity"] = norm["activity"]
+                else:
+                    vip_degraded.append("activity")
+
+        # 3) Education (multi-select)
+        if norm["education"]:
+            picked_edu: list[str] = []
+            for edu_label in norm["education"]:
+                e_opt = (panel["options"].get("education") or {}).get(edu_label)
+                if e_opt is not None and not e_opt.get("vip_locked"):
+                    if self._click_filter_control(e_opt["element"], walker=walker):
+                        picked_edu.append(edu_label)
+                        sleep_fn(max(0.03, float(poll_interval_s) * 0.4))
+            if picked_edu:
+                selected["education"] = picked_edu
+            panel = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
+
+        # 4) Salary Range (single-select; NEVER touches age slider!)
+        if norm["salary_range"] != "不限":
+            s_opt = (panel["options"].get("salary_range") or {}).get(norm["salary_range"])
+            if s_opt is not None and not s_opt.get("vip_locked"):
+                if self._click_filter_control(s_opt["element"], walker=walker):
+                    selected["salary_range"] = norm["salary_range"]
+                    sleep_fn(max(0.04, float(poll_interval_s) * 0.4))
+            panel = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
+
+        confirm_el = panel.get("confirm_button")
+        if not _is_live_element(confirm_el):
+            panel = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
+            confirm_el = panel.get("confirm_button")
+        if not _is_live_element(confirm_el) or not self._click_filter_control(confirm_el, walker=walker):
+            return {
+                "ok": False,
+                "applied": False,
+                "cleared": cleared,
+                "selected": selected,
+                "vip_degraded": vip_degraded,
+                "reason": "filter_confirm_click_failed",
+            }
+
+        # Wait briefly for panel dismissal & refreshed candidate list
+        refresh_deadline = monotonic_fn() + min(2.5, max(0.5, float(timeout_s) * 0.45))
+        cards_count = 0
+        while monotonic_fn() < refresh_deadline:
+            sleep_fn(max(0.05, float(poll_interval_s)))
+            after_scan = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
+            cards = self.extract_recommend_cards(rec_doc, walker=walker)
+            cards_count = len(cards)
+            if not after_scan["open"]:
+                break
+
+        return {
+            "ok": True,
+            "applied": True,
+            "cleared": cleared,
+            "selected": selected,
+            "vip_degraded": vip_degraded,
+            "cards_count": cards_count,
+            "reason": "applied_with_vip_fallback" if vip_degraded else "applied",
+        }
+
     def dismiss_resume_overlay_fallback(self, overlay: ResumeOverlay | None = None) -> bool:
-        """Close the same live resume via fresh UIA close, render-child close click, or Escape."""
+        """Close the same live resume via fresh UIA close, render-child close click, or Escape.
+
+        Note: Does NOT abort on ``win.rect != previous.rect`` because ``switch_display``,
+        DWM maximize, or companion sidebar docking legitimately updates ``win.rect`` while
+        keeping the same ``win.hwnd``.
+        """
         previous = self.bound_window
         if overlay is None or previous is None:
             return False
         state = self.detect_state(ax_timeout_s=0.25)
-        current = self.extract_resume_overlay()
+        is_chat_overlay = getattr(overlay, "resume_anchor_id", "") == "chat-online-resume"
+        current = self.extract_chat_resume_overlay() if is_chat_overlay else self.extract_resume_overlay()
         win = self.bound_window
-        if (win is None or win.hwnd != previous.hwnd or win.rect != previous.rect
-                or state.get("active_module") != "recommend" or _detect_state_chat_abort_reason(state)
-                or self.detect_boss_app_error_window() or self.has_resume_rejection_prompt()):
+        expected_mod = "chat" if is_chat_overlay else "recommend"
+        if (
+            win is None
+            or win.hwnd != previous.hwnd
+            or state.get("active_module") != expected_mod
+            or (not is_chat_overlay and _detect_state_chat_abort_reason(state))
+            or self.detect_boss_app_error_window()
+            or self.has_resume_rejection_prompt()
+        ):
             return False
         if current is None:
             # The close button may finish while the fallback is checking the
             # surface. Leave the newly exposed page alone; the caller observes it again.
-            frame = self.bound_layers.recommend_frame
+            frame = self.bound_layers.chat_frame if is_chat_overlay else self.bound_layers.recommend_frame
             return bool(frame and not frame.is_offscreen and _is_live_element(frame.element)
                         and (not overlay.native_account_id or self.read_bound_native_account_id() == overlay.native_account_id))
-        if not same_resume_dialog_for_close(overlay, current):
+        if not is_chat_overlay and not same_resume_dialog_for_close(overlay, current):
             return False
         if current.close_button is not None and _is_live_element(current.close_button):
             try:
@@ -7717,6 +8668,10 @@ class BossElectronAdapter:
 
         final_target = str(res.get("display_target") or desired)
         on_sec = final_target == "secondary"
+        if res.get("ok") and callable(move_fn):
+            # Immediately rebind UIA documents, layers, and live window geometry on the new display
+            with contextlib.suppress(Exception):
+                self.detect_state(ax_timeout_s=0.3)
         if res.get("ok") and getattr(self, "bound_window", None) is not None:
             self.bound_window.is_on_primary_monitor = not on_sec
             if target_mon.get("device"):
@@ -13519,7 +14474,8 @@ _EXCHANGE_RESULT_CARD_RE = re.compile(
     r"复制(?:微信号|手机号|电话号码)|"
     r"(?:的微信号|的手机号|的手机号码)\s*[:：]?|"
     r"交换(?:微信|电话|手机号|简历)(?:成功|已同意|已完成)|"
-    r"(?:已同意|同意了)(?:对方|您)?(?:的)?交换(?:微信|电话|手机号|简历))",
+    r"(?:已同意|同意了)(?:对方|您)?(?:的)?交换(?:微信|电话|手机号|简历)|"
+    r"点击查看(?:附件)?简历|查看附件简历|对方(?:已)?发送了?(?:一份)?(?:附件)?简历|简历已(?:接收|发送|交换)|拨打电话)",
     re.S | re.I,
 )
 _EXCHANGE_SENT_CARD_RE = re.compile(

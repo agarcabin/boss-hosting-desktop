@@ -23,6 +23,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -44,16 +45,19 @@ import config_provider as cfg_mod  # noqa: E402
 import focus_guard  # noqa: E402
 import llm_client  # noqa: E402
 import platform_client as platform_mod  # noqa: E402
+import record_linking  # noqa: E402
 import state_paths  # noqa: E402
 import updater  # noqa: E402
 
 CN_TZ = timezone(timedelta(hours=8))
 
 WECHAT_GUIDANCE_RE = re.compile(
-    r"加微|加微信|加个?微信|加下微信|加一下微信|加我的?微信|加上微信|"
-    r"换微信|换个?微信|换一下微信|交换微信|互换微信|"
-    r"微信号|发微信|发个?微信|微信发|微信聊|微信联系|微信沟通|微信上|在微信|"
-    r"绿泡泡|加个?[vV]|加下[vV]|加[vV][xX]?|留个?[vV]|留微信|[vV]上(?:聊|联系)|(?<![A-Za-z])[vVwW][xX](?![A-Za-z])|"
+    r"加微|加微信|加(?:一下|个|下|我|我的|咱|咱们)?微信|加(?:一下|个|下|我|我的|咱|咱们)?微(?![博软信度波笑妙粒])|加上微信|"
+    r"换微信|换(?:一下|个|下)?微信|换(?:一下|个|下)?微(?![博软信度波笑妙粒])|交换微信|互换微信|"
+    r"微信号|企微|企业微信|[vV]信|威信|薇信|发微信|发个?微信|微信发|微信聊|微信联系|微信沟通|微信上|在微信|"
+    r"绿泡泡|加(?:一下|个|下)?[vV][xX]?|换(?:一下|个|下)?[vV][xX]?|留(?:一下|个|下)?[vV][xX]?|留(?:一下|个|下)?微(?![博软信度波笑妙粒])|留微信|"
+    r"[vV]上(?:聊|联系|沟通|发)|(?<![A-Za-z0-9])[vVwW][xX](?![A-Za-z0-9])|"
+    r"车间(?:现场)?(?:图|照片|视频|实拍)|岗位详情单|现场实拍|"
     r"方便发定位|发定位和资料|发定位给您|发您定位|发资料给您|把资料发|发地址和资料|发工厂环境|照片或视频发给您|工作详细内容.*发给您|"
     r"留个?联系方式|留个?号|留个?电话|方便留.{0,4}联系|方便加一下"
 )
@@ -111,6 +115,120 @@ def select_wechat_exchanged_ack_reply(
         if cand not in recent_norm:
             return cand
     return pool[start]
+
+
+def normalize_ledger_exact(text: Any) -> str:
+    """Whitespace-collapsed normalization for sent reply matching."""
+    return be._normalize_chat_editor_text(str(text or ""))
+
+
+def normalize_ledger_loose(text: Any) -> str:
+    """Whitespace- and punctuation-stripped normalization for resilient DOM bubble matching."""
+    raw = str(text or "").strip().lower()
+    if not raw:
+        return ""
+    return re.sub(r"[^\w\u4e00-\u9fff]", "", raw).replace("_", "")
+
+
+def extract_dialog_exchange_details(
+    dialog: dict[str, Any] | None,
+    *,
+    exchange_result: dict[str, Any] | None = None,
+    existing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Extract boolean ``*_exchanged`` flags AND real ``exchanged_wechat`` / ``exchanged_phone`` / ``exchanged_resume``."""
+    flags = detect_dialog_exchange_flags(
+        dialog,
+        exchange_result=exchange_result,
+        existing=existing,
+    )
+    existing_dict = existing if isinstance(existing, dict) else {}
+    dialog_dict = dialog if isinstance(dialog, dict) else {}
+    prior_resolved = record_linking.resolve_reply_exchange_details(
+        {**existing_dict, **{k: dialog_dict.get(k) for k in (
+            "exchanged_wechat", "exchanged_phone", "exchanged_resume",
+            "wechat_id", "phone", "resume_name",
+        ) if dialog_dict.get(k)}}
+    )
+    exchanged_wechat: str | None = prior_resolved.get("exchanged_wechat")
+    exchanged_phone: str | None = prior_resolved.get("exchanged_phone")
+    exchanged_resume: str | None = prior_resolved.get("exchanged_resume")
+
+    if isinstance(dialog, dict):
+        seen_obj_ids: set[int] = set()
+        all_items: list[dict[str, Any]] = []
+        for bucket in ("all_messages", "archive_messages", "messages"):
+            vals = dialog.get(bucket)
+            if isinstance(vals, list):
+                for m in vals:
+                    if isinstance(m, dict) and id(m) not in seen_obj_ids:
+                        seen_obj_ids.add(id(m))
+                        all_items.append(m)
+        try:
+            from reply_records import extract_contacts, extract_resume_name_or_status
+
+            for item in all_items:
+                role = str(item.get("role") or "").strip().lower()
+                kind = str(item.get("kind") or "text").strip().lower()
+                card_type = str(item.get("card_type") or "").strip().lower()
+                ex_state = str(item.get("exchange_state") or "").strip().lower()
+                raw_text = str(item.get("card_text") or item.get("text") or "").strip()
+                if not raw_text:
+                    continue
+                is_ex, inferred_type, inferred_state = be.classify_exchange_card_text(raw_text)
+                eff_type = card_type or inferred_type
+                eff_state = ex_state or inferred_state
+                if kind == "attachment" or (is_ex and eff_state == "exchanged" and eff_type == "resume_exchange"):
+                    r_val = extract_resume_name_or_status(
+                        raw_text,
+                        role,
+                        kind="attachment" if kind == "attachment" else "contact_exchange",
+                        card_type=eff_type or card_type,
+                        exchange_state=eff_state,
+                    )
+                    if r_val and (not exchanged_resume or exchanged_resume == "已交换简历"):
+                        exchanged_resume = r_val
+
+            contacts = extract_contacts(all_items)
+            wx_info = contacts.get("wechat") if isinstance(contacts.get("wechat"), dict) else {}
+            wx_val = str(wx_info.get("value") or "").strip()
+            wx_ev = str(wx_info.get("evidence") or "")
+            wx_role = str(wx_info.get("role") or "").strip().lower()
+            if wx_val and wx_val != "已交换微信":
+                if wx_role in ("candidate", "system", "") or any(
+                    tok in wx_ev for tok in ("复制微信号", "[交换微信]", "的微信号")
+                ):
+                    exchanged_wechat = wx_val
+
+            ph_info = contacts.get("phone") if isinstance(contacts.get("phone"), dict) else {}
+            ph_val = str(ph_info.get("value") or "").strip()
+            ph_ev = str(ph_info.get("evidence") or "")
+            ph_role = str(ph_info.get("role") or "").strip().lower()
+            if ph_val and ph_val != "已交换电话":
+                if ph_role in ("candidate", "system", "") or any(
+                    tok in ph_ev for tok in ("复制手机号", "复制电话号码", "[交换电话]", "的手机号", "的手机号码")
+                ):
+                    exchanged_phone = ph_val
+
+            rs_info = contacts.get("resume") if isinstance(contacts.get("resume"), dict) else {}
+            rs_val = str(rs_info.get("value") or "").strip()
+            if rs_val and (not exchanged_resume or (exchanged_resume == "已交换简历" and rs_val != "已交换简历")):
+                exchanged_resume = rs_val
+        except Exception:
+            pass
+
+    wechat_flag = bool(flags.get("wechat_exchanged") or exchanged_wechat)
+    phone_flag = bool(flags.get("phone_exchanged") or exchanged_phone)
+    resume_flag = bool(flags.get("resume_exchanged") or exchanged_resume)
+
+    return {
+        "wechat_exchanged": wechat_flag,
+        "phone_exchanged": phone_flag,
+        "resume_exchanged": resume_flag,
+        "exchanged_wechat": exchanged_wechat or None,
+        "exchanged_phone": exchanged_phone or None,
+        "exchanged_resume": exchanged_resume or None,
+    }
 
 
 def detect_dialog_exchange_flags(
@@ -546,6 +664,9 @@ class ElectronAutoReplyController:
         self._active_candidate_label: str | None = None
         self._wechat_ack_sent_convs: set[str] = set()
         self._wechat_ack_rotation_counter: int = 0
+        self._resume_backfill_fail_cooldowns: dict[str, float] = {}
+        self._resume_backfill_fail_cooldown_s: float = 300.0
+        self._ocr_fn: Callable[[bytes, int, int], Any] | None = None
         self._load_persisted_fingerprints()
 
     # ------------------------------------------------------------------ Persistence & Logging
@@ -559,6 +680,414 @@ class ElectronAutoReplyController:
         import engine as reply_engine
 
         return reply_engine.Store(self.reply_db_path)
+
+    def _open_reply_ledger_db(self) -> sqlite3.Connection:
+        self.reply_db_path.parent.mkdir(parents=True, exist_ok=True)
+        db = sqlite3.connect(self.reply_db_path, timeout=5.0)
+        db.row_factory = sqlite3.Row
+        db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS auto_sent_ledger (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_owner TEXT NOT NULL DEFAULT '',
+                conv_id TEXT NOT NULL DEFAULT '',
+                native_conv_id TEXT NOT NULL DEFAULT '',
+                conversation_key TEXT NOT NULL DEFAULT '',
+                candidate_uid TEXT NOT NULL DEFAULT '',
+                candidate_name TEXT NOT NULL DEFAULT '',
+                job_title TEXT NOT NULL DEFAULT '',
+                reply_source TEXT NOT NULL DEFAULT 'auto_rag',
+                entry_kind TEXT NOT NULL DEFAULT 'segment',
+                raw_text TEXT NOT NULL,
+                norm_exact TEXT NOT NULL,
+                norm_loose TEXT NOT NULL,
+                native_msg_id TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_auto_sent_ledger_conv
+                ON auto_sent_ledger(record_owner, native_conv_id, conv_id, conversation_key);
+            CREATE INDEX IF NOT EXISTS idx_auto_sent_ledger_loose
+                ON auto_sent_ledger(norm_loose);
+
+            CREATE TABLE IF NOT EXISTS conversation_exchanges (
+                record_owner TEXT NOT NULL DEFAULT '',
+                conv_key TEXT NOT NULL,
+                candidate_uid TEXT NOT NULL DEFAULT '',
+                candidate_name TEXT NOT NULL DEFAULT '',
+                job_title TEXT NOT NULL DEFAULT '',
+                wechat_exchanged INTEGER NOT NULL DEFAULT 0,
+                phone_exchanged INTEGER NOT NULL DEFAULT 0,
+                resume_exchanged INTEGER NOT NULL DEFAULT 0,
+                exchanged_wechat TEXT,
+                exchanged_phone TEXT,
+                exchanged_resume TEXT,
+                wechat_ack_sent INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (record_owner, conv_key)
+            );
+
+            CREATE TABLE IF NOT EXISTS resume_backfill_cache (
+                record_owner TEXT NOT NULL DEFAULT '',
+                dedup_key TEXT NOT NULL,
+                candidate_uid TEXT NOT NULL DEFAULT '',
+                candidate_name TEXT NOT NULL DEFAULT '',
+                job_id INTEGER,
+                job_title TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'completed',
+                resume_image_url TEXT,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (record_owner, dedup_key)
+            );
+            """
+        )
+        return db
+
+    def record_auto_sent_ledger(
+        self,
+        *,
+        dialog: dict[str, Any] | None = None,
+        conv_id: str = "",
+        segments: list[str] | tuple[str, ...] = (),
+        full_text: str = "",
+        reply_source: str = "auto_rag",
+        record_owner: str = "",
+        name_owner: str = "",
+        candidate_uid: str = "",
+        candidate_name: str = "",
+        job_title: str = "",
+        native_msg_ids: list[str] | tuple[str, ...] = (),
+    ) -> int:
+        """Persist auto-sent full text, segments, and sub-clauses into SQLite ``auto_sent_ledger``."""
+        dlg = dialog if isinstance(dialog, dict) else {}
+        eff_owner = str(record_owner or self._business_record_owner(name_owner or self._candidate_name_scope(), dlg) or "")
+        linkage = sent_reply_chat_linkage(dlg, name_owner or self._candidate_name_scope()) if dlg else {}
+        eff_conv_id = str(conv_id or dlg.get("conversation_id") or dlg.get("selected_row_id") or "").strip()
+        eff_native_conv = str(dlg.get("native_conversation_id") or "").strip()
+        eff_conv_key = str(linkage.get("conversation_key") or "").strip()
+        eff_uid = str(
+            candidate_uid
+            or linkage.get("candidate_uid")
+            or dlg.get("native_candidate_id")
+            or dlg.get("native_geek_id")
+            or ""
+        ).strip()
+        eff_name = " ".join(
+            str(candidate_name or linkage.get("candidate_name") or dlg.get("source_candidate_name") or dlg.get("candidate_name") or "").split()
+        ).strip()
+        eff_job = " ".join(str(job_title or dlg.get("source_job_title") or dlg.get("job_title") or "").split()).strip()
+        norm_source = record_linking.normalize_reply_source(reply_source)
+        created_at = self._clock().astimezone(CN_TZ).replace(microsecond=0).isoformat()
+
+        entries: list[tuple[str, str, str]] = []
+        clean_segs = [str(s or "").strip() for s in (segments or ()) if str(s or "").strip()]
+        eff_full = str(full_text or " ".join(clean_segs)).strip()
+        if eff_full:
+            entries.append(("full", eff_full, ""))
+        msg_ids = [str(m or "").strip() for m in (native_msg_ids or ())]
+        for idx, seg in enumerate(clean_segs):
+            mid = msg_ids[idx] if idx < len(msg_ids) else ""
+            entries.append(("segment", seg, mid))
+            with contextlib.suppress(Exception):
+                from segmentation import split_reply_text
+
+                for sub in split_reply_text(seg):
+                    if sub and sub != seg:
+                        entries.append(("clause", sub, ""))
+            for comma_part in re.split(r"[，,。？！?!；;\r\n]+", seg):
+                cp = comma_part.strip()
+                if len(normalize_ledger_loose(cp)) >= 4 and cp != seg:
+                    entries.append(("clause", cp, ""))
+
+        rows_to_insert: list[tuple[Any, ...]] = []
+        seen_pairs: set[tuple[str, str, str]] = set()
+        for kind_tag, txt, mid in entries:
+            n_exact = normalize_ledger_exact(txt)
+            n_loose = normalize_ledger_loose(txt)
+            if not n_exact and not n_loose:
+                continue
+            dedup_k = (kind_tag, n_exact, mid)
+            if dedup_k in seen_pairs:
+                continue
+            seen_pairs.add(dedup_k)
+            rows_to_insert.append(
+                (
+                    eff_owner,
+                    eff_conv_id,
+                    eff_native_conv,
+                    eff_conv_key,
+                    eff_uid,
+                    eff_name,
+                    eff_job,
+                    norm_source,
+                    kind_tag,
+                    txt[:500],
+                    n_exact[:500],
+                    n_loose[:500],
+                    mid[:128],
+                    created_at,
+                )
+            )
+        if not rows_to_insert:
+            return 0
+        try:
+            with contextlib.closing(self._open_reply_ledger_db()) as db, db:
+                db.executemany(
+                    """
+                    INSERT INTO auto_sent_ledger (
+                        record_owner, conv_id, native_conv_id, conversation_key,
+                        candidate_uid, candidate_name, job_title, reply_source,
+                        entry_kind, raw_text, norm_exact, norm_loose, native_msg_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows_to_insert,
+                )
+            return len(rows_to_insert)
+        except Exception:
+            return 0
+
+    def lookup_auto_sent_matcher(
+        self,
+        *,
+        dialog: dict[str, Any] | None = None,
+        conv_id: str = "",
+        record_owner: str = "",
+        name_owner: str = "",
+        extra_texts: list[str] | tuple[str, ...] = (),
+        automatic_ids: list[str] | tuple[str, ...] = (),
+    ) -> Callable[[str, str], str | None]:
+        """Build a fast matcher returning ``reply_source`` (``auto_rag``/``auto_followup``/``fallback``) for auto-sent bubbles."""
+        dlg = dialog if isinstance(dialog, dict) else {}
+        eff_owner = str(record_owner or self._business_record_owner(name_owner or self._candidate_name_scope(), dlg) or "")
+        linkage = sent_reply_chat_linkage(dlg, name_owner or self._candidate_name_scope()) if dlg else {}
+        cand_tokens = {
+            t
+            for t in (
+                str(conv_id or "").strip(),
+                str(dlg.get("conversation_id") or "").strip(),
+                str(dlg.get("selected_row_id") or "").strip(),
+                str(dlg.get("native_conversation_id") or "").strip(),
+                str(linkage.get("conversation_key") or "").strip(),
+                str(linkage.get("candidate_uid") or "").strip(),
+                str(dlg.get("native_candidate_id") or "").strip(),
+                str(dlg.get("native_geek_id") or "").strip(),
+            )
+            if t and t != "conv-unknown"
+        }
+        cand_name = " ".join(
+            str(linkage.get("candidate_name") or dlg.get("source_candidate_name") or dlg.get("candidate_name") or "").split()
+        ).strip()
+        if cand_name in ("候选人", "当前候选人", "未知候选人") or "*" in cand_name or "＊" in cand_name:
+            cand_name = ""
+        cand_job = " ".join(str(dlg.get("source_job_title") or dlg.get("job_title") or "").split()).strip()
+
+        native_id_to_src: dict[str, str] = {
+            str(aid).strip(): "auto_rag" for aid in (automatic_ids or ()) if str(aid or "").strip()
+        }
+        exact_to_src: dict[str, str] = {}
+        loose_to_src: dict[str, str] = {}
+        raw_segments: list[tuple[str, str]] = []
+
+        def _register_text(txt: str, src: str) -> None:
+            clean_t = str(txt or "").strip()
+            if not clean_t:
+                return
+            norm_src = record_linking.normalize_reply_source(src)
+            ne = normalize_ledger_exact(clean_t)
+            nl = normalize_ledger_loose(clean_t)
+            if ne:
+                exact_to_src.setdefault(ne, norm_src)
+            if nl:
+                loose_to_src.setdefault(nl, norm_src)
+            raw_segments.append((clean_t, norm_src))
+
+        for extra in extra_texts or ():
+            _register_text(str(extra or ""), "auto_rag")
+            with contextlib.suppress(Exception):
+                from segmentation import split_reply_text
+
+                for sub in split_reply_text(str(extra or "")):
+                    _register_text(sub, "auto_rag")
+
+        # 1) Query SQLite auto_sent_ledger
+        try:
+            if self.reply_db_path.exists():
+                with contextlib.closing(self._open_reply_ledger_db()) as db:
+                    rows = db.execute(
+                        """
+                        SELECT conv_id, native_conv_id, conversation_key, candidate_uid,
+                               candidate_name, job_title, reply_source, raw_text,
+                               norm_exact, norm_loose, native_msg_id, record_owner
+                        FROM auto_sent_ledger
+                        WHERE (? = '' OR record_owner = '' OR record_owner = ?)
+                        ORDER BY id DESC LIMIT 2500
+                        """,
+                        (eff_owner, eff_owner),
+                    ).fetchall()
+                for row in rows:
+                    row_tokens = {
+                        str(row["conv_id"] or "").strip(),
+                        str(row["native_conv_id"] or "").strip(),
+                        str(row["conversation_key"] or "").strip(),
+                        str(row["candidate_uid"] or "").strip(),
+                    } - {"", "conv-unknown"}
+                    token_hit = bool(cand_tokens and row_tokens and (cand_tokens & row_tokens))
+                    name_hit = bool(
+                        not token_hit
+                        and cand_name
+                        and str(row["candidate_name"] or "").strip() == cand_name
+                        and (not cand_job or not str(row["job_title"] or "").strip() or str(row["job_title"] or "").strip() == cand_job)
+                    )
+                    if not (token_hit or name_hit):
+                        continue
+                    src = record_linking.normalize_reply_source(row["reply_source"])
+                    mid = str(row["native_msg_id"] or "").strip()
+                    if mid:
+                        native_id_to_src.setdefault(mid, src)
+                    ne = str(row["norm_exact"] or "").strip()
+                    nl = str(row["norm_loose"] or "").strip()
+                    if ne:
+                        exact_to_src.setdefault(ne, src)
+                    if nl:
+                        loose_to_src.setdefault(nl, src)
+                    raw_t = str(row["raw_text"] or "").strip()
+                    if raw_t:
+                        raw_segments.append((raw_t, src))
+        except Exception:
+            pass
+
+        # 2) Legacy backfill from Preferences sent_replies
+        try:
+            prefs = self._open_preferences()
+            sent_rows = prefs.data.get("sent_replies")
+            if isinstance(sent_rows, list):
+                for row in reversed(sent_rows[-400:]):
+                    if not isinstance(row, dict):
+                        continue
+                    r_owner = str(row.get("record_owner") or "")
+                    if eff_owner and r_owner and r_owner != eff_owner:
+                        continue
+                    row_tokens = {
+                        str(row.get("conversation_key") or "").strip(),
+                        str(row.get("candidate_uid") or "").strip(),
+                    } - {""}
+                    token_hit = bool(cand_tokens and row_tokens and (cand_tokens & row_tokens))
+                    name_hit = bool(
+                        not token_hit
+                        and cand_name
+                        and str(row.get("candidate_name") or "").strip() == cand_name
+                        and (not cand_job or not str(row.get("job_title") or "").strip() or str(row.get("job_title") or "").strip() == cand_job)
+                    )
+                    if not (token_hit or name_hit):
+                        continue
+                    src = record_linking.normalize_reply_source(
+                        row.get("reply_source"),
+                        question_summary=str(row.get("question_summary") or ""),
+                        needs_verification=bool(row.get("needs_verification")),
+                    )
+                    r_txt = str(row.get("reply_text") or "").strip()
+                    if r_txt:
+                        _register_text(r_txt, src)
+                        with contextlib.suppress(Exception):
+                            from segmentation import split_reply_text
+
+                            for sub in split_reply_text(r_txt):
+                                _register_text(sub, src)
+        except Exception:
+            pass
+
+        def _match(text: str, native_id: str = "") -> str | None:
+            mid = str(native_id or "").strip()
+            if mid and mid in native_id_to_src:
+                return native_id_to_src[mid]
+            body = str(text or "").strip()
+            if not body:
+                return None
+            ne = normalize_ledger_exact(body)
+            if ne and ne in exact_to_src:
+                return exact_to_src[ne]
+            nl = normalize_ledger_loose(body)
+            if nl and nl in loose_to_src:
+                return loose_to_src[nl]
+
+            # Handle BOSS quote-prefixed reply bubbles ("候选人：xxx\n我们的回复")
+            with contextlib.suppress(Exception):
+                from reply_records import reply_text_matches
+
+                for seg_txt, seg_src in raw_segments:
+                    if reply_text_matches(body, seg_txt):
+                        return seg_src
+            lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+            if len(lines) >= 2 and re.match(r"^.{1,40}[:：]", lines[0]):
+                tail_nl = normalize_ledger_loose(lines[-1])
+                if tail_nl and tail_nl in loose_to_src:
+                    return loose_to_src[tail_nl]
+
+            # Handle multi-clause bubble composed entirely of auto-sent clauses
+            parts = [normalize_ledger_loose(p) for p in re.split(r"[，,。？！?!；;\r\n]+", body)]
+            parts = [p for p in parts if p]
+            if len(parts) >= 2 and all(len(p) >= 4 and p in loose_to_src for p in parts):
+                return loose_to_src[parts[0]]
+            return None
+
+        return _match
+
+    def load_conversation_exchange_map(self, record_owner: str = "") -> dict[str, dict[str, Any]]:
+        """Load merged conversation exchange status + real values from SQLite ``conversation_exchanges`` and Preferences."""
+        merged: dict[str, dict[str, Any]] = {}
+        try:
+            prefs = self._open_preferences()
+            ex_map = prefs.data.get("conversation_exchange_status")
+            if isinstance(ex_map, dict):
+                for k, v in ex_map.items():
+                    if not isinstance(v, dict):
+                        continue
+                    v_owner = str(v.get("record_owner") or "")
+                    if record_owner and v_owner and v_owner != record_owner:
+                        continue
+                    merged[str(k)] = dict(v)
+        except Exception:
+            pass
+        try:
+            if self.reply_db_path.exists():
+                with contextlib.closing(self._open_reply_ledger_db()) as db:
+                    rows = db.execute(
+                        """
+                        SELECT record_owner, conv_key, candidate_uid, candidate_name, job_title,
+                               wechat_exchanged, phone_exchanged, resume_exchanged,
+                               exchanged_wechat, exchanged_phone, exchanged_resume, wechat_ack_sent
+                        FROM conversation_exchanges
+                        WHERE (? = '' OR record_owner = '' OR record_owner = ?)
+                        """,
+                        (record_owner, record_owner),
+                    ).fetchall()
+                for r in rows:
+                    entry = {
+                        "record_owner": str(r["record_owner"] or ""),
+                        "wechat_exchanged": bool(r["wechat_exchanged"]),
+                        "phone_exchanged": bool(r["phone_exchanged"]),
+                        "resume_exchanged": bool(r["resume_exchanged"]),
+                        "exchanged_wechat": r["exchanged_wechat"] or None,
+                        "exchanged_phone": r["exchanged_phone"] or None,
+                        "exchanged_resume": r["exchanged_resume"] or None,
+                        "wechat_ack_sent": bool(r["wechat_ack_sent"]),
+                    }
+                    for key in (str(r["conv_key"] or "").strip(), str(r["candidate_uid"] or "").strip()):
+                        if not key:
+                            continue
+                        prev = merged.get(key) or {}
+                        merged[key] = {
+                            "record_owner": entry["record_owner"] or str(prev.get("record_owner") or ""),
+                            "wechat_exchanged": bool(prev.get("wechat_exchanged")) or entry["wechat_exchanged"],
+                            "phone_exchanged": bool(prev.get("phone_exchanged")) or entry["phone_exchanged"],
+                            "resume_exchanged": bool(prev.get("resume_exchanged")) or entry["resume_exchanged"],
+                            "exchanged_wechat": entry["exchanged_wechat"] or prev.get("exchanged_wechat") or None,
+                            "exchanged_phone": entry["exchanged_phone"] or prev.get("exchanged_phone") or None,
+                            "exchanged_resume": entry["exchanged_resume"] or prev.get("exchanged_resume") or None,
+                            "wechat_ack_sent": bool(prev.get("wechat_ack_sent")) or entry["wechat_ack_sent"],
+                        }
+        except Exception:
+            pass
+        return merged
 
     def _load_persisted_fingerprints(self) -> None:
         try:
@@ -601,19 +1130,103 @@ class ElectronAutoReplyController:
         self,
         *,
         keys: list[str] | tuple[str, ...],
-        flags: dict[str, bool],
+        flags: dict[str, Any],
         record_owner: str = "",
         wechat_ack_sent: bool = False,
+        candidate_uid: str = "",
+        candidate_name: str = "",
+        job_title: str = "",
     ) -> None:
         clean_keys = [str(k or "").strip() for k in keys if str(k or "").strip()]
         if not clean_keys:
             return
-        if not any(flags.values()) and not wechat_ack_sent:
+        has_any_flag = any(
+            bool(flags.get(k))
+            for k in (
+                "wechat_exchanged",
+                "phone_exchanged",
+                "resume_exchanged",
+                "exchanged_wechat",
+                "exchanged_phone",
+                "exchanged_resume",
+            )
+        )
+        if not has_any_flag and not wechat_ack_sent:
             return
         if wechat_ack_sent:
             with self._state_lock:
                 for k in clean_keys:
                     self._wechat_ack_sent_convs.add(k)
+        ex_wx = str(flags.get("exchanged_wechat") or "").strip() or None
+        ex_ph = str(flags.get("exchanged_phone") or "").strip() or None
+        ex_rs = str(flags.get("exchanged_resume") or "").strip() or None
+        if ex_wx == "已交换微信":
+            ex_wx = None
+        if ex_ph == "已交换电话":
+            ex_ph = None
+        now_iso = self._clock().astimezone(CN_TZ).replace(microsecond=0).isoformat()
+
+        # Persist to SQLite conversation_exchanges
+        try:
+            with contextlib.closing(self._open_reply_ledger_db()) as db, db:
+                for k in clean_keys:
+                    prev_row = db.execute(
+                        "SELECT * FROM conversation_exchanges WHERE record_owner = ? AND conv_key = ?",
+                        (str(record_owner or ""), k),
+                    ).fetchone()
+                    p_wx = prev_row["exchanged_wechat"] if prev_row else None
+                    p_ph = prev_row["exchanged_phone"] if prev_row else None
+                    p_rs = prev_row["exchanged_resume"] if prev_row else None
+                    m_wx = ex_wx or p_wx
+                    m_ph = ex_ph or p_ph
+                    m_rs = (
+                        ex_rs
+                        if (ex_rs and (not p_rs or p_rs == "已交换简历"))
+                        else (p_rs or ex_rs)
+                    )
+                    db.execute(
+                        """
+                        INSERT INTO conversation_exchanges (
+                            record_owner, conv_key, candidate_uid, candidate_name, job_title,
+                            wechat_exchanged, phone_exchanged, resume_exchanged,
+                            exchanged_wechat, exchanged_phone, exchanged_resume,
+                            wechat_ack_sent, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(record_owner, conv_key) DO UPDATE SET
+                            candidate_uid = CASE WHEN excluded.candidate_uid <> '' THEN excluded.candidate_uid ELSE conversation_exchanges.candidate_uid END,
+                            candidate_name = CASE WHEN excluded.candidate_name <> '' THEN excluded.candidate_name ELSE conversation_exchanges.candidate_name END,
+                            job_title = CASE WHEN excluded.job_title <> '' THEN excluded.job_title ELSE conversation_exchanges.job_title END,
+                            wechat_exchanged = MAX(conversation_exchanges.wechat_exchanged, excluded.wechat_exchanged),
+                            phone_exchanged = MAX(conversation_exchanges.phone_exchanged, excluded.phone_exchanged),
+                            resume_exchanged = MAX(conversation_exchanges.resume_exchanged, excluded.resume_exchanged),
+                            exchanged_wechat = COALESCE(?, conversation_exchanges.exchanged_wechat),
+                            exchanged_phone = COALESCE(?, conversation_exchanges.exchanged_phone),
+                            exchanged_resume = COALESCE(?, conversation_exchanges.exchanged_resume),
+                            wechat_ack_sent = MAX(conversation_exchanges.wechat_ack_sent, excluded.wechat_ack_sent),
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            str(record_owner or ""),
+                            k,
+                            str(candidate_uid or ""),
+                            str(candidate_name or ""),
+                            str(job_title or ""),
+                            1 if (bool(flags.get("wechat_exchanged")) or bool(m_wx)) else 0,
+                            1 if (bool(flags.get("phone_exchanged")) or bool(m_ph)) else 0,
+                            1 if (bool(flags.get("resume_exchanged")) or bool(m_rs)) else 0,
+                            m_wx,
+                            m_ph,
+                            m_rs,
+                            1 if wechat_ack_sent else 0,
+                            now_iso,
+                            m_wx,
+                            m_ph,
+                            m_rs,
+                        ),
+                    )
+        except Exception:
+            pass
+
         try:
             prefs = self._open_preferences()
             ex_map = prefs.data.setdefault("conversation_exchange_status", {})
@@ -623,10 +1236,15 @@ class ElectronAutoReplyController:
             changed = False
             for k in clean_keys:
                 prev = ex_map.get(k) if isinstance(ex_map.get(k), dict) else {}
+                prev_rs = prev.get("exchanged_resume")
+                merged_rs = ex_rs if (ex_rs and (not prev_rs or prev_rs == "已交换简历")) else (prev_rs or ex_rs)
                 updated = {
-                    "wechat_exchanged": bool(prev.get("wechat_exchanged")) or bool(flags.get("wechat_exchanged")),
-                    "phone_exchanged": bool(prev.get("phone_exchanged")) or bool(flags.get("phone_exchanged")),
-                    "resume_exchanged": bool(prev.get("resume_exchanged")) or bool(flags.get("resume_exchanged")),
+                    "wechat_exchanged": bool(prev.get("wechat_exchanged")) or bool(flags.get("wechat_exchanged")) or bool(ex_wx),
+                    "phone_exchanged": bool(prev.get("phone_exchanged")) or bool(flags.get("phone_exchanged")) or bool(ex_ph),
+                    "resume_exchanged": bool(prev.get("resume_exchanged")) or bool(flags.get("resume_exchanged")) or bool(merged_rs),
+                    "exchanged_wechat": ex_wx or prev.get("exchanged_wechat") or None,
+                    "exchanged_phone": ex_ph or prev.get("exchanged_phone") or None,
+                    "exchanged_resume": merged_rs or None,
                     "wechat_ack_sent": bool(prev.get("wechat_ack_sent")) or bool(wechat_ack_sent),
                     "record_owner": str(record_owner or prev.get("record_owner") or ""),
                 }
@@ -638,7 +1256,7 @@ class ElectronAutoReplyController:
                     ex_map.pop(old_k, None)
                     changed = True
             sent_list = prefs.data.get("sent_replies")
-            if isinstance(sent_list, list) and any(flags.values()):
+            if isinstance(sent_list, list) and has_any_flag:
                 key_set = set(clean_keys)
                 for row in sent_list:
                     if not isinstance(row, dict):
@@ -653,6 +1271,18 @@ class ElectronAutoReplyController:
                             if flags.get(f_key) and not row.get(f_key):
                                 row[f_key] = True
                                 changed = True
+                        if ex_wx and row.get("exchanged_wechat") != ex_wx:
+                            row["exchanged_wechat"] = ex_wx
+                            row["wechat_exchanged"] = True
+                            changed = True
+                        if ex_ph and row.get("exchanged_phone") != ex_ph:
+                            row["exchanged_phone"] = ex_ph
+                            row["phone_exchanged"] = True
+                            changed = True
+                        if ex_rs and (not row.get("exchanged_resume") or (row.get("exchanged_resume") == "已交换简历" and ex_rs != "已交换简历")):
+                            row["exchanged_resume"] = ex_rs
+                            row["resume_exchanged"] = True
+                            changed = True
             if changed:
                 prefs.flush()
         except Exception:
@@ -958,7 +1588,8 @@ class ElectronAutoReplyController:
         name_source: dict[str, Any] | None = None,
         name_owner: str = "",
         exchange_result: dict[str, Any] | None = None,
-        exchange_flags: dict[str, bool] | None = None,
+        exchange_flags: dict[str, Any] | None = None,
+        reply_source: str = "",
     ) -> None:
         now_dt = self._clock().astimezone()
         now_cn = now_dt.astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -967,11 +1598,18 @@ class ElectronAutoReplyController:
         if name_source is not None:
             self._observe_chat_name(name_owner, name_source, record=record_id)
         record_owner = self._business_record_owner(name_owner, name_source)
-        resolved_flags = detect_dialog_exchange_flags(
+        resolved_details = extract_dialog_exchange_details(
             name_source,
             exchange_result=exchange_result,
             existing=exchange_flags,
         )
+        norm_reply_source = record_linking.normalize_reply_source(
+            reply_source,
+            question_summary=question_summary,
+            needs_verification=needs_verification,
+        )
+        reply_source_label = record_linking.format_reply_source_label(norm_reply_source)
+        # Preserve unmasked BOSS candidate name in local business storage
         raw_exact_name = " ".join(
             llm_client.redact_pii(
                 str(
@@ -1010,12 +1648,17 @@ class ElectronAutoReplyController:
                     "job_title": str(job_title or ""),
                     "question_summary": llm_client.redact_pii(question_summary)[:160],
                     "reply_text": llm_client.redact_pii(reply_text)[:260],
+                    "reply_source": norm_reply_source,
+                    "reply_source_label": reply_source_label,
                     "knowledge_track": track_label,
                     "needs_verification": bool(needs_verification),
                     "turn_fingerprint": turn_fingerprint,
-                    "wechat_exchanged": bool(resolved_flags.get("wechat_exchanged")),
-                    "phone_exchanged": bool(resolved_flags.get("phone_exchanged")),
-                    "resume_exchanged": bool(resolved_flags.get("resume_exchanged")),
+                    "wechat_exchanged": bool(resolved_details.get("wechat_exchanged")),
+                    "phone_exchanged": bool(resolved_details.get("phone_exchanged")),
+                    "resume_exchanged": bool(resolved_details.get("resume_exchanged")),
+                    "exchanged_wechat": resolved_details.get("exchanged_wechat"),
+                    "exchanged_phone": resolved_details.get("exchanged_phone"),
+                    "exchanged_resume": resolved_details.get("exchanged_resume"),
                     "exchange_action": (
                         {
                             "triggered": bool(exchange_result.get("triggered")),
@@ -1037,8 +1680,11 @@ class ElectronAutoReplyController:
             pass
         self._update_conversation_exchange_flags(
             keys=[conversation_key or "", candidate_uid or ""],
-            flags=resolved_flags,
+            flags=resolved_details,
             record_owner=record_owner,
+            candidate_uid=str(candidate_uid or ""),
+            candidate_name=raw_exact_name,
+            job_title=str(job_title or ""),
         )
 
     def _persist_handoff(
@@ -1193,13 +1839,33 @@ class ElectronAutoReplyController:
             )
         return conversation_key or ""
 
-    def _capture_chat_archive(self, scope, dialog, *, cancel_check_fn=None, automatic_ids=()) -> int:
+    def _capture_chat_archive(
+        self,
+        scope,
+        dialog,
+        *,
+        cancel_check_fn=None,
+        automatic_ids=(),
+        auto_text_matcher=None,
+    ) -> int:
         if not scope or not can_archive_chat_dialog(dialog):
             return 0
         try:
             if (cancel_check_fn is not None and cancel_check_fn()) or self._safety_check() is not None:
                 return 0
-            return int(self.platform_client.capture_chat_archive(scope, dialog, automatic_ids=automatic_ids) or 0)
+            cap_fn = self.platform_client.capture_chat_archive
+            try:
+                return int(
+                    cap_fn(
+                        scope,
+                        dialog,
+                        automatic_ids=automatic_ids,
+                        auto_text_matcher=auto_text_matcher,
+                    )
+                    or 0
+                )
+            except TypeError:
+                return int(cap_fn(scope, dialog, automatic_ids=automatic_ids) or 0)
         except Exception:
             self._log("warning", "chat_archive_capture_failed")
             return 0
@@ -1228,6 +1894,7 @@ class ElectronAutoReplyController:
         conv_id: str,
         automatic_ids: tuple[str, ...] = (),
         sent_reply_texts: tuple[str, ...] = (),
+        auto_ledger_matcher: Callable[[str, str], str | None] | None = None,
     ) -> list[dict[str, Any]]:
         """Build complete, deterministic, multi-type message records for ``POST /api/v1/chats/ingest``."""
         raw_items = list(
@@ -1239,6 +1906,7 @@ class ElectronAutoReplyController:
         observed_iso = str(dialog.get("observed_at") or "").strip() or datetime.now(timezone.utc).replace(microsecond=0).isoformat()
         auto_id_set = {str(x) for x in (automatic_ids or ()) if str(x or "").strip()}
         sent_norm_set = {be._normalize_chat_editor_text(t) for t in (sent_reply_texts or ()) if str(t or "").strip()}
+        sent_loose_set = {normalize_ledger_loose(t) for t in (sent_reply_texts or ()) if normalize_ledger_loose(t)}
         occ_counts: dict[tuple[str, str, str, str], int] = {}
         payload: list[dict[str, Any]] = []
 
@@ -1275,6 +1943,7 @@ class ElectronAutoReplyController:
             sent_at_text = str(item.get("sent_at_text") or "").strip() or None
             msg_observed = str(item.get("observed_at") or "").strip() or observed_iso
             norm_content = be._normalize_chat_editor_text(content)
+            loose_content = normalize_ledger_loose(content)
             time_anchor = sent_at or sent_at_text or ""
 
             if native_id:
@@ -1286,16 +1955,24 @@ class ElectronAutoReplyController:
                 seed = f"{conv_id}|seq:{occ_idx}|{role}|{kind}|{norm_content}|{time_anchor}"
             client_msg_id = "boss-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
 
-            is_auto = bool(
-                (native_id and native_id in auto_id_set)
-                or (role == "recruiter" and kind == "text" and norm_content in sent_norm_set)
-            )
+            matched_auto_source: str | None = None
+            if role == "recruiter":
+                if native_id and native_id in auto_id_set:
+                    matched_auto_source = "auto_rag"
+                elif kind == "text" and (norm_content in sent_norm_set or (loose_content and loose_content in sent_loose_set)):
+                    matched_auto_source = "auto_rag"
+                elif kind == "text" and callable(auto_ledger_matcher):
+                    matched_auto_source = auto_ledger_matcher(content, native_id)
+            elif native_id and native_id in auto_id_set:
+                matched_auto_source = "auto_rag"
+
             if role == "candidate":
                 sent_status = "received"
+                # Strictly never tag candidate messages as manual_takeover
                 source = "manual"
-            elif is_auto:
+            elif matched_auto_source:
                 sent_status = "sent"
-                source = "auto_rag"
+                source = "fallback" if matched_auto_source == "fallback" else "auto_rag"
             else:
                 sent_status = "sent"
                 source = "manual"
@@ -1339,11 +2016,35 @@ class ElectronAutoReplyController:
         if not isinstance(dialog, dict) or not dialog.get("ok") or dialog.get("native_identity_conflict"):
             return {"ok": False, "uploaded": False, "reason": "invalid_or_conflicting_dialog"}
 
+        conv_id = (
+            str(dialog.get("native_conversation_id") or "").strip()
+            or str(dialog.get("selected_row_id") or "").strip()
+            or str(dialog.get("conversation_id") or "").strip()
+        )
+        eff_name_owner = name_owner or self._candidate_name_scope()
+        obs_owner = self._business_record_owner(eff_name_owner, dialog)
+        obs_linkage = sent_reply_chat_linkage(dialog, eff_name_owner or archive_scope)
+        obs_details: dict[str, Any] = {
+            "wechat_exchanged": False,
+            "phone_exchanged": False,
+            "resume_exchanged": False,
+            "exchanged_wechat": None,
+            "exchanged_phone": None,
+            "exchanged_resume": None,
+        }
         with contextlib.suppress(Exception):
-            obs_flags = detect_dialog_exchange_flags(dialog)
-            if any(obs_flags.values()):
-                obs_owner = self._business_record_owner(name_owner or self._candidate_name_scope(), dialog)
-                obs_linkage = sent_reply_chat_linkage(dialog, name_owner or archive_scope or self._candidate_name_scope())
+            obs_details = extract_dialog_exchange_details(dialog)
+            if any(
+                bool(obs_details.get(k))
+                for k in (
+                    "wechat_exchanged",
+                    "phone_exchanged",
+                    "resume_exchanged",
+                    "exchanged_wechat",
+                    "exchanged_phone",
+                    "exchanged_resume",
+                )
+            ):
                 self._update_conversation_exchange_flags(
                     keys=[
                         str(obs_linkage.get("conversation_key") or ""),
@@ -1351,9 +2052,33 @@ class ElectronAutoReplyController:
                         str(dialog.get("native_conversation_id") or ""),
                         str(dialog.get("conversation_id") or ""),
                     ],
-                    flags=obs_flags,
+                    flags=obs_details,
                     record_owner=obs_owner,
+                    candidate_uid=str(obs_linkage.get("candidate_uid") or ""),
+                    candidate_name=str(obs_linkage.get("candidate_name") or ""),
+                    job_title=str(dialog.get("source_job_title") or dialog.get("job_title") or ""),
                 )
+            # Merge previously stored real values for this conversation so subsequent syncs retain them
+            stored_map = self.load_conversation_exchange_map(record_owner=obs_owner)
+            obs_details = record_linking.resolve_reply_exchange_details(
+                {
+                    **obs_details,
+                    "conversation_key": obs_linkage.get("conversation_key"),
+                    "candidate_uid": obs_linkage.get("candidate_uid"),
+                    "native_conversation_id": dialog.get("native_conversation_id"),
+                    "conversation_id": dialog.get("conversation_id"),
+                },
+                exchange_status_map=stored_map,
+            )
+
+        ledger_matcher = self.lookup_auto_sent_matcher(
+            dialog=dialog,
+            conv_id=conv_id,
+            record_owner=obs_owner,
+            name_owner=eff_name_owner,
+            extra_texts=sent_reply_texts,
+            automatic_ids=automatic_ids,
+        )
 
         d06_captured = 0
         d06_eligible = bool(archive_scope and can_archive_chat_dialog(dialog))
@@ -1363,6 +2088,7 @@ class ElectronAutoReplyController:
                 dialog,
                 cancel_check_fn=cancel_check_fn,
                 automatic_ids=automatic_ids,
+                auto_text_matcher=lambda txt, mid="": bool(ledger_matcher(txt, mid)),
             )
 
         raw_all = list(dialog.get("all_messages") or dialog.get("archive_messages") or dialog.get("messages") or [])
@@ -1386,16 +2112,12 @@ class ElectronAutoReplyController:
         )
 
         if can_call_ingest and (force_ingest or not d06_covers_all):
-            conv_id = (
-                str(dialog.get("native_conversation_id") or "").strip()
-                or str(dialog.get("selected_row_id") or "").strip()
-                or str(dialog.get("conversation_id") or "").strip()
-            )
             payload_msgs = self._build_full_ingest_messages(
                 dialog,
                 conv_id=conv_id or "conv-unknown",
                 automatic_ids=automatic_ids,
                 sent_reply_texts=sent_reply_texts,
+                auto_ledger_matcher=ledger_matcher,
             )
             if payload_msgs:
                 exact_name = " ".join(
@@ -1420,6 +2142,17 @@ class ElectronAutoReplyController:
                     or conv_id
                     or None
                 )
+                ingest_exchange_kwargs: dict[str, Any] = {}
+                if any(
+                    bool(obs_details.get(k))
+                    for k in ("wechat_exchanged", "phone_exchanged", "resume_exchanged")
+                ):
+                    ingest_exchange_kwargs["wechat_exchanged"] = bool(obs_details.get("wechat_exchanged"))
+                    ingest_exchange_kwargs["phone_exchanged"] = bool(obs_details.get("phone_exchanged"))
+                    ingest_exchange_kwargs["resume_exchanged"] = bool(obs_details.get("resume_exchanged"))
+                for s_key in ("exchanged_wechat", "exchanged_phone", "exchanged_resume"):
+                    if obs_details.get(s_key):
+                        ingest_exchange_kwargs[s_key] = obs_details[s_key]
                 try:
                     resp = pc.ingest_chat(
                         exact_name,
@@ -1429,7 +2162,8 @@ class ElectronAutoReplyController:
                         job_id=job_id,
                         job_title=job_title,
                         enqueue_on_failure=True,
-                        candidate_owner=name_owner or self._candidate_name_scope(),
+                        candidate_owner=eff_name_owner,
+                        **ingest_exchange_kwargs,
                     )
                     ingest_called = True
                     ingest_count = len(payload_msgs)
@@ -1438,6 +2172,21 @@ class ElectronAutoReplyController:
                     diag = platform_mod.format_platform_error_diag(exc)
                     ingest_error = diag
                     self._log("warning", f"全量聊天记录上传异常（trigger={trigger}）：{diag}")
+
+        # Task 5: Whenever WeChat / Phone / Resume has been exchanged, check cloud & backfill electronic resume if missing.
+        if any(
+            bool(obs_details.get(k))
+            for k in ("wechat_exchanged", "phone_exchanged", "resume_exchanged")
+        ):
+            with contextlib.suppress(Exception):
+                self.maybe_backfill_electronic_resume_on_exchange(
+                    dialog=dialog,
+                    mapping_info=mapping_info,
+                    name_owner=eff_name_owner,
+                    exchange_details=obs_details,
+                    cancel_check_fn=cancel_check_fn,
+                    trigger=trigger,
+                )
 
         if d06_captured > 0 or ingest_called:
             with self._state_lock:
@@ -1453,6 +2202,559 @@ class ElectronAutoReplyController:
             "trigger": trigger,
             "error": ingest_error,
         }
+
+    @staticmethod
+    def _stitch_vertical_bgra_frames(
+        frames: list[tuple[bytes, int, int, list[dict[str, Any]], float]],
+    ) -> tuple[tuple[bytes, int, int] | None, list[dict[str, Any]]]:
+        """Vertically stitch multi-page scrolled BGRA resume frames and offset OCR bounding boxes."""
+        if not frames:
+            return None, []
+        first_bgra, base_w, first_h, first_boxes, first_pct = frames[0]
+        if len(frames) == 1 or base_w <= 0 or first_h <= 0:
+            return (bytes(first_bgra), base_w, first_h), [dict(b) for b in first_boxes if isinstance(b, dict)]
+
+        stride = base_w * 4
+        stitched = bytearray(first_bgra[: first_h * stride])
+        stitched_h = first_h
+        stitched_boxes: list[dict[str, Any]] = [dict(b) for b in first_boxes if isinstance(b, dict)]
+        prev_bgra = first_bgra
+        prev_h = first_h
+        prev_pct = first_pct
+
+        for cur_bgra, cur_w, cur_h, cur_boxes, cur_pct in frames[1:]:
+            if cur_w != base_w or cur_h <= 0 or len(cur_bgra) < cur_h * stride:
+                continue
+            # Estimate pixel overlap via horizontal middle row-strip matching, with scroll-% fallback
+            overlap_rows = 0
+            strip_rows = min(12, prev_h // 6, cur_h // 6)
+            if strip_rows >= 4:
+                x_off = (base_w // 6) * 4
+                x_len = max(16, (base_w * 2 // 3) * 4)
+                tail_y = prev_h - strip_rows - min(16, prev_h // 10)
+                if tail_y >= 0:
+                    ref_row = prev_bgra[tail_y * stride + x_off : tail_y * stride + x_off + x_len]
+                    max_search_y = min(cur_h - strip_rows, int(cur_h * 0.88))
+                    for cand_y in range(0, max(1, max_search_y), 2):
+                        if cur_bgra[cand_y * stride + x_off : cand_y * stride + x_off + x_len] == ref_row:
+                            mid_off = strip_rows // 2
+                            if (
+                                cur_bgra[(cand_y + mid_off) * stride + x_off : (cand_y + mid_off) * stride + x_off + x_len]
+                                == prev_bgra[(tail_y + mid_off) * stride + x_off : (tail_y + mid_off) * stride + x_off + x_len]
+                            ):
+                                overlap_rows = cand_y + (prev_h - tail_y)
+                                break
+            if overlap_rows <= 0 or overlap_rows >= cur_h:
+                delta_pct = max(5.0, min(100.0, float(cur_pct) - float(prev_pct)))
+                est_new_rows = max(24, min(cur_h, int(round(cur_h * (delta_pct / 100.0) * 1.35))))
+                overlap_rows = max(0, cur_h - est_new_rows)
+
+            crop_y = max(0, min(cur_h - 1, overlap_rows))
+            new_rows = cur_h - crop_y
+            if new_rows <= 8 or stitched_h + new_rows > 12000:
+                continue
+            y_offset = stitched_h - crop_y
+            stitched.extend(cur_bgra[crop_y * stride : cur_h * stride])
+            stitched_h += new_rows
+            for b in cur_boxes or ():
+                if not isinstance(b, dict):
+                    continue
+                raw_box = b.get("box")
+                if not isinstance(raw_box, (list, tuple)) or len(raw_box) < 4:
+                    continue
+                if all(isinstance(v, (int, float)) for v in raw_box[:4]):
+                    l_x, t_y, r_x, b_y = float(raw_box[0]), float(raw_box[1]), float(raw_box[2]), float(raw_box[3])
+                    if b_y <= crop_y:
+                        continue
+                    shifted_box: Any = [l_x, max(0.0, t_y + y_offset), r_x, max(0.0, b_y + y_offset)]
+                else:
+                    pts = []
+                    max_py = 0.0
+                    for pt in raw_box:
+                        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                            px, py = float(pt[0]), float(pt[1])
+                            max_py = max(max_py, py)
+                            pts.append([px, max(0.0, py + y_offset)])
+                    if not pts or max_py <= crop_y:
+                        continue
+                    shifted_box = pts
+                stitched_boxes.append({**b, "box": shifted_box})
+            prev_bgra = cur_bgra
+            prev_h = cur_h
+            prev_pct = cur_pct
+
+        return (bytes(stitched), base_w, stitched_h), stitched_boxes
+
+    def _load_wordbook_rules_for_job(self, job_id: int | None, job_title: str = "") -> dict[str, Any] | None:
+        """Resolve compiled ``hr_job`` wordbook rules for keyword red/green highlighting when available."""
+        import hr_job
+
+        candidates: list[Path] = []
+        wb_dir = state_paths.cloud_wordbooks_dir()
+        if job_id is not None:
+            candidates.append(wb_dir / f"job_{int(job_id)}.md")
+        if not any(p.is_file() for p in candidates) and job_id is not None and self.platform_client is not None:
+            fetch_wb = getattr(self.platform_client, "fetch_effective_wordbook_markdown", None)
+            if callable(fetch_wb):
+                with contextlib.suppress(Exception):
+                    fetched = fetch_wb(job_id=int(job_id), cache_dir=wb_dir)
+                    if isinstance(fetched, dict) and fetched.get("cache_path"):
+                        candidates.insert(0, Path(str(fetched["cache_path"])))
+        for p in candidates:
+            if p.is_file():
+                try:
+                    return hr_job.snapshot(p)
+                except Exception:
+                    continue
+        return None
+
+    def maybe_backfill_electronic_resume_on_exchange(
+        self,
+        *,
+        dialog: dict[str, Any],
+        mapping_info: dict[str, Any] | None = None,
+        name_owner: str = "",
+        exchange_details: dict[str, Any] | None = None,
+        cancel_check_fn: Callable[[], str | None] | None = None,
+        trigger: str = "exchange",
+    ) -> dict[str, Any]:
+        """Task 5: Check cloud electronic resume existence upon contact/resume exchange and backfill if missing.
+
+        Never raises and always closes any opened electronic resume overlay/drawer in ``finally``.
+        """
+        opened_overlay: Any = None
+        dedup_key = ""
+        alias = "候选人"
+        try:
+            if not isinstance(dialog, dict) or not dialog.get("ok") or dialog.get("native_identity_conflict"):
+                return {"ok": False, "skipped": True, "reason": "invalid_dialog"}
+            if cancel_check_fn is not None and cancel_check_fn():
+                return {"ok": False, "skipped": True, "reason": "cancelled"}
+
+            details = (
+                exchange_details
+                if isinstance(exchange_details, dict)
+                else extract_dialog_exchange_details(dialog)
+            )
+            if not any(
+                bool(details.get(k))
+                for k in ("wechat_exchanged", "phone_exchanged", "resume_exchanged")
+            ):
+                return {"ok": False, "skipped": True, "reason": "no_exchange_detected"}
+
+            eff_name_owner = name_owner or self._candidate_name_scope()
+            rec_owner = self._business_record_owner(eff_name_owner, dialog)
+            linkage = sent_reply_chat_linkage(dialog, eff_name_owner)
+            conv_id = (
+                str(dialog.get("native_conversation_id") or "").strip()
+                or str(dialog.get("selected_row_id") or "").strip()
+                or str(dialog.get("conversation_id") or "").strip()
+            )
+            exact_name = " ".join(
+                str(
+                    linkage.get("candidate_name")
+                    or dialog.get("source_candidate_name")
+                    or dialog.get("candidate_name")
+                    or ""
+                ).split()
+            ).strip()
+            alias = mask_candidate_alias(exact_name or "候选人")
+            job_title = " ".join(
+                str(dialog.get("source_job_title") or dialog.get("job_title") or "").split()
+            ).strip()
+            m_info = mapping_info if isinstance(mapping_info, dict) else {}
+            if not m_info and job_title:
+                with contextlib.suppress(Exception):
+                    m_info = self._resolve_job_mapping(job_title, allow_active_fallback=False)
+            company_id = m_info.get("company_id") if m_info.get("mapped") else None
+            job_id = m_info.get("job_id") if m_info.get("mapped") else None
+            candidate_uid = (
+                str(dialog.get("native_candidate_id") or "").strip()
+                or str(dialog.get("native_geek_id") or "").strip()
+                or str(linkage.get("candidate_uid") or "").strip()
+                or conv_id
+            )
+            dedup_key = str(
+                candidate_uid
+                or linkage.get("conversation_key")
+                or conv_id
+                or f"{exact_name}|{job_id or job_title}"
+            ).strip()
+            if not dedup_key:
+                return {"ok": False, "skipped": True, "reason": "missing_dedup_key"}
+
+            # 1) Check local SQLite dedup cache first
+            try:
+                with contextlib.closing(self._open_reply_ledger_db()) as db:
+                    cached = db.execute(
+                        """
+                        SELECT status, resume_image_url FROM resume_backfill_cache
+                        WHERE record_owner = ? AND (dedup_key = ? OR (? <> '' AND candidate_uid = ?))
+                        LIMIT 1
+                        """,
+                        (str(rec_owner or ""), dedup_key, str(candidate_uid or ""), str(candidate_uid or "")),
+                    ).fetchone()
+                if cached is not None and str(cached["status"] or "") in ("already_in_cloud", "backfilled"):
+                    return {"ok": True, "skipped": True, "reason": "local_cache_hit", "cache_status": cached["status"]}
+            except Exception:
+                pass
+
+            now_mono = self._monotonic()
+            with self._state_lock:
+                fail_until = float(self._resume_backfill_fail_cooldowns.get(dedup_key, 0.0))
+            if now_mono < fail_until:
+                return {"ok": False, "skipped": True, "reason": "failure_cooldown"}
+
+            pc = self.platform_client
+            can_use_platform = (
+                pc is not None
+                and not bool(getattr(pc, "offline_mode", False))
+                and not bool(getattr(pc, "is_guest", False))
+                and (not hasattr(pc, "is_authenticated") or bool(getattr(pc, "is_authenticated", False)))
+            )
+            if not can_use_platform:
+                return {"ok": False, "skipped": True, "reason": "platform_unavailable"}
+
+            # 2) Query cloud GET /api/v1/desktop/candidate-resume-status (with graceful 404 degradation)
+            status_fn = getattr(pc, "get_candidate_resume_status", None)
+            status_resp: dict[str, Any] = {
+                "ok": False,
+                "degraded": True,
+                "has_electronic_resume": False,
+                "reason": "method_missing",
+            }
+            if callable(status_fn):
+                try:
+                    status_resp = dict(
+                        status_fn(
+                            candidate_uid=candidate_uid,
+                            candidate_name=exact_name,
+                            job_id=job_id,
+                            boss_job_title=job_title,
+                            candidate_owner=eff_name_owner,
+                        )
+                        or {}
+                    )
+                except Exception as exc:
+                    status_resp = {
+                        "ok": False,
+                        "degraded": True,
+                        "has_electronic_resume": False,
+                        "reason": f"degraded_exc:{type(exc).__name__}",
+                    }
+
+            now_iso = self._clock().astimezone(CN_TZ).replace(microsecond=0).isoformat()
+            if bool(status_resp.get("has_electronic_resume")):
+                with contextlib.suppress(Exception):
+                    with contextlib.closing(self._open_reply_ledger_db()) as db, db:
+                        db.execute(
+                            """
+                            INSERT OR REPLACE INTO resume_backfill_cache (
+                                record_owner, dedup_key, candidate_uid, candidate_name,
+                                job_id, job_title, status, resume_image_url, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, 'already_in_cloud', NULL, ?)
+                            """,
+                            (
+                                str(rec_owner or ""),
+                                dedup_key,
+                                str(status_resp.get("candidate_uid") or candidate_uid or ""),
+                                exact_name,
+                                int(job_id) if job_id is not None else None,
+                                job_title,
+                                now_iso,
+                            ),
+                        )
+                self._log("info", f"候选人电子简历已存在云端库中，跳过重复补录：{alias}（{job_title}）")
+                return {"ok": True, "skipped": True, "reason": "already_has_electronic_resume"}
+
+            open_fn = getattr(self.boss, "open_chat_online_resume", None)
+            capture_fn = getattr(self.boss, "capture_region_frame", None)
+            if not callable(open_fn) or not callable(capture_fn):
+                return {"ok": False, "skipped": True, "reason": "adapter_open_resume_unsupported"}
+
+            if self._safety_check(allow_recent_scan=True) is not None:
+                return {"ok": False, "skipped": True, "reason": "anomaly_active"}
+
+            if status_resp.get("degraded"):
+                self._log(
+                    "info",
+                    f"检测到已交换信息（{alias}），云端简历状态查询降级（{status_resp.get('reason')}），开始本机去重补录电子简历",
+                )
+            else:
+                self._log("info", f"检测到已交换信息且云端尚无电子简历，开始自动打开并补录：{alias}（{job_title}）")
+
+            # 3) Open online/electronic resume in current BOSS chat dialog -> scroll capture stitch + RapidOCR + highlights + upload
+            opened = dict(open_fn(expected_candidate_name=exact_name) or {})
+            opened_overlay = opened.get("overlay")
+            if not opened.get("ok") or opened_overlay is None:
+                with self._state_lock:
+                    self._resume_backfill_fail_cooldowns[dedup_key] = now_mono + self._resume_backfill_fail_cooldown_s
+                fail_reason = str(opened.get("reason") or "online_resume_open_failed")
+                self._log("warning", f"自动补录电子简历未能打开在线简历入口（{alias}）：{fail_reason}")
+                return {"ok": False, "backfilled": False, "reason": fail_reason}
+
+            import hr_job
+            import resume_acquisition
+            from resume_image import encode_review_image
+            import resume_ocr
+            import resume_parser
+
+            ocr_runner = self._ocr_fn or resume_ocr.run_dual_ocr_on_bgra
+            scroll_fn = getattr(self.boss, "resume_scroll_pattern", None)
+            scroll = scroll_fn(opened_overlay) if callable(scroll_fn) else None
+            scroll_pos: float | None = None
+            if scroll is not None:
+                with contextlib.suppress(Exception):
+                    scroll.SetScrollPercent(-1, 0)
+                    self._sleep(0.15)
+                    scroll_pos = float(scroll.CurrentVerticalScrollPercent)
+
+            raw_frames: list[tuple[bytes, int, int, list[dict[str, Any]], float]] = []
+            merged_lines: list[str] = []
+            for page_idx in range(6):
+                if cancel_check_fn is not None and cancel_check_fn():
+                    break
+                if self._safety_check(allow_recent_scan=True) is not None:
+                    break
+                refresh_fn = getattr(self.boss, "extract_chat_resume_overlay", None)
+                cur_ov = refresh_fn() if callable(refresh_fn) else opened_overlay
+                if cur_ov is not None:
+                    opened_overlay = cur_ov
+                bounds = opened_overlay.capture_bounds() or getattr(opened_overlay, "dialog_bounds", {})
+                if not bounds or int(bounds.get("width", 0)) <= 0 or int(bounds.get("height", 0)) <= 0:
+                    break
+                cap = dict(capture_fn(bounds, flags=be.PW_RENDERFULLCONTENT) or {})
+                if not cap.get("ok"):
+                    break
+                bgra = cap.get("bgra")
+                cap_w = int(cap.get("width") or 0)
+                cap_h = int(cap.get("height") or 0)
+                if not isinstance(bgra, (bytes, bytearray)) or cap_w <= 0 or cap_h <= 0 or len(bgra) < cap_w * cap_h * 4:
+                    break
+                ocr_res = ocr_runner(bytes(bgra), cap_w, cap_h)
+                page_text = (
+                    ocr_res
+                    if isinstance(ocr_res, str)
+                    else (str(ocr_res.get("text") or "") if isinstance(ocr_res, dict) else "")
+                )
+                page_boxes = (
+                    [dict(b) for b in ocr_res.get("boxes", []) if isinstance(b, dict)]
+                    if isinstance(ocr_res, dict) and isinstance(ocr_res.get("boxes"), list)
+                    else []
+                )
+                raw_frames.append((bytes(bgra), cap_w, cap_h, page_boxes, float(scroll_pos or 0.0)))
+                lines, footer = resume_acquisition.body_lines(page_text)
+                if lines:
+                    merged_lines = (resume_acquisition.merge_pages(merged_lines, lines) or [*merged_lines, *lines]) if merged_lines else lines
+                if footer or scroll is None or (scroll_pos is not None and scroll_pos >= 99.5):
+                    break
+                try:
+                    view_sz = float(getattr(scroll, "CurrentVerticalViewSize", 55.0) or 55.0)
+                    step = max(25.0, min(65.0, view_sz * 0.65))
+                    cur_pct = float(scroll.CurrentVerticalScrollPercent)
+                    target_pct = min(100.0, cur_pct + step)
+                    if target_pct <= cur_pct + 0.5:
+                        break
+                    scroll.SetScrollPercent(-1, target_pct)
+                    self._sleep(0.18)
+                    next_pct = float(scroll.CurrentVerticalScrollPercent)
+                    if next_pct <= cur_pct + 0.5:
+                        break
+                    scroll_pos = next_pct
+                except Exception:
+                    break
+
+            stitched_frame, stitched_boxes = self._stitch_vertical_bgra_frames(raw_frames)
+            full_ocr_text = "\n".join(merged_lines).strip()
+            if not full_ocr_text:
+                read_ax = getattr(self.boss, "read_resume_accessibility", None)
+                if callable(read_ax):
+                    with contextlib.suppress(Exception):
+                        samples = read_ax(opened_overlay) or []
+                        if samples:
+                            full_ocr_text = str(samples[0][1] or "").strip()
+
+            if stitched_frame is None and not full_ocr_text:
+                with self._state_lock:
+                    self._resume_backfill_fail_cooldowns[dedup_key] = now_mono + self._resume_backfill_fail_cooldown_s
+                self._log("warning", f"自动补录电子简历截图与OCR结果为空（{alias}），已跳过本次补录")
+                return {"ok": False, "backfilled": False, "reason": "resume_capture_and_ocr_empty"}
+
+            # Compute wordbook keyword red/green highlights if corresponding job wordbook exists; else empty highlights
+            score_detail: dict[str, Any] | None = None
+            rules = self._load_wordbook_rules_for_job(job_id, job_title)
+            header_texts = list(getattr(opened_overlay, "header_texts", None) or [])
+            if rules is not None and full_ocr_text:
+                with contextlib.suppress(Exception):
+                    score_detail = hr_job.assessment(
+                        rules,
+                        {
+                            "keyword_text": full_ocr_text,
+                            "read_complete": True,
+                            "card": {"readable_text": " ".join(header_texts)},
+                        },
+                    )
+            resume_highlights: dict[str, Any] | None = None
+            if stitched_frame is not None:
+                _, st_w, st_h = stitched_frame
+                if stitched_boxes:
+                    resume_highlights = resume_ocr.build_resume_highlights(
+                        ocr_boxes=stitched_boxes,
+                        image_width=st_w,
+                        image_height=st_h,
+                        score_detail=score_detail,
+                    )
+                if resume_highlights is None:
+                    resume_highlights = {
+                        "version": 1,
+                        "image_width": int(st_w),
+                        "image_height": int(st_h),
+                        "items": [],
+                    }
+
+            hit_keywords = [
+                str(h.get("word") or "").strip()
+                for h in ((score_detail or {}).get("hits") or [])
+                if isinstance(h, dict) and str(h.get("word") or "").strip()
+            ]
+            deduct_keywords = [
+                str(h.get("word") or "").strip()
+                for h in ((score_detail or {}).get("negative_hits") or [])
+                if isinstance(h, dict) and str(h.get("word") or "").strip()
+            ]
+            rule_score = float((score_detail or {}).get("score") or 0.0)
+            captured_dt = self._clock().astimezone(CN_TZ)
+            profile = resume_parser.parse_resume_profile(
+                candidate_name=exact_name or getattr(opened_overlay, "candidate_name", ""),
+                header_texts=header_texts,
+                card_texts=(),
+                ocr_text=full_ocr_text,
+                coworker_result=None,
+                hit_keywords=hit_keywords,
+                deduct_keywords=deduct_keywords,
+                rule_score=rule_score,
+                decision="sent",
+                decision_reason="聊天交换联系方式自动补录电子简历",
+                captured_at=captured_dt,
+            )
+
+            # Save local WebP cache
+            cached_webp_path = ""
+            if stitched_frame is not None:
+                with contextlib.suppress(Exception):
+                    raw_img, _mime, ext = encode_review_image(*stitched_frame)
+                    if raw_img:
+                        cache_dir = state_paths.resume_capture_cache_dir()
+                        cache_dir.mkdir(parents=True, exist_ok=True)
+                        digest = hashlib.sha256(f"backfill\x00{dedup_key}".encode("utf-8")).hexdigest()[:16]
+                        out_p = cache_dir / f"resume_backfill_{digest}.{ext}"
+                        tmp_p = out_p.with_suffix(f".{ext}.tmp")
+                        tmp_p.write_bytes(raw_img)
+                        os.replace(tmp_p, out_p)
+                        cached_webp_path = str(out_p)
+
+            eff_uid = str(status_resp.get("candidate_uid") or candidate_uid or dedup_key).strip()[:96]
+            batch_record: dict[str, Any] = {
+                "candidate_uid": eff_uid,
+                "candidate_hash": eff_uid,
+                "candidate_name": exact_name or profile.get("candidate_name") or "候选人",
+                "card_decision": "pass",
+                "resume_view_seconds": 1.5,
+                "hit_keywords": hit_keywords,
+                "deduct_keywords": deduct_keywords,
+                "rule_score": profile["rule_score"],
+                "ai_review_decision": "",
+                "ai_review_reason": f"聊天交换补录电子简历（trigger={trigger}）",
+                "coworker_checked": False,
+                "greet_status": "sent",
+                "greeted_at": captured_dt.isoformat(),
+                "client_record_id": "backfill-" + hashlib.sha256(f"{eff_uid}:{job_id or job_title}".encode("utf-8")).hexdigest()[:24],
+                "stage_timings": [],
+                "resume_profile_json": profile,
+                "ocr_text": profile["ocr_text"],
+            }
+            if isinstance(resume_highlights, dict):
+                batch_record["resume_highlights"] = resume_highlights
+            if company_id is not None:
+                batch_record["company_id"] = company_id
+            if job_id is not None:
+                batch_record["job_id"] = job_id
+
+            record_id: int | None = None
+            batch_fn = getattr(pc, "upload_candidates_batch", None)
+            if callable(batch_fn):
+                batch_res = dict(batch_fn([batch_record], enqueue_on_failure=True, candidate_owner=eff_name_owner) or {})
+                r_ids = batch_res.get("record_ids") or []
+                if r_ids and isinstance(r_ids[0], int):
+                    record_id = r_ids[0]
+
+            asset_url: str | None = None
+            asset_fn = getattr(pc, "upload_resume_asset", None)
+            if stitched_frame is not None and callable(asset_fn):
+                asset_res = dict(
+                    asset_fn(
+                        eff_uid,
+                        stitched_frame,
+                        candidate_record_id=record_id,
+                        candidate_owner=eff_name_owner,
+                        asset_purpose="talent_archive",
+                        retention_days=0,
+                        resume_highlights=resume_highlights,
+                    )
+                    or {}
+                )
+                asset_url = str(asset_res.get("url") or asset_res.get("asset_url") or "") or None
+
+            with contextlib.suppress(Exception):
+                with contextlib.closing(self._open_reply_ledger_db()) as db, db:
+                    db.execute(
+                        """
+                        INSERT OR REPLACE INTO resume_backfill_cache (
+                            record_owner, dedup_key, candidate_uid, candidate_name,
+                            job_id, job_title, status, resume_image_url, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 'backfilled', ?, ?)
+                        """,
+                        (
+                            str(rec_owner or ""),
+                            dedup_key,
+                            eff_uid,
+                            exact_name,
+                            int(job_id) if job_id is not None else None,
+                            job_title,
+                            asset_url or cached_webp_path or None,
+                            now_iso,
+                        ),
+                    )
+            self._log(
+                "info",
+                f"已自动补录并上传候选人电子简历：{alias}（{job_title or '未标注岗位'}，页数={len(raw_frames)}，高亮={len((resume_highlights or {}).get('items') or [])}）",
+            )
+            return {
+                "ok": True,
+                "backfilled": True,
+                "candidate_uid": eff_uid,
+                "pages": len(raw_frames),
+                "highlights_count": len((resume_highlights or {}).get("items") or []),
+                "resume_image_path": cached_webp_path or None,
+                "resume_image_url": asset_url,
+            }
+        except Exception as exc:
+            if dedup_key:
+                with self._state_lock:
+                    self._resume_backfill_fail_cooldowns[dedup_key] = self._monotonic() + self._resume_backfill_fail_cooldown_s
+            self._log("warning", f"自动补录电子简历异常已安全忽略（{alias}）：{type(exc).__name__}")
+            return {"ok": False, "backfilled": False, "reason": f"exception:{type(exc).__name__}"}
+        finally:
+            close_fn = getattr(self.boss, "close_chat_online_resume", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    if opened_overlay is not None:
+                        close_fn(opened_overlay)
+                    else:
+                        # Defensive cleanup in case open timed out right as modal appeared
+                        chk_fn = getattr(self.boss, "extract_chat_resume_overlay", None)
+                        if callable(chk_fn) and chk_fn() is not None:
+                            close_fn(None)
 
     # ------------------------------------------------------------------ Auto Contact Exchange (WeChat -> Phone -> Resume)
 
@@ -1984,11 +3286,27 @@ class ElectronAutoReplyController:
             if self.operation_counts and session_is_current():
                 self.operation_counts.confirm(operation_session, "replied", operation_id)
             rec_owner_ack = self._business_record_owner(name_owner, dialog)
+            ack_details = extract_dialog_exchange_details(dialog, existing=ack_flags)
+            self.record_auto_sent_ledger(
+                dialog=dialog,
+                conv_id=conv_id,
+                segments=[ack_reply],
+                full_text=ack_reply,
+                reply_source="auto_rag",
+                record_owner=rec_owner_ack,
+                name_owner=name_owner,
+                candidate_uid=str(linkage_pre.get("candidate_uid") or ""),
+                candidate_name=str(linkage_pre.get("candidate_name") or ""),
+                job_title=job_title,
+            )
             self._update_conversation_exchange_flags(
                 keys=[*conv_ack_keys, str(linkage_pre.get("candidate_uid") or "")],
-                flags=ack_flags,
+                flags=ack_details,
                 record_owner=rec_owner_ack,
                 wechat_ack_sent=True,
+                candidate_uid=str(linkage_pre.get("candidate_uid") or ""),
+                candidate_name=str(linkage_pre.get("candidate_name") or ""),
+                job_title=job_title,
             )
             ack_fp = compute_turn_fingerprint(conv_id, [*clean_messages, {"role": "recruiter", "text": ack_reply}])
             with self._state_lock:
@@ -2009,8 +3327,18 @@ class ElectronAutoReplyController:
                 run_id=run_id,
                 name_source=dialog,
                 name_owner=name_owner,
-                exchange_flags=ack_flags,
+                exchange_flags=ack_details,
+                reply_source="auto_rag",
             )
+            with contextlib.suppress(Exception):
+                self.maybe_backfill_electronic_resume_on_exchange(
+                    dialog=dialog,
+                    mapping_info=mapping_info,
+                    name_owner=name_owner,
+                    exchange_details=ack_details,
+                    cancel_check_fn=check_cancel,
+                    trigger="wechat_exchanged_ack",
+                )
             self._log("info", f"检测到已换微信，已向 {alias}（{job_title}）发送自然收微引导并标记已换微信")
             return {
                 "ok": True,
@@ -2216,7 +3544,7 @@ class ElectronAutoReplyController:
                         name_source=dialog,
                         name_owner=name_owner,
                     )
-                self._log("warning", f"已转人工接管 {alias}（{job_title}）")
+                self._log("warning", f"已转人工回复 {alias}（{job_title}）")
                 return {
                     "ok": False,
                     "action": "manual",
@@ -2407,6 +3735,19 @@ class ElectronAutoReplyController:
                     "message": msg,
                 }
 
+            # Persist to local SQLite auto_sent_ledger immediately upon verified send receipt
+            # so any subsequent backfill / read-only poll recognizes every segment as auto_rag (托管回复).
+            self.record_auto_sent_ledger(
+                dialog=dialog,
+                conv_id=conv_id,
+                segments=list(send_res.get("sent_texts") or segments),
+                full_text=full_reply_text,
+                reply_source="fallback" if needs_verification else "auto_rag",
+                name_owner=name_owner,
+                candidate_name=candidate_name,
+                job_title=job_title,
+                native_msg_ids=tuple(send_res.get("automatic_ids") or ()),
+            )
             # Commit cloud side effects (chats/ingest(sent) & unanswered-questions) ONLY after verified send receipt!
             if self.operation_counts and session_is_current():
                 self.operation_counts.confirm(operation_session, "replied", operation_id)
@@ -2466,10 +3807,10 @@ class ElectronAutoReplyController:
             if needs_verification:
                 self._stats["fallback_replied"] += 1
         linkage = sent_reply_chat_linkage(dialog, name_owner or archive_scope)
-        merged_ex_flags = detect_dialog_exchange_flags(
+        merged_ex_flags = extract_dialog_exchange_details(
             post_dialog_for_flags,
             exchange_result=exchange_result,
-            existing=detect_dialog_exchange_flags(dialog),
+            existing=extract_dialog_exchange_details(dialog),
         )
         self._persist_sent_reply(
             candidate_alias=alias,
@@ -2488,6 +3829,7 @@ class ElectronAutoReplyController:
             name_owner=name_owner,
             exchange_result=exchange_result,
             exchange_flags=merged_ex_flags,
+            reply_source="fallback" if needs_verification else "auto_rag",
         )
         self._emit_queue_event(pending_count=0, candidate_label=None)
 

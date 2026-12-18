@@ -163,6 +163,9 @@ def format_decision_reason_zh(
         "resume_rejection_prompt": "BOSS 显示不合适原因弹窗，已暂停，请人工复查",
         "list_veto": "命中列表卡片否决词，自动跳过",
         "list_prefilter_miss": "未命中列表卡片初筛词，自动跳过",
+        "list_filter_age": "列表卡片年龄不符合岗位筛选范围，自动跳过",
+        "list_filter_expected_salary": "列表卡片期望薪资不符合岗位筛选范围，自动跳过",
+        "list_filter_gender": "列表卡片性别不符合岗位筛选要求，自动跳过",
         "resume_overlay_not_opened": "未能打开电子简历浮层，转人工复核",
         "resume_overlay_open_timeout": "打开电子简历浮层超时，转人工复核",
         "resume_overlay_identity_unverified": "简历浮层候选人身份核验未通过，转人工复核",
@@ -965,6 +968,9 @@ class ElectronGreetingLoop:
         self._active_wordbook_meta: dict[str, Any] | None = None
         self.boss_job_title: str = str(config.boss_job_title or "").strip()
         self._recommend_job_synced: bool = False
+        self._recommend_filters_synced: bool = False
+        self._applied_list_filters: dict[str, Any] | None = None
+        self._vip_degraded_filter_fields: set[str] = set()
         self._pending_job_switch: bool = False
         self._quota_job_index = 0
         if config.quota_jobs:
@@ -1075,6 +1081,9 @@ class ElectronGreetingLoop:
             self.job_cfg = new_job_cfg
             self.position = new_position
             self.namespace = new_namespace
+            new_lf = hr_job.normalize_list_filters(new_job_cfg.get("list_filters"))
+            if self._applied_list_filters != new_lf:
+                self._recommend_filters_synced = False
             if mapping is not None:
                 self._active_mapping_context = dict(mapping)
                 mapped_boss_title = str(mapping.get("boss_published_title") or "").strip()
@@ -1082,6 +1091,7 @@ class ElectronGreetingLoop:
                     self.boss_job_title = mapped_boss_title
                     self.config.boss_job_title = mapped_boss_title
                     self._recommend_job_synced = False
+                    self._recommend_filters_synced = False
                     self._pending_job_switch = True
             if wordbook_meta is not None:
                 self._active_wordbook_meta = dict(wordbook_meta)
@@ -1991,6 +2001,12 @@ class ElectronGreetingLoop:
             self._last_open_failure_reason = "previous_resume_overlay_not_closed"
         return None
 
+    def _current_window_display_stamp(self) -> tuple[Any, Any]:
+        win = getattr(self.boss, "bound_window", None)
+        if win is None:
+            return (None, None)
+        return (getattr(win, "rect", None), getattr(win, "is_on_primary_monitor", None))
+
     def _pre_action_gate_recent(self) -> None:
         try:
             self._pre_action_gate(allow_recent_scan=True)
@@ -2055,8 +2071,11 @@ class ElectronGreetingLoop:
             return fallback
 
         fresh_batch_mono = float(getattr(self, "_fresh_batch_cards_mono", -999.0))
+        batch_stamp = getattr(self, "_fresh_batch_display_stamp", None)
+        same_display_stamp = (batch_stamp is None) or (batch_stamp == self._current_window_display_stamp())
         can_reuse_fresh_card = (
             not retry
+            and same_display_stamp
             and not card.is_offscreen
             and not card.already_viewed
             and (self._monotonic() - fresh_batch_mono) <= 1.2
@@ -2273,7 +2292,20 @@ class ElectronGreetingLoop:
                 return False
             closed, _ = wait_for_close(deadline)
             return closed
-        closed, _ = wait_for_close(deadline)
+        first_wait_until = min(deadline, self._monotonic() + 1.4)
+        closed, still_open = wait_for_close(first_wait_until)
+        if closed or still_open is None:
+            return closed
+        if self._monotonic() < deadline:
+            # Secondary/background resilience: if render click on close icon didn't dismiss yet,
+            # send a non-focus-stealing background VK_ESCAPE before the remaining timeout expires.
+            backend = getattr(self.boss, "backend", None)
+            win = getattr(self.boss, "bound_window", None)
+            bg_esc = getattr(backend, "send_escape_key_to_renderer", None)
+            if callable(bg_esc) and win is not None and getattr(win, "hwnd", 0):
+                with contextlib.suppress(Exception):
+                    bg_esc(win.hwnd)
+            closed, _ = wait_for_close(deadline)
         return closed
 
     def _advance_overlay_to_next_candidate(self, current_overlay: be.ResumeOverlay) -> be.ResumeOverlay | None:
@@ -3555,8 +3587,47 @@ class ElectronGreetingLoop:
             )
             return "skipped"
 
-        # 2. List prefilter & veto check (zero clicks if rejected)
+        # 2. List prefilter & Stage-2 list_filters (age / expected salary / VIP-fallback gender) (zero clicks if rejected)
         card_text = "\n".join(card.texts)
+        with self._config_lock:
+            current_list_filters = dict(self.job_cfg.get("list_filters") or {})
+        card_filter_res = hr_job.evaluate_card_list_filters(
+            card.texts,
+            current_list_filters,
+            enforce_gender=True,
+        )
+        if not card_filter_res.get("eligible", True):
+            reason = str(card_filter_res.get("reason") or "list_filter_age")
+            detail_zh = str(card_filter_res.get("detail_zh") or "")
+            stage_timings.append(
+                self._make_stage_timing(candidate_id, "list_screen", list_started_mono, list_started_dt)
+            )
+            if detail_zh:
+                _, disp_zh = self._current_display_info()
+                cand_lbl = _extract_boss_candidate_name(card=card) or _extract_card_primary_name(card) or "候选人"
+                self._emit_log("info", f"[{disp_zh}] {cand_lbl}：{detail_zh}")
+            summary.skipped += 1
+            summary.list_skipped += 1
+            self._ledger_record_candidate(
+                candidate_id, status="skipped", reason=reason, card=card, duration_seconds=0.0
+            )
+            summary.candidate_outcomes.append(
+                {"candidate_id": candidate_id, "status": "skipped", "reason": reason, "detail_zh": detail_zh}
+            )
+            self._report_candidate_to_platform(
+                card=card,
+                candidate_id=candidate_id,
+                card_decision=reason,
+                final_status="skipped",
+                resume_view_seconds=0.0,
+                score_detail=None,
+                coworker_checked=False,
+                ai_decision="",
+                ai_reason=detail_zh or reason,
+                stage_timings=stage_timings,
+            )
+            return "skipped"
+
         list_res = hr_job.list_assessment(self.rules, {"raw_text": card_text})
         stage_timings.append(
             self._make_stage_timing(candidate_id, "list_screen", list_started_mono, list_started_dt)
@@ -3752,6 +3823,60 @@ class ElectronGreetingLoop:
                     ),
                 )
                 nav_result["job_switch"] = sw_res
+
+            # Stage 1: Sync wordbook list_filters onto BOSS Recommend top-right「筛选」panel
+            sw_info = nav_result.get("job_switch") if isinstance(nav_result.get("job_switch"), dict) else {}
+            job_ok = (not target_boss_job) or self._recommend_job_synced or bool(sw_info.get("ok"))
+            if job_ok and callable(getattr(self.boss, "apply_recommend_filters", None)):
+                with self._config_lock:
+                    desired_filters = hr_job.normalize_list_filters(self.job_cfg.get("list_filters"))
+                job_switched = bool(sw_info.get("switched"))
+                needs_filter_sync = (
+                    force_job_sync
+                    or job_switched
+                    or not self._recommend_filters_synced
+                    or self._applied_list_filters != desired_filters
+                )
+                if needs_filter_sync:
+                    force_clear = bool(
+                        job_switched
+                        or (self._applied_list_filters is not None and self._applied_list_filters != desired_filters)
+                    )
+                    try:
+                        flt_res = dict(
+                            self.boss.apply_recommend_filters(
+                                desired_filters,
+                                force_clear=force_clear,
+                                timeout_s=min(6.0, float(self.config.recommend_ready_timeout_s)),
+                                poll_interval_s=max(0.08, min(0.3, float(self.config.poll_interval_s))),
+                            )
+                            or {}
+                        )
+                    except Exception as exc:
+                        flt_res = {"ok": False, "reason": f"apply_filters_exception:{type(exc).__name__}", "vip_degraded": []}
+                    nav_result["filter_sync"] = flt_res
+                    _, disp_zh = self._current_display_info()
+                    if flt_res.get("ok"):
+                        self._recommend_filters_synced = True
+                        self._applied_list_filters = dict(desired_filters)
+                        self._vip_degraded_filter_fields = {str(x) for x in (flt_res.get("vip_degraded") or ()) if x}
+                        if self._vip_degraded_filter_fields:
+                            zh_map = {"gender": "性别", "activity": "活跃度"}
+                            deg_zh = "、".join(zh_map.get(k, k) for k in sorted(self._vip_degraded_filter_fields))
+                            self._emit_log(
+                                "warning",
+                                f"[{disp_zh}] 推荐筛选面板「{deg_zh}」触发非 VIP 限制，已安全关闭提示窗并降级至列表卡片兜底筛选",
+                            )
+                        elif flt_res.get("applied"):
+                            self._emit_log(
+                                "info",
+                                f"[{disp_zh}] 已同步推荐页「筛选」面板条件：{flt_res.get('selected') or '清除重置为不限'}",
+                            )
+                    else:
+                        self._emit_log(
+                            "warning",
+                            f"[{disp_zh}] 推荐页「筛选」面板同步未完成（{flt_res.get('reason')}），将由列表卡片兜底年龄/薪资/性别判断",
+                        )
             return nav_result
 
     def _recover_recommend_job_sync(
@@ -4317,6 +4442,7 @@ class ElectronGreetingLoop:
                     if not need_job_sync_recovery:
                         cards = self.boss.extract_recommend_cards()
                         self._fresh_batch_cards_mono = self._monotonic()
+                        self._fresh_batch_display_stamp = self._current_window_display_stamp()
 
                 if need_job_sync_recovery:
                     self._emit_log(
@@ -4374,6 +4500,7 @@ class ElectronGreetingLoop:
                                 self._ensure_recommend_ready(state_info)
                             cards = self.boss.extract_recommend_cards()
                             self._fresh_batch_cards_mono = self._monotonic()
+                            self._fresh_batch_display_stamp = self._current_window_display_stamp()
                             if cards:
                                 self._emit_log(
                                     "info",
