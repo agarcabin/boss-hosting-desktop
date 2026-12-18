@@ -88,7 +88,11 @@ _CHAT_DIAGNOSTIC_REASONS = frozenset({
     "conversation_id_mismatch", "missing_candidate_identity", "missing_job_identity",
     "missing_conversation_id", "anomaly:human_verification_required", "anomaly:login_expired",
     "boss_app_error", "anomaly:boss_app_error", "boss_error_dialog_blocks_chat_pane",
-    "conversation_selection_mismatch",
+    "send_receipt_unconfirmed", "conversation_changed_during_send",
+    "conversation_changed_before_send", "conversation_changed_before_submit",
+    "chat_editor_write_failed", "chat_submit_unavailable",
+    "chat_editor_not_found", "chat_send_button_not_found",
+    "conversation_closed", "human_draft_present", "reply_segments_invalid", "job_closed",
 })
 
 
@@ -115,17 +119,9 @@ STALE_CLEARABLE_ANOMALY_CODES: frozenset[str] = frozenset(
 
 
 def mask_candidate_alias(raw_name: str) -> str:
-    """Return a PII-safe masked candidate alias (e.g. ``张*``, ``李先生``) for UI logs and records."""
-    s = llm_client.redact_pii(str(raw_name or "").strip())
-    if not s:
-        return "候选人"
-    if re.fullmatch(r"[\u4e00-\u9fa5]\*+", s):
-        return s
-    if re.fullmatch(r"[\u4e00-\u9fa5]{2,4}", s):
-        return f"{s[0]}{'*' * (len(s) - 1)}"
-    if len(s) > 1 and s[0].isalpha():
-        return s[0] + "***"
-    return "候选人"
+    """Return the exact BOSS candidate display name verbatim (no asterisk masking; scrubs only phone/ID/email PII)."""
+    s = " ".join(llm_client.redact_pii(str(raw_name or "")).split()).strip()
+    return s or "候选人"
 
 
 def extract_latest_candidate_question(messages: list[dict[str, Any]], *, allow_fallback: bool = False) -> str:
@@ -358,8 +354,19 @@ class ElectronAutoReplyController:
 
     # ------------------------------------------------------------------ Safety Gate
 
-    def _safety_check(self, *, preflight: bool = False) -> dict[str, Any] | None:
-        """Return blocking alert dict if an anomaly (e.g. CAPTCHA) is active; None when safe to proceed."""
+    def _safety_check(self, *, preflight: bool = False, allow_recent_scan: bool = False) -> dict[str, Any] | None:
+        """Return blocking alert dict if an anomaly (e.g. CAPTCHA) is active; None when safe to proceed.
+
+        Auto-reply never defers or sleeps on foreground window focus, IME composition, or human mouse/key
+        quiet periods; only genuine BOSS anomalies (CAPTCHA/login/rate-limit/app error) block execution.
+        """
+        latched = self.anomaly_monitor.active_alert_dict()
+        if latched is not None and latched.get("requires_manual_resume"):
+            return latched
+        now = self._monotonic()
+        last_clean = float(getattr(self, "_last_clean_safety_scan_at", -999.0))
+        if allow_recent_scan and (now - last_clean) < 1.5:
+            return None
         with be.uia_observation(self.boss):
             insp = self.anomaly_monitor.inspect_once(check_screenshot=False, check_selectors=False, preflight=preflight)
         if insp.anomaly_detected and insp.alert is not None:
@@ -371,39 +378,32 @@ class ElectronAutoReplyController:
         latched = self.anomaly_monitor.active_alert_dict()
         if latched is not None and latched.get("requires_manual_resume"):
             return latched
-        if focus_guard.ENABLED:
-            deadline = self._monotonic() + 5.0
-            while bool(focus_guard.composition_visible()) and self._monotonic() < deadline:
-                self._sleep(0.1)
+        self._last_clean_safety_scan_at = self._monotonic()
         return None
 
     # ------------------------------------------------------------------ Mapping & Cloud RAG
 
+    @staticmethod
+    def _mapping_reply_enabled(mapping: dict[str, Any]) -> bool:
+        if "auto_reply" in mapping and mapping.get("auto_reply") is not None:
+            return bool(mapping.get("auto_reply"))
+        return bool(mapping.get("reply_enabled", True))
+
     def _known_boss_job_titles(self) -> tuple[str, ...]:
-        """Collect locally known BOSS published titles for row title/preview disambiguation."""
+        """Collect currently open/mapped BOSS published titles for row title/preview disambiguation."""
         titles: set[str] = set()
         if self.platform_client is not None:
             with contextlib.suppress(Exception):
                 for mapping in self.platform_client.daily_mappings_list() or []:
                     if isinstance(mapping, dict):
                         title = str(mapping.get("boss_published_title") or mapping.get("job_title") or "").strip()
-                        if title:
+                        if title and self.boss_job_recruiting_status(title) is not False:
                             titles.add(title)
             with contextlib.suppress(Exception):
                 active = dict(self.platform_client.active_mapping or {})
                 title = str(active.get("boss_published_title") or active.get("job_title") or "").strip()
-                if title:
+                if title and self.boss_job_recruiting_status(title) is not False:
                     titles.add(title)
-        with contextlib.suppress(Exception):
-            prefs = self._open_preferences()
-            for _acc, entry in (prefs.data.get("accounts") or {}).items():
-                if not isinstance(entry, dict):
-                    continue
-                for rec in entry.get("records") or []:
-                    if isinstance(rec, dict):
-                        title = str(rec.get("boss_title") or "").strip()
-                        if title:
-                            titles.add(title)
         return tuple(sorted(titles, key=len, reverse=True))
 
     def _resolve_job_mapping(
@@ -414,7 +414,11 @@ class ElectronAutoReplyController:
         trace_id: str = "",
         stage: str = "job_mapping",
     ) -> dict[str, Any]:
-        """Map BOSS conversation job title -> Unified Platform ``(company_id, job_id, reply_enabled)``."""
+        """Map BOSS conversation job title -> Unified Platform ``(company_id, job_id, reply_enabled)``.
+
+        Matches ONLY against currently open/published BOSS jobs bound in active/daily mappings.
+        Closed/unlisted jobs and the deprecated legacy local ``Preferences`` mapping table are never used.
+        """
         clean_title = " ".join(str(dialog_job_title or "").split()).strip()
         daily_list: list[dict[str, Any]] = []
         active_map: dict[str, Any] = {}
@@ -432,40 +436,25 @@ class ElectronAutoReplyController:
             except Exception:
                 pass
 
-        # Check local Preferences overrides as well
-        local_disabled: set[str] = set()
-        local_lookup: list[dict[str, Any]] = []
-        local_read = "read_failed"
-        try:
-            prefs = self._open_preferences()
-            for _acc, entry in (prefs.data.get("accounts") or {}).items():
-                if not isinstance(entry, dict):
-                    continue
-                for rec in entry.get("records") or []:
-                    if not isinstance(rec, dict):
-                        continue
-                    bt = str(rec.get("boss_title") or "").strip()
-                    if bt:
-                        local_lookup.append(rec)
-                        if rec.get("enabled") is False:
-                            local_disabled.add(bt)
-            local_read = "ok"
-        except Exception:
-            pass
-
-        candidates = list(daily_list)
+        raw_candidates = list(daily_list)
         active_included = bool(active_map) and all(
-            m.get("job_id") != active_map.get("job_id") for m in candidates if isinstance(m, dict)
+            m.get("job_id") != active_map.get("job_id") for m in raw_candidates if isinstance(m, dict)
         )
         if active_included:
-            candidates.insert(0, active_map)
+            raw_candidates.insert(0, active_map)
+
+        candidates = [
+            m for m in raw_candidates
+            if isinstance(m, dict)
+            and self.boss_job_recruiting_status(
+                str(m.get("boss_published_title") or m.get("job_title") or "").strip()
+            ) is not False
+        ]
 
         compatible_count = exact_count = match_count = None
-        local_exact_count = 0
 
         def finish(result: dict[str, Any], *, source: str = "none", reason: str = "matched") -> dict[str, Any]:
             if trace_id:
-                # Summarize cache candidates by shape, including matching titles with a missing job ID.
                 matching_without_job_id = sum(
                     1 for m in candidates if isinstance(m, dict) and m.get("job_id") is None
                     and be._chat_job_titles_compatible(
@@ -483,8 +472,7 @@ class ElectronAutoReplyController:
                         "active": {"read": active_read, "present": bool(active_map), "included": active_included,
                                    "has_job_id": active_map.get("job_id") is not None,
                                    "has_title": bool(active_map.get("boss_published_title") or active_map.get("job_title"))},
-                        "local": {"read": local_read, "count": len(local_lookup),
-                                  "examined_exact_count": local_exact_count},
+                        "local": {"read": "disabled", "count": 0, "examined_exact_count": 0},
                         "matching_without_job_id": matching_without_job_id,
                     },
                 )
@@ -493,6 +481,17 @@ class ElectronAutoReplyController:
         if clean_title and self.boss_job_title_is_ambiguous(clean_title):
             return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"},
                           reason="ambiguous_published_title")
+        if clean_title and self.boss_job_recruiting_status(clean_title) is False:
+            return finish({
+                "mapped": False,
+                "reply_enabled": False,
+                "unmapped_reason": "job_closed",
+                "company_id": None,
+                "job_id": None,
+                "job_title": clean_title,
+                "mapped_boss_title": "",
+            }, reason="job_closed")
+
         best_map: dict[str, Any] | None = None
         source = "none"
         compatible_count = exact_count = match_count = 0
@@ -515,7 +514,12 @@ class ElectronAutoReplyController:
                 source = "active_title_match" if best_map is active_map else "daily"
 
         if best_map is None and allow_active_fallback:
-            if active_map and active_map.get("job_id") is not None:
+            active_title = str((active_map or {}).get("boss_published_title") or (active_map or {}).get("job_title") or "").strip()
+            if (
+                active_map
+                and active_map.get("job_id") is not None
+                and self.boss_job_recruiting_status(active_title) is not False
+            ):
                 best_map = active_map
             elif candidates:
                 best_map = next((m for m in candidates if isinstance(m, dict) and m.get("job_id") is not None), None)
@@ -523,9 +527,7 @@ class ElectronAutoReplyController:
 
         if best_map is not None:
             m_title = str(best_map.get("boss_published_title") or best_map.get("job_title") or clean_title or "当前绑定岗位")
-            reply_enabled = bool(best_map.get("reply_enabled", True))
-            if m_title in local_disabled and not allow_active_fallback:
-                reply_enabled = False
+            reply_enabled = self._mapping_reply_enabled(best_map)
             return finish({
                 "mapped": True,
                 "reply_enabled": True if allow_active_fallback else reply_enabled,
@@ -534,29 +536,6 @@ class ElectronAutoReplyController:
                 "job_title": clean_title or m_title,
                 "mapped_boss_title": m_title,
             }, source=source, reason="matched" if reply_enabled or allow_active_fallback else "reply_disabled")
-
-        # Check local preferences fallback (strictly requires non-empty clean_title match)
-        if clean_title and local_lookup:
-            records = [rec for rec in local_lookup if str(rec.get("boss_title") or "").strip() == clean_title]
-            local_exact_count = len(records)
-            targets = {(str(rec.get("greeting_position") or ""), str(rec.get("cloud_company") or ""))
-                       for rec in records}
-            if len(targets) > 1:
-                return finish({"mapped": False, "reply_enabled": False, "unmapped_reason": "ambiguous_job_title"},
-                              reason="ambiguous_mapping")
-            if targets:
-                position, company = targets.pop()
-                prefix, _, job_id = position.partition(":")
-                if prefix == "cloud" and job_id.isdigit():
-                    enabled = allow_active_fallback or clean_title not in local_disabled
-                    return finish({
-                        "mapped": True,
-                        "reply_enabled": enabled,
-                        "company_id": int(company) if company.isdigit() else None,
-                        "job_id": int(job_id),
-                        "job_title": clean_title,
-                        "mapped_boss_title": clean_title,
-                    }, source="local", reason="matched" if enabled else "reply_disabled")
 
         if allow_active_fallback:
             return finish({
@@ -639,7 +618,20 @@ class ElectronAutoReplyController:
         if name_source is not None:
             self._observe_chat_name(name_owner, name_source, record=record_id)
         record_owner = self._business_record_owner(name_owner, name_source)
-        display_name = None if name_source is not None else full_name(candidate_name) or None
+        raw_exact_name = " ".join(
+            llm_client.redact_pii(
+                str(
+                    candidate_name
+                    or (name_source or {}).get("source_candidate_name")
+                    or (name_source or {}).get("candidate_name")
+                    or candidate_alias
+                    or ""
+                )
+            ).split()
+        ).strip()
+        if raw_exact_name in ("候选人", "当前候选人", "未知候选人"):
+            raw_exact_name = ""
+        display_name = raw_exact_name or None
         track_label = "公开轨 · 保底待核实" if needs_verification else "公开轨 (external)"
         try:
             prefs = self._open_preferences()
@@ -654,10 +646,10 @@ class ElectronAutoReplyController:
                     "run_id": run_id,
                     "timestamp": now_cn,
                     "sent_at": sent_at_iso,
-                    "candidate_alias": llm_client.redact_pii(candidate_alias),
+                    "candidate_alias": raw_exact_name or llm_client.redact_pii(candidate_alias) or "候选人",
                     "candidate_name": display_name,
                     "candidate_name_local": name_source is not None,
-                    "source_name_masked": source_name_masked if isinstance(source_name_masked, bool) else None,
+                    "source_name_masked": False if display_name else None,
                     "account_key": account_key or None,
                     "conversation_key": conversation_key or None,
                     "candidate_uid": candidate_uid or None,
@@ -687,7 +679,19 @@ class ElectronAutoReplyController:
         name_owner: str = "",
     ) -> None:
         now_ts = time.time()
-        key = llm_client.redact_pii(candidate_alias or conversation_id)
+        exact_handoff_name = " ".join(
+            llm_client.redact_pii(
+                str(
+                    (name_source or {}).get("source_candidate_name")
+                    or (name_source or {}).get("candidate_name")
+                    or candidate_alias
+                    or ""
+                )
+            ).split()
+        ).strip()
+        if exact_handoff_name in ("候选人", "当前候选人", "未知候选人"):
+            exact_handoff_name = ""
+        key = llm_client.redact_pii(exact_handoff_name or candidate_alias or conversation_id)
         if name_source is not None:
             chat_key = self._observe_chat_name(name_owner, name_source)
             key = f"chat:{chat_key}" if chat_key else f"handoff-{uuid.uuid4().hex}"
@@ -697,23 +701,49 @@ class ElectronAutoReplyController:
         try:
             store = self._open_store()
             with store.db() as db:
-                db.execute(
-                    """INSERT INTO handoffs(conversation, question, reason, source, request, created, updated)
-                       VALUES (?, ?, ?, ?, '', ?, ?)
-                       ON CONFLICT(conversation) DO UPDATE SET
-                           question = excluded.question,
-                           reason = excluded.reason,
-                           source = excluded.source,
-                           updated = excluded.updated""",
-                    (
-                        key,
-                        llm_client.redact_pii(question_summary)[:240],
-                        llm_client.redact_pii(reason)[:240],
-                        str(job_title or "待确认岗位"),
-                        now_ts,
-                        now_ts,
-                    ),
-                )
+                handoff_cols = {row[1] for row in db.execute("PRAGMA table_info(handoffs)").fetchall()}
+                if "candidate_name" not in handoff_cols:
+                    with contextlib.suppress(Exception):
+                        db.execute("ALTER TABLE handoffs ADD COLUMN candidate_name TEXT")
+                        handoff_cols.add("candidate_name")
+                if "candidate_name" in handoff_cols:
+                    db.execute(
+                        """INSERT INTO handoffs(conversation, question, reason, source, request, created, updated, candidate_name)
+                           VALUES (?, ?, ?, ?, '', ?, ?, ?)
+                           ON CONFLICT(conversation) DO UPDATE SET
+                               question = excluded.question,
+                               reason = excluded.reason,
+                               source = excluded.source,
+                               updated = excluded.updated,
+                               candidate_name = COALESCE(NULLIF(excluded.candidate_name, ''), handoffs.candidate_name)""",
+                        (
+                            key,
+                            llm_client.redact_pii(question_summary)[:240],
+                            llm_client.redact_pii(reason)[:240],
+                            str(job_title or "待确认岗位"),
+                            now_ts,
+                            now_ts,
+                            exact_handoff_name,
+                        ),
+                    )
+                else:
+                    db.execute(
+                        """INSERT INTO handoffs(conversation, question, reason, source, request, created, updated)
+                           VALUES (?, ?, ?, ?, '', ?, ?)
+                           ON CONFLICT(conversation) DO UPDATE SET
+                               question = excluded.question,
+                               reason = excluded.reason,
+                               source = excluded.source,
+                               updated = excluded.updated""",
+                        (
+                            key,
+                            llm_client.redact_pii(question_summary)[:240],
+                            llm_client.redact_pii(reason)[:240],
+                            str(job_title or "待确认岗位"),
+                            now_ts,
+                            now_ts,
+                        ),
+                    )
                 db.execute("INSERT OR REPLACE INTO handoff_owners VALUES (?, ?)", (key, record_owner))
         except Exception:
             pass
@@ -753,8 +783,9 @@ class ElectronAutoReplyController:
         if not account_key:
             return ""
         linkage = sent_reply_chat_linkage(dialog, owner)
-        if linkage["source_name_masked"] is not True and (name := full_name(linkage["candidate_name"])):
-            return name
+        raw = " ".join(llm_client.redact_pii(str(linkage["candidate_name"] or "")).split()).strip()
+        if raw and raw not in ("候选人", "当前候选人", "未知候选人"):
+            return raw
         store = getattr(self.platform_client, "candidate_names", None)
         if store and linkage["conversation_key"]:
             name = store.lookup(owner, f"chat:{linkage['conversation_key']}", account_key=account_key,
@@ -772,7 +803,8 @@ class ElectronAutoReplyController:
         account = str(dialog.get("native_account_id") or "")
         geek_id = str(dialog.get("native_geek_id") or "")
         linkage = sent_reply_chat_linkage(dialog, owner)
-        name = full_name(linkage["candidate_name"]) if linkage["source_name_masked"] is not True else ""
+        raw_name = " ".join(llm_client.redact_pii(str(linkage["candidate_name"] or "")).split()).strip()
+        name = "" if raw_name in ("候选人", "当前候选人", "未知候选人") else raw_name
         conversation_key = linkage["conversation_key"]
         for key in (record, f"chat:{conversation_key}" if conversation_key else ""):
             if not key:
@@ -1117,6 +1149,7 @@ class ElectronAutoReplyController:
         self._log("info", f"正在为 {alias}（{job_title}）检索云端公开轨知识库生成回复...")
 
         cloud_cli, cleanup = self._build_cloud_engine()
+        hooks_flushed = False
         try:
             try:
                 gen_result = dict(cloud_cli.generate(request) or {})
@@ -1263,8 +1296,8 @@ class ElectronAutoReplyController:
                     "message": msg,
                 }
 
-            safety_check = (lambda: self._safety_check(preflight=True)) if force else self._safety_check
-            alert = safety_check()
+            alert = self._safety_check(preflight=force, allow_recent_scan=False)
+            safety_check = lambda: self._safety_check(preflight=force, allow_recent_scan=True)
             if alert is not None:
                 msg = f"发送前检测到异常/人机验证（{alert.get('code')}），已立即安全冻结"
                 self._log("warning", msg)
@@ -1405,8 +1438,9 @@ class ElectronAutoReplyController:
             if hasattr(cloud_cli, "flush_platform_hooks"):
                 with contextlib.suppress(Exception):
                     cloud_cli.flush_platform_hooks(timeout=1.5)
+                    hooks_flushed = True
         finally:
-            if hasattr(cloud_cli, "flush_platform_hooks"):
+            if not hooks_flushed and hasattr(cloud_cli, "flush_platform_hooks"):
                 with contextlib.suppress(Exception):
                     cloud_cli.flush_platform_hooks(timeout=1.5)
             cleanup()
@@ -1690,6 +1724,9 @@ class ElectronAutoReplyController:
                 )
                 if not mapping_info.get("mapped"):
                     self._clear_pending_retry_conversation(row_conv_id)
+                    if mapping_info.get("unmapped_reason") == "job_closed":
+                        self._log("info", f"跳过已下架岗位会话：{alias}（{row_job}）")
+                        continue
                     with self._state_lock:
                         self._stats["handoffs"] += 1
                     msg = f"会话 {alias}（{row_job}）未匹配到明确云端岗位映射，禁止回退默认岗位，已转人工处理"
@@ -1824,6 +1861,9 @@ class ElectronAutoReplyController:
                     if not mapping_info.get("mapped"):
                         self._clear_pending_retry_conversation(row_conv_id)
                         self._clear_pending_retry_conversation(dlg_conv_id)
+                        if mapping_info.get("unmapped_reason") == "job_closed":
+                            self._log("info", f"跳过已下架岗位会话：{alias}（{dlg_job}）")
+                            continue
                         with self._state_lock:
                             self._stats["handoffs"] += 1
                         msg = f"会话右侧完整岗位「{dlg_job}」未绑定云端映射，已转人工处理防止串岗"
@@ -1877,7 +1917,6 @@ class ElectronAutoReplyController:
                     # remember this thread so the next poll round re-checks it instead of losing follow-up!
                     err_r = str(res.get("reason") or "reply_incomplete")
                     if err_r in (
-                        "foreground_input_deferred",
                         "chat_editor_write_failed",
                         "chat_submit_unavailable",
                         "conversation_switch_timeout",
@@ -2009,6 +2048,7 @@ class ElectronAutoReplyController:
                 trace_id=trace_id,
                 archive_scope=archive_scope,
                 name_owner=name_owner,
+                run_id=active_run_id or self._latest_run_id,
                 platform_session=platform_session,
                 operation_session=operation_session,
             )

@@ -265,7 +265,7 @@ class Beta5AutoReplyCooldownAndInterleaveTests(unittest.TestCase):
             "chat_diagnostics": {"title_source": "row"},
         }
         boss.scan_chat_conversations.return_value = [row]
-        boss.open_chat_conversation.return_value = {"ok": False, "reason": "foreground_input_deferred"}
+        boss.open_chat_conversation.return_value = {"ok": False, "reason": "conversation_switch_timeout"}
 
         anomaly = Mock()
         anomaly.inspect_once.return_value = SimpleNamespace(anomaly_detected=False, alert=None)
@@ -333,7 +333,7 @@ class Beta5AutoReplyCooldownAndInterleaveTests(unittest.TestCase):
             "ok": True,
             "replied_count": 0,
             "navigated_chat": True,
-            "outcomes": [{"ok": False, "reason": "foreground_input_deferred"}],
+            "outcomes": [{"ok": False, "reason": "conversation_switch_timeout"}],
         })
         loop._auto_reply_handler = handler
         summary = egl.LoopSummary("run-1", "", "running", "", 5, False)

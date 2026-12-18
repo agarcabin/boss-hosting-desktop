@@ -1499,10 +1499,15 @@ class PlatformClientAndSyncTests(unittest.TestCase):
         self.assertEqual(profile["ocr_text"], uploaded_rec["ocr_text"])
         self.assertIn("熟悉数控车床操作与换模调试", profile["ocr_text"])
         self.assertGreaterEqual(profile["parse_confidence"], 0.55)
-        self.assertEqual(self.state.assets, [])
-        self.assertEqual(self.state.review_upload_attempts, 0)
+        self.assertEqual(len(self.state.assets), 1)
+        self.assertEqual(self.state.review_upload_attempts, 1)
+        self.assertEqual(self.state.assets[0]["filename"], "resume.webp")
+        self.assertEqual(self.state.assets[0]["mime_type"], "image/webp")
+        self.assertTrue(self.state.assets[0]["is_webp"])
+        self.assertEqual(self.state.assets[0]["asset_purpose"], "talent_archive")
+        self.assertEqual(self.state.assets[0]["retention_days"], "0")
 
-    def test_candidate_images_are_review_only_and_disk_pause_keeps_json(self) -> None:
+    def test_candidate_images_archive_permanently_as_webp_and_disk_pause_keeps_json(self) -> None:
         client = pc.PlatformClient(self.base_url, in_memory=True)
         client.login("demo_lead", "demo-password-123")
         warnings = []
@@ -1516,15 +1521,18 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 }, capture_frame=frame)
             reporter._queue.join()
             self.assertEqual(len(self.state.candidates), 4)
-            self.assertEqual(self.state.review_upload_attempts, 2)
-            self.assertEqual([a["candidate_uid"] for a in self.state.assets], ["synthetic-2", "synthetic-3"])
+            self.assertEqual(self.state.review_upload_attempts, 4)
+            self.assertEqual(
+                [a["candidate_uid"] for a in self.state.assets],
+                ["synthetic-0", "synthetic-1", "synthetic-2", "synthetic-3"],
+            )
             for a in self.state.assets:
-                self.assertEqual(a["filename"], "resume-review.webp")
+                self.assertEqual(a["filename"], "resume.webp")
                 self.assertEqual(a["mime_type"], "image/webp")
                 self.assertTrue(a["is_webp"])
                 self.assertEqual(a["asset_kind"], "original_image")
-                self.assertEqual(a["asset_purpose"], "review_debug")
-                self.assertEqual(a["retention_days"], "14")
+                self.assertEqual(a["asset_purpose"], "talent_archive")
+                self.assertEqual(a["retention_days"], "0")
                 self.assertIsInstance(a["candidate_record_id"], int)
 
             self.state.review_disk_paused = True
@@ -1533,8 +1541,8 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                                       capture_frame=frame)
             reporter._queue.join()
             self.assertEqual(self.state.candidates[-1]["candidate_uid"], "paused-example")
-            self.assertEqual(self.state.review_upload_attempts, 3)
-            self.assertEqual(len(self.state.assets), 2)
+            self.assertEqual(self.state.review_upload_attempts, 5)
+            self.assertEqual(len(self.state.assets), 4)
             self.assertEqual(client.pending_queue_size, 0)
             self.assertEqual(len(warnings), 1)
             self.assertIn("HTTP 507", warnings[0])
@@ -1543,8 +1551,8 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                 client._enqueue_retry("candidate_asset", {"candidate_uid": "old-example", "asset_kind": kind,
                                                          "image_bytes": b"legacy screenshot"}, "test")
             self.assertEqual(client.flush_retry_queue(ignore_backoff=True)["dropped"], 2)
-            self.assertEqual(self.state.review_upload_attempts, 3)
-            self.assertEqual(len(self.state.assets), 2)
+            self.assertEqual(self.state.review_upload_attempts, 5)
+            self.assertEqual(len(self.state.assets), 4)
         finally:
             reporter.close()
 

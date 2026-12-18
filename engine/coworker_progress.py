@@ -526,8 +526,10 @@ def evaluate(observation: dict | None, at: datetime | None = None, threshold_day
                 reason=f'coworker_within_or_exactly_{threshold_days:g}_days',
             )
 
-    if error:return dict(result,reason=error)
-    if not result['records_complete']:return dict(result,reason='coworker_history_incomplete_requires_fresh_lookup')
+    if error and not valid_stamps:
+        return dict(result, reason=error)
+    if not result['records_complete'] and not observation.get('first_record_only') and not valid_stamps:
+        return dict(result, reason='coworker_history_incomplete_requires_fresh_lookup')
     extra_old: dict[str, Any] = {}
     if valid_stamps:
         latest_stamp = valid_stamps[-1]

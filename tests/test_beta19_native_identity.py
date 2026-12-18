@@ -88,10 +88,10 @@ class NativeIdentityTests(unittest.TestCase):
         overlay = be.ResumeOverlay(None, "", {}, candidate_name="Quen Synthetic", native_geek_id="geek-a")
         self.assertTrue(_card_matches_resume(card, overlay))
 
-    def test_log_alias_does_not_reproduce_source_names(self):
-        for name in ("Quen Zee", "欧阳测试", "测试·标记", "Тест Имя", "테스트 이름", "試験名"):
+    def test_log_alias_preserves_exact_boss_names(self):
+        for name in ("Quen Zee", "欧阳测试", "测试·标记", "Тест Имя", "테스트 이름", "試験名", "王先生", "张*"):
             with self.subTest(name=name):
-                self.assertNotIn(name, mask_candidate_alias(name))
+                self.assertEqual(mask_candidate_alias(name), name)
 
     def test_english_name_without_native_id_requires_stable_facts(self):
         source = be.RecommendCard(
@@ -294,4 +294,4 @@ class NativeIdentityTests(unittest.TestCase):
             for output in (event_text, copy_text, out_file.read_text(encoding="utf-8")):
                 self.assertIn("已生成", output)
                 for name in names:
-                    self.assertNotIn(name, output)
+                    self.assertIn(name, output)

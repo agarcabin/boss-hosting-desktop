@@ -58,6 +58,7 @@ class Evidence:
     reason: str = ""
     fields: dict[str, str] = field(default_factory=dict)
     text: str = ""
+    capture_frame: tuple[bytes, int, int] | None = field(default=None, repr=False, compare=False)
 
 
 def inspect_text(

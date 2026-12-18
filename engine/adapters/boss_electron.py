@@ -4633,19 +4633,24 @@ class Win32BossBackend:
         return self.click_screen_point(hwnd, x, y, verify_target=verify_target)
 
     def click_render_point_for_element(
-        self, hwnd: int, element: Any, point: tuple[int, int] | None = None,
+        self,
+        hwnd: int,
+        element: Any,
+        point: tuple[int, int] | None = None,
+        *,
+        ignore_composition: bool = False,
     ) -> bool:
         """Non-focus-stealing fallback click on a verified safe element inside BOSS's render child.
 
-        Used only for non-destructive left-navigation entries and the verified resume
-        close button when Chromium UIA throws COM -2147220992 (UIA_E_ELEMENTNOTENABLED)
-        or BOSS is in the background behind the companion sidebar.
+        Used only for non-destructive left-navigation entries, chat conversation/submit controls,
+        and the verified resume close button when Chromium UIA throws COM -2147220992
+        (UIA_E_ELEMENTNOTENABLED) or BOSS is in the background behind another window.
         """
         if os.name != "nt" or not int(hwnd or 0) or not _is_live_element(element) or _element_is_offscreen(element):
             return False
         import focus_guard
 
-        if focus_guard.composition_visible():
+        if not ignore_composition and focus_guard.composition_visible():
             return False
         self._enable_dpi()
         user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -4699,6 +4704,93 @@ class Win32BossBackend:
             if not user32.PostMessageW(render_hwnd, 0x0201, 1, lparam):
                 return False
             user32.PostMessageW(render_hwnd, 0x0202, 0, lparam)
+        return True
+
+    def click_chat_point_direct(
+        self, hwnd: int, element: Any, point: tuple[int, int] | None = None,
+    ) -> bool:
+        """Click a verified BOSS chat row/control directly without foreground or quiet-input deferral."""
+        if os.name != "nt" or not int(hwnd or 0) or not _is_live_element(element) or _element_is_offscreen(element):
+            return False
+        self._enable_dpi()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.IsIconic.argtypes = (wintypes.HWND,)
+        if user32.IsIconic(hwnd):
+            self.wake_window(hwnd)
+            time.sleep(0.05)
+        return self.click_render_point_for_element(hwnd, element, point, ignore_composition=True)
+
+    def write_chat_editor_direct(
+        self, hwnd: int, editor: Any, text: str, *, activate_window: bool = False,
+    ) -> bool:
+        """Focus and write Unicode text directly into a verified BOSS chat editor without foreground deferral."""
+        if os.name != "nt" or not int(hwnd or 0) or not _is_live_element(editor) or _element_is_offscreen(editor):
+            return False
+        import focus_guard
+
+        self._enable_dpi()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.IsIconic.argtypes = (wintypes.HWND,)
+        user32.IsWindowEnabled.argtypes = (wintypes.HWND,)
+        user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        user32.GetAncestor.restype = wintypes.HWND
+        if not user32.IsWindowEnabled(hwnd):
+            return False
+        if user32.IsIconic(hwnd):
+            self.wake_window(hwnd)
+            time.sleep(0.05)
+        elif activate_window:
+            focus_guard.restore_foreground(hwnd, timeout_seconds=0.25)
+            time.sleep(0.04)
+
+        try:
+            uia = self._get_uia()
+            walker = getattr(uia, "RawViewWalker", None)
+            assert_safe_action_target(editor, walker=walker)
+        except Exception:
+            return False
+
+        all_renderers = self.list_render_child_hwnds(hwnd)
+        direct_renderers = [child for child in all_renderers if user32.GetAncestor(child, 2) == hwnd]
+        if not direct_renderers:
+            focus_guard.restore_foreground(hwnd, timeout_seconds=0.25)
+            time.sleep(0.05)
+            all_renderers = self.list_render_child_hwnds(hwnd)
+            direct_renderers = [child for child in all_renderers if user32.GetAncestor(child, 2) == hwnd]
+        if len(direct_renderers) == 1:
+            render_hwnd = direct_renderers[0]
+        elif not direct_renderers and len(all_renderers) == 1:
+            render_hwnd = int(hwnd)
+        else:
+            return False
+
+        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+
+        set_focus = getattr(editor, "SetFocus", None)
+        if callable(set_focus):
+            with focus_guard.self_input_scope():
+                with contextlib.suppress(Exception):
+                    set_focus()
+
+        bounds = _element_bounds(editor)
+        if bounds["width"] > 0 and bounds["height"] > 0:
+            cx = bounds["x"] + bounds["width"] // 2
+            cy = bounds["y"] + bounds["height"] // 2
+            pt = wintypes.POINT(int(cx), int(cy))
+            if user32.ScreenToClient(render_hwnd, ctypes.byref(pt)) and 0 <= pt.x <= 32767 and 0 <= pt.y <= 32767:
+                lparam = (int(pt.y) << 16) | (int(pt.x) & 0xFFFF)
+                with focus_guard.self_input_scope():
+                    user32.PostMessageW(render_hwnd, 0x0201, 1, lparam)
+                    user32.PostMessageW(render_hwnd, 0x0202, 0, lparam)
+        time.sleep(0.03)
+
+        units = text.encode("utf-16-le")
+        with focus_guard.self_input_scope():
+            for offset in range(0, len(units), 2):
+                value = int.from_bytes(units[offset:offset + 2], "little")
+                if not user32.PostMessageW(render_hwnd, 0x0102, value, 1):
+                    return False
         return True
 
     @staticmethod
@@ -9080,6 +9172,14 @@ class BossElectronAdapter:
                 x, y = nx, ny
         if before_action is not None and not before_action():
             return False, None
+        click_direct = (
+            getattr(self.backend, "click_chat_point_direct", None)
+            if getattr(self, "_chat_ignore_foreground_guard", False)
+            else None
+        )
+        if callable(click_direct):
+            did_click = bool(click_direct(window.hwnd, row, (x, y)))
+            return did_click, (x, y) if did_click else None
         click_element = getattr(self.backend, "click_element_point", None)
         did_click = (click_element(window.hwnd, row, (x, y)) if callable(click_element)
                      else self.backend.click_screen_point(window.hwnd, x, y))
@@ -9091,10 +9191,33 @@ class BossElectronAdapter:
         *,
         known_job_titles: Any = (),
         timeout_s: float = 4.5,
-        poll_interval_s: float = 0.25,
+        poll_interval_s: float = 0.2,
         cancel_check_fn: Callable[[], str | None] | None = None,
+        ignore_foreground_guard: bool = True,
     ) -> dict[str, Any]:
         """Open a row and verify the right pane before permitting any reply."""
+        prev_ignore_fg = getattr(self, "_chat_ignore_foreground_guard", False)
+        self._chat_ignore_foreground_guard = bool(ignore_foreground_guard)
+        try:
+            return self._open_chat_conversation_impl(
+                item,
+                known_job_titles=known_job_titles,
+                timeout_s=timeout_s,
+                poll_interval_s=poll_interval_s,
+                cancel_check_fn=cancel_check_fn,
+            )
+        finally:
+            self._chat_ignore_foreground_guard = prev_ignore_fg
+
+    def _open_chat_conversation_impl(
+        self,
+        item: dict[str, Any],
+        *,
+        known_job_titles: Any = (),
+        timeout_s: float = 4.5,
+        poll_interval_s: float = 0.2,
+        cancel_check_fn: Callable[[], str | None] | None = None,
+    ) -> dict[str, Any]:
         if not isinstance(item, dict) or item.get("native_identity_conflict"):
             return {"ok": False, "reason": "conversation_identity_incomplete"}
         expected_name = " ".join(str(item.get("candidate_name") or "").split())
@@ -9320,9 +9443,57 @@ class BossElectronAdapter:
         cancel_check_fn: Callable[[], str | None] | None = None,
         on_archive_receipt: Callable[[dict[str, Any], tuple[str, ...]], None] | None = None,
         receipt_timeout_s: float = 3.2,
-        poll_interval_s: float = 0.25,
+        poll_interval_s: float = 0.15,
+        ignore_foreground_guard: bool = True,
     ) -> dict[str, Any]:
         """Write and submit 1–3 single-line reply segments with per-segment safety, cancellation, and identity gates."""
+        prev_ignore_fg = getattr(self, "_chat_ignore_foreground_guard", False)
+        prev_activate = getattr(self, "_chat_activate_on_write", False)
+        self._chat_ignore_foreground_guard = bool(ignore_foreground_guard)
+        self._chat_activate_on_write = False
+        try:
+            return self._send_chat_reply_segments_impl(
+                segments,
+                expected_candidate_name=expected_candidate_name,
+                expected_job_title=expected_job_title,
+                expected_conversation_id=expected_conversation_id,
+                expected_selected_row_id=expected_selected_row_id,
+                expected_messages=expected_messages,
+                expected_row_identity=expected_row_identity,
+                expected_native_conv_id=expected_native_conv_id,
+                expected_native_candidate_id=expected_native_candidate_id,
+                expected_native_geek_id=expected_native_geek_id,
+                expected_native_account_id=expected_native_account_id,
+                safety_check_fn=safety_check_fn,
+                cancel_check_fn=cancel_check_fn,
+                on_archive_receipt=on_archive_receipt,
+                receipt_timeout_s=receipt_timeout_s,
+                poll_interval_s=poll_interval_s,
+            )
+        finally:
+            self._chat_ignore_foreground_guard = prev_ignore_fg
+            self._chat_activate_on_write = prev_activate
+
+    def _send_chat_reply_segments_impl(
+        self,
+        segments: list[str],
+        *,
+        expected_candidate_name: str = "",
+        expected_job_title: str = "",
+        expected_conversation_id: str = "",
+        expected_selected_row_id: str = "",
+        expected_messages: tuple[tuple[str, str, str], ...] | None = None,
+        expected_row_identity: dict[str, str] | None = None,
+        expected_native_conv_id: str = "",
+        expected_native_candidate_id: str = "",
+        expected_native_geek_id: str = "",
+        expected_native_account_id: str = "",
+        safety_check_fn: Callable[[], dict[str, Any] | None] | None = None,
+        cancel_check_fn: Callable[[], str | None] | None = None,
+        on_archive_receipt: Callable[[dict[str, Any], tuple[str, ...]], None] | None = None,
+        receipt_timeout_s: float = 3.2,
+        poll_interval_s: float = 0.15,
+    ) -> dict[str, Any]:
         clean_segments = [
             re.sub(r"[\r\n\0]+", " ", str(seg or "")).strip()
             for seg in (segments or [])
@@ -9346,6 +9517,44 @@ class BossElectronAdapter:
             "expected_native_geek_id": expected_native_geek_id,
             "expected_native_account_id": expected_native_account_id,
         }
+
+        def _msg_entry_matches(a: tuple[str, str, str], b: tuple[str, str, str]) -> bool:
+            aid_a, role_a, body_a = a
+            aid_b, role_b, body_b = b
+            if role_a != role_b or _normalize_chat_editor_text(body_a) != _normalize_chat_editor_text(body_b):
+                return False
+            if aid_a.startswith("aid:") and aid_b.startswith("aid:"):
+                return aid_a == aid_b
+            return True
+
+        def _transcript_continuity(
+            before_seq: tuple[tuple[str, str, str], ...],
+            after_seq: tuple[tuple[str, str, str], ...],
+            *,
+            allow_appended: bool,
+            allow_top_scroll: bool,
+        ) -> tuple[bool, tuple[tuple[str, str, str], ...]]:
+            n = len(before_seq)
+            m = len(after_seq)
+            if not allow_appended:
+                if m == n and all(_msg_entry_matches(before_seq[i], after_seq[i]) for i in range(n)):
+                    return True, ()
+                return False, ()
+            if n == 0:
+                return True, after_seq
+            if m >= n and all(_msg_entry_matches(before_seq[i], after_seq[i]) for i in range(n)):
+                return True, after_seq[n:]
+            if allow_top_scroll and n >= 2:
+                # Sending a new bubble in a full chat viewport can scroll 1..k oldest visible
+                # bubbles above the viewport (CurrentIsOffscreen=True). Require the remaining
+                # visible tail of before_seq to match the prefix of after_seq AND at least one
+                # newly appended bubble at the bottom.
+                max_scroll = min(n - 1, 4)
+                for k in range(1, max_scroll + 1):
+                    kept = n - k
+                    if m > kept and all(_msg_entry_matches(before_seq[k + i], after_seq[i]) for i in range(kept)):
+                        return True, after_seq[kept:]
+            return False, ()
 
         def verify_dialog(
             dialog: dict[str, Any], *, receipt: bool = False, allow_row_refresh: bool = False,
@@ -9374,30 +9583,42 @@ class BossElectronAdapter:
                     return False, "conversation_id_mismatch"
             if locked_messages is not None:
                 observed_messages = _chat_message_identity(dialog)
-                if receipt:
-                    # The submitted bubble can append to the transcript while the receipt is polled.
-                    observed_messages = observed_messages[:len(locked_messages)]
-                if observed_messages != locked_messages:
+                ok_transcript, _ = _transcript_continuity(
+                    locked_messages,
+                    observed_messages,
+                    allow_appended=receipt,
+                    allow_top_scroll=receipt,
+                )
+                if not ok_transcript:
                     return False, "conversation_id_mismatch"
             return True, "ok"
 
         def can_refresh_selected_row(before: dict[str, Any], after: dict[str, Any]) -> bool:
-            # A derived row key includes the preview and clock. Rebind it only
-            # around a verified receipt, with a stable native account and row candidate.
+            # A derived conv-* row key hashes the preview and clock, which BOSS updates
+            # immediately upon sending. Allow rebinding around a verified receipt when
+            # the header identity is unique in the conversation list and no native ID
+            # disappeared or conflicted (supporting live Electron DOMs without geekId=).
             row_id = str(after.get("selected_row_id") or "")
             candidate_id = native_identity["expected_native_candidate_id"]
-            return bool(
+            expected_acc = native_identity["expected_native_account_id"]
+            if not (
                 locked_row_id.startswith("conv-") and row_id.startswith("conv-")
                 and row_id != locked_row_id
                 and locked_messages is not None
-                and native_identity["expected_native_account_id"] and candidate_id
-                and before.get("selected_row_native_candidate_id") == candidate_id
-                and after.get("selected_row_native_candidate_id") == candidate_id
+                and not after.get("native_identity_conflict")
                 and all(
                     snapshot.get("chat_diagnostics", {}).get("same_header_identity_count") == 1
                     for snapshot in (before, after)
                 )
-            )
+            ):
+                return False
+            if expected_acc and after.get("native_account_id") not in ("", None, expected_acc):
+                return False
+            before_row_cand = str(before.get("selected_row_native_candidate_id") or "")
+            after_row_cand = str(after.get("selected_row_native_candidate_id") or "")
+            if candidate_id:
+                return before_row_cand == candidate_id and after_row_cand == candidate_id
+            return not before_row_cand and not after_row_cand
 
         def _check_cancel() -> dict[str, Any] | None:
             if cancel_check_fn is not None:
@@ -9531,9 +9752,11 @@ class BossElectronAdapter:
                 sleep_fn(min(0.15, foreground_deadline - now))
                 continue  # Reread identity, draft, cancellation and risk before any write.
             foreground_deadline = None
+            retried_activate_write = False
             # The provider can refresh the editor after accepting the write.
             # Always require exact readback from the newly validated dialog.
             draft_deadline = monotonic_fn() + (1.5 if wrote or group_editor else 0)
+            draft_started = monotonic_fn()
             while True:
                 gate_before_submit = _check_abort_gates()
                 if gate_before_submit is not None:
@@ -9558,15 +9781,31 @@ class BossElectronAdapter:
                         "sent_texts": list(sent_texts),
                     }
 
+                current_draft_norm = _normalize_chat_editor_text(str(refreshed.get("draft") or ""))
                 if (
                     _is_live_element(refreshed.get("send_button"))
-                    and _normalize_chat_editor_text(str(refreshed.get("draft") or "")) == target_norm
+                    and current_draft_norm == target_norm
                 ):
                     break
+                if (
+                    not retried_activate_write
+                    and getattr(self, "_chat_ignore_foreground_guard", False)
+                    and callable(getattr(getattr(self, "backend", None), "write_chat_editor_direct", None))
+                    and not current_draft_norm
+                    and (monotonic_fn() - draft_started) >= 0.15
+                    and _is_live_element(refreshed.get("editor_element"))
+                ):
+                    retried_activate_write = True
+                    self._chat_activate_on_write = True
+                    try:
+                        self._write_chat_editor_text(refreshed["editor_element"], text)
+                    finally:
+                        self._chat_activate_on_write = False
+                    draft_deadline = max(draft_deadline, monotonic_fn() + 1.0)
                 remaining = draft_deadline - monotonic_fn()
                 if remaining <= 0:
                     return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": sent_texts}
-                sleep_fn(min(0.1, remaining))
+                sleep_fn(min(0.08, remaining))
 
             if locked_row_id or any(native_identity.values()):
                 gate_before_submit = _check_abort_gates()
@@ -9595,16 +9834,22 @@ class BossElectronAdapter:
             # Verify send receipt strictly: must observe same conversation + cleared draft + genuine new recruiter bubble
             deadline = monotonic_fn() + max(0.3, float(receipt_timeout_s))
             confirmed = False
+            poll_attempts = 0
+            retried_click_submit = False
             try:
                 while True:
                     sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.05, deadline - monotonic_fn())))
+                    poll_attempts += 1
                     after = self.read_current_chat_dialog()
                     if after.get("ok"):
                         observed_messages = _chat_message_identity(after)
-                        row_refresh = (
-                            can_refresh_selected_row(refreshed, after)
-                            and observed_messages[:len(submitted_messages)] == submitted_messages
+                        transcript_ok, appended_messages = _transcript_continuity(
+                            submitted_messages,
+                            observed_messages,
+                            allow_appended=True,
+                            allow_top_scroll=True,
                         )
+                        row_refresh = can_refresh_selected_row(refreshed, after) and transcript_ok
                         matched_after, after_reason = verify_dialog(
                             after, receipt=True, allow_row_refresh=row_refresh,
                         )
@@ -9625,16 +9870,16 @@ class BossElectronAdapter:
                             if m.get("role") == "recruiter"
                             and _normalize_chat_editor_text(str(m.get("text") or "")) == target_norm
                         )
-                        if not draft_after and after_exact_recruiter > before_exact_recruiter:
-                            prior_ids = {message_id for message_id, _, _ in submitted_messages}
-                            has_appended_receipt = (
-                                observed_messages[:len(submitted_messages)] == submitted_messages
-                                and any(
-                                    message_id and message_id not in prior_ids and role == "recruiter"
-                                    and _normalize_chat_editor_text(body) == target_norm
-                                    for message_id, role, body in observed_messages[len(submitted_messages):]
-                                )
-                            )
+                        prior_aid_ids = {
+                            message_id for message_id, _, _ in submitted_messages if message_id.startswith("aid:")
+                        }
+                        has_appended_receipt = transcript_ok and any(
+                            role == "recruiter"
+                            and _normalize_chat_editor_text(body) == target_norm
+                            and (not message_id.startswith("aid:") or message_id not in prior_aid_ids)
+                            for message_id, role, body in appended_messages
+                        )
+                        if not draft_after and (after_exact_recruiter > before_exact_recruiter or has_appended_receipt):
                             if row_refresh:
                                 if not has_appended_receipt:
                                     return {
@@ -9667,6 +9912,19 @@ class BossElectronAdapter:
                                 ]
                                 on_archive_receipt(after, tuple(matching_ids) if len(matching_ids) == 1 else ())
                             break
+                        if (
+                            not retried_click_submit
+                            and poll_attempts >= 2
+                            and _normalize_chat_editor_text(draft_after) == target_norm
+                            and not has_appended_receipt
+                            and _is_live_element(after.get("send_button"))
+                        ):
+                            win = getattr(self, "bound_window", None)
+                            click_direct = getattr(getattr(self, "backend", None), "click_chat_point_direct", None)
+                            if win is not None and callable(click_direct):
+                                retried_click_submit = True
+                                with contextlib.suppress(Exception):
+                                    click_direct(win.hwnd, after["send_button"])
                     elif str(after.get("reason") or "").startswith("conversation_"):
                         return {
                             "ok": False, "reason": "conversation_changed_during_send",
@@ -9695,7 +9953,7 @@ class BossElectronAdapter:
                     "sent_texts": list(sent_texts),
                 }
             if idx + 1 < len(clean_segments):
-                pause_end = monotonic_fn() + 0.35
+                pause_end = monotonic_fn() + 0.18
                 while monotonic_fn() < pause_end:
                     cancelled = _check_cancel()
                     if cancelled is not None:
@@ -9703,7 +9961,7 @@ class BossElectronAdapter:
                     rem = pause_end - monotonic_fn()
                     if rem <= 0:
                         break
-                    sleep_fn(min(0.1, rem))
+                    sleep_fn(min(0.08, rem))
             idx += 1
 
         return {
@@ -9714,7 +9972,7 @@ class BossElectronAdapter:
         }
 
     def _write_chat_editor_text(self, editor: Any, text: str) -> bool:
-        """Write single-line text into BOSS chat editor (zero-focus ValuePattern/Legacy first, WM_CHAR fallback)."""
+        """Write single-line text into BOSS chat editor (zero-focus ValuePattern/Legacy first, direct WM_CHAR fallback)."""
         target_norm = _normalize_chat_editor_text(text)
         if not target_norm:
             return False
@@ -9745,6 +10003,17 @@ class BossElectronAdapter:
                 return True
 
         win = getattr(self, "bound_window", None)
+        if getattr(self, "_chat_ignore_foreground_guard", False):
+            direct_writer = getattr(getattr(self, "backend", None), "write_chat_editor_direct", None)
+            if win and callable(direct_writer):
+                return bool(
+                    direct_writer(
+                        win.hwnd,
+                        editor,
+                        text,
+                        activate_window=bool(getattr(self, "_chat_activate_on_write", False)),
+                    )
+                )
         writer = getattr(getattr(self, "backend", None), "write_focused_chat_editor", None)
         return bool(win and writer and writer(win.hwnd, editor, text))
 
@@ -11651,9 +11920,8 @@ def extract_current_chat_dialog(
                  and _chat_job_titles_compatible(str(row.get("job_title") or ""), header_job))
             for row in conversations
         ),
-        "header_name_masked": (
-            header_name[0] + "***" if len(header_name) > 1 and header_name[0].isalpha() else "***"
-        ) if header_name else "",
+        "header_name": header_name or "",
+        "header_name_masked": header_name or "",
     }
     if selected_conv is not None:
         if selected_conv.get("identity_ambiguous"):
@@ -11703,6 +11971,7 @@ def extract_current_chat_dialog(
     bubble_time_ids: set[int] = set()
     separator_candidates: list[dict[str, Any]] = []
     empty_body_skipped_count = 0
+    msg_occ_counts: dict[tuple[str, str], int] = {}
 
     def _bounds_available(box: dict[str, int] | None) -> bool:
         return bool(box and box.get("width", 0) > 0 and box.get("height", 0) > 0)
@@ -11865,7 +12134,14 @@ def extract_current_chat_dialog(
         if role == "system" or attachment or exchange or not body:
             continue
 
-        msg_id = f"aid:{aid}" if aid else f"msg-{idx_m}-{hashlib.sha256(f'{role}:{body}'.encode('utf-8')).hexdigest()[:12]}"
+        occ_key = (role, _normalize_chat_editor_text(body))
+        occ_idx = msg_occ_counts.get(occ_key, 0)
+        msg_occ_counts[occ_key] = occ_idx + 1
+        msg_id = (
+            f"aid:{aid}"
+            if aid
+            else f"msg-{occ_idx}-{hashlib.sha256(f'{role}:{occ_key[1]}'.encode('utf-8')).hexdigest()[:12]}"
+        )
         messages.append(
             {
                 "id": msg_id,

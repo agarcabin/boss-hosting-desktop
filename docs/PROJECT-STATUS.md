@@ -89,7 +89,8 @@ boss-hosting-desktop/
 │   ├── platform_client.py              # 云端 /platform/ 客户端、内存会话、DPAPI 登录偏好与离线重试队列
 │   ├── chat_archive.py                 # D06 独立逐气泡归档、DPAPI 加密出队和逐条确认
 │   ├── resume_parser.py                # 电子简历结构化字段、OCR 原文、规则结果与解析置信度
-│   ├── resume_image.py                 # 本机 OCR PNG 与复核截图 WebP 内存编码
+│   ├── resume_ocr.py                   # 双引擎本地 OCR（进程常驻内存 RapidOCR 优先 + Windows WinRT OCR 自动互补兜底）
+│   ├── resume_image.py                 # 本机 OCR 临时 PNG 与永久人才池 WebP 内存编码
 │   ├── updater.py                      # 双通道自动更新、防 v0.1.0 回退、SHA-256 校验与便携版热替换脚本
 │   ├── portable_beta22.py              # 从安装外校验旧版碎片、保存完整快照并恢复或迁移 beta.22
 │   ├── error_reporter.py               # 严格脱敏错误上报器与持久化离线重试队列
@@ -191,7 +192,7 @@ boss-hosting-desktop/
 - **item 92 聊天元数据与记录详情（M1+M2 桌面端）**。在 D06 基础上，仅在平台同时下发 `desktop_chat_sync_v1` 与 `desktop_chat_metadata_v1` 时，桌面端通过独立会话元数据出箱/端点补充来源显示名（含脱敏标记）、岗位标题原文（截断与占位处理）、可选已核实候选人与时间分层；旧平台缺能力位时退回 D06 原协议，不发送新端点或新字段。会话级与候选人级原生标识分流，仅候选人级标识不会生成会话归档；`sent_at_text / sent_at / sent_at_precision / sent_time_state / observed_at` 分开记录，观测时间不冒充发送时间。桌面回复记录补齐姓名、会话键与发送确认时间，旧记录明确提示历史缺失；招呼记录展示姓名缺失/脱敏与「未关联聊天记录」状态，复制摘要仍保持脱敏别名。
 - **BOSS 自身错误弹窗环境异常冻结**：只读扫描 BOSS 进程窗口（`#32770` / 标题 `Error` / 文本含 `A JavaScript error occurred`、`Uncaught Exception`），命中即按 critical 冻结全部自动化、Windows 通知 + 侧边栏红色横幅，日志记录脱敏后的窗口标题/文本摘要，不再无限重试 `conversation_switch`；人工关闭弹窗或重启 BOSS 后可点「已处理，继续托管」经现有 anomaly acknowledge/复查恢复链路继续。
 - **会话切换加固与幂等唤醒**：点击会话行后必须命中目标 header 姓名；header 岗位标题缺失/`header_label` 截断时用行身份 + 已知标题交叉校验，仅在同名行岗位唯一且已知标题确认时放行，否则保持拦截并记录 `same_name_job_title_count` 等诊断。`system.wake_boss` 检测到已存在 `boss-zhipin.exe` 主进程时只恢复/置前现有窗口，不再启动第二个实例。
-- **电子简历结构化上报**：招呼循环以已确认的 UIA、卡片、WinRT OCR、同事沟通结果和规则分数生成 `resume_profile_json`。候选人决策与有效 OCR 文本沿用 `POST /api/v1/telemetry/candidates/batch`。D11/D12 将截图用于本地 OCR，身份无法确认的采集转本地复核。缺失文本与经历保留空值。
+- **电子简历结构化上报与永久人才池 WebP 归档**：招呼循环对 `<canvas id="resume">` 直接走 `PrintWindow(PW_RENDERFULLCONTENT=2)` + 双引擎本地 OCR（常驻内存 RapidOCR 优先，缺包/异常/字段不全或未锚定时自动以 Windows WinRT OCR 互补兜底），以已确认身份的解析结果生成 `resume_profile_json` 并沿用 `POST /api/v1/telemetry/candidates/batch` 上报；凡身份核验通过的截屏简历均编码为 WebP（`resume.webp`，`image/webp`，`asset_purpose=talent_archive`，`retention_days=0` 永久保留，适配后端腾讯云 COS 对象存储）上传入人才池，身份未确认的采集绝不附带截图。缺失文本与经历保留空值。
 - **D10 后台操作与输入保护**。主屏和已切换的副屏均优先使用 UIA 定位与原生控件动作。Windows 桌面共享焦点。会话行坐标和编辑器字符回退须确认 BOSS 已在前台、焦点目标明确、无可见输入法候选窗及近期用户输入。状态不明时暂缓，恢复前重读会话、草稿及风控。
 
 - **昨日业绩采集（D01/D02 本地修复）**。桌面端复读左上日期控件和概览内容，确认刷新后才读取八项指标。按北京时间固定采集日期，跨午夜或校验失败时重新采集。支持扩展协议的平台可接收部分观测与失败状态。旧平台只接收八项均已确认的记录。
@@ -281,6 +282,18 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### 未发版集成更新 — `2026-12-18`（双引擎本地 OCR 升级与永久人才池 WebP 全量归档）
+
+- **新增 `engine/resume_ocr.py` 双引擎本地 OCR**：
+  - 主引擎为进程级线程安全常驻内存的 **RapidOCR**（`rapidocr` / `rapidocr_onnxruntime`），在 Sidecar 启动建连后即刻经 `warmup_rapidocr_async()` 后台预热并全程常驻运行（0 首帧冷启动等待），直接读取 `PrintWindow` BGRA 内存帧转为 BGR 推理（零临时文件、零有损压缩），按阅读顺序行聚类并安全过滤 `<canvas id="resume">` 窄左栏目录跳转标签；
+  - 兜底引擎为 **Windows WinRT OCR**（`engine/windows_ocr.ps1`，不在后台预热或常驻，仅在应急时按需启动、临时 PNG 用完即删）：RapidOCR 缺包/异常/空文本时自动无缝降级，且当 RapidOCR 返回内容不全或未命中卡片身份锚点时，`_capture_and_ocr_resume()` 对同一帧自动触发 WinRT 互补复识并择优采用；
+  - `engine/requirements.txt` 新增 `rapidocr-onnxruntime>=1.4.0` 供 Windows Sidecar 打包内置。
+- **接通永久人才池 WebP 简历图全量上传（对接后端 COS 永久存储）**：
+  - `engine/resume_acquisition.py` `Evidence` 携带经身份核验的 `capture_frame`（身份未确认/不匹配时恒为 `None`，杜绝跨人错图）；
+  - `engine/electron_greeting_loop.py` `_evaluate_open_overlay()` 将已确认身份的截屏帧透传至 `_report_candidate_to_platform()`；
+  - `engine/platform_client.py` `upload_resume_asset()` 与 `PlatformTelemetryReporter.report_candidate()` 调整为全量归档所有已附带截屏帧的候选人记录（`resume.webp`、`image/webp`、`asset_purpose="talent_archive"`、`retention_days="0"` 永久保留），并保留 `HTTP 507` 磁盘保护告警不阻断候选人 JSON 上报。
+- **离线单元测试**：新增 `tests/test_dual_ocr_and_webp_archive.py`，更新 `tests/test_platform_client_and_sync.py` 对永久 WebP 归档断言。
 
 ### `v0.3.1-beta.5` — `2026-12-18`（自动回复前台焦点与冷却、历史业绩诊断补传及单人耗时优化）
 

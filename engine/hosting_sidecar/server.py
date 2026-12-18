@@ -81,6 +81,7 @@ PUSH_EVENT_METHODS = frozenset({
     "event.log",
     "event.health_alert",
     "event.update_status",
+    "event.self_check_progress",
 })
 
 
@@ -178,6 +179,15 @@ class SidecarServer:
         self._active_loop_stats: dict[str, int] | None = None
         self._active_loop_config: electron_greeting_loop.LoopConfig | None = None
         self._started_at = time.time()
+        self._session_run_ids: set[str] = set()
+        self._reply_only_hosting_active: bool = False
+        self._self_check_state: dict[str, Any] = {
+            "running": False,
+            "ok": None,
+            "checked_at": "",
+            "items": [],
+            "cached_open_jobs": [],
+        }
         self._health_alerts: list[dict[str, Any]] = []
         self._display_side = "primary"
         self._vdd_installer_fn = vdd_installer_fn
@@ -273,9 +283,11 @@ class SidecarServer:
             "system.health": self._rpc_system_health,
             "system.wake_boss": self._rpc_system_wake_boss,
             "system.self_check": self._rpc_system_self_check,
+            "system.self_check_status": self._rpc_system_self_check_status,
             "system.recall_boss": self._rpc_system_recall_boss,
             "system.prepare_exit": self._rpc_system_prepare_exit,
             "boss.fetch_published_jobs": self._rpc_boss_fetch_published_jobs,
+            "boss.cached_published_jobs": self._rpc_boss_cached_published_jobs,
             "boss.sync_yesterday_performance": self._rpc_boss_sync_yesterday_performance,
             "boss.fetch_daily_performance": self._rpc_boss_sync_yesterday_performance,
             "boss.performance_sync_status": self._rpc_boss_performance_sync_status,
@@ -328,6 +340,8 @@ class SidecarServer:
             "platform.selector_catalog": self._rpc_platform_selector_catalog,
             "platform.daily_mappings": self._rpc_platform_daily_mappings,
             "platform.confirm_mapping": self._rpc_platform_confirm_mapping,
+            "platform.job_configs.get": self._rpc_platform_job_configs_get,
+            "platform.job_configs.save": self._rpc_platform_job_configs_save,
             "platform.sync_wordbooks": self._rpc_platform_sync_wordbooks,
             "platform.effective_wordbook": self._rpc_platform_effective_wordbook,
             "platform.retry_queue.flush": self._rpc_platform_retry_queue_flush,
@@ -2258,21 +2272,212 @@ class SidecarServer:
             "items": [{"key": result["code"], "label": "环境自检", "status": "warn", "detail": result["message"]}],
         }
 
+    def _cached_open_jobs_list(self) -> list[dict[str, Any]]:
+        """Return currently cached open/published BOSS jobs from the latest self-check or job fetch."""
+        with self._lock:
+            raw_jobs = [dict(j) for j in getattr(self, "_published_jobs", []) if isinstance(j, dict)]
+        out: list[dict[str, Any]] = []
+        for j in raw_jobs:
+            status = str(j.get("status") or "active").strip().lower()
+            if status in ("closed", "offline", "inactive"):
+                continue
+            title = str(j.get("title") or "").strip()
+            if not title:
+                continue
+            boss_job_id = str(j.get("boss_job_id") or "").strip() or None
+            key = str(j.get("key") or (f"boss-id:{boss_job_id}" if boss_job_id else f"title:{title}")).strip()
+            out.append(
+                {
+                    **j,
+                    "key": key,
+                    "boss_job_key": key,
+                    "boss_job_id": boss_job_id,
+                    "title": title,
+                    "boss_published_title": title,
+                    "city": str(j.get("city") or ""),
+                    "salary": str(j.get("salary") or ""),
+                    "status": status or "active",
+                    "status_label": str(j.get("status_label") or "开放中"),
+                }
+            )
+        return out
+
+    def _rpc_boss_cached_published_jobs(self, _params: dict[str, Any]) -> dict[str, Any]:
+        open_jobs = self._cached_open_jobs_list()
+        with self._lock:
+            meta = dict(getattr(self, "_published_jobs_meta", {}) or {})
+            fetched_date = getattr(self, "_published_jobs_date", None)
+        return {
+            "ok": True,
+            "jobs": open_jobs,
+            "cached_open_jobs": open_jobs,
+            "total_count": len(open_jobs),
+            "fetched_date": fetched_date,
+            "account_label": str(meta.get("account_label") or "当前BOSS账号"),
+            "meta": meta,
+        }
+
+    def _rpc_system_self_check_status(self, _params: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            state = dict(getattr(self, "_self_check_state", {}) or {})
+            items = [dict(it) for it in (state.get("items") or []) if isinstance(it, dict)]
+        open_jobs = self._cached_open_jobs_list()
+        return {
+            "ok": state.get("ok"),
+            "running": bool(state.get("running", False)),
+            "checked_at": str(state.get("checked_at") or ""),
+            "items": items,
+            "cached_open_jobs": open_jobs,
+            "published_jobs": open_jobs,
+        }
+
+    def _init_self_check_progress(
+        self,
+        *,
+        include_screenshot: bool,
+        fetch_jobs_flag: bool,
+        allow_navigation: bool,
+        sync_performance: bool,
+        should_check_updates: bool,
+    ) -> list[dict[str, Any]]:
+        steps: list[dict[str, Any]] = [
+            {"id": "boss_proc", "key": "boss_proc", "title": "BOSS 官方客户端进程", "label": "BOSS 官方客户端进程", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
+            {"id": "boss_login", "key": "boss_login", "title": "BOSS 工作台登录状态", "label": "BOSS 工作台登录状态", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
+            {"id": "uia3", "key": "uia3", "title": "Win32 UIA3 文档读取", "label": "Win32 UIA3 文档读取", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
+        ]
+        if include_screenshot:
+            steps.append({"id": "screenshot", "key": "screenshot", "title": "PrintWindow 画面捕获", "label": "PrintWindow 画面捕获", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
+        steps.append({"id": "anomaly", "key": "anomaly", "title": "页面异常 / 人机验证", "label": "页面异常 / 人机验证", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
+        if fetch_jobs_flag:
+            steps.append({"id": "boss_published_jobs", "key": "boss_published_jobs", "title": "BOSS 已发布岗位拉取", "label": "BOSS 已发布岗位拉取", "status": "pending", "detail": "等待检查", "will_navigate": bool(allow_navigation), "duration_ms": None})
+        if sync_performance:
+            steps.append({"id": "yesterday_performance", "key": "yesterday_performance", "title": "昨日业绩采集", "label": "昨日业绩采集", "status": "pending", "detail": "等待检查", "will_navigate": bool(allow_navigation), "duration_ms": None})
+        steps.append({"id": "secondary_display", "key": "secondary_display", "title": "副屏 / 虚拟副屏检测", "label": "副屏 / 虚拟副屏检测", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
+        steps.append({"id": "config", "key": "config", "title": "AI 复盘与云端 RAG 凭据", "label": "AI 复盘与云端 RAG 凭据", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
+        if should_check_updates:
+            steps.append({"id": "desktop_update", "key": "desktop_update", "title": "客户端自动更新", "label": "客户端自动更新", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
+        with self._lock:
+            self._self_check_state = {
+                "running": True,
+                "ok": None,
+                "checked_at": "",
+                "items": [dict(s) for s in steps],
+                "cached_open_jobs": self._cached_open_jobs_list(),
+            }
+        self.emit_event("event.self_check_progress", self._rpc_system_self_check_status({}))
+        return steps
+
+    def _update_self_check_step(
+        self,
+        step_id: str,
+        *,
+        status: str,
+        detail: str,
+        duration_ms: int | None = None,
+        running_overall: bool = True,
+        overall_ok: bool | None = None,
+    ) -> None:
+        with self._lock:
+            state = getattr(self, "_self_check_state", None)
+            if not isinstance(state, dict):
+                return
+            for item in state.get("items") or []:
+                if isinstance(item, dict) and item.get("id") == step_id:
+                    item["status"] = status
+                    item["detail"] = detail
+                    if duration_ms is not None:
+                        item["duration_ms"] = max(0, int(duration_ms))
+                    break
+            state["running"] = running_overall
+            if overall_ok is not None:
+                state["ok"] = overall_ok
+            if not running_overall:
+                state["checked_at"] = time.strftime("%H:%M:%S")
+            state["cached_open_jobs"] = self._cached_open_jobs_list()
+        self.emit_event("event.self_check_progress", self._rpc_system_self_check_status({}))
+
     def _rpc_system_self_check(self, params: dict[str, Any]) -> dict[str, Any]:
         if self.has_active_loop():
             return self._self_check_hosting_busy()
         include_screenshot = bool(params.get("include_screenshot", True))
         fetch_jobs_flag = bool(params.get("fetch_jobs", True))
+        allow_nav = bool(params.get("allow_job_navigation", True))
+        sync_perf_flag = bool(params.get("sync_performance", True))
+        if "check_updates" in params:
+            should_check_updates = bool(params["check_updates"])
+        elif self._custom_updater_injected:
+            should_check_updates = True
+        elif "unittest" in sys.modules or os.environ.get("BOSS_HOSTING_SKIP_NETWORK_UPDATE_CHECK") == "1":
+            should_check_updates = False
+        else:
+            should_check_updates = True
+
+        self._init_self_check_progress(
+            include_screenshot=include_screenshot,
+            fetch_jobs_flag=fetch_jobs_flag,
+            allow_navigation=allow_nav,
+            sync_performance=sync_perf_flag,
+            should_check_updates=should_check_updates,
+        )
+        t0 = time.monotonic()
+        for sid in ("boss_proc", "boss_login", "uia3", *(["screenshot"] if include_screenshot else [])):
+            self._update_self_check_step(sid, status="running", detail="正在检测...")
         with self._boss_ui_lock:
             if self.has_active_loop():
                 return self._self_check_hosting_busy()
-            perf_request = self._begin_performance_request() if params.get("sync_performance", True) else None
+            perf_request = self._begin_performance_request() if sync_perf_flag else None
             report = dict(self.boss.self_check(include_screenshot=include_screenshot))
+            dt_base_ms = int((time.monotonic() - t0) * 1000)
+            state_name_now = str(report.get("state") or "not_running")
+            main_procs_now = int(report.get("main_process_count") or 0)
+            doc_count_now = int(report.get("document_count") or 0)
+            self._update_self_check_step(
+                "boss_proc",
+                status="passed" if state_name_now != "not_running" else "failed",
+                detail=(
+                    f"检测到 {main_procs_now} 个主进程（{self._boss_state_summary(state_name_now)}）"
+                    if state_name_now != "not_running"
+                    else "未运行，请点击「唤起 BOSS」"
+                ),
+                duration_ms=dt_base_ms,
+            )
+            self._update_self_check_step(
+                "boss_login",
+                status="passed" if state_name_now == "workbench_ready" else "failed",
+                detail=self._boss_state_summary(state_name_now),
+                duration_ms=dt_base_ms,
+            )
+            self._update_self_check_step(
+                "uia3",
+                status="passed" if doc_count_now > 0 else "failed",
+                detail=f"已挂载 {doc_count_now} 个网页文档节点" if doc_count_now > 0 else "暂未读取到工作台文档",
+                duration_ms=dt_base_ms,
+            )
+            if include_screenshot:
+                shot_now = report.get("screenshot_check") or {}
+                self._update_self_check_step(
+                    "screenshot",
+                    status="passed" if shot_now.get("ok") else "failed",
+                    detail="窗口渲染帧正常" if shot_now.get("ok") else f"捕获异常：{shot_now.get('reason', 'unknown')}",
+                    duration_ms=dt_base_ms,
+                )
+            t_anom = time.monotonic()
+            self._update_self_check_step("anomaly", status="running", detail="正在检查安全验证与异常弹窗...")
             anomaly_check = self.anomaly_monitor.clear_if_resolved(
                 run_id=self._active_run_id,
                 check_screenshot=False,
             )
         active_alert = anomaly_check.get("active_alert")
+        self._update_self_check_step(
+            "anomaly",
+            status="failed" if active_alert is not None else "passed",
+            detail=(
+                str(active_alert.get("title") or active_alert.get("code") or "存在未解除异常")
+                if isinstance(active_alert, dict)
+                else "未检测到滑块/人机验证或页面异常"
+            ),
+            duration_ms=int((time.monotonic() - t_anom) * 1000),
+        )
         if active_alert is not None:
             report["blocking_issues"] = list(report.get("blocking_issues") or [])
             code_tag = f"anomaly_active:{active_alert['code']}"
@@ -2283,10 +2488,12 @@ class SidecarServer:
 
         # 1) Auto-fetch BOSS published jobs during self-check
         if fetch_jobs_flag:
+            t_jobs = time.monotonic()
+            self._update_self_check_step("boss_published_jobs", status="running", detail="正在读取 BOSS 已上架在招岗位...")
             if hasattr(self.boss, "fetch_published_jobs"):
                 jobs_res = self._rpc_boss_fetch_published_jobs(
                     {
-                        "allow_navigation": bool(params.get("allow_job_navigation", True)),
+                        "allow_navigation": allow_nav,
                         "include_closed": False,
                     }
                 )
@@ -2297,24 +2504,58 @@ class SidecarServer:
             else:
                 report["published_jobs"] = list(self._published_jobs)
                 report["published_jobs_meta"] = dict(self._published_jobs_meta)
+            pub_cnt = len(report.get("published_jobs") or [])
+            pub_ok = bool((report.get("published_jobs_meta") or {}).get("ok", True)) and (
+                pub_cnt > 0 or str(report.get("state") or "") == "workbench_ready"
+            )
+            self._update_self_check_step(
+                "boss_published_jobs",
+                status="passed" if (pub_cnt > 0 or not hasattr(self.boss, "fetch_published_jobs")) else ("passed" if pub_ok else "failed"),
+                detail=(
+                    f"已读取 {pub_cnt} 个已上架在招岗位"
+                    if pub_cnt > 0
+                    else str((report.get("published_jobs_meta") or {}).get("message") or "当前未读取到在招岗位")
+                ),
+                duration_ms=int((time.monotonic() - t_jobs) * 1000),
+            )
 
         # 1b) Auto-collect & ingest yesterday's performance once per day (idempotent)
-        if (
-            perf_request is not None
-            and str(report.get("state") or "") == "workbench_ready"
-            and callable(getattr(self.boss, "collect_daily_performance", None))
-        ):
-            report["performance_sync"] = self._sync_yesterday_performance(
-                request=perf_request,
-                force=bool(params.get("force_performance", False)),
-                allow_navigation=bool(params.get("allow_job_navigation", True)),
-                require_idle=True,
-                backfill_monthly=True,
-            )
-            if report["performance_sync"].get("code") == "hosting_run_active":
-                return self._self_check_hosting_busy()
+        if sync_perf_flag:
+            t_perf = time.monotonic()
+            if (
+                perf_request is not None
+                and str(report.get("state") or "") == "workbench_ready"
+                and callable(getattr(self.boss, "collect_daily_performance", None))
+            ):
+                self._update_self_check_step("yesterday_performance", status="running", detail="正在同步昨日招聘业绩数据...")
+                report["performance_sync"] = self._sync_yesterday_performance(
+                    request=perf_request,
+                    force=bool(params.get("force_performance", False)),
+                    allow_navigation=allow_nav,
+                    require_idle=True,
+                    backfill_monthly=True,
+                )
+                if report["performance_sync"].get("code") == "hosting_run_active":
+                    return self._self_check_hosting_busy()
+                ps = report["performance_sync"]
+                p_ok = bool(ps.get("synced") or ps.get("ok") or ps.get("monthly_yesterday_metrics"))
+                self._update_self_check_step(
+                    "yesterday_performance",
+                    status="passed" if p_ok else "failed",
+                    detail="昨日业绩已同步" if p_ok else str(ps.get("message") or "昨日业绩待同步"),
+                    duration_ms=int((time.monotonic() - t_perf) * 1000),
+                )
+            else:
+                self._update_self_check_step(
+                    "yesterday_performance",
+                    status="passed",
+                    detail="当前无需采集昨日业绩",
+                    duration_ms=int((time.monotonic() - t_perf) * 1000),
+                )
 
         # 2) Monitor topology & virtual display readiness check ONLY (never auto-moves BOSS to secondary)
+        t_disp = time.monotonic()
+        self._update_self_check_step("secondary_display", status="running", detail="正在检测副屏与虚拟副屏驱动...")
         monitors = report.get("monitors")
         if not isinstance(monitors, list):
             try:
@@ -2351,18 +2592,32 @@ class SidecarServer:
         report["on_secondary_display"] = self._display_side == "secondary"
         report["ok"] = bool(report.get("healthy"))
         report["checked_at"] = time.strftime("%H:%M:%S")
+        self._update_self_check_step(
+            "secondary_display",
+            status="passed" if (secondary_available or report["vdd_driver_installed"]) else "passed",
+            detail=(
+                f"已检测到 {len(monitors)} 块显示器，副屏已就绪"
+                if secondary_available
+                else ("虚拟副屏驱动已安装，需要切副屏时自动启用" if report["vdd_driver_installed"] else "虚拟副屏未安装（可选，不影响主屏托管）")
+            ),
+            duration_ms=int((time.monotonic() - t_disp) * 1000),
+        )
+
+        t_cfg = time.monotonic()
+        self._update_self_check_step("config", status="running", detail="正在校验云端 AI 与 RAG 知识库凭据...")
+        cfg_view_now = self._format_config_response(self.provider.get_settings(), platform_client=self.platform_client)
+        ai_ok_now = bool(cfg_view_now["configured"] or self.platform_client.can_use_cloud_ai() or self.platform_client.can_use_cloud_rag())
+        self._update_self_check_step(
+            "config",
+            status="passed" if ai_ok_now else "failed",
+            detail="云端 RAG 知识库与 AI 引擎已就绪" if ai_ok_now else "尚未配置云端登录或 API Key",
+            duration_ms=int((time.monotonic() - t_cfg) * 1000),
+        )
 
         # 3) Automatic desktop update check (respecting check_beta_updates setting & anti-v0.1.0 rollback)
-        if "check_updates" in params:
-            should_check_updates = bool(params["check_updates"])
-        elif self._custom_updater_injected:
-            should_check_updates = True
-        elif "unittest" in sys.modules or os.environ.get("BOSS_HOSTING_SKIP_NETWORK_UPDATE_CHECK") == "1":
-            should_check_updates = False
-        else:
-            should_check_updates = True
-
         if should_check_updates:
+            t_upd = time.monotonic()
+            self._update_self_check_step("desktop_update", status="running", detail="正在检查客户端版本更新...")
             raw_settings = (self.provider.get_settings().get("settings") or {})
             check_beta = bool(params.get("check_beta_updates", raw_settings.get("check_beta_updates", False)))
             auto_download = bool(params.get("auto_download_update", True))
@@ -2371,6 +2626,12 @@ class SidecarServer:
                 auto_download=auto_download,
             )
             report["update_check"] = update_info
+            self._update_self_check_step(
+                "desktop_update",
+                status="passed",
+                detail=str(update_info.get("message") or f"当前版本 v{APP_VERSION}"),
+                duration_ms=int((time.monotonic() - t_upd) * 1000),
+            )
 
         # 4) Opportunistically flush queued offline platform retry tasks & error reports during self-check
         platform_retry_flushed = self._flush_platform_retry_queue_safe(
@@ -2387,7 +2648,27 @@ class SidecarServer:
             except Exception:
                 pass
 
-        report["items"] = self._build_self_check_items(report)
+        open_jobs_cached = self._cached_open_jobs_list()
+        report["cached_open_jobs"] = open_jobs_cached
+        if "published_jobs" not in report:
+            report["published_jobs"] = open_jobs_cached
+        legacy_items = self._build_self_check_items(report)
+        nav_keys = {"boss_published_jobs", "yesterday_performance"}
+        for legacy_it in legacy_items:
+            k_str = str(legacy_it.get("key") or "")
+            legacy_it.setdefault("id", k_str)
+            legacy_it.setdefault("title", str(legacy_it.get("label") or k_str))
+            legacy_it.setdefault("will_navigate", bool(allow_nav and k_str in nav_keys))
+            legacy_it.setdefault("light_status", "failed" if legacy_it.get("status") == "fail" else "passed")
+        report["items"] = legacy_items
+        with self._lock:
+            self._self_check_state["running"] = False
+            self._self_check_state["ok"] = bool(report.get("healthy"))
+            self._self_check_state["checked_at"] = report["checked_at"]
+            self._self_check_state["cached_open_jobs"] = open_jobs_cached
+            progress_items = [dict(it) for it in self._self_check_state.get("items", [])]
+        report["check_items"] = progress_items
+        self.emit_event("event.self_check_progress", self._rpc_system_self_check_status({}))
         self.emit_event("event.boss_window", {"state": report["state"], "window": report.get("window")})
         if report["blocking_issues"] and active_alert is None:
             self.emit_health_alert(
@@ -2989,18 +3270,19 @@ class SidecarServer:
             cached_step = self._active_step if self._active_run_id == run_id else None
             loop = self._active_loop if self._loop_run_id == run_id else None
         effective_override = stats_override or cached_stats
-        replied = 0
-        with contextlib.suppress(Exception):
-            replied = sum(
-                item.get("record_owner") == record_owner and item.get("run_id") == run_id
-                for item in self._open_reply_preferences().data.get("sent_replies", [])
-                if isinstance(item, dict)
-            )
+        run_started_dt = self._record_timestamp(str(row["started_at"] or ""))
+        run_started_ts = run_started_dt.timestamp() if run_started_dt is not None else float(getattr(self, "_started_at", 0.0))
+        replied = self._count_sent_replies(
+            record_owner=record_owner,
+            run_id=run_id,
+            since_ts=run_started_ts,
+        )
         if isinstance(effective_override, dict):
             sent = max(sent, int(effective_override.get("sent") or effective_override.get("greeted") or 0))
             viewed = max(viewed, int(effective_override.get("viewed") or effective_override.get("judged") or 0))
             skipped = max(skipped, int(effective_override.get("skipped") or 0))
             review = max(review, int(effective_override.get("review") or effective_override.get("takeover") or 0))
+            replied = max(replied, int(effective_override.get("replied") or 0))
 
         target_val = int(row["target"])
         profile_path = row["profile_path"]
@@ -3010,10 +3292,18 @@ class SidecarServer:
         active_job_id = metadata.get("active_job_id") or (str(profile_path) if profile_path else None)
         active_job_title = metadata.get("active_job_title") or (Path(str(profile_path)).stem if profile_path else None)
         current_step = step_override or (cached_step if control in ("running", "paused") else None) or self._phase_label(control, pause_reason)
+        metrics_by_scope = self._compute_metrics_by_scope(
+            db,
+            record_owner=record_owner,
+            current_run_id=run_id,
+            current_run_counts={"viewed": viewed, "greeted": sent, "skipped": skipped, "review": review, "replied": replied},
+        )
+        job_configs_view = self._build_job_configs_snapshot()
         payload: dict[str, Any] = {
             "run_id": run_id,
             "state": control,
             "phase": ui_phase,
+            "hosting_mode": "combined" if self._is_combined_reply_active() else "greeting",
             "active_job_id": active_job_id,
             "active_job_title": active_job_title,
             "pause_reason": pause_reason,
@@ -3021,6 +3311,7 @@ class SidecarServer:
             "target": target_val,
             "target_count": target_val,
             "completed_count": sent,
+            "remaining_count": max(0, target_val - sent),
             "current_step": current_step,
             "on_secondary_display": self._display_side == "secondary",
             "display_target": self._display_side,
@@ -3032,7 +3323,7 @@ class SidecarServer:
             "active_seconds": loop.active_seconds() if isinstance(loop, electron_greeting_loop.ElectronGreetingLoop) else 0,
             "stop_reason": row["stop_reason"] if "stop_reason" in row.keys() else None,
             "stats": {
-                "judged": viewed,
+                "judged": max(viewed, sent + skipped + review),
                 "viewed": viewed,
                 "greeted": sent,
                 "replied": replied,
@@ -3040,9 +3331,15 @@ class SidecarServer:
                 "sent": sent,
                 "skipped": skipped,
                 "review": review,
+                "pending_takeover": metrics_by_scope["session"]["pending_takeover"],
             },
+            "metrics_by_scope": metrics_by_scope,
+            "job_configs": job_configs_view["items"],
+            "total_greet_target": job_configs_view["total_greet_target"],
             "records_account": record_owner,
-            "recent_outcomes": self._query_greeting_records(db, run_id=run_id, limit=3, record_owner=record_owner),
+            "recent_outcomes": self._query_greeting_records(
+                db, run_id=run_id, limit=3, record_owner=record_owner, business_names=True,
+            ),
             "display": self._display_side,
         }
         if stage:
@@ -3448,32 +3745,262 @@ class SidecarServer:
     ) -> dict[str, Any]:
         if record_owner is None:
             _, _, record_owner = self._business_record_access()
-        return {
-            "run_id": None,
-            "state": "idle",
-            "phase": "idle",
-            **self._run_job_metadata(record_owner if include_records else ""),
-            "target_count": 25,
-            "completed_count": 0,
-            "current_step": "待机中",
-            "on_secondary_display": self._display_side == "secondary",
-            "display_target": self._display_side,
-            "pause_reason": None,
-            "active_alert": self.anomaly_monitor.active_alert_dict(),
-            "stats": {
+        metrics_by_scope = self._safe_compute_metrics_by_scope(record_owner=record_owner if include_records else "")
+        job_configs_view = self._build_job_configs_snapshot()
+        reply_only_active = bool(getattr(self, "_reply_only_hosting_active", False))
+        reply_ctrl = getattr(self, "auto_reply_controller", None)
+        reply_st = reply_ctrl.status(combined_active=False) if (reply_only_active and reply_ctrl is not None) else {}
+        standalone_state = str(reply_st.get("standalone_state") or "idle") if reply_only_active else "idle"
+        if reply_only_active and standalone_state in ("running", "paused"):
+            eff_state = standalone_state
+            eff_phase = standalone_state
+            eff_step = "仅自动回复已暂停" if standalone_state == "paused" else "仅自动回复挂机中"
+            eff_mode = "reply_only"
+            eff_stats = dict(metrics_by_scope["session"])
+            eff_stats.update(
+                sent=eff_stats["greeted"],
+                takeover=eff_stats["review"],
+            )
+            eff_target = 0
+        else:
+            if reply_only_active and standalone_state == "idle":
+                self._reply_only_hosting_active = False
+            eff_state = "idle"
+            eff_phase = "idle"
+            eff_step = "待机中"
+            eff_mode = "idle"
+            eff_stats = {
                 "judged": 0,
                 "viewed": 0,
                 "greeted": 0,
-                "replied": 0,
+                "replied": metrics_by_scope["session"]["replied"],
                 "takeover": 0,
                 "sent": 0,
                 "skipped": 0,
                 "review": 0,
-            },
+                "pending_takeover": metrics_by_scope["session"]["pending_takeover"],
+            }
+            eff_target = job_configs_view["total_greet_target"] or 25
+        return {
+            "run_id": None,
+            "state": eff_state,
+            "phase": eff_phase,
+            "hosting_mode": eff_mode,
+            **self._run_job_metadata(record_owner if include_records else ""),
+            "target_count": eff_target,
+            "completed_count": 0,
+            "remaining_count": job_configs_view["total_greet_target"],
+            "current_step": eff_step,
+            "on_secondary_display": self._display_side == "secondary",
+            "display_target": self._display_side,
+            "pause_reason": None,
+            "active_alert": self.anomaly_monitor.active_alert_dict() if getattr(self, "anomaly_monitor", None) else None,
+            "stats": eff_stats,
+            "metrics_by_scope": metrics_by_scope,
+            "job_configs": job_configs_view["items"],
+            "total_greet_target": job_configs_view["total_greet_target"],
             "records_account": record_owner,
             "recent_outcomes": self._safe_recent_greeting_records(limit=3, record_owner=record_owner) if include_records else [],
             "display": self._display_side,
         }
+
+    def _reply_item_matches_owner(self, item: dict[str, Any], record_owner: str) -> bool:
+        if record_owner:
+            return self._reply_record_matches_account(item, record_owner)
+        return not str(item.get("record_owner") or item.get("account_key") or "").strip()
+
+    def _iter_deduped_sent_replies(self, record_owner: str) -> list[tuple[float, str, dict[str, Any]]]:
+        rows: list[tuple[float, str, dict[str, Any]]] = []
+        try:
+            prefs = self._open_reply_preferences()
+            seen: set[str] = set()
+            for storage_key in ("sent_replies", "reply_records"):
+                history = prefs.data.get(storage_key)
+                if not isinstance(history, list):
+                    continue
+                for idx, row in reversed(list(enumerate(history))):
+                    if not isinstance(row, dict) or not self._reply_item_matches_owner(row, record_owner):
+                        continue
+                    record_id = str(row.get("id") or f"{storage_key}-{idx}")
+                    if record_id in seen:
+                        continue
+                    seen.add(record_id)
+                    raw_ts = str(row.get("sent_at") or row.get("timestamp") or "")
+                    dt = self._record_timestamp(raw_ts)
+                    ts_val = dt.timestamp() if dt is not None else 0.0
+                    day_str = dt.date().isoformat() if dt is not None else ""
+                    rows.append((ts_val, day_str, row))
+        except Exception:
+            return []
+        return rows
+
+    def _count_sent_replies(
+        self,
+        *,
+        record_owner: str,
+        run_id: str | None = None,
+        since_ts: float | None = None,
+        day: str | None = None,
+        session_run_ids: set[str] | None = None,
+    ) -> int:
+        count = 0
+        for ts_val, day_str, row in self._iter_deduped_sent_replies(record_owner):
+            if day is not None:
+                if day_str == day:
+                    count += 1
+                continue
+            row_run = str(row.get("run_id") or "").strip()
+            if run_id and row_run == run_id:
+                count += 1
+            elif session_run_ids and row_run in session_run_ids:
+                count += 1
+            elif since_ts is not None and ts_val >= (since_ts - 1.0):
+                count += 1
+            elif run_id is None and since_ts is None and session_run_ids is None:
+                count += 1
+        return count
+
+    def _count_pending_takeovers(self, record_owner: str) -> tuple[int, int, int]:
+        """Return ``(session_count, today_count, total_count)`` of unresolved reply takeovers."""
+        if not record_owner and not getattr(self, "reply_db_path", None):
+            return 0, 0, 0
+        try:
+            prefs = self._open_reply_preferences()
+            raw = self._read_reply_takeovers(record_owner, preferences=prefs.data) if record_owner else {"handoffs": []}
+            handoffs = [r for r in (raw.get("handoffs") or []) if isinstance(r, dict)]
+        except Exception:
+            return 0, 0, 0
+        session_start = float(getattr(self, "_started_at", 0.0) or 0.0)
+        today_str = self._records_today()
+        cn_tz = timezone(timedelta(hours=8))
+        sess_c = today_c = 0
+        for h in handoffs:
+            ts_raw = h.get("updated") or h.get("created")
+            try:
+                ts_f = float(ts_raw)
+            except (TypeError, ValueError):
+                ts_f = 0.0
+            if ts_f >= (session_start - 1.0):
+                sess_c += 1
+            if ts_f > 0:
+                if datetime.fromtimestamp(ts_f, tz=cn_tz).date().isoformat() == today_str:
+                    today_c += 1
+        return sess_c, today_c, len(handoffs)
+
+    @staticmethod
+    def _empty_scope_metrics() -> dict[str, int]:
+        return {
+            "viewed": 0,
+            "judged": 0,
+            "greeted": 0,
+            "skipped": 0,
+            "review": 0,
+            "replied": 0,
+            "pending_takeover": 0,
+        }
+
+    def _safe_compute_metrics_by_scope(self, *, record_owner: str) -> dict[str, dict[str, int]]:
+        try:
+            with contextlib.closing(self._open_ledger()) as db:
+                return self._compute_metrics_by_scope(db, record_owner=record_owner)
+        except Exception:
+            return {
+                "session": self._empty_scope_metrics(),
+                "today": self._empty_scope_metrics(),
+                "total": self._empty_scope_metrics(),
+            }
+
+    def _compute_metrics_by_scope(
+        self,
+        db: sqlite3.Connection,
+        *,
+        record_owner: str,
+        current_run_id: str | None = None,
+        current_run_counts: dict[str, int] | None = None,
+    ) -> dict[str, dict[str, int]]:
+        today_str = self._records_today()
+        session_runs = set(getattr(self, "_session_run_ids", set()) or set())
+        if current_run_id:
+            session_runs.add(str(current_run_id))
+        session_start = float(getattr(self, "_started_at", 0.0) or 0.0)
+        tk_sess, tk_today, tk_total = self._count_pending_takeovers(record_owner)
+
+        scopes: dict[str, dict[str, int]] = {
+            "session": {**self._empty_scope_metrics(), "pending_takeover": tk_sess},
+            "today": {**self._empty_scope_metrics(), "pending_takeover": tk_today},
+            "total": {**self._empty_scope_metrics(), "pending_takeover": tk_total},
+        }
+        scopes["session"]["replied"] = self._count_sent_replies(
+            record_owner=record_owner,
+            run_id=current_run_id,
+            since_ts=session_start,
+            session_run_ids=session_runs or None,
+        )
+        scopes["today"]["replied"] = self._count_sent_replies(record_owner=record_owner, day=today_str)
+        scopes["total"]["replied"] = self._count_sent_replies(record_owner=record_owner)
+
+        tables = {
+            r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        has_owners = "greeting_record_owners" in tables
+        if "assessments" in tables and (not has_owners or record_owner or current_run_id):
+            db.create_function("record_business_date", 1, self._timestamp_to_cn_date)
+            source = self._greeting_record_source(db)
+            if record_owner and has_owners:
+                owner_clause = "WHERE record_owner = ? AND record_owner <> ''"
+                owner_args: tuple[Any, ...] = (record_owner,)
+            elif current_run_id:
+                owner_clause = "WHERE run_id = ?"
+                owner_args = (current_run_id,)
+            else:
+                owner_clause = "WHERE 0"
+                owner_args = ()
+            for r_run, r_dec, r_at in db.execute(
+                f"SELECT run_id, decision, assessed_at FROM ({source}) {owner_clause}",
+                owner_args,
+            ):
+                dec = str(r_dec or "review")
+                bucket = "greeted" if dec == "sent" else ("skipped" if dec == "skipped" else ("review" if dec == "review" else ""))
+                day_val = self._timestamp_to_cn_date(str(r_at or ""))
+                dt_obj = self._record_timestamp(str(r_at or ""))
+                in_session = (str(r_run or "") in session_runs) or (
+                    dt_obj is not None and dt_obj.timestamp() >= (session_start - 1.0)
+                )
+                for sc_name, matched in (("total", True), ("today", day_val == today_str), ("session", in_session)):
+                    if not matched:
+                        continue
+                    scopes[sc_name]["judged"] += 1
+                    scopes[sc_name]["viewed"] += 1
+                    if bucket:
+                        scopes[sc_name][bucket] += 1
+        elif "candidates" in tables and current_run_id:
+            for r_status, r_cnt in db.execute(
+                "SELECT status, COUNT(*) FROM candidates WHERE run_id=? GROUP BY status", (current_run_id,),
+            ):
+                st_s = str(r_status or "")
+                cnt_i = int(r_cnt or 0)
+                bucket = "greeted" if st_s == "sent" else ("skipped" if st_s == "skipped" else ("review" if st_s == "review" else ""))
+                for sc_name in ("session", "today", "total"):
+                    scopes[sc_name]["judged"] += cnt_i
+                    scopes[sc_name]["viewed"] += cnt_i
+                    if bucket:
+                        scopes[sc_name][bucket] += cnt_i
+
+        if isinstance(current_run_counts, dict):
+            c_view = int(current_run_counts.get("viewed") or 0)
+            c_sent = int(current_run_counts.get("greeted") or 0)
+            c_skip = int(current_run_counts.get("skipped") or 0)
+            c_rev = int(current_run_counts.get("review") or 0)
+            c_judged = max(c_view, c_sent + c_skip + c_rev)
+            c_rep = int(current_run_counts.get("replied") or 0)
+            for sc_name in ("session", "today", "total"):
+                scopes[sc_name]["viewed"] = max(scopes[sc_name]["viewed"], c_view)
+                scopes[sc_name]["judged"] = max(scopes[sc_name]["judged"], c_judged)
+                scopes[sc_name]["greeted"] = max(scopes[sc_name]["greeted"], c_sent)
+                scopes[sc_name]["skipped"] = max(scopes[sc_name]["skipped"], c_skip)
+                scopes[sc_name]["review"] = max(scopes[sc_name]["review"], c_rev)
+                scopes[sc_name]["replied"] = max(scopes[sc_name]["replied"], c_rep)
+        return scopes
 
     def _quota_account(self) -> str:
         client = self.platform_client
@@ -3555,6 +4082,8 @@ class SidecarServer:
                     continue
                 if self._boss_job_recruiting_status(title) is False:
                     continue
+                if item.get("auto_greet") is False:
+                    continue
                 try:
                     key = self._quota_job(account, f"cloud:{item.get('job_id')}", title)
                 except protocol.ProtocolError:
@@ -3600,10 +4129,27 @@ class SidecarServer:
         allowed = {item["id"]: item for item in recent if item["id"] not in ambiguous_ids}
         names = {}
         with candidate_name_reader(store, owner, account_key) as reader:
-            if reader:
-                names = {key: name for key in ids[:3] if isinstance(key, str) and key in allowed
-                         if (name := reader.resolve(key, source_name=allowed[key]["candidate_name"],
-                                                    alias=allowed[key]["candidate_alias"])[0])}
+            for key in ids[:3]:
+                if not (isinstance(key, str) and key in allowed):
+                    continue
+                rec_item = allowed[key]
+                resolved_name = ""
+                has_store_obs = False
+                if reader:
+                    resolved_name = reader.resolve(
+                        key,
+                        source_name=rec_item["candidate_name"],
+                        alias=rec_item["candidate_alias"],
+                    )[0]
+                    with contextlib.suppress(Exception):
+                        has_store_obs = reader._observation(key) is not None
+                if not resolved_name and not has_store_obs:
+                    # Preserve exact BOSS display names (full names, 王先生, 张*) when no conflicting store observation exists.
+                    raw_cand = str(rec_item.get("candidate_name") or "").strip()
+                    if raw_cand and not raw_cand.startswith(("候选人#", "历史记录#", "姓名未", "未知")):
+                        resolved_name = raw_cand
+                if resolved_name:
+                    names[key] = resolved_name
         if run_id != getattr(self, "_active_run_id", None) or not self._record_account_is_current(owner, account_key):
             return {}
         return names
@@ -3727,12 +4273,20 @@ class SidecarServer:
     def _default_auto_reply_enabled(self, params: dict[str, Any]) -> bool:
         if "auto_reply_enabled" in params and params["auto_reply_enabled"] is not None:
             return bool(params["auto_reply_enabled"])
-        active_map = self.platform_client.active_mapping or {}
-        if active_map:
-            return bool(active_map.get("reply_enabled", True))
         for m_item in self.platform_client.daily_mappings_list():
-            if isinstance(m_item, dict) and m_item.get("reply_enabled", True):
+            if not isinstance(m_item, dict) or m_item.get("job_id") is None:
+                continue
+            m_title = str(m_item.get("boss_published_title") or m_item.get("job_title") or "").strip()
+            if self._boss_job_recruiting_status(m_title) is False:
+                continue
+            enabled = bool(m_item["auto_reply"]) if "auto_reply" in m_item and m_item.get("auto_reply") is not None else bool(m_item.get("reply_enabled", True))
+            if enabled:
                 return True
+        active_map = self.platform_client.active_mapping or {}
+        if active_map and active_map.get("job_id") is not None:
+            a_title = str(active_map.get("boss_published_title") or active_map.get("job_title") or "").strip()
+            if self._boss_job_recruiting_status(a_title) is not False:
+                return bool(active_map.get("auto_reply", active_map.get("reply_enabled", True)))
         return False
 
     def _rpc_run_force_start_from_current_resume(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -3760,9 +4314,16 @@ class SidecarServer:
         start_mode = str(params.get("start_mode") or "normal").strip() or "normal"
         if start_mode not in ("normal", "force_current_resume"):
             start_mode = "normal"
-        # Per-job daily quotas are opt-in via `daily_quota` (sent by the desktop UI). Legacy callers that
-        # pass an explicit single-run `target_count` keep their one-off target semantics untouched.
-        quota_managed = bool(params.get("daily_quota"))
+        inline_job_configs = params.get("job_configs")
+        multi_job_mode = isinstance(inline_job_configs, list) or bool(params.get("multi_job"))
+        if isinstance(inline_job_configs, list):
+            self._save_job_configs_internal(
+                inline_job_configs,
+                boss_account_label=str(params.get("boss_account_label") or "").strip(),
+                mapping_date=str(params.get("mapping_date") or "").strip() or None,
+            )
+        # Per-job daily quotas are opt-in via `daily_quota` or `job_configs` / `multi_job`.
+        quota_managed = bool(params.get("daily_quota")) or multi_job_mode
         clear_anomalies = bool(params.get("clear_anomalies", start_mode == "force_current_resume"))
         replace_paused = bool(params.get("replace_paused", start_mode == "force_current_resume"))
 
@@ -3796,6 +4357,39 @@ class SidecarServer:
                 )
 
         # Step 2: Resolve job target & verify BOSS Recommend current job alignment BEFORE killing any paused run
+        if multi_job_mode and not (params.get("job_id") or params.get("profile")):
+            cfg_snap = self._build_job_configs_snapshot()
+            greet_candidates = [
+                it for it in cfg_snap["items"]
+                if it.get("auto_greet") and it.get("cloud_job_id") is not None and int(it.get("greet_target") or 0) > 0
+            ]
+            reply_candidates = [
+                it for it in cfg_snap["items"]
+                if it.get("auto_reply") and it.get("cloud_job_id") is not None
+            ]
+            if not greet_candidates:
+                if reply_candidates:
+                    self.auto_reply_controller.start_standalone()
+                    with self._lock:
+                        self._reply_only_hosting_active = True
+                    status_payload = self._idle_run_status()
+                    status_payload["detail"] = "reply_only_hosting_started"
+                    self.emit_event("event.run_state", status_payload)
+                    self.log("info", "run", f"reply_only_hosting_started reply_jobs={len(reply_candidates)}")
+                    return status_payload
+                raise protocol.ProtocolError(
+                    protocol.FAILED_PRECONDITION,
+                    "no_hosting_action_selected",
+                    {"message": "请至少为一个已上架岗位勾选「自动回复」，或勾选「自动招呼」并设置大于 0 的招呼目标数量"},
+                )
+            first_greet = greet_candidates[0]
+            params = {
+                **params,
+                "job_id": f"cloud:{first_greet['cloud_job_id']}",
+                "boss_published_title": str(first_greet["boss_published_title"]),
+                "auto_reply_enabled": bool(reply_candidates),
+            }
+
         ref = params.get("job_id") or params.get("profile")
         if not ref and start_mode == "force_current_resume":
             ref = self._active_job_id
@@ -4097,6 +4691,8 @@ class SidecarServer:
                 if record_owner:
                     db.execute("INSERT INTO greeting_record_owners VALUES (?, '', ?)", (run_id, record_owner))
                 with self._lock:
+                    self._reply_only_hosting_active = False
+                    self._session_run_ids.add(run_id)
                     self._active_run_id = run_id
                     self._active_job_id = str(job.get("project_id") or ref)
                     self._active_job_title = str(job.get("position") or job.get("display_name") or ref)
@@ -4187,6 +4783,19 @@ class SidecarServer:
 
     def _control_run(self, params: dict[str, Any], action: str) -> dict[str, Any]:
         run_id = params.get("run_id") or self._active_run_id
+        if not run_id and getattr(self, "_reply_only_hosting_active", False):
+            if action == "pause":
+                self.auto_reply_controller.pause_standalone()
+            elif action == "resume":
+                self.auto_reply_controller.resume_standalone()
+            elif action == "stop":
+                with self._lock:
+                    self._reply_only_hosting_active = False
+                self.auto_reply_controller.stop_standalone()
+            summary = self._idle_run_status()
+            self.emit_event("event.run_state", summary)
+            self.log("info", "run", f"reply_only_hosting_{action}")
+            return summary
         if not run_id:
             raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "no_active_run")
         run_id_str = str(run_id)
@@ -4240,10 +4849,10 @@ class SidecarServer:
 
     def _rpc_run_resume(self, params: dict[str, Any]) -> dict[str, Any]:
         run_id = params.get("run_id") or self._active_run_id
-        if not run_id:
+        if not run_id and not getattr(self, "_reply_only_hosting_active", False):
             raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "no_active_run")
         gate = self.anomaly_monitor.check_before_resume(
-            run_id=str(run_id),
+            run_id=str(run_id) if run_id else None,
             check_screenshot=bool(params.get("check_screenshot", False)),
             check_selectors=bool(params.get("check_selectors", False)),
         )
@@ -4508,32 +5117,37 @@ class SidecarServer:
                     [x.strip() for x in str(r["pros"] or "").split("、") if x.strip()]
                 )
                 neg_hits = ev.get("negative_hits") if isinstance(ev.get("negative_hits"), list) else []
-                stored_name = str(r["candidate_name"] or "").strip()
+                stored_name = str(r["candidate_name"] or ev.get("candidate_name") or "").strip()
                 record_id = f"{r['run_id']}:{r['candidate_hash'][:12]}"
                 if ambiguous_ids is not None:
                     candidate = ev.get("candidate_id")
                     if r["id_collision"] or (candidate and hashlib.sha256(
                             f"{r['run_id']}\x00{candidate}".encode()).hexdigest() != r["candidate_hash"]):
                         ambiguous_ids.add(record_id)
-                if not stored_name or stored_name.startswith(("候选人#", "历史记录#", "姓名未")):
-                    name_state = "missing"
-                elif not full_name(stored_name):
-                    name_state = "source_masked"
-                else:
-                    name_state = "source_full"
+                is_placeholder_name = (
+                    not stored_name
+                    or stored_name == "候选人"
+                    or stored_name.startswith(("候选人#", "历史记录#", "姓名未", "未知候选人"))
+                )
+                if is_placeholder_name:
+                    raw_ev_alias = str(ev.get("candidate_alias") or "").strip()
+                    if raw_ev_alias and raw_ev_alias != "候选人" and not raw_ev_alias.startswith(("候选人#", "历史记录#", "姓名未", "未知候选人")):
+                        stored_name = raw_ev_alias
+                        is_placeholder_name = False
+                name_state = "missing" if is_placeholder_name else "source_full"
                 fallback_alias = f"候选人#{str(r['candidate_hash'])[:6]}"
-                alias = str(ev.get("candidate_alias") or "").strip()
-                if not alias or full_name(alias):
-                    alias = stored_name if name_state == "source_masked" else fallback_alias
+                exact_display = "" if is_placeholder_name else llm_client.redact_pii(stored_name)
+                alias = exact_display or fallback_alias
                 records.append(
                     {
                         "id": record_id,
                         "run_id": str(r["run_id"] or ""),
                         "timestamp": str(r["assessed_at"] or r["updated_at"] or ""),
-                        "candidate_name": stored_name if business_names else "",
-                        "candidate_name_state": name_state if business_names else "missing",
+                        "candidate_name": exact_display if business_names else "",
+                        "candidate_display_name": exact_display,
+                        "candidate_name_state": name_state if business_names else ("source_full" if exact_display else "missing"),
                         "chat_link_state": "unlinked",
-                        "candidate_alias": llm_client.redact_pii(alias),
+                        "candidate_alias": alias,
                         "job_title": str(ev.get("job_title") or r["run_position"] or ""),
                         "decision": dec,
                         "score": (
@@ -4579,7 +5193,7 @@ class SidecarServer:
     def _safe_recent_greeting_records(self, *, limit: int = 3, record_owner: str = "") -> list[dict[str, Any]]:
         try:
             with contextlib.closing(self._open_ledger()) as db:
-                return self._query_greeting_records(db, limit=limit, record_owner=record_owner)
+                return self._query_greeting_records(db, limit=limit, record_owner=record_owner, business_names=True)
         except Exception:
             return []
 
@@ -4668,7 +5282,7 @@ class SidecarServer:
                     name, conversation_key = reader.resolve(item["id"], source_name=item["candidate_name"],
                                                             alias=item["candidate_alias"])
                     if name:
-                        item.update(candidate_name=name, candidate_name_state="source_full")
+                        item.update(candidate_name=name, candidate_display_name=name, candidate_alias=name, candidate_name_state="source_full")
                     if conversation_key:
                         item.update(conversation_key=conversation_key, chat_link_state="linked")
         if not self._record_account_is_current(owner, account_key, strict=True):
@@ -4751,7 +5365,7 @@ class SidecarServer:
             for _, record_id, row in rows[offset:offset + limit]:
                 name = full_name(row.get("candidate_name")) if row.get("source_name_masked") is not True else ""
                 source_name = str(row.get("candidate_name") or "").strip()
-                if not name and any(char in source_name for char in "*＊•…"):
+                if not name and source_name and source_name != "候选人" and not source_name.startswith(("候选人#", "未知")):
                     name = source_name
                 sent_records.append(
                     {
@@ -4759,12 +5373,9 @@ class SidecarServer:
                         "run_id": str(row.get("run_id") or "") or None,
                         "timestamp": str(row.get("timestamp") or row.get("sent_at") or ""),
                         "sent_at": str(row.get("sent_at") or "") or None,
-                        "candidate_alias": llm_client.redact_pii(str(row.get("candidate_alias") or row.get("candidate") or "候选人")),
+                        "candidate_alias": llm_client.redact_pii(str(name or row.get("candidate_alias") or row.get("candidate") or "候选人")),
                         "candidate_name": name or None,
-                        "source_name_masked": (
-                            False if full_name(name) else row.get("source_name_masked")
-                            if isinstance(row.get("source_name_masked"), bool) else None
-                        ),
+                        "source_name_masked": False if name else None,
                         "account_key": str(row.get("account_key") or "") or None,
                         "conversation_key": str(row.get("conversation_key") or "") or None,
                         "candidate_uid": str(row.get("candidate_uid") or "") or None,
@@ -4935,6 +5546,26 @@ class SidecarServer:
                 )
         return rows
 
+    @staticmethod
+    def _format_takeover_timestamp(raw_val: Any) -> tuple[str, str | None, float | None]:
+        """Format takeover timestamp as ``(display_cn, iso_cn, epoch_ts)``."""
+        if raw_val is None or raw_val == "":
+            return "", None, None
+        cn_tz = timezone(timedelta(hours=8))
+        s = str(raw_val).strip()
+        try:
+            ts_f = float(s)
+            if ts_f > 946684800:  # >= 2000-01-01
+                dt = datetime.fromtimestamp(ts_f, tz=cn_tz).replace(microsecond=0)
+                return dt.strftime("%Y-%m-%d %H:%M:%S"), dt.isoformat(), ts_f
+        except (TypeError, ValueError, OSError):
+            pass
+        dt_parsed = SidecarServer._record_timestamp(s)
+        if dt_parsed is not None:
+            dt_clean = dt_parsed.replace(microsecond=0)
+            return dt_clean.strftime("%Y-%m-%d %H:%M:%S"), dt_clean.isoformat(), dt_clean.timestamp()
+        return s, None, None
+
     def _flatten_takeovers(self, raw: dict[str, Any], *, handoff_name=None) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         seen_conv: set[str] = set()
@@ -4943,16 +5574,22 @@ class SidecarServer:
                 continue
             conv = str(row.get("conversation") or "")
             seen_conv.add(conv)
+            stored_cand = str(row.get("candidate_name") or "").strip()
+            resolved_cand = stored_cand or (handoff_name(conv) if handoff_name else None) or (
+                "" if conv.startswith(("chat:", "handoff-")) else conv
+            )
+            clean_cand = llm_client.redact_pii(str(resolved_cand or "")).strip()
+            display_time, iso_time, epoch_ts = self._format_takeover_timestamp(row.get("updated") or row.get("created"))
             items.append(
                 {
                     "id": f"handoff-{idx}-{conv or idx}",
-                    "candidate_alias": (
-                        "候选人" if conv.startswith(("chat:", "handoff-")) else llm_client.redact_pii(conv or "候选人")
-                    ),
-                    "candidate_name": handoff_name(conv) if handoff_name else None,
+                    "candidate_alias": clean_cand or "候选人",
+                    "candidate_name": clean_cand or None,
                     "job_title": str(row.get("source") or "待确认岗位"),
                     "reason": llm_client.redact_pii(str(row.get("reason") or row.get("question") or "需人工介入")),
-                    "created_at": str(row.get("updated") or row.get("created") or ""),
+                    "created_at": display_time,
+                    "created_at_iso": iso_time,
+                    "updated_at_ts": epoch_ts,
                 }
             )
         for idx, row in enumerate(raw.get("manual_conversations") or []):
@@ -4961,18 +5598,24 @@ class SidecarServer:
             cid = str(row.get("id") or "")
             if cid and cid in seen_conv:
                 continue
+            display_time, iso_time, epoch_ts = self._format_takeover_timestamp(row.get("updated") or row.get("created"))
+            clean_cid = llm_client.redact_pii(cid or "候选人")
             items.append(
                 {
                     "id": f"manual-{cid or idx}",
-                    "candidate_alias": llm_client.redact_pii(cid or "候选人"),
+                    "candidate_alias": clean_cid,
+                    "candidate_name": None if clean_cid == "候选人" else clean_cid,
                     "job_title": str(row.get("job") or "未知岗位"),
                     "reason": llm_client.redact_pii(str(row.get("reason") or "已转人工接管")),
-                    "created_at": "",
+                    "created_at": display_time,
+                    "created_at_iso": iso_time,
+                    "updated_at_ts": epoch_ts,
                 }
             )
         return items
 
     def _rpc_reply_mappings_get(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Deprecated legacy reply mapping endpoint (retained empty-safe for backward compatibility)."""
         prefs = self._open_reply_preferences()
         account = str(params.get("account") or "").strip()
         accounts = prefs.data.get("accounts") or {}
@@ -4983,10 +5626,12 @@ class SidecarServer:
                 "records": list(entry.get("records") or []),
                 "company_aliases": dict(entry.get("company_aliases") or {}),
                 "path": str(prefs.path),
+                "deprecated": True,
             }
         return {
             "accounts": accounts,
             "path": str(prefs.path),
+            "deprecated": True,
         }
 
     def _rpc_reply_mappings_save(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -5115,12 +5760,14 @@ class SidecarServer:
             has_owners = db.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'handoff_owners'"
             ).fetchone()
+            handoff_cols = {row[1] for row in db.execute("PRAGMA table_info(handoffs)").fetchall()}
+            cand_col = ", h.candidate_name" if "candidate_name" in handoff_cols else ""
             # Legacy stores without an owners table still require a verified chat.
             owners = "handoff_owners" if has_owners else "(SELECT NULL AS conversation, NULL AS owner WHERE 0)"
             handoff_rows = [
                 dict(r)
                 for r in db.execute(
-                    f"""SELECT h.conversation, h.question, h.reason, h.source, h.created, h.updated
+                    f"""SELECT h.conversation, h.question, h.reason, h.source, h.created, h.updated{cand_col}
                        FROM handoffs h LEFT JOIN {owners} o USING (conversation)
                        WHERE ? <> '' AND (o.owner = ? OR (
                            o.conversation IS NULL AND h.conversation IN (SELECT value FROM json_each(?))
@@ -5440,9 +6087,255 @@ class SidecarServer:
         active_only = bool(params.get("active_only", True))
         return self.platform_client.get_selector_catalog(active_only=active_only)
 
+    def _build_job_configs_snapshot(self) -> dict[str, Any]:
+        """Merge cached open BOSS jobs, daily cloud mappings, and live GreetingQuotas remaining counts."""
+        client = getattr(self, "platform_client", None)
+        open_jobs = self._cached_open_jobs_list()
+        daily_list = list(client.daily_mappings_list() or []) if client is not None and hasattr(client, "daily_mappings_list") else []
+        by_title: dict[str, dict[str, Any]] = {}
+        for m in daily_list:
+            if isinstance(m, dict):
+                t = str(m.get("boss_published_title") or "").strip()
+                if t:
+                    by_title[t] = dict(m)
+        active_map = dict(getattr(client, "active_mapping", None) or {}) if client is not None else {}
+        if active_map.get("boss_published_title") and active_map["boss_published_title"] not in by_title:
+            by_title[str(active_map["boss_published_title"]).strip()] = active_map
+
+        quota_acc = ""
+        if getattr(self, "greeting_quotas", None) is not None and client is not None:
+            with contextlib.suppress(Exception):
+                quota_acc = self._quota_account()
+
+        source_rows: list[dict[str, Any]] = []
+        seen_titles: set[str] = set()
+        for oj in open_jobs:
+            t = oj["boss_published_title"]
+            seen_titles.add(t)
+            source_rows.append({"open_job": oj, "mapping": by_title.get(t, {})})
+        if not open_jobs:
+            for t, m in by_title.items():
+                if t not in seen_titles:
+                    source_rows.append({"open_job": None, "mapping": m})
+
+        items_out: list[dict[str, Any]] = []
+        total_greet_target = 0
+        auto_greet_count = 0
+        auto_reply_count = 0
+        with self._lock:
+            default_label = str((getattr(self, "_published_jobs_meta", {}) or {}).get("account_label") or "当前BOSS账号")
+
+        for entry in source_rows:
+            oj = entry["open_job"] or {}
+            m = entry["mapping"] or {}
+            title = str(oj.get("boss_published_title") or m.get("boss_published_title") or "").strip()
+            if not title:
+                continue
+            boss_job_id = oj.get("boss_job_id") or m.get("boss_job_id")
+            boss_key = str(
+                oj.get("boss_job_key")
+                or m.get("boss_job_key")
+                or (f"boss-id:{boss_job_id}" if boss_job_id else f"title:{title}")
+            )
+            raw_cloud_id = m.get("cloud_job_id") if m.get("cloud_job_id") is not None else m.get("job_id")
+            cloud_job_id = int(raw_cloud_id) if raw_cloud_id is not None else None
+            cloud_job_name = str(m.get("cloud_job_name") or m.get("job_title") or "")
+            company_id = int(m["company_id"]) if m.get("company_id") is not None else None
+            wordbook_id = int(m["wordbook_id"]) if m.get("wordbook_id") is not None else None
+            bound = cloud_job_id is not None
+            auto_reply = bool(m["auto_reply"]) if "auto_reply" in m and m.get("auto_reply") is not None else (
+                bool(m.get("reply_enabled", True)) if bound else False
+            )
+            if not bound:
+                auto_reply = False
+
+            quota_snap = {"target": 0, "completed": 0, "remaining": 0}
+            if bound and quota_acc and getattr(self, "greeting_quotas", None) is not None:
+                with contextlib.suppress(Exception):
+                    q_key = self._quota_job(quota_acc, f"cloud:{cloud_job_id}", title)
+                    quota_snap = self.greeting_quotas.snapshot(quota_acc, q_key)
+
+            if "auto_greet" in m and m.get("auto_greet") is not None:
+                auto_greet = bool(m["auto_greet"]) and bound
+            else:
+                auto_greet = bool(bound and quota_snap["remaining"] > 0)
+
+            greet_remaining = int(quota_snap["remaining"]) if auto_greet else 0
+            if auto_greet and "greet_target" in m and quota_snap["target"] == 0 and int(m.get("greet_target") or 0) > 0:
+                greet_remaining = max(0, int(m.get("greet_target") or 0))
+            if auto_greet:
+                auto_greet_count += 1
+                total_greet_target += greet_remaining
+            if auto_reply:
+                auto_reply_count += 1
+
+            items_out.append(
+                {
+                    "boss_job_key": boss_key,
+                    "boss_job_id": boss_job_id,
+                    "boss_published_title": title,
+                    "boss_account_label": str(m.get("boss_account_label") or default_label),
+                    "boss_city": str(oj.get("city") or m.get("boss_city") or ""),
+                    "boss_salary": str(oj.get("salary") or m.get("boss_salary") or ""),
+                    "boss_job_status": str(oj.get("status_label") or m.get("boss_job_status") or "开放中"),
+                    "company_id": company_id,
+                    "cloud_job_id": cloud_job_id,
+                    "job_id": cloud_job_id,
+                    "cloud_job_name": cloud_job_name,
+                    "job_title": cloud_job_name,
+                    "wordbook_id": wordbook_id,
+                    "auto_reply": auto_reply,
+                    "reply_enabled": auto_reply,
+                    "auto_greet": auto_greet,
+                    "greet_target": greet_remaining,
+                    "greet_initial_target": int(quota_snap["target"]),
+                    "greet_completed": int(quota_snap["completed"]),
+                }
+            )
+        return {
+            "ok": True,
+            "items": items_out,
+            "total_greet_target": total_greet_target,
+            "auto_greet_job_count": auto_greet_count,
+            "auto_reply_job_count": auto_reply_count,
+        }
+
+    def _save_job_configs_internal(
+        self,
+        raw_items: list[Any],
+        *,
+        boss_account_label: str = "",
+        mapping_date: str | None = None,
+    ) -> dict[str, Any]:
+        self._assert_not_guest_for_reply()
+        with self._lock:
+            default_label = (
+                boss_account_label
+                or str((getattr(self, "_published_jobs_meta", {}) or {}).get("account_label") or "")
+                or "当前BOSS账号"
+            )
+            cached_by_title = {
+                t: dict(j)
+                for j in self._published_jobs
+                for t in self._published_job_titles(j)
+            }
+        validated: list[dict[str, Any]] = []
+        cloud_sync_batch: list[dict[str, Any]] = []
+        first_active_title: str | None = None
+
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            title = str(raw.get("boss_published_title") or raw.get("title") or "").strip()
+            if not title:
+                raise ValueError("boss_published_title_required")
+            raw_target = raw.get("greet_target", 0)
+            if isinstance(raw_target, bool) or not isinstance(raw_target, int) or not (0 <= raw_target <= 500):
+                raise ValueError("invalid_greet_target")
+            auto_reply = bool(raw.get("auto_reply", raw.get("reply_enabled", False)))
+            auto_greet = bool(raw.get("auto_greet", False))
+            raw_cid = raw.get("cloud_job_id") if raw.get("cloud_job_id") is not None else raw.get("job_id")
+            cloud_job_id = int(raw_cid) if raw_cid not in (None, "") else None
+            if (auto_reply or auto_greet) and cloud_job_id is None:
+                raise protocol.ProtocolError(
+                    protocol.FAILED_PRECONDITION,
+                    "cloud_job_binding_required",
+                    {"boss_published_title": title, "message": f"岗位「{title}」已勾选托管功能，请先选择绑定的云端岗位"},
+                )
+            if (auto_reply or auto_greet) and self._boss_job_title_is_ambiguous(title):
+                raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
+            effective_greet_target = raw_target if auto_greet else 0
+            cached_j = cached_by_title.get(title, {})
+            label = str(raw.get("boss_account_label") or default_label).strip() or default_label
+            comp_raw = raw.get("company_id")
+            wb_raw = raw.get("wordbook_id")
+            cfg_entry: dict[str, Any] = {
+                "boss_job_key": str(
+                    raw.get("boss_job_key")
+                    or (f"boss-id:{cached_j['boss_job_id']}" if cached_j.get("boss_job_id") else f"title:{title}")
+                ),
+                "boss_job_id": cached_j.get("boss_job_id") or raw.get("boss_job_id"),
+                "boss_account_label": label,
+                "boss_published_title": title,
+                "company_id": int(comp_raw) if comp_raw not in (None, "") else None,
+                "job_id": cloud_job_id,
+                "cloud_job_id": cloud_job_id,
+                "cloud_job_name": str(raw.get("cloud_job_name") or raw.get("job_title") or ""),
+                "job_title": str(raw.get("cloud_job_name") or raw.get("job_title") or ""),
+                "wordbook_id": int(wb_raw) if wb_raw not in (None, "") else None,
+                "auto_reply": auto_reply,
+                "reply_enabled": auto_reply,
+                "auto_greet": auto_greet,
+                "greet_target": effective_greet_target,
+                "boss_city": str(raw.get("boss_city") or cached_j.get("city") or ""),
+                "boss_salary": str(raw.get("boss_salary") or cached_j.get("salary") or ""),
+                "boss_job_status": str(raw.get("boss_job_status") or cached_j.get("status_label") or "开放中"),
+            }
+            for m_k in ("viewed_me_count", "chatted_count", "interested_count"):
+                if cached_j.get(m_k) is not None:
+                    cfg_entry[m_k] = max(0, int(cached_j[m_k] or 0))
+            validated.append(cfg_entry)
+            if cloud_job_id is not None:
+                cloud_sync_batch.append(cfg_entry)
+                if first_active_title is None and (auto_greet or auto_reply):
+                    first_active_title = title
+                elif auto_greet and first_active_title is not None:
+                    prev_first = next((x for x in validated if x["boss_published_title"] == first_active_title), None)
+                    if prev_first and not prev_first.get("auto_greet"):
+                        first_active_title = title
+
+        if hasattr(self.platform_client, "save_local_job_configs"):
+            self.platform_client.save_local_job_configs(validated, active_title=first_active_title)
+
+        if cloud_sync_batch and self.platform_client.is_authenticated and not self.platform_client.offline_mode:
+            if hasattr(self.platform_client, "sync_daily_mappings_batch"):
+                with contextlib.suppress(Exception):
+                    self.platform_client.sync_daily_mappings_batch(
+                        cloud_sync_batch,
+                        boss_account_label=default_label,
+                        mapping_date=mapping_date,
+                        enqueue_on_failure=True,
+                    )
+                if hasattr(self.platform_client, "save_local_job_configs"):
+                    self.platform_client.save_local_job_configs(validated, active_title=first_active_title)
+
+        # Update GreetingQuotas so each job's remaining quota equals its configured greet_target
+        quota_acc = ""
+        with contextlib.suppress(Exception):
+            quota_acc = self._quota_account()
+        if quota_acc:
+            for cfg_entry in validated:
+                cid = cfg_entry.get("cloud_job_id")
+                if cid is None:
+                    continue
+                q_key = self._quota_job(quota_acc, f"cloud:{cid}", cfg_entry["boss_published_title"])
+                cur_snap = self.greeting_quotas.snapshot(quota_acc, q_key)
+                desired_remaining = int(cfg_entry["greet_target"]) if cfg_entry["auto_greet"] else 0
+                new_goal = min(500, int(cur_snap["completed"]) + desired_remaining)
+                self.greeting_quotas.set_target(quota_acc, q_key, new_goal)
+
+        return self._build_job_configs_snapshot()
+
+    def _rpc_platform_job_configs_get(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return self._build_job_configs_snapshot()
+
+    def _rpc_platform_job_configs_save(self, params: dict[str, Any]) -> dict[str, Any]:
+        items = params.get("items") if isinstance(params.get("items"), list) else params.get("job_configs")
+        if not isinstance(items, list):
+            raise ValueError("job_configs_list_required")
+        return self._save_job_configs_internal(
+            items,
+            boss_account_label=str(params.get("boss_account_label") or "").strip(),
+            mapping_date=str(params.get("mapping_date") or "").strip() or None,
+        )
+
     def _rpc_platform_daily_mappings(self, params: dict[str, Any]) -> dict[str, Any]:
         mapping_date = str(params.get("mapping_date") or "").strip() or None
-        return self.platform_client.get_daily_mappings(mapping_date=mapping_date)
+        res = dict(self.platform_client.get_daily_mappings(mapping_date=mapping_date))
+        cfg_snap = self._build_job_configs_snapshot()
+        res["job_configs"] = cfg_snap["items"]
+        res["total_greet_target"] = cfg_snap["total_greet_target"]
+        return res
 
     def _rpc_platform_confirm_mapping(self, params: dict[str, Any]) -> dict[str, Any]:
         _, _, record_owner = self._business_record_access()
@@ -5546,25 +6439,6 @@ class SidecarServer:
             except Exception as exc:
                 self.log("warning", "platform", f"mapping_hot_swap_failed error={type(exc).__name__}: {exc}")
 
-        # Sync live mapping into local reply preferences for immediate RAG/reply routing
-        try:
-            prefs = self._open_reply_preferences()
-            cloud_ref = f"cloud:{result.get('job_id')}"
-            prefs.save(
-                boss_account_label,
-                [
-                    {
-                        "title": boss_published_title,
-                        "enabled": bool(result.get("reply_enabled", True)),
-                        "cloud_project": str(result.get("company_id") or ""),
-                        "cloud_position": str(result.get("job_id") or ""),
-                        "greeting_position": cloud_ref,
-                    }
-                ],
-            )
-        except Exception:
-            pass
-
         if active_run_id:
             try:
                 with contextlib.closing(self._open_ledger()) as db:
@@ -5577,6 +6451,7 @@ class SidecarServer:
             **result,
             "hot_reloaded": hot_reloaded,
             "daily_mappings": self.platform_client.daily_mappings_list(),
+            "job_configs": self._build_job_configs_snapshot()["items"],
         }
 
     def _rpc_platform_sync_wordbooks(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -5941,13 +6816,37 @@ def main(*, server_factory: Callable[..., SidecarServer] = SidecarServer) -> Non
 
         threading.excepthook = _uncaught_thread_hook
 
+    def _start_rapidocr_resident() -> None:
+        try:
+            import resume_ocr
+
+            def _on_ocr_ready(status: dict[str, Any]) -> None:
+                if status.get("ready"):
+                    server.log(
+                        "info",
+                        "resume_ocr",
+                        f"rapidocr_resident_ready backend={status.get('backend')}",
+                    )
+                else:
+                    server.log(
+                        "warning",
+                        "resume_ocr",
+                        f"rapidocr_resident_unavailable fallback=winrt_on_demand reason={status.get('error')}",
+                    )
+
+            resume_ocr.warmup_rapidocr_async(on_ready=_on_ocr_ready)
+        except Exception as exc:
+            server.log("warning", "resume_ocr", f"rapidocr_warmup_launch_failed:{type(exc).__name__}")
+
     try:
         if args.mode == "server":
             server.start_anomaly_monitor()
+            _start_rapidocr_resident()
             serve_named_pipe(args.pipe, server)
         else:
             conn = protocol.connect_named_pipe_client(args.pipe, timeout_sec=args.connect_timeout)
             server.start_anomaly_monitor()
+            _start_rapidocr_resident()
             server.serve_connection(conn)
     finally:
         server.shutdown()

@@ -155,7 +155,8 @@ class PanelIdentityTests(unittest.TestCase):
         ])]
         result = fixture.read()
         self.assertEqual(result["candidate_name"], "Demo甲")
-        self.assertEqual(result["chat_diagnostics"]["header_name_masked"], "D***")
+        self.assertEqual(result["chat_diagnostics"]["header_name"], "Demo甲")
+        self.assertEqual(result["chat_diagnostics"]["header_name_masked"], "Demo甲")
         self.assertFalse(result["selected_row_id"])
         self.assertEqual(result["chat_diagnostics"]["same_header_identity_count"], 1)
         self.assertEqual([(m["role"], m["text"]) for m in result["messages"]], [("candidate", "Synthetic question?")])
@@ -1148,7 +1149,7 @@ class PanelIdentityTests(unittest.TestCase):
 
 
 class RowReceiptTests(unittest.TestCase):
-    def test_row_refresh_after_confirmed_receipt_still_requires_native_identity(self):
+    def test_row_refresh_after_confirmed_receipt_supports_native_and_unique_composite_rows(self):
         for row_id in ("geekId=fixture-geek", ""):
             with self.subTest(row_id=row_id):
                 fixture = ChatFixture(row_id=row_id, pane_id="")
@@ -1162,8 +1163,8 @@ class RowReceiptTests(unittest.TestCase):
                     patch.object(be, "_invoke_chat_submit", side_effect=fixture.submit),
                 ):
                     result = fixture.send("Fixture one", "Fixture two", on_archive_receipt=receipt)
-                self.assertEqual(result["ok"], bool(row_id), result)
-                self.assertEqual(fixture.submits, ["Fixture one", "Fixture two"] if row_id else ["Fixture one"])
+                self.assertTrue(result["ok"], result)
+                self.assertEqual(fixture.submits, ["Fixture one", "Fixture two"])
 
     def test_row_refresh_before_submit_does_not_rebind(self):
         fixture = ChatFixture(row_id="geekId=fixture-geek", pane_id="")
@@ -1227,7 +1228,7 @@ class RowReceiptTests(unittest.TestCase):
                     result = fixture.send(
                         "Fixture one", "Fixture two", on_archive_receipt=lambda _, ids: receipts.append(ids),
                     )
-                confirmed = change in ("none", "clock", "preview", "delayed")
+                confirmed = change in ("none", "clock", "preview", "no-id", "delayed")
                 self.assertEqual(result["ok"], confirmed, result)
                 self.assertEqual(fixture.submits, ["Fixture one", "Fixture two"] if confirmed else ["Fixture one"])
                 self.assertEqual(receipts, [("receipt-002",), ("receipt-003",)] if confirmed else [])

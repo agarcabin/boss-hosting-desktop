@@ -871,11 +871,11 @@ class PlatformClient:
         self._daily_mappings = {}
         if isinstance(raw_daily_map, dict):
             for k, v in raw_daily_map.items():
-                if isinstance(k, str) and isinstance(v, dict) and v.get("job_id") is not None:
+                if isinstance(k, str) and isinstance(v, dict) and (v.get("job_id") is not None or v.get("boss_published_title")):
                     self._daily_mappings[k] = dict(v)
         elif isinstance(raw_daily_map, list):
             for item in raw_daily_map:
-                if isinstance(item, dict) and item.get("boss_published_title") and item.get("job_id") is not None:
+                if isinstance(item, dict) and item.get("boss_published_title"):
                     self._daily_mappings[str(item["boss_published_title"]).strip()] = dict(item)
         if self._active_mapping and self._active_mapping.get("boss_published_title"):
             title_key = str(self._active_mapping["boss_published_title"]).strip()
@@ -1776,6 +1776,14 @@ class PlatformClient:
             if meta_key in payload:
                 record.setdefault(meta_key, payload[meta_key])
         with self._lock:
+            prev = dict(self._daily_mappings.get(title) or {})
+            for keep_key in ("auto_greet", "greet_target", "cloud_job_name", "boss_job_key"):
+                if keep_key in prev and keep_key not in record:
+                    record[keep_key] = prev[keep_key]
+            record["auto_reply"] = bool(record.get("reply_enabled", True))
+            record.setdefault("cloud_job_id", record.get("job_id"))
+            if record.get("job_title") and not record.get("cloud_job_name"):
+                record["cloud_job_name"] = str(record["job_title"])
             self._active_mapping = dict(record)
             self._daily_mappings[title] = dict(record)
             self._active_wordbook = None
@@ -1872,9 +1880,55 @@ class PlatformClient:
         with self._lock:
             for item in resp_items:
                 if isinstance(item, dict) and item.get("boss_published_title") and item.get("job_id") is not None:
-                    self._daily_mappings[str(item["boss_published_title"]).strip()] = dict(item)
+                    t_key = str(item["boss_published_title"]).strip()
+                    prev = dict(self._daily_mappings.get(t_key) or {})
+                    merged_item = {**prev, **item}
+                    merged_item["auto_reply"] = bool(merged_item.get("auto_reply", merged_item.get("reply_enabled", True)))
+                    merged_item["reply_enabled"] = bool(merged_item["auto_reply"])
+                    merged_item["cloud_job_id"] = merged_item.get("job_id")
+                    self._daily_mappings[t_key] = merged_item
             self._persist_session()
         return {"ok": True, "count": len(resp_items), **resp}
+
+    def save_local_job_configs(
+        self,
+        configs: list[dict[str, Any]],
+        *,
+        active_title: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Persist per-job multi-select hosting configs (auto_reply, auto_greet, greet_target, cloud binding)."""
+        saved: list[dict[str, Any]] = []
+        with self._lock:
+            for cfg in configs or []:
+                if not isinstance(cfg, dict):
+                    continue
+                title = str(cfg.get("boss_published_title") or "").strip()
+                if not title:
+                    continue
+                prev = dict(self._daily_mappings.get(title) or {})
+                merged = {**prev, **cfg}
+                merged["boss_published_title"] = title
+                if merged.get("cloud_job_id") is not None and merged.get("job_id") is None:
+                    merged["job_id"] = int(merged["cloud_job_id"])
+                elif merged.get("job_id") is not None:
+                    merged["job_id"] = int(merged["job_id"])
+                    merged["cloud_job_id"] = int(merged["job_id"])
+                if merged.get("cloud_job_name") and not merged.get("job_title"):
+                    merged["job_title"] = str(merged["cloud_job_name"])
+                elif merged.get("job_title") and not merged.get("cloud_job_name"):
+                    merged["cloud_job_name"] = str(merged["job_title"])
+                auto_reply = bool(merged.get("auto_reply", merged.get("reply_enabled", False)))
+                merged["auto_reply"] = auto_reply
+                merged["reply_enabled"] = auto_reply
+                merged["auto_greet"] = bool(merged.get("auto_greet", False))
+                merged["greet_target"] = max(0, int(merged.get("greet_target") or 0))
+                self._daily_mappings[title] = merged
+                saved.append(dict(merged))
+            if active_title and active_title in self._daily_mappings and self._daily_mappings[active_title].get("job_id") is not None:
+                self._active_mapping = dict(self._daily_mappings[active_title])
+                self._active_wordbook = None
+            self._persist_session()
+        return saved
 
     def get_daily_mappings(self, *, mapping_date: str | None = None) -> dict[str, Any]:
         """Fetch today's BOSS-to-cloud job mappings (merges cloud response with local cache)."""
@@ -1897,7 +1951,16 @@ class PlatformClient:
                             continue
                         title = str(item.get("boss_published_title") or "").strip()
                         if title and item.get("job_id") is not None:
-                            self._daily_mappings[title] = dict(item)
+                            prev = dict(self._daily_mappings.get(title) or {})
+                            merged_item = {**prev, **item}
+                            if "auto_reply" not in prev:
+                                merged_item["auto_reply"] = bool(item.get("reply_enabled", True))
+                            else:
+                                merged_item["reply_enabled"] = bool(merged_item["auto_reply"])
+                            merged_item.setdefault("cloud_job_id", item.get("job_id"))
+                            if item.get("job_title") and not merged_item.get("cloud_job_name"):
+                                merged_item["cloud_job_name"] = str(item["job_title"])
+                            self._daily_mappings[title] = merged_item
                     if self._daily_mappings:
                         self._persist_session()
                 source = "cloud"
@@ -2849,16 +2912,18 @@ class PlatformClient:
         *,
         candidate_record_id: int | None = None,
         candidate_owner: str | None = None,
+        asset_purpose: str = "talent_archive",
+        retention_days: int = 0,
     ) -> dict[str, Any]:
-        """Upload one short-lived review image. Candidate JSON has its own retry path."""
+        """Upload one WebP resume screenshot for permanent talent-pool archiving."""
         if candidate_owner is None:
             candidate_owner = self.candidate_name_scope()
         raw, mime, ext = encode_review_image(*capture_frame)
         fields = {
             "candidate_uid": candidate_uid,
             "asset_kind": "original_image",
-            "asset_purpose": "review_debug",
-            "retention_days": "14",
+            "asset_purpose": str(asset_purpose or "talent_archive"),
+            "retention_days": str(max(0, int(retention_days))),
         }
         if candidate_record_id is not None:
             fields["candidate_record_id"] = str(candidate_record_id)
@@ -2867,7 +2932,7 @@ class PlatformClient:
                 "/telemetry/assets/upload",
                 fields=fields,
                 file_field="file",
-                filename=f"resume-review.{ext}",
+                filename=f"resume.{ext}",
                 content_type=mime,
                 file_bytes=raw,
                 candidate_owner=candidate_owner,
@@ -4006,16 +4071,11 @@ class PlatformTelemetryReporter:
             rec["company_id"] = self.company_id
         if rec.get("job_id") is None and self.job_id is not None:
             rec["job_id"] = self.job_id
-        profile = rec.get("resume_profile_json")
-        confidence = profile.get("parse_confidence") if isinstance(profile, dict) else None
-        attach = rec.get("greet_status") == "review" or (
-            isinstance(confidence, (int, float)) and confidence < REVIEW_CONFIDENCE
-        )
         owner = self._candidate_owner
         if not owner or self._closed.is_set():
             return False
         if owner == self.client.candidate_name_scope() and self._enqueue(
-            "candidate", {"record": rec, "capture_frame": capture_frame if attach else None, "owner": owner},
+            "candidate", {"record": rec, "capture_frame": capture_frame, "owner": owner},
         ):
             return True
         self.client._enqueue_retry(

@@ -79,7 +79,7 @@ class PublishedJobsTests(unittest.TestCase):
 
 
 class CoworkerHistoryTests(unittest.TestCase):
-    def test_expansion_requires_same_candidate_and_positive_evidence_of_complete_history(self):
+    def test_first_record_only_judges_without_clicking_more_or_requiring_full_scroll(self):
         now = datetime(2026, 12, 12, 3, tzinfo=timezone.utc)
         old, older, boundary = "2026-12-02 09:26", "2026-12-01 10:30", "2026-12-05 11:00"
         more = Node(be.CT_BUTTON, name="查看更多")
@@ -91,19 +91,15 @@ class CoworkerHistoryTests(unittest.TestCase):
                 candidate_name=name, coworker_tab=tab, coworker_more_control=control,
                 coworker_texts=["查看更多"] if control else [], sidebar_texts=[],
                 coworker_records_raw=[["向Ta发起沟通", stamp] for stamp in stamps],
-                coworker_list_scrollable=scrollable, coworker_offscreen_records=False,
+                coworker_list_scrollable=scrollable, coworker_offscreen_records=scrollable,
             )
 
-        first = overlay([old], control=more)
-        for refreshed, expected in (
-            (overlay([old, older]), "continue"),
-            (overlay([old, boundary]), "skip"),
-            (overlay([old]), "review"),
-            (overlay([older]), "review"),
-            (overlay([old, older], scrollable=True), "review"),
-            (overlay([old, older], name="样例乙"), "review"),
+        for cur_ov, expected in (
+            (overlay([old, older], control=more, scrollable=True), "continue"),
+            (overlay([boundary, older], control=more, scrollable=True), "skip"),
+            (overlay([old], control=more, scrollable=True), "continue"),
         ):
-            with self.subTest(expected=expected, stamps=refreshed.coworker_records_raw):
+            with self.subTest(expected=expected, stamps=cur_ov.coworker_records_raw):
                 loop = egl.ElectronGreetingLoop.__new__(egl.ElectronGreetingLoop)
                 clock = [0.0]
                 loop.rules = {}
@@ -115,11 +111,11 @@ class CoworkerHistoryTests(unittest.TestCase):
                 loop._pre_action_gate = Mock()
                 loop.config = SimpleNamespace(strict_coworker_require_tab=True)
                 loop.boss = SimpleNamespace(
-                    dispatch_action=Mock(), detect_state=Mock(), extract_resume_overlay=lambda: refreshed,
+                    dispatch_action=Mock(), detect_state=Mock(), extract_resume_overlay=lambda: cur_ov,
                 )
-                res = loop._evaluate_coworker(first)
+                res = loop._evaluate_coworker(cur_ov)
                 self.assertEqual(res["action"], expected)
-                loop.boss.dispatch_action.assert_called_once_with(more)
+                loop.boss.dispatch_action.assert_not_called()
                 if expected == "continue":
                     self.assertIn("2026-12-02 09:26（10 天前，超过 7 天放行）", res["pass_note"])
                     reason = egl.format_decision_reason_zh(
@@ -127,8 +123,9 @@ class CoworkerHistoryTests(unittest.TestCase):
                     )
                     self.assertIn("已确认打招呼成功", reason)
                     self.assertIn(res["pass_note"], reason)
-        complete = egl.parse_coworker_observation_from_overlay(overlay([old]), now_utc=now)
+        complete = egl.parse_coworker_observation_from_overlay(overlay([old], control=more, scrollable=True), now_utc=now)
         self.assertTrue(complete["records_complete"])
+        self.assertEqual(len(complete["records"]), 1)
 
 
 class ChatLayoutTests(unittest.TestCase):
@@ -245,7 +242,7 @@ class ChatLayoutTests(unittest.TestCase):
                 self.assertEqual(generated["outcome"], "reply")
                 self.assertEqual(len({d["trace_id"] for d in diagnostics}), 1)
                 self.assertNotIn("装配检验员", str(diagnostics))
-                self.assertNotIn("样例甲", str(diagnostics))
+                self.assertEqual(dialog_read["parser"]["header_name"], "样例甲")
                 self.assertNotIn(preview, str(diagnostics))
                 self.assertTrue(forced["ok"], forced)
                 self.assertEqual(state["submit_clicks"], 0)

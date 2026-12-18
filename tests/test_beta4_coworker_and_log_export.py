@@ -208,7 +208,7 @@ class TestBeta4CoworkerExtractionAndParser(unittest.TestCase):
         obs = egl.parse_coworker_observation_from_overlay(overlay, now_utc=self.now_utc)
         self.assertEqual(obs["state"], "records")
         self.assertTrue(obs["records_complete"])
-        self.assertEqual(len(obs["records"]), 2)
+        self.assertEqual(len(obs["records"]), 1)
 
         ev = coworker_progress.evaluate(obs, at=self.now_utc, threshold_days=7)
         self.assertTrue(ev["skip"], f"Expected skip for 1-day-old coworker contact, got: {ev}")
