@@ -48,6 +48,86 @@ import updater  # noqa: E402
 
 CN_TZ = timezone(timedelta(hours=8))
 
+WECHAT_GUIDANCE_RE = re.compile(
+    r"加微|加微信|加个?微信|加下微信|加一下微信|加我的?微信|加上微信|"
+    r"换微信|换个?微信|换一下微信|交换微信|互换微信|"
+    r"微信号|发微信|发个?微信|微信发|微信聊|微信联系|微信沟通|微信上|在微信|"
+    r"绿泡泡|加个?[vV]|加下[vV]|加[vV][xX]?|留个?[vV]|留微信|[vV]上(?:聊|联系)|(?<![A-Za-z])[vVwW][xX](?![A-Za-z])|"
+    r"方便发定位|发定位和资料|发定位给您|发您定位|发资料给您|把资料发|发地址和资料|发工厂环境|照片或视频发给您|工作详细内容.*发给您|"
+    r"留个?联系方式|留个?号|留个?电话|方便留.{0,4}联系|方便加一下"
+)
+_CONTACT_RECEIVED_ACK_RE = re.compile(
+    r"^(?:收到|好的|明白|了解)[，,！!\s]*(?:那我们在[vV]上继续联系|我(?:现在|这边|马上)?加您(?:微信)?|已收到(?:您的)?(?:微信|手机号|联系方式|简历)).*$"
+)
+UNKNOWN_OR_FALLBACK_REPLY_RE = re.compile(
+    r"向经理确认|跟经理核实|跟经理确认|问一下负责同事|跟现场对一下|"
+    r"让业务员|转业务员|负责老师|专员联系|核实好.{0,6}(?:回您|回复|答复|告诉您)|"
+    r"确认好.{0,4}(?:回您|回复|答复|告诉您)|确认清楚后再|不太清楚.{0,6}确认|暂时没查到|先(?:核实|确认)一下"
+)
+EXCHANGE_STEP_ORDER: tuple[str, ...] = ("wechat", "phone", "resume")
+_EXCHANGE_KIND_ZH: dict[str, str] = {
+    "wechat": "交换微信",
+    "phone": "交换手机号",
+    "resume": "索要简历",
+}
+
+
+def is_wechat_guidance_reply(reply_text: str, gen_result: dict[str, Any] | None = None) -> bool:
+    """Return True if the actual sent reply or structured generation metadata guides the candidate to WeChat/contact."""
+    text = " ".join(str(reply_text or "").split()).strip()
+    if text and _CONTACT_RECEIVED_ACK_RE.fullmatch(text):
+        return False
+    gen = gen_result if isinstance(gen_result, dict) else {}
+    if (
+        gen.get("wechat_guided")
+        or gen.get("request_wechat")
+        or gen.get("guide_wechat")
+        or str(gen.get("exchange_action") or "").strip().lower() in EXCHANGE_STEP_ORDER
+    ):
+        return True
+    return bool(text and WECHAT_GUIDANCE_RE.search(text))
+
+
+def is_fallback_or_unknown_reply(reply_text: str, gen_result: dict[str, Any] | None = None) -> bool:
+    """Return True if the reply is a fallback reply or handles an unknown/RAG-miss/handoff-to-salesperson question."""
+    gen = gen_result if isinstance(gen_result, dict) else {}
+    if gen.get("needs_verification") or gen.get("includes_fallback"):
+        return True
+    if gen.get("unknown_question") or gen.get("rag_miss") or gen.get("route_to_sales"):
+        return True
+    route_type = str(gen.get("route_type") or "").strip().lower()
+    if route_type in ("fallback", "unknown", "sales_handoff", "human_handoff"):
+        return True
+    handoff = gen.get("handoff")
+    if isinstance(handoff, dict) and str(handoff.get("source") or "").strip() in ("knowledge_gap", "unknown_question", "sales_handoff"):
+        return True
+    eff = gen.get("deferred_platform_effects")
+    if isinstance(eff, dict) and (eff.get("reply_source") == "fallback" or eff.get("report_unanswered")):
+        return True
+    text = " ".join(str(reply_text or "").split()).strip()
+    return bool(text and UNKNOWN_OR_FALLBACK_REPLY_RE.search(text))
+
+
+def evaluate_exchange_trigger(
+    reply_text: str,
+    gen_result: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Determine whether sending this reply MUST trigger the automatic contact exchange ladder."""
+    gen = gen_result if isinstance(gen_result, dict) else {}
+    if gen.get("needs_verification") or gen.get("includes_fallback") or (
+        isinstance(gen.get("deferred_platform_effects"), dict)
+        and (
+            gen["deferred_platform_effects"].get("reply_source") == "fallback"
+            or gen["deferred_platform_effects"].get("report_unanswered")
+        )
+    ):
+        return True, "fallback_reply"
+    if is_fallback_or_unknown_reply(reply_text, gen):
+        return True, "unknown_question"
+    if is_wechat_guidance_reply(reply_text, gen):
+        return True, "wechat_guidance"
+    return False, ""
+
 
 def sent_reply_chat_linkage(dialog: dict[str, Any], archive_scope: str) -> dict[str, Any]:
     """Derive stable chat linkage fields for a locally persisted sent reply."""
@@ -275,6 +355,7 @@ class ElectronAutoReplyController:
         self._pending_retry_max_attempts: int = 3
         self._failed_conversation_cooldowns: dict[str, dict[str, Any]] = {}
         self._failed_conversation_cooldown_s: float = 75.0
+        self._exchange_counts_cache: dict[str, dict[str, int]] = {}
         self._stats: dict[str, int] = {
             "scanned_rounds": 0,
             "unread_detected": 0,
@@ -282,6 +363,10 @@ class ElectronAutoReplyController:
             "fallback_replied": 0,
             "handoffs": 0,
             "skipped": 0,
+            "exchange_triggered": 0,
+            "exchange_succeeded": 0,
+            "exchange_failed": 0,
+            "history_synced": 0,
         }
         self._last_scan_at: str = ""
         self._last_activity: str = "自动回复待机中"
@@ -610,6 +695,7 @@ class ElectronAutoReplyController:
         run_id: str | None = None,
         name_source: dict[str, Any] | None = None,
         name_owner: str = "",
+        exchange_result: dict[str, Any] | None = None,
     ) -> None:
         now_dt = self._clock().astimezone()
         now_cn = now_dt.astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -659,6 +745,18 @@ class ElectronAutoReplyController:
                     "knowledge_track": track_label,
                     "needs_verification": bool(needs_verification),
                     "turn_fingerprint": turn_fingerprint,
+                    "exchange_action": (
+                        {
+                            "triggered": bool(exchange_result.get("triggered")),
+                            "ok": bool(exchange_result.get("ok")),
+                            "kind": str(exchange_result.get("kind") or ""),
+                            "state": str(exchange_result.get("state") or ""),
+                            "reason": str(exchange_result.get("reason") or ""),
+                            "trigger_reason": str(exchange_result.get("trigger_reason") or ""),
+                        }
+                        if isinstance(exchange_result, dict) and exchange_result.get("triggered")
+                        else None
+                    ),
                 }
             )
             if len(sent_list) > 500:
@@ -819,15 +917,462 @@ class ElectronAutoReplyController:
             )
         return conversation_key or ""
 
-    def _capture_chat_archive(self, scope, dialog, *, cancel_check_fn=None, automatic_ids=()) -> None:
+    def _capture_chat_archive(self, scope, dialog, *, cancel_check_fn=None, automatic_ids=()) -> int:
         if not scope or not can_archive_chat_dialog(dialog):
-            return
+            return 0
         try:
             if (cancel_check_fn is not None and cancel_check_fn()) or self._safety_check() is not None:
-                return
-            self.platform_client.capture_chat_archive(scope, dialog, automatic_ids=automatic_ids)
+                return 0
+            return int(self.platform_client.capture_chat_archive(scope, dialog, automatic_ids=automatic_ids) or 0)
         except Exception:
             self._log("warning", "chat_archive_capture_failed")
+            return 0
+
+    def _read_dialog_full_history(
+        self,
+        *,
+        known_job_titles: Any = (),
+        cancel_check_fn: Callable[[], str | None] | None = None,
+        safety_check_fn: Callable[[], dict[str, Any] | None] | None = None,
+    ) -> dict[str, Any]:
+        """Read full dialog history (scrolling upward when supported), falling back safely to current viewport."""
+        read_full = getattr(self.boss, "read_full_chat_dialog", None)
+        if callable(read_full):
+            return read_full(
+                known_job_titles=known_job_titles,
+                cancel_check_fn=cancel_check_fn,
+                safety_check_fn=safety_check_fn,
+            )
+        return self.boss.read_current_chat_dialog(known_job_titles=known_job_titles)
+
+    @staticmethod
+    def _build_full_ingest_messages(
+        dialog: dict[str, Any],
+        *,
+        conv_id: str,
+        automatic_ids: tuple[str, ...] = (),
+        sent_reply_texts: tuple[str, ...] = (),
+    ) -> list[dict[str, Any]]:
+        """Build complete, deterministic, multi-type message records for ``POST /api/v1/chats/ingest``."""
+        raw_items = list(
+            dialog.get("all_messages")
+            or dialog.get("archive_messages")
+            or dialog.get("messages")
+            or []
+        )
+        observed_iso = str(dialog.get("observed_at") or "").strip() or datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        auto_id_set = {str(x) for x in (automatic_ids or ()) if str(x or "").strip()}
+        sent_norm_set = {be._normalize_chat_editor_text(t) for t in (sent_reply_texts or ()) if str(t or "").strip()}
+        occ_counts: dict[tuple[str, str, str, str], int] = {}
+        payload: list[dict[str, Any]] = []
+
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "candidate").strip().lower()
+            if role not in ("candidate", "recruiter", "system"):
+                role = "candidate"
+            kind = str(item.get("kind") or "text").strip().lower()
+            card_type = str(item.get("card_type") or "").strip().lower()
+            raw_text = str(item.get("text") or "").strip()
+            card_text = str(item.get("card_text") or "").strip()
+            if kind == "text":
+                content = raw_text
+            elif kind == "attachment":
+                label = "简历卡片" if card_type == "resume" else "附件卡片"
+                content = f"[{label}] {card_text or raw_text}".strip()
+            elif kind == "contact_exchange":
+                label_map = {
+                    "wechat_exchange": "交换微信",
+                    "phone_exchange": "交换电话",
+                    "resume_exchange": "交换简历",
+                }
+                label = label_map.get(card_type, "交换联系方式")
+                content = f"[{label}] {card_text or raw_text}".strip()
+            else:
+                content = f"[系统消息] {card_text or raw_text}".strip() if (card_text or raw_text) else ""
+            if not content:
+                continue
+
+            native_id = str(item.get("native_id") or "").strip()
+            sent_at = str(item.get("sent_at") or "").strip() or None
+            sent_at_text = str(item.get("sent_at_text") or "").strip() or None
+            msg_observed = str(item.get("observed_at") or "").strip() or observed_iso
+            norm_content = be._normalize_chat_editor_text(content)
+            time_anchor = sent_at or sent_at_text or ""
+
+            if native_id:
+                seed = f"{conv_id}|native|{native_id}"
+            else:
+                occ_key = (role, kind, norm_content, time_anchor)
+                occ_idx = occ_counts.get(occ_key, 0)
+                occ_counts[occ_key] = occ_idx + 1
+                seed = f"{conv_id}|seq:{occ_idx}|{role}|{kind}|{norm_content}|{time_anchor}"
+            client_msg_id = "boss-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+
+            is_auto = bool(
+                (native_id and native_id in auto_id_set)
+                or (role == "recruiter" and kind == "text" and norm_content in sent_norm_set)
+            )
+            if role == "candidate":
+                sent_status = "received"
+                source = "observed"
+            elif is_auto:
+                sent_status = "sent"
+                source = "auto_rag"
+            else:
+                sent_status = "observed"
+                source = "observed"
+
+            entry: dict[str, Any] = {
+                "client_message_id": client_msg_id,
+                "direction": role,
+                "kind": kind,
+                "message_type": card_type or kind,
+                "source": source,
+                "sent_status": sent_status,
+                "content": content,
+                "message_time": sent_at or msg_observed,
+            }
+            if sent_at_text:
+                entry["sent_at_text"] = sent_at_text
+            if native_id:
+                entry["native_message_id"] = native_id
+            payload.append(entry)
+        return payload
+
+    def sync_opened_dialog_history(
+        self,
+        dialog: dict[str, Any],
+        *,
+        mapping_info: dict[str, Any] | None = None,
+        archive_scope: str = "",
+        name_owner: str = "",
+        cancel_check_fn: Callable[[], str | None] | None = None,
+        automatic_ids: tuple[str, ...] = (),
+        sent_reply_texts: tuple[str, ...] = (),
+        trigger: str = "dialog_open",
+        force_ingest: bool = False,
+    ) -> dict[str, Any]:
+        """Unconditionally sync the full scraped chat history to cloud whenever a valid dialog is opened.
+
+        Preserves exact unmasked BOSS candidate names, handles D06 encrypted archive when enabled,
+        and guarantees full-history upload via ``POST /api/v1/chats/ingest`` (with deterministic
+        ``client_message_id`` for server idempotency + DPAPI local retry queue on failure).
+        """
+        if not isinstance(dialog, dict) or not dialog.get("ok") or dialog.get("native_identity_conflict"):
+            return {"ok": False, "uploaded": False, "reason": "invalid_or_conflicting_dialog"}
+
+        d06_captured = 0
+        d06_eligible = bool(archive_scope and can_archive_chat_dialog(dialog))
+        if d06_eligible:
+            d06_captured = self._capture_chat_archive(
+                archive_scope,
+                dialog,
+                cancel_check_fn=cancel_check_fn,
+                automatic_ids=automatic_ids,
+            )
+
+        raw_all = list(dialog.get("all_messages") or dialog.get("archive_messages") or dialog.get("messages") or [])
+        d06_covers_all = bool(
+            d06_eligible
+            and raw_all
+            and all(bool(str(m.get("native_id") or "").strip()) for m in raw_all if isinstance(m, dict))
+        )
+
+        ingest_called = False
+        ingest_queued = False
+        ingest_count = 0
+        ingest_error = ""
+        pc = self.platform_client
+        can_call_ingest = (
+            pc is not None
+            and callable(getattr(pc, "ingest_chat", None))
+            and not bool(getattr(pc, "offline_mode", False))
+            and not bool(getattr(pc, "is_guest", False))
+            and (not hasattr(pc, "is_authenticated") or bool(getattr(pc, "is_authenticated", False)))
+        )
+
+        if can_call_ingest and (force_ingest or not d06_covers_all):
+            conv_id = (
+                str(dialog.get("native_conversation_id") or "").strip()
+                or str(dialog.get("selected_row_id") or "").strip()
+                or str(dialog.get("conversation_id") or "").strip()
+            )
+            payload_msgs = self._build_full_ingest_messages(
+                dialog,
+                conv_id=conv_id or "conv-unknown",
+                automatic_ids=automatic_ids,
+                sent_reply_texts=sent_reply_texts,
+            )
+            if payload_msgs:
+                exact_name = " ".join(
+                    str(
+                        dialog.get("source_candidate_name")
+                        or dialog.get("candidate_name")
+                        or ""
+                    ).split()
+                ).strip() or "候选人"
+                job_title = " ".join(
+                    str(dialog.get("source_job_title") or dialog.get("job_title") or "").split()
+                ).strip()
+                m_info = mapping_info if isinstance(mapping_info, dict) else {}
+                if not m_info and job_title:
+                    with contextlib.suppress(Exception):
+                        m_info = self._resolve_job_mapping(job_title, allow_active_fallback=False)
+                company_id = m_info.get("company_id") if m_info.get("mapped") else None
+                job_id = m_info.get("job_id") if m_info.get("mapped") else None
+                candidate_uid = (
+                    str(dialog.get("native_candidate_id") or "").strip()
+                    or str(dialog.get("native_geek_id") or "").strip()
+                    or conv_id
+                    or None
+                )
+                try:
+                    resp = pc.ingest_chat(
+                        exact_name,
+                        payload_msgs,
+                        candidate_uid=candidate_uid,
+                        company_id=company_id,
+                        job_id=job_id,
+                        job_title=job_title,
+                        enqueue_on_failure=True,
+                        candidate_owner=name_owner or self._candidate_name_scope(),
+                    )
+                    ingest_called = True
+                    ingest_count = len(payload_msgs)
+                    ingest_queued = bool(isinstance(resp, dict) and resp.get("queued"))
+                except Exception as exc:
+                    ingest_error = f"{type(exc).__name__}: {exc}"
+                    self._log("warning", f"全量聊天记录上传异常（trigger={trigger}）：{type(exc).__name__}")
+
+        if d06_captured > 0 or ingest_called:
+            with self._state_lock:
+                self._stats["history_synced"] = int(self._stats.get("history_synced", 0)) + 1
+
+        return {
+            "ok": not bool(ingest_error),
+            "uploaded": bool(d06_captured > 0 or ingest_called),
+            "d06_captured": d06_captured,
+            "ingest_called": ingest_called,
+            "ingest_count": ingest_count,
+            "ingest_queued": ingest_queued,
+            "trigger": trigger,
+            "error": ingest_error,
+        }
+
+    # ------------------------------------------------------------------ Auto Contact Exchange (WeChat -> Phone -> Resume)
+
+    def _get_exchange_counts(self, conv_key: str) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        try:
+            store = self._open_store()
+            counts.update({str(k): int(v) for k, v in (store.exchange_counts(conv_key) or {}).items()})
+        except Exception:
+            pass
+        with self._state_lock:
+            cached = self._exchange_counts_cache.get(conv_key) or {}
+            for k, v in cached.items():
+                counts[k] = max(int(counts.get(k, 0)), int(v))
+        return counts
+
+    def _record_exchange_attempt(self, conv_key: str, kind: str) -> int:
+        new_count = 1
+        try:
+            store = self._open_store()
+            new_count = int(store.record_exchange(conv_key, kind))
+        except Exception:
+            pass
+        with self._state_lock:
+            entry = self._exchange_counts_cache.setdefault(conv_key, {})
+            entry[kind] = max(int(entry.get(kind, 0)) + 1, new_count)
+            new_count = entry[kind]
+        return new_count
+
+    @staticmethod
+    def _candidate_already_provided_kinds(dialog: dict[str, Any]) -> set[str]:
+        provided: set[str] = set()
+        msgs = list(dialog.get("messages") or [])
+        cand_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") == "candidate"]
+        try:
+            from reply_records import extract_contacts
+
+            contacts = extract_contacts(cand_msgs)
+            for kind in ("wechat", "phone", "resume"):
+                if (contacts.get(kind) or {}).get("value"):
+                    provided.add(kind)
+        except Exception:
+            pass
+        for item in dialog.get("all_messages") or dialog.get("archive_messages") or []:
+            if not isinstance(item, dict):
+                continue
+            if item.get("kind") == "attachment" and item.get("role") == "candidate":
+                if item.get("card_type") == "resume" or "简历" in str(item.get("card_text") or ""):
+                    provided.add("resume")
+        return provided
+
+    def maybe_request_contact_exchange(
+        self,
+        *,
+        dialog: dict[str, Any],
+        conv_id: str,
+        reply_text: str,
+        gen_result: dict[str, Any] | None,
+        candidate_name: str,
+        job_title: str,
+        native_identity: dict[str, str],
+        safety_check_fn: Callable[[], dict[str, Any] | None] | None = None,
+        cancel_check_fn: Callable[[], str | None] | None = None,
+        force_trigger_reason: str = "",
+    ) -> dict[str, Any]:
+        """Execute WeChat -> Phone -> Resume exchange ladder after fallback, unknown, or WeChat-guidance reply."""
+        if force_trigger_reason:
+            triggered, trigger_reason = True, force_trigger_reason
+        else:
+            triggered, trigger_reason = evaluate_exchange_trigger(reply_text, gen_result)
+        if not triggered:
+            return {"triggered": False, "ok": False, "state": "not_triggered", "reason": ""}
+
+        conv_key = str(dialog.get("native_conversation_id") or conv_id or "").strip()
+        alias = mask_candidate_alias(candidate_name)
+        counts = self._get_exchange_counts(conv_key) if conv_key else {}
+        provided = self._candidate_already_provided_kinds(dialog)
+
+        ladder = [k for k in EXCHANGE_STEP_ORDER if not counts.get(k) and k not in provided]
+        if not ladder:
+            self._log(
+                "info",
+                f"跳过自动申请交换联系方式（{alias}，原因={trigger_reason}）：微信/手机号/简历均已申请或候选人已提供",
+            )
+            return {
+                "triggered": True,
+                "ok": False,
+                "state": "exhausted",
+                "trigger_reason": trigger_reason,
+                "reason": "all_exchange_steps_completed",
+                "counts": counts,
+            }
+
+        request_fn = getattr(self.boss, "request_chat_exchange", None)
+        if not callable(request_fn):
+            self._log(
+                "warning",
+                f"触发自动申请{_EXCHANGE_KIND_ZH.get(ladder[0], ladder[0])}（{alias}，原因={trigger_reason}），但当前适配器不支持交换点击",
+            )
+            return {
+                "triggered": True,
+                "ok": False,
+                "state": "unsupported",
+                "kind": ladder[0],
+                "trigger_reason": trigger_reason,
+                "reason": "adapter_missing_exchange_method",
+            }
+
+        with self._state_lock:
+            self._stats["exchange_triggered"] = int(self._stats.get("exchange_triggered", 0)) + 1
+
+        attempts: list[dict[str, Any]] = []
+        pane_conv_id = str(dialog.get("conversation_id") or conv_id or "").strip()
+        for kind in ladder:
+            kind_zh = _EXCHANGE_KIND_ZH.get(kind, kind)
+            try:
+                res = dict(
+                    request_fn(
+                        kind,
+                        expected_candidate_name=candidate_name,
+                        expected_job_title=job_title,
+                        expected_conversation_id=pane_conv_id,
+                        **native_identity,
+                        safety_check_fn=safety_check_fn,
+                        cancel_check_fn=cancel_check_fn,
+                    )
+                    or {}
+                )
+            except Exception as exc:
+                res = {
+                    "ok": False,
+                    "state": "error",
+                    "kind": kind,
+                    "reason": f"exchange_exception:{type(exc).__name__}",
+                    "error": str(exc),
+                }
+            attempts.append(res)
+            state = str(res.get("state") or "")
+            reason = str(res.get("reason") or "")
+
+            if state == "frozen" or reason.startswith("anomaly:"):
+                self._log("warning", f"自动申请{kind_zh}期间触发异常冻结（{alias}）：{reason}")
+                return {
+                    **res,
+                    "triggered": True,
+                    "trigger_reason": trigger_reason,
+                    "attempts": attempts,
+                }
+            if state == "cancelled" or reason.startswith("cancelled:"):
+                self._log("info", f"自动申请{kind_zh}已取消（{alias}）：{reason}")
+                return {
+                    **res,
+                    "triggered": True,
+                    "trigger_reason": trigger_reason,
+                    "attempts": attempts,
+                }
+            if res.get("ok") and state in ("exchange_sent", "exchange_clicked"):
+                if conv_key:
+                    self._record_exchange_attempt(conv_key, kind)
+                with self._state_lock:
+                    self._stats["exchange_succeeded"] = int(self._stats.get("exchange_succeeded", 0)) + 1
+                self._log(
+                    "info",
+                    f"已自动执行「{kind_zh}」（{alias}，触发={trigger_reason}，回执={state}/{reason}，路由={res.get('route') or 'uia'}）",
+                )
+                return {
+                    **res,
+                    "triggered": True,
+                    "trigger_reason": trigger_reason,
+                    "attempts": attempts,
+                }
+
+            escalatable = bool(res.get("disabled")) or state in ("disabled", "unavailable") or reason in (
+                "toolbar_target_disabled",
+                "toolbar_target_not_found",
+                "exchange_blocked_by_boss",
+            )
+            if escalatable:
+                self._log(
+                    "info",
+                    f"「{kind_zh}」当前不可用（{alias}，原因={reason}），自动升级尝试下一交换动作",
+                )
+                continue
+
+            with self._state_lock:
+                self._stats["exchange_failed"] = int(self._stats.get("exchange_failed", 0)) + 1
+            self._log(
+                "warning",
+                f"自动执行「{kind_zh}」失败（{alias}，触发={trigger_reason}）：{reason}",
+            )
+            return {
+                **res,
+                "triggered": True,
+                "trigger_reason": trigger_reason,
+                "attempts": attempts,
+            }
+
+        with self._state_lock:
+            self._stats["exchange_failed"] = int(self._stats.get("exchange_failed", 0)) + 1
+        last_attempt = attempts[-1] if attempts else {}
+        self._log(
+            "warning",
+            f"自动交换动作全部不可用（{alias}，触发={trigger_reason}，已尝试={[a.get('kind') for a in attempts]}）",
+        )
+        return {
+            "ok": False,
+            "triggered": True,
+            "state": "all_unavailable",
+            "kind": str(last_attempt.get("kind") or ladder[-1]),
+            "trigger_reason": trigger_reason,
+            "reason": str(last_attempt.get("reason") or "all_exchange_buttons_unavailable"),
+            "attempts": attempts,
+        }
 
     def _prune_pending_retry_conversations(self) -> None:
         now_m = self._monotonic()
@@ -1124,6 +1669,8 @@ class ElectronAutoReplyController:
             "messages": effective_messages,
             "draft": "" if preview_only else draft,
         }
+        conv_key_for_exchange = str(dialog.get("native_conversation_id") or conv_id or "").strip()
+        exchange_counts = self._get_exchange_counts(conv_key_for_exchange) if conv_key_for_exchange else {}
         request = {
             "conversation_id": conv_id,
             "snapshot": snapshot,
@@ -1133,6 +1680,7 @@ class ElectronAutoReplyController:
             "allow_active_mapping_fallback": bool(allow_active_mapping_fallback),
             "platform_job_id": mapping_info.get("job_id"),
             "platform_company_id": mapping_info.get("company_id"),
+            "wechat_already_requested": bool(exchange_counts.get("wechat")),
         }
         log_request(
             ok=True, title_state=_chat_title_state(snapshot["job_title"]),
@@ -1445,6 +1993,33 @@ class ElectronAutoReplyController:
                     cloud_cli.flush_platform_hooks(timeout=1.5)
             cleanup()
 
+        # Task 1: Auto-exchange WeChat -> Phone -> Resume after fallback, unknown, or WeChat-guidance reply.
+        exchange_result = self.maybe_request_contact_exchange(
+            dialog=dialog,
+            conv_id=conv_id,
+            reply_text=full_reply_text,
+            gen_result=gen_result,
+            candidate_name=candidate_name,
+            job_title=job_title,
+            native_identity=native_identity,
+            safety_check_fn=safety_check,
+            cancel_check_fn=check_cancel,
+        )
+        # Re-sync updated dialog history (including the newly sent reply & any exchange card).
+        if not preview_only and session_is_current():
+            with contextlib.suppress(Exception):
+                post_dialog = self.boss.read_current_chat_dialog(known_job_titles=self._known_boss_job_titles())
+                if post_dialog.get("ok") and not post_dialog.get("native_identity_conflict"):
+                    self.sync_opened_dialog_history(
+                        post_dialog,
+                        mapping_info=mapping_info,
+                        archive_scope=archive_scope,
+                        name_owner=name_owner,
+                        cancel_check_fn=check_cancel,
+                        sent_reply_texts=tuple(segments),
+                        trigger="post_reply",
+                    )
+
         self._clear_pending_retry_conversation(conv_id)
         with self._state_lock:
             self._unconfirmed_turns.pop(turn_fp, None)
@@ -1468,6 +2043,7 @@ class ElectronAutoReplyController:
             run_id=run_id,
             name_source=dialog,
             name_owner=name_owner,
+            exchange_result=exchange_result,
         )
         self._emit_queue_event(pending_count=0, candidate_label=None)
 
@@ -1487,6 +2063,7 @@ class ElectronAutoReplyController:
             "reply_text": llm_client.redact_pii(full_reply_text),
             "segments": [llm_client.redact_pii(s) for s in segments],
             "needs_verification": needs_verification,
+            "exchange": exchange_result,
             "message": llm_client.redact_pii(log_msg),
         }
 
@@ -1610,15 +2187,37 @@ class ElectronAutoReplyController:
             if (archive_scope or name_owner) and (cancel_check_fn is None or not cancel_check_fn()):
                 selected_rows = [row for row in conversations if row.get("is_selected")]
                 if len(selected_rows) == 1 and selected_rows[0].get("native_conversation_id") and self._safety_check() is None:
-                    current = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
+                    current = self._read_dialog_full_history(
+                        known_job_titles=known_titles,
+                        cancel_check_fn=cancel_check_fn,
+                        safety_check_fn=self._safety_check,
+                    )
                     if (not selected_rows[0].get("native_identity_conflict")
                             and current.get("native_conversation_id") == selected_rows[0]["native_conversation_id"]
                             and not be._chat_native_conflict(selected_rows[0], current)):
-                        self._capture_chat_archive(archive_scope, current, cancel_check_fn=cancel_check_fn)
+                        self.sync_opened_dialog_history(
+                            current,
+                            archive_scope=archive_scope,
+                            name_owner=name_owner,
+                            cancel_check_fn=cancel_check_fn,
+                            trigger="selected_poll",
+                        )
                         if current.get("ok"):
                             self._observe_chat_name(name_owner, current)
             if selected_item is not None and not targets:
-                cur_dlg = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
+                cur_dlg = self._read_dialog_full_history(
+                    known_job_titles=known_titles,
+                    cancel_check_fn=cancel_check_fn,
+                    safety_check_fn=self._safety_check,
+                )
+                if cur_dlg.get("ok"):
+                    self.sync_opened_dialog_history(
+                        cur_dlg,
+                        archive_scope=archive_scope,
+                        name_owner=name_owner,
+                        cancel_check_fn=cancel_check_fn,
+                        trigger="selected_idle",
+                    )
                 if cur_dlg.get("ok") and not cur_dlg.get("closed") and not str(cur_dlg.get("draft") or "").strip():
                     msgs = cur_dlg.get("messages") or []
                     if msgs and msgs[-1].get("role") == "candidate":
@@ -1758,11 +2357,23 @@ class ElectronAutoReplyController:
                 self._emit_queue_event(pending_count=max(1, len(targets) - idx), candidate_label=f"{alias} · {row_job}")
                 self._log("info", f"进入未读候选人会话：{alias}（{row_job}）")
                 if item.get("is_selected") and not item.get("is_unread"):
-                    dialog = self.boss.read_current_chat_dialog(known_job_titles=known_titles)
+                    dialog = self._read_dialog_full_history(
+                        known_job_titles=known_titles,
+                        cancel_check_fn=cancel_check_fn,
+                        safety_check_fn=self._safety_check,
+                    )
                 else:
                     dialog = self.boss.open_chat_conversation(
                         {**item, "require_unread": True}, known_job_titles=known_titles, cancel_check_fn=cancel_check_fn,
                     )
+                    if dialog.get("ok") and callable(getattr(self.boss, "read_full_chat_dialog", None)):
+                        full_dlg = self._read_dialog_full_history(
+                            known_job_titles=known_titles,
+                            cancel_check_fn=cancel_check_fn,
+                            safety_check_fn=self._safety_check,
+                        )
+                        if full_dlg.get("ok") and not be._chat_native_conflict(dialog, full_dlg):
+                            dialog = full_dlg
                 if not dialog.get("ok"):
                     open_reason = str(dialog.get("reason") or "conversation_switch_timeout")
                     self._log_job_diagnostic(
@@ -1818,6 +2429,14 @@ class ElectronAutoReplyController:
                     has_conversation_id=bool(dialog.get("conversation_id")), parser=dialog.get("chat_diagnostics", {}),
                 )
                 if not matched_open:
+                    if dialog.get("ok") and not dialog.get("native_identity_conflict"):
+                        self.sync_opened_dialog_history(
+                            dialog,
+                            archive_scope=archive_scope,
+                            name_owner=name_owner,
+                            cancel_check_fn=cancel_check_fn,
+                            trigger="opened_mismatch",
+                        )
                     msg = f"打开会话后右侧窗口身份与目标不一致（{alias}：{mismatch_reason}），已立即中止发送"
                     self._log("warning", msg)
                     outcomes.append(
@@ -1834,7 +2453,14 @@ class ElectronAutoReplyController:
                     continue
 
                 dlg_conv_id = str(dialog.get("conversation_id") or row_conv_id).strip()
-                self._capture_chat_archive(archive_scope, dialog, cancel_check_fn=cancel_check_fn)
+                self.sync_opened_dialog_history(
+                    dialog,
+                    mapping_info=mapping_info,
+                    archive_scope=archive_scope,
+                    name_owner=name_owner,
+                    cancel_check_fn=cancel_check_fn,
+                    trigger="unread_open",
+                )
                 self._observe_chat_name(name_owner, dialog)
                 if not dlg_job or dlg_job in be._PLACEHOLDER_CHAT_JOB_TITLES:
                     self._clear_pending_retry_conversation(row_conv_id)
@@ -2002,7 +2628,13 @@ class ElectronAutoReplyController:
             name_owner = platform_session[0]
             operation_session = self.operation_counts.observe() if self.operation_counts and not preview_only else None
             trace_id = uuid.uuid4().hex[:8]
-            dialog = self.boss.read_current_chat_dialog(known_job_titles=self._known_boss_job_titles())
+            if preview_only:
+                dialog = self.boss.read_current_chat_dialog(known_job_titles=self._known_boss_job_titles())
+            else:
+                dialog = self._read_dialog_full_history(
+                    known_job_titles=self._known_boss_job_titles(),
+                    safety_check_fn=self._safety_check,
+                )
             valid_id, id_reason = be._has_valid_chat_identity(dialog)
             self._log_job_diagnostic(
                 trace_id, "force_dialog_read", ok=bool(dialog.get("ok") and valid_id),
@@ -2024,12 +2656,19 @@ class ElectronAutoReplyController:
                     "message": msg,
                 }
 
-            self._capture_chat_archive(archive_scope, dialog)
             mapping_info = self._resolve_job_mapping(
                 str(dialog.get("job_title") or ""),
                 allow_active_fallback=False,
                 trace_id=trace_id,
             )
+            if not preview_only:
+                self.sync_opened_dialog_history(
+                    dialog,
+                    mapping_info=mapping_info,
+                    archive_scope=archive_scope,
+                    name_owner=name_owner,
+                    trigger="force_dialog_open",
+                )
             if not valid_id or not mapping_info.get("mapped"):
                 reason = id_reason if not valid_id else str(mapping_info.get("unmapped_reason") or "job_not_mapped")
                 msg = "当前会话身份或岗位映射无法确认，已转人工处理"

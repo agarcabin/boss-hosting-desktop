@@ -57,6 +57,24 @@ DEFAULT_LLM_PRESETS: dict[str, dict[str, str]] = {
     },
 }
 
+FOLLOWUP_DATE_RANGES: frozenset[str] = frozenset({"today", "recent_3d", "all"})
+_FOLLOWUP_AT_TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+
+
+def validate_followup_date_range(value: Any) -> str:
+    norm = str(value or "").strip().lower()
+    if norm not in FOLLOWUP_DATE_RANGES:
+        raise ValueError("invalid_followup_date_range")
+    return norm
+
+
+def validate_followup_at_time(value: Any) -> str:
+    norm = str(value or "").strip()
+    if not _FOLLOWUP_AT_TIME_RE.fullmatch(norm):
+        raise ValueError("invalid_followup_at_time")
+    return norm
+
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "version": 1,
     "llm_preset": "deepseek",
@@ -74,6 +92,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "default_max_views": 300,
     "default_min_score": 70,
     "boss_exe_path": "",
+    "followup_date_range": "today",
+    "followup_reply_peer_read_unreplied": True,
+    "followup_reply_we_unreplied": True,
+    "followup_after_greeting": True,
+    "followup_at_time_enabled": False,
+    "followup_at_time": "18:00",
 }
 
 SENSITIVE_KEYS = frozenset(secrets_dpapi.SECRET_FIELDS)
@@ -453,6 +477,17 @@ class LocalDesktopConfigProvider(ConfigProvider):
                 current[key] = url.rstrip("/")
             elif key == "llm_model":
                 current[key] = normalize_llm_model(value)
+            elif key == "followup_date_range":
+                current[key] = validate_followup_date_range(value)
+            elif key == "followup_at_time":
+                current[key] = validate_followup_at_time(value)
+            elif key in (
+                "followup_reply_peer_read_unreplied",
+                "followup_reply_we_unreplied",
+                "followup_after_greeting",
+                "followup_at_time_enabled",
+            ):
+                current[key] = bool(value)
             else:
                 current[key] = value
 

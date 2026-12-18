@@ -3118,9 +3118,10 @@ class PlatformClient:
             item.setdefault("direction", "candidate")
             item.setdefault("source", "manual")
             item.setdefault("sent_status", "sent")
+            explicit_time = str(item.get("message_time") or item.get("sent_at") or item.get("sent_at_text") or "").strip()
             item.setdefault("message_time", _utc_now_iso())
             if not item.get("client_message_id"):
-                seed = f"{candidate_uid or cname}:{idx}:{item['direction']}:{item['content']}:{item['message_time']}"
+                seed = f"{candidate_uid or cname}:{idx}:{item['direction']}:{item['content']}:{explicit_time}"
                 item["client_message_id"] = "msg-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
             normalized_msgs.append(item)
         if not normalized_msgs:

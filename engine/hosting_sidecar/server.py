@@ -58,6 +58,7 @@ import config_provider  # noqa: E402
 import electron_auto_reply  # noqa: E402
 import electron_greeting_loop  # noqa: E402
 import error_reporter as error_reporter_mod  # noqa: E402
+import followup_reply  # noqa: E402
 from hosting_sidecar import protocol  # noqa: E402
 import ledger  # noqa: E402
 from greeting_quotas import GreetingQuotas, account_key  # noqa: E402
@@ -77,6 +78,7 @@ PUSH_EVENT_METHODS = frozenset({
     "event.operation_session",
     "event.run_state",
     "event.reply_queue",
+    "event.followup_progress",
     "event.boss_window",
     "event.log",
     "event.health_alert",
@@ -215,6 +217,9 @@ class SidecarServer:
         self._retry_flush_interval_seconds: float = max(0.05, float(retry_flush_interval_seconds))
         self._retry_flush_stop = threading.Event()
         self._retry_flush_thread: threading.Thread | None = None
+        self._followup_sched_interval_seconds: float = 10.0
+        self._followup_sched_stop = threading.Event()
+        self._followup_sched_thread: threading.Thread | None = None
         self._bg_perf_stop = threading.Event()
         self._bg_perf_thread: threading.Thread | None = None
         self._bg_perf_last_attempt_at: float = 0.0
@@ -288,6 +293,24 @@ class SidecarServer:
         self.auto_reply_controller.boss_job_title_is_ambiguous = self._boss_job_title_is_ambiguous
         self.auto_reply_controller.boss_job_recruiting_status = self._boss_job_recruiting_status
 
+        self.followup_controller = followup_reply.FollowUpController(
+            boss_adapter=self.boss,
+            anomaly_monitor=self.anomaly_monitor,
+            platform_client=self.platform_client,
+            config_provider=self.provider,
+            auto_reply_controller=self.auto_reply_controller,
+            ui_lock=self._boss_ui_lock,
+            state_path=self.db_path.with_name("followup_state.json"),
+            on_log=lambda lvl, msg: self.log(
+                lvl,
+                "followup",
+                msg if str(msg).startswith("[followup]") else f"[followup] {msg}",
+            ),
+            on_event=self.emit_event,
+            on_health_alert=self.emit_health_alert,
+            is_busy_fn=lambda: self.has_active_loop() or self.is_self_check_running(),
+        )
+
         self._methods: dict[str, Callable[[dict[str, Any]], Any]] = {
             "system.health": self._rpc_system_health,
             "system.wake_boss": self._rpc_system_wake_boss,
@@ -336,6 +359,11 @@ class SidecarServer:
             "reply.mappings.save": self._rpc_reply_mappings_save,
             "reply.takeovers.list": self._rpc_reply_takeovers_list,
             "reply.records.list": self._rpc_reply_records_list,
+            "followup.config.get": self._rpc_followup_config_get,
+            "followup.config.save": self._rpc_followup_config_save,
+            "followup.start": self._rpc_followup_start,
+            "followup.stop": self._rpc_followup_stop,
+            "followup.status": self._rpc_followup_status,
             "logs.recent": self._rpc_logs_recent,
             "logs.copy_text": self._rpc_logs_copy_text,
             "logs.export": self._rpc_logs_export,
@@ -399,26 +427,43 @@ class SidecarServer:
 
     def start_retry_flush_worker(self) -> None:
         with self._lock:
-            if self._retry_flush_thread is not None and self._retry_flush_thread.is_alive():
-                return
-            self._retry_flush_stop.clear()
-            self._retry_flush_thread = threading.Thread(
-                target=self._retry_flush_loop,
-                name="platform-retry-flush-worker",
-                daemon=True,
-            )
-            self._retry_flush_thread.start()
+            if self._retry_flush_thread is None or not self._retry_flush_thread.is_alive():
+                self._retry_flush_stop.clear()
+                self._retry_flush_thread = threading.Thread(
+                    target=self._retry_flush_loop,
+                    name="platform-retry-flush-worker",
+                    daemon=True,
+                )
+                self._retry_flush_thread.start()
+            if self._followup_sched_thread is None or not self._followup_sched_thread.is_alive():
+                self._followup_sched_stop.clear()
+                self._followup_sched_thread = threading.Thread(
+                    target=self._followup_scheduler_loop,
+                    name="followup-daily-scheduler",
+                    daemon=True,
+                )
+                self._followup_sched_thread.start()
+
+    def _followup_scheduler_loop(self) -> None:
+        while not self._followup_sched_stop.wait(self._followup_sched_interval_seconds):
+            with contextlib.suppress(Exception):
+                self.followup_controller.check_scheduled_trigger()
 
     def stop_retry_flush_worker(self, timeout_seconds: float = 1.0) -> None:
         self._presence_stop.set()
         self._presence_wake.set()
         self._retry_flush_stop.set()
+        self._followup_sched_stop.set()
         self._bg_perf_stop.set()
         with self._lock:
             thread = self._retry_flush_thread
             self._retry_flush_thread = None
+            sched_thread = self._followup_sched_thread
+            self._followup_sched_thread = None
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=max(0.1, float(timeout_seconds)))
+        if sched_thread is not None and sched_thread.is_alive() and sched_thread is not threading.current_thread():
+            sched_thread.join(timeout=max(0.1, float(timeout_seconds)))
 
     def _flush_platform_retry_queue_safe(
         self,
@@ -519,6 +564,10 @@ class SidecarServer:
             not self.has_active_loop()
             and not self.is_hosting_active()
             and not self.is_self_check_running()
+            and not (
+                getattr(self, "followup_controller", None) is not None
+                and self.followup_controller.is_running()
+            )
         )
 
     def _is_yesterday_performance_synced_today(self) -> bool:
@@ -693,6 +742,9 @@ class SidecarServer:
         loop_join_s = min(1.1, max(0.2, join_budget * 0.65))
         with contextlib.suppress(Exception):
             self.auto_reply_controller.stop_standalone(join_timeout=reply_join_s)
+        with contextlib.suppress(Exception):
+            if getattr(self, "followup_controller", None) is not None:
+                self.followup_controller.stop(join_timeout=reply_join_s)
         if run_id and (loop is not None or (thread is not None and thread.is_alive())):
             try:
                 self._stop_active_loop(
@@ -839,6 +891,9 @@ class SidecarServer:
         )
 
     def _on_anomaly_freeze(self, alert: dict[str, Any], run_id: str | None) -> None:
+        if getattr(self, "followup_controller", None) is not None and self.followup_controller.is_running():
+            with contextlib.suppress(Exception):
+                self.followup_controller.stop(join_timeout=0.05)
         if not run_id:
             return
         with self._lock:
@@ -991,6 +1046,10 @@ class SidecarServer:
         if getattr(self, "auto_reply_controller", None) is not None:
             with contextlib.suppress(Exception):
                 if self.auto_reply_controller.status().get("standalone_state") == "running":
+                    return True
+        if getattr(self, "followup_controller", None) is not None:
+            with contextlib.suppress(Exception):
+                if self.followup_controller.is_running():
                     return True
         if not run_id:
             return False
@@ -2852,6 +2911,22 @@ class SidecarServer:
             "auto_start_tray": bool(st.get("auto_start_tray", False)),
             "check_beta_updates": bool(st.get("check_beta_updates", False)),
         }
+        result["followup"] = {
+            "date_range": str(st.get("followup_date_range") or followup_reply.DEFAULT_FOLLOWUP_CONFIG["date_range"]),
+            "reply_peer_read_unreplied": bool(
+                st.get("followup_reply_peer_read_unreplied", followup_reply.DEFAULT_FOLLOWUP_CONFIG["reply_peer_read_unreplied"])
+            ),
+            "reply_we_unreplied": bool(
+                st.get("followup_reply_we_unreplied", followup_reply.DEFAULT_FOLLOWUP_CONFIG["reply_we_unreplied"])
+            ),
+            "followup_after_greeting": bool(
+                st.get("followup_after_greeting", followup_reply.DEFAULT_FOLLOWUP_CONFIG["followup_after_greeting"])
+            ),
+            "followup_at_time_enabled": bool(
+                st.get("followup_at_time_enabled", followup_reply.DEFAULT_FOLLOWUP_CONFIG["followup_at_time_enabled"])
+            ),
+            "followup_at_time": str(st.get("followup_at_time") or followup_reply.DEFAULT_FOLLOWUP_CONFIG["followup_at_time"]),
+        }
         return result
 
     def _rpc_config_get(self, _params: dict[str, Any]) -> dict[str, Any]:
@@ -2861,11 +2936,26 @@ class SidecarServer:
         )
 
     def _rpc_config_save(self, params: dict[str, Any]) -> dict[str, Any]:
-        has_nested_ui = any(k in params for k in ("llm", "rag", "behavior"))
+        has_nested_ui = any(k in params for k in ("llm", "rag", "behavior", "followup"))
         if has_nested_ui:
             current_masked = (self.provider.get_settings().get("secrets") or {})
             settings_patch: dict[str, Any] = dict(params.get("settings") or {})
             secrets_patch: dict[str, Any] = dict(params.get("secrets") or {})
+
+            followup_obj = params.get("followup")
+            if isinstance(followup_obj, dict):
+                if followup_obj.get("date_range") is not None:
+                    settings_patch["followup_date_range"] = followup_obj["date_range"]
+                if followup_obj.get("reply_peer_read_unreplied") is not None:
+                    settings_patch["followup_reply_peer_read_unreplied"] = bool(followup_obj["reply_peer_read_unreplied"])
+                if followup_obj.get("reply_we_unreplied") is not None:
+                    settings_patch["followup_reply_we_unreplied"] = bool(followup_obj["reply_we_unreplied"])
+                if followup_obj.get("followup_after_greeting") is not None:
+                    settings_patch["followup_after_greeting"] = bool(followup_obj["followup_after_greeting"])
+                if followup_obj.get("followup_at_time_enabled") is not None:
+                    settings_patch["followup_at_time_enabled"] = bool(followup_obj["followup_at_time_enabled"])
+                if followup_obj.get("followup_at_time") is not None:
+                    settings_patch["followup_at_time"] = followup_obj["followup_at_time"]
 
             llm_obj = params.get("llm")
             if isinstance(llm_obj, dict):
@@ -3730,10 +3820,49 @@ class SidecarServer:
             self.emit_event("event.run_state", summary)
             self.log("info", "run", f"run_finished run_id={run_id} state={loop_state} reason={stop_reason}")
             cfg = getattr(loop, "config", None)
-            if stop_reason == "job_quotas_finished" and cfg is not None and cfg.auto_reply_enabled:
-                if not self.auto_reply_controller.is_standalone_active_or_stopping():
+            want_standalone_reply = bool(
+                stop_reason == "job_quotas_finished" and cfg is not None and cfg.auto_reply_enabled
+            )
+            normal_greeting_completed = (
+                loop_state == "completed"
+                and stop_reason in (
+                    "job_quotas_finished",
+                    "target_reached",
+                    "max_views_reached",
+                    "cards_exhausted",
+                    "no_recommend_cards",
+                )
+            )
+            is_guest = bool(
+                self.platform_client.is_authenticated
+                and not self.platform_client.offline_mode
+                and self.platform_client.is_guest
+            )
+            followup_cfg = self.followup_controller.get_config()
+            if (
+                normal_greeting_completed
+                and followup_cfg.get("followup_after_greeting")
+                and not is_guest
+                and self.anomaly_monitor.active_alert_dict() is None
+            ):
+                def _after_followup_done(res: dict[str, Any]) -> None:
+                    if want_standalone_reply and res.get("state") == "completed":
+                        if not self.auto_reply_controller.is_standalone_active_or_stopping():
+                            with contextlib.suppress(Exception):
+                                self.auto_reply_controller.start_standalone()
+
+                self.log("info", "followup", f"greeting_completed_trigger_followup run_id={run_id} reason={stop_reason}")
+                with contextlib.suppress(Exception):
+                    self.followup_controller.start(
+                        trigger="after_greeting",
+                        on_finished=_after_followup_done,
+                    )
+            else:
+                if want_standalone_reply and not self.auto_reply_controller.is_standalone_active_or_stopping():
                     with contextlib.suppress(Exception):
                         self.auto_reply_controller.start_standalone()
+                with contextlib.suppress(Exception):
+                    self.followup_controller.on_hosting_idle_boundary()
         except Exception as exc:
             err_msg = f"{type(exc).__name__}: {exc}"
             self.log("error", "electron_greeting_loop", f"loop_crashed run_id={run_id} error={err_msg}")
@@ -4427,6 +4556,16 @@ class SidecarServer:
                 inline_job_configs,
                 boss_account_label=str(params.get("boss_account_label") or "").strip(),
                 mapping_date=str(params.get("mapping_date") or "").strip() or None,
+            )
+        followup_patch_keys = (
+            "followup_after_greeting",
+            "followup_at_time_enabled",
+            "followup_at_time",
+            "followup_config",
+        )
+        if any(k in params and params.get(k) is not None for k in followup_patch_keys):
+            self.followup_controller.save_config(
+                {k: params[k] for k in followup_patch_keys if k in params and params.get(k) is not None}
             )
         # Per-job daily quotas are opt-in via `daily_quota` or `job_configs` / `multi_job`.
         quota_managed = bool(params.get("daily_quota")) or multi_job_mode
@@ -5599,6 +5738,59 @@ class SidecarServer:
     def _rpc_reply_stop(self, _params: dict[str, Any]) -> dict[str, Any]:
         return self.auto_reply_controller.stop_standalone()
 
+    # ------------------------------------------------------------------ Follow-Up Reply IPC (Tasks 3 & 4)
+
+    def _format_followup_config_response(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "config": dict(cfg),
+            **cfg,
+        }
+
+    def _rpc_followup_config_get(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return self._format_followup_config_response(self.followup_controller.get_config())
+
+    def _rpc_followup_config_save(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_guest_for_reply()
+        updated = self.followup_controller.save_config(params or {})
+        return self._format_followup_config_response(updated)
+
+    def _rpc_followup_status(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return self.followup_controller.status()
+
+    def _rpc_followup_start(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_guest_for_reply()
+        if self.has_active_loop():
+            raise protocol.ProtocolError(
+                protocol.CONFLICT,
+                "greeting_run_active_ui_busy",
+                {
+                    "active_run_id": self._active_run_id,
+                    "message": "当前正在运行自动打招呼托管，请等待招呼完成或先暂停后再手动启动跟进回复",
+                },
+            )
+        latched = self.anomaly_monitor.active_alert_dict()
+        if latched is not None and latched.get("requires_manual_resume"):
+            raise protocol.ProtocolError(
+                protocol.ANOMALY_ACTIVE,
+                f"anomaly_still_active:{latched.get('code')}",
+                {"active_alert": latched, "reason": "anomaly_still_active"},
+            )
+        p = params if isinstance(params, dict) else {}
+        overrides = {
+            k: p[k]
+            for k in ("date_range", "reply_peer_read_unreplied", "reply_we_unreplied")
+            if k in p and p[k] is not None
+        }
+        trigger = str(p.get("trigger") or "manual").strip() or "manual"
+        return self.followup_controller.start(overrides=overrides or None, trigger=trigger)
+
+    def _rpc_followup_stop(self, params: dict[str, Any]) -> dict[str, Any]:
+        join_timeout = 2.0
+        if isinstance(params, dict) and params.get("join_timeout") is not None:
+            join_timeout = max(0.05, min(10.0, float(params["join_timeout"])))
+        return self.followup_controller.stop(join_timeout=join_timeout)
+
     def _rpc_reply_force_current_dialog(self, params: dict[str, Any]) -> dict[str, Any]:
         self._assert_not_guest_for_reply()
         preview_only = bool(params.get("preview_only", False))
@@ -6298,12 +6490,17 @@ class SidecarServer:
                     "greet_completed": int(quota_snap["completed"]),
                 }
             )
+        f_cfg = self.followup_controller.get_config() if getattr(self, "followup_controller", None) is not None else dict(followup_reply.DEFAULT_FOLLOWUP_CONFIG)
         return {
             "ok": True,
             "items": items_out,
             "total_greet_target": total_greet_target,
             "auto_greet_job_count": auto_greet_count,
             "auto_reply_job_count": auto_reply_count,
+            "followup_after_greeting": bool(f_cfg["followup_after_greeting"]),
+            "followup_at_time_enabled": bool(f_cfg["followup_at_time_enabled"]),
+            "followup_at_time": str(f_cfg["followup_at_time"]),
+            "followup_config": f_cfg,
         }
 
     def _save_job_configs_internal(
@@ -6427,8 +6624,26 @@ class SidecarServer:
 
     def _rpc_platform_job_configs_save(self, params: dict[str, Any]) -> dict[str, Any]:
         items = params.get("items") if isinstance(params.get("items"), list) else params.get("job_configs")
+        followup_patch_keys = (
+            "followup_after_greeting",
+            "followup_at_time_enabled",
+            "followup_at_time",
+            "followup_config",
+        )
+        has_followup_patch = any(k in params and params.get(k) is not None for k in followup_patch_keys)
         if not isinstance(items, list):
+            if has_followup_patch:
+                self._assert_not_guest_for_reply()
+                self.followup_controller.save_config(
+                    {k: params[k] for k in followup_patch_keys if k in params and params.get(k) is not None}
+                )
+                return self._build_job_configs_snapshot()
             raise ValueError("job_configs_list_required")
+        if has_followup_patch:
+            self._assert_not_guest_for_reply()
+            self.followup_controller.save_config(
+                {k: params[k] for k in followup_patch_keys if k in params and params.get(k) is not None}
+            )
         return self._save_job_configs_internal(
             items,
             boss_account_label=str(params.get("boss_account_label") or "").strip(),

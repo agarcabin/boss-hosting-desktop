@@ -98,6 +98,10 @@ def performance_sync_state_path() -> Path:
     return state_dir() / "performance_sync_state.json"
 
 
+def followup_state_path() -> Path:
+    return state_dir() / "followup_state.json"
+
+
 def workflow_root() -> Path:
     return state_dir() / "workflow"
 
