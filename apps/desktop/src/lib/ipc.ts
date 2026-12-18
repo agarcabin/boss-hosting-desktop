@@ -574,6 +574,7 @@ const previewState: {
               code: 'WB-DEMO01',
               title: '数控车床筛选词库',
               version: 3,
+              version_label: 'v1.2',
             },
             rag_sync: {
               active_slices: 5,
@@ -594,6 +595,7 @@ const previewState: {
               code: 'WB-DEMO02',
               title: 'SMT 质检筛选词库',
               version: 2,
+              version_label: 'v1.1',
             },
             rag_sync: {
               active_slices: 0,
@@ -623,6 +625,7 @@ const previewState: {
               code: 'WB-DEMO03',
               title: '晶圆测试词库',
               version: 4,
+              version_label: 'v1.3',
             },
             rag_sync: {
               active_slices: 8,
@@ -652,6 +655,7 @@ const previewState: {
               code: 'WB-DEMO04',
               title: '装配技工词库',
               version: 2,
+              version_label: 'v1.0',
             },
             rag_sync: {
               active_slices: 4,
@@ -679,7 +683,8 @@ const previewState: {
         job_title: '数控车床操作工（示例）',
         effective_source: 'team_published',
         published_version: 3,
-        version_label: 'v3',
+        version_label: 'v1.2',
+        active_version: 'v1.2',
         version_changed: false,
         has_personal_override: false,
         override_base_version: null,
@@ -695,7 +700,8 @@ const previewState: {
         job_title: 'SMT 质检员（示例）',
         effective_source: 'local_override',
         published_version: 2,
-        version_label: 'v2',
+        version_label: 'v1.1',
+        active_version: 'v1.1',
         version_changed: false,
         has_personal_override: true,
         override_base_version: 1,
@@ -1013,16 +1019,6 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           duration_ms: 16,
         },
         {
-          id: 'boss_published_jobs',
-          key: 'boss_published_jobs',
-          title: 'BOSS 已发布岗位拉取',
-          label: 'BOSS 已发布岗位拉取',
-          status: 'passed',
-          detail: `已拉取 ${previewState.publishedJobs.length} 个已发布在招岗位（账号：演示BOSS账号）`,
-          will_navigate: true,
-          duration_ms: 420,
-        },
-        {
           id: 'secondary_display',
           key: 'secondary_display',
           title: '副屏 / 虚拟副屏检测',
@@ -1047,6 +1043,26 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
               : '预览模式配置就绪',
           will_navigate: false,
           duration_ms: 12,
+        },
+        {
+          id: 'cloud_jobs',
+          key: 'cloud_jobs',
+          title: '拉取云端岗位',
+          label: '拉取云端岗位',
+          status: 'passed',
+          detail: `已同步 ${previewState.selectorCatalog.company_count} 家企业、${previewState.selectorCatalog.job_count} 个云端岗位`,
+          will_navigate: false,
+          duration_ms: 95,
+        },
+        {
+          id: 'boss_published_jobs',
+          key: 'boss_published_jobs',
+          title: '拉取 BOSS 岗位',
+          label: '拉取 BOSS 岗位',
+          status: 'passed',
+          detail: `已拉取 ${previewState.publishedJobs.length} 个已发布在招岗位（账号：演示BOSS账号）`,
+          will_navigate: true,
+          duration_ms: 420,
         },
       ];
       const checkedAt = new Date().toLocaleTimeString();
@@ -1801,6 +1817,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       );
       const isPersonal = syncedMatch?.effective_source === 'local_override';
       const pubVer = syncedMatch?.published_version ?? 3;
+      const resolvedLabel = syncedMatch?.version_label || 'v1.2';
       const effectiveWordbook: EffectiveWordbookInfo = {
         ok: true,
         job_id: jobIdNum,
@@ -1813,13 +1830,14 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         is_personal_override: isPersonal,
         has_personal_override: isPersonal,
         published_version: pubVer,
-        version_label: syncedMatch?.version_label ?? `v${pubVer}`,
+        version_label: resolvedLabel,
+        active_version: resolvedLabel,
         version_changed: Boolean(syncedMatch?.version_changed),
         override_base_version: syncedMatch?.override_base_version ?? null,
         has_newer_team_version: Boolean(syncedMatch?.has_newer_team_version),
         display_label: isPersonal
-          ? `云端实时词库（个人草稿 · 基 v${syncedMatch?.override_base_version ?? pubVer}）`
-          : `云端实时词库（正式版 v${pubVer}）`,
+          ? `云端实时词库（个人草稿 · 基 ${resolvedLabel}）`
+          : `云端实时词库（正式版 ${resolvedLabel}）`,
       };
       const mapping: DailyMappingResult = {
         id: Date.now() % 100000,
@@ -1871,11 +1889,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         is_personal_override: false,
         has_personal_override: false,
         published_version: 3,
-        version_label: 'v3',
+        version_label: 'v1.2',
+        active_version: 'v1.2',
         version_changed: false,
         override_base_version: null,
         has_newer_team_version: false,
-        display_label: '云端实时词库（正式版 v3）',
+        display_label: '云端实时词库（正式版 v1.2）',
       };
       previewState.platformStatus.active_wordbook = fallbackWb;
       return structuredClone(fallbackWb) as T;

@@ -82,7 +82,11 @@ PUSH_EVENT_METHODS = frozenset({
     "event.health_alert",
     "event.update_status",
     "event.self_check_progress",
+    "event.boss_jobs_fetch_state",
 })
+
+_DEFAULT_BOSS_JOBS_FETCH_DURATION_MS = 4500
+_MAX_BOSS_JOBS_FETCH_TIMING_SAMPLES = 20
 
 
 def _load_version() -> dict[str, Any]:
@@ -197,6 +201,12 @@ class SidecarServer:
         self._published_jobs: list[dict[str, Any]] = []
         self._published_jobs_meta: dict[str, Any] = {}
         self._published_jobs_date: str | None = None
+        self._fetch_jobs_timings_path: Path = (
+            Path(db_path).resolve().parent / "boss_jobs_fetch_timings.json"
+            if db_path is not None
+            else state_paths.boss_jobs_fetch_timings_path()
+        )
+        self._fetch_jobs_durations_ms: list[int] = self._load_fetch_jobs_timings()
         self._performance_request_seq = 0
         self._performance_sync_origin = None
         self._last_performance = None
@@ -2076,104 +2086,270 @@ class SidecarServer:
             ]
             self._save_boss_history("monthly", body, person, today[:7])
 
+    def _load_fetch_jobs_timings(self) -> list[int]:
+        try:
+            if not self._fetch_jobs_timings_path.is_file():
+                return []
+            raw = json.loads(self._fetch_jobs_timings_path.read_text(encoding="utf-8"))
+            samples = raw.get("samples_ms") if isinstance(raw, dict) else raw
+            if not isinstance(samples, list):
+                return []
+            cleaned = [int(v) for v in samples if isinstance(v, (int, float)) and 0 < int(v) <= 120000]
+            return cleaned[-_MAX_BOSS_JOBS_FETCH_TIMING_SAMPLES:]
+        except Exception:
+            return []
+
+    def _save_fetch_jobs_timings(self, samples: list[int]) -> None:
+        try:
+            self._fetch_jobs_timings_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "samples_ms": samples[-_MAX_BOSS_JOBS_FETCH_TIMING_SAMPLES:],
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            tmp = self._fetch_jobs_timings_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, self._fetch_jobs_timings_path)
+        except Exception:
+            pass
+
+    def _compute_fetch_jobs_timing_stats(self, samples: list[int]) -> dict[str, Any]:
+        if not samples:
+            return {
+                "sample_count": 0,
+                "avg_ms": _DEFAULT_BOSS_JOBS_FETCH_DURATION_MS,
+                "median_ms": _DEFAULT_BOSS_JOBS_FETCH_DURATION_MS,
+                "p90_ms": int(round(_DEFAULT_BOSS_JOBS_FETCH_DURATION_MS * 1.25)),
+                "last_ms": None,
+                "recommended_duration_ms": _DEFAULT_BOSS_JOBS_FETCH_DURATION_MS,
+                "recent_samples_ms": [],
+                "source": "default_baseline",
+            }
+        ordered = sorted(samples)
+        n = len(ordered)
+        avg_ms = int(round(sum(ordered) / n))
+        mid = n // 2
+        median_ms = ordered[mid] if n % 2 == 1 else int(round((ordered[mid - 1] + ordered[mid]) / 2.0))
+        p90_idx = min(n - 1, max(0, int(round(0.9 * (n - 1)))))
+        p90_ms = ordered[p90_idx]
+        recommended_ms = max(1200, min(15000, int(round(avg_ms * 1.15))))
+        return {
+            "sample_count": n,
+            "avg_ms": avg_ms,
+            "median_ms": median_ms,
+            "p90_ms": p90_ms,
+            "last_ms": samples[-1],
+            "recommended_duration_ms": recommended_ms,
+            "recent_samples_ms": list(samples[-10:]),
+            "source": "moving_average",
+        }
+
+    def _fetch_jobs_timing_stats(self) -> dict[str, Any]:
+        with self._lock:
+            samples = list(getattr(self, "_fetch_jobs_durations_ms", []) or [])
+        return self._compute_fetch_jobs_timing_stats(samples)
+
+    def _record_fetch_jobs_timing(self, duration_ms: int, *, ok: bool) -> dict[str, Any]:
+        with self._lock:
+            samples = list(getattr(self, "_fetch_jobs_durations_ms", []) or [])
+            if ok and duration_ms > 0:
+                samples.append(min(120000, int(duration_ms)))
+                samples = samples[-_MAX_BOSS_JOBS_FETCH_TIMING_SAMPLES:]
+                self._fetch_jobs_durations_ms = samples
+                to_save = list(samples)
+            else:
+                to_save = None
+        if to_save is not None:
+            self._save_fetch_jobs_timings(to_save)
+        return self._compute_fetch_jobs_timing_stats(samples)
+
+    def _resolve_boss_window_rect(self, window_hint: Any = None) -> dict[str, Any] | None:
+        win = window_hint
+        if win is None:
+            win = getattr(self.boss, "bound_window", None)
+        if win is None:
+            return None
+        if isinstance(win, dict):
+            hwnd = win.get("hwnd")
+            rect = win.get("rect")
+            if isinstance(rect, (list, tuple)) and len(rect) == 4:
+                left, top, right, bottom = (int(v) for v in rect)
+                x, y = left, top
+                w, h = max(0, right - left), max(0, bottom - top)
+            else:
+                x = int(win.get("x") or win.get("left") or 0)
+                y = int(win.get("y") or win.get("top") or 0)
+                w = int(win.get("width") or 0)
+                h = int(win.get("height") or 0)
+                rect = [x, y, x + w, y + h]
+            if w <= 0 and h <= 0 and not hwnd:
+                return None
+            return {
+                "hwnd": int(hwnd) if isinstance(hwnd, int) else None,
+                "x": x,
+                "y": y,
+                "width": w,
+                "height": h,
+                "rect": [int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])],
+            }
+        hwnd_attr = getattr(win, "hwnd", None)
+        x = int(getattr(win, "left", getattr(win, "x", 0)) or 0)
+        y = int(getattr(win, "top", getattr(win, "y", 0)) or 0)
+        w = int(getattr(win, "width", 0) or 0)
+        h = int(getattr(win, "height", 0) or 0)
+        if w <= 0 and h <= 0 and not hwnd_attr:
+            return None
+        return {
+            "hwnd": int(hwnd_attr) if isinstance(hwnd_attr, int) else None,
+            "x": x,
+            "y": y,
+            "width": w,
+            "height": h,
+            "rect": [x, y, x + w, y + h],
+        }
+
     def _rpc_boss_fetch_published_jobs(self, params: dict[str, Any]) -> dict[str, Any]:
         if self.has_active_loop():
             return {**self._boss_ui_hosting_busy(), "jobs": [], "total_count": 0}
         perf_request = self._begin_performance_request() if params.get("sync_performance") else None
         allow_nav = bool(params.get("allow_navigation", True))
         include_closed = bool(params.get("include_closed", False))
-        fetch_fn = getattr(self.boss, "fetch_published_jobs", None)
-        if callable(fetch_fn):
-            with self._boss_ui_lock:
-                if self.has_active_loop():
-                    return {**self._boss_ui_hosting_busy(), "jobs": [], "total_count": 0}
-                person = self.platform_client.operation_person_stamp()
-                result = dict(fetch_fn(allow_navigation=allow_nav, include_closed=include_closed))
-        else:
-            result = {
-                "ok": True,
-                "code": "ok",
-                "message": "当前模拟适配器未提供已发布岗位列表",
-                "action_hint": "",
-                "source": "mock",
-                "account_label": "当前BOSS账号",
-                "jobs": [],
-                "total_count": 0,
-                "active_count": 0,
-                "closed_count": 0,
-                "fetched_at": time.strftime("%H:%M:%S"),
-            }
-        if isinstance(result.get("jobs"), list):
-            raw_jobs = list(result.get("jobs") or [])
-            unique_jobs = merge_boss_published_jobs([j for j in raw_jobs if isinstance(j, dict)], [])
-            filtered_jobs = [
-                j for j in unique_jobs
-                if not is_closed_job_title(
-                    str(j.get("raw_title") or j.get("title") or "")
-                )
-                and (str(j.get("status") or "active").strip().lower() == "active")
-                and str(j.get("status_label") or "开放中").strip()
-                not in ("待开放", "已关闭", "已下线", "审核未通过", "审核失败", "审核中", "已暂停")
-            ]
-            result["jobs"] = unique_jobs if include_closed else filtered_jobs
-            result["total_count"] = len(result["jobs"])
-            result["active_count"] = len(filtered_jobs)
-            result["closed_count"] = max(
-                int(result.get("closed_count") or 0) if not include_closed else 0,
-                len(unique_jobs) - len(filtered_jobs),
-            )
-            if result.get("ok") and result.get("code") == "ok" and result["jobs"]:
-                result["message"] = f"已拉取 {len(result['jobs'])} 个 BOSS 已发布岗位"
-        published_jobs = list(result.get("jobs") or [])
-        with self._lock:
-            self._published_jobs = published_jobs
-            self._published_jobs_meta = {k: v for k, v in result.items() if k != "jobs"}
-            self._published_jobs_date = platform_mod._china_today_iso() if result.get("ok") else None
-        if result.get("ok") and published_jobs:
-            if "job_management" in result.get("sources", []):
-                items = self._open_job_history_items(filtered_jobs)
-                label = self._effective_boss_account_label(str(result.get("observed_account_label") or ""))
-                account = result.get("boss_account_id")
-                for start in range(0, len(items), 100):
-                    body = {"boss_account_label": label,
-                            "items": items[start:start + 100]}
-                    if account:
-                        body["boss_account_id"] = account
-                    self._save_boss_history("open-jobs", body, person, "")
-            batch_res = self._sync_mapped_job_metrics_batch(
-                published_jobs,
-                account_label=self._effective_boss_account_label(str(result.get("account_label") or "")),
-            )
-            if batch_res is not None:
-                result["mappings_metrics_synced"] = int(batch_res.get("count") or 0)
-        if perf_request is not None and result.get("ok"):
-            result["performance_sync"] = self._sync_yesterday_performance(
-                request=perf_request,
-                force=bool(params.get("force_performance", False)),
-                allow_navigation=allow_nav,
-                require_idle=True,
-                backfill_monthly=True,
-            )
-        self.log(
-            "info" if result.get("ok") else "warn",
-            "boss_electron",
-            f"fetch_published_jobs ok={result.get('ok')} count={result.get('total_count', 0)} source={result.get('source', '')}",
+        trigger_source = str(params.get("_trigger_source") or "manual")
+        boss_window_start = self._resolve_boss_window_rect(params.get("_boss_window_hint"))
+        baseline_before = self._fetch_jobs_timing_stats()
+        t_fetch = time.monotonic()
+        self.emit_event(
+            "event.boss_jobs_fetch_state",
+            {
+                "phase": "started",
+                "active": True,
+                "source": trigger_source,
+                "step_id": "boss_published_jobs",
+                "boss_window": boss_window_start,
+                "timing_baseline": baseline_before,
+            },
         )
-        if not result.get("ok") and str(result.get("code") or "") not in (
-            "boss_not_running",
-            "boss_login_required",
-            "not_logged_in",
-            "tray_hidden",
-        ):
-            self._safe_auto_report(
-                trigger_stage="boss_fetch_jobs",
-                error_type="boss_ui_error",
-                severity="warning",
-                title=f"BOSS 已发布岗位拉取失败：{result.get('code') or 'unknown'}",
-                message=str(result.get("message") or ""),
-                context_json={"code": result.get("code"), "source": result.get("source")},
+        result: dict[str, Any] = {
+            "ok": False,
+            "code": "fetch_failed",
+            "jobs": [],
+            "total_count": 0,
+        }
+        try:
+            fetch_fn = getattr(self.boss, "fetch_published_jobs", None)
+            if callable(fetch_fn):
+                with self._boss_ui_lock:
+                    if self.has_active_loop():
+                        result = {**self._boss_ui_hosting_busy(), "jobs": [], "total_count": 0}
+                        return result
+                    person = self.platform_client.operation_person_stamp()
+                    result = dict(fetch_fn(allow_navigation=allow_nav, include_closed=include_closed))
+            else:
+                result = {
+                    "ok": True,
+                    "code": "ok",
+                    "message": "当前模拟适配器未提供已发布岗位列表",
+                    "action_hint": "",
+                    "source": "mock",
+                    "account_label": "当前BOSS账号",
+                    "jobs": [],
+                    "total_count": 0,
+                    "active_count": 0,
+                    "closed_count": 0,
+                    "fetched_at": time.strftime("%H:%M:%S"),
+                }
+            if isinstance(result.get("jobs"), list):
+                raw_jobs = list(result.get("jobs") or [])
+                unique_jobs = merge_boss_published_jobs([j for j in raw_jobs if isinstance(j, dict)], [])
+                filtered_jobs = [
+                    j for j in unique_jobs
+                    if not is_closed_job_title(
+                        str(j.get("raw_title") or j.get("title") or "")
+                    )
+                    and (str(j.get("status") or "active").strip().lower() == "active")
+                    and str(j.get("status_label") or "开放中").strip()
+                    not in ("待开放", "已关闭", "已下线", "审核未通过", "审核失败", "审核中", "已暂停")
+                ]
+                result["jobs"] = unique_jobs if include_closed else filtered_jobs
+                result["total_count"] = len(result["jobs"])
+                result["active_count"] = len(filtered_jobs)
+                result["closed_count"] = max(
+                    int(result.get("closed_count") or 0) if not include_closed else 0,
+                    len(unique_jobs) - len(filtered_jobs),
+                )
+                if result.get("ok") and result.get("code") == "ok" and result["jobs"]:
+                    result["message"] = f"已拉取 {len(result['jobs'])} 个 BOSS 已发布岗位"
+            published_jobs = list(result.get("jobs") or [])
+            with self._lock:
+                self._published_jobs = published_jobs
+                self._published_jobs_meta = {k: v for k, v in result.items() if k != "jobs"}
+                self._published_jobs_date = platform_mod._china_today_iso() if result.get("ok") else None
+            if result.get("ok") and published_jobs:
+                if "job_management" in result.get("sources", []):
+                    items = self._open_job_history_items(filtered_jobs)
+                    label = self._effective_boss_account_label(str(result.get("observed_account_label") or ""))
+                    account = result.get("boss_account_id")
+                    for start in range(0, len(items), 100):
+                        body = {"boss_account_label": label,
+                                "items": items[start:start + 100]}
+                        if account:
+                            body["boss_account_id"] = account
+                        self._save_boss_history("open-jobs", body, person, "")
+                batch_res = self._sync_mapped_job_metrics_batch(
+                    published_jobs,
+                    account_label=self._effective_boss_account_label(str(result.get("account_label") or "")),
+                )
+                if batch_res is not None:
+                    result["mappings_metrics_synced"] = int(batch_res.get("count") or 0)
+            if perf_request is not None and result.get("ok"):
+                result["performance_sync"] = self._sync_yesterday_performance(
+                    request=perf_request,
+                    force=bool(params.get("force_performance", False)),
+                    allow_navigation=allow_nav,
+                    require_idle=True,
+                    backfill_monthly=True,
+                )
+            duration_ms = max(0, int(round((time.monotonic() - t_fetch) * 1000)))
+            result["duration_ms"] = duration_ms
+            record_ms = duration_ms if (result.get("source") != "mock" and duration_ms > 0) else 0
+            timing_after = self._record_fetch_jobs_timing(record_ms, ok=bool(result.get("ok")))
+            result["timing_baseline"] = timing_after
+            self.log(
+                "info" if result.get("ok") else "warn",
+                "boss_electron",
+                f"fetch_published_jobs ok={result.get('ok')} count={result.get('total_count', 0)} source={result.get('source', '')} duration_ms={duration_ms}",
             )
-        return result
+            if not result.get("ok") and str(result.get("code") or "") not in (
+                "boss_not_running",
+                "boss_login_required",
+                "not_logged_in",
+                "tray_hidden",
+            ):
+                self._safe_auto_report(
+                    trigger_stage="boss_fetch_jobs",
+                    error_type="boss_ui_error",
+                    severity="warning",
+                    title=f"BOSS 已发布岗位拉取失败：{result.get('code') or 'unknown'}",
+                    message=str(result.get("message") or ""),
+                    context_json={"code": result.get("code"), "source": result.get("source")},
+                )
+            return result
+        finally:
+            final_duration_ms = max(0, int(round((time.monotonic() - t_fetch) * 1000)))
+            boss_window_end = self._resolve_boss_window_rect(params.get("_boss_window_hint")) or boss_window_start
+            self.emit_event(
+                "event.boss_jobs_fetch_state",
+                {
+                    "phase": "finished",
+                    "active": False,
+                    "source": trigger_source,
+                    "step_id": "boss_published_jobs",
+                    "ok": bool(result.get("ok")),
+                    "count": int(result.get("total_count") or 0),
+                    "duration_ms": final_duration_ms,
+                    "boss_window": boss_window_end,
+                    "timing_baseline": self._fetch_jobs_timing_stats(),
+                },
+            )
 
     @staticmethod
     def _open_job_history_items(jobs):
@@ -2301,33 +2477,6 @@ class SidecarServer:
                 ),
             },
         ]
-        # BOSS published jobs item
-        pub_meta = report.get("published_jobs_meta")
-        pub_jobs = report.get("published_jobs")
-        if isinstance(pub_meta, dict) and pub_meta:
-            pub_count = len(pub_jobs) if isinstance(pub_jobs, list) else int(pub_meta.get("total_count") or 0)
-            if pub_meta.get("ok") and pub_count > 0:
-                pub_status = "pass"
-                pub_detail = f"已拉取 {pub_count} 个已发布在招岗位（账号：{pub_meta.get('account_label') or '当前BOSS账号'}）"
-                pub_action = ""
-            elif state_name != "workbench_ready":
-                pub_status = "warn"
-                pub_detail = str(pub_meta.get("message") or "BOSS 登录后将自动拉取已发布岗位")
-                pub_action = str(pub_meta.get("action_hint") or "")
-            else:
-                pub_status = "warn"
-                pub_detail = str(pub_meta.get("message") or "未读取到在招岗位，请进入「职位管理」后点击重试")
-                pub_action = "fetch_published_jobs"
-            item_pub: dict[str, Any] = {
-                "key": "boss_published_jobs",
-                "label": "BOSS 已发布岗位拉取",
-                "status": pub_status,
-                "detail": pub_detail,
-            }
-            if pub_action:
-                item_pub["action"] = pub_action
-            items.append(item_pub)
-
         shot = report.get("screenshot_check")
         if isinstance(shot, dict):
             items.append(
@@ -2338,35 +2487,16 @@ class SidecarServer:
                     "detail": "窗口渲染帧正常" if shot.get("ok") else f"捕获异常：{shot.get('reason', 'unknown')}",
                 }
             )
-        cfg_view = self._format_config_response(
-            self.provider.get_settings(),
-            platform_client=self.platform_client,
-        )
-        cloud_ai_ready = self.platform_client.can_use_cloud_ai()
-        cloud_rag_ready = self.platform_client.can_use_cloud_rag()
-        ai_ok = bool(cfg_view["configured"] or cloud_ai_ready or cloud_rag_ready)
-        if cloud_ai_ready and cloud_rag_ready:
-            config_detail = "已登录云端平台，默认云端 RAG 知识库与 DeepSeek 引擎已就绪"
-        elif cloud_ai_ready:
-            config_detail = "已登录云端平台，自动匹配 DeepSeek AI 引擎"
-        elif cloud_rag_ready:
-            config_detail = (
-                f"已登录云端平台（云端 RAG 已就绪，本机模型 {cfg_view['llm']['model'] or '已配置'}）"
-                if cfg_view["llm"]["api_key_set"]
-                else "已登录云端平台，默认云端 RAG 已就绪（DeepSeek 密钥待绑定）"
+        active_alert = report.get("active_alert")
+        if isinstance(active_alert, dict):
+            items.append(
+                {
+                    "key": "anomaly",
+                    "label": "页面异常 / 人机验证",
+                    "status": "fail",
+                    "detail": str(active_alert.get("title") or active_alert.get("code") or "存在未解除异常"),
+                }
             )
-        elif cfg_view["configured"]:
-            config_detail = f"已通过 DPAPI 加密配置（模型 {cfg_view['llm']['model'] or '未命名'}）"
-        else:
-            config_detail = "尚未配置 API Key，请登录云端平台或在「设置 → 高级设置」填写"
-        items.append(
-            {
-                "key": "config",
-                "label": "AI 复盘与云端 RAG 凭据",
-                "status": "pass" if ai_ok else "warn",
-                "detail": config_detail,
-            }
-        )
         monitors = report.get("monitors")
         if not isinstance(monitors, list):
             try:
@@ -2402,16 +2532,71 @@ class SidecarServer:
         if display_action:
             disp_item["action"] = display_action
         items.append(disp_item)
-        active_alert = report.get("active_alert")
-        if isinstance(active_alert, dict):
+        cfg_view = self._format_config_response(
+            self.provider.get_settings(),
+            platform_client=self.platform_client,
+        )
+        cloud_ai_ready = self.platform_client.can_use_cloud_ai()
+        cloud_rag_ready = self.platform_client.can_use_cloud_rag()
+        ai_ok = bool(cfg_view["configured"] or cloud_ai_ready or cloud_rag_ready)
+        if cloud_ai_ready and cloud_rag_ready:
+            config_detail = "已登录云端平台，默认云端 RAG 知识库与 DeepSeek 引擎已就绪"
+        elif cloud_ai_ready:
+            config_detail = "已登录云端平台，自动匹配 DeepSeek AI 引擎"
+        elif cloud_rag_ready:
+            config_detail = (
+                f"已登录云端平台（云端 RAG 已就绪，本机模型 {cfg_view['llm']['model'] or '已配置'}）"
+                if cfg_view["llm"]["api_key_set"]
+                else "已登录云端平台，默认云端 RAG 已就绪（DeepSeek 密钥待绑定）"
+            )
+        elif cfg_view["configured"]:
+            config_detail = f"已通过 DPAPI 加密配置（模型 {cfg_view['llm']['model'] or '未命名'}）"
+        else:
+            config_detail = "尚未配置 API Key，请登录云端平台或在「设置 → 高级设置」填写"
+        items.append(
+            {
+                "key": "config",
+                "label": "AI 复盘与云端 RAG 凭据",
+                "status": "pass" if ai_ok else "warn",
+                "detail": config_detail,
+            }
+        )
+        cloud_meta = report.get("cloud_jobs_meta")
+        if isinstance(cloud_meta, dict) and cloud_meta:
             items.append(
                 {
-                    "key": "anomaly",
-                    "label": "页面异常 / 人机验证",
-                    "status": "fail",
-                    "detail": str(active_alert.get("title") or active_alert.get("code") or "存在未解除异常"),
+                    "key": "cloud_jobs",
+                    "label": "拉取云端岗位",
+                    "status": "pass" if cloud_meta.get("ok", True) else "fail",
+                    "detail": str(cloud_meta.get("detail") or "云端岗位检查完成"),
                 }
             )
+        # BOSS published jobs item (strictly last)
+        pub_meta = report.get("published_jobs_meta")
+        pub_jobs = report.get("published_jobs")
+        if isinstance(pub_meta, dict) and pub_meta:
+            pub_count = len(pub_jobs) if isinstance(pub_jobs, list) else int(pub_meta.get("total_count") or 0)
+            if pub_meta.get("ok") and pub_count > 0:
+                pub_status = "pass"
+                pub_detail = f"已拉取 {pub_count} 个已发布在招岗位（账号：{pub_meta.get('account_label') or '当前BOSS账号'}）"
+                pub_action = ""
+            elif state_name != "workbench_ready":
+                pub_status = "warn"
+                pub_detail = str(pub_meta.get("message") or "BOSS 登录后将自动拉取已发布岗位")
+                pub_action = str(pub_meta.get("action_hint") or "")
+            else:
+                pub_status = "warn"
+                pub_detail = str(pub_meta.get("message") or "未读取到在招岗位，请进入「职位管理」后点击重试")
+                pub_action = "fetch_published_jobs"
+            item_pub: dict[str, Any] = {
+                "key": "boss_published_jobs",
+                "label": "拉取 BOSS 岗位",
+                "status": pub_status,
+                "detail": pub_detail,
+            }
+            if pub_action:
+                item_pub["action"] = pub_action
+            items.append(item_pub)
         return items
 
     def _self_check_hosting_busy(self) -> dict[str, Any]:
@@ -2475,9 +2660,13 @@ class SidecarServer:
             "ok": state.get("ok"),
             "running": bool(state.get("running", False)),
             "checked_at": str(state.get("checked_at") or ""),
+            "active_step_id": state.get("active_step_id"),
+            "suggested_step_animation_ms": 500,
             "items": items,
             "cached_open_jobs": open_jobs,
             "published_jobs": open_jobs,
+            "boss_window": state.get("boss_window") or self._resolve_boss_window_rect(),
+            "boss_jobs_fetch_timing": self._fetch_jobs_timing_stats(),
         }
 
     def _init_self_check_progress(
@@ -2495,17 +2684,20 @@ class SidecarServer:
         if include_screenshot:
             steps.append({"id": "screenshot", "key": "screenshot", "title": "PrintWindow 画面捕获", "label": "PrintWindow 画面捕获", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
         steps.append({"id": "anomaly", "key": "anomaly", "title": "页面异常 / 人机验证", "label": "页面异常 / 人机验证", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
-        if fetch_jobs_flag:
-            steps.append({"id": "boss_published_jobs", "key": "boss_published_jobs", "title": "BOSS 已发布岗位拉取", "label": "BOSS 已发布岗位拉取", "status": "pending", "detail": "等待检查", "will_navigate": bool(allow_navigation), "duration_ms": None})
         steps.append({"id": "secondary_display", "key": "secondary_display", "title": "副屏 / 虚拟副屏检测", "label": "副屏 / 虚拟副屏检测", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
         steps.append({"id": "config", "key": "config", "title": "AI 复盘与云端 RAG 凭据", "label": "AI 复盘与云端 RAG 凭据", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
+        steps.append({"id": "cloud_jobs", "key": "cloud_jobs", "title": "拉取云端岗位", "label": "拉取云端岗位", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
+        if fetch_jobs_flag:
+            steps.append({"id": "boss_published_jobs", "key": "boss_published_jobs", "title": "拉取 BOSS 岗位", "label": "拉取 BOSS 岗位", "status": "pending", "detail": "等待检查", "will_navigate": bool(allow_navigation), "duration_ms": None})
         with self._lock:
             self._self_check_state = {
                 "running": True,
                 "ok": None,
                 "checked_at": "",
+                "active_step_id": None,
                 "items": [dict(s) for s in steps],
                 "cached_open_jobs": self._cached_open_jobs_list(),
+                "boss_window": self._resolve_boss_window_rect(),
             }
         self.emit_event("event.self_check_progress", self._rpc_system_self_check_status({}))
         return steps
@@ -2519,6 +2711,7 @@ class SidecarServer:
         duration_ms: int | None = None,
         running_overall: bool = True,
         overall_ok: bool | None = None,
+        boss_window: dict[str, Any] | None = None,
     ) -> None:
         with self._lock:
             state = getattr(self, "_self_check_state", None)
@@ -2532,6 +2725,9 @@ class SidecarServer:
                         item["duration_ms"] = max(0, int(duration_ms))
                     break
             state["running"] = running_overall
+            state["active_step_id"] = step_id if status == "running" else (None if not running_overall else state.get("active_step_id"))
+            if boss_window is not None:
+                state["boss_window"] = boss_window
             if overall_ok is not None:
                 state["ok"] = overall_ok
             if not running_overall:
@@ -2564,13 +2760,13 @@ class SidecarServer:
                 allow_navigation=allow_nav,
             )
             t0 = time.monotonic()
-            for sid in ("boss_proc", "boss_login", "uia3", *(["screenshot"] if include_screenshot else [])):
-                self._update_self_check_step(sid, status="running", detail="正在检测...")
+            self._update_self_check_step("boss_proc", status="running", detail="正在检测 BOSS 客户端进程...")
             with self._boss_ui_lock:
                 if self.has_active_loop():
                     return self._self_check_hosting_busy()
                 report = dict(self.boss.self_check(include_screenshot=include_screenshot))
                 dt_base_ms = int((time.monotonic() - t0) * 1000)
+                boss_win_rect = self._resolve_boss_window_rect(report.get("window"))
                 state_name_now = str(report.get("state") or "not_running")
                 main_procs_now = int(report.get("main_process_count") or 0)
                 doc_count_now = int(report.get("document_count") or 0)
@@ -2583,29 +2779,36 @@ class SidecarServer:
                         else "未运行，请点击「唤起 BOSS」"
                     ),
                     duration_ms=dt_base_ms,
+                    boss_window=boss_win_rect,
                 )
+                self._update_self_check_step("boss_login", status="running", detail="正在检测 BOSS 登录态...", boss_window=boss_win_rect)
                 self._update_self_check_step(
                     "boss_login",
                     status="passed" if state_name_now == "workbench_ready" else "failed",
                     detail=self._boss_state_summary(state_name_now),
                     duration_ms=dt_base_ms,
+                    boss_window=boss_win_rect,
                 )
+                self._update_self_check_step("uia3", status="running", detail="正在校验 Win32 UIA3 文档节点...", boss_window=boss_win_rect)
                 self._update_self_check_step(
                     "uia3",
                     status="passed" if doc_count_now > 0 else "failed",
                     detail=f"已挂载 {doc_count_now} 个网页文档节点" if doc_count_now > 0 else "暂未读取到工作台文档",
                     duration_ms=dt_base_ms,
+                    boss_window=boss_win_rect,
                 )
                 if include_screenshot:
+                    self._update_self_check_step("screenshot", status="running", detail="正在检测 PrintWindow 画面捕获...", boss_window=boss_win_rect)
                     shot_now = report.get("screenshot_check") or {}
                     self._update_self_check_step(
                         "screenshot",
                         status="passed" if shot_now.get("ok") else "failed",
                         detail="窗口渲染帧正常" if shot_now.get("ok") else f"捕获异常：{shot_now.get('reason', 'unknown')}",
                         duration_ms=dt_base_ms,
+                        boss_window=boss_win_rect,
                     )
                 t_anom = time.monotonic()
-                self._update_self_check_step("anomaly", status="running", detail="正在检查安全验证与异常弹窗...")
+                self._update_self_check_step("anomaly", status="running", detail="正在检查安全验证与异常弹窗...", boss_window=boss_win_rect)
                 anomaly_check = self.anomaly_monitor.clear_if_resolved(
                     run_id=self._active_run_id,
                     check_screenshot=False,
@@ -2620,6 +2823,7 @@ class SidecarServer:
                     else "未检测到滑块/人机验证或页面异常"
                 ),
                 duration_ms=int((time.monotonic() - t_anom) * 1000),
+                boss_window=boss_win_rect,
             )
             if active_alert is not None:
                 report["blocking_issues"] = list(report.get("blocking_issues") or [])
@@ -2629,42 +2833,9 @@ class SidecarServer:
                 report["healthy"] = False
             report["active_alert"] = active_alert
 
-            # 1) Auto-fetch BOSS published jobs during self-check (max 1 jump to 职位, never jumps to 数据)
-            if fetch_jobs_flag:
-                t_jobs = time.monotonic()
-                self._update_self_check_step("boss_published_jobs", status="running", detail="正在读取 BOSS 已上架在招岗位...")
-                if hasattr(self.boss, "fetch_published_jobs"):
-                    jobs_res = self._rpc_boss_fetch_published_jobs(
-                        {
-                            "allow_navigation": allow_nav,
-                            "include_closed": False,
-                        }
-                    )
-                    if jobs_res.get("code") == "hosting_run_active":
-                        return self._self_check_hosting_busy()
-                    report["published_jobs"] = list(jobs_res.get("jobs") or [])
-                    report["published_jobs_meta"] = {k: v for k, v in jobs_res.items() if k != "jobs"}
-                else:
-                    report["published_jobs"] = list(self._published_jobs)
-                    report["published_jobs_meta"] = dict(self._published_jobs_meta)
-                pub_cnt = len(report.get("published_jobs") or [])
-                pub_ok = bool((report.get("published_jobs_meta") or {}).get("ok", True)) and (
-                    pub_cnt > 0 or str(report.get("state") or "") == "workbench_ready"
-                )
-                self._update_self_check_step(
-                    "boss_published_jobs",
-                    status="passed" if (pub_cnt > 0 or not hasattr(self.boss, "fetch_published_jobs")) else ("passed" if pub_ok else "failed"),
-                    detail=(
-                        f"已读取 {pub_cnt} 个已上架在招岗位"
-                        if pub_cnt > 0
-                        else str((report.get("published_jobs_meta") or {}).get("message") or "当前未读取到在招岗位")
-                    ),
-                    duration_ms=int((time.monotonic() - t_jobs) * 1000),
-                )
-
-            # 2) Monitor topology & virtual display readiness check ONLY (never auto-moves BOSS to secondary)
+            # 1) Monitor topology & virtual display readiness check ONLY (never auto-moves BOSS to secondary)
             t_disp = time.monotonic()
-            self._update_self_check_step("secondary_display", status="running", detail="正在检测副屏与虚拟副屏驱动...")
+            self._update_self_check_step("secondary_display", status="running", detail="正在检测副屏与虚拟副屏驱动...", boss_window=boss_win_rect)
             monitors = report.get("monitors")
             if not isinstance(monitors, list):
                 try:
@@ -2699,21 +2870,21 @@ class SidecarServer:
             report["virtual_display_active"] = bool(vdd_status.get("virtual_active"))
             report["display_target"] = self._display_side
             report["on_secondary_display"] = self._display_side == "secondary"
-            report["ok"] = bool(report.get("healthy"))
-            report["checked_at"] = time.strftime("%H:%M:%S")
             self._update_self_check_step(
                 "secondary_display",
-                status="passed" if (secondary_available or report["vdd_driver_installed"]) else "passed",
+                status="passed",
                 detail=(
                     f"已检测到 {len(monitors)} 块显示器，副屏已就绪"
                     if secondary_available
                     else ("虚拟副屏驱动已安装，需要切副屏时自动启用" if report["vdd_driver_installed"] else "虚拟副屏未安装（可选，不影响主屏托管）")
                 ),
                 duration_ms=int((time.monotonic() - t_disp) * 1000),
+                boss_window=boss_win_rect,
             )
 
+            # 2) AI & cloud RAG credentials check
             t_cfg = time.monotonic()
-            self._update_self_check_step("config", status="running", detail="正在校验云端 AI 与 RAG 知识库凭据...")
+            self._update_self_check_step("config", status="running", detail="正在校验云端 AI 与 RAG 知识库凭据...", boss_window=boss_win_rect)
             cfg_view_now = self._format_config_response(self.provider.get_settings(), platform_client=self.platform_client)
             ai_ok_now = bool(cfg_view_now["configured"] or self.platform_client.can_use_cloud_ai() or self.platform_client.can_use_cloud_rag())
             self._update_self_check_step(
@@ -2721,7 +2892,91 @@ class SidecarServer:
                 status="passed" if ai_ok_now else "failed",
                 detail="云端 RAG 知识库与 AI 引擎已就绪" if ai_ok_now else "尚未配置云端登录或 API Key",
                 duration_ms=int((time.monotonic() - t_cfg) * 1000),
+                boss_window=boss_win_rect,
             )
+
+            # 3) Second-to-last fixed step: cloud_jobs (拉取云端岗位)
+            t_cloud = time.monotonic()
+            self._update_self_check_step("cloud_jobs", status="running", detail="正在拉取云端企业与岗位目录...", boss_window=boss_win_rect)
+            cloud_ok = True
+            cloud_company_count = 0
+            cloud_job_count = 0
+            cloud_detail = ""
+            if self.platform_client.offline_mode:
+                cloud_detail = "本机离线模式，跳过云端岗位拉取"
+            elif not self.platform_client.is_authenticated:
+                cloud_detail = "未登录云端平台，登录后自动同步云端岗位"
+            else:
+                try:
+                    cat = self.platform_client.get_selector_catalog(active_only=True)
+                    cloud_company_count = int(cat.get("company_count") or len(cat.get("items") or []))
+                    cloud_job_count = int(cat.get("job_count") or 0)
+                    cloud_detail = f"已拉取 {cloud_company_count} 家企业、{cloud_job_count} 个云端岗位"
+                except Exception as exc:
+                    cloud_ok = False
+                    cloud_detail = f"云端岗位拉取失败：{type(exc).__name__}"
+            dt_cloud_ms = int((time.monotonic() - t_cloud) * 1000)
+            report["cloud_jobs_count"] = cloud_job_count
+            report["cloud_jobs_meta"] = {
+                "ok": cloud_ok,
+                "company_count": cloud_company_count,
+                "job_count": cloud_job_count,
+                "duration_ms": dt_cloud_ms,
+                "detail": cloud_detail,
+            }
+            self._update_self_check_step(
+                "cloud_jobs",
+                status="passed" if cloud_ok else "failed",
+                detail=cloud_detail,
+                duration_ms=dt_cloud_ms,
+                boss_window=boss_win_rect,
+            )
+
+            # 4) Last fixed step: boss_published_jobs (拉取 BOSS 岗位, emits explicit start/finish signals)
+            if fetch_jobs_flag:
+                t_jobs = time.monotonic()
+                self._update_self_check_step(
+                    "boss_published_jobs",
+                    status="running",
+                    detail="正在读取 BOSS 已上架在招岗位...",
+                    boss_window=boss_win_rect,
+                )
+                if hasattr(self.boss, "fetch_published_jobs"):
+                    jobs_res = self._rpc_boss_fetch_published_jobs(
+                        {
+                            "allow_navigation": allow_nav,
+                            "include_closed": False,
+                            "_trigger_source": "self_check",
+                            "_boss_window_hint": report.get("window"),
+                        }
+                    )
+                    if jobs_res.get("code") == "hosting_run_active":
+                        return self._self_check_hosting_busy()
+                    report["published_jobs"] = list(jobs_res.get("jobs") or [])
+                    report["published_jobs_meta"] = {k: v for k, v in jobs_res.items() if k != "jobs"}
+                else:
+                    report["published_jobs"] = list(self._published_jobs)
+                    report["published_jobs_meta"] = dict(self._published_jobs_meta)
+                pub_cnt = len(report.get("published_jobs") or [])
+                pub_ok = bool((report.get("published_jobs_meta") or {}).get("ok", True)) and (
+                    pub_cnt > 0 or str(report.get("state") or "") == "workbench_ready"
+                )
+                self._update_self_check_step(
+                    "boss_published_jobs",
+                    status="passed" if (pub_cnt > 0 or not hasattr(self.boss, "fetch_published_jobs")) else ("passed" if pub_ok else "failed"),
+                    detail=(
+                        f"已读取 {pub_cnt} 个已上架在招岗位"
+                        if pub_cnt > 0
+                        else str((report.get("published_jobs_meta") or {}).get("message") or "当前未读取到在招岗位")
+                    ),
+                    duration_ms=int((time.monotonic() - t_jobs) * 1000),
+                    boss_window=boss_win_rect,
+                )
+
+            report["ok"] = bool(report.get("healthy"))
+            report["checked_at"] = time.strftime("%H:%M:%S")
+            report["boss_window"] = boss_win_rect
+            report["boss_jobs_fetch_timing"] = self._fetch_jobs_timing_stats()
 
             open_jobs_cached = self._cached_open_jobs_list()
             report["cached_open_jobs"] = open_jobs_cached
@@ -4722,7 +4977,7 @@ class SidecarServer:
                         "platform",
                         (
                             f"cloud_wordbook_loaded job_id={wb.get('job_id')} "
-                            f"source={wb.get('source')} version=v{wb.get('published_version')}"
+                            f"source={wb.get('source')} version={wb.get('version_label') or wb.get('active_version') or '未同步'}"
                         ),
                     )
                 except Exception as exc:
@@ -5141,11 +5396,12 @@ class SidecarServer:
     def _greeting_record_source(self, db: Any) -> str:
         columns = {r[1] for r in db.execute("PRAGMA table_info(assessments)")}
         assessed_at = "COALESCE(a.assessed_at, a.updated_at)" if "assessed_at" in columns else "a.updated_at"
+        resume_img_col = "a.resume_image_path" if "resume_image_path" in columns else "NULL AS resume_image_path"
         modern = f"""
             SELECT a.run_id, a.candidate_hash, a.candidate_name,
                    {assessed_at} AS assessed_at, a.updated_at,
                    a.electronic_score, a.overall_score, COALESCE(NULLIF(a.decision, ''), 'review') AS decision,
-                   a.pros, a.cons, a.electronic_evidence, ri.position AS run_position,
+                   a.pros, a.cons, a.electronic_evidence, {resume_img_col}, ri.position AS run_position,
                    NULL AS audit_id, NULL AS detail, a.rowid AS ordinal, ownership.owner AS record_owner
             FROM assessments a LEFT JOIN run_identity ri ON ri.run_id = a.run_id
             LEFT JOIN greeting_record_owners ownership
@@ -5162,7 +5418,7 @@ class SidecarServer:
             SELECT ra.run_id, NULL AS candidate_hash, '' AS candidate_name, ra.at AS assessed_at,
                    ra.at AS updated_at, NULL AS electronic_score, NULL AS overall_score,
                    SUBSTR(ra.event, 11) AS decision, NULL AS pros, NULL AS cons,
-                   NULL AS electronic_evidence, ri.position AS run_position, ra.id AS audit_id,
+                   NULL AS electronic_evidence, NULL AS resume_image_path, ri.position AS run_position, ra.id AS audit_id,
                    ra.detail, ra.id AS ordinal, ownership.owner AS record_owner
             FROM run_audit ra LEFT JOIN run_identity ri ON ri.run_id = ra.run_id
             LEFT JOIN greeting_record_owners ownership
@@ -5216,13 +5472,29 @@ class SidecarServer:
                         pass
                 dec = str(r["decision"] or ev.get("decision") or "review")
                 reason_code = str(ev.get("reason_code") or "")
-                reason_zh = str(r["cons"] or ev.get("reason_zh") or electron_greeting_loop.format_decision_reason_zh(reason_code, dec))
-                reason_zh = re.sub(r"(\d+(?:\.\d+)?)_days\s*内", r"\1 天内", reason_zh)
-                reason_zh = re.sub(r"(\d+(?:\.\d+)?)_days", r"\1 天", reason_zh)
                 hits = ev.get("hits") if isinstance(ev.get("hits"), list) else (
                     [x.strip() for x in str(r["pros"] or "").split("、") if x.strip()]
                 )
                 neg_hits = ev.get("negative_hits") if isinstance(ev.get("negative_hits"), list) else []
+                score_val = (
+                    ev["score"]
+                    if "score" in ev
+                    else (r["electronic_score"] if r["electronic_score"] is not None else r["overall_score"])
+                )
+                reason_zh = str(r["cons"] or ev.get("reason_zh") or electron_greeting_loop.format_decision_reason_zh(reason_code, dec))
+                if (
+                    dec != "sent"
+                    and ("符合要求" in reason_zh or "分值达标" in reason_zh)
+                    and "试运行" not in reason_zh
+                    and "未真实点击" not in reason_zh
+                ):
+                    reason_zh = electron_greeting_loop.format_decision_reason_zh(
+                        reason_code,
+                        dec,
+                        score_detail={"score": score_val, "hits": hits, "negative_hits": neg_hits},
+                    )
+                reason_zh = re.sub(r"(\d+(?:\.\d+)?)_days\s*内", r"\1 天内", reason_zh)
+                reason_zh = re.sub(r"(\d+(?:\.\d+)?)_days", r"\1 天", reason_zh)
                 stored_name = str(r["candidate_name"] or ev.get("candidate_name") or "").strip()
                 record_id = f"{r['run_id']}:{r['candidate_hash'][:12]}"
                 if ambiguous_ids is not None:
@@ -5256,11 +5528,7 @@ class SidecarServer:
                         "candidate_alias": alias,
                         "job_title": str(ev.get("job_title") or r["run_position"] or ""),
                         "decision": dec,
-                        "score": (
-                            ev["score"]
-                            if "score" in ev
-                            else (r["electronic_score"] if r["electronic_score"] is not None else r["overall_score"])
-                        ),
+                        "score": score_val,
                         "hits": hits[:12],
                         "negative_hits": neg_hits[:12],
                         "reason_code": reason_code,
@@ -5269,6 +5537,8 @@ class SidecarServer:
                         "ai_decision": str(ev.get("ai_decision") or ""),
                         "display": str(ev.get("display") or ""),
                         "display_label": str(ev.get("display_label") or ""),
+                        "resume_image_path": str(ev.get("resume_image_path") or r["resume_image_path"] or "") or None,
+                        "resume_highlights": ev.get("resume_highlights") if isinstance(ev.get("resume_highlights"), dict) else None,
                     }
                 )
             else:
@@ -6597,7 +6867,7 @@ class SidecarServer:
                 "platform",
                 (
                     f"wordbook_version_update wordbook_id={wb_summary.get('wordbook_id')} "
-                    f"version={wb_summary.get('version_label') or wb_summary.get('published_version')} "
+                    f"version={wb_summary.get('version_label') or wb_summary.get('active_version') or '未同步'} "
                     f"version_changed={wb_summary.get('version_changed')} "
                     f"has_personal_override={wb_summary.get('has_personal_override')}"
                 ),

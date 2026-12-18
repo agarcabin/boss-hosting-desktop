@@ -573,9 +573,10 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
       'uia3',
       'screenshot',
       'anomaly',
-      'boss_published_jobs',
       'secondary_display',
       'config',
+      'cloud_jobs',
+      'boss_published_jobs',
     ]);
     assert.equal(previewIds.includes('yesterday_performance'), false);
     assert.equal(previewIds.includes('desktop_update'), false);

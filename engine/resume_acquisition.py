@@ -59,6 +59,8 @@ class Evidence:
     fields: dict[str, str] = field(default_factory=dict)
     text: str = ""
     capture_frame: tuple[bytes, int, int] | None = field(default=None, repr=False, compare=False)
+    ocr_boxes: list[dict] = field(default_factory=list, repr=False, compare=False)
+    ocr_image_size: tuple[int, int] | None = field(default=None, repr=False, compare=False)
 
 
 def inspect_text(

@@ -66,7 +66,7 @@ import powershell_host  # noqa: E402
 import resume_acquisition  # noqa: E402
 import resume_ocr  # noqa: E402
 import resume_parser  # noqa: E402
-from resume_image import encode_bgra_to_png  # noqa: E402
+from resume_image import encode_bgra_to_png, encode_review_image  # noqa: E402
 import run_admission  # noqa: E402
 import run_safety  # noqa: E402
 import state_paths  # noqa: E402
@@ -92,16 +92,30 @@ def _parse_reason_meta(raw: str) -> tuple[str, dict[str, str], list[str]]:
     return head, kv, rest
 
 
-def format_decision_reason_zh(reason: str, status: str = "") -> str:
-    """Translate internal greeting loop reason codes into clear Chinese explanations for UI logs."""
+def format_decision_reason_zh(
+    reason: str,
+    status: str = "",
+    *,
+    score_detail: dict[str, Any] | None = None,
+) -> str:
+    """Translate internal greeting loop reason codes into clear Chinese explanations for UI logs.
+
+    Hard invariant: when ``status`` is not ``sent`` / ``greet`` (e.g. ``skipped``, ``review``,
+    ``unknown``, ``not-sent``, ``failed``), the returned summary must state the real reason why
+    greeting did not succeed and must never falsely claim the candidate passed / met requirements.
+    """
     raw = str(reason or "").strip()
+    norm_status = str(status or "").strip().lower()
+    is_non_sent = norm_status in ("skipped", "review", "unknown", "not-sent", "failed")
     if not raw:
         return {
             "sent": "规则与复盘通过，已成功发送打招呼",
             "skipped": "未满足岗位筛选条件，已自动跳过",
             "review": "存在不确定项，已转人工复核",
-            "unknown": "已触发打招呼但未收到回执确认",
-        }.get(status, "已处理")
+            "unknown": "已触发打招呼但未收到回执确认，请人工核对",
+            "not-sent": "发送前已取消或条件不满足，未打招呼",
+            "failed": "打招呼流程执行失败，未打招呼",
+        }.get(norm_status, "已处理")
     head, meta_kv, extra_parts = _parse_reason_meta(raw)
     coworker_pass = meta_kv.get("coworker_pass", "")
 
@@ -109,6 +123,38 @@ def format_decision_reason_zh(reason: str, status: str = "") -> str:
         if coworker_pass and coworker_pass not in base_text:
             return f"{base_text}（{coworker_pass}）"
         return base_text
+
+    def _ineligible_score_summary() -> str:
+        if isinstance(score_detail, dict):
+            hits = score_detail.get("hits") if isinstance(score_detail.get("hits"), list) else []
+            neg_hits = score_detail.get("negative_hits") if isinstance(score_detail.get("negative_hits"), list) else []
+            score_num = score_detail.get("score")
+            qual_num = score_detail.get("qualifying_score")
+            if not hits:
+                return "电子简历未命中正向词库关键词（0分），自动跳过"
+            if score_detail.get("positive_eligible") is False:
+                return "电子简历未满足正向词库全部必选分组，自动跳过"
+            if neg_hits and isinstance(score_num, (int, float)) and isinstance(qual_num, (int, float)):
+                return f"命中减分词后分值未达标（{int(round(score_num))}分 < {int(round(qual_num))}分），自动跳过"
+            if isinstance(score_num, (int, float)) and isinstance(qual_num, (int, float)) and score_num < qual_num:
+                return f"电子简历规则分值未达标（{int(round(score_num))}分 < {int(round(qual_num))}分），自动跳过"
+        return "电子简历未命中正向词库或分值未达标，自动跳过"
+
+    def _enforce_non_sent_invariant(text: str) -> str:
+        if not is_non_sent:
+            return text
+        if ("符合要求" in text or "分值达标" in text) and not any(
+            marker in text for marker in ("试运行", "未真实点击", "未收到", "未找到", "撤回", "取消", "未达标", "未命中")
+        ):
+            fallback = {
+                "skipped": _ineligible_score_summary(),
+                "review": "规则待复核，已转人工处理",
+                "unknown": "已触发打招呼但未收到成功回执，请人工核对",
+                "not-sent": "发送前已取消或按钮不可用，未打招呼",
+                "failed": "打招呼流程执行失败，未打招呼",
+            }.get(norm_status, "未完成打招呼")
+            return _with_coworker_pass(fallback)
+        return text
 
     exact_map = {
         "already_greeted": "推荐页卡片已显示沟通过，自动跳过",
@@ -154,6 +200,9 @@ def format_decision_reason_zh(reason: str, status: str = "") -> str:
         "ocr_empty_text": "电子简历 OCR 未识别出有效文字，转人工",
         "hr_job_eligible": "命中电子简历正向词库且分值达标，符合要求",
         "hr_job": "命中电子简历正向词库且分值达标，符合要求",
+        "hr_job_positive_miss": "电子简历未命中正向词库关键词（0分），自动跳过",
+        "hr_job_group_incomplete": "电子简历未满足正向词库全部必选分组，自动跳过",
+        "hr_job_below_threshold": "电子简历规则分值低于岗位合格线，自动跳过",
         "hr_job_ineligible": "未满足电子简历词库条件，自动跳过",
         "negative_below_threshold": "命中减分词后低于合格线，自动跳过",
         "ai_overall_review_suitable": "AI 整体复盘判定合适，建议打招呼",
@@ -166,13 +215,33 @@ def format_decision_reason_zh(reason: str, status: str = "") -> str:
         "communication_boss_unknown": "沟通率未知，按配置跳过",
         "analyzer_absent": "缺少牛人分析器信息，按配置跳过",
         "greeting_button_unavailable": "未找到可点击的「打招呼」按钮，转人工",
-        "dry_run_eligible": "试运行校验通过（符合打招呼条件，未真实点击）",
+        "greeting_dispatch_unavailable": "未找到可点击的「打招呼」按钮或发送条件不可用，未打招呼",
+        "greeting_dispatch_revoked": "发送前因暂停或停止撤回打招呼，未打招呼",
+        "dry_run_eligible": "试运行模式未真实点击打招呼（规则校验通过）",
         "llm_auth_circuit_open": "AI 复盘鉴权熔断，已暂停并转人工",
     }
     if any("button_flipped_to:" in p or "overlay_button_flipped_to:" in p for p in ([head] + extra_parts)):
-        return _with_coworker_pass("规则与复盘通过，已确认打招呼成功")
+        return _enforce_non_sent_invariant(_with_coworker_pass("规则与复盘通过，已确认打招呼成功"))
+    if is_non_sent and head in ("hr_job", "hr_job_eligible", "ai_overall_review_suitable"):
+        if norm_status == "skipped":
+            return _with_coworker_pass(_ineligible_score_summary())
+        if norm_status == "unknown":
+            return _with_coworker_pass("规则通过但未收到打招呼成功回执，请人工核对")
+        if norm_status == "not-sent":
+            return _with_coworker_pass("规则通过但发送前已取消或按钮不可用，未打招呼")
+        return _with_coworker_pass("规则待复核，已转人工处理")
+    if head == "ai_overall_review_unsuitable":
+        ai_detail = meta_kv.get("ai_reason", "").strip()
+        base_msg = f"AI 整体复盘判定不合适（{ai_detail}），自动跳过" if ai_detail else exact_map[head]
+        return _with_coworker_pass(base_msg)
+    if head in ("hr_job_below_threshold", "negative_below_threshold") and isinstance(score_detail, dict):
+        score_num = score_detail.get("score")
+        qual_num = score_detail.get("qualifying_score")
+        if isinstance(score_num, (int, float)) and isinstance(qual_num, (int, float)):
+            prefix = "命中减分词后低于合格线" if head == "negative_below_threshold" else "电子简历规则分值低于岗位合格线"
+            return _with_coworker_pass(f"{prefix}（{int(round(score_num))}分 < {int(round(qual_num))}分），自动跳过")
     if head in exact_map:
-        return _with_coworker_pass(exact_map[head])
+        return _enforce_non_sent_invariant(_with_coworker_pass(exact_map[head]))
     if head.startswith("coworker_within_or_exactly_"):
         cw_at = meta_kv.get("coworker_at", "")
         cw_days = meta_kv.get("days_ago", "")
@@ -195,7 +264,7 @@ def format_decision_reason_zh(reason: str, status: str = "") -> str:
         return f"同事记录读取异常（{head.split(':', 1)[1]}），转人工"
     cleaned = re.sub(r"(\d+(?:\.\d+)?)_days\s*内", r"\1 天内", raw)
     cleaned = re.sub(r"(\d+(?:\.\d+)?)_days", r"\1 天", cleaned)
-    return _with_coworker_pass(llm_client.redact_pii(cleaned)[:180])
+    return _enforce_non_sent_invariant(_with_coworker_pass(llm_client.redact_pii(cleaned)[:180]))
 
 
 _NON_NAME_TOKEN_KEYWORDS: tuple[str, ...] = (
@@ -1220,6 +1289,48 @@ class ElectronGreetingLoop:
         on_sec = bool(getattr(self.boss, "is_on_secondary_display", lambda: False)())
         return ("secondary", "副屏") if on_sec else ("primary", "主屏")
 
+    def _cache_resume_capture_image(
+        self,
+        candidate_id: str,
+        capture_frame: tuple[bytes, int, int] | None,
+    ) -> str:
+        """Persist one identity-verified WebP resume screenshot in the 7-day local capture cache."""
+        if capture_frame is None:
+            return ""
+        try:
+            raw, _mime, ext = encode_review_image(*capture_frame)
+            if not raw:
+                return ""
+            cache_dir = state_paths.resume_capture_cache_dir()
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            run_tag = re.sub(r"[^A-Za-z0-9_-]", "", str(self._run_id or "run"))[:24] or "run"
+            digest = hashlib.sha256(f"{self._run_id}\x00{candidate_id}".encode("utf-8")).hexdigest()[:16]
+            out_path = cache_dir / f"resume_{run_tag}_{digest}.{ext}"
+            tmp_path = out_path.with_suffix(f".{ext}.tmp")
+            tmp_path.write_bytes(raw)
+            os.replace(tmp_path, out_path)
+            return str(out_path)
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _build_resume_highlights(
+        evidence: resume_acquisition.Evidence | None,
+        score_detail: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if evidence is None:
+            return None
+        boxes = getattr(evidence, "ocr_boxes", None)
+        size = getattr(evidence, "ocr_image_size", None)
+        if not boxes or not isinstance(size, tuple) or len(size) != 2:
+            return None
+        return resume_ocr.build_resume_highlights(
+            ocr_boxes=boxes,
+            image_width=int(size[0]),
+            image_height=int(size[1]),
+            score_detail=score_detail,
+        )
+
     def _ledger_record_candidate(
         self,
         candidate_id: str,
@@ -1233,12 +1344,14 @@ class ElectronGreetingLoop:
         duration_seconds: float | None = None,
         ai_decision: str = "",
         ocr_text: str = "",
+        resume_image_path: str = "",
+        resume_highlights: dict[str, Any] | None = None,
     ) -> None:
         if status not in ("pending", "sent", "not-sent", "unknown", "skipped", "review"):
             status = "review"
         stamp = ledger.iso(self._clock())
         reason_clean = llm_client.redact_pii(str(reason or ""))[:240]
-        reason_zh = format_decision_reason_zh(reason_clean, status)
+        reason_zh = format_decision_reason_zh(reason_clean, status, score_detail=score_detail)
         exact_boss_name = _extract_boss_candidate_name(card=card, overlay=overlay, ocr_text=ocr_text)
         alias = exact_boss_name or _extract_candidate_alias(card, candidate_id, overlay=overlay, ocr_text=ocr_text)
         account = self._read_display_name_account()
@@ -1288,6 +1401,8 @@ class ElectronGreetingLoop:
             "ai_decision": str(ai_decision or ""),
             "display": disp_side,
             "display_label": disp_zh,
+            "resume_image_path": str(resume_image_path or "") or None,
+            "resume_highlights": resume_highlights if isinstance(resume_highlights, dict) else None,
         }
         status_label = {
             "sent": "已打招呼",
@@ -1394,14 +1509,18 @@ class ElectronGreetingLoop:
                         db.execute("ALTER TABLE assessments ADD COLUMN assessed_at TEXT")
                     if "hard_requirements" not in existing_cols:
                         db.execute("ALTER TABLE assessments ADD COLUMN hard_requirements TEXT NOT NULL DEFAULT ''")
+                    if "resume_image_path" not in existing_cols:
+                        db.execute("ALTER TABLE assessments ADD COLUMN resume_image_path TEXT")
                     hard_req = "pass" if status == "sent" else (reason_clean[:120] or status)
                     overall_score_not_null = score_val if score_val is not None else 0
+                    stored_image_path = str(resume_image_path or "") or None
                     db.execute(
                         """INSERT INTO assessments(
                                run_id, candidate_hash, candidate_name, started_at, ended_at,
                                electronic_score, electronic_evidence, overall_score, hard_requirements,
-                               decision, pros, cons, electronic_enabled, send_status, updated_at, assessed_at
-                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               decision, pros, cons, electronic_enabled, send_status, resume_image_path,
+                               updated_at, assessed_at
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                            ON CONFLICT(run_id, candidate_hash) DO UPDATE SET
                                candidate_name = excluded.candidate_name,
                                ended_at = excluded.ended_at,
@@ -1413,6 +1532,7 @@ class ElectronGreetingLoop:
                                pros = excluded.pros,
                                cons = excluded.cons,
                                send_status = excluded.send_status,
+                               resume_image_path = COALESCE(excluded.resume_image_path, assessments.resume_image_path),
                                updated_at = excluded.updated_at,
                                assessed_at = excluded.assessed_at""",
                         (
@@ -1430,6 +1550,7 @@ class ElectronGreetingLoop:
                             reason_zh,
                             1 if electronic_opened else 0,
                             status,
+                            stored_image_path,
                             stamp,
                             stamp,
                         ),
@@ -1719,6 +1840,7 @@ class ElectronGreetingLoop:
         coworker_result: dict[str, Any] | None = None,
         captured_at: datetime | None = None,
         capture_frame: tuple[bytes, int, int] | None = None,
+        resume_highlights: dict[str, Any] | None = None,
     ) -> None:
         if self._platform_reporter is None:
             return
@@ -1761,6 +1883,8 @@ class ElectronGreetingLoop:
             "resume_profile_json": profile,
             "ocr_text": profile["ocr_text"],
         }
+        if isinstance(resume_highlights, dict):
+            record["resume_highlights"] = resume_highlights
         try:
             if capture_frame is not None:
                 try:
@@ -2369,10 +2493,15 @@ class ElectronGreetingLoop:
                 return Evidence(best.status, "capture", "resume_scroll_top_unconfirmed", best.fields, best.text)
 
         captured_frame: tuple[bytes, int, int] | None = None
+        captured_ocr_boxes: list[dict[str, Any]] = []
+        captured_ocr_size: tuple[int, int] | None = None
 
         def _attach_frame(ev: resume_acquisition.Evidence) -> resume_acquisition.Evidence:
             if captured_frame is not None and not (ev.status == "unknown" and ev.stage == "identity"):
                 ev.capture_frame = captured_frame
+                if captured_ocr_boxes and captured_ocr_size is not None:
+                    ev.ocr_boxes = list(captured_ocr_boxes)
+                    ev.ocr_image_size = captured_ocr_size
             return ev
 
         def _evaluate_ocr_text(
@@ -2456,6 +2585,10 @@ class ElectronGreetingLoop:
                     best.fields, best.text,
                 ))
             text = raw if isinstance(raw, str) else str(raw.get("text") or "") if isinstance(raw, dict) else ""
+            raw_boxes = raw.get("boxes") if isinstance(raw, dict) and isinstance(raw.get("boxes"), list) else []
+            if page_idx == 0 and raw_boxes and cap_w > 0 and cap_h > 0:
+                captured_ocr_boxes = [dict(b) for b in raw_boxes if isinstance(b, dict)]
+                captured_ocr_size = (cap_w, cap_h)
             after_ocr = self._refresh_resume_identity(overlay)
             if after_ocr is None:
                 return Evidence("unknown", "identity", "resume_identity_changed_after_ocr")
@@ -2506,6 +2639,10 @@ class ElectronGreetingLoop:
                         )
                         if fb_rank > primary_rank:
                             merged, evidence, has_identity_anchor, eval_err = fb_merged, fb_ev, fb_anchored, fb_err
+                            if page_idx == 0:
+                                fb_boxes = fb_raw.get("boxes") if isinstance(fb_raw, dict) and isinstance(fb_raw.get("boxes"), list) else []
+                                captured_ocr_boxes = [dict(b) for b in fb_boxes if isinstance(b, dict)]
+                                captured_ocr_size = (cap_w, cap_h) if captured_ocr_boxes else None
 
             if merged is None or evidence is None:
                 stage = "capture" if eval_err == "resume_page_overlap_unconfirmed" else "parse"
@@ -2617,11 +2754,27 @@ class ElectronGreetingLoop:
 
             if applied.get("eligible"):
                 return "greet", "ai_overall_review_suitable", applied
-            return "skipped", "ai_overall_review_unsuitable", applied
+            ai_reject_detail = llm_client.redact_pii(str(applied.get("ai_review_reason") or "")).replace("|", "；").strip()[:100]
+            reject_reason = (
+                f"ai_overall_review_unsuitable|ai_reason={ai_reject_detail}"
+                if ai_reject_detail
+                else "ai_overall_review_unsuitable"
+            )
+            return "skipped", reject_reason, applied
 
         if result.get("eligible"):
             return "greet", str(result.get("trigger") or "hr_job_eligible"), result
-        return "skipped", str(result.get("trigger") or "hr_job_ineligible"), result
+        raw_trigger = str(result.get("trigger") or "").strip()
+        if raw_trigger in ("", "hr_job", "hr_job_eligible"):
+            hits = result.get("hits") if isinstance(result.get("hits"), list) else []
+            neg_hits = result.get("negative_hits") if isinstance(result.get("negative_hits"), list) else []
+            if not result.get("positive_eligible", True):
+                raw_trigger = "hr_job_positive_miss" if not hits else "hr_job_group_incomplete"
+            elif neg_hits:
+                raw_trigger = "negative_below_threshold"
+            else:
+                raw_trigger = "hr_job_below_threshold"
+        return "skipped", raw_trigger, result
 
     def _evaluate_open_overlay(
         self,
@@ -2846,6 +2999,7 @@ class ElectronGreetingLoop:
             if ocr_resolved_name:
                 oid, osig, oacc, _, ogeek = self._verified_outcome_identity
                 self._verified_outcome_identity = (oid, osig, oacc, ocr_resolved_name, ogeek)
+        cached_resume_image_path = self._cache_resume_capture_image(candidate_id, evidence.capture_frame)
         if evidence.status != "complete":
             self._record_resume_attempt(candidate_id, attempt_id, evidence)
             ocr_reason = evidence.reason
@@ -2859,6 +3013,7 @@ class ElectronGreetingLoop:
                 overlay=overlay,
                 duration_seconds=self._monotonic() - opened_at,
                 ocr_text=source_ocr_text,
+                resume_image_path=cached_resume_image_path,
             )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": ocr_reason}
@@ -2905,6 +3060,7 @@ class ElectronGreetingLoop:
                 score_detail=score_detail,
                 duration_seconds=self._monotonic() - opened_at,
                 ai_decision="circuit_open",
+                resume_image_path=cached_resume_image_path,
             )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": "llm_auth_circuit_open"}
@@ -2928,6 +3084,7 @@ class ElectronGreetingLoop:
             )
             raise
 
+        resume_highlights = self._build_resume_highlights(evidence, score_detail)
         if reason.startswith("ai_overall_review"):
             ai_decision = decision
             ai_reason = reason
@@ -2970,6 +3127,8 @@ class ElectronGreetingLoop:
                 duration_seconds=self._monotonic() - opened_at,
                 ai_decision=ai_decision,
                 ocr_text=source_ocr_text,
+                resume_image_path=cached_resume_image_path,
+                resume_highlights=resume_highlights,
             )
             summary.candidate_outcomes.append(
                 {
@@ -2995,6 +3154,7 @@ class ElectronGreetingLoop:
                 ocr_text=source_ocr_text,
                 captured_at=ocr_started_dt,
                 capture_frame=evidence.capture_frame,
+                resume_highlights=resume_highlights,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -3013,6 +3173,8 @@ class ElectronGreetingLoop:
                 duration_seconds=self._monotonic() - opened_at,
                 ai_decision=ai_decision,
                 ocr_text=source_ocr_text,
+                resume_image_path=cached_resume_image_path,
+                resume_highlights=resume_highlights,
             )
             summary.candidate_outcomes.append(
                 {
@@ -3038,6 +3200,7 @@ class ElectronGreetingLoop:
                 ocr_text=source_ocr_text,
                 captured_at=ocr_started_dt,
                 capture_frame=evidence.capture_frame,
+                resume_highlights=resume_highlights,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -3057,6 +3220,8 @@ class ElectronGreetingLoop:
                 duration_seconds=self._monotonic() - opened_at,
                 ai_decision=ai_decision,
                 ocr_text=source_ocr_text,
+                resume_image_path=cached_resume_image_path,
+                resume_highlights=resume_highlights,
             )
             summary.candidate_outcomes.append(
                 {
@@ -3082,6 +3247,7 @@ class ElectronGreetingLoop:
                 ocr_text=source_ocr_text,
                 captured_at=ocr_started_dt,
                 capture_frame=evidence.capture_frame,
+                resume_highlights=resume_highlights,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -3100,6 +3266,8 @@ class ElectronGreetingLoop:
                 duration_seconds=self._monotonic() - opened_at,
                 ai_decision=ai_decision,
                 ocr_text=source_ocr_text,
+                resume_image_path=cached_resume_image_path,
+                resume_highlights=resume_highlights,
             )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "review", "reason": "greeting_button_unavailable"}
@@ -3120,6 +3288,7 @@ class ElectronGreetingLoop:
                 ocr_text=source_ocr_text,
                 captured_at=ocr_started_dt,
                 capture_frame=evidence.capture_frame,
+                resume_highlights=resume_highlights,
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -3154,8 +3323,10 @@ class ElectronGreetingLoop:
                     summary.skipped += 1
                     self._ledger_record_candidate(
                         candidate_id, status="not-sent", electronic_opened=True,
-                        reason="greeting_dispatch_unavailable", card=card, overlay=overlay,
-                        ocr_text=source_ocr_text,
+                        reason=_with_pass_note("greeting_dispatch_unavailable"), card=card, overlay=overlay,
+                        score_detail=score_detail, duration_seconds=self._monotonic() - opened_at,
+                        ai_decision=ai_decision, ocr_text=source_ocr_text,
+                        resume_image_path=cached_resume_image_path, resume_highlights=resume_highlights,
                     )
                     if close_when_done:
                         self._close_resume_overlay(overlay)
@@ -3215,10 +3386,11 @@ class ElectronGreetingLoop:
                     else:
                         summary.review += 1
                     self._ledger_record_candidate(
-                        candidate_id, status=status, electronic_opened=True, reason=reason,
-                        card=card, overlay=overlay,
+                        candidate_id, status=status, electronic_opened=True, reason=_with_pass_note(reason),
+                        card=card, overlay=overlay, score_detail=score_detail,
                         duration_seconds=self._monotonic() - opened_at,
-                        ocr_text=source_ocr_text,
+                        ai_decision=ai_decision, ocr_text=source_ocr_text,
+                        resume_image_path=cached_resume_image_path, resume_highlights=resume_highlights,
                     )
                     summary.candidate_outcomes.append(
                         {"candidate_id": candidate_id, "status": status, "reason": reason}
@@ -3259,6 +3431,8 @@ class ElectronGreetingLoop:
             duration_seconds=self._monotonic() - opened_at,
             ai_decision=ai_decision,
             ocr_text=source_ocr_text,
+            resume_image_path=cached_resume_image_path,
+            resume_highlights=resume_highlights,
         )
         summary.candidate_outcomes.append(
             {
@@ -3284,6 +3458,7 @@ class ElectronGreetingLoop:
             ocr_text=source_ocr_text,
             captured_at=ocr_started_dt,
             capture_frame=evidence.capture_frame,
+            resume_highlights=resume_highlights,
         )
         if token and final_status not in ("sent", "not-sent"):
             raise _LoopHalt("greeting_receipt_pending")

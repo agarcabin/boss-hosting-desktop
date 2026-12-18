@@ -213,12 +213,12 @@ def _extract_box_bounds(box: Any) -> tuple[float, float, float, float]:
     return (0.0, 0.0, 0.0, 0.0)
 
 
-def assemble_rapidocr_lines(
+def _filter_and_order_rapidocr_rows(
     items: list[tuple[tuple[float, float, float, float], str, float]],
     *,
     image_width: int,
-) -> list[str]:
-    """Order RapidOCR boxes into reading-order lines and drop narrow left-margin TOC jump labels."""
+) -> list[list[tuple[tuple[float, float, float, float], str, float]]]:
+    """Filter left-margin TOC jump labels and group RapidOCR boxes into reading-order rows."""
     if not items:
         return []
     width = max(1.0, float(image_width))
@@ -261,13 +261,288 @@ def assemble_rapidocr_lines(
         else:
             rows.append([entry])
 
-    lines: list[str] = []
     for row in rows:
         row.sort(key=lambda e: e[0][0])
+    return rows
+
+
+def assemble_rapidocr_lines(
+    items: list[tuple[tuple[float, float, float, float], str, float]],
+    *,
+    image_width: int,
+) -> list[str]:
+    """Order RapidOCR boxes into reading-order lines and drop narrow left-margin TOC jump labels."""
+    rows = _filter_and_order_rapidocr_rows(items, image_width=image_width)
+    lines: list[str] = []
+    for row in rows:
         joined = " ".join(e[1] for e in row if e[1]).strip()
         if joined:
             lines.append(joined)
     return lines
+
+
+def assemble_rapidocr_boxes(
+    items: list[tuple[tuple[float, float, float, float], str, float]],
+    *,
+    image_width: int,
+) -> list[dict[str, Any]]:
+    """Return reading-order RapidOCR text boxes (with TOC labels removed) for coordinate mapping."""
+    rows = _filter_and_order_rapidocr_rows(items, image_width=image_width)
+    boxes: list[dict[str, Any]] = []
+    for row in rows:
+        for bounds, text, score in row:
+            cleaned = str(text or "").strip()
+            if not cleaned:
+                continue
+            left, top, right, bottom = bounds
+            boxes.append({
+                "text": cleaned,
+                "box": [round(float(left), 2), round(float(top), 2), round(float(right), 2), round(float(bottom), 2)],
+                "score": round(float(score), 4),
+            })
+    return boxes
+
+
+def _char_display_weight(ch: str) -> float:
+    """Approximate relative horizontal advance width for proportional sub-box narrowing."""
+    if not ch or ch.isspace():
+        return 0.6
+    code = ord(ch)
+    if code <= 0x7F:
+        return 1.0
+    # CJK Unified Ideographs, CJK punctuation, Fullwidth Forms
+    return 2.0
+
+
+def _find_keyword_spans(source_text: str, keyword: str) -> list[tuple[int, int]]:
+    """Find all case-insensitive spans of ``keyword`` inside ``source_text`` (tolerating OCR spaces)."""
+    kw = str(keyword or "").strip()
+    if not source_text or not kw:
+        return []
+    src_fold = source_text.casefold()
+    kw_fold = kw.casefold()
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while True:
+        idx = src_fold.find(kw_fold, start)
+        if idx < 0:
+            break
+        spans.append((idx, idx + len(kw_fold)))
+        start = idx + max(1, len(kw_fold))
+    if spans:
+        return spans
+
+    # Fallback: collapse internal whitespace in both source and keyword to handle OCR spacing
+    kw_compact = _COMPACT_WS_RE.sub("", kw_fold)
+    if not kw_compact:
+        return []
+    compact_chars: list[str] = []
+    index_map: list[int] = []
+    for idx, ch in enumerate(src_fold):
+        if ch.isspace():
+            continue
+        compact_chars.append(ch)
+        index_map.append(idx)
+    compact_src = "".join(compact_chars)
+    c_start = 0
+    while True:
+        c_idx = compact_src.find(kw_compact, c_start)
+        if c_idx < 0:
+            break
+        orig_start = index_map[c_idx]
+        orig_end = index_map[c_idx + len(kw_compact) - 1] + 1
+        spans.append((orig_start, orig_end))
+        c_start = c_idx + max(1, len(kw_compact))
+    return spans
+
+
+def _extract_keyword_spec_list(
+    score_detail: dict[str, Any] | None,
+) -> list[tuple[str, str, int, str]]:
+    """Resolve ``(keyword, kind, score_delta, label)`` entries from a rule scoring detail dict."""
+    if not isinstance(score_detail, dict):
+        return []
+
+    specs: list[tuple[str, str, int, str]] = []
+    raw_pos = score_detail.get("hits") if isinstance(score_detail.get("hits"), list) else []
+    raw_neg = score_detail.get("negative_hits") if isinstance(score_detail.get("negative_hits"), list) else []
+
+    # Resolve unique positive keywords preserving order
+    pos_entries: list[tuple[str, int | None]] = []
+    seen_pos: set[str] = set()
+    for entry in raw_pos:
+        if isinstance(entry, str):
+            word = entry.strip()
+            explicit_delta = None
+        elif isinstance(entry, dict):
+            word = str(entry.get("word") or entry.get("keyword") or entry.get("company") or "").strip()
+            raw_d = entry.get("score_delta", entry.get("weight", entry.get("points")))
+            explicit_delta = int(round(float(raw_d))) if isinstance(raw_d, (int, float)) else None
+        else:
+            continue
+        if not word:
+            continue
+        key = word.casefold()
+        if key in seen_pos:
+            continue
+        seen_pos.add(key)
+        pos_entries.append((word, explicit_delta))
+
+    score_before = score_detail.get("score_before_experience")
+    base_pos_total = int(round(float(score_before))) if isinstance(score_before, (int, float)) else 0
+    if base_pos_total <= 0 and isinstance(score_detail.get("score"), (int, float)):
+        neg_pen = int(round(float(score_detail.get("negative_penalty") or 0)))
+        base_pos_total = max(0, int(round(float(score_detail["score"]))) + neg_pen)
+
+    pos_count = len(pos_entries)
+    for idx, (word, explicit_delta) in enumerate(pos_entries):
+        if explicit_delta is not None:
+            delta = explicit_delta
+        elif base_pos_total > 0 and pos_count > 0:
+            if pos_count == 1:
+                delta = base_pos_total
+            elif base_pos_total >= 60:
+                # Mirror hr_job.keyword_score: primary hit establishes qualifying base, extra unique hits +2
+                primary = max(2, base_pos_total - 2 * (pos_count - 1))
+                delta = primary if idx == 0 else 2
+            else:
+                delta = max(1, int(round(base_pos_total / pos_count)))
+        else:
+            delta = 10
+        label = f"+{delta}" if delta > 0 else "命中"
+        specs.append((word, "positive", delta, label))
+
+    # Resolve unique negative / veto keywords preserving order
+    is_vetoed = bool(score_detail.get("vetoed"))
+    neg_entries: list[tuple[str, int | None, bool]] = []
+    seen_neg: set[str] = set()
+    for entry in raw_neg:
+        if isinstance(entry, str):
+            word = entry.strip()
+            explicit_delta = None
+            entry_veto = is_vetoed
+        elif isinstance(entry, dict):
+            word = str(entry.get("word") or entry.get("keyword") or entry.get("company") or "").strip()
+            raw_d = entry.get("score_delta", entry.get("penalty", entry.get("weight")))
+            explicit_delta = -abs(int(round(float(raw_d)))) if isinstance(raw_d, (int, float)) else None
+            entry_veto = bool(entry.get("veto") or entry.get("kind") == "veto" or is_vetoed)
+        else:
+            continue
+        if not word:
+            continue
+        key = word.casefold()
+        if key in seen_neg:
+            continue
+        seen_neg.add(key)
+        neg_entries.append((word, explicit_delta, entry_veto))
+
+    neg_penalty_total = score_detail.get("negative_penalty")
+    per_neg_default = (
+        -max(1, int(round(float(neg_penalty_total) / len(neg_entries))))
+        if isinstance(neg_penalty_total, (int, float)) and float(neg_penalty_total) > 0 and neg_entries
+        else -10
+    )
+    for word, explicit_delta, entry_veto in neg_entries:
+        if entry_veto:
+            delta = explicit_delta if explicit_delta is not None else 0
+            label = "否决"
+        else:
+            delta = explicit_delta if explicit_delta is not None else per_neg_default
+            label = f"{delta}" if delta < 0 else "否决"
+        specs.append((word, "negative", delta, label))
+
+    return specs
+
+
+def build_resume_highlights(
+    *,
+    ocr_boxes: list[dict[str, Any]] | None,
+    image_width: int,
+    image_height: int,
+    score_detail: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Compute normalized ``resume_highlights`` coordinates from RapidOCR boxes and rule hits.
+
+    Contract (version 1):
+    ``{"version": 1, "image_width": W, "image_height": H, "items": [{keyword, kind, score_delta, label, source_text, x, y, w, h}]}``
+    where ``x, y, w, h`` are normalized to ``[0.0, 1.0]`` and horizontally narrowed to the matched
+    keyword's proportional character span inside its OCR text box.
+    """
+    if image_width <= 0 or image_height <= 0 or not ocr_boxes:
+        return None
+
+    img_w = float(image_width)
+    img_h = float(image_height)
+    specs = _extract_keyword_spec_list(score_detail)
+    items: list[dict[str, Any]] = []
+    seen_boxes: set[tuple[str, str, float, float]] = set()
+
+    for box_entry in ocr_boxes:
+        if not isinstance(box_entry, dict):
+            continue
+        source_text = str(box_entry.get("text") or "").strip()
+        raw_box = box_entry.get("box")
+        if not source_text or not isinstance(raw_box, (list, tuple)) or len(raw_box) < 4:
+            continue
+        left, top, right, bottom = _extract_box_bounds(raw_box)
+        left = max(0.0, min(img_w, left))
+        right = max(left, min(img_w, right))
+        top = max(0.0, min(img_h, top))
+        bottom = max(top, min(img_h, bottom))
+        box_w = right - left
+        box_h = bottom - top
+        if box_w <= 0.0 or box_h <= 0.0:
+            continue
+
+        # Cumulative visual widths per character for proportional horizontal narrowing
+        cum_widths: list[float] = [0.0]
+        for ch in source_text:
+            cum_widths.append(cum_widths[-1] + _char_display_weight(ch))
+        total_w = cum_widths[-1] if cum_widths[-1] > 0 else float(len(source_text))
+
+        for keyword, kind, score_delta, label in specs:
+            spans = _find_keyword_spans(source_text, keyword)
+            for s_idx, e_idx in spans:
+                s_clamped = max(0, min(len(source_text), s_idx))
+                e_clamped = max(s_clamped + 1, min(len(source_text), e_idx))
+                frac_start = cum_widths[s_clamped] / total_w
+                frac_end = cum_widths[e_clamped] / total_w
+                sub_left = left + box_w * frac_start
+                sub_right = left + box_w * frac_end
+                # Slight horizontal padding clamped to original OCR box bounds
+                pad = min(3.0, box_w * 0.008)
+                sub_left = max(left, sub_left - pad)
+                sub_right = min(right, sub_right + pad)
+
+                nx = round(max(0.0, min(1.0, sub_left / img_w)), 4)
+                ny = round(max(0.0, min(1.0, top / img_h)), 4)
+                nw = round(max(0.0, min(1.0 - nx, (sub_right - sub_left) / img_w)), 4)
+                nh = round(max(0.0, min(1.0 - ny, box_h / img_h)), 4)
+                if nw <= 0.0 or nh <= 0.0:
+                    continue
+                dedup_key = (keyword.casefold(), kind, round(nx, 3), round(ny, 3))
+                if dedup_key in seen_boxes:
+                    continue
+                seen_boxes.add(dedup_key)
+                items.append({
+                    "keyword": keyword,
+                    "kind": kind,
+                    "score_delta": int(score_delta),
+                    "label": str(label),
+                    "source_text": llm_client.redact_pii(source_text)[:200],
+                    "x": nx,
+                    "y": ny,
+                    "w": nw,
+                    "h": nh,
+                })
+
+    items.sort(key=lambda it: (it["y"], it["x"], it["keyword"]))
+    return {
+        "version": 1,
+        "image_width": int(image_width),
+        "image_height": int(image_height),
+        "items": items,
+    }
 
 
 def run_rapidocr_on_bgra(
@@ -303,6 +578,7 @@ def run_rapidocr_on_bgra(
     raw_result = active_engine(bgr)
     items = _normalize_rapidocr_items(raw_result)
     lines = assemble_rapidocr_lines(items, image_width=width)
+    boxes = assemble_rapidocr_boxes(items, image_width=width)
     raw_text = "\n".join(lines)
     text = raw_text.strip()
     if not text:
@@ -314,6 +590,9 @@ def run_rapidocr_on_bgra(
             "text": "",
             "raw_text": raw_text,
             "line_count": 0,
+            "boxes": [],
+            "image_width": int(width),
+            "image_height": int(height),
         }
     scores = [score for _, _, score in items if score > 0]
     avg_score = round(sum(scores) / len(scores), 4) if scores else 1.0
@@ -325,6 +604,9 @@ def run_rapidocr_on_bgra(
         "raw_text": raw_text,
         "line_count": len(lines),
         "avg_score": avg_score,
+        "boxes": boxes,
+        "image_width": int(width),
+        "image_height": int(height),
     }
 
 

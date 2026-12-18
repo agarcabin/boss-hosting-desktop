@@ -41,6 +41,7 @@ import type {
 import { ipc, normalizeRunStatus } from '../lib/ipc';
 import { resolveExactCandidateName } from '../lib/recordMeta';
 import { formatRecordReason } from '../lib/recordReasons';
+import { resolveWordbookVersionText } from '../lib/wordbookNotice';
 import { BossJobMappingPanel } from './BossJobMappingPanel';
 import { CollapsibleCard } from './CollapsibleCard';
 import { GreetingQuotaField } from './GreetingQuotaField';
@@ -1319,8 +1320,15 @@ export function HostingTab({
           <span className="dashboard-meta-chip" title={runStatus.active_job_title || '未选定岗位'}>
             岗位：{runStatus.active_job_title || activeMapping?.boss_published_title || '待选定'}
           </span>
-          <span className="dashboard-meta-chip">
-            词库：{activeWordbook ? `v${activeWordbook.published_version}` : '待同步'}
+          <span
+            className="dashboard-meta-chip"
+            title={
+              activeWordbook
+                ? `${activeWordbook.display_label || '云端词库'} (${resolveWordbookVersionText(activeWordbook, '未同步')})`
+                : '尚未同步云端词库'
+            }
+          >
+            词库：{resolveWordbookVersionText(activeWordbook, '未同步')}
           </span>
           <span className="dashboard-meta-chip">
             <Clock size={10} /> {isRunning || isPaused ? `运行 ${elapsedLabel}` : '待机'}

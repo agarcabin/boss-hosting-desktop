@@ -387,6 +387,9 @@ class Beta6Stage1BackendTests(unittest.TestCase):
             server.platform_client._user = {"id": 101, "username": "hr_demo", "role": "recruiter"}
             server.platform_client._access_token = "tok_synthetic"
             server.platform_client._base_url = "https://platform.example.invalid/platform"
+            server.platform_client.get_selector_catalog = Mock(
+                return_value={"items": [], "company_count": 1, "job_count": 2}
+            )
 
             server.boss.self_check = Mock(
                 return_value={

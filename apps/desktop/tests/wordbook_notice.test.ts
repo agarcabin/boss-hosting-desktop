@@ -148,3 +148,19 @@ it('displays the selected publication label and keeps personal drafts separate',
   assert.equal(mappingWordbookLabel({ ...first, effective_source: 'personal_override', version_label: 'v1.2' }), '词库 · 个人草稿');
   assert.equal(mappingWordbookLabel(first), '词库就绪');
 });
+
+import { resolveWordbookVersionText } from '../src/lib/wordbookNotice.ts';
+
+it('prefers real cloud version_label over numeric published_version and never fakes v2 when unsynced', () => {
+  assert.equal(
+    resolveWordbookVersionText({ published_version: 2, version_label: 'v1.1@示例' }),
+    'v1.1@示例',
+  );
+  assert.equal(
+    resolveWordbookVersionText({ published_version: 2, active_version: '1.0' }),
+    'v1.0',
+  );
+  assert.equal(resolveWordbookVersionText(null), '未同步');
+  assert.equal(resolveWordbookVersionText(undefined, '—'), '—');
+  assert.equal(resolveWordbookVersionText({ version_label: '', published_version: null }, '未同步'), '未同步');
+});

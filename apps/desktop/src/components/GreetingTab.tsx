@@ -27,6 +27,7 @@ import { ipc } from '../lib/ipc';
 import { copyTextToClipboard, formatGreetingRecordsSummary } from '../lib/logTools';
 import { formatRecordReason } from '../lib/recordReasons';
 import { greetingRecordView } from '../lib/recordMeta';
+import { resolveWordbookVersionText } from '../lib/wordbookNotice';
 import { CollapsibleCard } from './CollapsibleCard';
 import { JobsTab } from './JobsTab';
 import { WordbookVersionNotice } from './WordbookVersionNotice';
@@ -214,7 +215,7 @@ export function GreetingTab({
           <CollapsibleCard
             title="云端岗位与实时词库"
             icon={<BookOpen size={15} className="text-brand" />}
-            summary={activeWordbook ? `v${activeWordbook.published_version}` : '待同步'}
+            summary={resolveWordbookVersionText(activeWordbook, '未同步')}
             headerActions={
               onRefreshEffectiveWordbook && activeMapping ? (
                 <button
@@ -248,7 +249,13 @@ export function GreetingTab({
                 <span className="kv-label">生效词库来源</span>
                 <span className="kv-val">
                   {activeWordbook
-                    ? `${activeWordbook.display_label}（v${activeWordbook.published_version}）`
+                    ? (() => {
+                        const verText = resolveWordbookVersionText(activeWordbook, '');
+                        const baseText = activeWordbook.display_label || '云端实时词库';
+                        return verText && !baseText.includes(verText)
+                          ? `${baseText}（${verText}）`
+                          : baseText;
+                      })()
                     : platformStatus.offline_mode
                       ? '本机离线 Markdown 词库'
                       : '登录后按映射岗位自动拉取'}

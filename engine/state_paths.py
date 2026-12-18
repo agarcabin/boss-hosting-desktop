@@ -98,6 +98,10 @@ def performance_sync_state_path() -> Path:
     return state_dir() / "performance_sync_state.json"
 
 
+def boss_jobs_fetch_timings_path() -> Path:
+    return state_dir() / "boss_jobs_fetch_timings.json"
+
+
 def workflow_root() -> Path:
     return state_dir() / "workflow"
 
@@ -124,6 +128,15 @@ def prune_resume_capture_cache(*, now: float | None = None) -> int:
 
     removed = 0
     for run in runs:
+        if re.fullmatch(r"resume_[A-Za-z0-9_-]+\.(?:webp|png|jpg)", run.name):
+            try:
+                finfo = run.lstat()
+                if stat.S_ISREG(finfo.st_mode) and not is_reparse_point(finfo) and finfo.st_mtime < cutoff:
+                    run.unlink()
+                    removed += 1
+            except OSError:
+                pass
+            continue
         if not re.fullmatch(r"boss-ocr-[a-z0-9_]+", run.name):
             continue
         try:

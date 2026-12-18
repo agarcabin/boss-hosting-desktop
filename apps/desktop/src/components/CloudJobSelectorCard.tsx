@@ -16,6 +16,7 @@ import type {
   SyncedWordbookItem,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
+import { mappingWordbookLabel, resolveWordbookVersionText } from '../lib/wordbookNotice';
 import { FocusSafeInput } from './FocusSafeField';
 import { CollapsibleCard } from './CollapsibleCard';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
@@ -119,7 +120,7 @@ export function CloudJobSelectorCard({
         value: String(job.job_id),
         label: job.title,
         sublabel: job.salary_structure || job.work_location || undefined,
-        badge: job.wordbook ? `词库 v${job.wordbook.version}` : '待绑定',
+        badge: job.wordbook ? mappingWordbookLabel(job.wordbook) : '待绑定',
         badgeTone: job.rag_sync.rag_ready ? 'ok' : 'brand',
         keywords: [job.job_code, job.work_location, job.wordbook?.title || ''].filter(Boolean),
       })),
@@ -377,9 +378,9 @@ export function CloudJobSelectorCard({
                 {activeWordbook && activeWordbook.job_id === selectedJob.job_id
                   ? activeWordbook.is_personal_override
                     ? '个人草稿词库生效'
-                    : `团队正式版 v${activeWordbook.published_version}`
+                    : `团队正式版 ${resolveWordbookVersionText(activeWordbook, '已同步')}`
                   : selectedJob.wordbook
-                    ? `词库 v${selectedJob.wordbook.version}`
+                    ? mappingWordbookLabel(selectedJob.wordbook)
                     : '暂未绑定词库'}
               </span>
               <span
@@ -479,12 +480,17 @@ export function CloudJobSelectorCard({
                 <div className="cloud-wb-tags">
                   <span className="cloud-pill cloud-pill--brand">
                     {wb.effective_source === 'local_override'
-                      ? `个人覆写(基v${wb.override_base_version ?? wb.published_version})`
-                      : `团队版 v${wb.published_version}`}
+                      ? `个人覆写(基 ${
+                          wb.override_base_version != null &&
+                          wb.override_base_version !== wb.published_version
+                            ? `v${wb.override_base_version}`
+                            : resolveWordbookVersionText(wb, '已同步')
+                        })`
+                      : `团队版 ${resolveWordbookVersionText(wb, '已同步')}`}
                   </span>
                   {wb.has_newer_team_version && (
                     <span className="cloud-pill cloud-pill--warn">
-                      团队已更新至 v{wb.published_version}
+                      团队已更新至 {resolveWordbookVersionText(wb, '最新版')}
                     </span>
                   )}
                 </div>

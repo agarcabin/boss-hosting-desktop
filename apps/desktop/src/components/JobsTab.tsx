@@ -21,6 +21,7 @@ import type {
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
 import { filterPinyinItems } from '../lib/pinyin';
+import { mappingWordbookLabel } from '../lib/wordbookNotice';
 import { FocusSafeInput } from './FocusSafeField';
 import { CollapsibleCard } from './CollapsibleCard';
 import { CloudJobSelectorCard } from './CloudJobSelectorCard';
@@ -238,7 +239,7 @@ export function JobsTab({
                               }`}
                             >
                               <BookOpen size={10} />
-                              {job.wordbook ? `词库 v${job.wordbook.version}` : '未绑定词库'}
+                              {job.wordbook ? mappingWordbookLabel(job.wordbook) : '未绑定词库'}
                             </span>
                             <span
                               className={`cloud-pill ${

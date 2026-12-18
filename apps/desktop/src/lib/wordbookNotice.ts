@@ -3,7 +3,36 @@ import type { SelectorWordbookInfo } from '../types/ipc';
 export function mappingWordbookLabel(book: SelectorWordbookInfo | null): string {
   if (!book) return '无词库';
   if (book.effective_source === 'personal_override') return '词库 · 个人草稿';
-  return book.version_label?.trim() ? `词库 ${book.version_label}` : '词库就绪';
+  const realLabel = (book.version_label ?? book.active_version ?? '').trim();
+  return realLabel ? `词库 ${/^v/i.test(realLabel) ? realLabel : `v${realLabel}`}` : '词库就绪';
+}
+
+export interface WordbookVersionLike {
+  version_label?: string | null;
+  active_version?: string | null;
+  published_version?: number | null;
+  version?: number | null;
+}
+
+/**
+ * Resolve the real cloud wordbook version label for UI display.
+ * Prefers `version_label` / `active_version` returned by the cloud platform;
+ * returns `fallback` (`未同步` / `—`) when unsynced rather than synthesizing a schema `v2`.
+ */
+export function resolveWordbookVersionText(
+  book: WordbookVersionLike | null | undefined,
+  fallback: string = '未同步',
+): string {
+  if (!book) return fallback;
+  const rawLabel = (book.version_label ?? book.active_version ?? '').trim();
+  if (rawLabel) {
+    return /^v/i.test(rawLabel) ? `v${rawLabel.slice(1)}` : `v${rawLabel}`;
+  }
+  const num = book.published_version;
+  if (typeof num === 'number' && Number.isFinite(num) && num > 0) {
+    return `v${Math.floor(num)}`;
+  }
+  return fallback;
 }
 
 import type { EffectiveWordbookInfo, SyncedWordbookItem } from '../types/ipc';

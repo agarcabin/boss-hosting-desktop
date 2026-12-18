@@ -306,15 +306,25 @@ def assessment(rules, payload):
                '命中词：'+'、'.join(h['word'] for h in result['hits']) if count else
                '未设置简历初筛词库' if not config['groups'] else '未满足简历词库条件')
     calculated = dict(result, eligible=complete and result['eligible'], score=score, scoring_complete=complete,
-                requirements={}, trigger='hr_job' if complete else 'score_incomplete',
+                requirements={}, trigger=('hr_job' if result['eligible'] else ('hr_job_positive_miss' if not count else 'hr_job_ineligible')) if complete else 'score_incomplete',
                 score_before_experience=score, experience_penalty=0, preference_penalty=0,
                 direct_channels=['hr_job'] if complete and result['eligible'] else [], method='direct_rule', summary=summary)
     if rules.get('current_rules'):
         scores = keyword_score(config, result)
         eligible = complete and result['positive_eligible'] and scores['score'] >= scores['qualifying_score']
         calculated.update(scores, eligible=eligible, direct_channels=['hr_job'] if eligible else [])
-        if complete and result['positive_eligible'] and not eligible:
-            calculated.update(trigger='negative_below_threshold', summary='命中减分词后低于合格线：'+str(scores['score'])+'分；'+summary)
+        if complete and eligible:
+            calculated['trigger'] = 'hr_job'
+        elif complete and not result['positive_eligible']:
+            if not count:
+                calculated.update(trigger='hr_job_positive_miss', summary='电子简历未命中正向词库关键词（0分）')
+            else:
+                calculated.update(trigger='hr_job_group_incomplete', summary='电子简历未满足正向词库全部必选分组；'+summary)
+        elif complete and result['positive_eligible'] and not eligible:
+            if result['negative_hits']:
+                calculated.update(trigger='negative_below_threshold', summary='命中减分词后低于合格线：'+str(scores['score'])+'分；'+summary)
+            else:
+                calculated.update(trigger='hr_job_below_threshold', summary='规则分值低于合格线：'+str(scores['score'])+'分；'+summary)
         if rules.get('review_policy_version', 0) >= 151:
             import candidate_preferences
             intent = candidate_preferences.evaluate_intent(

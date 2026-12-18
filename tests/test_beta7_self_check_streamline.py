@@ -27,15 +27,16 @@ import secrets_dpapi  # noqa: E402
 import updater as updater_mod  # noqa: E402
 
 
-EXPECTED_8_SELF_CHECK_IDS = [
+EXPECTED_9_SELF_CHECK_IDS = [
     "boss_proc",
     "boss_login",
     "uia3",
     "screenshot",
     "anomaly",
-    "boss_published_jobs",
     "secondary_display",
     "config",
+    "cloud_jobs",
+    "boss_published_jobs",
 ]
 
 
@@ -350,6 +351,9 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
             plat._access_token = "tok_synthetic"
             plat._base_url = "https://platform.example.invalid/platform"
             plat._ai_profile = {"configured": True, "provider": "deepseek", "model": "deepseek-flash"}
+            plat.get_selector_catalog = Mock(
+                return_value={"items": [], "company_count": 2, "job_count": 5}
+            )
 
             server = SidecarServer(
                 bearer_token="b" * 64,
@@ -424,7 +428,7 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
                 self.assertTrue(report.get("update_check_scheduled"))
 
                 check_ids = [it["id"] for it in report["check_items"]]
-                self.assertEqual(check_ids, EXPECTED_8_SELF_CHECK_IDS)
+                self.assertEqual(check_ids, EXPECTED_9_SELF_CHECK_IDS)
                 self.assertNotIn("yesterday_performance", check_ids)
                 self.assertNotIn("desktop_update", check_ids)
 
@@ -434,7 +438,7 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
 
                 status = server._rpc_system_self_check_status({})
                 self.assertFalse(status["running"])
-                self.assertEqual([it["id"] for it in status["items"]], EXPECTED_8_SELF_CHECK_IDS)
+                self.assertEqual([it["id"] for it in status["items"]], EXPECTED_9_SELF_CHECK_IDS)
                 self.assertTrue(all(it["status"] == "passed" for it in status["items"]))
                 self.assertEqual(len(status["cached_open_jobs"]), 1)
                 self.assertEqual(status["cached_open_jobs"][0]["boss_published_title"], "质量工程师")

@@ -288,6 +288,23 @@ boss-hosting-desktop/
 
 ## 四、变更记录（倒序）
 
+### 未发版集成更新 — `2026-12-18`（Wave 1：RapidOCR 关键词坐标提取与本地/云端透传、0 分跳过自相矛盾根治、真实云端词库版本透传、自检顺序重排与拉岗耗时基线）
+
+- **RapidOCR 关键词高亮坐标提取与本地/云端透传（`resume_highlights` v1 契约）**：
+  - `engine/resume_ocr.py` 新增 `assemble_rapidocr_boxes()` 与 `build_resume_highlights()`，在 `run_rapidocr_on_bgra()` 输出阅读序文本框坐标（已剥离左侧目录跳转标签），结合词库正向命中词、减分词与否决词按字符视觉宽度比例收窄横坐标，产出归一化 `[0.0, 1.0]` 的 `resume_highlights`（含 `version: 1`、`image_width`、`image_height` 与 `items[{keyword, kind, score_delta, label, source_text, x, y, w, h}]`）；
+  - `engine/resume_acquisition.py` `Evidence` 新增 `ocr_boxes` / `ocr_image_size` 字段（与 `capture_frame` 共享身份核验门禁）；
+  - `engine/electron_greeting_loop.py` 将已确认身份的截屏编码为本地 WebP 缓存（`resume-capture-cache/resume_*.webp`，`engine/state_paths.py` 7 天自动清理同步纳入该文件），并与 `resume_highlights` 一并落盘至 `assessments.resume_image_path` / `electronic_evidence`、暴露于 `run.greeting_records` IPC 返回结构，同时随 `upload_candidates_batch()` 及 `upload_resume_asset()`（保持 `asset_purpose="talent_archive"`、`retention_days=0`）透传至云端。
+- **根治「0 分却显示达标但已跳过」及非打招呼状态硬性不变量**：
+  - 根因：`engine/hr_job.py` `assessment()` 在 `complete=True` 且 `positive_eligible=False`（电子简历未命中正向词库关键词 0 分，或分组词库缺组）时未更新默认 `trigger="hr_job"`；`engine/electron_greeting_loop.py` `_score_and_ai_review()` 将其原样透传为跳过原因，`format_decision_reason_zh()` 未校验 `status` 直接将 `"hr_job"` 翻译为「命中电子简历正向词库且分值达标，符合要求」；
+  - 修复：`hr_job.assessment()` 为未命中正向词库/缺组/低于合格线显式写入 `hr_job_positive_miss` / `hr_job_group_incomplete` / `hr_job_below_threshold`；`_score_and_ai_review()` 严禁在 `eligible=False` 时返回 `hr_job` 并附带脱敏后的 AI 复盘否决简因；`format_decision_reason_zh()` 建立非 `sent` 状态（`skipped`/`review`/`unknown`/`not-sent`/`failed`）硬性不变量，杜绝自相矛盾话术；`greeting_dispatch_unavailable` / `greeting_dispatch_revoked` 落盘保留已算出的 `score_detail` 严禁抹零；`server.py` `_query_greeting_records()` 兼容修复历史旧库矛盾记录展示。
+- **全端清除硬编码/错用 `v2`，统一展示云端真实词库版本**：
+  - `engine/platform_client.py` 优先提取 `version_label` / `published_version_label` / `active_version` 并先于 `display_label` 计算，`get_selector_catalog()` 与 `/wordbooks` 兜底全量透传真实版本标签；
+  - `engine/hosting_sidecar/server.py` 日志与前端 `HostingTab.tsx`、`GreetingTab.tsx`、`CloudJobSelectorCard.tsx`、`JobsTab.tsx`、`wordbookNotice.ts`、`ipc.ts` 统一改用 `resolveWordbookVersionText` / `mappingWordbookLabel` 展示云端真实词库版本，未同步时显示「未同步」，不再用数值发布序号 `v2` 顶替。
+- **自检步骤顺序重排与拉取 BOSS 岗位状态信号/耗时滑动均值基线**：
+  - `engine/hosting_sidecar/server.py` 一键自检固定为 9 项有序检查：`boss_proc` → `boss_login` → `uia3` → `screenshot` → `anomaly` → `secondary_display` → `config` → `cloud_jobs`（拉取云端岗位）→ `boss_published_jobs`（拉取 BOSS 岗位）；
+  - `event.self_check_progress` 新增 `active_step_id`、`suggested_step_animation_ms: 500`、`boss_window` 与 `boss_jobs_fetch_timing`；新增 `event.boss_jobs_fetch_state`（`started`/`finished` 起止信号，附带 BOSS 窗口 HWND/矩形坐标及持久化滑动均值统计 `boss_jobs_fetch_timings.json`），供 Wave 2 遮罩进度条使用；
+  - 新增 `tests/test_wave1_ocr_highlights_skip_lexicon_selfcheck.py` 与前端词库版本单测，更新 `tests/test_beta7_self_check_streamline.py`、`apps/desktop/tests/beta6_stage2_ui.test.ts` 与 `apps/desktop/tests/wordbook_notice.test.ts`。
+
 ### `v0.3.1-beta.7` — `2026-12-18`（一键自检极速精简：最多 1 次职位页跳转、昨日业绩后台空闲静默抓取与非阻塞更新检查）
 
 - **砍掉 `boss_published_jobs` 二次「数据」页下拉跳转**：`engine/adapters/boss_electron.py` `fetch_published_jobs()` 在 `职位`（`/job/list`）成功读到开放中在招岗位（`>= 1` 条）后直接跳过 `/data-recruit` 下拉二次合并（仅当 `职位` 页读取失败或返回空时兜底）；当前已在 `职位` 页时 `0` 次切页，其余页面最多 `1` 次切页并自动返回原页，继续写入 `cached_open_jobs` 供第二步零切页复用。

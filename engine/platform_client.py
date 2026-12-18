@@ -674,9 +674,21 @@ def _parse_version_tuple(label: str, fallback_int: int) -> tuple[int, ...]:
 def _extract_wordbook_version_meta(item: dict[str, Any]) -> tuple[int, str]:
     raw_pub = item.get("published_version")
     raw_ver = item.get("version")
-    raw_label = str(item.get("version_label") or "").strip()
+    raw_label = ""
+    for label_key in (
+        "version_label",
+        "published_version_label",
+        "active_version_label",
+        "active_version",
+        "lexicon_version",
+    ):
+        cand = str(item.get(label_key) or "").strip()
+        if cand and "/" not in cand:
+            raw_label = cand
+            break
 
     pub_int = 1
+    has_numeric_version = False
     for candidate in (raw_pub, raw_ver):
         if candidate is None or candidate == "":
             continue
@@ -684,10 +696,12 @@ def _extract_wordbook_version_meta(item: dict[str, Any]) -> tuple[int, str]:
             continue
         if isinstance(candidate, int):
             pub_int = max(1, candidate)
+            has_numeric_version = True
             break
         m = re.search(r"\d+", str(candidate))
         if m:
             pub_int = max(1, int(m.group(0)))
+            has_numeric_version = True
             break
 
     if raw_label:
@@ -695,8 +709,10 @@ def _extract_wordbook_version_meta(item: dict[str, Any]) -> tuple[int, str]:
     elif isinstance(raw_ver, str) and "." in raw_ver.strip():
         cleaned = raw_ver.strip()
         norm_label = cleaned if cleaned.lower().startswith("v") else f"v{cleaned}"
-    else:
+    elif has_numeric_version:
         norm_label = f"v{pub_int}"
+    else:
+        norm_label = ""
     return pub_int, norm_label
 
 
@@ -1688,13 +1704,22 @@ class PlatformClient:
                     continue
                 info = by_id.get(book.get("id"), {})
                 source = info.get("effective_source")
+                label = (
+                    info.get("published_version_label")
+                    or info.get("version_label")
+                    or info.get("active_version")
+                    or book.get("published_version_label")
+                    or book.get("version_label")
+                    or book.get("active_version")
+                )
+                if isinstance(label, str) and label.strip():
+                    norm_lbl = label.strip()
+                    book["version_label"] = norm_lbl if norm_lbl.lower().startswith("v") else f"v{norm_lbl}"
+                    book["active_version"] = book["version_label"]
                 if source in ("local_override", "personal_override") or info.get("has_my_override"):
                     book["effective_source"] = "personal_override"
                 elif source == "team_published":
                     book["effective_source"] = source
-                    label = info.get("published_version_label") or info.get("version_label")
-                    if isinstance(label, str) and label.strip():
-                        book["version_label"] = label
         job_count = sum(len(comp.get("jobs") or []) for comp in items if isinstance(comp, dict))
         return {
             "items": items,
@@ -2009,7 +2034,19 @@ class PlatformClient:
                     "company_name": w.get("company_name", ""),
                     "job_title": w.get("job_title", ""),
                     "effective_source": "local_override" if w.get("has_my_override") else "team_published",
-                    "published_version": w.get("version", 1),
+                    "published_version": w.get("published_version") or w.get("version", 1),
+                    "version_label": (
+                        w.get("published_version_label")
+                        or w.get("version_label")
+                        or w.get("active_version")
+                        or ""
+                    ),
+                    "active_version": (
+                        w.get("active_version")
+                        or w.get("published_version_label")
+                        or w.get("version_label")
+                        or ""
+                    ),
                     "override_base_version": None,
                     "has_newer_team_version": False,
                     "effective_config_json": w.get("config_json") or {},
@@ -2061,6 +2098,7 @@ class PlatformClient:
             )
             item["published_version"] = pub_ver
             item["version_label"] = ver_label
+            item["active_version"] = ver_label
             item["version_changed"] = bool(ver_check["version_changed"])
             item["previous_published_version"] = ver_check["previous_published_version"]
             item["previous_version_label"] = ver_check["previous_version_label"]
@@ -2096,6 +2134,7 @@ class PlatformClient:
                     ):
                         self._active_wordbook["published_version"] = pub_ver
                         self._active_wordbook["version_label"] = ver_label
+                        self._active_wordbook["active_version"] = ver_label
                         self._active_wordbook["has_personal_override"] = has_personal
                         self._active_wordbook["is_personal_override"] = has_personal
                         self._active_wordbook["has_newer_team_version"] = has_newer
@@ -2501,13 +2540,23 @@ class PlatformClient:
         tmp_path.write_text(text_to_write, encoding="utf-8")
         os.replace(tmp_path, cache_path)
 
-        display_label = (
-            f"云端实时词库（个人草稿 · 基 v{override_base_version or published_version}）"
-            if is_personal
-            else f"云端实时词库（正式版 v{published_version}）"
-        )
         pub_ver_int, version_label = _extract_wordbook_version_meta(
             {**matched, "published_version": published_version}
+        )
+        base_label = str(matched.get("override_base_version_label") or "").strip()
+        if not base_label:
+            if override_base_version is not None and override_base_version != pub_ver_int:
+                base_label = f"v{override_base_version}"
+            else:
+                base_label = version_label or (f"v{override_base_version or pub_ver_int}")
+        display_label = (
+            f"云端实时词库（个人草稿 · 基 {base_label}）"
+            if is_personal
+            else (
+                f"云端实时词库（正式版 {version_label}）"
+                if version_label
+                else "云端实时词库（正式版）"
+            )
         )
         ver_check = self._record_and_check_wordbook_version(
             wordbook_id=final_wb_id,
@@ -2531,6 +2580,7 @@ class PlatformClient:
             "has_personal_override": is_personal,
             "published_version": pub_ver_int,
             "version_label": version_label,
+            "active_version": version_label,
             "previous_published_version": ver_check["previous_published_version"],
             "previous_version_label": ver_check["previous_version_label"],
             "version_changed": bool(ver_check["version_changed"]),
@@ -2914,6 +2964,7 @@ class PlatformClient:
         candidate_owner: str | None = None,
         asset_purpose: str = "talent_archive",
         retention_days: int = 0,
+        resume_highlights: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Upload one WebP resume screenshot for permanent talent-pool archiving."""
         if candidate_owner is None:
@@ -2927,6 +2978,8 @@ class PlatformClient:
         }
         if candidate_record_id is not None:
             fields["candidate_record_id"] = str(candidate_record_id)
+        if isinstance(resume_highlights, dict):
+            fields["resume_highlights"] = json.dumps(resume_highlights, ensure_ascii=False)
         try:
             response = self._request_multipart(
                 "/telemetry/assets/upload",
@@ -4188,11 +4241,25 @@ class PlatformTelemetryReporter:
             result = self.client.upload_candidates_batch([rec], enqueue_on_failure=True, candidate_owner=owner)
             frame = payload.get("capture_frame")
             uid = str(rec.get("candidate_uid") or rec.get("candidate_hash") or "").strip()
+            highlights = rec.get("resume_highlights") if isinstance(rec.get("resume_highlights"), dict) else None
             if result.get("ok") and uid and frame is not None:
                 ids = result.get("record_ids") or []
                 record_id = ids[0] if ids and isinstance(ids[0], int) else None
-                asset = self.client.upload_resume_asset(uid, frame, candidate_record_id=record_id,
-                                                        candidate_owner=owner)
+                upload_kwargs: dict[str, Any] = {
+                    "candidate_record_id": record_id,
+                    "candidate_owner": owner,
+                    "asset_purpose": "talent_archive",
+                    "retention_days": 0,
+                }
+                if highlights is not None:
+                    upload_kwargs["resume_highlights"] = highlights
+                try:
+                    asset = self.client.upload_resume_asset(uid, frame, **upload_kwargs)
+                except TypeError:
+                    upload_kwargs.pop("resume_highlights", None)
+                    upload_kwargs.pop("asset_purpose", None)
+                    upload_kwargs.pop("retention_days", None)
+                    asset = self.client.upload_resume_asset(uid, frame, **upload_kwargs)
                 if asset.get("code") == _DISK_IMAGE_PAUSED and self._on_warning is not None:
                     self._on_warning(f"{_DISK_IMAGE_PAUSED} (HTTP 507)，已跳过复核截图，候选人 JSON 已上报")
 

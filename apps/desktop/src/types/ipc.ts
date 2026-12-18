@@ -91,13 +91,48 @@ export interface SelfCheckProgressItem {
   duration_ms?: number | null;
 }
 
+export interface BossWindowRect {
+  hwnd?: number | null;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  rect?: [number, number, number, number];
+}
+
+export interface BossJobsFetchTimingBaseline {
+  sample_count: number;
+  avg_ms: number;
+  median_ms: number;
+  p90_ms: number;
+  last_ms: number | null;
+  recommended_duration_ms: number;
+  source?: string;
+}
+
+export interface BossJobsFetchStateEvent {
+  phase: 'started' | 'finished';
+  active: boolean;
+  source?: string;
+  step_id?: string;
+  ok?: boolean;
+  count?: number;
+  duration_ms?: number | null;
+  boss_window?: BossWindowRect | null;
+  timing_baseline?: BossJobsFetchTimingBaseline;
+}
+
 export interface SelfCheckProgressEvent {
   ok: boolean | null;
   running: boolean;
   checked_at: string;
+  active_step_id?: string | null;
+  suggested_step_animation_ms?: number;
   items: SelfCheckProgressItem[];
   cached_open_jobs?: BossPublishedJob[];
   published_jobs?: BossPublishedJob[];
+  boss_window?: BossWindowRect | null;
+  boss_jobs_fetch_timing?: BossJobsFetchTimingBaseline;
 }
 
 export interface SelfCheckItem {
@@ -281,6 +316,10 @@ export interface SelfCheckResult {
   update_check_scheduled?: boolean;
   queue_flush_scheduled?: boolean;
   yesterday_performance_scheduled?: boolean;
+  cloud_jobs_count?: number;
+  cloud_jobs_meta?: Record<string, unknown>;
+  boss_window?: BossWindowRect | null;
+  boss_jobs_fetch_timing?: BossJobsFetchTimingBaseline;
 }
 
 export interface LlmConfig {
@@ -385,6 +424,25 @@ export interface TodayStats {
   pending_takeover?: number;
 }
 
+export interface ResumeHighlightItem {
+  keyword: string;
+  kind: 'positive' | 'negative';
+  score_delta: number;
+  label: string;
+  source_text: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface ResumeHighlights {
+  version: 1;
+  image_width: number;
+  image_height: number;
+  items: ResumeHighlightItem[];
+}
+
 export interface GreetingRecordItem {
   id: string;
   run_id: string;
@@ -404,6 +462,8 @@ export interface GreetingRecordItem {
   reason_zh: string;
   duration_seconds: number | null;
   ai_decision: string;
+  resume_image_path?: string | null;
+  resume_highlights?: ResumeHighlights | null;
 }
 
 export interface GreetingRecordsResult {
@@ -692,6 +752,7 @@ export interface EffectiveWordbookInfo {
   has_personal_override?: boolean;
   published_version: number;
   version_label?: string;
+  active_version?: string | null;
   previous_published_version?: number | null;
   previous_version_label?: string;
   version_changed?: boolean;
@@ -833,6 +894,7 @@ export interface PlatformRuntimeAiResult extends PlatformAiProfile {
 
 export interface SelectorWordbookInfo {
   version_label?: string | null;
+  active_version?: string | null;
   effective_source?: "personal_override" | "team_published";
   id: number;
   code: string;
@@ -900,6 +962,7 @@ export interface SyncedWordbookItem {
   effective_source: 'local_override' | 'team_published';
   published_version: number;
   version_label?: string;
+  active_version?: string | null;
   previous_published_version?: number | null;
   previous_version_label?: string;
   version_changed?: boolean;
