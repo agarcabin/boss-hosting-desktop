@@ -112,11 +112,162 @@ export function greetingRecordView(
   };
 }
 
+export interface ReplySourceMeta {
+  kind: 'hosting' | 'manual';
+  label: '托管回复' | '人工回复';
+  pillClass: string;
+}
+
+/**
+ * Normalize backend reply source values to unified Chinese labels:
+ * - `auto_rag` / `自动 RAG` / `fallback` / `greeting` / default -> `托管回复`
+ * - `manual` / `人工接管` / `人工回复` -> `人工回复`
+ */
+export function formatReplySource(raw?: string | null): ReplySourceMeta {
+  const norm = String(raw ?? '').trim().toLowerCase();
+  if (
+    norm === 'manual' ||
+    norm === 'human' ||
+    norm === 'human_reply' ||
+    norm === 'takeover' ||
+    norm === '人工接管' ||
+    norm === '人工回复' ||
+    norm === '人工'
+  ) {
+    return {
+      kind: 'manual',
+      label: '人工回复',
+      pillClass: 'reply-source-pill--manual',
+    };
+  }
+  return {
+    kind: 'hosting',
+    label: '托管回复',
+    pillClass: 'reply-source-pill--hosting',
+  };
+}
+
+export interface ExchangedInfoFields {
+  exchanged_wechat?: string | boolean | null;
+  exchanged_phone?: string | boolean | null;
+  exchanged_resume?: string | boolean | null;
+  wechat_exchanged?: boolean | null;
+  phone_exchanged?: boolean | null;
+  resume_exchanged?: boolean | null;
+  wechat_id?: string | null;
+  phone?: string | null;
+  resume_name?: string | null;
+}
+
+export interface ExchangedInfoItem {
+  kind: 'wechat' | 'phone' | 'resume';
+  label: string;
+  value: string | null;
+  hasValue: boolean;
+}
+
+export interface ExchangedInfoView {
+  hasWechat: boolean;
+  hasPhone: boolean;
+  hasResume: boolean;
+  items: ExchangedInfoItem[];
+  summaryText: string;
+  isEmpty: boolean;
+}
+
+function normalizeExchangeValue(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'true' || lower === 'false' || lower === 'null' || lower === 'none' || lower === 'undefined') {
+    return null;
+  }
+  return trimmed;
+}
+
+function isExchangeFlagTrue(raw: unknown): boolean {
+  if (raw === true) return true;
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase();
+    return lower === 'true' || lower === '1';
+  }
+  return false;
+}
+
+/**
+ * Resolve exchanged contact/resume info from both new structured fields
+ * (`exchanged_wechat` / `exchanged_phone` / `exchanged_resume`) and legacy boolean/alias fields
+ * (`wechat_exchanged` / `phone_exchanged` / `resume_exchanged`, `wechat_id` / `phone` / `resume_name`).
+ */
+export function resolveExchangedInfo(rec: ExchangedInfoFields): ExchangedInfoView {
+  const wechatValue =
+    normalizeExchangeValue(rec.exchanged_wechat) ?? normalizeExchangeValue(rec.wechat_id);
+  const phoneValue =
+    normalizeExchangeValue(rec.exchanged_phone) ?? normalizeExchangeValue(rec.phone);
+  const rawResumeValue =
+    normalizeExchangeValue(rec.exchanged_resume) ?? normalizeExchangeValue(rec.resume_name);
+  const resumeValue =
+    rawResumeValue && rawResumeValue !== '简历' && rawResumeValue !== '已交换'
+      ? rawResumeValue
+      : null;
+
+  const hasWechat =
+    Boolean(wechatValue) ||
+    isExchangeFlagTrue(rec.exchanged_wechat) ||
+    rec.wechat_exchanged === true;
+  const hasPhone =
+    Boolean(phoneValue) ||
+    isExchangeFlagTrue(rec.exchanged_phone) ||
+    rec.phone_exchanged === true;
+  const hasResume =
+    Boolean(rawResumeValue) ||
+    isExchangeFlagTrue(rec.exchanged_resume) ||
+    rec.resume_exchanged === true;
+
+  const items: ExchangedInfoItem[] = [];
+  if (hasWechat) {
+    items.push({
+      kind: 'wechat',
+      label: wechatValue ? `微信: ${wechatValue}` : '微信(已交换)',
+      value: wechatValue,
+      hasValue: Boolean(wechatValue),
+    });
+  }
+  if (hasPhone) {
+    items.push({
+      kind: 'phone',
+      label: phoneValue ? `手机: ${phoneValue}` : '手机(已交换)',
+      value: phoneValue,
+      hasValue: Boolean(phoneValue),
+    });
+  }
+  if (hasResume) {
+    items.push({
+      kind: 'resume',
+      label: resumeValue ? `简历: ${resumeValue}` : '简历',
+      value: resumeValue,
+      hasValue: Boolean(resumeValue),
+    });
+  }
+
+  return {
+    hasWechat,
+    hasPhone,
+    hasResume,
+    items,
+    summaryText: items.length > 0 ? items.map((it) => it.label).join(' · ') : '暂无',
+    isEmpty: items.length === 0,
+  };
+}
+
 export interface ReplyRecordView {
   displayName: string;
   maskedSource: boolean;
   legacyMissing: boolean;
   timeText: string;
+  source: ReplySourceMeta;
+  exchanged: ExchangedInfoView;
 }
 
 export function replyRecordView(
@@ -129,6 +280,17 @@ export function replyRecordView(
     | 'conversation_key'
     | 'sent_at'
     | 'timestamp'
+    | 'reply_source'
+    | 'source'
+    | 'wechat_exchanged'
+    | 'phone_exchanged'
+    | 'resume_exchanged'
+    | 'exchanged_wechat'
+    | 'exchanged_phone'
+    | 'exchanged_resume'
+    | 'wechat_id'
+    | 'phone'
+    | 'resume_name'
   >,
 ): ReplyRecordView {
   const exactName = resolveExactCandidateName(
@@ -144,5 +306,7 @@ export function replyRecordView(
     maskedSource: false,
     legacyMissing: !hasName || !rec.conversation_key,
     timeText: formatDisplayTimestamp(rawTime) || rawTime,
+    source: formatReplySource(rec.reply_source ?? rec.source),
+    exchanged: resolveExchangedInfo(rec),
   };
 }

@@ -29,6 +29,7 @@ import { ipc } from '../lib/ipc';
 import { useRecordPage } from '../lib/useRecordPage';
 import { formatRecordReason } from '../lib/recordReasons';
 import {
+  formatReplySource,
   formatTakeoverTimestamp,
   replyRecordView,
   resolveExactCandidateName,
@@ -745,6 +746,9 @@ export function ReplyTab({
                   </span>
                   <span>
                     {forceResult.ok ? (forceResult.preview_only ? '未发送' : '已发送') : '待处理'}
+                    {(forceResult.ok || forceResult.reply_source) && (
+                      <> · {formatReplySource(forceResult.reply_source).label}</>
+                    )}
                   </span>
                 </div>
                 {forceResult.question_summary && (
@@ -845,13 +849,19 @@ export function ReplyTab({
                         <div className="record-card__top">
                           <div className="record-card__who">
                             <span className="decision-pill decision-pill--sent">已回复</span>
-                            {rec.wechat_exchanged && (
+                            <span
+                              className={`reply-source-pill ${view.source.pillClass}`}
+                              data-reply-source={view.source.kind}
+                            >
+                              {view.source.label}
+                            </span>
+                            {view.exchanged.hasWechat && (
                               <span className="exchange-pill exchange-pill--wechat">已换微信</span>
                             )}
-                            {rec.phone_exchanged && (
+                            {view.exchanged.hasPhone && (
                               <span className="exchange-pill exchange-pill--phone">已换电话</span>
                             )}
-                            {rec.resume_exchanged && (
+                            {view.exchanged.hasResume && (
                               <span className="exchange-pill exchange-pill--resume">已换简历</span>
                             )}
                             {rec.greeted && (
@@ -876,8 +886,29 @@ export function ReplyTab({
                         {rec.job_title && (
                           <div className="record-card__job">岗位：{rec.job_title}</div>
                         )}
+                        <div className="record-card__exchange" data-testid="reply-exchanged-info">
+                          <span className="record-card__exchange-label">已交换信息：</span>
+                          {view.exchanged.isEmpty ? (
+                            <span className="record-card__exchange-empty">暂无</span>
+                          ) : (
+                            <span className="record-card__exchange-items">
+                              {view.exchanged.items.map((ex) => (
+                                <span
+                                  key={ex.kind}
+                                  className={`exchange-detail-chip exchange-detail-chip--${ex.kind}`}
+                                >
+                                  {ex.label}
+                                </span>
+                              ))}
+                            </span>
+                          )}
+                        </div>
                         <details className="record-details">
                           <summary>查看问答</summary>
+                          <div className="record-card__job">回复来源：{view.source.label}</div>
+                          <div className="record-card__job">
+                            已交换信息：{view.exchanged.summaryText}
+                          </div>
                           {rec.question_summary && (
                             <div className="record-card__q">问：{rec.question_summary}</div>
                           )}

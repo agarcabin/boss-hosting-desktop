@@ -2637,7 +2637,7 @@ export const ipc = {
     if (isTauriRuntime()) {
       return invoke<boolean>('set_hud_bar_visible', { visible });
     }
-    emitPreviewEvent('onHudState', { visible });
+    emitPreviewEvent('onHudState', { visible, expanded: false });
     return visible;
   },
   getHudBarVisible: async (): Promise<boolean> => {
@@ -2646,11 +2646,44 @@ export const ipc = {
     }
     return false;
   },
+  getHudBarState: async (): Promise<HudStateEvent> => {
+    if (isTauriRuntime()) {
+      return invoke<HudStateEvent>('get_hud_bar_state');
+    }
+    return { visible: false, expanded: false };
+  },
+  hudBarPointerEnter: async (): Promise<HudStateEvent> => {
+    if (isTauriRuntime()) {
+      return invoke<HudStateEvent>('hud_bar_pointer_enter');
+    }
+    const next = { visible: true, expanded: true };
+    emitPreviewEvent('onHudState', next);
+    return next;
+  },
+  hudBarPointerLeave: async (): Promise<HudStateEvent> => {
+    if (isTauriRuntime()) {
+      return invoke<HudStateEvent>('hud_bar_pointer_leave');
+    }
+    const next = { visible: true, expanded: false };
+    emitPreviewEvent('onHudState', next);
+    return next;
+  },
+  hudBarAlertPeek: async (durationMs?: number): Promise<HudStateEvent> => {
+    if (isTauriRuntime()) {
+      return invoke<HudStateEvent>(
+        'hud_bar_alert_peek',
+        durationMs !== undefined ? { durationMs } : {},
+      );
+    }
+    const next = { visible: true, expanded: true };
+    emitPreviewEvent('onHudState', next);
+    return next;
+  },
   restoreFromHud: async (): Promise<RunStatusResult> => {
     if (isTauriRuntime()) {
       return invoke<RunStatusResult>('restore_from_hud');
     }
-    emitPreviewEvent('onHudState', { visible: false });
+    emitPreviewEvent('onHudState', { visible: false, expanded: false });
     return previewRpc<RunStatusResult>('run.switch_display', { target: 'primary' });
   },
 

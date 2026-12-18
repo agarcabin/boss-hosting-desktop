@@ -478,6 +478,12 @@ export interface GreetingRecordItem {
   wechat_exchanged?: boolean;
   phone_exchanged?: boolean;
   resume_exchanged?: boolean;
+  exchanged_wechat?: string | boolean | null;
+  exchanged_phone?: string | boolean | null;
+  exchanged_resume?: string | boolean | null;
+  wechat_id?: string | null;
+  phone?: string | null;
+  resume_name?: string | null;
 }
 
 export interface ResumeImageResult {
@@ -594,9 +600,17 @@ export interface SentReplyRecordItem {
   question_summary: string;
   reply_text: string;
   knowledge_track: string;
+  reply_source?: string | null;
+  source?: string | null;
   wechat_exchanged?: boolean;
   phone_exchanged?: boolean;
   resume_exchanged?: boolean;
+  exchanged_wechat?: string | boolean | null;
+  exchanged_phone?: string | boolean | null;
+  exchanged_resume?: string | boolean | null;
+  wechat_id?: string | null;
+  phone?: string | null;
+  resume_name?: string | null;
   greeted?: boolean;
   greeted_at?: string | null;
   greet_job_title?: string | null;
@@ -639,6 +653,7 @@ export interface ForceCurrentDialogReplyResult {
   job_title?: string;
   question_summary?: string;
   reply_text?: string;
+  reply_source?: string | null;
   segments?: string[];
   needs_verification?: boolean;
   cleared_anomalies?: string[];
@@ -658,6 +673,7 @@ export interface ReplyRecordsResult {
 
 export interface HudStateEvent {
   visible: boolean;
+  expanded?: boolean;
 }
 
 export interface PlatformRetryQueueFlushResult {

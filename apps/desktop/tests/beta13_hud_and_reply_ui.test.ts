@@ -1,0 +1,262 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createServer } from 'vite';
+
+import type { HudBarApp as HudBarAppType, resolveHudStatus as ResolveHudStatusFn } from '../src/components/HudBarApp.tsx';
+import type { ReplyTab as ReplyTabType } from '../src/components/ReplyTab.tsx';
+import type {
+  formatReplySource as FormatReplySourceFn,
+  resolveExchangedInfo as ResolveExchangedInfoFn,
+} from '../src/lib/recordMeta.ts';
+import type { ActiveAlert, RunStatusResult } from '../src/types/ipc.ts';
+
+const DESKTOP_ROOT = path.resolve(import.meta.dirname, '..');
+
+function makeRun(phase: RunStatusResult['phase']): RunStatusResult {
+  return {
+    phase,
+    active_job_id: 'job-1',
+    active_job_title: '数控工',
+    target_count: 32,
+    completed_count: 5,
+    current_step: phase === 'running' ? '正在筛选推荐候选人' : phase === 'paused' ? '已手动暂停' : '待机中',
+    on_secondary_display: true,
+    stats: { judged: 6, viewed: 8, greeted: 5, replied: 2, takeover: 1, skipped: 2, review: 1 },
+  };
+}
+
+function makeAlert(code: ActiveAlert['code'] = 'human_verification_required'): ActiveAlert {
+  return {
+    severity: 'critical',
+    code,
+    title: '检测到人机验证，已冻结托管',
+    detail: '请召回主屏完成安全验证后再恢复',
+    requires_manual_resume: true,
+    play_sound: true,
+    send_toast: true,
+    boss_on_secondary_display: true,
+    detected_at: '2026-12-19T00:10:00Z',
+  };
+}
+
+describe('0.3.1-beta.13 HUD auto-collapse hairline + 3-color status & reply UI updates', () => {
+  it('resolves HUD 3-color status tones and renders collapsed hairline & expanded capsule modes', async () => {
+    const vite = await createServer({
+      root: DESKTOP_ROOT,
+      server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true },
+    });
+    try {
+      const hudMod = (await vite.ssrLoadModule('/src/components/HudBarApp.tsx')) as {
+        HudBarApp: typeof HudBarAppType;
+        resolveHudStatus: typeof ResolveHudStatusFn;
+      };
+
+      // Green: running
+      assert.deepEqual(hudMod.resolveHudStatus(makeRun('running'), null), {
+        tone: 'running',
+        label: '托管中',
+        isCriticalAlert: false,
+      });
+      // Yellow: paused & idle/waiting
+      assert.deepEqual(hudMod.resolveHudStatus(makeRun('paused'), null), {
+        tone: 'paused',
+        label: '已暂停',
+        isCriticalAlert: false,
+      });
+      assert.deepEqual(hudMod.resolveHudStatus(makeRun('idle'), null), {
+        tone: 'paused',
+        label: '待机中',
+        isCriticalAlert: false,
+      });
+      // Red: error phase & critical/captcha alert
+      assert.equal(hudMod.resolveHudStatus(makeRun('error'), null).tone, 'alert');
+      assert.equal(hudMod.resolveHudStatus(makeRun('running'), makeAlert()).tone, 'alert');
+      assert.equal(hudMod.resolveHudStatus(makeRun('running'), makeAlert()).label, '异常告警');
+
+      // Collapsed hairline renders left 3-color indicator and hides expanded buttons
+      for (const [phase, alert, expectedTone] of [
+        ['running', null, 'running'],
+        ['paused', null, 'paused'],
+        ['running', makeAlert(), 'alert'],
+      ] as const) {
+        const collapsedHtml = renderToStaticMarkup(
+          createElement(hudMod.HudBarApp, {
+            initialExpanded: false,
+            initialRunStatus: makeRun(phase),
+            initialAlert: alert,
+          }),
+        );
+        assert.match(collapsedHtml, /data-hud-mode="collapsed"/);
+        assert.match(collapsedHtml, new RegExp(`data-hud-tone="${expectedTone}"`));
+        assert.match(collapsedHtml, new RegExp(`hud-strip__status--${expectedTone}`));
+        assert.doesNotMatch(collapsedHtml, /切回主屏/);
+      }
+
+      // Expanded mode renders full capsule with matching left 3-color LED and actions
+      const expandedRunningHtml = renderToStaticMarkup(
+        createElement(hudMod.HudBarApp, {
+          initialExpanded: true,
+          initialRunStatus: makeRun('running'),
+          initialAlert: null,
+        }),
+      );
+      assert.match(expandedRunningHtml, /data-hud-mode="expanded"/);
+      assert.match(expandedRunningHtml, /hud-led--running/);
+      assert.match(expandedRunningHtml, /托管中/);
+      assert.match(expandedRunningHtml, /暂停/);
+      assert.match(expandedRunningHtml, /切回主屏/);
+
+      const expandedAlertHtml = renderToStaticMarkup(
+        createElement(hudMod.HudBarApp, {
+          initialExpanded: true,
+          initialRunStatus: makeRun('paused'),
+          initialAlert: makeAlert(),
+        }),
+      );
+      assert.match(expandedAlertHtml, /data-hud-mode="expanded"/);
+      assert.match(expandedAlertHtml, /hud-led--alert/);
+      assert.match(expandedAlertHtml, /召回主屏处理/);
+
+      // CSS guarantees red alert indicator, yellow paused indicator, green running indicator
+      const cssText = fs.readFileSync(path.join(DESKTOP_ROOT, 'src', 'styles', 'app.css'), 'utf8');
+      assert.match(cssText, /\.hud-strip\s*\{/);
+      assert.match(cssText, /\.hud-strip__status--running\s*\{[^}]*#22c55e/i);
+      assert.match(cssText, /\.hud-strip__status--paused\s*\{[^}]*#f59e0b/i);
+      assert.match(cssText, /\.hud-strip__status--alert\s*\{[^}]*#ef4444/i);
+      assert.match(cssText, /\.hud-led--alert\s*\{[^}]*#ef4444/i);
+    } finally {
+      await vite.close();
+    }
+  });
+
+  it('renames reply source labels to 托管回复/人工回复 and displays exchanged info with fallback & empty states', async () => {
+    const vite = await createServer({
+      root: DESKTOP_ROOT,
+      server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true },
+    });
+    try {
+      const metaMod = (await vite.ssrLoadModule('/src/lib/recordMeta.ts')) as {
+        formatReplySource: typeof FormatReplySourceFn;
+        resolveExchangedInfo: typeof ResolveExchangedInfoFn;
+      };
+
+      // Reply source normalization
+      assert.equal(metaMod.formatReplySource('auto_rag').label, '托管回复');
+      assert.equal(metaMod.formatReplySource('自动 RAG').label, '托管回复');
+      assert.equal(metaMod.formatReplySource('自动RAG').label, '托管回复');
+      assert.equal(metaMod.formatReplySource('fallback').label, '托管回复');
+      assert.equal(metaMod.formatReplySource(undefined).label, '托管回复');
+      assert.equal(metaMod.formatReplySource('manual').label, '人工回复');
+      assert.equal(metaMod.formatReplySource('人工接管').label, '人工回复');
+      assert.equal(metaMod.formatReplySource('人工回复').label, '人工回复');
+
+      // Exchanged info resolution: plaintext > legacy aliases > boolean fallback > 暂无
+      const fullEx = metaMod.resolveExchangedInfo({
+        exchanged_wechat: 'wx_demo_001',
+        exchanged_phone: '138****1234',
+        exchanged_resume: '数控工简历.pdf',
+      });
+      assert.equal(fullEx.isEmpty, false);
+      assert.equal(fullEx.summaryText, '微信: wx_demo_001 · 手机: 138****1234 · 简历: 数控工简历.pdf');
+
+      const aliasEx = metaMod.resolveExchangedInfo({
+        wechat_id: 'wx_alias_02',
+        phone: '139-0000-5678',
+        resume_name: '操作工附件.pdf',
+      });
+      assert.equal(aliasEx.summaryText, '微信: wx_alias_02 · 手机: 139-0000-5678 · 简历: 操作工附件.pdf');
+
+      const boolOnlyEx = metaMod.resolveExchangedInfo({
+        wechat_exchanged: true,
+        phone_exchanged: true,
+        resume_exchanged: true,
+      });
+      assert.equal(boolOnlyEx.summaryText, '微信(已交换) · 手机(已交换) · 简历');
+
+      const emptyEx = metaMod.resolveExchangedInfo({});
+      assert.equal(emptyEx.isEmpty, true);
+      assert.equal(emptyEx.summaryText, '暂无');
+
+      // Render ReplyTab records list and verify UI output
+      const { ReplyTab: RTab } = (await vite.ssrLoadModule('/src/components/ReplyTab.tsx')) as {
+        ReplyTab: typeof ReplyTabType;
+      };
+      const html = renderToStaticMarkup(
+        createElement(RTab, {
+          recordsAccount: '',
+          initialSubTab: 'records',
+          initialSentRecords: [
+            {
+              id: 'rep-hosting-full',
+              timestamp: '2026-12-19 00:05:00',
+              candidate_alias: '王测试',
+              candidate_name: '王测试',
+              conversation_key: 'conv-1',
+              job_title: '数控工',
+              question_summary: '薪资怎么算',
+              reply_text: '综合薪资 6500-8000',
+              knowledge_track: '公开轨 (external)',
+              reply_source: 'auto_rag',
+              exchanged_wechat: 'wx_demo_001',
+              exchanged_phone: '138****1234',
+              exchanged_resume: '王测试简历.pdf',
+            },
+            {
+              id: 'rep-manual-bool',
+              timestamp: '2026-12-19 00:06:00',
+              candidate_alias: '李测试',
+              candidate_name: '李测试',
+              conversation_key: 'conv-2',
+              job_title: '装配普工',
+              question_summary: '包吃住吗',
+              reply_text: '厂区包住有餐补',
+              knowledge_track: '公开轨 (external)',
+              reply_source: 'manual',
+              wechat_exchanged: true,
+              phone_exchanged: false,
+              resume_exchanged: true,
+            },
+            {
+              id: 'rep-empty-ex',
+              timestamp: '2026-12-19 00:07:00',
+              candidate_alias: '赵测试',
+              candidate_name: '赵测试',
+              conversation_key: 'conv-3',
+              job_title: '质检员',
+              question_summary: '几班倒',
+              reply_text: '两班倒',
+              knowledge_track: '公开轨 (external)',
+              reply_source: '自动 RAG',
+            },
+          ],
+          replyQueue: {
+            pending_count: 0,
+            silence_remaining_sec: 0,
+            silence_total_sec: 30,
+            active_candidate_label: null,
+          },
+          onNotify: () => {},
+        }),
+      );
+
+      assert.match(html, /托管回复/);
+      assert.match(html, /人工回复/);
+      assert.doesNotMatch(html, /自动\s*RAG/);
+      assert.match(html, /微信: wx_demo_001/);
+      assert.match(html, /手机: 138\*\*\*\*1234/);
+      assert.match(html, /简历: 王测试简历\.pdf/);
+      assert.match(html, /微信\(已交换\)/);
+      assert.match(html, /已交换信息：.*暂无/);
+      // Handoff queue section preserves 待人工 workflow wording
+      assert.match(html, /当前待人工/);
+    } finally {
+      await vite.close();
+    }
+  });
+});

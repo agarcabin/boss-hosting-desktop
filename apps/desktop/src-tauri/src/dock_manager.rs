@@ -804,14 +804,32 @@ fn scan_boss_exe_in_dir(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Position the primary-display top floating HUD bar window using exact Win32 physical DPI coordinates.
+/// Position the top floating HUD bar window using exact Win32 physical DPI coordinates.
 pub fn position_hud_bar_window(hud_hwnd_raw: isize) {
+    position_hud_bar_window_for_mode(hud_hwnd_raw, false, true);
+}
+
+/// Position and resize the top floating HUD bar window for either expanded capsule mode or
+/// collapsed top-edge hairline mode (`y = monitor_top`, ~6-10px height).
+pub fn position_hud_bar_window_for_mode(
+    hud_hwnd_raw: isize,
+    expanded: bool,
+    prefer_primary: bool,
+) {
     #[cfg(windows)]
-    win_imp::position_hud_bar_window(hud_hwnd_raw);
+    win_imp::position_hud_bar_window_for_mode(hud_hwnd_raw, expanded, prefer_primary);
     #[cfg(not(windows))]
     {
-        let _ = hud_hwnd_raw;
+        let _ = (hud_hwnd_raw, expanded, prefer_primary);
     }
+}
+
+/// Read the current Win32 cursor position and the monitor hosting the HUD bar window.
+#[cfg(windows)]
+pub fn read_hud_cursor_and_monitor(
+    hud_hwnd_raw: isize,
+) -> Option<((i32, i32), crate::dock_geometry::MonitorWorkArea)> {
+    win_imp::read_hud_cursor_and_monitor(hud_hwnd_raw)
 }
 
 #[cfg(windows)]
@@ -840,8 +858,8 @@ mod win_imp {
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::WindowsAndMessaging::{
         BringWindowToTop, DispatchMessageW, EnumWindows, GetClassNameW, GetClientRect,
-        GetForegroundWindow, GetGUIThreadInfo, GetWindowPlacement, GUITHREADINFO, WINDOWPLACEMENT,
-        GetMessageW, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
+        GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowPlacement, GUITHREADINFO,
+        WINDOWPLACEMENT, GetMessageW, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostThreadMessageW,
         SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
         CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
@@ -857,7 +875,8 @@ mod win_imp {
     };
 
     use crate::dock_geometry::{
-        compute_floating_sidebar_rect, compute_hud_bar_rect, compute_offscreen_recovery_rect,
+        compute_floating_sidebar_rect, compute_hud_bar_rect_for_mode,
+        compute_offscreen_recovery_rect, enforce_hud_collapsed_size_needs_retry,
         compute_standalone_auth_rect_anchored, compute_standalone_auth_rect_for_height,
         enforce_strip_width_needs_retry, ensure_sidebar_rect_visible, is_eligible_boss_window,
         is_rect_visibly_on_monitor, FrameInsets, MonitorWorkArea, MoveSizeEvent, Rect,
@@ -1412,7 +1431,50 @@ mod win_imp {
         mon
     }
 
-    pub fn position_hud_bar_window(hud_hwnd_raw: isize) {
+    fn read_hud_target_monitor(hwnd: HWND, prefer_primary: bool) -> MonitorWorkArea {
+        unsafe {
+            if prefer_primary || hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
+                let primary = read_primary_monitor_work_area();
+                if !hwnd.is_invalid() && IsWindow(hwnd).as_bool() {
+                    let h_primary =
+                        MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+                    let h_win = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    if h_win == h_primary {
+                        return sync_monitor_dpi_with_window(primary, hwnd);
+                    }
+                }
+                return primary;
+            }
+            let mon = read_monitor_work_area(hwnd);
+            if mon.work_rect.is_valid() || mon.monitor_rect.is_valid() {
+                sync_monitor_dpi_with_window(mon, hwnd)
+            } else {
+                read_primary_monitor_work_area()
+            }
+        }
+    }
+
+    pub fn read_hud_cursor_and_monitor(hud_hwnd_raw: isize) -> Option<((i32, i32), MonitorWorkArea)> {
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return None;
+            }
+            let hwnd = if hud_hwnd_raw != 0 {
+                HWND(hud_hwnd_raw as *mut c_void)
+            } else {
+                HWND::default()
+            };
+            let mon = read_hud_target_monitor(hwnd, hud_hwnd_raw == 0);
+            Some(((pt.x, pt.y), mon))
+        }
+    }
+
+    pub fn position_hud_bar_window_for_mode(
+        hud_hwnd_raw: isize,
+        expanded: bool,
+        prefer_primary: bool,
+    ) {
         if hud_hwnd_raw == 0 {
             return;
         }
@@ -1428,8 +1490,8 @@ mod win_imp {
             if updated != current {
                 SetWindowLongW(hwnd, GWL_EXSTYLE, updated);
             }
-            let mon = sync_monitor_dpi_with_window(read_primary_monitor_work_area(), hwnd);
-            let rect = compute_hud_bar_rect(mon);
+            let mon = read_hud_target_monitor(hwnd, prefer_primary);
+            let rect = compute_hud_bar_rect_for_mode(mon, expanded);
             let _ = SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -1439,6 +1501,27 @@ mod win_imp {
                 rect.height(),
                 SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
+            // Verify actual HWND bounds when collapsed: if Windows WM_GETMINMAXINFO /
+            // SM_CYMINTRACK clamped the height taller than our hairline strip (leaving an
+            // invisible transparent blocker over browser/Orca tabs), retry with SWP_NOSENDCHANGING.
+            if !expanded {
+                let mut actual = RECT::default();
+                if GetWindowRect(hwnd, &mut actual).is_ok() {
+                    let actual_w = actual.right - actual.left;
+                    let actual_h = actual.bottom - actual.top;
+                    if enforce_hud_collapsed_size_needs_retry(actual_w, actual_h, rect) {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            rect.left,
+                            rect.top,
+                            rect.width(),
+                            rect.height(),
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING,
+                        );
+                    }
+                }
+            }
         }
     }
 

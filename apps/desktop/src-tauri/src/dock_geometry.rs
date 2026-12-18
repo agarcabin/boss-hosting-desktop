@@ -55,11 +55,39 @@ pub const HUD_BAR_LOGICAL_WIDTH: u32 = 760;
 pub const HUD_BAR_MIN_LOGICAL_WIDTH: u32 = 520;
 /// Logical height (in 96-DPI DIPs) of the primary-display top floating HUD bar.
 pub const HUD_BAR_LOGICAL_HEIGHT: u32 = 46;
-/// Logical top offset below primary monitor work area top edge.
+/// Logical top offset below primary monitor work area top edge when expanded.
 pub const HUD_BAR_TOP_MARGIN_LOGICAL: u32 = 8;
+/// Minimum physical width/height configured on the Tauri `hud_bar` window so Windows
+/// WM_GETMINMAXINFO never blocks shrinking the collapsed top-edge hairline strip.
+pub const HUD_BAR_MIN_PHYSICAL_WIDTH: u32 = 64;
+pub const HUD_BAR_MIN_PHYSICAL_HEIGHT: u32 = 4;
+/// Logical width (in 96-DPI DIPs) of the collapsed top-edge HUD hairline strip.
+pub const HUD_BAR_COLLAPSED_LOGICAL_WIDTH: u32 = 240;
+/// Minimum logical width of the collapsed top-edge HUD hairline strip on narrow displays.
+pub const HUD_BAR_COLLAPSED_MIN_LOGICAL_WIDTH: u32 = 140;
+/// Logical height (in 96-DPI DIPs) of the collapsed top-edge HUD hairline strip (6-8px range).
+pub const HUD_BAR_COLLAPSED_LOGICAL_HEIGHT: u32 = 7;
+/// Default hover-leave delay (ms) before the expanded HUD bar auto-collapses to the top-edge strip.
+pub const HUD_BAR_COLLAPSE_DELAY_MS: u64 = 300;
+/// Lightweight cursor polling interval (ms) while the HUD bar is visible.
+pub const HUD_BAR_POLL_INTERVAL_MS: u64 = 80;
+/// Vertical top-edge tolerance (logical px) when detecting hover onto the collapsed hairline strip.
+pub const HUD_BAR_EXPAND_TOP_TOLERANCE_LOGICAL: u32 = 2;
+/// Buffer padding (logical px) around the expanded HUD bar to avoid boundary collapse flicker.
+pub const HUD_BAR_LEAVE_BUFFER_LOGICAL: u32 = 6;
+/// Brief auto-expand duration (ms) when a critical red alert triggers before auto-collapsing.
+pub const HUD_BAR_ALERT_PEEK_MS: u64 = 3500;
 
-/// Compute the DPI-aware physical-pixel rectangle for the top floating HUD bar,
-/// horizontally centered near the top edge of the primary monitor work area.
+/// Visual presentation mode of the top floating HUD bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HudBarMode {
+    Collapsed,
+    Expanded,
+}
+
+/// Compute the DPI-aware physical-pixel rectangle for the expanded top floating HUD bar,
+/// horizontally centered near the top edge of the monitor work area.
 /// Uses ceiling DPI scaling so 100%~200% DPI never clips capsule content.
 pub fn compute_hud_bar_rect(primary_monitor: MonitorWorkArea) -> Rect {
     let work = primary_monitor.work_rect;
@@ -78,6 +106,245 @@ pub fn compute_hud_bar_rect(primary_monitor: MonitorWorkArea) -> Rect {
     let left = work.left + (work.width() - w) / 2;
     let top = (work.top + margin_top).min((work.bottom - h).max(work.top));
     Rect::new(left, top, left + w, top + h)
+}
+
+/// Compute the DPI-aware physical-pixel rectangle for the collapsed top-edge HUD hairline strip,
+/// flush against the monitor's very top edge (`y = monitor_top`) and horizontally centered so it
+/// never blocks browser/Orca tab text or clicks underneath.
+pub fn compute_hud_bar_collapsed_rect(monitor: MonitorWorkArea) -> Rect {
+    let ref_x = if monitor.work_rect.is_valid() {
+        monitor.work_rect
+    } else {
+        monitor.monitor_rect
+    };
+    let monitor_top = if monitor.monitor_rect.is_valid() {
+        monitor.monitor_rect.top
+    } else {
+        ref_x.top
+    };
+    let max_w = ref_x.width().max(1);
+    let min_w = monitor
+        .logical_to_physical_ceil(HUD_BAR_COLLAPSED_MIN_LOGICAL_WIDTH)
+        .min(max_w);
+    let w = monitor
+        .logical_to_physical_ceil(HUD_BAR_COLLAPSED_LOGICAL_WIDTH)
+        .clamp(min_w, max_w);
+    let h = monitor
+        .logical_height_to_physical_ceil(HUD_BAR_COLLAPSED_LOGICAL_HEIGHT)
+        .clamp(6, 16)
+        .min(ref_x.height().max(1));
+    let left = ref_x.left + (ref_x.width() - w) / 2;
+    let top = monitor_top;
+    Rect::new(left, top, left + w, top + h)
+}
+
+/// Compute the target physical-pixel rectangle for the HUD bar in either expanded or collapsed mode.
+pub fn compute_hud_bar_rect_for_mode(monitor: MonitorWorkArea, expanded: bool) -> Rect {
+    if expanded {
+        compute_hud_bar_rect(monitor)
+    } else {
+        compute_hud_bar_collapsed_rect(monitor)
+    }
+}
+
+/// Check whether a screen cursor point enters the collapsed top-edge hairline strip trigger zone
+/// (including 1-2 logical px top-edge tolerance so hitting `y = monitor_top` reliably expands).
+pub fn is_cursor_in_hud_expand_zone(
+    cursor_x: i32,
+    cursor_y: i32,
+    collapsed_rect: Rect,
+    monitor: MonitorWorkArea,
+) -> bool {
+    if !collapsed_rect.is_valid() {
+        return false;
+    }
+    let tol_x = monitor.logical_to_physical_ceil(2).max(1);
+    let tol_y = monitor
+        .logical_height_to_physical_ceil(HUD_BAR_EXPAND_TOP_TOLERANCE_LOGICAL)
+        .max(1);
+    cursor_x >= collapsed_rect.left - tol_x
+        && cursor_x <= collapsed_rect.right + tol_x
+        && cursor_y >= collapsed_rect.top - 1
+        && cursor_y <= collapsed_rect.bottom + tol_y
+}
+
+/// Check whether a screen cursor point remains inside the expanded HUD bar hover zone.
+/// Extends upward to `monitor_top` (bridging the top margin gap) and adds a small leave buffer
+/// around left/right/bottom edges to prevent boundary flicker.
+pub fn is_cursor_in_hud_keep_expanded_zone(
+    cursor_x: i32,
+    cursor_y: i32,
+    expanded_rect: Rect,
+    monitor: MonitorWorkArea,
+) -> bool {
+    if !expanded_rect.is_valid() {
+        return false;
+    }
+    let buf_x = monitor
+        .logical_to_physical_ceil(HUD_BAR_LEAVE_BUFFER_LOGICAL)
+        .max(4);
+    let buf_y = monitor
+        .logical_height_to_physical_ceil(HUD_BAR_LEAVE_BUFFER_LOGICAL)
+        .max(4);
+    let monitor_top = if monitor.monitor_rect.is_valid() {
+        monitor.monitor_rect.top
+    } else {
+        monitor.work_rect.top
+    };
+    let top_bound = monitor_top.min(expanded_rect.top) - 1;
+    cursor_x >= expanded_rect.left - buf_x
+        && cursor_x <= expanded_rect.right + buf_x
+        && cursor_y >= top_bound
+        && cursor_y <= expanded_rect.bottom + buf_y
+}
+
+/// Return true if Windows WM_GETMINMAXINFO / SM_CYMINTRACK clamped the collapsed HUD bar larger
+/// than the intended hairline rect and requires a `SWP_NOSENDCHANGING` retry.
+pub fn enforce_hud_collapsed_size_needs_retry(
+    actual_width: i32,
+    actual_height: i32,
+    target: Rect,
+) -> bool {
+    target.is_valid() && (actual_height > target.height() + 1 || actual_width > target.width() + 2)
+}
+
+/// Pure, deterministic state machine governing HUD bar hover-expand, leave-debounce collapse,
+/// and temporary critical-alert peek expansion.
+#[derive(Debug, Clone)]
+pub struct HudBarAutoCollapseState {
+    visible: bool,
+    expanded: bool,
+    leave_since: Option<Instant>,
+    alert_peek_until: Option<Instant>,
+    collapse_delay: Duration,
+}
+
+impl Default for HudBarAutoCollapseState {
+    fn default() -> Self {
+        Self::new(Duration::from_millis(HUD_BAR_COLLAPSE_DELAY_MS))
+    }
+}
+
+impl HudBarAutoCollapseState {
+    pub fn new(collapse_delay: Duration) -> Self {
+        Self {
+            visible: false,
+            expanded: false,
+            leave_since: None,
+            alert_peek_until: None,
+            collapse_delay,
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    pub fn is_expanded(&self) -> bool {
+        self.expanded
+    }
+
+    pub fn mode(&self) -> HudBarMode {
+        if self.expanded {
+            HudBarMode::Expanded
+        } else {
+            HudBarMode::Collapsed
+        }
+    }
+
+    /// Update HUD bar visibility. Always starts in the collapsed top-edge hairline mode (`false`)
+    /// so showing the HUD bar never blocks tabs underneath until hovered or peeked.
+    pub fn set_visible(&mut self, visible: bool) -> bool {
+        self.visible = visible;
+        self.expanded = false;
+        self.leave_since = None;
+        self.alert_peek_until = None;
+        self.expanded
+    }
+
+    /// Immediately expand when the frontend reports pointer entry.
+    pub fn on_pointer_enter(&mut self) -> Option<bool> {
+        if !self.visible {
+            return None;
+        }
+        self.leave_since = None;
+        if !self.expanded {
+            self.expanded = true;
+            return Some(true);
+        }
+        None
+    }
+
+    /// Record pointer leave from DOM; actual collapse waits for the debounce delay and cursor poll.
+    pub fn on_pointer_leave(&mut self, now: Instant) {
+        if self.visible && self.expanded && self.leave_since.is_none() {
+            self.leave_since = Some(now);
+        }
+    }
+
+    /// Temporarily expand the HUD bar for critical alerts so the user notices the alert without
+    /// permanently blocking the top edge once the peek window expires.
+    pub fn trigger_alert_peek(&mut self, now: Instant, duration: Duration) -> Option<bool> {
+        if !self.visible {
+            return None;
+        }
+        self.alert_peek_until = Some(now + duration);
+        self.leave_since = None;
+        if !self.expanded {
+            self.expanded = true;
+            return Some(true);
+        }
+        None
+    }
+
+    /// Advance the auto-collapse state machine on each lightweight cursor poll tick.
+    /// Returns `Some(new_expanded)` only when the expanded/collapsed mode transitions.
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        cursor_in_expand_zone: bool,
+        cursor_in_keep_zone: bool,
+    ) -> Option<bool> {
+        if !self.visible {
+            return None;
+        }
+        if !self.expanded {
+            let peek_active = self.alert_peek_until.is_some_and(|until| now < until);
+            if cursor_in_expand_zone || peek_active {
+                self.expanded = true;
+                self.leave_since = None;
+                return Some(true);
+            }
+            return None;
+        }
+
+        // Currently expanded
+        if cursor_in_keep_zone {
+            self.leave_since = None;
+            // User actively hovered the bar; clear any alert peek timer so leaving collapses promptly.
+            self.alert_peek_until = None;
+            return None;
+        }
+
+        if self.alert_peek_until.is_some_and(|until| now < until) {
+            self.leave_since = None;
+            return None;
+        }
+        self.alert_peek_until = None;
+
+        match self.leave_since {
+            None => {
+                self.leave_since = Some(now);
+                None
+            }
+            Some(since) if now.saturating_duration_since(since) >= self.collapse_delay => {
+                self.expanded = false;
+                self.leave_since = None;
+                Some(false)
+            }
+            Some(_) => None,
+        }
+    }
 }
 
 /// Compute a centered, DPI-aware physical-pixel rectangle inside `monitor.work_rect`
@@ -2686,6 +2953,135 @@ mod tests {
         assert_eq!(hud.get("skipTaskbar").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(hud.get("decorations").and_then(|v| v.as_bool()), Some(false));
         assert_eq!(hud.get("resizable").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[test]
+    fn test_compute_hud_bar_collapsed_rect_flush_top_and_thin_across_dpis_and_multi_monitor() {
+        let cases = [
+            // (left, top, work_w, work_h, dpi, expected_h)
+            (0, 0, 1920, 1040, 96u32, 7),
+            (0, 0, 1920, 1040, 120u32, 9),
+            (0, 0, 2560, 1400, 144u32, 11),
+            (0, 0, 2560, 1520, 168u32, 13),
+            (0, 0, 3840, 2080, 192u32, 14),
+            (1920, -240, 1920, 1040, 96u32, 7), // secondary display with negative top offset
+            (0, 0, 1024, 728, 96u32, 7),        // compact screen
+        ];
+        for (left, top, work_w, work_h, dpi, expected_h) in cases {
+            let mon = MonitorWorkArea {
+                work_rect: Rect::new(left, top, left + work_w, top + work_h),
+                monitor_rect: Rect::new(left, top, left + work_w, top + work_h + 40),
+                dpi_x: dpi,
+                dpi_y: dpi,
+            };
+            let collapsed = compute_hud_bar_collapsed_rect(mon);
+            let expanded = compute_hud_bar_rect(mon);
+
+            assert!(collapsed.is_valid());
+            assert_eq!(
+                collapsed.top, mon.monitor_rect.top,
+                "collapsed strip must sit flush against y = monitor_top"
+            );
+            assert_eq!(
+                collapsed.height(),
+                expected_h,
+                "collapsed hairline height mismatch at {work_w}x{work_h}@{dpi}"
+            );
+            assert!(
+                collapsed.height() < expanded.height() / 3,
+                "collapsed height {} must be drastically thinner than expanded {}",
+                collapsed.height(),
+                expanded.height()
+            );
+            assert!(collapsed.width() < expanded.width());
+            let left_gap = collapsed.left - mon.work_rect.left;
+            let right_gap = mon.work_rect.right - collapsed.right;
+            assert!((left_gap - right_gap).abs() <= 1);
+            assert_eq!(compute_hud_bar_rect_for_mode(mon, false), collapsed);
+            assert_eq!(compute_hud_bar_rect_for_mode(mon, true), expanded);
+
+            // Verify retry detector catches Win32 minHeight=40 clamping
+            assert!(enforce_hud_collapsed_size_needs_retry(collapsed.width(), 40, collapsed));
+            assert!(!enforce_hud_collapsed_size_needs_retry(
+                collapsed.width(),
+                collapsed.height(),
+                collapsed
+            ));
+        }
+    }
+
+    #[test]
+    fn test_hud_bar_cursor_zones_and_auto_collapse_state_machine() {
+        let mon = MonitorWorkArea {
+            work_rect: Rect::new(0, 0, 1920, 1040),
+            monitor_rect: Rect::new(0, 0, 1920, 1080),
+            dpi_x: 96,
+            dpi_y: 96,
+        };
+        let collapsed = compute_hud_bar_collapsed_rect(mon);
+        let expanded = compute_hud_bar_rect(mon);
+        let cx = collapsed.left + collapsed.width() / 2;
+
+        // Top-edge 0px and inside thin strip trigger expand; below tab bar does not
+        assert!(is_cursor_in_hud_expand_zone(cx, 0, collapsed, mon));
+        assert!(is_cursor_in_hud_expand_zone(cx, collapsed.bottom + 1, collapsed, mon));
+        assert!(!is_cursor_in_hud_expand_zone(cx, 24, collapsed, mon));
+        assert!(!is_cursor_in_hud_expand_zone(collapsed.left - 40, 2, collapsed, mon));
+
+        // Keep-expanded zone bridges top gap [0..expanded.top] and includes 6px bottom buffer
+        assert!(is_cursor_in_hud_keep_expanded_zone(cx, 0, expanded, mon));
+        assert!(is_cursor_in_hud_keep_expanded_zone(cx, expanded.bottom + 5, expanded, mon));
+        assert!(!is_cursor_in_hud_keep_expanded_zone(cx, expanded.bottom + 20, expanded, mon));
+
+        let t0 = Instant::now();
+        let mut sm = HudBarAutoCollapseState::new(Duration::from_millis(300));
+        assert!(!sm.is_visible());
+        assert!(!sm.is_expanded());
+
+        // Showing starts in collapsed top-edge hairline mode
+        assert!(!sm.set_visible(true));
+        assert_eq!(sm.mode(), HudBarMode::Collapsed);
+
+        // Cursor enters top hairline -> expands immediately
+        assert_eq!(sm.tick(t0, true, true), Some(true));
+        assert_eq!(sm.mode(), HudBarMode::Expanded);
+
+        // Cursor leaves expanded zone -> waits full 300ms debounce before collapsing
+        assert_eq!(sm.tick(t0 + Duration::from_millis(80), false, false), None);
+        assert_eq!(sm.tick(t0 + Duration::from_millis(300), false, false), None);
+        // Re-entering before 300ms cancels collapse
+        assert_eq!(sm.tick(t0 + Duration::from_millis(320), false, true), None);
+        assert!(sm.is_expanded());
+
+        // Leave again and hold outside for >= 300ms -> collapses cleanly
+        assert_eq!(sm.tick(t0 + Duration::from_millis(400), false, false), None);
+        assert_eq!(sm.tick(t0 + Duration::from_millis(699), false, false), None);
+        assert_eq!(
+            sm.tick(t0 + Duration::from_millis(700), false, false),
+            Some(false)
+        );
+        assert_eq!(sm.mode(), HudBarMode::Collapsed);
+
+        // Critical red alert peek expands briefly, then auto-collapses after peek + leave delay
+        let t_alert = t0 + Duration::from_secs(2);
+        assert_eq!(
+            sm.trigger_alert_peek(t_alert, Duration::from_millis(2000)),
+            Some(true)
+        );
+        assert_eq!(
+            sm.tick(t_alert + Duration::from_millis(1500), false, false),
+            None
+        );
+        // Peek expired at +2000ms -> starts 300ms leave debounce
+        assert_eq!(
+            sm.tick(t_alert + Duration::from_millis(2000), false, false),
+            None
+        );
+        assert_eq!(
+            sm.tick(t_alert + Duration::from_millis(2300), false, false),
+            Some(false)
+        );
+        assert_eq!(sm.mode(), HudBarMode::Collapsed);
     }
 
     #[test]

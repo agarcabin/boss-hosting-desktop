@@ -57,4 +57,33 @@ describe('0.0.1-beta.3 four-tab layout and top floating HUD bar contract', () =>
     assert.equal(hudWin.decorations, false);
     assert.equal(hudWin.url, 'index.html?view=hud');
   });
+
+  it('wires HUD auto-collapse top-edge strip, 3-color status tones, and reply source/exchanged info labels', () => {
+    const hudSrc = fs.readFileSync(
+      path.join(DESKTOP_ROOT, 'src', 'components', 'HudBarApp.tsx'),
+      'utf8',
+    );
+    assert.match(hudSrc, /resolveHudStatus/);
+    assert.match(hudSrc, /hudBarPointerEnter/);
+    assert.match(hudSrc, /hudBarPointerLeave/);
+    assert.match(hudSrc, /hudBarAlertPeek/);
+    assert.match(hudSrc, /hud-strip__status--/);
+
+    const replySrc = fs.readFileSync(
+      path.join(DESKTOP_ROOT, 'src', 'components', 'ReplyTab.tsx'),
+      'utf8',
+    );
+    assert.match(replySrc, /已交换信息：/);
+    assert.match(replySrc, /暂无/);
+    assert.match(replySrc, /formatReplySource/);
+    assert.doesNotMatch(replySrc, /自动\s*RAG/);
+
+    const metaSrc = fs.readFileSync(
+      path.join(DESKTOP_ROOT, 'src', 'lib', 'recordMeta.ts'),
+      'utf8',
+    );
+    assert.match(metaSrc, /托管回复/);
+    assert.match(metaSrc, /人工回复/);
+    assert.match(metaSrc, /resolveExchangedInfo/);
+  });
 });

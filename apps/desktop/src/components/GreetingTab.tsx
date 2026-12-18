@@ -27,7 +27,7 @@ import type {
 import { ipc } from '../lib/ipc';
 import { copyTextToClipboard, formatGreetingRecordsSummary } from '../lib/logTools';
 import { formatRecordReason } from '../lib/recordReasons';
-import { greetingRecordView } from '../lib/recordMeta';
+import { greetingRecordView, resolveExchangedInfo } from '../lib/recordMeta';
 import { resolveWordbookVersionText } from '../lib/wordbookNotice';
 import { CollapsibleCard } from './CollapsibleCard';
 import { JobsTab } from './JobsTab';
@@ -399,6 +399,7 @@ export function GreetingTab({
               {items.map((item) => {
                 const badge = decisionBadgeMeta(item.decision);
                 const view = greetingRecordView(item);
+                const exchanged = resolveExchangedInfo(item);
                 return (
                   <article key={item.id} className="record-card record-card--clickable">
                     <div className="record-card__top">
@@ -417,13 +418,13 @@ export function GreetingTab({
                             已沟通
                           </span>
                         )}
-                        {item.wechat_exchanged && (
+                        {exchanged.hasWechat && (
                           <span className="exchange-pill exchange-pill--wechat">已换微信</span>
                         )}
-                        {item.phone_exchanged && (
+                        {exchanged.hasPhone && (
                           <span className="exchange-pill exchange-pill--phone">已换电话</span>
                         )}
-                        {item.resume_exchanged && (
+                        {exchanged.hasResume && (
                           <span className="exchange-pill exchange-pill--resume">已换简历</span>
                         )}
                         <button
@@ -461,6 +462,9 @@ export function GreetingTab({
                     <details className="record-details">
                       <summary>判定详情</summary>
                       <div className="record-card__job">{view.chatLinkLabel}</div>
+                      {!exchanged.isEmpty && (
+                        <div className="record-card__job">已交换信息：{exchanged.summaryText}</div>
+                      )}
 
                       {(item.hits.length > 0 || item.negative_hits.length > 0) && (
                         <div className="record-card__chips">

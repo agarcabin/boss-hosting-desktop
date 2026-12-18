@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Monitor,
@@ -21,18 +21,99 @@ const INITIAL_HUD_RUN: RunStatusResult = {
   stats: { judged: 0, viewed: 0, greeted: 0, replied: 0, takeover: 0, skipped: 0, review: 0 },
 };
 
-export function HudBarApp(): React.JSX.Element {
-  const [runStatus, setRunStatus] = useState<RunStatusResult>(INITIAL_HUD_RUN);
-  const [activeAlert, setActiveAlert] = useState<ActiveAlert | null>(null);
+export type HudStatusTone = 'running' | 'paused' | 'alert';
+
+export interface HudResolvedStatus {
+  tone: HudStatusTone;
+  label: string;
+  isCriticalAlert: boolean;
+}
+
+const ALERT_CODES = new Set([
+  'human_verification_required',
+  'login_expired',
+  'rate_limited',
+  'boss_app_error',
+  'captcha',
+  'frozen',
+]);
+
+/**
+ * Resolve the unified 3-color status tone for both the collapsed top-edge thin strip
+ * and the expanded HUD capsule:
+ * - green (`running`): active hosting run
+ * - yellow (`paused`): paused or idle/waiting
+ * - red (`alert`): critical/error/frozen/captcha alert or error phase
+ */
+export function resolveHudStatus(
+  runStatus: Pick<RunStatusResult, 'phase'>,
+  activeAlert: ActiveAlert | null,
+): HudResolvedStatus {
+  const phase = String(runStatus.phase || 'idle').toLowerCase();
+  const hasSevereAlert = Boolean(
+    activeAlert &&
+      (activeAlert.severity === 'critical' ||
+        activeAlert.severity === 'error' ||
+        activeAlert.requires_manual_resume ||
+        ALERT_CODES.has(String(activeAlert.code || '').toLowerCase())),
+  );
+  const isPhaseAlert = phase === 'error' || phase === 'frozen';
+
+  if (hasSevereAlert || isPhaseAlert) {
+    return {
+      tone: 'alert',
+      label: hasSevereAlert ? '异常告警' : '运行异常',
+      isCriticalAlert: true,
+    };
+  }
+  if (phase === 'running') {
+    return {
+      tone: 'running',
+      label: '托管中',
+      isCriticalAlert: false,
+    };
+  }
+  if (phase === 'paused') {
+    return {
+      tone: 'paused',
+      label: '已暂停',
+      isCriticalAlert: false,
+    };
+  }
+  return {
+    tone: 'paused',
+    label: phase === 'stopping' ? '停止中' : '待机中',
+    isCriticalAlert: false,
+  };
+}
+
+export interface HudBarAppProps {
+  initialExpanded?: boolean;
+  initialRunStatus?: RunStatusResult;
+  initialAlert?: ActiveAlert | null;
+}
+
+export function HudBarApp({
+  initialExpanded = false,
+  initialRunStatus,
+  initialAlert = null,
+}: HudBarAppProps = {}): React.JSX.Element {
+  const [runStatus, setRunStatus] = useState<RunStatusResult>(initialRunStatus ?? INITIAL_HUD_RUN);
+  const [activeAlert, setActiveAlert] = useState<ActiveAlert | null>(
+    initialAlert ?? initialRunStatus?.active_alert ?? null,
+  );
+  const [expanded, setExpanded] = useState<boolean>(initialExpanded);
   const [busy, setBusy] = useState<string | null>(null);
+  const lastPeekedAlertKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     let active = true;
 
     const hydrate = async () => {
-      const [runRes, anomalyRes] = await Promise.allSettled([
+      const [runRes, anomalyRes, hudStateRes] = await Promise.allSettled([
         ipc.runStatus(),
         ipc.getAnomalyStatus(),
+        ipc.getHudBarState(),
       ]);
       if (!active) return;
       if (runRes.status === 'fulfilled') {
@@ -45,6 +126,9 @@ export function HudBarApp(): React.JSX.Element {
       }
       if (anomalyRes.status === 'fulfilled' && anomalyRes.value.active_alert) {
         setActiveAlert(normalizeHealthAlert(anomalyRes.value.active_alert));
+      }
+      if (hudStateRes.status === 'fulfilled' && typeof hudStateRes.value?.expanded === 'boolean') {
+        setExpanded(hudStateRes.value.expanded);
       }
     };
 
@@ -77,6 +161,14 @@ export function HudBarApp(): React.JSX.Element {
           }
           setActiveAlert(normalizeHealthAlert(raw));
         },
+        onHudState: (payload) => {
+          if (!active || !payload) return;
+          if (typeof payload.expanded === 'boolean') {
+            setExpanded(payload.expanded);
+          } else if (!payload.visible) {
+            setExpanded(false);
+          }
+        },
       })
       .then((fn) => {
         unlisten = fn;
@@ -105,15 +197,42 @@ export function HudBarApp(): React.JSX.Element {
     };
   }, []);
 
-  const isCriticalAlert = Boolean(
-    activeAlert &&
-      (activeAlert.severity === 'critical' ||
-        activeAlert.code === 'human_verification_required' ||
-        activeAlert.code === 'login_expired' ||
-        activeAlert.code === 'rate_limited'),
-  );
+  const resolved = resolveHudStatus(runStatus, activeAlert);
+  const { tone: statusTone, label: statusText, isCriticalAlert } = resolved;
   const isRunning = runStatus.phase === 'running';
   const isPaused = runStatus.phase === 'paused';
+
+  // Trigger a brief non-blocking peek expansion once per distinct critical red alert,
+  // after which Rust automatically re-collapses to the top-edge hairline strip.
+  useEffect(() => {
+    if (!isCriticalAlert) {
+      lastPeekedAlertKeyRef.current = null;
+      return;
+    }
+    const alertKey = activeAlert
+      ? `${activeAlert.code}:${activeAlert.detected_at || activeAlert.title || ''}`
+      : `phase:${runStatus.phase}`;
+    if (lastPeekedAlertKeyRef.current === alertKey) return;
+    lastPeekedAlertKeyRef.current = alertKey;
+    void ipc.hudBarAlertPeek().catch(() => {});
+  }, [isCriticalAlert, activeAlert, runStatus.phase]);
+
+  const handlePointerEnter = () => {
+    void ipc
+      .hudBarPointerEnter()
+      .then((st) => {
+        if (typeof st?.expanded === 'boolean') {
+          setExpanded(st.expanded);
+        }
+      })
+      .catch(() => {
+        setExpanded(true);
+      });
+  };
+
+  const handlePointerLeave = () => {
+    void ipc.hudBarPointerLeave().catch(() => {});
+  };
 
   const handleTogglePause = async () => {
     setBusy('pause');
@@ -150,35 +269,51 @@ export function HudBarApp(): React.JSX.Element {
     }
   };
 
-  const statusText = isCriticalAlert
-    ? '异常告警'
-    : isRunning
-      ? '托管中'
-      : isPaused
-        ? '已暂停'
-        : '待机中';
-
-  const statusTone = isCriticalAlert
-    ? 'alert'
-    : isRunning
-      ? 'running'
-      : isPaused
-        ? 'paused'
-        : 'idle';
-
   const jobLabel = runStatus.active_job_title || '未选定岗位';
   const tickerText = isCriticalAlert
     ? activeAlert?.title || '请召回主屏处理验证'
     : runStatus.current_step || '等待托管指令';
 
+  if (!expanded) {
+    return (
+      <div
+        className={`hud-strip hud-strip--${statusTone}`}
+        data-hud-mode="collapsed"
+        data-hud-tone={statusTone}
+        role="status"
+        aria-live="polite"
+        aria-label={`${statusText} · ${jobLabel}（鼠标移入展开悬浮看板）`}
+        title={`${statusText} · ${jobLabel}（移入展开）`}
+        onMouseEnter={handlePointerEnter}
+        onMouseLeave={handlePointerLeave}
+      >
+        <span
+          className={`hud-strip__status hud-strip__status--${statusTone}`}
+          data-testid="hud-strip-status-indicator"
+          aria-hidden="true"
+        />
+        <span className="hud-strip__body" aria-hidden="true">
+          <span className="hud-strip__notch" />
+        </span>
+      </div>
+    );
+  }
+
   return (
     <div
       className={`hud-capsule ${isCriticalAlert ? 'hud-capsule--alert' : ''}`}
+      data-hud-mode="expanded"
+      data-hud-tone={statusTone}
       role="status"
       aria-live="polite"
+      onMouseEnter={handlePointerEnter}
+      onMouseLeave={handlePointerLeave}
     >
       <div className="hud-capsule__left">
-        <span className={`hud-led hud-led--${statusTone}`} />
+        <span
+          className={`hud-led hud-led--${statusTone}`}
+          data-testid="hud-expanded-status-indicator"
+        />
         <span className="hud-status-label">{statusText}</span>
         <span className="hud-sep">·</span>
         <span className="hud-job-title" title={jobLabel}>

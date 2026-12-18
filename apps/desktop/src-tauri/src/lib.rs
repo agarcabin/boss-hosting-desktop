@@ -3,6 +3,7 @@ pub mod dock_geometry;
 pub mod dock_manager;
 mod engine_digest;
 pub mod fetch_overlay;
+pub mod hud_bar;
 pub mod sidecar;
 pub mod single_instance;
 mod startup;
@@ -23,6 +24,7 @@ use crate::dock_geometry::{
 };
 use crate::dock_manager::{BossWindowEvent, DockManager};
 use crate::fetch_overlay::BossFetchOverlayManager;
+use crate::hud_bar::{HudBarController, HudBarStatePayload};
 use crate::sidecar::SidecarManager;
 use crate::single_instance::{detect_legacy_conflicts, SingleInstanceGuard};
 use crate::updater::{verify_release_artifact, UpdateManifest};
@@ -41,6 +43,7 @@ pub fn tauri_event_name(rpc_method: &str) -> String {
 pub struct AppState {
     pub dock: DockManager,
     pub fetch_overlay: BossFetchOverlayManager,
+    pub hud_bar: HudBarController,
     pub sidecar: SidecarManager,
     pub legacy_conflicts: Mutex<Vec<String>>,
     pub exit_cleanup_started: AtomicBool,
@@ -401,23 +404,9 @@ pub fn set_hud_bar_visible_inner<R: Runtime>(
     visible: bool,
 ) -> Result<bool, String> {
     let state = app.state::<AppState>();
-    if let Some(hud_win) = app.get_webview_window(HUD_BAR_WINDOW_LABEL) {
-        if visible {
-            let _ = hud_win.set_skip_taskbar(true);
-            let _ = hud_win.set_always_on_top(true);
-            #[cfg(windows)]
-            if let Ok(hwnd) = hud_win.hwnd() {
-                #[allow(clippy::unnecessary_cast)]
-                crate::dock_manager::position_hud_bar_window(hwnd.0 as isize);
-            }
-            let _ = hud_win.show();
-        } else {
-            let _ = hud_win.hide();
-        }
-    }
-    state.hud_visible.store(visible, Ordering::SeqCst);
-    let _ = app.emit(TAURI_EVENT_HUD_STATE, json!({ "visible": visible }));
-    Ok(visible)
+    let payload = state.hud_bar.set_visible(app, visible)?;
+    state.hud_visible.store(payload.visible, Ordering::SeqCst);
+    Ok(payload.visible)
 }
 
 #[tauri::command]
@@ -428,6 +417,30 @@ fn set_hud_bar_visible(app: AppHandle, visible: bool) -> Result<bool, String> {
 #[tauri::command]
 fn get_hud_bar_visible(state: State<'_, AppState>) -> bool {
     state.hud_visible.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
+fn get_hud_bar_state(state: State<'_, AppState>) -> HudBarStatePayload {
+    state.hud_bar.current_state()
+}
+
+#[tauri::command]
+fn hud_bar_pointer_enter(app: AppHandle, state: State<'_, AppState>) -> HudBarStatePayload {
+    state.hud_bar.handle_pointer_enter(&app)
+}
+
+#[tauri::command]
+fn hud_bar_pointer_leave(state: State<'_, AppState>) -> HudBarStatePayload {
+    state.hud_bar.handle_pointer_leave()
+}
+
+#[tauri::command]
+fn hud_bar_alert_peek(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    duration_ms: Option<u64>,
+) -> HudBarStatePayload {
+    state.hud_bar.trigger_alert_peek(&app, duration_ms)
 }
 
 #[tauri::command]
@@ -543,6 +556,7 @@ pub fn run_exit_cleanup<R: Runtime>(app: &AppHandle<R>) {
     // Step 0: Hide any active BOSS fetch overlay and top floating HUD bar cleanly.
     state.fetch_overlay.force_hide();
     let _ = set_hud_bar_visible_inner(app, false);
+    state.hud_bar.shutdown();
 
     // Step 1: Restore pinned BOSS geometry and pull BOSS + app window safely onto primary work area.
     state.dock.prepare_exit_to_primary();
@@ -617,6 +631,7 @@ fn run_application() {
     let app_state = AppState {
         dock: DockManager::new(),
         fetch_overlay: BossFetchOverlayManager::new(),
+        hud_bar: HudBarController::new(),
         sidecar: SidecarManager::new(),
         legacy_conflicts: Mutex::new(initial_conflicts.clone()),
         exit_cleanup_started: AtomicBool::new(false),
@@ -661,6 +676,10 @@ fn run_application() {
             verify_update_manifest,
             set_hud_bar_visible,
             get_hud_bar_visible,
+            get_hud_bar_state,
+            hud_bar_pointer_enter,
+            hud_bar_pointer_leave,
+            hud_bar_alert_peek,
             restore_from_hud,
             safe_exit,
         ])
@@ -722,6 +741,8 @@ fn run_application() {
                 }
             }
 
+            HudBarController::relax_hud_min_size(&handle);
+            state.hud_bar.start(handle.clone());
             state.sidecar.start(handle.clone());
 
             if !initial_conflicts.is_empty() {
