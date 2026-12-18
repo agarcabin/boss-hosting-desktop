@@ -1,6 +1,4 @@
-import { RECORDS_PAGE_SIZE, RecordPagination, RecordScopeTabs, type RecordScope } from './RecordScopeControls';
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { useRecordPage } from '../lib/useRecordPage';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Clock,
   Eye,
@@ -10,7 +8,6 @@ import {
   Pause,
   Play,
   RefreshCw,
-  Save,
   ShieldCheck,
   Sliders,
   Square,
@@ -19,15 +16,24 @@ import {
 } from 'lucide-react';
 import type {
   ForceCurrentDialogReplyResult,
-  JobSummary,
   ReplyHostingStatus,
-  ReplyMappingRow,
   ReplyQueueEvent,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
+import { useRecordPage } from '../lib/useRecordPage';
 import { formatRecordReason } from '../lib/recordReasons';
-import { replyRecordView } from '../lib/recordMeta';
-import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
+import {
+  formatTakeoverTimestamp,
+  replyRecordView,
+  resolveExactCandidateName,
+} from '../lib/recordMeta';
+import { CollapsibleCard } from './CollapsibleCard';
+import {
+  RECORDS_PAGE_SIZE,
+  RecordPagination,
+  RecordScopeTabs,
+  type RecordScope,
+} from './RecordScopeControls';
 
 type ReplySubTab = 'settings' | 'records';
 const REPLY_FILTERS = { all: '全部', sent: '已回复', handoff: '待人工' } as const;
@@ -35,44 +41,26 @@ type ReplyFilter = keyof typeof REPLY_FILTERS;
 
 interface ReplyTabProps {
   recordsAccount: string;
-  mappings: ReplyMappingRow[];
-  jobs: JobSummary[];
   replyQueue: ReplyQueueEvent;
   isGuestOnline?: boolean;
   onClearStaleAlert?: () => void;
-  onMappingsChange: (rows: ReplyMappingRow[]) => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
 export function ReplyTab({
   recordsAccount,
-  mappings,
-  jobs,
   replyQueue,
   isGuestOnline = false,
   onClearStaleAlert,
-  onMappingsChange,
   onNotify,
 }: ReplyTabProps): React.JSX.Element {
   const [subTab, setSubTab] = useState<ReplySubTab>('records');
-  const [saving, setSaving] = useState(false);
   const [filter, setFilter] = useState<ReplyFilter>('all');
   const [scope, setScope] = useState<RecordScope>('recent');
   const [page, setPage] = useState(0);
   const [replyStatus, setReplyStatus] = useState<ReplyHostingStatus | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [forceResult, setForceResult] = useState<ForceCurrentDialogReplyResult | null>(null);
-
-  const jobOptions: SearchableSelectOption[] = useMemo(
-    () =>
-      jobs.map((j) => ({
-        value: j.id,
-        label: j.title,
-        sublabel: j.company,
-        keywords: [j.company, j.title],
-      })),
-    [jobs],
-  );
 
   const refreshReplyStatus = useCallback(async () => {
     try {
@@ -83,14 +71,22 @@ export function ReplyTab({
     }
   }, []);
 
-  const readRecords = useCallback(() => ipc.replyRecordsList({
-    records_account: recordsAccount,
-    scope,
-    limit: RECORDS_PAGE_SIZE,
-    offset: page * RECORDS_PAGE_SIZE,
-  }), [scope, page, recordsAccount]);
-  const { data: records, error: recordsError, loading: loadingRecords, refresh: loadReplyRecords } =
-    useRecordPage(readRecords, subTab === 'records');
+  const readRecords = useCallback(
+    () =>
+      ipc.replyRecordsList({
+        records_account: recordsAccount,
+        scope,
+        limit: RECORDS_PAGE_SIZE,
+        offset: page * RECORDS_PAGE_SIZE,
+      }),
+    [scope, page, recordsAccount],
+  );
+  const {
+    data: records,
+    error: recordsError,
+    loading: loadingRecords,
+    refresh: loadReplyRecords,
+  } = useRecordPage(readRecords, subTab === 'records');
 
   useEffect(() => {
     if (records && page > 0 && page * RECORDS_PAGE_SIZE >= records.total) setPage(0);
@@ -163,24 +159,6 @@ export function ReplyTab({
     }
   };
 
-  const updateRow = (index: number, patch: Partial<ReplyMappingRow>) => {
-    const next = mappings.map((row, i) => (i === index ? { ...row, ...patch } : row));
-    onMappingsChange(next);
-  };
-
-  const handleSaveMappings = async () => {
-    setSaving(true);
-    try {
-      const saved = await ipc.replyMappingsSave(mappings);
-      onMappingsChange(saved);
-      onNotify('当日岗位映射与回复白名单已保存', 'info');
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const handleOpenReplyReport = async () => {
     try {
       await ipc.openDesktopDir('03 回复记录');
@@ -197,7 +175,8 @@ export function ReplyTab({
   const effectiveTakeovers = records?.takeovers ?? [];
   const sentRecords = records?.sent_records ?? [];
   const effectivePhase = replyStatus?.state ?? replyQueue.state ?? 'idle';
-  const repliedTotal = replyStatus?.stats?.replied ?? replyQueue.stats?.replied ?? sentRecords.length;
+  const repliedTotal =
+    replyStatus?.stats?.replied ?? replyQueue.stats?.replied ?? sentRecords.length;
   const phaseBadgeText =
     effectivePhase === 'combined'
       ? '联动打招呼自动回复中'
@@ -207,9 +186,13 @@ export function ReplyTab({
           ? '已暂停'
           : '待机';
 
+  const forceCandidateName = forceResult
+    ? resolveExactCandidateName(forceResult.candidate_name, forceResult.candidate_alias)
+    : '';
+
   return (
     <div className="tab-stack">
-      {/* Sub-navigation: 回复设置 / 回复记录 */}
+      {/* Sub-navigation: 回复记录 / 回复设置 */}
       <div className="subtab-bar" role="tablist" aria-label="回复子功能切换">
         <button
           type="button"
@@ -240,20 +223,15 @@ export function ReplyTab({
 
       {subTab === 'settings' ? (
         <>
-          <section className="card reply-control-card" aria-label="自动回复实操控制区">
-            <div className="card-row">
-              <div className="card-header-mini">自动回复控制中心</div>
-              <span
-                className={`cloud-pill ${
-                  effectivePhase === 'running' || effectivePhase === 'combined'
-                    ? 'cloud-pill--ok'
-                    : 'badge--neutral'
-                }`}
-              >
-                {phaseBadgeText} · 已回复 {repliedTotal}
-              </span>
-            </div>
-
+          <CollapsibleCard
+            title="自动回复控制中心"
+            icon={<Zap size={15} className="text-brand" />}
+            summary={`${phaseBadgeText} · 已回复 ${repliedTotal}`}
+            summaryTone={effectivePhase === 'running' || effectivePhase === 'combined' ? 'ok' : 'neutral'}
+            alwaysShowSummary
+            className="reply-control-card"
+            ariaLabel="自动回复实操控制区"
+          >
             <div className="force-action-row">
               <button
                 type="button"
@@ -339,28 +317,30 @@ export function ReplyTab({
                 <div className="reply-force-result__head">
                   <span>
                     {forceResult.preview_only ? '当前对话拟回复预览' : '当前对话执行结果'}
-                    {forceResult.candidate_name ? ` · ${forceResult.candidate_name}` : forceResult.candidate_alias ? ' · 姓名未获取' : ''}
+                    {forceCandidateName ? ` · ${forceCandidateName}` : ''}
                     {forceResult.job_title ? `（${forceResult.job_title}）` : ''}
                   </span>
-                  <span>{forceResult.ok ? (forceResult.preview_only ? '未发送' : '已发送') : '待处理'}</span>
+                  <span>
+                    {forceResult.ok ? (forceResult.preview_only ? '未发送' : '已发送') : '待处理'}
+                  </span>
                 </div>
                 {forceResult.question_summary && (
                   <div className="record-card__q">候选人：{forceResult.question_summary}</div>
                 )}
-                <div>{forceResult.reply_text || formatRecordReason(forceResult.message || forceResult.reason, '需要人工检查当前会话')}</div>
+                <div>
+                  {forceResult.reply_text ||
+                    formatRecordReason(forceResult.message || forceResult.reason, '需要人工检查当前会话')}
+                </div>
               </div>
             )}
+          </CollapsibleCard>
 
-          </section>
-          {/* Cloud Three-Track External RAG Guard & Reply Policy */}
-          <section className="card">
-            <div className="card-row">
-              <div className="card-header-mini">云端三轨 RAG 与回复策略</div>
-              <span className="cloud-pill cloud-pill--ok">
-                <ShieldCheck size={11} />
-                仅使用公开轨
-              </span>
-            </div>
+          <CollapsibleCard
+            title="云端三轨 RAG 与回复策略"
+            icon={<ShieldCheck size={15} className="text-ok" />}
+            summary="仅使用公开轨"
+            summaryTone="ok"
+          >
             <div className="kv-list">
               <div className="kv-row">
                 <span className="kv-label">知识库轨道隔离</span>
@@ -372,94 +352,63 @@ export function ReplyTab({
               </div>
               <div className="kv-row">
                 <span className="kv-label">回复风格 / 静默时长</span>
-                <span className="kv-val">自然亲切 · 静默等待 {replyQueue.silence_total_sec || 30} 秒后回复</span>
+                <span className="kv-val">
+                  自然亲切 · 静默等待 {replyQueue.silence_total_sec || 30} 秒后回复
+                </span>
+              </div>
+              <div className="kv-row">
+                <span className="kv-label">自动回复岗位开关</span>
+                <span className="kv-val">请在「托管」页第二步按在招岗位独立勾选</span>
               </div>
             </div>
-          </section>
-
-          {/* Embedded Daily Job Mapping & Whitelist Table */}
-          <section className="card">
-            <div className="card-row">
-              <div className="card-header-mini">各映射岗位自动回复开关</div>
-              <button
-                type="button"
-                className="btn btn-primary btn-xs"
-                disabled={saving}
-                onClick={() => void handleSaveMappings()}
-              >
-                <Save size={12} />
-                {saving ? '保存中...' : '保存映射'}
-              </button>
-            </div>
-
-            {mappings.length === 0 ? (
-              <div className="empty-hint">暂未检测到今日 BOSS 岗位列表，打开消息页或完成映射后自动同步。</div>
-            ) : (
-              <div className="mapping-table">
-                <div className="mapping-head">
-                  <span>自动回复</span>
-                  <span>BOSS 岗位</span>
-                  <span>绑定规则</span>
-                </div>
-                {mappings.map((row, idx) => (
-                  <div key={`${row.boss_job_name}-${idx}`} className="mapping-row">
-                    <label className="checkbox-cell">
-                      <input
-                        type="checkbox"
-                        checked={row.reply_enabled}
-                        onChange={(e) => updateRow(idx, { reply_enabled: e.target.checked })}
-                      />
-                    </label>
-                    <div className="mapping-job-name" title={row.boss_job_name}>
-                      <span>{row.boss_job_name}</span>
-                      {row.pending_count > 0 && (
-                        <span className="mini-count">{row.pending_count}</span>
-                      )}
-                    </div>
-                    <SearchableSelect
-                      compact
-                      clearable
-                      ariaLabel={`为 ${row.boss_job_name} 选择绑定规则`}
-                      value={row.config_job_id}
-                      options={jobOptions}
-                      placeholder="不绑定"
-                      searchPlaceholder="搜索岗位 / 首字母..."
-                      onChange={(val) => updateRow(idx, { config_job_id: val })}
-                    />
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
+          </CollapsibleCard>
         </>
       ) : (
         <>
           <div className="filter-pill-row" role="group" aria-label="按结果筛选回复记录">
             {(Object.keys(REPLY_FILTERS) as ReplyFilter[]).map((value) => (
-              <button key={value} type="button" aria-pressed={filter === value}
+              <button
+                key={value}
+                type="button"
+                aria-pressed={filter === value}
                 className={filter === value ? 'filter-pill is-active' : 'filter-pill'}
-                onClick={() => setFilter(value)}>
+                onClick={() => setFilter(value)}
+              >
                 {REPLY_FILTERS[value]}
               </button>
             ))}
           </div>
-          {recordsError && <div className="empty-hint" role="status">{recordsError}</div>}
+          {recordsError && (
+            <div className="empty-hint" role="status">
+              {recordsError}
+            </div>
+          )}
           {filter !== 'handoff' && (
-            <section className="card card-grow">
-              <div className="card-row">
-                <div className="card-header-mini">已发送自动回复明细{records && ` (${records.total})`}</div>
-                <button type="button" className="btn btn-secondary btn-xs" disabled={loadingRecords}
-                  onClick={() => void loadReplyRecords()}>
+            <CollapsibleCard
+              title={`已发送自动回复明细${records ? ` (${records.total})` : ''}`}
+              icon={<MessageSquareText size={15} className="text-brand" />}
+              summary={records ? `${records.total} 条` : '读取中'}
+              className="card-grow"
+              headerActions={
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  disabled={loadingRecords}
+                  onClick={() => void loadReplyRecords()}
+                >
                   <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
                   刷新记录
                 </button>
-              </div>
-
-              <RecordScopeTabs value={scope} onChange={(next) => {
-                if (next === scope) return;
-                setPage(0);
-                setScope(next);
-              }} />
+              }
+            >
+              <RecordScopeTabs
+                value={scope}
+                onChange={(next) => {
+                  if (next === scope) return;
+                  setPage(0);
+                  setScope(next);
+                }}
+              />
               {sentRecords.length === 0 && !recordsError ? (
                 <div className="empty-hint" role="status">
                   {!records ? '正在读取回复记录…' : '当前范围暂无已发送的自动回复记录。'}
@@ -474,26 +423,25 @@ export function ReplyTab({
                           <div className="record-card__who">
                             <span className="decision-pill decision-pill--sent">已回复</span>
                             <span className="record-card__alias">{view.displayName}</span>
-                            {view.maskedSource && (
-                              <span className="badge badge--neutral">来源已脱敏</span>
-                            )}
                             {view.legacyMissing && (
-                              <span className="badge badge--neutral">历史记录未含完整姓名/会话标识</span>
+                              <span className="badge badge--neutral">
+                                历史记录未含完整姓名/会话标识
+                              </span>
                             )}
                           </div>
                           <span className="record-card__time">{view.timeText}</span>
                         </div>
                         {rec.job_title && (
-                          <div className="record-card__job">
-                            岗位：{rec.job_title}
-                          </div>
+                          <div className="record-card__job">岗位：{rec.job_title}</div>
                         )}
                         <details className="record-details">
                           <summary>查看问答</summary>
                           {rec.question_summary && (
                             <div className="record-card__q">问：{rec.question_summary}</div>
                           )}
-                          <div className="record-card__reason">答：{rec.reply_text || '历史记录未保留回复内容'}</div>
+                          <div className="record-card__reason">
+                            答：{rec.reply_text || '历史记录未保留回复内容'}
+                          </div>
                           <div className="record-card__job">知识库：公开轨</div>
                         </details>
                       </article>
@@ -501,30 +449,44 @@ export function ReplyTab({
                   })}
                 </div>
               ) : null}
-              <RecordPagination page={page} total={records?.total ?? 0} loading={loadingRecords} onChange={setPage} />
-            </section>
+              <RecordPagination
+                page={page}
+                total={records?.total ?? 0}
+                loading={loadingRecords}
+                onChange={setPage}
+              />
+            </CollapsibleCard>
           )}
           {filter !== 'sent' && (
-            <section className="card">
-              <div className="card-row">
-                <div className="card-header-mini">当前待人工{records && ` (${effectiveTakeovers.length})`}</div>
-                {filter === 'handoff' && (
-                  <button type="button" className="btn btn-secondary btn-xs" disabled={loadingRecords}
-                    onClick={() => void loadReplyRecords()}>
-                    <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
-                    刷新记录
+            <CollapsibleCard
+              title={`当前待人工${records ? ` (${effectiveTakeovers.length})` : ''}`}
+              icon={<MessageSquareWarning size={15} className="text-warn" />}
+              summary={records ? `${effectiveTakeovers.length} 条` : '读取中'}
+              summaryTone={effectiveTakeovers.length > 0 ? 'warn' : 'ok'}
+              headerActions={
+                <div className="btn-inline">
+                  {filter === 'handoff' && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-xs"
+                      disabled={loadingRecords}
+                      onClick={() => void loadReplyRecords()}
+                    >
+                      <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
+                      刷新记录
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    onClick={() => void handleOpenReplyReport()}
+                  >
+                    <FolderOpen size={12} />
+                    打开沟通报告
                   </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-xs"
-                  onClick={() => void handleOpenReplyReport()}
-                >
-                  <FolderOpen size={12} />
-                  打开沟通报告
-                </button>
-              </div>
-
+                </div>
+              }
+            >
               {records && effectiveTakeovers.length === 0 ? (
                 <div className="empty-hint empty-hint--ok">
                   <UserCheck size={14} />
@@ -532,43 +494,49 @@ export function ReplyTab({
                 </div>
               ) : (
                 <div className="takeover-list">
-                  {effectiveTakeovers.map((item) => (
-                    <div key={item.id} className="takeover-card">
-                      <div className="takeover-top">
-                        <MessageSquareWarning size={14} className="text-warn" />
-                        <span className="takeover-title">
-                          {item.candidate_name || '姓名未获取'}
-                        </span>
-                        <span className="takeover-time">{item.created_at}</span>
+                  {effectiveTakeovers.map((item) => {
+                    const candidateLabel =
+                      resolveExactCandidateName(
+                        item.candidate_display_name,
+                        item.candidate_name,
+                        item.candidate_alias,
+                      ) || '姓名未获取';
+                    const timeLabel = formatTakeoverTimestamp(item);
+                    return (
+                      <div key={item.id} className="takeover-card">
+                        <div className="takeover-top">
+                          <MessageSquareWarning size={14} className="text-warn" />
+                          <span className="takeover-title">{candidateLabel}</span>
+                          <span className="takeover-time">{timeLabel}</span>
+                        </div>
+                        <details className="record-details">
+                          <summary>{formatRecordReason(item.reason, '待人工处理')}</summary>
+                          <div className="record-card__job">岗位：{item.job_title || '未知'}</div>
+                        </details>
                       </div>
-                      <details className="record-details">
-                        <summary>{formatRecordReason(item.reason, '待人工处理')}</summary>
-                        <div className="record-card__job">岗位：{item.job_title || '未知'}</div>
-                      </details>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
-            </section>
+            </CollapsibleCard>
           )}
           {filter === 'all' && (
-            <section className="card">
-              <div className="card-row">
-                <div className="card-header-mini">静默等待队列</div>
-                <div className="btn-inline">
-                  <span className="badge badge--neutral">待处理 {replyQueue.pending_count}</span>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-xs"
-                    disabled={loadingRecords}
-                    onClick={() => void loadReplyRecords()}
-                  >
-                    <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
-                    刷新
-                  </button>
-                </div>
-              </div>
-
+            <CollapsibleCard
+              title="静默等待队列"
+              icon={<Clock size={15} className="text-brand" />}
+              summary={`待处理 ${replyQueue.pending_count}`}
+              headerActions={
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  disabled={loadingRecords}
+                  onClick={() => void loadReplyRecords()}
+                >
+                  <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
+                  刷新
+                </button>
+              }
+            >
               <div className="silence-box">
                 <div className="silence-meta">
                   <Clock size={13} />
@@ -585,7 +553,7 @@ export function ReplyTab({
                   <div className="progress-fill" style={{ width: `${silencePct}%` }} />
                 </div>
               </div>
-            </section>
+            </CollapsibleCard>
           )}
         </>
       )}

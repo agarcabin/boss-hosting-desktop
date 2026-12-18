@@ -31,6 +31,7 @@ import type {
 import { DEFAULT_PLATFORM_BASE_URL, ipc } from '../lib/ipc';
 import { copyTextToClipboard, formatLogEntriesForCopy } from '../lib/logTools';
 import { buildPlatformHomeUrl } from '../lib/authLinks';
+import { CollapsibleCard } from './CollapsibleCard';
 import { PlatformStatusBar } from './PlatformAuthGate';
 import { FocusSafeInput } from './FocusSafeField';
 
@@ -103,7 +104,7 @@ export function SettingsTab({
   const [busy, setBusy] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.5';
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.6';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -347,7 +348,7 @@ export function SettingsTab({
       }
       setLogsCopied(true);
       window.setTimeout(() => setLogsCopied(false), 2000);
-      onNotify(`已复制 ${result?.text ? result.count : fallbackLogs.length} 条脱敏运行日志到剪贴板`, 'info');
+      onNotify(`已复制 ${result?.text ? result.count : fallbackLogs.length} 条运行日志到剪贴板`, 'info');
     } catch (err) {
       onNotify(`复制日志失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
@@ -361,7 +362,7 @@ export function SettingsTab({
       const res = await ipc.logsExport({ limit: 500, prefer_desktop: true });
       const savedPath = res.output_path || res.path;
       setLastLogExportPath(savedPath);
-      onNotify(`已导出 ${res.line_count} 条脱敏日志：${savedPath}`, 'info');
+      onNotify(`已导出 ${res.line_count} 条运行日志：${savedPath}`, 'info');
     } catch (err) {
       onNotify(`导出日志失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     } finally {
@@ -514,42 +515,42 @@ export function SettingsTab({
 
   return (
     <div className="tab-stack settings-stack">
-      <section className="card settings-account" aria-label="平台账号">
-        <div className="card-row">
-          <div className="card-header-mini">平台账号</div>
+      <CollapsibleCard
+        title="平台账号"
+        icon={<Cloud size={15} className="text-brand" />}
+        summary={isPlatformOnline ? platformStatus.user?.display_name || '已登录' : platformStatus.offline_mode ? '离线模式' : '未登录'}
+        summaryTone={isPlatformOnline ? 'ok' : 'neutral'}
+        className="settings-account"
+        ariaLabel="平台账号"
+        headerActions={
           <button type="button" className="btn btn-secondary btn-xs" onClick={() => void handleOpenPlatform()}>
             <ExternalLink size={12} />
             打开网页平台
           </button>
-        </div>
+        }
+      >
         <PlatformStatusBar
           status={platformStatus}
           onOpenAuthGate={onOpenAuthGate}
           onRefreshPermissions={onRefreshPermissions}
           onLogout={onLogout}
         />
-      </section>
-      <section
-        className={`card settings-cloud-card ${
+      </CollapsibleCard>
+
+      <CollapsibleCard
+        title="知识库与 AI 引擎"
+        icon={isPlatformOnline ? <Cloud size={15} className="text-brand" /> : <Database size={15} className="text-brand" />}
+        summary={bothCloudReady ? '全部就绪' : cloudRagReady || config.configured ? '部分就绪' : '待配置'}
+        summaryTone={bothCloudReady ? 'ok' : cloudRagReady || config.configured ? 'brand' : 'neutral'}
+        className={`settings-cloud-card ${
           bothCloudReady
             ? 'settings-cloud-card--ready'
             : cloudRagReady || config.configured
               ? 'settings-cloud-card--partial'
               : 'settings-cloud-card--pending'
         }`}
-        aria-label="云端 RAG 知识库与 AI 引擎默认状态"
+        ariaLabel="云端 RAG 知识库与 AI 引擎默认状态"
       >
-        <div className="settings-cloud-card__head">
-          <div className="settings-cloud-card__icon">
-            {isPlatformOnline ? <Cloud size={16} /> : <Database size={16} />}
-          </div>
-          <div className="settings-cloud-card__heading">
-            <div className="settings-cloud-card__title">
-              知识库与 AI 引擎
-            </div>
-          </div>
-        </div>
-
         <div className="settings-status-list">
           <div className="settings-status-row">
             <span className="settings-status-row__label">
@@ -615,11 +616,14 @@ export function SettingsTab({
           </button>
           </div>
         )}
-      </section>
+      </CollapsibleCard>
 
       {/* Safety & Interaction Toggles (Daily Recruiter Settings) */}
-      <section className="card">
-        <div className="card-header-mini">操作安全与输入避让</div>
+      <CollapsibleCard
+        title="操作安全与输入避让"
+        icon={<ShieldCheck size={15} className="text-brand" />}
+        summary={humanMouse ? '拟人轨迹已开' : '标准模式'}
+      >
         <div className="switch-grid">
           <label className="switch-row switch-row--toggle">
             <span className="switch-label">拟人鼠标轨迹平滑</span>
@@ -656,34 +660,18 @@ export function SettingsTab({
           <Save size={14} />
           {busy === 'save_behavior' ? '正在保存...' : '保存常规设置'}
         </button>
-      </section>
+      </CollapsibleCard>
 
       {/* Collapsed-by-Default Advanced Settings Accordion */}
-      <section className={`card advanced-card ${advancedOpen ? 'is-open' : ''}`}>
-        <button
-          type="button"
-          className="advanced-toggle"
-          aria-expanded={advancedOpen}
-          aria-controls="settings-advanced-panel"
-          onClick={() => setAdvancedOpen((prev) => !prev)}
-        >
-          <div className="advanced-toggle__left">
-            <SlidersHorizontal size={14} className="advanced-toggle__icon" />
-            <div className="advanced-toggle__text">
-              <div className="advanced-toggle__title">高级设置（一般无需修改）</div>
-              <div className="advanced-toggle__sub">
-                云端 RAG 地址与鉴权导入、自定义 DeepSeek Key、自定义平台地址
-              </div>
-            </div>
-          </div>
-          <ChevronDown
-            size={15}
-            className={`advanced-toggle__chevron ${advancedOpen ? 'is-open' : ''}`}
-          />
-        </button>
-
-        {advancedOpen && (
-          <div id="settings-advanced-panel" className="advanced-body">
+      <CollapsibleCard
+        title="高级设置（一般无需修改）"
+        icon={<SlidersHorizontal size={15} className="text-brand" />}
+        summary="自定义 RAG / AI / 平台"
+        open={advancedOpen}
+        onToggle={setAdvancedOpen}
+        className="advanced-card"
+      >
+        <div id="settings-advanced-panel" className="advanced-body">
             {isPlatformOnline && (
               <div className="advanced-priority-note">
                 <ShieldCheck size={13} />
@@ -941,13 +929,15 @@ export function SettingsTab({
               <Save size={14} />
               {busy === 'save_advanced' ? '正在加密保存...' : '保存高级设置'}
             </button>
-          </div>
-        )}
-      </section>
+        </div>
+      </CollapsibleCard>
 
       {/* Virtual Display & Offline Telemetry Retry Queue Card */}
-      <section className="card">
-        <div className="card-header-mini">虚拟副屏与离线队列</div>
+      <CollapsibleCard
+        title="虚拟副屏与离线队列"
+        icon={<MonitorUp size={15} className="text-brand" />}
+        summary={`积压 ${platformStatus.pending_queue_size ?? 0} 条`}
+      >
         <div className="kv-list">
           <div className="kv-row">
             <span className="kv-label">虚拟副屏（Parsec VDD）</span>
@@ -979,19 +969,16 @@ export function SettingsTab({
             </div>
           </div>
         </div>
-      </section>
+      </CollapsibleCard>
 
       {/* Diagnostics, Error Reporting & Dual-Channel Auto-Updater */}
-      <section className="card">
-        <div className="card-row">
-          <div className="card-header-mini">版本更新</div>
-          <span
-            className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}
-          >
-            v{appVersion} · {releaseChannel === 'beta' ? '测试版 beta' : '正式版 stable'}
-          </span>
-        </div>
-
+      <CollapsibleCard
+        title="版本更新"
+        icon={<ArrowUpCircle size={15} className="text-brand" />}
+        summary={`v${appVersion} · ${releaseChannel === 'beta' ? 'beta' : 'stable'}`}
+        summaryTone={releaseChannel === 'beta' ? 'brand' : 'ok'}
+        alwaysShowSummary
+      >
         <label className="switch-row switch-row--toggle">
           <span className="switch-label-group">
             <span className="switch-label">检测 Beta 版本更新</span>
@@ -1062,10 +1049,16 @@ export function SettingsTab({
           <ShieldCheck size={13} />
           {busy === 'check_update' ? '检测中...' : '检查更新'}
         </button>
-      </section>
+      </CollapsibleCard>
 
       <details className="card settings-diagnostics">
-        <summary>诊断与错误报告</summary>
+        <summary className="settings-diagnostics__summary">
+          <span className="collapsible-card__title-group">
+            <Bug size={15} className="text-brand" aria-hidden="true" />
+            <span className="collapsible-card__title">诊断与错误报告</span>
+          </span>
+          <ChevronDown size={16} className="settings-diagnostics__chevron" aria-hidden="true" />
+        </summary>
         <div className="settings-diagnostics__body">
           <div className="log-stream" aria-label="实时阶段日志">
             {logs.length === 0 ? (

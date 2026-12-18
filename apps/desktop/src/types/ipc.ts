@@ -78,12 +78,38 @@ export interface DisplayMonitorInfo {
   work_height?: number;
 }
 
-export interface SelfCheckItem {
+export type SelfCheckLightStatus = 'pending' | 'running' | 'passed' | 'failed';
+
+export interface SelfCheckProgressItem {
+  id: string;
   key: string;
+  title: string;
+  label: string;
+  status: SelfCheckLightStatus;
+  detail: string;
+  will_navigate?: boolean;
+  duration_ms?: number | null;
+}
+
+export interface SelfCheckProgressEvent {
+  ok: boolean | null;
+  running: boolean;
+  checked_at: string;
+  items: SelfCheckProgressItem[];
+  cached_open_jobs?: BossPublishedJob[];
+  published_jobs?: BossPublishedJob[];
+}
+
+export interface SelfCheckItem {
+  id?: string;
+  key: string;
+  title?: string;
   label: string;
   status: 'pass' | 'ok' | 'warn' | 'fail';
+  light_status?: SelfCheckLightStatus;
   detail: string;
   action?: string;
+  will_navigate?: boolean;
 }
 
 export interface PerformanceMetrics8 {
@@ -121,14 +147,17 @@ export interface PerformanceSyncStatus {
 
 export interface BossPublishedJob {
   key: string;
+  boss_job_key?: string;
   title: string;
-  boss_job_id?: string;
+  boss_published_title?: string;
+  boss_job_id?: string | null;
   title_aliases?: string[];
   raw_title?: string;
   company?: string;
   city?: string;
   salary?: string;
   experience?: string;
+  education?: string;
   is_collective?: boolean;
   is_competitive?: boolean;
   status: 'active' | 'pending' | 'inactive' | 'unknown';
@@ -139,6 +168,46 @@ export interface BossPublishedJob {
   metrics_available?: boolean;
   summary?: string;
   source?: string;
+}
+
+export interface CachedPublishedJobsResult {
+  ok: boolean;
+  jobs: BossPublishedJob[];
+  cached_open_jobs: BossPublishedJob[];
+  total_count: number;
+  fetched_date?: string | null;
+  account_label: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface JobConfigItem {
+  boss_job_key: string;
+  boss_job_id?: string | null;
+  boss_published_title: string;
+  boss_account_label?: string;
+  boss_city?: string;
+  boss_salary?: string;
+  boss_job_status?: string;
+  company_id: number | null;
+  cloud_job_id: number | null;
+  job_id?: number | null;
+  cloud_job_name?: string;
+  job_title?: string;
+  wordbook_id?: number | null;
+  auto_reply: boolean;
+  reply_enabled?: boolean;
+  auto_greet: boolean;
+  greet_target: number;
+  greet_initial_target?: number;
+  greet_completed?: number;
+}
+
+export interface JobConfigsSnapshot {
+  ok: boolean;
+  items: JobConfigItem[];
+  total_greet_target: number;
+  auto_greet_job_count: number;
+  auto_reply_job_count: number;
 }
 
 export interface BossPublishedJobsResult {
@@ -193,6 +262,8 @@ export interface SelfCheckResult {
   ok: boolean;
   checked_at: string;
   items: SelfCheckItem[];
+  check_items?: SelfCheckProgressItem[];
+  cached_open_jobs?: BossPublishedJob[];
   monitors?: DisplayMonitorInfo[];
   monitor_count?: number;
   secondary_display_available?: boolean;
@@ -285,6 +356,20 @@ export interface JobDetail extends JobSummary {
   markdown_preview: string;
 }
 
+export type DashboardScope = 'session' | 'today' | 'total';
+
+export interface ScopedRunMetrics {
+  viewed: number;
+  judged: number;
+  greeted: number;
+  skipped: number;
+  review: number;
+  replied: number;
+  pending_takeover: number;
+}
+
+export type MetricsByScope = Record<DashboardScope, ScopedRunMetrics>;
+
 export interface TodayStats {
   judged: number;
   viewed: number;
@@ -294,12 +379,14 @@ export interface TodayStats {
   skipped?: number;
   sent?: number;
   review?: number;
+  pending_takeover?: number;
 }
 
 export interface GreetingRecordItem {
   id: string;
   run_id: string;
   timestamp: string;
+  candidate_display_name?: string;
   candidate_name?: string;
   candidate_name_state?: 'source_full' | 'source_masked' | 'missing' | string;
   conversation_key?: string;
@@ -340,6 +427,7 @@ export interface SentReplyRecordItem {
   timestamp: string;
   sent_at?: string | null;
   candidate_alias: string;
+  candidate_display_name?: string | null;
   candidate_name?: string | null;
   source_name_masked?: boolean | null;
   account_key?: string | null;
@@ -432,12 +520,15 @@ export interface RunStatusResult {
   message?: string;
   phase: RunPhase;
   state?: RunPhase;
+  hosting_mode?: 'combined' | 'reply_only' | 'greeting_only' | string;
   run_id?: string | null;
   active_job_id: string | null;
   active_job_title: string | null;
   active_wordbook?: EffectiveWordbookInfo | null;
   target_count: number;
   completed_count: number;
+  remaining_count?: number;
+  total_greet_target?: number;
   current_step: string;
   on_secondary_display: boolean;
   display?: 'primary' | 'secondary' | string;
@@ -451,14 +542,9 @@ export interface RunStatusResult {
   cleared_anomalies?: string[];
   aligned_boss_job?: string;
   recent_outcomes?: GreetingRecordItem[];
+  job_configs?: JobConfigItem[];
+  metrics_by_scope?: MetricsByScope;
   stats: TodayStats;
-}
-
-export interface ReplyMappingRow {
-  boss_job_name: string;
-  config_job_id: string;
-  reply_enabled: boolean;
-  pending_count: number;
 }
 
 export interface ReplyQueueEvent {
@@ -474,10 +560,13 @@ export interface ReplyQueueEvent {
 export interface TakeoverItem {
   id: string;
   candidate_alias: string;
+  candidate_display_name?: string | null;
   candidate_name?: string | null;
   job_title: string;
   reason: string;
   created_at: string;
+  created_at_iso?: string | null;
+  updated_at_ts?: number | null;
 }
 
 export interface LogEntry {
@@ -710,6 +799,8 @@ export interface PlatformDailyMappingsResult {
   count: number;
   items: DailyMappingResult[];
   active_mapping: DailyMappingResult | null;
+  job_configs?: JobConfigItem[];
+  total_greet_target?: number;
 }
 
 export interface PlatformLoginPayload {

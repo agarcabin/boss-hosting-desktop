@@ -163,9 +163,9 @@ test('invalidates hosting names and record views when the native account scope c
   assert.match(hosting, /outcomeNames\.rows === recentOutcomes/);
 });
 
-test('clears yesterday metrics on a session event and discards earlier poll responses', () => {
+test('removes the legacy 8-metric yesterday performance card from HostingTab', () => {
   const hosting = source('components/HostingTab.tsx');
-  assert.match(hosting, /if \(started === revision\) setSnapshot\(performance\)/);
-  assert.match(hosting, /onOperationSessionChange\(\(\) => \{\s*revision \+= 1;\s*if \(current\) setSnapshot\(null\)/);
-  assert.match(hosting, /platformStatus\.user\?\.display_name \|\| '当前人员'/);
+  assert.doesNotMatch(hosting, /当前 BOSS 会话 · 昨日业绩/);
+  assert.doesNotMatch(hosting, /本机累计操作/);
+  assert.match(hosting, /metrics_by_scope/);
 });

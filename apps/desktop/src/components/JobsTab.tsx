@@ -22,6 +22,7 @@ import type {
 import { ipc } from '../lib/ipc';
 import { filterPinyinItems } from '../lib/pinyin';
 import { FocusSafeInput } from './FocusSafeField';
+import { CollapsibleCard } from './CollapsibleCard';
 import { CloudJobSelectorCard } from './CloudJobSelectorCard';
 
 interface JobsTabProps {
@@ -162,18 +163,15 @@ export function JobsTab({
 
       {/* Cloud Unified Companies / Jobs & Wordbooks List (default online view) */}
       {isPlatformOnline && (
-        <section className="card" aria-label="云端企业与融合岗位列表">
-          <div className="card-row">
-            <div className="cloud-selector__head">
-              <Cloud size={13} className="text-brand" />
-              <span className="card-header-mini">
-                云端融合岗位清单（{selectorCatalog?.company_count ?? cloudCompanies.length} 企业 ·{' '}
-                {selectorCatalog?.job_count ??
-                  cloudCompanies.reduce((sum, c) => sum + c.jobs.length, 0)}{' '}
-                岗）
-              </span>
-            </div>
-          </div>
+        <CollapsibleCard
+          title="云端融合岗位清单"
+          icon={<Cloud size={15} className="text-brand" />}
+          summary={`${selectorCatalog?.company_count ?? cloudCompanies.length} 企业 · ${
+            selectorCatalog?.job_count ??
+            cloudCompanies.reduce((sum, c) => sum + c.jobs.length, 0)
+          } 岗`}
+          ariaLabel="云端企业与融合岗位列表"
+        >
 
           {cloudCompanies.length > 0 && (
             <div className="catalog-search-bar">
@@ -270,15 +268,17 @@ export function JobsTab({
               ))}
             </div>
           )}
-        </section>
+        </CollapsibleCard>
       )}
 
       {/* Local Desktop Directory Fallback — ONLY visible in explicit offline mode */}
       {isOfflineMode && (
         <>
-          <section className="card">
-            <div className="card-row">
-              <div className="card-header-mini">本机离线模式 · 本地公司 / 岗位树</div>
+          <CollapsibleCard
+            title="本机离线模式 · 本地公司 / 岗位树"
+            icon={<FolderOpen size={15} className="text-brand" />}
+            summary={`${jobs.length} 岗`}
+            headerActions={
               <button
                 type="button"
                 className="btn btn-secondary btn-xs"
@@ -287,7 +287,8 @@ export function JobsTab({
                 <FolderOpen size={12} />
                 打开本地配置目录
               </button>
-            </div>
+            }
+          >
 
             {groupedByCompany.length === 0 ? (
               <div className="empty-hint">
@@ -321,13 +322,14 @@ export function JobsTab({
                 ))}
               </div>
             )}
-          </section>
+          </CollapsibleCard>
 
           {/* Quick Rule Switches Editor (offline local fallback only) */}
           {activeJob && draft && (
-            <section className="card">
-              <div className="card-row">
-                <div className="card-header-mini">快捷开关编辑 · {activeJob.title}</div>
+            <CollapsibleCard
+              title={`快捷开关编辑 · ${activeJob.title}`}
+              icon={<FileText size={15} className="text-brand" />}
+              headerActions={
                 <button
                   type="button"
                   className="btn btn-primary btn-xs"
@@ -337,7 +339,8 @@ export function JobsTab({
                   <Save size={12} />
                   {saving ? '保存中...' : '保存规则'}
                 </button>
-              </div>
+              }
+            >
 
               <div className="switch-grid">
                 <div className="switch-row">
@@ -417,7 +420,7 @@ export function JobsTab({
               {detail?.markdown_preview && (
                 <pre className="md-preview">{detail.markdown_preview}</pre>
               )}
-            </section>
+            </CollapsibleCard>
           )}
         </>
       )}

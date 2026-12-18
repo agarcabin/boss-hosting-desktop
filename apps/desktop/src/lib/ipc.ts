@@ -10,6 +10,7 @@ import type {
   BossPublishedJob,
   BossPublishedJobsResult,
   BossWindowEvent,
+  CachedPublishedJobsResult,
   ConnectivityTestResult,
   DailyMappingPayload,
   DailyMappingResult,
@@ -29,12 +30,15 @@ import type {
   HealthAlertEvent,
   HostInfo,
   HudStateEvent,
+  JobConfigItem,
+  JobConfigsSnapshot,
   JobDetail,
   JobSummary,
   JobSwitches,
   LogEntry,
   LogsCopyTextResult,
   LogsExportResult,
+  MetricsByScope,
   PerformanceSyncStatus,
   OperationCounts,
   PlatformDailyMappingsResult,
@@ -46,12 +50,14 @@ import type {
   PlatformStatusResult,
   RecallBossResult,
   ReplyHostingStatus,
-  ReplyMappingRow,
   ReplyQueueEvent,
   ReplyRecordsResult,
   RunPhase,
   RunStatusResult,
+  ScopedRunMetrics,
   SelectorCatalogResult,
+  SelfCheckProgressEvent,
+  SelfCheckProgressItem,
   SelfCheckResult,
   SystemHealthResult,
   TakeoverItem,
@@ -154,6 +160,23 @@ export function normalizeHealthAlert(raw: HealthAlertEvent): ActiveAlert {
   };
 }
 
+function normalizeScopedMetrics(
+  raw: unknown,
+  fallback?: ScopedRunMetrics,
+): ScopedRunMetrics {
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Partial<ScopedRunMetrics>;
+  const num = (v: unknown, fb: number) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
+  return {
+    viewed: num(obj.viewed, fallback?.viewed ?? 0),
+    judged: num(obj.judged, fallback?.judged ?? 0),
+    greeted: num(obj.greeted, fallback?.greeted ?? 0),
+    skipped: num(obj.skipped, fallback?.skipped ?? 0),
+    review: num(obj.review, fallback?.review ?? 0),
+    replied: num(obj.replied, fallback?.replied ?? 0),
+    pending_takeover: num(obj.pending_takeover, fallback?.pending_takeover ?? 0),
+  };
+}
+
 /**
  * Normalize a `run.status` or `event.run_state` payload across Python sidecar and preview shapes.
  */
@@ -175,46 +198,72 @@ export function normalizeRunStatus(
         ? displayTargetStr === 'secondary' || displayTargetStr === '副屏'
         : fallback.on_secondary_display;
 
+  const rawScopes =
+    raw.metrics_by_scope && typeof raw.metrics_by_scope === 'object'
+      ? (raw.metrics_by_scope as Partial<MetricsByScope>)
+      : undefined;
+  const metricsByScope: MetricsByScope | undefined = rawScopes
+    ? {
+        session: normalizeScopedMetrics(rawScopes.session, fallback.metrics_by_scope?.session),
+        today: normalizeScopedMetrics(rawScopes.today, fallback.metrics_by_scope?.today),
+        total: normalizeScopedMetrics(rawScopes.total, fallback.metrics_by_scope?.total),
+      }
+    : fallback.metrics_by_scope;
+
   const rawStats = (raw.stats ?? {}) as Partial<RunStatusResult['stats']> & {
     sent?: number;
     skipped?: number;
     review?: number;
+    pending_takeover?: number;
   };
+  const sessionScope = metricsByScope?.session;
   const stats = {
     judged:
       typeof rawStats.judged === 'number'
         ? rawStats.judged
         : typeof rawStats.viewed === 'number'
           ? rawStats.viewed
-          : fallback.stats.judged,
-    viewed: typeof rawStats.viewed === 'number' ? rawStats.viewed : fallback.stats.viewed,
+          : (sessionScope?.judged ?? fallback.stats.judged),
+    viewed:
+      typeof rawStats.viewed === 'number'
+        ? rawStats.viewed
+        : (sessionScope?.viewed ?? fallback.stats.viewed),
     greeted:
       typeof rawStats.greeted === 'number'
         ? rawStats.greeted
         : typeof rawStats.sent === 'number'
           ? rawStats.sent
-          : fallback.stats.greeted,
-    replied: typeof rawStats.replied === 'number' ? rawStats.replied : fallback.stats.replied,
+          : (sessionScope?.greeted ?? fallback.stats.greeted),
+    replied:
+      typeof rawStats.replied === 'number'
+        ? rawStats.replied
+        : (sessionScope?.replied ?? fallback.stats.replied),
     takeover:
       typeof rawStats.takeover === 'number'
         ? rawStats.takeover
         : typeof rawStats.review === 'number'
           ? rawStats.review
-          : fallback.stats.takeover,
+          : (sessionScope?.review ?? fallback.stats.takeover),
     skipped:
-      typeof rawStats.skipped === 'number' ? rawStats.skipped : (fallback.stats.skipped ?? 0),
+      typeof rawStats.skipped === 'number'
+        ? rawStats.skipped
+        : (sessionScope?.skipped ?? fallback.stats.skipped ?? 0),
     sent:
       typeof rawStats.sent === 'number'
         ? rawStats.sent
         : typeof rawStats.greeted === 'number'
           ? rawStats.greeted
-          : (fallback.stats.sent ?? fallback.stats.greeted),
+          : (sessionScope?.greeted ?? fallback.stats.sent ?? fallback.stats.greeted),
     review:
       typeof rawStats.review === 'number'
         ? rawStats.review
         : typeof rawStats.takeover === 'number'
           ? rawStats.takeover
-          : (fallback.stats.review ?? fallback.stats.takeover),
+          : (sessionScope?.review ?? fallback.stats.review ?? fallback.stats.takeover),
+    pending_takeover:
+      typeof rawStats.pending_takeover === 'number'
+        ? rawStats.pending_takeover
+        : (sessionScope?.pending_takeover ?? fallback.stats.pending_takeover ?? 0),
   };
 
   const activeAlertRaw = raw.active_alert as HealthAlertEvent | null | undefined;
@@ -229,6 +278,10 @@ export function normalizeRunStatus(
     ? (raw.recent_outcomes as GreetingRecordItem[])
     : (fallback.recent_outcomes ?? []);
 
+  const jobConfigs = Array.isArray(raw.job_configs)
+    ? (raw.job_configs as JobConfigItem[])
+    : fallback.job_configs;
+
   return {
     ...fallback,
     ...raw,
@@ -239,6 +292,8 @@ export function normalizeRunStatus(
       raw.pause_reason !== undefined ? (raw.pause_reason as string | null) : fallback.pause_reason ?? null,
     active_alert: activeAlert,
     recent_outcomes: recentOutcomes,
+    ...(metricsByScope ? { metrics_by_scope: metricsByScope } : {}),
+    ...(jobConfigs ? { job_configs: jobConfigs } : {}),
     stats,
   };
 }
@@ -251,6 +306,7 @@ interface PreviewEventHandlers {
   onHealthAlert?: (payload: HealthAlertEvent) => void;
   onUpdateStatus?: (payload: UpdateCheckResult) => void;
   onHudState?: (payload: HudStateEvent) => void;
+  onSelfCheckProgress?: (payload: SelfCheckProgressEvent) => void;
 }
 
 const previewSubscribers = new Set<PreviewEventHandlers>();
@@ -281,9 +337,10 @@ const previewState: {
   previewResumeRejectOnce: boolean;
   jobs: JobSummary[];
   publishedJobs: BossPublishedJob[];
+  jobConfigs: JobConfigItem[];
+  selfCheckProgress: SelfCheckProgressEvent;
   previewHasSecondaryDisplay: boolean;
   previewSwitchVerified: boolean;
-  mappings: ReplyMappingRow[];
   takeovers: TakeoverItem[];
   logs: LogEntry[];
   platformStatus: PlatformStatusResult;
@@ -337,6 +394,13 @@ const previewState: {
       greeted: 0,
       replied: 0,
       takeover: 0,
+      skipped: 0,
+      pending_takeover: 0,
+    },
+    metrics_by_scope: {
+      session: { viewed: 0, judged: 0, greeted: 0, skipped: 0, review: 0, replied: 0, pending_takeover: 0 },
+      today: { viewed: 0, judged: 0, greeted: 0, skipped: 0, review: 0, replied: 0, pending_takeover: 0 },
+      total: { viewed: 0, judged: 0, greeted: 0, skipped: 0, review: 0, replied: 0, pending_takeover: 0 },
     },
   },
   jobs: [
@@ -370,7 +434,9 @@ const previewState: {
   publishedJobs: [
     {
       key: 'boss:数控车床操作工',
+      boss_job_key: 'boss:数控车床操作工',
       title: '数控车床操作工',
+      boss_published_title: '数控车床操作工',
       company: '示例智造科技',
       city: '苏州',
       salary: '7-9K',
@@ -385,7 +451,9 @@ const previewState: {
     },
     {
       key: 'boss:SMT 质检员',
+      boss_job_key: 'boss:SMT 质检员',
       title: 'SMT 质检员',
+      boss_published_title: 'SMT 质检员',
       company: '测试秋水半导体',
       city: '无锡',
       salary: '6-8K',
@@ -399,20 +467,56 @@ const previewState: {
       source: 'job_management',
     },
   ],
-  mappings: [
+  jobConfigs: [
     {
-      boss_job_name: '高级前端工程师',
-      config_job_id: 'demo-company/frontend-engineer',
+      boss_job_key: 'boss:数控车床操作工',
+      boss_published_title: '数控车床操作工',
+      boss_account_label: '演示BOSS账号',
+      boss_city: '苏州',
+      boss_salary: '7-9K',
+      boss_job_status: '开放中',
+      company_id: 101,
+      cloud_job_id: 201,
+      job_id: 201,
+      cloud_job_name: '数控车床操作工（示例）',
+      job_title: '数控车床操作工（示例）',
+      wordbook_id: 301,
+      auto_reply: true,
       reply_enabled: true,
-      pending_count: 0,
+      auto_greet: true,
+      greet_target: 15,
+      greet_initial_target: 15,
+      greet_completed: 0,
     },
     {
-      boss_job_name: '产品经理',
-      config_job_id: 'demo-company/product-manager',
-      reply_enabled: false,
-      pending_count: 0,
+      boss_job_key: 'boss:SMT 质检员',
+      boss_published_title: 'SMT 质检员',
+      boss_account_label: '演示BOSS账号',
+      boss_city: '无锡',
+      boss_salary: '6-8K',
+      boss_job_status: '开放中',
+      company_id: 101,
+      cloud_job_id: 202,
+      job_id: 202,
+      cloud_job_name: 'SMT 质检员（示例）',
+      job_title: 'SMT 质检员（示例）',
+      wordbook_id: 302,
+      auto_reply: true,
+      reply_enabled: true,
+      auto_greet: false,
+      greet_target: 0,
+      greet_initial_target: 0,
+      greet_completed: 0,
     },
   ],
+  selfCheckProgress: {
+    ok: null,
+    running: false,
+    checked_at: '',
+    items: [],
+    cached_open_jobs: [],
+    published_jobs: [],
+  },
   takeovers: [],
   logs: [
     {
@@ -614,9 +718,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '0.3.1-beta.5',
+        app_version: '0.3.1-beta.6',
         release_channel: 'beta',
-        sidecar_version: '0.3.1-beta.5',
+        sidecar_version: '0.3.1-beta.6',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -625,6 +729,20 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         dpapi_ready: true,
         summary: '预览模式（只读演示）',
       } satisfies SystemHealthResult as T;
+
+    case 'system.self_check_status':
+      return structuredClone(previewState.selfCheckProgress) as T;
+
+    case 'boss.cached_published_jobs':
+      return {
+        ok: true,
+        jobs: structuredClone(previewState.publishedJobs),
+        cached_open_jobs: structuredClone(previewState.publishedJobs),
+        total_count: previewState.publishedJobs.length,
+        fetched_date: new Date().toISOString().slice(0, 10),
+        account_label: '演示BOSS账号',
+        meta: { ok: true, code: 'ok', source: 'job_management' },
+      } satisfies CachedPublishedJobsResult as T;
 
     case 'system.wake_boss':
       return { ok: true, message: '预览模式：已模拟发送 BOSS 唤起信号' } as T;
@@ -843,9 +961,77 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
               height: 1600,
             },
           ];
+      const checkItems: SelfCheckProgressItem[] = [
+        {
+          id: 'boss_proc',
+          key: 'boss_proc',
+          title: 'BOSS 官方客户端进程',
+          label: 'BOSS 官方客户端进程',
+          status: 'passed',
+          detail: '已就绪（预览）',
+          will_navigate: false,
+          duration_ms: 28,
+        },
+        {
+          id: 'boss_published_jobs',
+          key: 'boss_published_jobs',
+          title: 'BOSS 已发布岗位拉取',
+          label: 'BOSS 已发布岗位拉取',
+          status: 'passed',
+          detail: `已拉取 ${previewState.publishedJobs.length} 个已发布在招岗位（账号：演示BOSS账号）`,
+          will_navigate: true,
+          duration_ms: 420,
+        },
+        {
+          id: 'uia3',
+          key: 'uia3',
+          title: 'Win32 UIA3 文档读取',
+          label: 'Win32 UIA3 文档读取',
+          status: 'passed',
+          detail: 'LegacyIAccessible 优先',
+          will_navigate: false,
+          duration_ms: 35,
+        },
+        {
+          id: 'config',
+          key: 'config',
+          title: 'AI 复盘与云端 RAG 凭据',
+          label: 'AI 复盘与云端 RAG 凭据',
+          status: 'passed',
+          detail:
+            previewState.platformStatus.cloud_ai_ready &&
+            previewState.platformStatus.cloud_rag_ready
+              ? '已登录云端平台，默认云端 RAG 与 DeepSeek 引擎已就绪'
+              : '预览模式配置就绪',
+          will_navigate: false,
+          duration_ms: 12,
+        },
+        {
+          id: 'secondary_display',
+          key: 'secondary_display',
+          title: '副屏 / 虚拟副屏检测',
+          label: '副屏 / 虚拟副屏检测',
+          status: hasSec ? 'passed' : 'failed',
+          detail: hasSec
+            ? '已检测到 2 块显示器，副屏已就绪（分辨率 1920x1080），可随时手动切副屏'
+            : '当前仅检测到 1 块主显示器（无副屏），请点击「安装/启用虚拟副屏」自动部署并检测就绪',
+          will_navigate: false,
+          duration_ms: 18,
+        },
+      ];
+      const checkedAt = new Date().toLocaleTimeString();
+      previewState.selfCheckProgress = {
+        ok: hasSec,
+        running: false,
+        checked_at: checkedAt,
+        items: checkItems,
+        cached_open_jobs: structuredClone(previewState.publishedJobs),
+        published_jobs: structuredClone(previewState.publishedJobs),
+      };
+      emitPreviewEvent('onSelfCheckProgress', structuredClone(previewState.selfCheckProgress));
       return {
-        ok: true,
-        checked_at: new Date().toLocaleTimeString(),
+        ok: hasSec,
+        checked_at: checkedAt,
         monitors,
         monitor_count: monitors.length,
         secondary_display_available: hasSec,
@@ -855,6 +1041,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         virtual_display_active: false,
         display_target: previewState.runStatus.on_secondary_display ? 'secondary' : 'primary',
         on_secondary_display: previewState.runStatus.on_secondary_display,
+        cached_open_jobs: structuredClone(previewState.publishedJobs),
         published_jobs: structuredClone(previewState.publishedJobs),
         published_jobs_meta: {
           ok: true,
@@ -865,8 +1052,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           total_count: previewState.publishedJobs.length,
           active_count: previewState.publishedJobs.length,
           closed_count: 0,
-          fetched_at: new Date().toLocaleTimeString(),
+          fetched_at: checkedAt,
         },
+        check_items: checkItems,
         items: [
           { key: 'boss_proc', label: 'BOSS 官方客户端进程', status: 'pass', detail: '已就绪（预览）' },
           {
@@ -1049,6 +1237,45 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const isForceCurrent =
         method === 'run.force_start_from_current_resume' ||
         params.start_mode === 'force_current_resume';
+      const inlineConfigs = Array.isArray(params.job_configs)
+        ? (params.job_configs as JobConfigItem[])
+        : null;
+      if (inlineConfigs) {
+        previewState.jobConfigs = structuredClone(inlineConfigs).map((it) => ({
+          ...it,
+          greet_target: it.auto_greet ? Math.max(0, Math.min(500, Math.trunc(it.greet_target || 0))) : 0,
+        }));
+        const greetItems = previewState.jobConfigs.filter(
+          (it) => it.auto_greet && it.cloud_job_id != null && it.greet_target > 0,
+        );
+        const replyItems = previewState.jobConfigs.filter(
+          (it) => it.auto_reply && it.cloud_job_id != null,
+        );
+        if (greetItems.length === 0 && replyItems.length === 0) {
+          throw new Error(
+            '请至少为一个已上架岗位勾选「自动回复」，或勾选「自动招呼」并设置大于 0 的招呼目标数量',
+          );
+        }
+        const totalTarget = greetItems.reduce((sum, it) => sum + it.greet_target, 0);
+        previewState.runStatus.phase = 'running';
+        previewState.runStatus.state = 'running';
+        previewState.runStatus.hosting_mode = greetItems.length > 0 ? 'combined' : 'reply_only';
+        previewState.runStatus.active_job_id = greetItems[0]
+          ? `cloud:${greetItems[0].cloud_job_id}`
+          : replyItems[0]
+            ? `cloud:${replyItems[0].cloud_job_id}`
+            : null;
+        previewState.runStatus.active_job_title =
+          greetItems[0]?.boss_published_title ?? replyItems[0]?.boss_published_title ?? null;
+        previewState.runStatus.target_count = totalTarget;
+        previewState.runStatus.remaining_count = totalTarget;
+        previewState.runStatus.total_greet_target = totalTarget;
+        previewState.runStatus.job_configs = structuredClone(previewState.jobConfigs);
+        previewState.runStatus.current_step =
+          greetItems.length > 0 ? '预览模式：多岗托管运行中' : '仅自动回复挂机中';
+        emitPreviewEvent('onRunState', structuredClone(previewState.runStatus));
+        return structuredClone(previewState.runStatus) as T;
+      }
       const jobId = String(params.job_id ?? previewState.runStatus.active_job_id ?? previewState.jobs[0].id);
       let resolvedTitle = jobId;
       if (jobId.startsWith('cloud:')) {
@@ -1193,17 +1420,6 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           ? '预览模式：已生成当前对话框拟回复内容'
           : '预览模式：已直接向当前打开的聊天对话框发送回复',
       } satisfies ForceCurrentDialogReplyResult as T;
-    }
-
-    case 'reply.mappings.get':
-      return structuredClone(previewState.mappings) as T;
-
-    case 'reply.mappings.save': {
-      const rows = params.mappings as ReplyMappingRow[];
-      if (Array.isArray(rows)) {
-        previewState.mappings = structuredClone(rows);
-      }
-      return structuredClone(previewState.mappings) as T;
     }
 
     case 'reply.takeovers.list':
@@ -1477,6 +1693,37 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return structuredClone(previewState.platformStatus) as T;
     }
 
+    case 'platform.job_configs.get': {
+      const items = structuredClone(previewState.jobConfigs);
+      return {
+        ok: true,
+        items,
+        total_greet_target: items.reduce((s, x) => s + (x.auto_greet ? x.greet_target : 0), 0),
+        auto_greet_job_count: items.filter((x) => x.auto_greet && x.greet_target > 0).length,
+        auto_reply_job_count: items.filter((x) => x.auto_reply).length,
+      } satisfies JobConfigsSnapshot as T;
+    }
+
+    case 'platform.job_configs.save': {
+      const rawItems = Array.isArray(params.items)
+        ? (params.items as JobConfigItem[])
+        : Array.isArray(params.job_configs)
+          ? (params.job_configs as JobConfigItem[])
+          : [];
+      previewState.jobConfigs = rawItems.map((x) => ({
+        ...x,
+        greet_target: x.auto_greet ? Math.max(0, Math.min(500, Math.trunc(x.greet_target || 0))) : 0,
+      }));
+      const items = structuredClone(previewState.jobConfigs);
+      return {
+        ok: true,
+        items,
+        total_greet_target: items.reduce((s, x) => s + (x.auto_greet ? x.greet_target : 0), 0),
+        auto_greet_job_count: items.filter((x) => x.auto_greet && x.greet_target > 0).length,
+        auto_reply_job_count: items.filter((x) => x.auto_reply).length,
+      } satisfies JobConfigsSnapshot as T;
+    }
+
     case 'platform.daily_mappings':
       return {
         ok: true,
@@ -1487,6 +1734,11 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         active_mapping: previewState.platformStatus.active_mapping
           ? structuredClone(previewState.platformStatus.active_mapping)
           : null,
+        job_configs: structuredClone(previewState.jobConfigs),
+        total_greet_target: previewState.jobConfigs.reduce(
+          (s, x) => s + (x.auto_greet ? x.greet_target : 0),
+          0,
+        ),
       } satisfies PlatformDailyMappingsResult as T;
 
     case 'platform.runtime_ai': {
@@ -1603,7 +1855,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '0.3.1-beta.5',
+        current_version: '0.3.1-beta.6',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -1627,18 +1879,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '0.3.1-beta.5',
+        current_version: '0.3.1-beta.6',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '0.3.1-beta.5',
+        latest_version: '0.3.1-beta.6',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v0.3.1-beta.5（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v0.3.1-beta.6（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -1646,12 +1898,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '0.3.1-beta.5',
+        current_version: '0.3.1-beta.6',
         current_channel: 'beta',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '0.3.1-beta.5',
+        latest_version: '0.3.1-beta.6',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -1661,7 +1913,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '0.3.1-beta.5',
+        version: '0.3.1-beta.6',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -1679,7 +1931,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '0.3.1-beta.5',
+        app_version: '0.3.1-beta.6',
         release_channel: 'beta',
         pending_count: 0,
         online_ready: true,
@@ -1778,6 +2030,7 @@ export const ipc = {
   // --- System, BOSS Jobs, Virtual Display & Anomaly ---
   systemHealth: () => rpcCall<SystemHealthResult>('system.health'),
   systemWakeBoss: () => rpcCall<{ ok: boolean; message?: string }>('system.wake_boss'),
+  systemSelfCheckStatus: () => rpcCall<SelfCheckProgressEvent>('system.self_check_status'),
   systemSelfCheck: (options?: {
     include_screenshot?: boolean;
     fetch_jobs?: boolean;
@@ -1802,6 +2055,8 @@ export const ipc = {
         ? { auto_download_update: options.auto_download_update }
         : {}),
     }),
+  bossCachedPublishedJobs: () =>
+    rpcCall<CachedPublishedJobsResult>('boss.cached_published_jobs'),
   bossFetchPublishedJobs: (options?: {
     allow_navigation?: boolean;
     include_closed?: boolean;
@@ -1909,18 +2164,27 @@ export const ipc = {
   resolveGreetingReceipt: (attempt: string, result: 'sent' | 'not-sent') =>
     rpcCall<{ ok: boolean }>('run.resolve_greeting_receipt', { attempt, result }),
   runStart: (
-    jobId: string,
+    jobId: string | undefined,
     targetCount: number | undefined,
     options?: {
       boss_published_title?: string;
       auto_reply_enabled?: boolean;
       start_mode?: 'normal' | 'force_current_resume';
       clear_anomalies?: boolean;
+      job_configs?: JobConfigItem[];
+      boss_account_label?: string;
     },
   ) =>
     rpcCall<RunStatusResult>('run.start', {
-      job_id: jobId,
-      ...(targetCount === undefined ? { daily_quota: true } : { target_count: targetCount }),
+      ...(jobId ? { job_id: jobId } : {}),
+      ...(options?.job_configs
+        ? { job_configs: options.job_configs }
+        : targetCount === undefined
+          ? { daily_quota: true }
+          : { target_count: targetCount }),
+      ...(options?.boss_account_label
+        ? { boss_account_label: options.boss_account_label }
+        : {}),
       ...(options?.boss_published_title ? { boss_published_title: options.boss_published_title } : {}),
       ...(options?.auto_reply_enabled !== undefined
         ? { auto_reply_enabled: options.auto_reply_enabled }
@@ -1973,9 +2237,6 @@ export const ipc = {
     rpcCall<ForceCurrentDialogReplyResult>('reply.force_current_dialog', {
       preview_only: options?.preview_only ?? false,
     }),
-  replyMappingsGet: () => rpcCall<ReplyMappingRow[]>('reply.mappings.get'),
-  replyMappingsSave: (mappings: ReplyMappingRow[]) =>
-    rpcCall<ReplyMappingRow[]>('reply.mappings.save', { mappings }),
   replyTakeoversList: (recordsAccount?: string) =>
     rpcCall<TakeoverItem[]>('reply.takeovers.list', recordsAccount === undefined ? {} : { records_account: recordsAccount }),
   replyRecordsList: (options?: { records_account?: string; limit?: number; offset?: number; scope?: 'recent' | 'today' | 'all' }) =>
@@ -2059,6 +2320,16 @@ export const ipc = {
         ? { clear_saved_password: options.clear_saved_password }
         : {}),
     }),
+  platformJobConfigsGet: () => rpcCall<JobConfigsSnapshot>('platform.job_configs.get'),
+  platformJobConfigsSave: (payload: {
+    boss_account_label?: string;
+    mapping_date?: string;
+    items: JobConfigItem[];
+  }) =>
+    rpcCall<JobConfigsSnapshot>(
+      'platform.job_configs.save',
+      payload as unknown as Record<string, unknown>,
+    ),
   platformDailyMappings: (options?: { mapping_date?: string }) =>
     rpcCall<PlatformDailyMappingsResult>(
       'platform.daily_mappings',
@@ -2332,7 +2603,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '0.3.1-beta.5',
+      app_version: '0.3.1-beta.6',
       release_channel: 'beta',
       sidecar_connected: true,
       legacy_conflicts: [],
@@ -2417,6 +2688,17 @@ export const ipc = {
   },
 
   // --- Event subscriptions ---
+  onSelfCheckProgress: (callback: (payload: SelfCheckProgressEvent) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) {
+      const handler: PreviewEventHandlers = { onSelfCheckProgress: callback };
+      previewSubscribers.add(handler);
+      return Promise.resolve(() => {
+        previewSubscribers.delete(handler);
+      });
+    }
+    return listen<SelfCheckProgressEvent>('event:self_check_progress', (e) => callback(e.payload));
+  },
+
   subscribeEvents: async (handlers: {
     onRunState?: (payload: RunStatusResult) => void;
     onReplyQueue?: (payload: ReplyQueueEvent) => void;
@@ -2425,6 +2707,7 @@ export const ipc = {
     onHealthAlert?: (payload: HealthAlertEvent) => void;
     onUpdateStatus?: (payload: UpdateCheckResult) => void;
     onHudState?: (payload: HudStateEvent) => void;
+    onSelfCheckProgress?: (payload: SelfCheckProgressEvent) => void;
   }): Promise<() => void> => {
     if (!isTauriRuntime()) {
       previewSubscribers.add(handlers);
@@ -2468,6 +2751,13 @@ export const ipc = {
     if (handlers.onHudState) {
       unlisteners.push(
         await listen<HudStateEvent>('event:hud_state', (e) => handlers.onHudState?.(e.payload)),
+      );
+    }
+    if (handlers.onSelfCheckProgress) {
+      unlisteners.push(
+        await listen<SelfCheckProgressEvent>('event:self_check_progress', (e) =>
+          handlers.onSelfCheckProgress?.(e.payload),
+        ),
       );
     }
     return () => {

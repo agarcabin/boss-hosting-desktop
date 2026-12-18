@@ -45,16 +45,17 @@ it('disables BOSS self-check and job fetching during hosting and re-enables both
     };
     const running = render('running');
     const paused = render('paused');
-    for (const label of ['一键自检', '拉取岗位', '立即拉取 BOSS 岗位']) {
-      const button = new RegExp(`<button([^>]*)>(?:(?!</button>)[\\s\\S])*${label}</button>`);
-      assert.match(running.match(button)?.[1] ?? '', /\bdisabled=""/);
-      assert.doesNotMatch(running.match(button)?.[0] ?? '', /\bspin\b/);
-      assert.ok(paused.match(button), label);
-      assert.doesNotMatch(paused.match(button)?.[1] ?? '', /\bdisabled=""/);
-    }
-    assert.match(running, /托管运行中，请先暂停后再执行自检或拉取岗位/);
+    // When running/paused, Step 1 & Step 2 are collapsed by default; verify Step 1/2 triggers & boss navigation lock
+    assert.match(running, /data-testid="step1-self-check-card"[^>]*data-open="false"/);
+    assert.match(running, /data-testid="step2-job-mapping-card"[^>]*data-open="false"/);
+    assert.match(paused, /data-testid="step1-self-check-card"[^>]*data-open="false"/);
+    assert.match(running, /拉取岗位/);
+    const fetchBtn = /<button([^>]*)>(?:(?!<\/button>)[\s\S])*拉取岗位<\/button>/;
+    assert.match(running.match(fetchBtn)?.[1] ?? '', /\bdisabled=""/);
+    assert.doesNotMatch(running.match(fetchBtn)?.[0] ?? '', /\bspin\b/);
+    assert.ok(paused.match(fetchBtn), '拉取岗位');
+    assert.doesNotMatch(paused.match(fetchBtn)?.[1] ?? '', /\bdisabled=""/);
     assert.doesNotMatch(running, /正在读取 BOSS 岗位/);
-    assert.doesNotMatch(paused, /托管运行中，请先暂停后再执行自检或拉取岗位/);
   } finally {
     await vite.close();
   }
@@ -65,11 +66,11 @@ describe('per-job daily greeting quota contracts', () => {
     const hostingSrc = readFileSync(resolve(process.cwd(), 'src/components/HostingTab.tsx'), 'utf-8');
     assert.ok(hostingSrc.includes('<GreetingQuotaField'), 'HostingTab must mount the per-job quota field');
     assert.ok(
-      hostingSrc.includes('ipc.runStart(jobId, undefined,'),
+      hostingSrc.includes('ipc.runStart(undefined, undefined,') || hostingSrc.includes('ipc.runStart(jobId, undefined,'),
       'HostingTab must start the loop without a legacy single-run target_count',
     );
     assert.ok(
-      hostingSrc.includes("当前岗位或轮转岗位均无剩余招呼额度"),
+      hostingSrc.includes('当前岗位或轮转岗位均无剩余招呼额度'),
       'Zero remaining quota must be surfaced instead of claiming the run started',
     );
 
@@ -82,8 +83,9 @@ describe('per-job daily greeting quota contracts', () => {
     assert.ok(fieldSrc.includes('ipc.resolveGreetingReceipt'));
     assert.ok(fieldSrc.includes('useId()'));
     const mappingSrc = readFileSync(resolve(process.cwd(), 'src/components/BossJobMappingPanel.tsx'), 'utf-8');
-    assert.ok(mappingSrc.includes('jobId={`cloud:${savedRecord.job_id}`}'));
-    assert.ok(mappingSrc.includes('jobTitle={savedRecord.boss_published_title}'));
+    assert.ok(mappingSrc.includes('自动回复'));
+    assert.ok(mappingSrc.includes('自动招呼'));
+    assert.ok(mappingSrc.includes('招呼目标数量：'));
   });
 
   it('wires the greeting quota RPCs and exposes the read-only preview shape', async () => {
@@ -103,7 +105,7 @@ describe('per-job daily greeting quota contracts', () => {
     );
   });
 
-  it('renders mapped job quotas and all eight yesterday metrics, preserving zero and missing', async () => {
+  it('renders Step 2 open jobs with independent auto-reply/auto-greet checkboxes and target stepper without yesterday 8 metrics', async () => {
     const vite = await createServer({
       server: { middlewareMode: true, ws: false, watch: null },
       optimizeDeps: { noDiscovery: true },
@@ -117,54 +119,30 @@ describe('per-job daily greeting quota contracts', () => {
           token_masked: '', user: null, ai_profile: null, cloud_ai_ready: false,
           active_mapping: null, pending_queue_size: 0,
         },
-        catalog: null, publishedJobs: [], publishedJobsMeta: null, performanceSync: null,
-        onFetchPublishedJobs: action, onSyncPerformance: action, onWakeBoss: action,
-        onRefreshCatalog: action, onMappingConfirmed: () => {}, onNotify: () => {},
+        catalog: null, publishedJobs: [], publishedJobsMeta: null, open: true,
+        onFetchPublishedJobs: action, onWakeBoss: action,
+        onRefreshCatalog: action, onStartHosting: async () => {}, onNotify: () => {},
       };
       const render = (patch: Partial<typeof props>) => renderToStaticMarkup(createElement(Panel, { ...props, ...patch }));
-      assert.match(render({}), /读取 BOSS 岗位，再确认云端映射以设置今日总目标/);
+      assert.match(render({}), /请先完成第一步「一键自检」/);
       const loading = render({ publishedJobsLoading: true });
       assert.match(loading, /正在读取 BOSS 岗位/);
-      assert.equal((loading.match(/\bspin\b/g) ?? []).length, 2);
 
       const publishedJobs: typeof props.publishedJobs = [
         { key: 'a', title: '测试岗位甲', status: 'active', status_label: '开放中' },
         { key: 'b', title: '测试岗位乙', title_aliases: ['旧测试岗位乙'], status: 'active', status_label: '开放中' },
       ];
-      const unmapped = render({ publishedJobs });
-      assert.match(unmapped, /请确认云端企业和岗位映射/);
-      assert.doesNotMatch(unmapped, /inputMode="numeric"/i);
-
-      const active = {
-        id: 1, mapping_date: '2026-01-01', boss_account_label: '测试账号',
-        boss_published_title: publishedJobs[0].title, company_id: 1, job_id: 1,
-        wordbook_id: null, reply_enabled: true,
-      };
-      const platformStatus = {
-        ...props.platformStatus,
-        active_mapping: active,
-        daily_mappings: [{ ...active, id: 2, job_id: 2, boss_published_title: '旧测试岗位乙' }],
-      };
-      const running = render({ publishedJobs, platformStatus, isHostingRunning: true });
-      assert.equal((running.match(/inputMode="numeric"/gi) ?? []).length, 2);
-      assert.equal((running.match(/正在读取今日额度/g) ?? []).length, 2);
-
-      const metrics = {
-        viewed_by_me: 1, viewed_me: 0, greeted_by_me: 3, candidate_new_greetings: 4,
-        chatted_by_me: 5, resumes_received: 6, exchanged_contact: 7, interview_accepted: null,
-      };
-      const snapshot = render({
-        performanceSync: { ok: true, synced: true, stat_date: '2026-01-01', all_jobs_metrics: metrics },
-      });
-      assert.match(snapshot, /我看过 1 · 看过我 0 · 我打招呼 3 · 牛人新招呼 4 · 我沟通 5 · 收获简历 6 · 交换电话微信 7 · 接受面试 未采集/);
-      assert.doesNotMatch(render({ performanceSync: null }), /看过我 0/);
+      const rendered = render({ publishedJobs });
+      assert.match(rendered, /自动回复/);
+      assert.match(rendered, /自动招呼/);
+      assert.match(rendered, /招呼目标数量：/);
+      assert.match(rendered, /开始托管/);
+      assert.doesNotMatch(rendered, /昨日业绩/);
 
       const ambiguous = render({
         publishedJobs: [publishedJobs[0], { ...publishedJobs[0], key: 'other' }],
-        platformStatus,
       });
-      assert.match(ambiguous, /请先核对同名岗位/);
-      assert.doesNotMatch(ambiguous, /inputMode="numeric"/i);
+      assert.match(ambiguous, /同名岗位需人工核对/);
     } finally {
       await vite.close();
     }

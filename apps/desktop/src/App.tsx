@@ -22,7 +22,6 @@ import type {
   JobSummary,
   LogEntry,
   PlatformStatusResult,
-  ReplyMappingRow,
   ReplyQueueEvent,
   RunStatusResult,
   SelectorCatalogResult,
@@ -158,7 +157,6 @@ export function App(): React.JSX.Element {
   const [runStatus, setRunStatus] = useState<RunStatusResult>(DEFAULT_RUN_STATUS);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string>('');
-  const [mappings, setMappings] = useState<ReplyMappingRow[]>([]);
   const [replyQueue, setReplyQueue] = useState<ReplyQueueEvent>(DEFAULT_REPLY_QUEUE);
   const [recordAccess, setRecordAccess] = useState<{ platform: string; account: string; takeoverCount: number }>();
   const [logs, setLogs] = useState<LogEntry[]>([]);
@@ -295,7 +293,6 @@ export function App(): React.JSX.Element {
         jobsRes,
         statusRes,
         anomalyRes,
-        mapRes,
         logRes,
         platRes,
         errStatRes,
@@ -305,7 +302,6 @@ export function App(): React.JSX.Element {
         ipc.jobsList(),
         ipc.runStatus(),
         ipc.getAnomalyStatus(),
-        ipc.replyMappingsGet(),
         ipc.logsRecent(60),
         ipc.platformStatus(),
         ipc.errorReportStatus(),
@@ -382,7 +378,6 @@ export function App(): React.JSX.Element {
       if (hydratedAlert && (!hydratedAlert.acknowledged || hydratedAlert.requires_manual_resume)) {
         setActiveAlert(hydratedAlert);
       }
-      if (mapRes.status === 'fulfilled') setMappings(mapRes.value);
       if (logRes.status === 'fulfilled') setLogs(logRes.value);
     };
 
@@ -857,7 +852,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.5';
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.6';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
@@ -1159,8 +1154,6 @@ export function App(): React.JSX.Element {
           <ReplyTab
             key={recordsAccount}
             recordsAccount={recordsNative}
-            mappings={mappings}
-            jobs={jobs}
             replyQueue={replyQueue}
             isGuestOnline={Boolean(
               platformStatus.authenticated &&
@@ -1168,7 +1161,6 @@ export function App(): React.JSX.Element {
                 (platformStatus.is_guest || platformStatus.user?.role === 'guest'),
             )}
             onClearStaleAlert={() => setActiveAlert(null)}
-            onMappingsChange={setMappings}
             onNotify={notify}
           />
         )}

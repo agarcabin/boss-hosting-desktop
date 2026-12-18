@@ -631,6 +631,7 @@ class Beta6Stage1BackendTests(unittest.TestCase):
                 patch.object(server.auto_reply_controller, "start_standalone", side_effect=fake_start_standalone) as start_reply_mock,
                 patch.object(server.auto_reply_controller, "pause_standalone", side_effect=fake_pause_standalone) as pause_reply_mock,
                 patch.object(server.auto_reply_controller, "stop_standalone", side_effect=fake_stop_standalone) as stop_reply_mock,
+                patch.object(server.anomaly_monitor, "check_before_resume", return_value={"can_resume": True, "alert": None}),
             ):
                 started = server._rpc_run_start(
                     {

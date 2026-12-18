@@ -17,6 +17,7 @@ import type {
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
 import { FocusSafeInput } from './FocusSafeField';
+import { CollapsibleCard } from './CollapsibleCard';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 import { WordbookVersionNotice } from './WordbookVersionNotice';
 
@@ -154,11 +155,13 @@ export function CloudJobSelectorCard({
 
   if (!isPlatformOnline) {
     return (
-      <section className="card cloud-selector-card cloud-login-prompt" aria-label={title}>
-        <div className="cloud-selector__head">
-          <Cloud size={14} className="text-brand" />
-          <span className="card-header-mini">{title}</span>
-        </div>
+      <CollapsibleCard
+        title={title}
+        icon={<Cloud size={15} className="text-brand" />}
+        summary={platformStatus.offline_mode ? '离线' : '未登录'}
+        className="cloud-selector-card cloud-login-prompt"
+        ariaLabel={title}
+      >
         <div className="cloud-login-prompt__desc">
           {platformStatus.offline_mode
             ? '当前处于本机离线模式，暂未同步云端企业、统一岗位与实时词库。登录后即可一键切换云端托管。'
@@ -174,7 +177,7 @@ export function CloudJobSelectorCard({
             登录云端平台同步岗位与词库
           </button>
         )}
-      </section>
+      </CollapsibleCard>
     );
   }
 
@@ -279,12 +282,14 @@ export function CloudJobSelectorCard({
     activeMapping.job_id === selectedJob.job_id;
 
   return (
-    <section className="card cloud-selector-card" aria-label={title}>
-      <div className="card-row">
-        <div className="cloud-selector__head">
-          <Cloud size={13} className="text-brand" />
-          <span className="card-header-mini">{title}</span>
-        </div>
+    <CollapsibleCard
+      title={title}
+      icon={<Cloud size={15} className="text-brand" />}
+      summary={isCurrentSynced ? '已生效' : `${companies.length} 企业`}
+      summaryTone={isCurrentSynced ? 'ok' : 'neutral'}
+      className="cloud-selector-card"
+      ariaLabel={title}
+      headerActions={
         <div className="btn-inline">
           {showWordbookSync && (
             <button
@@ -307,7 +312,8 @@ export function CloudJobSelectorCard({
             刷新目录
           </button>
         </div>
-      </div>
+      }
+    >
 
       {companies.length === 0 ? (
         <div className="empty-hint">
@@ -487,6 +493,6 @@ export function CloudJobSelectorCard({
           )}
         </div>
       )}
-    </section>
+    </CollapsibleCard>
   );
 }

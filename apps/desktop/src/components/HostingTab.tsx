@@ -1,12 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  AlertTriangle,
   ArrowUpCircle,
-  BookOpen,
-  CheckCircle2,
-  ChevronDown,
+  BarChart3,
   ChevronRight,
+  ClipboardCheck,
   Clock,
   Download,
   ExternalLink,
@@ -17,8 +15,9 @@ import {
   Pause,
   Play,
   RefreshCw,
+  Sliders,
   Square,
-  XCircle,
+  UserCheck,
   Zap,
 } from 'lucide-react';
 import type {
@@ -26,29 +25,34 @@ import type {
   BossPublishedJobsResult,
   BossWindowEvent,
   DailyMappingResult,
+  DashboardScope,
+  GreetingRecordItem,
+  JobConfigItem,
   JobSummary,
-  PerformanceSyncStatus,
-  OperationCounts,
-  PerformanceMetrics8,
   PlatformStatusResult,
   RunStatusResult,
   SelectorCatalogResult,
   SelfCheckItem,
+  SelfCheckLightStatus,
+  SelfCheckProgressEvent,
+  SelfCheckProgressItem,
   SelfCheckResult,
 } from '../types/ipc';
 import { ipc, normalizeRunStatus } from '../lib/ipc';
+import { resolveExactCandidateName } from '../lib/recordMeta';
 import { formatRecordReason } from '../lib/recordReasons';
-import { GreetingQuotaField } from './GreetingQuotaField';
 import { BossJobMappingPanel } from './BossJobMappingPanel';
+import { CollapsibleCard } from './CollapsibleCard';
+import { GreetingQuotaField } from './GreetingQuotaField';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 
-const yesterdayMetrics: [keyof PerformanceMetrics8, string][] = [
-  ['viewed_by_me', '我看过'], ['viewed_me', '看过我'], ['greeted_by_me', '我打招呼'],
-  ['candidate_new_greetings', '牛人新招呼'], ['chatted_by_me', '我沟通'], ['resumes_received', '收获简历'],
-  ['exchanged_contact', '交换联系方式'], ['interview_accepted', '接受面试'],
+const DASHBOARD_SCOPES: ReadonlyArray<{ key: DashboardScope; label: string }> = [
+  { key: 'session', label: '本次' },
+  { key: 'today', label: '今日' },
+  { key: 'total', label: '累计' },
 ];
 
-interface HostingTabProps {
+export interface HostingTabProps {
   recordsAccount: string;
   bossWindow: BossWindowEvent;
   runStatus: RunStatusResult;
@@ -58,6 +62,9 @@ interface HostingTabProps {
   selectorCatalog: SelectorCatalogResult | null;
   publishedJobs: BossPublishedJob[];
   publishedJobsMeta: Omit<BossPublishedJobsResult, 'jobs'> | null;
+  initialSelfCheckProgress?: SelfCheckProgressEvent | null;
+  initialJobConfigs?: JobConfigItem[];
+  initialDashboardScope?: DashboardScope;
   hudVisible?: boolean;
   takeoverCount?: number;
   onToggleHudBar?: (visible: boolean) => Promise<void>;
@@ -76,6 +83,68 @@ interface HostingTabProps {
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
+function mapLegacyStatusToLight(item: SelfCheckItem): SelfCheckLightStatus {
+  if (item.light_status) return item.light_status;
+  if (item.status === 'fail') return 'failed';
+  return 'passed';
+}
+
+function lightStatusLabel(status: SelfCheckLightStatus): string {
+  switch (status) {
+    case 'running':
+      return '检查中';
+    case 'passed':
+      return '通过';
+    case 'failed':
+      return '异常';
+    default:
+      return '待检查';
+  }
+}
+
+export function isSelfCheckAllPassed(items: SelfCheckProgressItem[]): boolean {
+  return items.length > 0 && items.every((item) => item.status === 'passed');
+}
+
+export function resolveDashboardMetrics(
+  runStatus: RunStatusResult,
+  scope: DashboardScope,
+  fallbackTakeoverCount: number,
+) {
+  const scoped = runStatus.metrics_by_scope?.[scope];
+  if (scoped) {
+    return {
+      viewed: scoped.viewed,
+      judged: scoped.judged,
+      greeted: scoped.greeted,
+      skipped: scoped.skipped,
+      review: scoped.review,
+      replied: scoped.replied,
+      pendingTakeover: scoped.pending_takeover,
+    };
+  }
+  if (scope === 'session') {
+    return {
+      viewed: runStatus.stats.viewed,
+      judged: runStatus.stats.judged,
+      greeted: runStatus.stats.greeted,
+      skipped: runStatus.stats.skipped ?? 0,
+      review: runStatus.stats.review ?? runStatus.stats.takeover,
+      replied: runStatus.stats.replied,
+      pendingTakeover: runStatus.stats.pending_takeover ?? fallbackTakeoverCount,
+    };
+  }
+  return {
+    viewed: 0,
+    judged: 0,
+    greeted: 0,
+    skipped: 0,
+    review: 0,
+    replied: 0,
+    pendingTakeover: fallbackTakeoverCount,
+  };
+}
+
 export function HostingTab({
   recordsAccount,
   bossWindow,
@@ -86,6 +155,9 @@ export function HostingTab({
   selectorCatalog,
   publishedJobs,
   publishedJobsMeta,
+  initialSelfCheckProgress = null,
+  initialJobConfigs,
+  initialDashboardScope = 'session',
   hudVisible = false,
   takeoverCount = 0,
   onToggleHudBar,
@@ -94,79 +166,103 @@ export function HostingTab({
   onSelectJobId,
   onRunStatusChange,
   onRefreshSelectorCatalog,
-  onRefreshEffectiveWordbook,
-  onMappingConfirmed,
   onOpenAuthGate,
   onClearStaleAlert,
   onNotify,
 }: HostingTabProps): React.JSX.Element {
-  const [autoReplyEnabled, setAutoReplyEnabled] = useState<boolean>(
-    platformStatus.active_mapping?.reply_enabled !== false,
-  );
+  const isRunning = runStatus.phase === 'running';
+  const isPaused = runStatus.phase === 'paused';
+  const isActiveRun = isRunning || isPaused;
+
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [selfCheck, setSelfCheck] = useState<SelfCheckResult | null>(null);
+  const [selfCheckProgress, setSelfCheckProgress] = useState<SelfCheckProgressEvent | null>(
+    initialSelfCheckProgress,
+  );
+  const [jobConfigs, setJobConfigs] = useState<JobConfigItem[]>(
+    () => initialJobConfigs ?? runStatus.job_configs ?? [],
+  );
+
+  // 3-step collapsible flow states
+  const initialAllGreen = Boolean(
+    initialSelfCheckProgress &&
+      !initialSelfCheckProgress.running &&
+      isSelfCheckAllPassed(initialSelfCheckProgress.items),
+  );
+  const [step1Open, setStep1Open] = useState<boolean>(!isActiveRun && !initialAllGreen);
+  const [step2Open, setStep2Open] = useState<boolean>(!isActiveRun && initialAllGreen);
+  const [dashboardOpen, setDashboardOpen] = useState<boolean>(true);
+  const [controlsOpen, setControlsOpen] = useState<boolean>(true);
+  const [outcomesOpen, setOutcomesOpen] = useState<boolean>(true);
   const [offlineFallbackOpen, setOfflineFallbackOpen] = useState<boolean>(false);
+
+  // Requirement 4: Dashboard 3-scope switch (本次 / 今日 / 累计)
+  const [dashboardScope, setDashboardScope] = useState<DashboardScope>(initialDashboardScope);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
-  const recentOutcomes = recordsAccount && recordsAccount === runStatus.records_account
-    ? runStatus.recent_outcomes : undefined;
+
+  const autoTransitionedKeyRef = useRef<string>('');
+  const prevPhaseRef = useRef(runStatus.phase);
+
+  const recentOutcomes =
+    recordsAccount && recordsAccount === runStatus.records_account
+      ? runStatus.recent_outcomes
+      : !recordsAccount && !runStatus.records_account
+        ? runStatus.recent_outcomes
+        : undefined;
   const outcomeIds = JSON.stringify((recentOutcomes ?? []).slice(0, 3).map((row) => row.id));
   const outcomeAccount = JSON.stringify([
-    platformStatus.base_url, platformStatus.user, platformStatus.authenticated, platformStatus.offline_mode,
+    platformStatus.base_url,
+    platformStatus.user,
+    platformStatus.authenticated,
+    platformStatus.offline_mode,
   ]);
   const [outcomeNames, setOutcomeNames] = useState<{
-    scope: string; rows: typeof recentOutcomes; names: Record<string, string>;
+    scope: string;
+    rows: typeof recentOutcomes;
+    names: Record<string, string>;
   }>();
   const outcomeScope = JSON.stringify([outcomeAccount, recordsAccount, runStatus.run_id, outcomeIds]);
+
   useEffect(() => {
     let current = true;
     const ids: string[] = JSON.parse(outcomeIds);
-    if (ids.length) {
-      void ipc.runRecentOutcomeNames(ids, recordsAccount, runStatus.run_id).then((names) => {
-        if (current) setOutcomeNames({ scope: outcomeScope, rows: recentOutcomes, names });
-      }).catch(() => {
-        if (current) setOutcomeNames(undefined);
-      });
+    if (ids.length && recordsAccount) {
+      void ipc
+        .runRecentOutcomeNames(ids, recordsAccount, runStatus.run_id)
+        .then((names) => {
+          if (current) setOutcomeNames({ scope: outcomeScope, rows: recentOutcomes, names });
+        })
+        .catch(() => {
+          if (current) setOutcomeNames(undefined);
+        });
     }
-    return () => { current = false; };
+    return () => {
+      current = false;
+    };
   }, [outcomeScope, outcomeIds, recentOutcomes, recordsAccount, runStatus.run_id]);
 
-  const owner = platformStatus.authenticated && !platformStatus.offline_mode
-    ? platformStatus.operation_stats_owner : undefined;
-  const [counts, setCounts] = useState<OperationCounts | null>(null);
-  const [snapshot, setSnapshot] = useState<PerformanceSyncStatus | null>(null);
-  const performanceSync = owner && snapshot?.owner === owner ? snapshot : null;
-  const personalCounts = owner && counts?.owner === owner ? counts : null;
+  // Sync live decremented job_configs from runStatus (e.g. during run or after pause)
   useEffect(() => {
-    let current = true;
-    let revision = 0;
-    let unsubscribe: (() => void) | undefined;
-    let timer: ReturnType<typeof setTimeout>;
-    setCounts(null);
-    setSnapshot(null);
-    async function read() {
-      const started = revision;
-      const [operations, performance] = await Promise.all([
-        ipc.operationCounts().catch(() => null), ipc.bossPerformanceSyncStatus().catch(() => null),
-      ]);
-      if (!current) return;
-      setCounts(operations);
-      if (started === revision) setSnapshot(performance);
-      timer = setTimeout(() => { void read(); }, 1000);
+    if (Array.isArray(runStatus.job_configs) && runStatus.job_configs.length > 0) {
+      setJobConfigs(runStatus.job_configs);
     }
-    if (owner) {
-      void ipc.onOperationSessionChange(() => {
-        revision += 1;
-        if (current) setSnapshot(null);
-      }).then((stop) => { if (current) unsubscribe = stop; else stop(); }).catch(() => {});
-      void read();
-    }
-    return () => { current = false; clearTimeout(timer); unsubscribe?.(); };
-  }, [owner]);
+  }, [runStatus.job_configs]);
 
-  const isRunning = runStatus.phase === 'running';
+  // Auto-collapse Step 1 & Step 2 and expand Step 3 when transitioning into running
+  useEffect(() => {
+    const prev = prevPhaseRef.current;
+    prevPhaseRef.current = runStatus.phase;
+    if (prev !== 'running' && runStatus.phase === 'running') {
+      setStep1Open(false);
+      setStep2Open(false);
+      setDashboardOpen(true);
+      setControlsOpen(true);
+      setOutcomesOpen(true);
+    }
+  }, [runStatus.phase]);
+
   const bossNavigationDisabled = isRunning || busyAction !== null;
   const bossNavigationHint = '托管运行中，请先暂停后再执行自检或拉取岗位';
-  const isPaused = runStatus.phase === 'paused';
 
   useEffect(() => {
     if (!isRunning && !isPaused) {
@@ -175,9 +271,10 @@ export function HostingTab({
     }
     const activeSeconds = runStatus.active_seconds ?? 0;
     const receivedAt = performance.now();
-    const tick = () => setElapsedSec(activeSeconds + (
-      isRunning ? Math.floor((performance.now() - receivedAt) / 1000) : 0
-    ));
+    const tick = () =>
+      setElapsedSec(
+        activeSeconds + (isRunning ? Math.floor((performance.now() - receivedAt) / 1000) : 0),
+      );
     tick();
     if (!isRunning) return;
     const id = window.setInterval(tick, 1000);
@@ -190,6 +287,7 @@ export function HostingTab({
     const ss = String(elapsedSec % 60).padStart(2, '0');
     return `${mm}:${ss}`;
   }, [elapsedSec]);
+
   const isOfflineMode = Boolean(platformStatus.offline_mode);
   const isPlatformOnline = Boolean(
     platformStatus.authenticated && !platformStatus.offline_mode,
@@ -200,19 +298,163 @@ export function HostingTab({
   );
   const activeMapping = platformStatus.active_mapping;
   const quotaJobId = isPlatformOnline
-    ? (activeMapping ? `cloud:${activeMapping.job_id}` : '')
-    : (isOfflineMode ? selectedJobId || jobs[0]?.id || '' : '');
+    ? activeMapping
+      ? `cloud:${activeMapping.job_id}`
+      : ''
+    : isOfflineMode
+      ? selectedJobId || jobs[0]?.id || ''
+      : '';
   const quotaJobTitle = isPlatformOnline ? activeMapping?.boss_published_title || '' : '';
-  useEffect(() => {
-    if (activeMapping && typeof activeMapping.reply_enabled === 'boolean') {
-      setAutoReplyEnabled(activeMapping.reply_enabled);
-    }
-  }, [activeMapping?.job_id, activeMapping?.reply_enabled]);
   const activeWordbook =
     runStatus.active_wordbook ??
     platformStatus.active_wordbook ??
     activeMapping?.effective_wordbook ??
     null;
+
+  // Hydrate cached open jobs & job configs on mount without triggering any BOSS navigation
+  const hydrateCachedJobsAndConfigs = useCallback(
+    async (cachedFromEvent?: BossPublishedJob[]) => {
+      if (Array.isArray(cachedFromEvent) && cachedFromEvent.length > 0) {
+        onPublishedJobsChange(cachedFromEvent, publishedJobsMeta);
+      } else if (publishedJobs.length === 0) {
+        const cachedRes = await ipc.bossCachedPublishedJobs().catch(() => null);
+        if (cachedRes?.ok && Array.isArray(cachedRes.cached_open_jobs) && cachedRes.cached_open_jobs.length > 0) {
+          onPublishedJobsChange(cachedRes.cached_open_jobs, {
+            ok: true,
+            code: 'ok',
+            message: `已复用缓存的 ${cachedRes.total_count} 个在招岗位`,
+            source: 'cache',
+            account_label: cachedRes.account_label || '当前BOSS账号',
+            total_count: cachedRes.total_count,
+            active_count: cachedRes.total_count,
+            closed_count: 0,
+            fetched_at: cachedRes.fetched_date || '',
+          });
+        }
+      }
+      if (isPlatformOnline && !isGuestOnline) {
+        const cfgSnap = await ipc.platformJobConfigsGet().catch(() => null);
+        if (cfgSnap?.ok && Array.isArray(cfgSnap.items)) {
+          setJobConfigs(cfgSnap.items);
+        }
+      }
+    },
+    [isPlatformOnline, isGuestOnline, onPublishedJobsChange, publishedJobs.length, publishedJobsMeta],
+  );
+
+  useEffect(() => {
+    if (!isPlatformOnline || isGuestOnline) return;
+    void hydrateCachedJobsAndConfigs();
+  }, [isPlatformOnline, isGuestOnline]);
+
+  // Listen to real-time `event.self_check_progress` push events from sidecar
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+
+    const applyProgress = (ev: SelfCheckProgressEvent) => {
+      if (!active || !ev || !Array.isArray(ev.items)) return;
+      setSelfCheckProgress(ev);
+      const cached = ev.cached_open_jobs ?? ev.published_jobs;
+      if (!ev.running && Array.isArray(cached) && cached.length > 0) {
+        onPublishedJobsChange(cached, publishedJobsMeta);
+      }
+      if (!ev.running && isSelfCheckAllPassed(ev.items)) {
+        const key = `${ev.checked_at}:${ev.items.length}`;
+        if (autoTransitionedKeyRef.current !== key) {
+          autoTransitionedKeyRef.current = key;
+          setStep1Open(false);
+          if (!isActiveRun) {
+            setStep2Open(true);
+          }
+          void hydrateCachedJobsAndConfigs(cached);
+        }
+      }
+    };
+
+    void ipc
+      .onSelfCheckProgress(applyProgress)
+      .then((stop) => {
+        if (active) unlisten = stop;
+        else stop();
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, [hydrateCachedJobsAndConfigs, isActiveRun, onPublishedJobsChange, publishedJobsMeta]);
+
+  // Fallback polling of `system.self_check_status` while self-check is running
+  useEffect(() => {
+    if (busyAction !== 'check') return;
+    let active = true;
+    const id = window.setInterval(() => {
+      void ipc
+        .systemSelfCheckStatus()
+        .then((snap) => {
+          if (active && snap && Array.isArray(snap.items) && snap.items.length > 0) {
+            setSelfCheckProgress(snap);
+          }
+        })
+        .catch(() => {});
+    }, 450);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [busyAction]);
+
+  // Resolve unified ordered self-check light items
+  const lightItems: SelfCheckProgressItem[] = useMemo(() => {
+    if (selfCheckProgress && selfCheckProgress.items.length > 0) {
+      return selfCheckProgress.items;
+    }
+    if (selfCheck?.check_items && selfCheck.check_items.length > 0) {
+      return selfCheck.check_items;
+    }
+    if (selfCheck?.items && selfCheck.items.length > 0) {
+      return selfCheck.items.map((it) => ({
+        id: it.id || it.key,
+        key: it.key,
+        title: it.title || it.label,
+        label: it.label,
+        status: mapLegacyStatusToLight(it),
+        detail: it.detail,
+        will_navigate: it.will_navigate,
+      }));
+    }
+    return [];
+  }, [selfCheckProgress, selfCheck]);
+
+  const legacyActionByKey = useMemo(() => {
+    const map = new Map<string, SelfCheckItem>();
+    for (const it of selfCheck?.items ?? []) {
+      map.set(it.key, it);
+      if (it.id) map.set(it.id, it);
+    }
+    return map;
+  }, [selfCheck]);
+
+  const allSelfCheckPassed = isSelfCheckAllPassed(lightItems);
+  const anySelfCheckFailed = lightItems.some((it) => it.status === 'failed');
+  const isSelfCheckRunning = busyAction === 'check' || Boolean(selfCheckProgress?.running);
+
+  const step1Summary = isSelfCheckRunning
+    ? '检查中'
+    : allSelfCheckPassed
+      ? '已通过'
+      : anySelfCheckFailed
+        ? '发现异常'
+        : '待自检';
+  const step1SummaryTone = isSelfCheckRunning
+    ? 'warn'
+    : allSelfCheckPassed
+      ? 'ok'
+      : anySelfCheckFailed
+        ? 'err'
+        : 'neutral';
 
   const secondaryCheckItem = selfCheck?.items.find((item) => item.key === 'secondary_display');
   const secondaryDisplayAvailable: boolean | null =
@@ -269,7 +511,7 @@ export function HostingTab({
     try {
       const res = await ipc.bossFetchPublishedJobs({
         allow_navigation: true,
-        sync_performance: true,
+        sync_performance: false,
       });
       if (res.code === 'hosting_run_active') {
         onNotify(res.message || bossNavigationHint, 'warn');
@@ -277,40 +519,17 @@ export function HostingTab({
       }
       const { jobs: list, ...meta } = res;
       onPublishedJobsChange(list || [], meta);
+      if (isPlatformOnline && !isGuestOnline) {
+        const cfgSnap = await ipc.platformJobConfigsGet().catch(() => null);
+        if (cfgSnap?.ok && Array.isArray(cfgSnap.items)) {
+          setJobConfigs(cfgSnap.items);
+        }
+      }
       if (res.ok && res.total_count > 0) {
-        const perfHint = res.performance_sync?.dashboard_uploaded ? '（昨日业绩已同步至人员看板）' : '';
-        onNotify(`已拉取 ${res.total_count} 个 BOSS 已发布岗位${perfHint}`, 'info');
+        onNotify(`已拉取 ${res.total_count} 个 BOSS 已发布岗位`, 'info');
       } else {
         onNotify(res.message || '暂未读取到已发布岗位', res.ok ? 'warn' : 'error');
       }
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleSyncYesterdayPerformance = async (force = true) => {
-    setBusyAction('perf_sync');
-    try {
-      const res = await ipc.bossSyncYesterdayPerformance({
-        force,
-        collect_per_job: true,
-        allow_navigation: true,
-      });
-      const observed = Object.values(res.all_jobs_metrics ?? {}).some((value) => value != null);
-      if (observed && owner && res.owner === owner) {
-        setSnapshot(res);
-      }
-      if (res.dashboard_result === 'not_applied') {
-        onNotify('人员看板已处理相同或更新的采集序号，本次上报未写入', 'info');
-        return;
-      }
-      onNotify(res.dashboard_uploaded ? '昨日业绩已同步至人员看板' : res.uploaded
-        ? `昨日业绩(${res.stat_date})已采集并同步云端`
-        : observed
-          ? '本机已采集昨日业绩，人员看板尚未同步' : '当前会话昨日业绩未采集',
-      res.dashboard_uploaded || res.uploaded ? 'info' : 'warn');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -336,13 +555,40 @@ export function HostingTab({
         return;
       }
       setSelfCheck(result);
-      if (Array.isArray(result.published_jobs)) {
-        onPublishedJobsChange(
-          result.published_jobs,
-          result.published_jobs_meta ?? null,
-        );
+      const nextOpenJobs = result.cached_open_jobs ?? result.published_jobs;
+      if (Array.isArray(nextOpenJobs)) {
+        onPublishedJobsChange(nextOpenJobs, result.published_jobs_meta ?? null);
       }
-      const hasFail = result.items.some((item) => item.status === 'fail');
+      const finalItems: SelfCheckProgressItem[] =
+        Array.isArray(result.check_items) && result.check_items.length > 0
+          ? result.check_items
+          : result.items.map((it) => ({
+              id: it.id || it.key,
+              key: it.key,
+              title: it.title || it.label,
+              label: it.label,
+              status: mapLegacyStatusToLight(it),
+              detail: it.detail,
+              will_navigate: it.will_navigate,
+            }));
+      const finalProgress: SelfCheckProgressEvent = {
+        ok: result.ok,
+        running: false,
+        checked_at: result.checked_at,
+        items: finalItems,
+        cached_open_jobs: nextOpenJobs,
+        published_jobs: nextOpenJobs,
+      };
+      setSelfCheckProgress(finalProgress);
+
+      const allPassed = isSelfCheckAllPassed(finalItems);
+      if (allPassed) {
+        autoTransitionedKeyRef.current = `${result.checked_at}:${finalItems.length}`;
+        setStep1Open(false);
+        setStep2Open(true);
+        await hydrateCachedJobsAndConfigs(nextOpenJobs);
+      }
+
       if (result.update_check?.ready_to_restart) {
         onNotify(
           `发现并已自动校验新版本 v${result.update_check.latest_version}，点击自检明细中的「立即重启并更新」即可升级`,
@@ -350,10 +596,10 @@ export function HostingTab({
         );
       } else {
         onNotify(
-          result.ok && !hasFail
-            ? '一键自检全部通过（含 BOSS 岗位、副屏就绪检测与版本更新检测）'
-            : '自检发现待处理项，请按下方操作按钮一键修复',
-          result.ok && !hasFail ? 'info' : 'warn',
+          allPassed
+            ? '一键自检全部通过，已自动展开第二步「岗位映射填写」'
+            : '自检发现待处理项，请按下方红色异常提示处理',
+          allPassed ? 'info' : 'warn',
         );
       }
     } catch (err) {
@@ -431,7 +677,6 @@ export function HostingTab({
           'info',
         );
       }
-      // Re-run self-check in read-only detection mode (never auto-moves BOSS window)
       const recheck = await ipc.systemSelfCheck({
         include_screenshot: false,
         fetch_jobs: false,
@@ -466,30 +711,88 @@ export function HostingTab({
     }
   };
 
-  const resolveEffectiveJobId = (allowActiveFallback = false): string | null => {
+  const handleStartHostingWithConfigs = async (
+    configs: JobConfigItem[],
+    accountLabel: string,
+  ) => {
     if (isGuestOnline) {
-      onNotify(
-        '当前账号无法启动托管，请在设置中查看账号权限',
-        'warn',
+      onNotify('当前账号无法启动托管，请在设置中查看账号权限', 'warn');
+      return;
+    }
+    setBusyAction('start');
+    try {
+      const conflicts = await ipc.checkLegacyConflicts();
+      if (conflicts.length > 0) {
+        onNotify(`检测到旧版进程冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
+        return;
+      }
+      const savedSnap = await ipc.platformJobConfigsSave({
+        boss_account_label: accountLabel,
+        items: configs,
+      });
+      if (savedSnap?.ok && Array.isArray(savedSnap.items)) {
+        setJobConfigs(savedSnap.items);
+      }
+      const next = await ipc.runStart(undefined, undefined, {
+        start_mode: 'normal',
+        job_configs: configs,
+        boss_account_label: accountLabel,
+      });
+      const normalized = normalizeRunStatus(
+        next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+        runStatus,
       );
+      onRunStatusChange(normalized);
+      if (Array.isArray(normalized.job_configs) && normalized.job_configs.length > 0) {
+        setJobConfigs(normalized.job_configs);
+      }
+      // Auto-collapse Step 1 & Step 2 and expand Step 3 workbench
+      setStep1Open(false);
+      setStep2Open(false);
+      setDashboardOpen(true);
+      setControlsOpen(true);
+      setOutcomesOpen(true);
+
+      const isReplyOnly = normalized.hosting_mode === 'reply_only';
+      onNotify(
+        isReplyOnly
+          ? '纯自动回复挂机已启动（仅监听未读消息，不切推荐页打招呼）'
+          : '托管任务已启动，已自动切换至操作台视图',
+        'info',
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const resolveOfflineOrActiveJobId = (allowActiveFallback = false): string | null => {
+    if (isGuestOnline) {
+      onNotify('当前账号无法启动托管，请在设置中查看账号权限', 'warn');
       return null;
     }
     if (isPlatformOnline) {
-      const targetCloudJobId = activeMapping?.job_id ?? null;
+      const targetCloudJobId =
+        activeMapping?.job_id ??
+        jobConfigs.find((c) => c.auto_greet && c.cloud_job_id != null)?.cloud_job_id ??
+        jobConfigs.find((c) => c.cloud_job_id != null)?.cloud_job_id ??
+        null;
       if (targetCloudJobId !== null) {
         return `cloud:${targetCloudJobId}`;
       }
       if (allowActiveFallback && runStatus.active_job_id) {
         return runStatus.active_job_id;
       }
-      onNotify(
-        '请先在上方「BOSS 岗位 ⇄ 云端映射库」中为 BOSS 岗位选择云端企业与统一岗位',
-        'warn',
-      );
+      onNotify('请先在第二步「岗位映射填写」中为在招岗位绑定云端岗位', 'warn');
+      setStep2Open(true);
       return null;
     }
     if (isOfflineMode) {
-      const jobId = selectedJobId || jobs[0]?.id || (allowActiveFallback ? runStatus.active_job_id || '' : '');
+      const jobId =
+        selectedJobId ||
+        jobs[0]?.id ||
+        (allowActiveFallback ? runStatus.active_job_id || '' : '');
       if (!jobId) {
         onNotify(
           '当前为本机离线模式，请先在下方折叠的「本机离线岗位目录」中准备本地岗位，或登录云端平台同步岗位',
@@ -504,10 +807,9 @@ export function HostingTab({
     return null;
   };
 
-  const handleStart = async () => {
-    const jobId = resolveEffectiveJobId(false);
+  const handleOfflineStart = async () => {
+    const jobId = resolveOfflineOrActiveJobId(false);
     if (!jobId) return;
-
     setBusyAction('start');
     try {
       const conflicts = await ipc.checkLegacyConflicts();
@@ -517,18 +819,22 @@ export function HostingTab({
       }
       const next = await ipc.runStart(jobId, undefined, {
         boss_published_title: quotaJobTitle || undefined,
-        auto_reply_enabled: autoReplyEnabled,
+        auto_reply_enabled: true,
       });
-      onRunStatusChange(
-        normalizeRunStatus(
-          next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
-          runStatus,
-        ),
+      const normalized = normalizeRunStatus(
+        next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+        runStatus,
       );
+      onRunStatusChange(normalized);
+      setStep1Open(false);
+      setStep2Open(false);
+      setDashboardOpen(true);
+      setControlsOpen(true);
+      setOutcomesOpen(true);
       onNotify(
-        next.active_wordbook
-          ? `托管任务已启动（已加载${next.active_wordbook.display_label}${autoReplyEnabled ? ' · 已联动自动回复' : ''}）`
-          : (next.phase === 'idle' && next.target_count === 0 ? '当前轮转岗位均无剩余招呼额度' : '托管任务已启动'),
+        next.phase === 'idle' && next.target_count === 0
+          ? '当前岗位或轮转岗位均无剩余招呼额度'
+          : '托管任务已启动',
         'info',
       );
     } catch (err) {
@@ -539,7 +845,7 @@ export function HostingTab({
   };
 
   const handleForceStartFromCurrentResume = async () => {
-    const jobId = resolveEffectiveJobId(true);
+    const jobId = resolveOfflineOrActiveJobId(true);
     if (!jobId) return;
 
     setBusyAction('force_start');
@@ -549,11 +855,13 @@ export function HostingTab({
         onNotify(`检测到旧版进程冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
         return;
       }
+      const anyAutoReply =
+        jobConfigs.length > 0 ? jobConfigs.some((c) => c.auto_reply) : true;
       const next = await ipc.runForceStartFromCurrentResume({
         job_id: jobId,
         boss_published_title: activeMapping?.boss_published_title || undefined,
         allow_auto_align_mapping: true,
-        auto_reply_enabled: autoReplyEnabled,
+        auto_reply_enabled: anyAutoReply,
       });
       const normalized = normalizeRunStatus(
         next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
@@ -584,24 +892,23 @@ export function HostingTab({
     }
   };
 
-  const handleRefreshWordbook = async () => {
-    if (!onRefreshEffectiveWordbook) return;
-    setBusyAction('wordbook');
-    try {
-      await onRefreshEffectiveWordbook();
-      onNotify('已拉取该映射岗位的最新云端实时词库', 'info');
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
   const handlePauseOrResume = async () => {
     setBusyAction('pause');
     try {
       const next = isPaused ? await ipc.runResume() : await ipc.runPause();
-      onRunStatusChange(next);
+      const normalized = normalizeRunStatus(
+        next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+        runStatus,
+      );
+      onRunStatusChange(normalized);
+      if (Array.isArray(normalized.job_configs) && normalized.job_configs.length > 0) {
+        setJobConfigs(normalized.job_configs);
+      } else if (isPlatformOnline && !isGuestOnline) {
+        const cfgSnap = await ipc.platformJobConfigsGet().catch(() => null);
+        if (cfgSnap?.ok && Array.isArray(cfgSnap.items)) {
+          setJobConfigs(cfgSnap.items);
+        }
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -613,7 +920,12 @@ export function HostingTab({
     setBusyAction('stop');
     try {
       const next = await ipc.runStop();
-      onRunStatusChange(next);
+      onRunStatusChange(
+        normalizeRunStatus(
+          next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+          runStatus,
+        ),
+      );
       onNotify('已请求安全终止并落盘当前进度', 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
@@ -643,7 +955,6 @@ export function HostingTab({
           'warn',
         );
       } else {
-        // Auto-link primary top floating HUD bar when switching to/from secondary display
         if (onToggleHudBar) {
           void onToggleHudBar(Boolean(normalized.on_secondary_display));
         }
@@ -662,8 +973,8 @@ export function HostingTab({
     }
   };
 
-  const renderSelfCheckAction = (item: SelfCheckItem) => {
-    if (!item.action) return null;
+  const renderSelfCheckAction = (item: SelfCheckItem | undefined) => {
+    if (!item?.action) return null;
     if (item.action === 'install_virtual_display') {
       return (
         <button
@@ -760,31 +1071,55 @@ export function HostingTab({
     return null;
   };
 
+  const resolveOutcomeCandidateName = (rec: GreetingRecordItem): string => {
+    const mappedName =
+      outcomeNames?.scope === outcomeScope && outcomeNames.rows === recentOutcomes
+        ? outcomeNames.names[rec.id]
+        : undefined;
+    return (
+      resolveExactCandidateName(
+        rec.candidate_display_name,
+        rec.candidate_name,
+        mappedName,
+        rec.candidate_alias,
+      ) || '姓名未获取'
+    );
+  };
+
+  const dashMetrics = resolveDashboardMetrics(runStatus, dashboardScope, takeoverCount);
+
   return (
-    <div className="tab-stack">
-      {/* BOSS Client Status & One-Click Self-Check Card */}
-      <section className="card">
+    <div className="tab-stack hosting-flow-stack">
+      {/* Step 1: One-Click Self-Check Card */}
+      <CollapsibleCard
+        title="一键自检"
+        stepBadge="第一步"
+        icon={<ClipboardCheck size={15} className="text-brand" />}
+        summary={step1Summary}
+        summaryTone={step1SummaryTone}
+        open={step1Open}
+        onToggle={setStep1Open}
+        ariaLabel="第一步：一键自检"
+        testId="step1-self-check-card"
+      >
         <div className="card-row">
-          <div>
-            <div className="card-label">BOSS 客户端与环境自检</div>
-            <div className="boss-status-line">
-              <span
-                className={`dot ${
-                  bossWindow.attached
-                    ? 'dot--ok'
-                    : bossWindow.boss_running
-                      ? 'dot--warn'
-                      : 'dot--off'
-                }`}
-              />
-              <span className="boss-status-text">
-                {bossWindow.attached
-                  ? `已吸附 · ${dockSideLabel}（DPI ${Math.round(bossWindow.dpi_scale * 100)}%）`
+          <div className="boss-status-line">
+            <span
+              className={`dot ${
+                bossWindow.attached
+                  ? 'dot--ok'
                   : bossWindow.boss_running
-                    ? '后台托盘隐藏中'
-                    : '未检测到运行中的客户端'}
-              </span>
-            </div>
+                    ? 'dot--warn'
+                    : 'dot--off'
+              }`}
+            />
+            <span className="boss-status-text">
+              {bossWindow.attached
+                ? `已吸附 · ${dockSideLabel}（DPI ${Math.round(bossWindow.dpi_scale * 100)}%）`
+                : bossWindow.boss_running
+                  ? '后台托盘隐藏中'
+                  : '未检测到运行中的客户端'}
+            </span>
           </div>
           <div className="btn-inline">
             <button
@@ -800,171 +1135,243 @@ export function HostingTab({
               type="button"
               className="btn btn-primary btn-xs"
               disabled={bossNavigationDisabled}
-              title={isRunning ? bossNavigationHint : '执行一键环境自检与开放中岗位同步'}
+              title={isRunning ? bossNavigationHint : '执行一键环境自检与开放中岗位缓存同步'}
               onClick={() => void handleSelfCheck()}
             >
-              <RefreshCw size={12} className={busyAction === 'check' ? 'spin' : ''} />
-              {busyAction === 'check' ? '自检与同步中...' : '一键自检'}
+              <RefreshCw size={12} className={isSelfCheckRunning ? 'spin' : ''} />
+              {isSelfCheckRunning ? '自检中...' : '一键自检'}
             </button>
           </div>
         </div>
-        {isRunning && <div className="selfcheck-progress-hint" role="status">{bossNavigationHint}</div>}
+
+        {isRunning && (
+          <div className="selfcheck-progress-hint" role="status">
+            {bossNavigationHint}
+          </div>
+        )}
 
         {(busyAction === 'check' ||
           busyAction === 'fetch_jobs' ||
-          busyAction === 'perf_sync' ||
           busyAction === 'vdd_install') && (
           <div className="selfcheck-progress-hint" role="status" aria-live="polite">
             <RefreshCw size={12} className="spin" />
             <span>
               {busyAction === 'check'
-                ? '正在自检与同步岗位（最多 2 分钟）...'
+                ? '正在逐项自检并缓存 BOSS 在招岗位，完成后将自动展开第二步...'
                 : busyAction === 'fetch_jobs'
                   ? '正在拉取 BOSS 开放中岗位（最多 2 分钟）...'
-                  : busyAction === 'perf_sync'
-                    ? '正在采集昨日业绩（最多 2 分钟）...'
-                    : '正在安装并检测虚拟副屏（最多 2 分钟）...'}
+                  : '正在安装并检测虚拟副屏（最多 2 分钟）...'}
             </span>
           </div>
         )}
 
-        {selfCheck && (
-          <div className="selfcheck-list" aria-label="一键自检明细">
-            {selfCheck.items.map((item) => {
-              const isPass = item.status === 'pass' || item.status === 'ok';
-              const isOptional = item.key === 'secondary_display' && item.action === 'install_virtual_display';
-              const rowStatus = isOptional ? 'optional' : isPass ? 'pass' : item.status;
+        {lightItems.length > 0 ? (
+          <div className="selfcheck-light-list" aria-label="一键自检逐项指示灯">
+            {lightItems.map((item) => {
+              const legacyItem = legacyActionByKey.get(item.id) ?? legacyActionByKey.get(item.key);
               return (
                 <div
-                  key={item.key}
-                  className={`selfcheck-row selfcheck-row--${rowStatus}`}
+                  key={item.id || item.key}
+                  className={`selfcheck-light-row selfcheck-light-row--${item.status}`}
+                  data-status={item.status}
                 >
-                  <div className="selfcheck-row__top">
-                    <span className="selfcheck-row__title">
-                      {isPass && <CheckCircle2 size={13} className="text-ok" />}
-                      {!isOptional && item.status === 'warn' && <AlertTriangle size={13} className="text-warn" />}
-                      {item.status === 'fail' && <XCircle size={13} className="text-err" />}
-                      <span className="selfcheck-label">{item.label}</span>
+                  <div className="selfcheck-light-row__top">
+                    <span className="selfcheck-light-row__left">
+                      <span
+                        className={`selfcheck-light selfcheck-light--${item.status}`}
+                        aria-label={`状态：${lightStatusLabel(item.status)}`}
+                      />
+                      <span className="selfcheck-label">{item.title || item.label}</span>
                     </span>
-                    <span
-                      className={`status-chip status-chip--${rowStatus}`}
-                    >
-                      {isOptional ? '可选' : isPass ? '通过' : item.status === 'warn' ? '待确认' : '未通过'}
+                    <span className={`selfcheck-status-pill selfcheck-status-pill--${item.status}`}>
+                      {lightStatusLabel(item.status)}
                     </span>
                   </div>
-                  <div className="selfcheck-row__detail">{item.detail}</div>
-                  {item.action && (
+                  {item.detail && (
+                    <div
+                      className={`selfcheck-light-row__detail ${
+                        item.status === 'failed' ? 'is-failed' : ''
+                      }`}
+                    >
+                      {item.detail}
+                    </div>
+                  )}
+                  {legacyItem?.action && (
                     <div className="selfcheck-row__actions">
-                      {renderSelfCheckAction(item)}
+                      {renderSelfCheckAction(legacyItem)}
                     </div>
                   )}
                 </div>
               );
             })}
           </div>
+        ) : (
+          <div className="empty-hint">
+            点击「一键自检」逐项检测 BOSS 客户端、登录态、UIA3、画面捕获与在招岗位缓存；全部绿灯后自动进入第二步。
+          </div>
         )}
-      </section>
+      </CollapsibleCard>
 
-      {/* Real-Time BOSS Published Jobs <-> Cloud Mapping Library (Single Control Center) */}
+      {/* Step 2: Open Job Mapping & Multi-Job Hosting Configuration */}
       {isPlatformOnline && !isGuestOnline && (
         <BossJobMappingPanel
           platformStatus={platformStatus}
           catalog={selectorCatalog}
           publishedJobs={publishedJobs}
           publishedJobsMeta={publishedJobsMeta}
+          jobConfigs={jobConfigs}
           publishedJobsLoading={busyAction === 'check' || busyAction === 'fetch_jobs'}
           publishedJobsDisabled={isRunning}
-          performanceSync={performanceSync}
-          performanceSyncing={busyAction === 'perf_sync'}
-          isHostingRunning={isRunning || isPaused}
+          isHostingRunning={isRunning}
+          startingHosting={busyAction === 'start'}
+          open={step2Open}
+          onToggleOpen={setStep2Open}
           onFetchPublishedJobs={handleFetchPublishedJobs}
-          onSyncPerformance={handleSyncYesterdayPerformance}
           onWakeBoss={handleWakeBoss}
           onRefreshCatalog={onRefreshSelectorCatalog}
-          onMappingConfirmed={onMappingConfirmed}
+          onStartHosting={handleStartHostingWithConfigs}
           onNotify={onNotify}
         />
       )}
 
-      {/* Live Cloud Wordbook Source Status / Unmapped Guidance Banner */}
-      {isPlatformOnline && !isGuestOnline && (
-        activeMapping ? (
-          <section
-            className={`wordbook-live-banner ${
-              activeWordbook?.is_personal_override
-                ? 'wordbook-live-banner--draft'
-                : 'wordbook-live-banner--published'
-            }`}
-            aria-label="当前生效云端实时词库"
-          >
-            <div className="wordbook-live-banner__info">
-              <BookOpen size={13} />
-              <div>
-                <div className="wordbook-live-banner__title">
-                  当前生效：
-                  {activeWordbook
-                    ? activeWordbook.display_label
-                    : '云端实时词库（已就绪）'}
-                </div>
-                <div className="wordbook-live-banner__sub">
-                  当前映射：{activeMapping.boss_published_title}
-                  {activeWordbook?.is_personal_override
-                    ? ' · 优先个人草稿词库'
-                    : activeWordbook
-                      ? ` · 正式版 v${activeWordbook.published_version}`
-                      : ' · 个人草稿优先于正式版'}
-                </div>
-              </div>
-            </div>
-            {onRefreshEffectiveWordbook && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-xs"
-                disabled={busyAction !== null}
-                onClick={() => void handleRefreshWordbook()}
-              >
-                <RefreshCw size={11} className={busyAction === 'wordbook' ? 'spin' : ''} />
-                刷新词库
-              </button>
-            )}
-          </section>
-        ) : (
-          <section
-            className="wordbook-live-banner wordbook-live-banner--unmapped"
-            role="status"
-            aria-label="尚未确认今日岗位映射提示"
-          >
-            <div className="wordbook-live-banner__info">
-              <AlertTriangle size={14} />
-              <div>
-                <div className="wordbook-live-banner__title">尚未选定当前映射岗位</div>
-                <div className="wordbook-live-banner__sub">
-                  在上方选择任意 BOSS 岗位对应的云端企业与岗位后，将立即生效并同步加载最新云端词库。
-                </div>
-              </div>
-            </div>
-          </section>
-        )
-      )}
-
-      {/* Hosting Target & Run Controls */}
-      <section className="card">
-        {isPlatformOnline && activeMapping && (
-          <div className="cloud-active-job-summary">
-            <span className="field-label">当前打招呼目标</span>
-            <div className="cloud-active-job-summary__val">
-              {activeMapping.boss_published_title}
-            </div>
+      {/* Local Offline Fallback Panel (ONLY shown when user explicitly entered offline mode) */}
+      {isOfflineMode && (
+        <CollapsibleCard
+          title="本机离线岗位目录（兜底）"
+          stepBadge="第二步"
+          icon={<FolderOpen size={15} className="text-brand" />}
+          summary={`已发现 ${jobs.length} 个岗位`}
+          open={offlineFallbackOpen}
+          onToggle={setOfflineFallbackOpen}
+          ariaLabel="本机离线岗位目录兜底"
+        >
+          <div className="field-group">
+            <label className="field-label" htmlFor="hosting-job-select">
+              本机离线岗位
+            </label>
+            <SearchableSelect
+              id="hosting-job-select"
+              ariaLabel="选择本机离线岗位"
+              value={selectedJobId}
+              options={offlineJobOptions}
+              placeholder="本机离线目录暂无岗位文件"
+              searchPlaceholder="搜索本地企业或岗位（支持首字母）"
+              disabled={jobs.length === 0}
+              onChange={onSelectJobId}
+            />
           </div>
-        )}
-
-        <div className="field-row">
-          {!isPlatformOnline && <GreetingQuotaField
-            key={JSON.stringify([platformStatus.base_url, platformStatus.user?.id, platformStatus.user?.username, platformStatus.offline_mode, quotaJobId, quotaJobTitle])}
+          <GreetingQuotaField
+            key={JSON.stringify([
+              platformStatus.base_url,
+              platformStatus.user?.id,
+              platformStatus.user?.username,
+              platformStatus.offline_mode,
+              quotaJobId,
+              quotaJobTitle,
+            ])}
             jobId={isGuestOnline ? '' : quotaJobId}
             jobTitle={quotaJobTitle}
             onNotify={onNotify}
-          />}
+          />
+          <button
+            type="button"
+            className="btn btn-primary full-width"
+            disabled={busyAction !== null || isGuestOnline || isRunning}
+            onClick={() => void handleOfflineStart()}
+          >
+            <Play size={14} />
+            开始托管
+          </button>
+        </CollapsibleCard>
+      )}
+
+      {/* Step 3 Workbench — Strict Top-to-Bottom Order:
+          1. 运行看板 (Dashboard)
+          2. 托管操作 (Controls)
+          3. 候选人判断摘要 (Candidate Outcomes) */}
+
+      {/* Workbench Card 1 (Top): Run Dashboard with 本次 / 今日 / 累计 switch */}
+      <CollapsibleCard
+        title="运行看板"
+        icon={<BarChart3 size={15} className="text-brand" />}
+        summary={`已招呼 ${dashMetrics.greeted} · 已回复 ${dashMetrics.replied}`}
+        summaryTone={isRunning ? 'ok' : 'neutral'}
+        open={dashboardOpen}
+        onToggle={setDashboardOpen}
+        ariaLabel="运行看板"
+        testId="workbench-dashboard-card"
+        headerActions={
+          <div className="dashboard-scope-switch" role="group" aria-label="运行看板统计范围">
+            {DASHBOARD_SCOPES.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                aria-pressed={dashboardScope === item.key}
+                className={`dashboard-scope-btn ${dashboardScope === item.key ? 'is-active' : ''}`}
+                onClick={() => setDashboardScope(item.key)}
+              >
+                {item.label}
+              </button>
+            ))}
+          </div>
+        }
+      >
+        <div className="dashboard-meta-strip">
+          <span className="dashboard-meta-chip" title={runStatus.active_job_title || '未选定岗位'}>
+            岗位：{runStatus.active_job_title || activeMapping?.boss_published_title || '待选定'}
+          </span>
+          <span className="dashboard-meta-chip">
+            词库：{activeWordbook ? `v${activeWordbook.published_version}` : '待同步'}
+          </span>
+          <span className="dashboard-meta-chip">
+            <Clock size={10} /> {isRunning || isPaused ? `运行 ${elapsedLabel}` : '待机'}
+          </span>
+        </div>
+
+        <div className="stats-grid stats-grid--rich" data-scope={dashboardScope}>
+          <div className="stat-tile">
+            <span className="stat-val" data-metric="viewed">{dashMetrics.viewed}</span>
+            <span className="stat-lbl">已查看</span>
+          </div>
+          <div className="stat-tile">
+            <span className="stat-val" data-metric="judged">{dashMetrics.judged}</span>
+            <span className="stat-lbl">已判断</span>
+          </div>
+          <div className="stat-tile stat-tile--accent">
+            <span className="stat-val" data-metric="greeted">{dashMetrics.greeted}</span>
+            <span className="stat-lbl">已招呼</span>
+          </div>
+          <div className="stat-tile">
+            <span className="stat-val" data-metric="skipped">{dashMetrics.skipped}</span>
+            <span className="stat-lbl">已跳过</span>
+          </div>
+          <div className="stat-tile stat-tile--warn">
+            <span className="stat-val" data-metric="review">{dashMetrics.review}</span>
+            <span className="stat-lbl">转人工</span>
+          </div>
+          <div className="stat-tile stat-tile--accent">
+            <span className="stat-val" data-metric="replied">{dashMetrics.replied}</span>
+            <span className="stat-lbl">已回复</span>
+          </div>
+          <div className="stat-tile">
+            <span className="stat-val" data-metric="pending_takeover">{dashMetrics.pendingTakeover}</span>
+            <span className="stat-lbl">待接管</span>
+          </div>
+        </div>
+      </CollapsibleCard>
+
+      {/* Workbench Card 2 (Middle): Run Controls */}
+      <CollapsibleCard
+        title="托管操作"
+        icon={<Sliders size={15} className="text-brand" />}
+        summary={isRunning ? '运行中' : isPaused ? '已暂停' : '待机'}
+        summaryTone={isRunning ? 'ok' : isPaused ? 'warn' : 'neutral'}
+        open={controlsOpen}
+        onToggle={setControlsOpen}
+        ariaLabel="托管操作"
+        testId="workbench-controls-card"
+      >
+        <div className="field-row">
           <div className="field-group flex-1">
             <div className="field-label">当前阶段</div>
             <div className="phase-pill" title={runStatus.current_step}>
@@ -972,19 +1379,9 @@ export function HostingTab({
               <span>{runStatus.current_step || '待机中'}</span>
             </div>
           </div>
-        </div>
-
-        <div className="auto-reply-toggle-row">
-          <label className="auto-reply-toggle-label">
-            <input
-              type="checkbox"
-              checked={autoReplyEnabled}
-              disabled={isRunning}
-              onChange={(e) => setAutoReplyEnabled(e.target.checked)}
-            />
-            <span>同步启用自动回复（检测到未读消息及时穿插回复）</span>
-          </label>
-          <span className="badge badge--neutral">{autoReplyEnabled ? '联动开启' : '仅打招呼'}</span>
+          {runStatus.hosting_mode === 'reply_only' && isActiveRun && (
+            <span className="cloud-pill cloud-pill--brand">纯自动回复挂机</span>
+          )}
         </div>
 
         {isPaused && runStatus.pause_reason === 'overlay_stuck_same_candidate' && (
@@ -997,10 +1394,16 @@ export function HostingTab({
               type="button"
               className="btn btn-primary"
               disabled={busyAction !== null || isGuestOnline}
-              onClick={() => void handleStart()}
+              onClick={() => {
+                if (isPlatformOnline) {
+                  setStep2Open(true);
+                } else {
+                  void handleOfflineStart();
+                }
+              }}
             >
               <Play size={14} />
-              开始托管
+              {isPlatformOnline ? '配置并启动' : '开始托管'}
             </button>
           ) : (
             <button
@@ -1081,172 +1484,63 @@ export function HostingTab({
             </button>
           </div>
         )}
-      </section>
+      </CollapsibleCard>
 
-      {/* Local Offline Fallback Panel (ONLY shown when user explicitly entered offline mode) */}
-      {isOfflineMode && (
-        <section className="card advanced-card" aria-label="本机离线岗位目录兜底">
-          <button
-            type="button"
-            className="advanced-toggle"
-            aria-expanded={offlineFallbackOpen}
-            onClick={() => setOfflineFallbackOpen((prev) => !prev)}
-          >
-            <div className="advanced-toggle__left">
-              <FolderOpen size={14} className="advanced-toggle__icon" />
-              <div className="advanced-toggle__text">
-                <span className="advanced-toggle__title">本机离线岗位目录（兜底）</span>
-                <span className="advanced-toggle__sub">
-                  仅离线模式下使用本地规则文件（已发现 {jobs.length} 个岗位）
+      {/* Workbench Card 3 (Bottom): Recent Candidate Decision Summaries */}
+      <CollapsibleCard
+        title="候选人判断摘要"
+        icon={<UserCheck size={15} className="text-brand" />}
+        summary={recentOutcomes && recentOutcomes.length > 0 ? `最近 ${Math.min(3, recentOutcomes.length)} 条` : '暂无'}
+        open={outcomesOpen}
+        onToggle={setOutcomesOpen}
+        ariaLabel="候选人判断摘要"
+        testId="workbench-outcomes-card"
+        headerActions={
+          onOpenGreetingRecords ? (
+            <button
+              type="button"
+              className="link-btn-xs"
+              onClick={onOpenGreetingRecords}
+            >
+              全部招呼记录
+              <ChevronRight size={11} />
+            </button>
+          ) : undefined
+        }
+      >
+        {recentOutcomes && recentOutcomes.length > 0 ? (
+          <div className="recent-outcomes-list">
+            {recentOutcomes.slice(0, 3).map((rec) => (
+              <div key={rec.id} className="recent-outcome-row">
+                <span
+                  className={`decision-pill ${
+                    rec.decision === 'sent'
+                      ? 'decision-pill--sent'
+                      : rec.decision === 'review'
+                        ? 'decision-pill--review'
+                        : 'decision-pill--skipped'
+                  }`}
+                >
+                  {rec.decision === 'sent'
+                    ? '已招呼'
+                    : rec.decision === 'review'
+                      ? '转人工'
+                      : '已跳过'}
                 </span>
-              </div>
-            </div>
-            <ChevronDown
-              size={14}
-              className={`advanced-toggle__chevron ${offlineFallbackOpen ? 'is-open' : ''}`}
-            />
-          </button>
-
-          {offlineFallbackOpen && (
-            <div className="advanced-body">
-              <div className="field-group">
-                <label className="field-label" htmlFor="hosting-job-select">
-                  本机离线岗位
-                </label>
-                <SearchableSelect
-                  id="hosting-job-select"
-                  ariaLabel="选择本机离线岗位"
-                  value={selectedJobId}
-                  options={offlineJobOptions}
-                  placeholder="本机离线目录暂无岗位文件"
-                  searchPlaceholder="搜索本地企业或岗位（支持首字母）"
-                  disabled={jobs.length === 0}
-                  onChange={onSelectJobId}
-                />
-              </div>
-            </div>
-          )}
-        </section>
-      )}
-
-      {owner && (
-        <section className="card" aria-label="拉呱人员统计">
-          <div className="card-header-mini">{platformStatus.user?.display_name || '当前人员'} · 本机累计操作</div>
-          <p>已招呼 {personalCounts?.greeted ?? '—'} 次 · 已回复 {personalCounts?.replied ?? '—'} 次</p>
-          <div className="card-header-mini">当前 BOSS 会话 · 昨日业绩</div>
-          <div className="stats-grid stats-grid--rich">
-            {yesterdayMetrics.map(([key, label]) => (
-              <div className="stat-tile" key={key}>
-                <span className="stat-val">{performanceSync?.all_jobs_metrics?.[key] ?? '未采集'}</span>
-                <span className="stat-lbl">{label}</span>
+                <span className="recent-outcome-alias">{resolveOutcomeCandidateName(rec)}</span>
+                <span
+                  className="recent-outcome-reason"
+                  title={formatRecordReason(rec.reason_zh, '判定已记录')}
+                >
+                  {formatRecordReason(rec.reason_zh, '判定已记录')}
+                </span>
               </div>
             ))}
           </div>
-        </section>
-      )}
-
-      {/* Rich Hosting Run Dashboard */}
-      <section className="card">
-        <div className="card-row">
-          <div className="card-header-mini">今日托管运行看板</div>
-          <span className="badge badge--neutral">
-            <Clock size={10} /> {isRunning || isPaused ? `运行 ${elapsedLabel}` : '待机'}
-          </span>
-        </div>
-
-        {/* Efficiency & Live Status Bar */}
-        <div className="dashboard-meta-strip">
-          <span className="dashboard-meta-chip" title={runStatus.active_job_title || '未选定岗位'}>
-            岗位：{runStatus.active_job_title || activeMapping?.boss_published_title || '待选定'}
-          </span>
-          <span className="dashboard-meta-chip">
-            词库：{activeWordbook ? `v${activeWordbook.published_version}` : '待同步'}
-          </span>
-          <span className="dashboard-meta-chip dashboard-meta-chip--stage" title={runStatus.current_step}>
-            环节：{runStatus.current_step || '待机中'}
-          </span>
-        </div>
-
-        {/* 7-Metric Hosting Grid */}
-        <div className="stats-grid stats-grid--rich">
-          <div className="stat-tile">
-            <span className="stat-val">{runStatus.stats.viewed}</span>
-            <span className="stat-lbl">已查看</span>
-          </div>
-          <div className="stat-tile">
-            <span className="stat-val">{runStatus.stats.judged}</span>
-            <span className="stat-lbl">已判断</span>
-          </div>
-          <div className="stat-tile stat-tile--accent">
-            <span className="stat-val">{runStatus.stats.greeted}</span>
-            <span className="stat-lbl">已招呼</span>
-          </div>
-          <div className="stat-tile">
-            <span className="stat-val">{runStatus.stats.skipped ?? 0}</span>
-            <span className="stat-lbl">已跳过</span>
-          </div>
-          <div className="stat-tile stat-tile--warn">
-            <span className="stat-val">{runStatus.stats.review ?? runStatus.stats.takeover}</span>
-            <span className="stat-lbl">转人工</span>
-          </div>
-          <div className="stat-tile">
-            <span className="stat-val">{runStatus.stats.replied}</span>
-            <span className="stat-lbl">已回复</span>
-          </div>
-          <div className="stat-tile">
-            <span className="stat-val">{takeoverCount}</span>
-            <span className="stat-lbl">待接管</span>
-          </div>
-        </div>
-
-        {/* Recent 3 Candidate Decision Summaries */}
-        <div className="recent-outcomes-box">
-          <div className="recent-outcomes-head">
-            <span className="recent-outcomes-title">最近候选人判断摘要</span>
-            {onOpenGreetingRecords && (
-              <button
-                type="button"
-                className="link-btn-xs"
-                onClick={onOpenGreetingRecords}
-              >
-                全部招呼记录
-                <ChevronRight size={11} />
-              </button>
-            )}
-          </div>
-          {recentOutcomes && recentOutcomes.length > 0 ? (
-            <div className="recent-outcomes-list">
-              {recentOutcomes.slice(0, 3).map((rec) => (
-                <div key={rec.id} className="recent-outcome-row">
-                  <span
-                    className={`decision-pill ${
-                      rec.decision === 'sent'
-                        ? 'decision-pill--sent'
-                        : rec.decision === 'review'
-                          ? 'decision-pill--review'
-                          : 'decision-pill--skipped'
-                    }`}
-                  >
-                    {rec.decision === 'sent'
-                      ? '已招呼'
-                      : rec.decision === 'review'
-                        ? '转人工'
-                        : '已跳过'}
-                  </span>
-                  <span className="recent-outcome-alias">{(outcomeNames?.scope === outcomeScope
-                    && outcomeNames.rows === recentOutcomes && outcomeNames.names[rec.id]) || '姓名未获取'}</span>
-                  <span className="recent-outcome-reason" title={formatRecordReason(rec.reason_zh, '判定已记录')}>
-                    {formatRecordReason(rec.reason_zh, '判定已记录')}
-                  </span>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="empty-hint">开始托管后，此处实时展示最近 3 位候选人的判定与原因。</div>
-          )}
-        </div>
-      </section>
-
+        ) : (
+          <div className="empty-hint">开始托管后，此处实时展示最近 3 位候选人的判定与原因。</div>
+        )}
+      </CollapsibleCard>
     </div>
   );
 }

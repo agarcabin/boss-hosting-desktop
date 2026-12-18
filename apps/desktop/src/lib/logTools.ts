@@ -1,5 +1,16 @@
 import type { GreetingRecordItem, LogEntry } from '../types/ipc';
 
+function pickExactCandidateName(item: GreetingRecordItem): string {
+  for (const raw of [item.candidate_display_name, item.candidate_name, item.candidate_alias]) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (trimmed && trimmed !== '姓名未获取') {
+      return trimmed;
+    }
+  }
+  return '姓名未获取';
+}
+
 const PEM_BLOCK_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi;
 const URL_CREDENTIALS_RE = /(https?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi;
@@ -115,7 +126,8 @@ export function formatGreetingRecordsSummary(
   const lines = items.map((it) => {
     const scorePart = it.score !== null && it.score !== undefined ? ` | ${it.score}分` : '';
     const jobPart = it.job_title ? ` | ${it.job_title}` : '';
-    return `- [${shortTime(it.timestamp)}] [${decisionLabelZh(it.decision)}] ${it.candidate_alias}${scorePart}${jobPart} | ${it.reason_zh}`;
+    const exactName = pickExactCandidateName(it);
+    return `- [${shortTime(it.timestamp)}] [${decisionLabelZh(it.decision)}] ${exactName}${scorePart}${jobPart} | ${it.reason_zh}`;
   });
   return sanitizeLogText([header, ...lines].join('\n'));
 }

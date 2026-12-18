@@ -1,62 +1,65 @@
-import { mappingWordbookLabel } from '../lib/wordbookNotice';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
 import {
   AlertCircle,
-  BarChart3,
   BookOpen,
   Briefcase,
   CheckCircle2,
-  Circle,
-  Clock,
   ExternalLink,
   Layers,
-  Loader2,
+  Play,
   RefreshCw,
   Sparkles,
-  Target,
   Zap,
 } from 'lucide-react';
 import type {
   BossPublishedJob,
   BossPublishedJobsResult,
-  DailyMappingResult,
-  PerformanceSyncStatus,
+  JobConfigItem,
   PlatformStatusResult,
   SelectorCatalogResult,
   SelectorCompanyGroup,
   SelectorJobItem,
 } from '../types/ipc';
-import { ipc } from '../lib/ipc';
+import { mappingWordbookLabel } from '../lib/wordbookNotice';
+import { CollapsibleCard } from './CollapsibleCard';
+import { FocusSafeInput } from './FocusSafeField';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 import { WordbookVersionNotice } from './WordbookVersionNotice';
-import { GreetingQuotaField } from './GreetingQuotaField';
 
-interface BossJobMappingPanelProps {
+export interface BossJobMappingPanelProps {
   platformStatus: PlatformStatusResult;
   catalog: SelectorCatalogResult | null;
   publishedJobs: BossPublishedJob[];
   publishedJobsMeta: Omit<BossPublishedJobsResult, 'jobs'> | null;
+  jobConfigs?: JobConfigItem[];
   publishedJobsLoading?: boolean;
   publishedJobsDisabled?: boolean;
-  performanceSync: PerformanceSyncStatus | null;
-  performanceSyncing?: boolean;
   isHostingRunning?: boolean;
+  startingHosting?: boolean;
+  open?: boolean;
+  onToggleOpen?: (nextOpen: boolean) => void;
   onFetchPublishedJobs: () => Promise<void>;
-  onSyncPerformance: (force?: boolean) => Promise<void>;
   onWakeBoss: () => Promise<void>;
   onRefreshCatalog: () => Promise<void>;
-  onMappingConfirmed: (mapping: DailyMappingResult) => void;
+  onStartHosting: (configs: JobConfigItem[], accountLabel: string) => Promise<void>;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
-interface RowDraft {
+export interface RowConfigDraft {
   companyId: number | null;
   jobId: number | null;
-  replyEnabled: boolean;
-  saving: boolean;
-  justSavedLabel: string | null;
+  autoReply: boolean;
+  autoGreet: boolean;
+  greetTarget: number;
+  greetCompleted: number;
   error: string | null;
   suggested: boolean;
+  dirty: boolean;
+}
+
+function clampGreetTarget(raw: number): number {
+  if (!Number.isFinite(raw)) return 0;
+  return Math.max(0, Math.min(500, Math.trunc(raw)));
 }
 
 /** Suggest the best matching cloud (company, job) pair for an unmapped BOSS published job. */
@@ -86,7 +89,6 @@ function findBestSuggestion(
       } else if (jt.includes(targetTitle) || targetTitle.includes(jt)) {
         score += 70;
       } else {
-        // Character overlap heuristic for similar titles (e.g. "数控车床工" vs "数控车床操作工")
         let overlap = 0;
         for (const ch of targetTitle) {
           if (ch.trim() && jt.includes(ch)) overlap += 1;
@@ -105,28 +107,81 @@ function findBestSuggestion(
   return bestScore >= 40 ? bestPair : null;
 }
 
+function findCompanyIdForJob(
+  companies: SelectorCompanyGroup[],
+  jobId: number | null | undefined,
+): number | null {
+  if (jobId == null) return null;
+  for (const comp of companies) {
+    if (comp.jobs.some((j) => j.job_id === jobId)) {
+      return comp.company_id;
+    }
+  }
+  return null;
+}
+
+export function validateJobConfigsBeforeStart(
+  configs: JobConfigItem[],
+  ambiguousTitles: Set<string>,
+): { ok: true } | { ok: false; message: string; invalidKeys: string[] } {
+  const invalidKeys: string[] = [];
+  for (const cfg of configs) {
+    if ((cfg.auto_reply || cfg.auto_greet) && ambiguousTitles.has(cfg.boss_published_title)) {
+      invalidKeys.push(cfg.boss_job_key);
+      return {
+        ok: false,
+        message: `同名岗位「${cfg.boss_published_title}」存在冲突，请先人工核对后再启动`,
+        invalidKeys,
+      };
+    }
+    if ((cfg.auto_reply || cfg.auto_greet) && cfg.cloud_job_id == null) {
+      invalidKeys.push(cfg.boss_job_key);
+    }
+  }
+  if (invalidKeys.length > 0) {
+    return {
+      ok: false,
+      message: '已勾选「自动回复」或「自动招呼」的岗位必须先绑定云端岗位',
+      invalidKeys,
+    };
+  }
+  const hasAutoReply = configs.some((cfg) => cfg.auto_reply && cfg.cloud_job_id != null);
+  const hasAutoGreet = configs.some(
+    (cfg) => cfg.auto_greet && cfg.cloud_job_id != null && cfg.greet_target > 0,
+  );
+  if (!hasAutoReply && !hasAutoGreet) {
+    return {
+      ok: false,
+      message: '请至少为一个已上架岗位勾选「自动回复」，或勾选「自动招呼」并设置大于 0 的招呼目标数量',
+      invalidKeys: [],
+    };
+  }
+  return { ok: true };
+}
+
 /**
- * Real-time BOSS Published Jobs <-> Cloud Company & Job Mapping Library.
- * Every change immediately persists to cloud API, reloads active wordbook + RAG context,
- * and safely hot-swaps an active hosting loop without restarting.
+ * Step 2 Card: Open BOSS Jobs <-> Cloud Job Mapping & Multi-Job Hosting Configuration.
+ * Directly consumes cached open jobs from Step 1 self-check without triggering secondary BOSS navigation.
  */
 export function BossJobMappingPanel({
   platformStatus,
   catalog,
   publishedJobs,
   publishedJobsMeta,
+  jobConfigs = [],
   publishedJobsLoading = false,
   publishedJobsDisabled = false,
-  performanceSync,
-  performanceSyncing = false,
   isHostingRunning = false,
+  startingHosting = false,
+  open,
+  onToggleOpen,
   onFetchPublishedJobs,
-  onSyncPerformance,
   onWakeBoss,
   onRefreshCatalog,
-  onMappingConfirmed,
+  onStartHosting,
   onNotify,
 }: BossJobMappingPanelProps): React.JSX.Element {
+  const idPrefix = useId();
   const companies = useMemo(() => catalog?.items ?? [], [catalog?.items]);
   const dailyMappings = useMemo(() => platformStatus.daily_mappings ?? [], [platformStatus.daily_mappings]);
   const activeMapping = platformStatus.active_mapping;
@@ -135,35 +190,66 @@ export function BossJobMappingPanel({
   );
 
   const [busyTop, setBusyTop] = useState<'fetch' | 'catalog' | 'wake' | null>(null);
-  const [drafts, setDrafts] = useState<Record<string, RowDraft>>({});
+  const [drafts, setDrafts] = useState<Record<string, RowConfigDraft>>({});
+
+  // Merge cached open jobs with any backend jobConfigs so Step 2 always reflects cached open jobs directly
+  const openJobs = useMemo<BossPublishedJob[]>(() => {
+    if (publishedJobs.length > 0) return publishedJobs;
+    if (jobConfigs.length === 0) return [];
+    return jobConfigs.map((cfg) => ({
+      key: cfg.boss_job_key || `title:${cfg.boss_published_title}`,
+      boss_job_key: cfg.boss_job_key,
+      boss_job_id: cfg.boss_job_id ?? undefined,
+      title: cfg.boss_published_title,
+      boss_published_title: cfg.boss_published_title,
+      city: cfg.boss_city,
+      salary: cfg.boss_salary,
+      status: 'active',
+      status_label: cfg.boss_job_status || '开放中',
+    }));
+  }, [publishedJobs, jobConfigs]);
 
   const titleCounts = useMemo(() => {
     const counts = new Map<string, number>();
-    for (const job of publishedJobs) {
+    for (const job of openJobs) {
       for (const title of new Set([job.title, ...(job.title_aliases ?? [])])) {
         counts.set(title, (counts.get(title) ?? 0) + 1);
       }
     }
     return counts;
-  }, [publishedJobs]);
+  }, [openJobs]);
 
-  const savedByJobKey = useMemo(() => {
-    const saved = new Map<string, DailyMappingResult>();
-    const available = [...dailyMappings, ...(activeMapping ? [activeMapping] : [])];
-    for (const job of publishedJobs) {
-      if (titleCounts.get(job.title) !== 1) continue;
-      const exact = available.find((mapping) => mapping.boss_published_title === job.title);
-      const aliases = new Set(available.filter((mapping) => (
-        titleCounts.get(mapping.boss_published_title) === 1 &&
-        job.title_aliases?.includes(mapping.boss_published_title)
-      )).map((mapping) => mapping.boss_published_title));
-      const match = exact ?? (aliases.size === 1
-        ? available.find((mapping) => aliases.has(mapping.boss_published_title))
-        : undefined);
-      if (match) saved.set(job.key, match);
+  const ambiguousTitles = useMemo(() => {
+    const set = new Set<string>();
+    for (const [title, count] of titleCounts.entries()) {
+      if (count > 1) set.add(title);
     }
-    return saved;
-  }, [publishedJobs, titleCounts, dailyMappings, activeMapping]);
+    return set;
+  }, [titleCounts]);
+
+  const configByJobKey = useMemo(() => {
+    const map = new Map<string, JobConfigItem>();
+    for (const cfg of jobConfigs) {
+      if (cfg.boss_job_key) map.set(cfg.boss_job_key, cfg);
+      if (cfg.boss_published_title) map.set(`title:${cfg.boss_published_title}`, cfg);
+    }
+    return map;
+  }, [jobConfigs]);
+
+  const savedMappingByTitle = useMemo(() => {
+    const map = new Map<string, { companyId: number; jobId: number; replyEnabled: boolean }>();
+    const all = [...dailyMappings, ...(activeMapping ? [activeMapping] : [])];
+    for (const m of all) {
+      if (m.boss_published_title && m.job_id) {
+        map.set(m.boss_published_title, {
+          companyId: m.company_id,
+          jobId: m.job_id,
+          replyEnabled: m.reply_enabled !== false,
+        });
+      }
+    }
+    return map;
+  }, [dailyMappings, activeMapping]);
 
   const companyOptions: SearchableSelectOption[] = useMemo(
     () =>
@@ -194,192 +280,243 @@ export function BossJobMappingPanel({
     return map;
   }, [companies]);
 
-  // Hydrate row drafts from saved daily_mappings or smart suggestions whenever jobs/catalog update
+  // Hydrate row drafts from backend jobConfigs / saved mappings / smart suggestions
+  // Also sync live decremented greet_target when backend updates jobConfigs (e.g. during/after run pause)
   useEffect(() => {
-    if (publishedJobs.length === 0) return;
+    if (openJobs.length === 0) return;
     setDrafts((prev) => {
-      const next: Record<string, RowDraft> = { ...prev };
-      for (const bJob of publishedJobs) {
-        const saved = savedByJobKey.get(bJob.key);
+      const next: Record<string, RowConfigDraft> = { ...prev };
+      for (const bJob of openJobs) {
+        const key = bJob.boss_job_key || bJob.key;
+        const backendCfg =
+          configByJobKey.get(key) ??
+          configByJobKey.get(`title:${bJob.title}`);
+        const savedMapping =
+          titleCounts.get(bJob.title) === 1
+            ? savedMappingByTitle.get(bJob.title) ??
+              (bJob.title_aliases ?? [])
+                .map((alias) => savedMappingByTitle.get(alias))
+                .find(Boolean)
+            : undefined;
         const existing = next[bJob.key];
 
-        if (saved) {
-          if (!existing || (!existing.saving && existing.jobId !== saved.job_id)) {
+        if (backendCfg) {
+          const resolvedJobId = backendCfg.cloud_job_id ?? backendCfg.job_id ?? null;
+          const resolvedCompId =
+            backendCfg.company_id ?? findCompanyIdForJob(companies, resolvedJobId);
+          if (!existing) {
             next[bJob.key] = {
-              companyId: saved.company_id,
-              jobId: saved.job_id,
-              replyEnabled: saved.reply_enabled !== false,
-              saving: false,
-              justSavedLabel: existing?.justSavedLabel ?? null,
+              companyId: resolvedCompId,
+              jobId: resolvedJobId,
+              autoReply: Boolean(backendCfg.auto_reply ?? backendCfg.reply_enabled),
+              autoGreet: Boolean(backendCfg.auto_greet),
+              greetTarget: clampGreetTarget(backendCfg.greet_target ?? 0),
+              greetCompleted: Math.max(0, backendCfg.greet_completed ?? 0),
               error: null,
               suggested: false,
+              dirty: false,
+            };
+          } else if (!existing.dirty || isHostingRunning) {
+            // Keep remaining greetTarget and completed count synced with backend live deduction
+            next[bJob.key] = {
+              ...existing,
+              companyId: existing.dirty ? existing.companyId : (resolvedCompId ?? existing.companyId),
+              jobId: existing.dirty ? existing.jobId : (resolvedJobId ?? existing.jobId),
+              autoReply: existing.dirty ? existing.autoReply : Boolean(backendCfg.auto_reply ?? backendCfg.reply_enabled),
+              autoGreet: existing.dirty ? existing.autoGreet : Boolean(backendCfg.auto_greet),
+              greetTarget: clampGreetTarget(backendCfg.greet_target ?? existing.greetTarget),
+              greetCompleted: Math.max(0, backendCfg.greet_completed ?? existing.greetCompleted),
             };
           }
+        } else if (savedMapping && !existing) {
+          next[bJob.key] = {
+            companyId: savedMapping.companyId || findCompanyIdForJob(companies, savedMapping.jobId),
+            jobId: savedMapping.jobId,
+            autoReply: savedMapping.replyEnabled,
+            autoGreet: false,
+            greetTarget: 0,
+            greetCompleted: 0,
+            error: null,
+            suggested: false,
+            dirty: false,
+          };
         } else if (!existing) {
           const suggestion = findBestSuggestion(bJob, companies);
           next[bJob.key] = {
             companyId: suggestion?.companyId ?? null,
             jobId: suggestion?.jobId ?? null,
-            replyEnabled: true,
-            saving: false,
-            justSavedLabel: null,
+            autoReply: false,
+            autoGreet: false,
+            greetTarget: 0,
+            greetCompleted: 0,
             error: null,
             suggested: suggestion !== null,
+            dirty: false,
           };
         }
       }
       return next;
     });
-  }, [publishedJobs, savedByJobKey, companies]);
+  }, [openJobs, configByJobKey, savedMappingByTitle, titleCounts, companies, isHostingRunning]);
 
-  const applyLiveMapping = async (
-    bJob: BossPublishedJob,
-    companyId: number,
-    jobId: number,
-    replyEnabled: boolean,
-  ) => {
-    if (titleCounts.get(bJob.title) !== 1) return;
-    const comp = companies.find((c) => c.company_id === companyId);
-    const job = comp?.jobs.find((j) => j.job_id === jobId);
-    if (!comp || !job) return;
-
-    setDrafts((prev) => ({
-      ...prev,
-      [bJob.key]: {
-        companyId,
-        jobId,
-        replyEnabled,
-        saving: true,
-        justSavedLabel: null,
+  const updateDraft = (jobKey: string, updater: (cur: RowConfigDraft) => RowConfigDraft) => {
+    setDrafts((prev) => {
+      const cur: RowConfigDraft = prev[jobKey] ?? {
+        companyId: null,
+        jobId: null,
+        autoReply: false,
+        autoGreet: false,
+        greetTarget: 0,
+        greetCompleted: 0,
         error: null,
         suggested: false,
-      },
-    }));
-
-    try {
-      const accLabel = publishedJobsMeta?.account_label || '当前BOSS账号';
-      const mapping = await ipc.platformConfirmMapping({
-        boss_account_label: accLabel,
-        boss_published_title: savedByJobKey.get(bJob.key)?.boss_published_title ?? bJob.title,
-        company_id: comp.company_id,
-        job_id: job.job_id,
-        wordbook_id: job.wordbook?.id ?? null,
-        reply_enabled: replyEnabled,
-        boss_job_status: bJob.status_label || bJob.status,
-        boss_city: bJob.city || undefined,
-        boss_salary: bJob.salary || undefined,
-        viewed_me_count:
-          typeof bJob.viewed_me_count === 'number' ? bJob.viewed_me_count : undefined,
-        chatted_count:
-          typeof bJob.chatted_count === 'number' ? bJob.chatted_count : undefined,
-        interested_count:
-          typeof bJob.interested_count === 'number' ? bJob.interested_count : undefined,
-      });
-      onMappingConfirmed(mapping);
-      setDrafts((prev) => ({
+        dirty: false,
+      };
+      return {
         ...prev,
-        [bJob.key]: {
-          companyId: mapping.company_id,
-          jobId: mapping.job_id,
-          replyEnabled: mapping.reply_enabled,
-          saving: false,
-          justSavedLabel: mapping.hot_reloaded ? '已热切生效' : '已实时生效',
-          error: null,
-          suggested: false,
-        },
-      }));
-      onNotify(
-        mapping.hot_reloaded
-          ? `已实时热切映射与词库：${bJob.title} ⇄ ${comp.company_name} · ${job.title}`
-          : `映射已实时生效：${bJob.title} ⇄ ${comp.company_name} · ${job.title}`,
-        'info',
-      );
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setDrafts((prev) => ({
-        ...prev,
-        [bJob.key]: {
-          ...(prev[bJob.key] ?? {
-            companyId,
-            jobId,
-            replyEnabled,
-            suggested: false,
-          }),
-          saving: false,
-          justSavedLabel: null,
-          error: msg,
-        },
-      }));
-      onNotify(`映射实时保存失败：${msg}`, 'error');
-    }
+        [jobKey]: { ...updater(cur), dirty: true },
+      };
+    });
   };
 
   const handleCompanySelect = (bJob: BossPublishedJob, rawCompanyId: string) => {
     if (!rawCompanyId) {
-      setDrafts((prev) => ({
-        ...prev,
-        [bJob.key]: {
-          companyId: null,
-          jobId: null,
-          replyEnabled: prev[bJob.key]?.replyEnabled ?? true,
-          saving: false,
-          justSavedLabel: null,
-          error: null,
-          suggested: false,
-        },
+      updateDraft(bJob.key, (cur) => ({
+        ...cur,
+        companyId: null,
+        jobId: null,
+        error: null,
+        suggested: false,
       }));
       return;
     }
     const nextCompId = Number(rawCompanyId);
     const comp = companies.find((c) => c.company_id === nextCompId);
     const firstJob = comp?.jobs[0] ?? null;
-    const replyEnabled = drafts[bJob.key]?.replyEnabled ?? true;
-
-    if (firstJob && isPlatformOnline) {
-      void applyLiveMapping(bJob, nextCompId, firstJob.job_id, replyEnabled);
-    } else {
-      setDrafts((prev) => ({
-        ...prev,
-        [bJob.key]: {
-          companyId: nextCompId,
-          jobId: firstJob?.job_id ?? null,
-          replyEnabled,
-          saving: false,
-          justSavedLabel: null,
-          error: null,
-          suggested: false,
-        },
-      }));
-    }
+    updateDraft(bJob.key, (cur) => ({
+      ...cur,
+      companyId: nextCompId,
+      jobId: firstJob?.job_id ?? null,
+      error: null,
+      suggested: false,
+    }));
   };
 
   const handleJobSelect = (bJob: BossPublishedJob, rawJobId: string) => {
-    const current = drafts[bJob.key];
-    if (!rawJobId || !current?.companyId) return;
-    const nextJobId = Number(rawJobId);
-    const replyEnabled = current.replyEnabled;
-    if (isPlatformOnline) {
-      void applyLiveMapping(bJob, current.companyId, nextJobId, replyEnabled);
+    if (!rawJobId) {
+      updateDraft(bJob.key, (cur) => ({
+        ...cur,
+        jobId: null,
+        error: null,
+        suggested: false,
+      }));
+      return;
     }
+    const nextJobId = Number(rawJobId);
+    updateDraft(bJob.key, (cur) => ({
+      ...cur,
+      jobId: nextJobId,
+      error: null,
+      suggested: false,
+    }));
   };
 
-  const handleReplyToggle = (bJob: BossPublishedJob, checked: boolean) => {
-    const current = drafts[bJob.key];
-    setDrafts((prev) => ({
-      ...prev,
-      [bJob.key]: {
-        companyId: current?.companyId ?? null,
-        jobId: current?.jobId ?? null,
-        replyEnabled: checked,
-        saving: false,
-        justSavedLabel: null,
-        error: null,
-        suggested: current?.suggested ?? false,
-      },
+  const handleAutoReplyToggle = (bJob: BossPublishedJob, checked: boolean) => {
+    updateDraft(bJob.key, (cur) => ({
+      ...cur,
+      autoReply: checked,
+      error: null,
     }));
-    if (current?.companyId && current?.jobId && isPlatformOnline) {
-      void applyLiveMapping(bJob, current.companyId, current.jobId, checked);
+  };
+
+  const handleAutoGreetToggle = (bJob: BossPublishedJob, checked: boolean) => {
+    updateDraft(bJob.key, (cur) => ({
+      ...cur,
+      autoGreet: checked,
+      // When enabled, default to 0 if unset; keep existing valid value when re-enabling
+      greetTarget: checked ? clampGreetTarget(cur.greetTarget) : cur.greetTarget,
+      error: null,
+    }));
+  };
+
+  const handleGreetTargetInput = (bJob: BossPublishedJob, rawValue: string) => {
+    const trimmed = rawValue.trim();
+    const parsed = trimmed === '' ? 0 : Number(trimmed);
+    if (Number.isNaN(parsed)) return;
+    updateDraft(bJob.key, (cur) => ({
+      ...cur,
+      greetTarget: clampGreetTarget(parsed),
+      error: null,
+    }));
+  };
+
+  const handleGreetTargetStep = (bJob: BossPublishedJob, delta: number) => {
+    updateDraft(bJob.key, (cur) => ({
+      ...cur,
+      greetTarget: clampGreetTarget(cur.greetTarget + delta),
+      error: null,
+    }));
+  };
+
+  const buildPayloadItems = (): JobConfigItem[] => {
+    const accLabel = publishedJobsMeta?.account_label || '当前BOSS账号';
+    return openJobs.map((bJob) => {
+      const draft = drafts[bJob.key];
+      const comp = companies.find((c) => c.company_id === draft?.companyId);
+      const cloudJob = comp?.jobs.find((j) => j.job_id === draft?.jobId);
+      const autoGreet = Boolean(draft?.autoGreet);
+      const autoReply = Boolean(draft?.autoReply);
+      return {
+        boss_job_key: bJob.boss_job_key || bJob.key,
+        boss_job_id: bJob.boss_job_id ?? null,
+        boss_published_title: bJob.boss_published_title || bJob.title,
+        boss_account_label: accLabel,
+        boss_city: bJob.city || '',
+        boss_salary: bJob.salary || '',
+        boss_job_status: bJob.status_label || bJob.status || '开放中',
+        company_id: draft?.companyId ?? null,
+        cloud_job_id: draft?.jobId ?? null,
+        job_id: draft?.jobId ?? null,
+        cloud_job_name: cloudJob?.title || '',
+        job_title: cloudJob?.title || '',
+        wordbook_id: cloudJob?.wordbook?.id ?? null,
+        auto_reply: autoReply,
+        reply_enabled: autoReply,
+        auto_greet: autoGreet,
+        greet_target: autoGreet ? clampGreetTarget(draft?.greetTarget ?? 0) : 0,
+        greet_completed: draft?.greetCompleted ?? 0,
+      };
+    });
+  };
+
+  const handleStartClick = async () => {
+    const payload = buildPayloadItems();
+    const validation = validateJobConfigsBeforeStart(payload, ambiguousTitles);
+    if (!validation.ok) {
+      if (validation.invalidKeys.length > 0) {
+        setDrafts((prev) => {
+          const next = { ...prev };
+          for (const bJob of openJobs) {
+            const k = bJob.boss_job_key || bJob.key;
+            if (validation.invalidKeys.includes(k) && next[bJob.key]) {
+              next[bJob.key] = { ...next[bJob.key], error: validation.message };
+            }
+          }
+          return next;
+        });
+      }
+      onNotify(validation.message, 'warn');
+      return;
     }
+    const accLabel = publishedJobsMeta?.account_label || '当前BOSS账号';
+    await onStartHosting(payload, accLabel);
+    setDrafts((prev) => {
+      const next: Record<string, RowConfigDraft> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        next[k] = { ...v, dirty: false, error: null };
+      }
+      return next;
+    });
   };
 
   const handleFetchClick = async () => {
@@ -416,23 +553,44 @@ export function BossJobMappingPanel({
     return <></>;
   }
 
+  const configuredRows = openJobs.filter((j) => {
+    const d = drafts[j.key];
+    return d && d.jobId != null && (d.autoReply || (d.autoGreet && d.greetTarget > 0));
+  });
+  const totalGreetTarget = openJobs.reduce((sum, j) => {
+    const d = drafts[j.key];
+    return sum + (d?.autoGreet ? clampGreetTarget(d.greetTarget) : 0);
+  }, 0);
+  const autoGreetCount = openJobs.filter((j) => drafts[j.key]?.autoGreet && (drafts[j.key]?.greetTarget ?? 0) > 0).length;
+  const autoReplyCount = openJobs.filter((j) => drafts[j.key]?.autoReply).length;
+
+  const summaryText =
+    configuredRows.length > 0
+      ? `已配置 ${configuredRows.length} 岗`
+      : openJobs.length > 0
+        ? `${openJobs.length} 个在招岗`
+        : '待读取岗位';
+
   return (
-    <section className="card boss-mapping-card" aria-label="BOSS 已发布岗位实时云端映射库">
-      <div className="card-row">
-        <div className="cloud-selector__head">
-          <Briefcase size={13} className="text-brand" />
-          <span className="card-header-mini">BOSS 岗位 ⇄ 云端映射库</span>
-          {publishedJobs.length > 0 && (
-            <span className="count-pill">{publishedJobs.length}</span>
-          )}
-        </div>
+    <CollapsibleCard
+      title="岗位映射填写"
+      stepBadge="第二步"
+      icon={<Briefcase size={15} className="text-brand" />}
+      summary={summaryText}
+      summaryTone={configuredRows.length > 0 ? 'ok' : 'neutral'}
+      open={open}
+      onToggle={onToggleOpen}
+      className="boss-mapping-card"
+      ariaLabel="第二步：岗位映射填写"
+      testId="step2-job-mapping-card"
+      headerActions={
         <div className="btn-inline">
           <button
             type="button"
             className="btn btn-secondary btn-xs"
-            disabled={publishedJobsDisabled || busyTop !== null || performanceSyncing || publishedJobsLoading}
+            disabled={publishedJobsDisabled || busyTop !== null || publishedJobsLoading}
             onClick={() => void handleFetchClick()}
-            title="从当前已登录的 BOSS 账号拉取全部已发布岗位、实时指标与昨日业绩"
+            title="从当前已登录的 BOSS 账号重新拉取在招岗位"
           >
             <RefreshCw size={11} className={publishedJobsLoading ? 'spin' : ''} />
             拉取岗位
@@ -448,14 +606,14 @@ export function BossJobMappingPanel({
             云端库
           </button>
         </div>
-      </div>
-
+      }
+    >
       <div className="boss-mapping-sub">
         <Zap size={11} />
         <span>
           {isHostingRunning
-            ? '修改映射后自动热切换当前词库与 RAG 上下文，无需重启'
-            : '支持中文 / 拼音 / 首字母搜索，选中即实时同步云端并切换打招呼目标'}
+            ? '托管运行中：暂停后可调整各岗位映射或剩余招呼目标数量'
+            : '直接复用自检缓存的在招岗位；支持多岗独立勾选自动回复、自动招呼与目标数量'}
         </span>
       </div>
 
@@ -465,13 +623,13 @@ export function BossJobMappingPanel({
         onNotify={onNotify}
       />
 
-      {publishedJobs.length === 0 ? (
+      {openJobs.length === 0 ? (
         <div className="boss-mapping-empty">
           <div className="boss-mapping-empty__text" role="status">
             {publishedJobsLoading
               ? '正在读取 BOSS 岗位…'
               : publishedJobsMeta?.message ||
-                '请先通过「一键自检」或「拉取岗位」读取 BOSS 岗位，再确认云端映射以设置今日总目标。'}
+                '请先完成第一步「一键自检」（或点击「拉取岗位」）获取当前 BOSS 已上架在招岗位。'}
           </div>
           <div className="btn-inline">
             {(publishedJobsMeta?.action_hint === 'wake_boss' ||
@@ -499,292 +657,267 @@ export function BossJobMappingPanel({
           </div>
         </div>
       ) : (
-        <div className="boss-mapping-list">
-          {publishedJobs.map((bJob) => {
-            const ambiguous = titleCounts.get(bJob.title) !== 1;
-            const draft = ambiguous ? undefined : drafts[bJob.key];
-            const savedRecord = savedByJobKey.get(bJob.key);
-            const isCurrentTarget =
-              Boolean(savedRecord) &&
-              activeMapping?.boss_published_title === savedRecord?.boss_published_title &&
-              activeMapping?.job_id === (draft?.jobId ?? savedRecord?.job_id);
-            const isSynced =
-              Boolean(savedRecord) &&
-              draft?.jobId === savedRecord?.job_id &&
-              draft?.companyId === savedRecord?.company_id &&
-              !draft?.saving;
-            const jobOpts =
-              draft?.companyId != null
-                ? jobOptionsByCompany.get(draft.companyId) ?? []
-                : [];
-            const selectedCloudComp = companies.find(
-              (c) => c.company_id === draft?.companyId,
-            );
-            const selectedCloudJob = selectedCloudComp?.jobs.find(
-              (j) => j.job_id === draft?.jobId,
-            );
-            const subtitleParts = [bJob.company, bJob.city, bJob.salary].filter(Boolean);
-            const hasMetrics =
-              Boolean(bJob.metrics_available) ||
-              typeof bJob.viewed_me_count === 'number' ||
-              typeof bJob.chatted_count === 'number' ||
-              typeof bJob.interested_count === 'number';
-            const statusTone =
-              bJob.status === 'active'
-                ? 'active'
-                : bJob.status === 'pending'
-                  ? 'pending'
-                  : 'inactive';
+        <>
+          <div className="boss-mapping-list">
+            {openJobs.map((bJob, idx) => {
+              const ambiguous = titleCounts.get(bJob.title) !== 1;
+              const draft: RowConfigDraft = drafts[bJob.key] ?? {
+                companyId: null,
+                jobId: null,
+                autoReply: false,
+                autoGreet: false,
+                greetTarget: 0,
+                greetCompleted: 0,
+                error: null,
+                suggested: false,
+                dirty: false,
+              };
+              const jobOpts =
+                draft.companyId != null
+                  ? jobOptionsByCompany.get(draft.companyId) ?? []
+                  : [];
+              const selectedCloudComp = companies.find(
+                (c) => c.company_id === draft.companyId,
+              );
+              const selectedCloudJob = selectedCloudComp?.jobs.find(
+                (j) => j.job_id === draft.jobId,
+              );
+              const subtitleParts = [bJob.company, bJob.city, bJob.salary].filter(Boolean);
+              const hasMetrics =
+                Boolean(bJob.metrics_available) ||
+                typeof bJob.viewed_me_count === 'number' ||
+                typeof bJob.chatted_count === 'number' ||
+                typeof bJob.interested_count === 'number';
+              const statusTone =
+                bJob.status === 'active'
+                  ? 'active'
+                  : bJob.status === 'pending'
+                    ? 'pending'
+                    : 'inactive';
+              const isConfigured =
+                !ambiguous &&
+                draft.jobId != null &&
+                (draft.autoReply || (draft.autoGreet && draft.greetTarget > 0));
+              const targetInputId = `${idPrefix}-greet-target-${idx}`;
 
-            return (
-              <div
-                key={bJob.key}
-                className={`boss-map-row ${isCurrentTarget ? 'is-active-target' : ''}`}
-              >
-                <div className="boss-map-row__head">
-                  <div className="boss-map-row__title-wrap">
-                    <div className="boss-map-row__title-line">
-                      <span className="boss-map-row__title" title={bJob.title}>
-                        {bJob.title}
-                      </span>
-                      <span className={`boss-job-status-tag boss-job-status-tag--${statusTone}`}>
-                        {bJob.status_label || '开放中'}
-                      </span>
-                    </div>
-                    {subtitleParts.length > 0 && (
-                      <span className="boss-map-row__meta">{subtitleParts.join(' · ')}</span>
-                    )}
-                    {hasMetrics && (
-                      <div
-                        className="boss-map-row__metrics"
-                        aria-label={`看过我 ${bJob.viewed_me_count ?? 0}，沟通过 ${bJob.chatted_count ?? 0}，感兴趣 ${bJob.interested_count ?? 0}`}
-                      >
-                        <span>
-                          看过我 <strong>{bJob.viewed_me_count ?? 0}</strong>
+              return (
+                <div
+                  key={bJob.key}
+                  className={`boss-map-row ${isConfigured ? 'is-active-target' : ''}`}
+                >
+                  <div className="boss-map-row__head">
+                    <div className="boss-map-row__title-wrap">
+                      <div className="boss-map-row__title-line">
+                        <span className="boss-map-row__title" title={bJob.title}>
+                          {bJob.title}
                         </span>
-                        <span className="boss-map-row__metric-sep" aria-hidden="true">
-                          ·
-                        </span>
-                        <span>
-                          沟通过 <strong>{bJob.chatted_count ?? 0}</strong>
-                        </span>
-                        <span className="boss-map-row__metric-sep" aria-hidden="true">
-                          ·
-                        </span>
-                        <span>
-                          感兴趣 <strong>{bJob.interested_count ?? 0}</strong>
+                        <span className={`boss-job-status-tag boss-job-status-tag--${statusTone}`}>
+                          {bJob.status_label || '开放中'}
                         </span>
                       </div>
-                    )}
+                      {subtitleParts.length > 0 && (
+                        <span className="boss-map-row__meta">{subtitleParts.join(' · ')}</span>
+                      )}
+                      {hasMetrics && (
+                        <div
+                          className="boss-map-row__metrics"
+                          aria-label={`看过我 ${bJob.viewed_me_count ?? 0}，沟通过 ${bJob.chatted_count ?? 0}，感兴趣 ${bJob.interested_count ?? 0}`}
+                        >
+                          <span>
+                            看过我 <strong>{bJob.viewed_me_count ?? 0}</strong>
+                          </span>
+                          <span className="boss-map-row__metric-sep" aria-hidden="true">
+                            ·
+                          </span>
+                          <span>
+                            沟通过 <strong>{bJob.chatted_count ?? 0}</strong>
+                          </span>
+                          <span className="boss-map-row__metric-sep" aria-hidden="true">
+                            ·
+                          </span>
+                          <span>
+                            感兴趣 <strong>{bJob.interested_count ?? 0}</strong>
+                          </span>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="boss-map-row__status">
+                      {ambiguous ? (
+                        <span className="cloud-pill cloud-pill--warn">同名岗位需人工核对</span>
+                      ) : isConfigured ? (
+                        <span className="cloud-pill cloud-pill--ok">
+                          <CheckCircle2 size={10} />
+                          已启用
+                        </span>
+                      ) : draft.jobId != null && draft.suggested ? (
+                        <span className="cloud-pill cloud-pill--warn">
+                          <Sparkles size={10} />
+                          建议匹配
+                        </span>
+                      ) : draft.jobId != null ? (
+                        <span className="cloud-pill cloud-pill--brand">已绑定</span>
+                      ) : (
+                        <span className="cloud-pill cloud-pill--muted">未绑定</span>
+                      )}
+                    </div>
                   </div>
 
-                  <div className="boss-map-row__status">
-                    {ambiguous ? (
-                      <span className="cloud-pill cloud-pill--warn">同名岗位需人工核对</span>
-                    ) : draft?.saving ? (
-                      <span className="cloud-pill cloud-pill--brand">
-                        <Loader2 size={10} className="spin" />
-                        同步中
-                      </span>
-                    ) : isSynced ? (
-                      <span className="cloud-pill cloud-pill--ok">
-                        <CheckCircle2 size={10} />
-                        {draft?.justSavedLabel || '已同步'}
-                      </span>
-                    ) : draft?.suggested ? (
-                      <span className="cloud-pill cloud-pill--warn">
-                        <Sparkles size={10} />
-                        建议匹配
-                      </span>
-                    ) : (
-                      <span className="cloud-pill cloud-pill--muted">待映射</span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="boss-map-row__selectors">
-                  <div className="boss-map-row__field">
-                    <span className="boss-map-row__field-lbl">云端企业</span>
-                    <SearchableSelect
-                      compact
-                      clearable
-                      ariaLabel={`为 ${bJob.title} 选择云端企业`}
-                      value={draft?.companyId != null ? String(draft.companyId) : ''}
-                      options={companyOptions}
-                      placeholder="搜企业（支持首字母）"
-                      searchPlaceholder="输中文 / 拼音 / 首字母..."
-                      disabled={ambiguous || draft?.saving || companies.length === 0}
-                      onChange={(val) => handleCompanySelect(bJob, val)}
-                    />
-                  </div>
-                  <div className="boss-map-row__field">
-                    <span className="boss-map-row__field-lbl">云端岗位</span>
-                    <SearchableSelect
-                      compact
-                      ariaLabel={`为 ${bJob.title} 选择云端岗位`}
-                      value={draft?.jobId != null ? String(draft.jobId) : ''}
-                      options={jobOpts}
-                      placeholder={
-                        draft?.companyId == null ? '请先选企业' : '搜岗位（支持首字母）'
-                      }
-                      searchPlaceholder="输岗位名 / 首字母..."
-                      disabled={ambiguous || draft?.saving || draft?.companyId == null || jobOpts.length === 0}
-                      onChange={(val) => handleJobSelect(bJob, val)}
-                    />
-                  </div>
-                </div>
-
-                {savedRecord ? (
-                  <GreetingQuotaField
-                    key={JSON.stringify([platformStatus.base_url, platformStatus.user?.id, platformStatus.user?.username, savedRecord.job_id, savedRecord.boss_published_title])}
-                    jobId={`cloud:${savedRecord.job_id}`}
-                    jobTitle={savedRecord.boss_published_title}
-                    showReceipt={isCurrentTarget}
-                    onNotify={onNotify}
-                  />
-                ) : (
-                  <small role="status">
-                    {ambiguous
-                      ? '请先核对同名岗位，确认唯一映射后可设置今日总目标。'
-                      : draft?.saving
-                        ? '正在保存岗位映射，保存后可设置今日总目标。'
-                        : '请确认云端企业和岗位映射，再设置今日总目标。'}
-                  </small>
-                )}
-
-                <div className="boss-map-row__foot">
-                  <div className="boss-map-row__foot-left">
-                    <button
-                      type="button"
-                      className={`boss-target-radio ${isCurrentTarget ? 'is-selected' : ''}`}
-                      disabled={
-                        draft?.saving ||
-                        isCurrentTarget ||
-                        draft?.companyId == null ||
-                        draft?.jobId == null
-                      }
-                      title={
-                        isCurrentTarget
-                          ? '当前托管打招呼使用的目标岗位'
-                          : draft?.companyId != null && draft?.jobId != null
-                            ? '切换为当前打招呼目标岗位'
-                            : '请先选择云端企业与岗位'
-                      }
-                      onClick={() => {
-                        if (draft?.companyId && draft?.jobId) {
-                          void applyLiveMapping(
-                            bJob,
-                            draft.companyId,
-                            draft.jobId,
-                            draft.replyEnabled,
-                          );
+                  <div className="boss-map-row__selectors">
+                    <div className="boss-map-row__field">
+                      <span className="boss-map-row__field-lbl">云端企业</span>
+                      <SearchableSelect
+                        compact
+                        clearable
+                        ariaLabel={`为 ${bJob.title} 选择云端企业`}
+                        value={draft.companyId != null ? String(draft.companyId) : ''}
+                        options={companyOptions}
+                        placeholder="搜企业（支持首字母）"
+                        searchPlaceholder="输中文 / 拼音 / 首字母..."
+                        disabled={ambiguous || startingHosting || companies.length === 0}
+                        onChange={(val) => handleCompanySelect(bJob, val)}
+                      />
+                    </div>
+                    <div className="boss-map-row__field">
+                      <span className="boss-map-row__field-lbl">云端岗位</span>
+                      <SearchableSelect
+                        compact
+                        clearable
+                        ariaLabel={`为 ${bJob.title} 选择云端岗位`}
+                        value={draft.jobId != null ? String(draft.jobId) : ''}
+                        options={jobOpts}
+                        placeholder={
+                          draft.companyId == null ? '请先选企业' : '搜岗位（可清空解绑）'
                         }
-                      }}
-                    >
-                      {isCurrentTarget ? <Target size={11} /> : <Circle size={11} />}
-                      <span>{isCurrentTarget ? '当前打招呼目标' : '设为打招呼目标'}</span>
-                    </button>
+                        searchPlaceholder="输岗位名 / 首字母..."
+                        disabled={ambiguous || startingHosting || draft.companyId == null || jobOpts.length === 0}
+                        onChange={(val) => handleJobSelect(bJob, val)}
+                      />
+                    </div>
+                  </div>
 
-                    <label className="boss-map-row__reply-toggle">
+                  {/* Independent Auto-Reply + Auto-Greet + Greet Target Stepper */}
+                  <div className="job-hosting-controls">
+                    <label className="job-action-check">
                       <input
                         type="checkbox"
-                        checked={!ambiguous && (draft?.replyEnabled ?? true)}
-                        disabled={ambiguous || draft?.saving}
-                        onChange={(e) => handleReplyToggle(bJob, e.target.checked)}
+                        checked={!ambiguous && draft.autoReply}
+                        disabled={ambiguous || startingHosting}
+                        onChange={(e) => handleAutoReplyToggle(bJob, e.target.checked)}
                       />
                       <span>自动回复</span>
                     </label>
+
+                    <div className="job-greet-group">
+                      <label className="job-action-check">
+                        <input
+                          type="checkbox"
+                          checked={!ambiguous && draft.autoGreet}
+                          disabled={ambiguous || startingHosting}
+                          onChange={(e) => handleAutoGreetToggle(bJob, e.target.checked)}
+                        />
+                        <span>自动招呼</span>
+                      </label>
+
+                      <div className={`greet-target-control ${!draft.autoGreet ? 'is-disabled' : ''}`}>
+                        <label className="greet-target-control__label" htmlFor={targetInputId}>
+                          招呼目标数量：
+                        </label>
+                        <div className="greet-stepper">
+                          <FocusSafeInput
+                            id={targetInputId}
+                            type="number"
+                            inputMode="numeric"
+                            min={0}
+                            max={500}
+                            step={1}
+                            className="greet-stepper__input"
+                            aria-label={`${bJob.title} 招呼目标数量`}
+                            disabled={ambiguous || !draft.autoGreet || startingHosting}
+                            value={String(draft.greetTarget)}
+                            onChange={(e) => handleGreetTargetInput(bJob, e.target.value)}
+                          />
+                          <div className="greet-stepper__btns">
+                            <button
+                              type="button"
+                              className="greet-stepper__btn"
+                              aria-label={`增加 ${bJob.title} 招呼目标数量`}
+                              title="增加 1"
+                              disabled={ambiguous || !draft.autoGreet || startingHosting || draft.greetTarget >= 500}
+                              onClick={() => handleGreetTargetStep(bJob, 1)}
+                            >
+                              ▲
+                            </button>
+                            <button
+                              type="button"
+                              className="greet-stepper__btn"
+                              aria-label={`减少 ${bJob.title} 招呼目标数量`}
+                              title="减少 1"
+                              disabled={ambiguous || !draft.autoGreet || startingHosting || draft.greetTarget <= 0}
+                              onClick={() => handleGreetTargetStep(bJob, -1)}
+                            >
+                              ▼
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
                   </div>
 
-                  <div className="boss-map-row__foot-right">
-                    {selectedCloudJob && (
-                      <span
-                        className={`mini-meta-tag ${
-                          selectedCloudJob.rag_sync.rag_ready ? 'is-ok' : 'is-muted'
-                        }`}
-                      >
-                        <BookOpen size={10} />
-                        {mappingWordbookLabel(selectedCloudJob.wordbook)}
-                        {selectedCloudJob.rag_sync.rag_ready ? ' · RAG 就绪' : ''}
-                      </span>
-                    )}
+                  {(selectedCloudJob || draft.greetCompleted > 0) && (
+                    <div className="boss-map-row__foot">
+                      <div className="boss-map-row__foot-left">
+                        {draft.greetCompleted > 0 && (
+                          <span className="mini-meta-tag is-ok">
+                            今日已招呼 {draft.greetCompleted} 人
+                          </span>
+                        )}
+                      </div>
+                      <div className="boss-map-row__foot-right">
+                        {selectedCloudJob && (
+                          <span
+                            className={`mini-meta-tag ${
+                              selectedCloudJob.rag_sync.rag_ready ? 'is-ok' : 'is-muted'
+                            }`}
+                          >
+                            <BookOpen size={10} />
+                            {mappingWordbookLabel(selectedCloudJob.wordbook)}
+                            {selectedCloudJob.rag_sync.rag_ready ? ' · RAG 就绪' : ''}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  )}
 
-                    {draft?.suggested && draft.companyId && draft.jobId && (
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-xs"
-                        disabled={draft.saving}
-                        onClick={() =>
-                          void applyLiveMapping(
-                            bJob,
-                            draft.companyId!,
-                            draft.jobId!,
-                            draft.replyEnabled,
-                          )
-                        }
-                      >
-                        采纳并生效
-                      </button>
-                    )}
-                  </div>
+                  {draft.error && (
+                    <div className="boss-map-row__error" role="alert">
+                      <AlertCircle size={11} />
+                      <span>{draft.error}</span>
+                    </div>
+                  )}
                 </div>
+              );
+            })}
+          </div>
 
-                {draft?.error && (
-                  <div className="boss-map-row__error" role="alert">
-                    <AlertCircle size={11} />
-                    <span>{draft.error}</span>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
+          <div className="step2-start-footer">
+            <div className="step2-start-summary" role="status">
+              自动招呼 <strong>{autoGreetCount}</strong> 岗（共 <strong>{totalGreetTarget}</strong> 人）
+              {' · '}
+              自动回复 <strong>{autoReplyCount}</strong> 岗
+            </div>
+            <button
+              type="button"
+              className="btn btn-primary full-width step2-start-btn"
+              disabled={startingHosting || isHostingRunning || openJobs.length === 0}
+              onClick={() => void handleStartClick()}
+            >
+              <Play size={14} />
+              {startingHosting ? '正在保存配置并启动托管...' : '开始托管'}
+            </button>
+          </div>
+        </>
       )}
-
-      {/* Minimalist 1-Line Yesterday Performance Sync Strip */}
-      <div
-        className={`perf-sync-bar ${performanceSync?.synced || performanceSync?.uploaded ? 'is-synced' : ''}`}
-        role="status"
-        aria-live="polite"
-      >
-        <div
-          className="perf-sync-bar__info"
-          title={
-            performanceSync?.all_jobs_metrics
-              ? `我看过 ${performanceSync.all_jobs_metrics.viewed_by_me ?? '未采集'} · 看过我 ${performanceSync.all_jobs_metrics.viewed_me ?? '未采集'} · 我打招呼 ${performanceSync.all_jobs_metrics.greeted_by_me ?? '未采集'} · 牛人新招呼 ${performanceSync.all_jobs_metrics.candidate_new_greetings ?? '未采集'} · 我沟通 ${performanceSync.all_jobs_metrics.chatted_by_me ?? '未采集'} · 收获简历 ${performanceSync.all_jobs_metrics.resumes_received ?? '未采集'} · 交换电话微信 ${performanceSync.all_jobs_metrics.exchanged_contact ?? '未采集'} · 接受面试 ${performanceSync.all_jobs_metrics.interview_accepted ?? '未采集'}`
-              : '采集 BOSS「数据」页昨日全部 8 项业绩并上报云端 SQL'
-          }
-        >
-          {performanceSyncing ? (
-            <Loader2 size={12} className="spin text-brand" />
-          ) : performanceSync?.synced || performanceSync?.uploaded ? (
-            <CheckCircle2 size={12} className="text-ok" />
-          ) : performanceSync ? (
-            <Clock size={12} className="text-muted" />
-          ) : (
-            <BarChart3 size={12} className="text-muted" />
-          )}
-          <span className="perf-sync-bar__text">
-            {performanceSyncing
-              ? '正在采集昨日业绩数据...'
-              : performanceSync?.synced || performanceSync?.uploaded
-                ? `昨日业绩(${performanceSync.stat_date})已同步`
-                : performanceSync?.stat_date
-                  ? performanceSync.message || `昨日业绩(${performanceSync.stat_date})待同步`
-                  : '昨日业绩待同步'}
-          </span>
-        </div>
-        <button
-          type="button"
-          className="btn btn-secondary btn-xs perf-sync-bar__btn"
-          disabled={performanceSyncing || busyTop !== null}
-          onClick={() => void onSyncPerformance(true)}
-          title="重新采集 BOSS 数据页前一天（回查昨日）全部个人业绩并同步云端"
-        >
-          <RefreshCw size={10} className={performanceSyncing ? 'spin' : ''} />
-          重采昨日业绩
-        </button>
-      </div>
-    </section>
+    </CollapsibleCard>
   );
 }

@@ -14,7 +14,6 @@ import {
   UserCheck,
   AlertTriangle,
   SkipForward,
-  ChevronDown,
 } from 'lucide-react';
 import type {
   DailyMappingResult,
@@ -28,6 +27,7 @@ import { ipc } from '../lib/ipc';
 import { copyTextToClipboard, formatGreetingRecordsSummary } from '../lib/logTools';
 import { formatRecordReason } from '../lib/recordReasons';
 import { greetingRecordView } from '../lib/recordMeta';
+import { CollapsibleCard } from './CollapsibleCard';
 import { JobsTab } from './JobsTab';
 import { WordbookVersionNotice } from './WordbookVersionNotice';
 
@@ -211,24 +211,24 @@ export function GreetingTab({
       {subTab === 'settings' ? (
         <>
           {/* Cloud Wordbook & Effective Rules Summary */}
-          <section className="card">
-            <div className="card-row">
-              <div className="card-header-mini">云端岗位与实时词库</div>
-              <div className="btn-inline">
-                {onRefreshEffectiveWordbook && activeMapping && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-xs"
-                    disabled={refreshingWb}
-                    onClick={() => void handleRefreshWordbook()}
-                  >
-                    <RefreshCw size={11} className={refreshingWb ? 'spin' : ''} />
-                    刷新词库
-                  </button>
-                )}
-              </div>
-            </div>
-
+          <CollapsibleCard
+            title="云端岗位与实时词库"
+            icon={<BookOpen size={15} className="text-brand" />}
+            summary={activeWordbook ? `v${activeWordbook.published_version}` : '待同步'}
+            headerActions={
+              onRefreshEffectiveWordbook && activeMapping ? (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  disabled={refreshingWb}
+                  onClick={() => void handleRefreshWordbook()}
+                >
+                  <RefreshCw size={11} className={refreshingWb ? 'spin' : ''} />
+                  刷新词库
+                </button>
+              ) : undefined
+            }
+          >
             {activeWordbook && (
               <WordbookVersionNotice
                 platformBaseUrl={platformStatus.base_url}
@@ -264,75 +264,60 @@ export function GreetingTab({
               </div>
               <div className="kv-row">
                 <span className="kv-label">托管节奏与避重</span>
-                <span className="kv-val">单简历 ≥8s · 连打 5 次休 35s · 同事沟通避重</span>
+                <span className="kv-val">拟人阅读节拍 · 同事沟通避重</span>
               </div>
             </div>
-          </section>
+          </CollapsibleCard>
 
           {/* Local Offline Mode & Full Job Wordbook Manager */}
-          <section className="card advanced-card">
-            <button
-              type="button"
-              className="advanced-toggle"
-              aria-expanded={offlineSectionOpen}
-              onClick={() => setOfflineSectionOpen((prev) => !prev)}
-            >
-              <div className="advanced-toggle__left">
-                <FolderOpen size={14} className="advanced-toggle__icon" />
-                <div className="advanced-toggle__text">
-                  <span className="advanced-toggle__title">词库同步与本机离线模式</span>
-                  <span className="advanced-toggle__sub">
-                    查看云端词库列表、切换离线模式或微调本地 Markdown 规则开关
-                  </span>
-                </div>
-              </div>
-              <ChevronDown
-                size={14}
-                className={`advanced-toggle__chevron ${offlineSectionOpen ? 'is-open' : ''}`}
-              />
-            </button>
-
-            {offlineSectionOpen && (
-              <div className="advanced-body">
-                <div className="card-row">
-                  <span className="field-label">
-                    当前模式：{platformStatus.offline_mode ? '本机离线模式' : '云端实时同步'}
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-xs"
-                    onClick={() => void handleSwitchOfflineMode(!platformStatus.offline_mode)}
-                  >
-                    {platformStatus.offline_mode ? '切回云端模式' : '切换离线模式'}
-                  </button>
-                </div>
-                <JobsTab
-                  jobs={jobs}
-                  selectedJobId={selectedJobId}
-                  platformStatus={platformStatus}
-                  selectorCatalog={selectorCatalog}
-                  onSelectJobId={onSelectJobId}
-                  onJobUpdated={onJobUpdated}
-                  onRefreshSelectorCatalog={onRefreshSelectorCatalog}
-                  onMappingConfirmed={onMappingConfirmed}
-                  onOpenAuthGate={onOpenAuthGate}
-                  onNotify={onNotify}
-                />
-              </div>
-            )}
-          </section>
+          <CollapsibleCard
+            title="词库同步与本机离线模式"
+            icon={<FolderOpen size={15} className="text-brand" />}
+            summary={platformStatus.offline_mode ? '离线模式' : '云端同步'}
+            open={offlineSectionOpen}
+            onToggle={setOfflineSectionOpen}
+            className="advanced-card"
+          >
+            <div className="card-row">
+              <span className="field-label">
+                当前模式：{platformStatus.offline_mode ? '本机离线模式' : '云端实时同步'}
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                onClick={() => void handleSwitchOfflineMode(!platformStatus.offline_mode)}
+              >
+                {platformStatus.offline_mode ? '切回云端模式' : '切换离线模式'}
+              </button>
+            </div>
+            <JobsTab
+              jobs={jobs}
+              selectedJobId={selectedJobId}
+              platformStatus={platformStatus}
+              selectorCatalog={selectorCatalog}
+              onSelectJobId={onSelectJobId}
+              onJobUpdated={onJobUpdated}
+              onRefreshSelectorCatalog={onRefreshSelectorCatalog}
+              onMappingConfirmed={onMappingConfirmed}
+              onOpenAuthGate={onOpenAuthGate}
+              onNotify={onNotify}
+            />
+          </CollapsibleCard>
         </>
       ) : (
         /* 招呼记录 detailed ledger table */
-        <section className="card card-grow">
-          <div className="card-row log-panel-header">
-            <div className="card-header-mini">自动招呼决策明细</div>
+        <CollapsibleCard
+          title="自动招呼决策明细"
+          icon={<BookOpen size={15} className="text-brand" />}
+          summary={recordsData ? `${counts[filter]} 条` : undefined}
+          className="card-grow"
+          headerActions={
             <div className="log-actions">
               <button
                 type="button"
                 className={`btn btn-secondary btn-xs ${summaryCopied ? 'btn-copied' : ''}`}
                 disabled={items.length === 0 && !summaryCopied}
-                title="复制当前展示的脱敏决策明细摘要"
+                title="复制当前展示的招呼决策明细摘要"
                 onClick={() => void handleCopySummary()}
               >
                 {summaryCopied ? <Check size={11} /> : <Copy size={11} />}
@@ -348,7 +333,8 @@ export function GreetingTab({
                 刷新
               </button>
             </div>
-          </div>
+          }
+        >
 
           <RecordScopeTabs value={scope} onChange={(next) => {
             if (next === scope) return;
@@ -409,12 +395,6 @@ export function GreetingTab({
                           {badge.label}
                         </span>
                         <span className="record-card__alias">{view.displayName}</span>
-                        {view.maskedSource && (
-                          <span className="badge badge--neutral">来源已脱敏</span>
-                        )}
-                        {view.missingNameHint && (
-                          <span className="badge badge--neutral">姓名未获取</span>
-                        )}
                         {item.score !== null && (
                           <span className="record-card__score">{item.score}分</span>
                         )}
@@ -462,10 +442,10 @@ export function GreetingTab({
           {items.length > 0 && (
             <div className="record-footer-hint">
               <UserCheck size={11} />
-              <span>已自动脱敏候选人隐私，仅保留判定摘要与原因便于复盘调优。</span>
+              <span>已保留 BOSS 候选人原名与判定原因便于复盘调优（凭据与联系方式自动过滤）。</span>
             </div>
           )}
-        </section>
+        </CollapsibleCard>
       )}
     </div>
   );

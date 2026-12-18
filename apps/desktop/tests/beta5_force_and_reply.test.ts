@@ -48,8 +48,8 @@ describe('0.0.1-beta.5 dual force-start controls, auto-reply closed loop & timeo
       'HostingTab must expose exact button label "强制从当前开始打招呼"',
     );
     assert.ok(
-      hostingSrc.includes('同步启用自动回复'),
-      'HostingTab must expose combined auto-reply toggle "同步启用自动回复"',
+      hostingSrc.includes('BossJobMappingPanel'),
+      'HostingTab must mount Step 2 BossJobMappingPanel with independent auto-reply/auto-greet checkboxes',
     );
 
     const replySrc = readFileSync(resolve(process.cwd(), 'src/components/ReplyTab.tsx'), 'utf-8');
