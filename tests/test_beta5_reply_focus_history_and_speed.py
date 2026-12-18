@@ -172,6 +172,42 @@ class Beta5FocusGuardAndEditorTests(unittest.TestCase):
             now_tick[0] = 21200
             self.assertFalse(focus_guard.foreground_input_ready(200, api))
 
+    def test_restore_foreground_attaches_to_current_foreground_thread(self):
+        fg = [300]
+        attached_pairs = []
+
+        def get_wtpid(hwnd, _pid_ptr):
+            return 3001 if hwnd == 300 else (2001 if hwnd == 200 else 0)
+
+        def attach(t1, t2, flag):
+            attached_pairs.append((t1, t2, bool(flag)))
+            return True
+
+        def set_fg(hwnd):
+            fg[0] = hwnd
+            return True
+
+        fake_user32 = SimpleNamespace(
+            IsWindow=lambda _h: True,
+            GetForegroundWindow=lambda: fg[0],
+            GetWindowThreadProcessId=get_wtpid,
+            AllowSetForegroundWindow=lambda _p: True,
+            AttachThreadInput=attach,
+            BringWindowToTop=lambda _h: True,
+            SetForegroundWindow=set_fg,
+            SwitchToThisWindow=lambda _h, _f: None,
+        )
+        fake_kernel32 = SimpleNamespace(GetCurrentThreadId=lambda: 9001)
+        with (
+            patch.object(focus_guard, "_user32", fake_user32),
+            patch.object(focus_guard, "_kernel32", fake_kernel32),
+        ):
+            self.assertTrue(focus_guard.restore_foreground(200, timeout_seconds=0.3))
+        self.assertIn((9001, 3001, True), attached_pairs)
+        self.assertIn((9001, 3001, False), attached_pairs)
+        self.assertIn((9001, 2001, True), attached_pairs)
+        self.assertIn((9001, 2001, False), attached_pairs)
+
     def test_navigation_click_allows_idle_document_focus_and_editor_focuses_on_prepare(self):
         backend = be.Win32BossBackend()
         doc = SimpleNamespace(CurrentControlType=be.CT_DOCUMENT, CurrentHasKeyboardFocus=True)

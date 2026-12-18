@@ -17,7 +17,7 @@ DEFAULT_TIMEOUT_SECONDS = 20.0
 ENABLED = True
 RESUME_IME_WAIT = "resume_scroll_ime_wait"
 RESUME_IME_QUIET_SECONDS = 0.45
-SELF_INPUT_GRACE_MS = 450
+SELF_INPUT_GRACE_MS = 600
 COMPANION_PROCESS_NAMES = frozenset({"boss-hosting-desktop.exe"})
 SHELL_FOREGROUND_CLASSES = frozenset({
     "progman",
@@ -61,6 +61,8 @@ if os.name == "nt":
     _user32.GetWindowTextW.restype = ctypes.c_int
     _user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     _user32.SetForegroundWindow.restype = wintypes.BOOL
+    _user32.BringWindowToTop.argtypes = [wintypes.HWND]
+    _user32.BringWindowToTop.restype = wintypes.BOOL
     _user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
     _user32.AllowSetForegroundWindow.restype = wintypes.BOOL
     _user32.SwitchToThisWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
@@ -290,10 +292,20 @@ def ensure_foreground_for_input(hwnd: int, user32=None) -> bool:
             observed_tick = int(li.tick) & 0xFFFFFFFF
     with self_input_scope():
         restored = restore_foreground(target, timeout_seconds=0.35)
-    if restored and observed_tick is not None:
-        # Clicking a button on our own companion sidebar should not make the
-        # immediately handed-off BOSS action wait 3 seconds as "human typing".
-        record_self_input(observed_input_tick=observed_tick)
+    if restored:
+        if observed_tick is not None:
+            # Clicking a button on our own companion sidebar should not make the
+            # immediately handed-off BOSS action wait 3 seconds as "human typing".
+            record_self_input(observed_input_tick=observed_tick)
+        if api is not None and hasattr(api, "GetLastInputInfo"):
+            class _PostLastInputInfo(ctypes.Structure):
+                _fields_ = [("size", wintypes.UINT), ("tick", wintypes.DWORD)]
+
+            post_li = _PostLastInputInfo(ctypes.sizeof(_PostLastInputInfo))
+            if api.GetLastInputInfo(ctypes.byref(post_li)):
+                post_tick = int(post_li.tick) & 0xFFFFFFFF
+                if is_self_input_tick(post_tick):
+                    record_self_input(observed_input_tick=post_tick)
     return bool(restored and foreground_window() == target)
 
 
@@ -334,17 +346,33 @@ def restore_foreground(hwnd, timeout_seconds=0.5) -> bool:
     current_thread = _kernel32.GetCurrentThreadId()
     deadline = time.monotonic() + max(0.0, float(timeout_seconds))
     while time.monotonic() < deadline:
-        if _foreground_window() == previous:
+        fg = _foreground_window()
+        if fg == previous:
             return True
-        attached = False
+        fg_pid = wintypes.DWORD()
+        fg_thread = (
+            _user32.GetWindowThreadProcessId(fg, ctypes.byref(fg_pid))
+            if fg
+            else 0
+        )
+        attached_fg = False
+        attached_target = False
         _user32.AllowSetForegroundWindow(0xFFFFFFFF)
-        if target_thread and target_thread != current_thread:
-            attached = _user32.AttachThreadInput(current_thread, target_thread, True)
+        if fg_thread and fg_thread != current_thread:
+            attached_fg = bool(_user32.AttachThreadInput(current_thread, fg_thread, True))
+        if target_thread and target_thread != current_thread and target_thread != fg_thread:
+            attached_target = bool(_user32.AttachThreadInput(current_thread, target_thread, True))
         try:
+            if hasattr(_user32, "BringWindowToTop"):
+                _user32.BringWindowToTop(previous)
             _user32.SetForegroundWindow(previous)
         finally:
-            if attached:
+            if attached_target:
                 _user32.AttachThreadInput(current_thread, target_thread, False)
+            if attached_fg:
+                _user32.AttachThreadInput(current_thread, fg_thread, False)
+        if _foreground_window() == previous:
+            return True
         time.sleep(0.08)
     _user32.SwitchToThisWindow(previous, True)
     time.sleep(0.1)

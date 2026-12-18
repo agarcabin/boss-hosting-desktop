@@ -6503,10 +6503,16 @@ class BossElectronAdapter:
 
     def dispatch_action(self, element: Any) -> dict[str, Any]:
         """Dispatch UIA3 action via LegacyIAccessiblePattern (10018) first -> InvokePattern (10000)."""
-        return dispatch_uia3_action(element, walker=self._resolve_walker(None))
+        import focus_guard
+
+        with focus_guard.self_input_scope():
+            return dispatch_uia3_action(element, walker=self._resolve_walker(None))
 
     def dispatch_action_once(self, element: Any) -> dict[str, Any]:
-        return dispatch_uia3_action(element, retry_after_dispatch=False, walker=self._resolve_walker(None))
+        import focus_guard
+
+        with focus_guard.self_input_scope():
+            return dispatch_uia3_action(element, retry_after_dispatch=False, walker=self._resolve_walker(None))
 
     def resolve_card_open_target(
         self,
@@ -9040,11 +9046,14 @@ class BossElectronAdapter:
             if before_action is not None and not before_action():
                 return False, None
             if name_invoke is not None:
-                try:
-                    name_invoke()
-                except Exception:
-                    # The provider may deliver the action before reporting an error.
-                    pass
+                import focus_guard
+
+                with focus_guard.self_input_scope():
+                    try:
+                        name_invoke()
+                    except Exception:
+                        # The provider may deliver the action before reporting an error.
+                        pass
                 return True, None
             try:
                 self.dispatch_action_once(row)
