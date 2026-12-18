@@ -2,6 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
+- **本机快测版**：`v0.3.1-beta.1`（`beta`，纪元 2）。
 - **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
@@ -21,7 +22,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（stable: v0.3.0）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.1）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -68,9 +69,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（stable: v0.3.0）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（stable: v0.3.0）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（stable: 0.3.0.0）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.1）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.1）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.1）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -81,7 +82,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.0、通道 stable、纪元 epoch=2
+│   ├── version.json                    # 版本 0.3.1-beta.1、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -124,7 +125,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本地正式候选的应用与内核统一为 `0.3.0 stable`，Windows 清单为 `0.3.0.0`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.1`，Windows 清单为 `0.3.1.1`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -137,7 +138,7 @@ boss-hosting-desktop/
 
 - 已发布 beta.22 的内置升级入口遇到引擎锁可能拆散旧目录。固定路径安装使用独立恢复工具和官方发行包。恢复工具使用 Windows 扩展路径读取旧包、保存快照并原子归档事务，支持含中文和空格的深目录。修复版脚本使用同卷原子重命名和旧组件摘要清单，成功后保留完整旧配对备份。操作说明见[便携版升级与恢复](BETA22-PORTABLE-RECOVERY.md)。
 - **Beta 更新开关**：设置页新增「检测 Beta 版本更新」（`check_beta_updates`），默认不勾选（`false`），持久化保存在 `settings.json`。
-- **一键自检自动检查与准备**：每次 `system.self_check` 自动调用云端 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.0`（云端不可达时自动兜底查询 GitHub Releases API）。
+- **一键自检自动检查与准备**：每次 `system.self_check` 自动调用云端 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.1`（云端不可达时自动兜底查询 GitHub Releases API）。
 - **关键防回退保护**：明确拦截历史预重置归档 `v0.1.0`（结合已知旧包 SHA-256、纪元截止时间 `2026-12-11T04:00:00Z` 与 `epoch >= 2` 校验），确保 `v0.0.1+` 绝不会误判旧 `v0.1.0` 为新版触发回退。
 - **安全下载与热更新**。便携 Beta.21 及后续版本从官方发布校验文件取得 ZIP 的 SHA-256。脚本在隔离暂存目录检查文件清单和摘要，再运行暂存宿主的只读配对预检。预检通过后才获取安装锁并成对替换宿主与引擎，保留 `runtime/` 和引擎目录外的配置。替换或启动调用失败时恢复上一对文件。恢复受阻时保留备份及恢复说明，释放锁后可用同一脚本重试。安装版启动已校验的 NSIS 升级包。
 - **Windows PowerShell 摘要兼容性**。应用脚本使用 .NET 流式计算 SHA-256，避免 Windows PowerShell 5.1 从 `pwsh` 继承模块路径时无法解析 `Get-FileHash`。暂存全量文件和安装卷上的宿主及引擎副本均须通过原有摘要比对。
@@ -201,7 +202,7 @@ boss-hosting-desktop/
 
 ## 三、当前待办与端云联调注意事项
 
-**0.3.0 P0/P1 集成待验**。在独立集成提交上验证 Windows 产物。使用隔离测试环境核对迟到简历浮层、回复穿插与切聊识别，以及托管运行期间自检和拉岗的暂停提示。后续合入 `beta` 前核对独立登录窗与招呼收尾补丁的重叠，复验组合行为，并按发布流程递增 Beta 版本号。
+**0.3.1-beta.1 本机快测**。使用隔离状态验证登录、招呼续跑、侧车健康和组件配对。完整 Windows 制品仍走双分支打包流程。
 
 **Beta.23 本地集成待验**。新合并提交的 Windows CI 打包、NSIS 和正式便携发布链，以及实际 BOSS 工作台与生产端云仍待验证。现有 CI 便携包可作为隔离的升级恢复夹具。
 
@@ -278,6 +279,14 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.3.1-beta.1` — `2026-12-18`（本机快测）
+
+- 临时修改账号或密码后改回时，仍可在原账号、原服务地址和记住密码已勾选的条件下复用 DPAPI 凭据。
+- 招呼保留 12 秒简历打开等待、迟到浮层身份复核复用和不匹配清理。原浮层未关闭且身份、边界和账号未变化时允许一次受保护的关闭回退。仍卡住时暂停、归还本次查看计数，并提示返回推荐列表后继续。
+- 招呼联动只在有消息红点或显式强制扫描时进入回复，简历浮层打开时延后。保留旧的定时配置字段。
+- 本机快测用 `npm run build` 更新静态资源，再运行 `cargo build --release --locked --features tauri/custom-protocol --manifest-path apps/desktop/src-tauri/Cargo.toml --bin boss-hosting-desktop`。纯 Python 改动可复用前端产物和 Cargo 缓存，但宿主必须重编以更新嵌入的引擎 SHA-256。先暂存并成对预检 EXE、工具链要求的 WebView2 加载器与完整 `engine/`，再覆盖本机安装，保留 `runtime/`。使用 `--verify-installed-pair` 与 `scripts/test-bundled-sidecar.ps1` 验证。推送 `beta` 会触发完整 Windows 打包，GitHub Release 仍由版本标签触发。
+
 
 ### `v0.3.0` — `2026-12-18`（P0/P1 本地联合集成）
 

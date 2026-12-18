@@ -549,7 +549,61 @@ class TestBeta5SecondaryDisplayDpiAndAntiStuck(unittest.TestCase):
             joined_logs = "\n".join(str(e.get("message") or "") for e in logs)
             self.assertIn("[副屏]", joined_logs)
             self.assertIn("张**", joined_logs)
-            self.assertIn("李**", joined_logs)
+            self.assertNotIn("李**", joined_logs)
+            self.assertEqual(summary.viewed, 1)
+            self.assertEqual(summary.review, 1)
+
+    def test_close_acknowledgment_requires_observed_close_before_proceeding(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        adapter = _FakeSecondaryStuckBoss()
+        adapter.overlay_open = True
+        original = adapter.extract_resume_overlay()
+
+        for changes_candidate in (False, True):
+            with self.subTest(changes_candidate=changes_candidate):
+                adapter.overlay_open = True
+                current = original
+
+                def inspect():
+                    return current if adapter.overlay_open else None
+
+                def invoke(_button):
+                    nonlocal current
+                    if changes_candidate:
+                        current = replace(original, candidate_name="Fixture Next")
+                    return {"ok": True}
+
+                def dismiss(_overlay):
+                    adapter.overlay_open = False
+                    return True
+
+                tick = 0.0
+
+                def sleep(seconds):
+                    nonlocal tick
+                    tick += seconds
+
+                boss = SimpleNamespace(
+                    extract_resume_overlay=inspect,
+                    dispatch_action_once=Mock(side_effect=invoke),
+                    dismiss_resume_overlay_fallback=Mock(side_effect=dismiss),
+                )
+                loop = object.__new__(egl.ElectronGreetingLoop)
+                loop.boss = boss
+                loop.config = SimpleNamespace(close_overlay_timeout_s=0.1, poll_interval_s=0.05)
+                loop._pre_action_gate = lambda: None
+                loop._monotonic = lambda: tick
+                loop._sleep = sleep
+
+                self.assertEqual(loop._close_resume_overlay(original), not changes_candidate)
+                boss.dispatch_action_once.assert_called_once_with(original.close_button)
+                if changes_candidate:
+                    boss.dismiss_resume_overlay_fallback.assert_not_called()
+                else:
+                    boss.dismiss_resume_overlay_fallback.assert_called_once_with(original)
 
 
 # ==============================================================================

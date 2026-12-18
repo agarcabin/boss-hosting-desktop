@@ -985,6 +985,10 @@ export function HostingTab({
           <span className="badge badge--neutral">{autoReplyEnabled ? '联动开启' : '仅打招呼'}</span>
         </div>
 
+        {isPaused && runStatus.pause_reason === 'overlay_stuck_same_candidate' && (
+          <p role="status">上一张简历还未关闭。请返回 BOSS 推荐列表，再点「继续托管」。</p>
+        )}
+
         <div className="control-grid">
           {!isRunning && !isPaused ? (
             <button

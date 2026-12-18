@@ -262,7 +262,7 @@ class LoopConfig:
     on_candidate_display_name: Callable[[str, str, str, str], None] | None = None
     auto_reply_enabled: bool = False
     reply_check_every_n: int = 3
-    reply_backstop_seconds: float = 180.0
+    reply_backstop_seconds: float = 0.0  # Kept for compatibility with existing callers.
     operation_counts: OperationCounts | None = None
 
 
@@ -830,8 +830,6 @@ class ElectronGreetingLoop:
         self._last_processed_overlay_sig: str = ""
         self._last_processed_overlay: be.ResumeOverlay | None = None
         self._last_open_failure_reason: str = ""
-        self._last_reply_check_mono: float = 0.0
-        self._reply_needs_fresh_cards = False
 
         if anomaly_monitor is not None:
             self.anomaly_monitor = anomaly_monitor
@@ -1891,13 +1889,29 @@ class ElectronGreetingLoop:
             return True
 
         def same_dialog(expected: be.ResumeOverlay, current: be.ResumeOverlay) -> bool:
-            return bool(expected.dialog_automation_id
+            signature = expected.identity_signature()
+            return bool(signature and expected.dialog_bounds
+                        and not expected.native_identity_conflict and not current.native_identity_conflict
                         and expected.dialog_automation_id == current.dialog_automation_id
                         and expected.dialog_bounds == current.dialog_bounds
                         and expected.native_account_id == current.native_account_id
-                        and expected.identity_signature() == current.identity_signature())
+                        and signature == current.identity_signature())
 
-        if overlay is not None and not same_dialog(overlay, target_ov):
+        def wait_for_close() -> tuple[bool, be.ResumeOverlay | None]:
+            deadline = self._monotonic() + max(0.1, float(self.config.close_overlay_timeout_s))
+            while True:
+                self._pre_action_gate()
+                current = self.boss.extract_resume_overlay()
+                if current is None:
+                    return True, None
+                if not same_dialog(target_ov, current):
+                    return False, None
+                remaining = deadline - self._monotonic()
+                if remaining <= 0:
+                    return False, current
+                self._sleep(min(self.config.poll_interval_s, remaining))
+
+        if not same_dialog(overlay or target_ov, target_ov):
             return False
         dispatched = False
         dispatch_once = getattr(self.boss, "dispatch_action_once", None)
@@ -1906,25 +1920,23 @@ class ElectronGreetingLoop:
                 dispatched = bool((dispatch_once or self.boss.dispatch_action)(target_ov.close_button).get("ok"))
             except be.BossElectronError as exc:
                 dispatched = str(exc).startswith("uia3_action_dispatch_failed")
-        if not dispatched:
-            fb_fn = getattr(self.boss, "dismiss_resume_overlay_fallback", None)
-            if callable(fb_fn):
-                dispatched = bool(fb_fn(target_ov))
-            if not dispatched:
+        if dispatched:
+            closed, unchanged = wait_for_close()
+            if closed or unchanged is None:
+                return closed
+        else:
+            unchanged = self.boss.extract_resume_overlay()
+            if unchanged is None:
+                return True
+            if not same_dialog(target_ov, unchanged):
                 return False
 
-        deadline = self._monotonic() + max(0.1, float(self.config.close_overlay_timeout_s))
-        while True:
-            self._pre_action_gate()
-            current = self.boss.extract_resume_overlay()
-            if current is None:
-                return True
-            if not same_dialog(target_ov, current):
-                return False
-            remaining = deadline - self._monotonic()
-            if remaining <= 0:
-                return False
-            self._sleep(min(self.config.poll_interval_s, remaining))
+        self._pre_action_gate()
+        fallback = getattr(self.boss, "dismiss_resume_overlay_fallback", None)
+        if not callable(fallback) or not fallback(unchanged):
+            return False
+        closed, _ = wait_for_close()
+        return closed
 
     def _advance_overlay_to_next_candidate(self, current_overlay: be.ResumeOverlay) -> be.ResumeOverlay | None:
         """Advance directly to the next candidate inside an open resume overlay via ``下一位`` button."""
@@ -3053,8 +3065,7 @@ class ElectronGreetingLoop:
             fail_reason = self._last_open_failure_reason or "resume_overlay_not_opened"
             if fail_reason == "previous_resume_overlay_not_closed":
                 _, display = self._current_display_info()
-                alias = _extract_candidate_alias(card, candidate_id)
-                self._emit_log("warning", f"[{display}] {alias} -> 残留简历浮层未能关闭，已暂停")
+                self._emit_log("warning", f"[{display}] 残留简历浮层未能关闭，已暂停")
                 summary.viewed -= 1
                 self._freeze_run_with_reason("overlay_stuck_same_candidate")
                 raise _LoopHalt("overlay_stuck_same_candidate", state="paused")
@@ -3270,48 +3281,37 @@ class ElectronGreetingLoop:
                     unread = max(0, int(badge_fn() or 0))
                 except Exception:
                     unread = 0
-            now_mono = self._monotonic()
-            backstop_s = float(self.config.reply_backstop_seconds)
-            backstop_due = backstop_s > 0 and (now_mono - self._last_reply_check_mono) >= backstop_s
-            # When chat invalidates the batch, give Recommend a card read before the next timed scan.
-            if trigger == "batch_boundary" and self._reply_needs_fresh_cards:
-                backstop_due = False
-            if unread <= 0 and not force_scan and not backstop_due:
+            if unread <= 0 and not force_scan:
                 return False
             if self.boss.extract_resume_overlay() is not None:
                 return False
-            try:
-                trig_label = f"{trigger}:unread_badge={unread}"
-                if self._reply_accepts_cancel:
-                    reply_res = self._auto_reply_handler(
-                        trig_label,
-                        cancel_check_fn=self._combined_cancel_reason,
-                    )
-                else:
-                    reply_res = self._auto_reply_handler(trig_label)
+            trig_label = f"{trigger}:unread_badge={unread}"
+            if self._reply_accepts_cancel:
+                reply_res = self._auto_reply_handler(
+                    trig_label,
+                    cancel_check_fn=self._combined_cancel_reason,
+                )
+            else:
+                reply_res = self._auto_reply_handler(trig_label)
 
-                navigated_away = False
-                if isinstance(reply_res, dict):
-                    replied_delta = max(0, int(reply_res.get("replied_count") or 0))
-                    if replied_delta > 0:
-                        summary.replied += replied_delta
-                        self._emit_progress(summary, stage="auto_reply_interleaved", detail=f"replied={replied_delta}")
-                    navigated_away = bool(reply_res.get("navigated_chat"))
+            navigated_away = False
+            if isinstance(reply_res, dict):
+                replied_delta = max(0, int(reply_res.get("replied_count") or 0))
+                if replied_delta > 0:
+                    summary.replied += replied_delta
+                    self._emit_progress(summary, stage="auto_reply_interleaved", detail=f"replied={replied_delta}")
+                navigated_away = bool(reply_res.get("navigated_chat"))
 
-                self._pre_action_gate()
-                state_after = self.boss.detect_state(ax_timeout_s=0.4)
-                if self._infer_active_module(state_after) != "recommend":
-                    navigated_away = True
-                if navigated_away:
-                    if trigger in ("after_candidate", "every_n"):
-                        self._reply_needs_fresh_cards = True
-                    # Chat navigation invalidates the Recommend iframe and resets its job dropdown.
-                    self._recommend_job_synced = False
-                    if state_after.get("state") == "workbench_ready":
-                        self._ensure_recommend_ready(state_after, force_job_sync=True)
-                return navigated_away
-            finally:
-                self._last_reply_check_mono = self._monotonic()
+            self._pre_action_gate()
+            state_after = self.boss.detect_state(ax_timeout_s=0.4)
+            if self._infer_active_module(state_after) != "recommend":
+                navigated_away = True
+            if navigated_away:
+                # Chat navigation invalidates the Recommend iframe and resets its job dropdown.
+                self._recommend_job_synced = False
+                if state_after.get("state") == "workbench_ready":
+                    self._ensure_recommend_ready(state_after, force_job_sync=True)
+            return navigated_away
 
     def _run_force_current_resume_entry(
         self,
@@ -3417,7 +3417,7 @@ class ElectronGreetingLoop:
                         if rest_after > 0 and consecutive_greetings >= rest_after and rest_seconds > 0:
                             consecutive_greetings = 0
                             self._close_resume_overlay(cur_ov)
-                            self._maybe_interleave_auto_reply(summary, trigger="rest_interval", force_scan=True)
+                            self._maybe_interleave_auto_reply(summary, trigger="rest_interval")
                             self._emit_log("info", f"rest_after_greetings count={rest_after} seconds={rest_seconds}")
                             self._emit_progress(summary, stage="resting", detail=f"{rest_seconds}s")
                             should_rest = True
@@ -3441,7 +3441,7 @@ class ElectronGreetingLoop:
                             unread_now = int(badge_fn() or 0)
                     if unread_now > 0:
                         self._close_resume_overlay(cur_ov)
-                        self._maybe_interleave_auto_reply(summary, trigger="unread_badge", force_scan=True)
+                        self._maybe_interleave_auto_reply(summary, trigger="unread_badge")
                         break
 
                     # Step directly to next candidate via overlay 下一位 button when available
@@ -3509,9 +3509,6 @@ class ElectronGreetingLoop:
         )
         seen_candidates: set[str] = set()
         consecutive_greetings = 0
-        candidates_since_reply_check = 0
-        self._last_reply_check_mono = self._monotonic()
-        self._reply_needs_fresh_cards = False
         rest_after = (
             int(self.config.rest_after_greetings_override)
             if self.config.rest_after_greetings_override is not None
@@ -3609,7 +3606,6 @@ class ElectronGreetingLoop:
                             empty_scroll_rounds = 0
 
                     cards = self.boss.extract_recommend_cards()
-                    self._reply_needs_fresh_cards = False
 
                 if not cards and int(self.config.empty_cards_retry_rounds) > 0:
                     retry_wait_s = min(0.6, max(0.05, float(self.config.poll_interval_s) * 2.0))
@@ -3704,7 +3700,6 @@ class ElectronGreetingLoop:
                         # Re-enter the loop through its pause/stop checks and fetch fresh cards.
                         break
                     self._emit_progress(summary, stage="candidate_processed", detail=outcome)
-                    candidates_since_reply_check += 1
 
                     if outcome == "sent":
                         consecutive_greetings += 1
@@ -3714,9 +3709,8 @@ class ElectronGreetingLoop:
                             break
                         if rest_after > 0 and consecutive_greetings >= rest_after and rest_seconds > 0:
                             consecutive_greetings = 0
-                            candidates_since_reply_check = 0
                             nav_rest = self._maybe_interleave_auto_reply(
-                                summary, trigger="rest_interval", force_scan=True
+                                summary, trigger="rest_interval"
                             )
                             self._emit_log(
                                 "info",
@@ -3732,15 +3726,7 @@ class ElectronGreetingLoop:
                                 break
                             continue
 
-                    every_n = max(1, int(self.config.reply_check_every_n or 3))
-                    force_reply_scan = candidates_since_reply_check >= every_n
-                    if force_reply_scan:
-                        candidates_since_reply_check = 0
-                    nav_after_cand = self._maybe_interleave_auto_reply(
-                        summary,
-                        trigger="every_n" if force_reply_scan else "after_candidate",
-                        force_scan=force_reply_scan,
-                    )
+                    nav_after_cand = self._maybe_interleave_auto_reply(summary, trigger="after_candidate")
                     if self.config.quota_store is not None and outcome in ("sent", "job_quota_reached", "quota_day_changed"):
                         self._quota_rotate = True
                         break

@@ -100,6 +100,21 @@ describe('minimal standalone login gate and external register URL', () => {
     assert.doesNotMatch(rpc, /platform\.auto_login/);
   });
 
+  it('keeps a saved credential available after temporary edits and scopes reuse to the current login', () => {
+    const gate = readFileSync(
+      path.join(DESKTOP_ROOT, 'src', 'components', 'PlatformAuthGate.tsx'),
+      'utf-8',
+    );
+    const savedCheck = gate.slice(gate.indexOf('const savedCredReadyForCurrentUser'), gate.indexOf('// Dynamically sync'));
+    assert.match(savedCheck, /normalizedBaseUrl ===/);
+    assert.match(savedCheck, /rememberPassword &&/);
+    assert.match(savedCheck, /!password &&/);
+    assert.match(savedCheck, /username\.trim\(\) ===/);
+    assert.ok(gate.includes('onChange={(e) => setUsername(e.target.value)}'));
+    assert.ok(gate.includes('onChange={(e) => setPassword(e.target.value)}'));
+    assert.match(gate, /if \(!checked\) \{\s*setUseSavedPassword\(false\)/);
+  });
+
   it('keeps login disabled until saved settings arrive after a delayed sidecar connection', () => {
     const app = readFileSync(path.join(DESKTOP_ROOT, 'src', 'App.tsx'), 'utf-8');
     const gate = readFileSync(

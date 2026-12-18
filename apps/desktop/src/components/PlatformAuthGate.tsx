@@ -59,8 +59,8 @@ export function PlatformAuthGate({
   status,
   standalone = false,
   connectionPending = false,
-  appVersion = '0.3.0',
-  releaseChannel = 'stable',
+  appVersion = '0.3.1-beta.1',
+  releaseChannel = appVersion.includes('-beta') ? 'beta' : 'stable',
   onAuthenticated,
   onEnterOffline,
   onRefreshPermissions,
@@ -133,6 +133,7 @@ export function PlatformAuthGate({
 
   const savedCredReadyForCurrentUser = Boolean(
     normalizedBaseUrl === (status.base_url || defaultUrl).replace(/\/+$/, '') &&
+      rememberPassword &&
       useSavedPassword &&
       prefs?.has_saved_password &&
       !password &&
@@ -501,13 +502,7 @@ export function PlatformAuthGate({
                 value={username}
                 disabled={formDisabled}
                 autoComplete="username"
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setUsername(val);
-                  if (prefs?.saved_username && val.trim() !== prefs.saved_username) {
-                    setUseSavedPassword(false);
-                  }
-                }}
+                onChange={(e) => setUsername(e.target.value)}
               />
             </div>
 
@@ -531,18 +526,13 @@ export function PlatformAuthGate({
                   className="text-input text-input--auth pwd-input"
                   placeholder={
                     savedCredReadyForCurrentUser
-                      ? '已安全填充加密密码，直接点登录或输入新密码覆盖'
+                      ? '已记住密码，直接点登录或输入新密码替换'
                       : '请输入密码'
                   }
                   value={password}
                   disabled={formDisabled}
                   autoComplete="current-password"
-                  onChange={(e) => {
-                    setPassword(e.target.value);
-                    if (e.target.value) {
-                      setUseSavedPassword(false);
-                    }
-                  }}
+                  onChange={(e) => setPassword(e.target.value)}
                 />
                 <button
                   type="button"

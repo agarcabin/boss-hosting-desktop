@@ -27,7 +27,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -655,11 +655,11 @@ class ElectronGreetingLoopTests(unittest.TestCase):
                 loop._auto_reply_handler.assert_called_once()
                 self.assertEqual((summary.replied, harness.greet_clicks), (0, 0))
 
-    def test_reply_cooldown_starts_after_chat_and_recommend_round_trip(self):
+    def test_reply_requires_unread_badge_or_explicit_scan(self):
         harness = _MockBossHarness([])
         loop = self._build_loop(_write_job_md(self.tmp_dir), harness)
         loop.config.auto_reply_enabled = True
-        self.assertEqual(loop.config.reply_backstop_seconds, 180.0)
+        self.assertEqual(loop.config.reply_backstop_seconds, 0.0)
         harness.read_unread_chat_badge = Mock(return_value=0)
         active_module = "recommend"
         detect = harness.detect_state
@@ -685,59 +685,20 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         loop._auto_reply_handler.assert_not_called()
 
         loop.config.reply_backstop_seconds = 40
-        self.assertTrue(loop._maybe_interleave_auto_reply(summary, trigger="after_candidate"))
-        self.assertEqual(loop._last_reply_check_mono, self.clock.monotonic())
+        self.assertFalse(loop._maybe_interleave_auto_reply(summary, trigger="after_candidate"))
         self.assertFalse(loop._maybe_interleave_auto_reply(summary, trigger="batch_boundary"))
         self.clock.sleep(40)
         self.assertFalse(loop._maybe_interleave_auto_reply(summary, trigger="batch_boundary"))
+        loop._auto_reply_handler.assert_not_called()
         harness.read_unread_chat_badge.return_value = 1
+        fixture = _CandidateFixture("overlay", ["fixture"], "")
+        with patch.object(harness, "extract_resume_overlay", return_value=harness._build_overlay(fixture)):
+            self.assertFalse(loop._maybe_interleave_auto_reply(summary, trigger="batch_boundary"))
+        loop._auto_reply_handler.assert_not_called()
         self.assertTrue(loop._maybe_interleave_auto_reply(summary, trigger="batch_boundary"))
         harness.read_unread_chat_badge.return_value = 0
         self.assertTrue(loop._maybe_interleave_auto_reply(summary, trigger="batch_boundary", force_scan=True))
-        self.assertEqual(loop._auto_reply_handler.call_count, 3)
-
-    def test_after_candidate_reply_extracts_fresh_cards_before_next_backstop(self):
-        harness = _MockBossHarness([
-            _CandidateFixture("first", ["电子测试"], ""),
-            _CandidateFixture("second", ["电子测试"], ""),
-        ])
-        loop = self._build_loop(_write_job_md(self.tmp_dir, min_view_s=0), harness)
-        loop.config.auto_reply_enabled = True
-        loop.config.reply_backstop_seconds = 40
-        loop.config.max_views = 2
-        events = []
-        extract = harness.extract_recommend_cards
-
-        def extract_cards():
-            events.append("extract")
-            return extract()
-
-        def process(_card, _candidate_id, summary):
-            self.assertFalse(loop._reply_needs_fresh_cards)
-            summary.viewed += 1
-            events.append("candidate")
-            if summary.viewed == 1:
-                self.clock.sleep(40)
-            return "skipped"
-
-        def scan(trigger):
-            events.append(trigger)
-            self.clock.sleep(45)
-            return {"navigated_chat": True}
-
-        interleave = loop._maybe_interleave_auto_reply
-
-        def interleave_after_delay(summary, *, trigger, force_scan=False):
-            if trigger == "batch_boundary" and events:
-                self.clock.sleep(40)
-            return interleave(summary, trigger=trigger, force_scan=force_scan)
-
-        harness.extract_recommend_cards = extract_cards
-        loop._process_single_card = process
-        loop._auto_reply_handler = scan
-        loop._maybe_interleave_auto_reply = interleave_after_delay
-        self.assertEqual(loop.run().viewed, 2)
-        self.assertEqual(events, ["extract", "candidate", "after_candidate:unread_badge=0"] * 2)
+        self.assertEqual(loop._auto_reply_handler.call_count, 2)
 
     def test_overlay_first_seen_at_deadline_gets_confirmation_poll(self):
         candidate = _CandidateFixture("late", ["电子测试"], "")

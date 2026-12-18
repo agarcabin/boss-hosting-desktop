@@ -586,12 +586,12 @@ class TestDeepSeekModelsAndBetaVersion(unittest.TestCase):
         norm_pro = platform_client._normalize_ai_profile({"configured": True, "model": "deepseek-reasoner"})
         self.assertEqual(norm_pro["model"], "deepseek-v4-pro")
 
-    def test_stable_version_alignment(self):
-        expected = "0.3.0"
+    def test_beta_version_alignment(self):
+        expected = "0.3.1-beta.1"
         self.assertEqual(updater.APP_VERSION, expected)
         ver_json = json.loads((ENGINE_DIR / "version.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(ver_json["version"], expected)
-        self.assertEqual(ver_json["channel"], "stable")
+        self.assertEqual(ver_json["channel"], "beta")
         self.assertEqual(ver_json["epoch"], 2)
 
         pkg_json = json.loads((ROOT / "apps" / "desktop" / "package.json").read_text(encoding="utf-8-sig"))
@@ -610,7 +610,7 @@ class TestDeepSeekModelsAndBetaVersion(unittest.TestCase):
         self.assertTrue(updater.requires_pair_preflight(expected))
         self.assertGreater(updater.compare_versions(expected, "0.0.2-beta.23"), 0)
         app_manifest = (ROOT / "apps" / "desktop" / "src-tauri" / "app.manifest").read_text(encoding="utf-8-sig")
-        self.assertIn(f'version="{expected}.0"', app_manifest)
+        self.assertIn('version="0.3.1.1"', app_manifest)
 
 
 if __name__ == "__main__":

@@ -6340,6 +6340,8 @@ class BossElectronAdapter:
                 or self.detect_boss_app_error_window() or self.has_resume_rejection_prompt()
                 or current is None or current.dialog_automation_id != overlay.dialog_automation_id
                 or current.dialog_bounds != overlay.dialog_bounds
+                or current.native_identity_conflict or overlay.native_identity_conflict
+                or current.native_account_id != overlay.native_account_id
                 or not overlay.identity_signature() or current.identity_signature() != overlay.identity_signature()):
             return False
         esc_fn = getattr(self.backend, "send_escape_key_message", None)

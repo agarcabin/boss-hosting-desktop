@@ -413,10 +413,10 @@ class TestPortableUpdateScript(unittest.TestCase):
         compiler = cls.hosts / "build.ps1"
         compiler.write_text(
             r"""
-param($Directory)
+param($Directory, $CurrentVersion)
 $ErrorActionPreference = 'Stop'
 foreach ($release in 20, 23, 300) {
-    $version = if ($release -eq 300) { "0.3.0" } else { "0.0.2-beta.$release" }
+    $version = if ($release -eq 300) { $CurrentVersion } else { "0.0.2-beta.$release" }
     $source = @"
 using System.Reflection;
 [assembly: AssemblyInformationalVersion("$version")]
@@ -438,7 +438,7 @@ public static class PortableFixture$release {
         )
         subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-             "-File", str(compiler), str(cls.hosts)],
+             "-File", str(compiler), str(cls.hosts), updater.APP_VERSION],
             check=True, capture_output=True, timeout=45, creationflags=subprocess.CREATE_NO_WINDOW,
         )
 
