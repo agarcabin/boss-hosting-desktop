@@ -31,13 +31,14 @@ boss-hosting-desktop/
 │       │   │   ├── CollapsibleCard.tsx     # 全桌面端统一可折叠大标题卡片组件（可控 CSS 过渡、折叠态摘要胶囊）
 │       │   │   ├── HostingTab.tsx          # 三步流程化托管（第一步一键自检黄/绿/红灯 → 第二步岗位映射多岗复选与目标步进器 → 第三步操作台三卡：运行看板/托管操作/候选人判断摘要）
 │       │   │   ├── GreetingQuotaField.tsx  # 当前岗位今日剩余/已完成/每日总目标（0–500）读写，以及未知招呼回执的人工核对入口
-│       │   │   ├── GreetingTab.tsx         # 「招呼」主标签（招呼设置：云端词库/离线模式；招呼记录：本次、今日、累计切换与分页、复制摘要与可读天数原因）
+│       │   │   ├── GreetingTab.tsx         # 「招呼」主标签（招呼设置：云端词库/离线模式；招呼记录：点击候选人打开带红绿关键词高亮的截图简历弹窗）
+│       │   │   ├── ResumeScreenshotModal.tsx # 截图简历预览弹窗（本地 WebP > 云端 COS > 结构化回退、红绿矢量高亮层、显隐开关与缩放）
 │       │   │   ├── BrandCloudIcon.tsx      # 统一绿底白云彩品牌矢量徽标组件（与图标套件、托盘与 favicon 一致）
 │       │   │   ├── HudBarApp.tsx           # 主屏顶部悬浮看板条（置顶无边框胶囊，实时统计、异常红警、一键暂停/切回主屏）
 │       │   │   ├── BossJobMappingPanel.tsx # 托管页核心：BOSS 在招岗位 + 实时指标 ⇄ 云端企业/岗位映射、目标切换与昨日业绩状态条
 │       │   │   ├── CloudJobSelectorCard.tsx# 词库页云端企业/岗位快捷选择与实时词库状态
 │       │   │   ├── SearchableSelect.tsx    # 离线支持汉字/全拼/拼音首字母搜索的下拉框
-│       │   │   ├── ReplyTab.tsx            # 「回复」主标签（顶部自动回复控制中心、「强制从当前对话框开始回复」+预览、独立监听启停、实时[auto_reply]日志流）
+│       │   │   ├── ReplyTab.tsx            # 「回复」主标签（可折叠「跟进回复」卡片、顶部自动回复控制中心、「强制从当前对话框开始回复」+预览、独立监听启停）
 │       │   │   ├── JobsTab.tsx             # 云端岗位词库同步、本地离线岗位开关配置（内嵌于招呼设置）
 │       │   │   ├── SettingsTab.tsx         # 云端 RAG/AI 状态、Parsec VDD 虚拟副屏、离线补传队列、Beta 更新开关与错误上报
 │       │   │   ├── AnomalyAlertBanner.tsx  # 置顶异常/人机验证/BOSS 自身错误冻结告警条（召回主屏/复查恢复/一键上报）
@@ -53,6 +54,7 @@ boss-hosting-desktop/
 │       │   │   ├── wordbookNotice.ts       # 词库版本升级提醒判定与安全网页端词库链接构造
 │       │   │   ├── ipc.ts                  # Tauri invoke / Sidecar RPC 桥接 + 浏览器预览 Mock（含日志复制/导出与记录范围筛选）
 │       │   │   ├── logTools.ts             # 前端运行日志/招呼明细脱敏格式化与剪贴板工具
+│       │   │   ├── selfCheckQueue.ts       # 一键自检动画为先、实际为辅步进队列与 9 项有序状态机
 │       │   │   ├── recordPolling.ts / useRecordPage.ts # 招呼与回复记录共用轮询、失效保护与手动重试
 │       │   │   ├── recordMeta.ts           # 招呼/回复记录姓名状态、历史缺失提示与聊天关联标签格式化
 │       │   │   ├── pinyin.ts               # 离线拼音全拼/首字母索引与匹配算法
@@ -76,6 +78,7 @@ boss-hosting-desktop/
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
+│               ├── fetch_overlay.rs        # 拉取 BOSS 岗位时的原生 Win32 半透明自适应遮罩（点击穿透/不抢焦/前快后慢进度条/强制清理）
 │               ├── dock_geometry.rs        # 外挂左/右、全屏内嵌、顶部悬浮条与 DPI 坐标计算
 │               ├── sidecar.rs              # Named Pipe（当前用户 SID DACL）+ Job Object + `--parent-pid` 双保险守护
 │               ├── single_instance.rs      # 单实例与旧版进程互斥冲突检测
@@ -98,7 +101,8 @@ boss-hosting-desktop/
 │   ├── adapters/boss_electron.py       # BOSS Electron Win32 UIA3 自动化（多 DPI 副屏安全裁剪、会话行岗位标题解析、BOSS 自身错误弹窗只读识别、会话切换校验与幂等唤醒）
 │   ├── virtual_display.py              # Parsec VDD 虚拟副屏自动安装、启用与检测
 │   ├── electron_greeting_loop.py       # 推荐牛人自动筛选与打招呼主循环（支持当前简历强制起步、防卡同一候选人与自动回复穿插）
-│   ├── electron_auto_reply.py          # 原生 BOSS Electron 自动回复控制器（独立高频轮询 + 打招呼联动穿插 + 当前对话框强制回复）
+│   ├── electron_auto_reply.py          # 原生 BOSS Electron 自动回复控制器（独立高频轮询 + 打招呼联动穿插 + 当前对话框强制回复 + 全量聊天归档 + 三阶梯自动交换）
+│   ├── followup_reply.py               # 跟进回复引擎（今日/近三日/所有、[已读]/[送达]/无标记三态处理、招呼后自动触发与每日定时调度）
 │   ├── anomaly_monitor.py              # 页面异常、人机验证、登录失效、BOSS 自身错误弹窗、黑屏监控与强制冻结
 │   ├── llm_client.py                   # AI 复盘客户端、PII 脱敏、数据围栏与 401/402/403 熔断
 │   ├── config_provider.py              # 非敏感配置（含 check_beta_updates）与 DPAPI 凭据隔离
@@ -287,6 +291,26 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### 未发版集成更新 — `2026-12-18`（Wave 2a：合并两路后端、红绿高亮截图简历弹窗、窄侧栏防裁切、自检流畅步进动画与全绿块、BOSS 原生半透明遮罩与跟进回复 UI）
+
+- **合并 Wave 1 两路后端分支**：
+  - 将 `agarcabin/desktop-reply-followup`（`78539d4`，跟进回复引擎 `engine/followup_reply.py`、5 个 `followup.*` RPC、`event.followup_progress`、全量聊天记录同步与微信→手机→简历自动交换三阶梯）完整合并入 `agarcabin/fix-030-desktop-integration`，整合 `engine/state_paths.py`、`engine/hosting_sidecar/server.py` 与 `engine/platform_client.py` 交集，零丢失保留两路全部功能、事件与单测。
+- **点击具体候选人打开带红绿关键词高亮的截图简历（需求 4、5）**：
+  - Sidecar 新增受控路径隔离的 `run.resume_image` RPC（仅允许读取本机 `resume-capture-cache` / `resume-archive` 内 `.webp/.png/.jpg` 图片并拒绝重解析点与路径越界），`_query_greeting_records()` 透传 `resume_image_url` 与 `resume_summary`，`tauri.conf.json` CSP `img-src` 放行 `https:` 以兼容云端 COS 预览回退；
+  - 新增 `apps/desktop/src/components/ResumeScreenshotModal.tsx`，按「本地缓存 WebP > 云端 COS `resume_image_url` > 结构化电子简历与判定摘要」优先级加载；在干净原图上叠加透明红/绿矢量高亮层（绿框+正分角标、红框+减分/否决角标）、默认开启「关键词标注」开关、支持 50%–250% 缩放、悬停/点击显示关键词来源文本与分值说明，并对无坐标旧图自动降级在顶部展示命中/减分词摘要条；在 `GreetingTab.tsx` 招呼记录与 `HostingTab.tsx` 候选人判断摘要中点击具体候选人即可打开。
+- **全面修复 320px–420px 窄侧栏文字遮挡与裁切（需求 7）**：
+  - 重构 `CollapsibleCard.tsx` 与 `app.css` 折叠卡头排版（`.collapsible-card__header`、`.collapsible-card__trigger`、`.collapsible-card__actions`、`.card-row`、`.btn-inline`、`.log-actions`、`.dashboard-scope-switch` 全面启用 `flex-wrap: wrap` 与 `min-width: 0`，`.collapsible-card__title-group` 增加 `overflow: hidden`），根治第二步摘要胶囊遮挡标题图标、`拉取岗位`/`云端库` 右缘裁切、运行看板 `本次/今日/累计` 裁切及招呼记录卡头截断问题；严守零 `transition: all`。
+- **一键自检流畅步进动画、黄灯待检、9 项顺序与「自检全部通过」汇总块（需求 8、9、11）**：
+  - 新增纯状态机 `apps/desktop/src/lib/selfCheckQueue.ts` 并接入 `HostingTab.tsx`：严格按 9 项有序契约（前 7 项本地与凭据 + 最后两项 `cloud_jobs` → `boss_published_jobs`）以约 `460ms/项` 节奏逐项动画推进；后端未完成时自然停留在当前项「检查中」绝不抢跑虚假变绿；任意项失败立即停在失败项标红；
+  - 待检查项改为暖黄色样式（黄圆点 + 浅黄底/黄边框 + 黄色「待检查」徽标）；9 项视觉全绿后在列表底部动效展示绿色「✅ 自检全部通过」汇总块并停留 `700ms` 后自动折叠第一步并展开第二步（重新展开第一步仍可见该汇总块）。
+- **拉取 BOSS 岗位原生 Win32 半透明自适应遮罩（需求 10）**：
+  - 新增 `apps/desktop/src-tauri/src/fetch_overlay.rs` 并接入 `sidecar.rs`、`dock_manager.rs`、`lib.rs`：响应 `event.boss_jobs_fetch_state`（覆盖一键自检与第二步手动「拉取岗位」两条路径），使用强制样式 `WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW` + `UpdateLayeredWindow` 32-bit premultiplied BGRA DIB 按物理像素与 DPI 实时覆罩 BOSS 窗口（点击穿透、零抢焦、不进 Alt+Tab、零干扰 UIA/`PrintWindow`）；
+  - 居中显示「正在读取数据中，请勿点击」与前快后慢自适应进度条（按 `recommended_duration_ms` 默认 4500ms 前 40% 快速至 75%、减速逼近 94% 上限，收到 `finished` 后 ~280ms 冲刺至 100% 淡出销毁），并在 30 秒安全超时、Sidecar 断连与应用退出时 100% 强制清理。
+- **「跟进回复」面板与托管页触发勾选（需求 12、14 UI）**：
+  - `apps/desktop/src/components/ReplyTab.tsx` 新增可折叠「跟进回复」卡片，完整对接 5 个 `followup.*` RPC 与 `event.followup_progress`，支持 `今日/近三日/所有` 日期切换、`对方已读未回` / `我方未回` 勾选、`[已读]/[送达]/无标记` 简明提示、启停按钮与候选人原名/阶段/统计实时看板；
+  - `BossJobMappingPanel.tsx` 与 `HostingTab.tsx` 在「开始托管」按钮正上方新增持久化触发选项（`在招呼结束后跟进回复`、`在 [HH:MM] 跟进回复` 含 `HH:MM` 校验），并与 `followup.config`、`platform.job_configs.save`、`run.start` 联动持久化。
+- **阶段边界说明**：本轮保持版本 `0.3.1-beta.7` 未升版、未覆盖安装本地 exe，已为平台端 PR #33 COS 上线后的 Wave 2b（安装 `rapidocr-onnxruntime` 并升 `0.3.1-beta.8` 快编安装）做好全部代码与测试就绪准备。
 
 ### 未发版集成更新 — `2026-12-18`（Wave 1：RapidOCR 关键词坐标提取与本地/云端透传、0 分跳过自相矛盾根治、真实云端词库版本透传、自检顺序重排与拉岗耗时基线）
 

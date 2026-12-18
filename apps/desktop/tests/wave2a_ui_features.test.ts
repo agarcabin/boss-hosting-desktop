@@ -1,0 +1,434 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createServer } from 'vite';
+
+import { ipc } from '../src/lib/ipc.ts';
+import {
+  advanceVisualQueue,
+  createActiveVisualQueue,
+  createDefaultSelfCheckSteps,
+  deriveVisualSelfCheckItems,
+  ORDERED_SELF_CHECK_STEP_IDS,
+  SELF_CHECK_STEP_ANIMATION_MS,
+} from '../src/lib/selfCheckQueue.ts';
+import type { ResumeScreenshotModal } from '../src/components/ResumeScreenshotModal.tsx';
+import type {
+  BossJobMappingPanel,
+  isValidFollowupTime as ValidTimeFn,
+} from '../src/components/BossJobMappingPanel.tsx';
+import type { HostingTab } from '../src/components/HostingTab.tsx';
+import type { ReplyTab } from '../src/components/ReplyTab.tsx';
+import type { GreetingRecordItem, SelfCheckProgressItem } from '../src/types/ipc.ts';
+
+const DESKTOP_ROOT = process.cwd();
+
+describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, followup UI', () => {
+  it('Self-check visual stepping queue paces at ~460ms/step, never fakes green, halts on failure, and enforces 9-step order', () => {
+    const defaults = createDefaultSelfCheckSteps();
+    assert.deepEqual(
+      defaults.map((it) => it.id),
+      [...ORDERED_SELF_CHECK_STEP_IDS],
+    );
+    assert.equal(defaults.length, 9);
+    assert.equal(defaults[7].id, 'cloud_jobs');
+    assert.equal(defaults[8].id, 'boss_published_jobs');
+
+    // 1) Start active queue at t=0 -> item 0 running, items 1..8 pending
+    let q = createActiveVisualQueue(0, defaults);
+    let view = deriveVisualSelfCheckItems(q);
+    assert.equal(view[0].status, 'running');
+    assert.ok(view.slice(1).every((it) => it.status === 'pending'));
+
+    // 2) Even if backend passes ALL 9 items instantaneously at t=100ms, UI must NOT jump to all green
+    const allPassedBackend: SelfCheckProgressItem[] = defaults.map((it) => ({
+      ...it,
+      status: 'passed',
+      detail: '已通过',
+    }));
+    q = advanceVisualQueue(q, allPassedBackend, 100, SELF_CHECK_STEP_ANIMATION_MS);
+    assert.equal(q.cursor, 0);
+    assert.equal(q.visualAllPassed, false);
+    assert.equal(deriveVisualSelfCheckItems(q)[0].status, 'running');
+
+    // 3) Advance one step per 460ms tick cleanly
+    let t = 0;
+    for (let step = 0; step < 8; step += 1) {
+      t += SELF_CHECK_STEP_ANIMATION_MS;
+      q = advanceVisualQueue(q, allPassedBackend, t, SELF_CHECK_STEP_ANIMATION_MS);
+      assert.equal(q.cursor, step + 1);
+      assert.equal(q.visualAllPassed, false);
+      const curView = deriveVisualSelfCheckItems(q);
+      assert.equal(curView[step].status, 'passed');
+      assert.equal(curView[step + 1].status, 'running');
+    }
+    t += SELF_CHECK_STEP_ANIMATION_MS;
+    q = advanceVisualQueue(q, allPassedBackend, t, SELF_CHECK_STEP_ANIMATION_MS);
+    assert.equal(q.visualAllPassed, true);
+    assert.equal(q.animating, false);
+    assert.ok(deriveVisualSelfCheckItems(q).every((it) => it.status === 'passed'));
+
+    // 4) Reality-backed wait: if backend item 0 is still running at t=5000ms, never turn green!
+    let waitingQ = createActiveVisualQueue(0, defaults);
+    const slowBackend: SelfCheckProgressItem[] = defaults.map((it, idx) => ({
+      ...it,
+      status: idx === 0 ? 'running' : 'pending',
+    }));
+    waitingQ = advanceVisualQueue(waitingQ, slowBackend, 5000, SELF_CHECK_STEP_ANIMATION_MS);
+    assert.equal(waitingQ.cursor, 0);
+    assert.equal(waitingQ.visualAllPassed, false);
+    assert.equal(deriveVisualSelfCheckItems(waitingQ)[0].status, 'running');
+
+    // 5) Failure halts immediately on the failing step in red
+    let failQ = createActiveVisualQueue(0, defaults);
+    const failedBackend: SelfCheckProgressItem[] = defaults.map((it, idx) => ({
+      ...it,
+      status: idx === 0 ? 'passed' : idx === 1 ? 'failed' : 'pending',
+      detail: idx === 1 ? 'BOSS 未登录' : it.detail,
+    }));
+    failQ = advanceVisualQueue(failQ, failedBackend, SELF_CHECK_STEP_ANIMATION_MS, SELF_CHECK_STEP_ANIMATION_MS);
+    assert.equal(failQ.animating, false);
+    assert.equal(failQ.failedIndex, 1);
+    assert.equal(failQ.visualAllPassed, false);
+    const failView = deriveVisualSelfCheckItems(failQ);
+    assert.equal(failView[0].status, 'passed');
+    assert.equal(failView[1].status, 'failed');
+    assert.equal(failView[2].status, 'pending');
+  });
+
+  it('CSS enforces zero transition: all, warm yellow pending lights, and flex-wrap anti-clipping for narrow sidebars', () => {
+    const cssSrc = readFileSync(resolve(DESKTOP_ROOT, 'src/styles/app.css'), 'utf-8');
+    assert.doesNotMatch(cssSrc, /transition\s*:\s*all\b/i, 'CSS must contain zero transition: all');
+
+    // Warm yellow pending styling
+    assert.match(cssSrc, /\.selfcheck-light-row--pending\s*\{[^}]*#fefce8/i);
+    assert.match(cssSrc, /\.selfcheck-light--pending\s*\{[^}]*#eab308/i);
+    assert.match(cssSrc, /\.selfcheck-status-pill--pending\s*\{[^}]*#fef9c3/i);
+    assert.match(cssSrc, /\.selfcheck-all-passed-banner\s*\{/);
+
+    // Narrow sidebar anti-clipping rules
+    assert.match(cssSrc, /\.collapsible-card__header\s*\{[^}]*flex-wrap:\s*wrap/i);
+    assert.match(cssSrc, /\.collapsible-card__actions\s*\{[^}]*flex-wrap:\s*wrap/i);
+    assert.match(cssSrc, /\.collapsible-card__title-group\s*\{[^}]*overflow:\s*hidden/i);
+    assert.match(cssSrc, /\.btn-inline\s*\{[^}]*flex-wrap:\s*wrap/i);
+    assert.match(cssSrc, /\.card-row\s*\{[^}]*flex-wrap:\s*wrap/i);
+  });
+
+  it('ResumeScreenshotModal renders red/green highlight boxes, local>cloud>fallback priority, and legacy summary strip', async () => {
+    const vite = await createServer({
+      server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true },
+    });
+    try {
+      const mod = (await vite.ssrLoadModule('/src/components/ResumeScreenshotModal.tsx')) as {
+        ResumeScreenshotModal: typeof ResumeScreenshotModal;
+        resolveResumeImageSource: (
+          rec: Pick<GreetingRecordItem, 'resume_image_url'>,
+          localDataUrl: string | null,
+          imageLoadFailed?: boolean,
+        ) => { src: string | null; source: 'local' | 'cloud' | 'none' };
+      };
+      const { ResumeScreenshotModal: Modal, resolveResumeImageSource } = mod;
+
+      // Priority: local WebP > cloud COS > none
+      assert.deepEqual(
+        resolveResumeImageSource(
+          { resume_image_url: 'https://cos.example.com/resume.webp' },
+          'data:image/webp;base64,AAAA',
+        ),
+        { src: 'data:image/webp;base64,AAAA', source: 'local' },
+      );
+      assert.deepEqual(
+        resolveResumeImageSource({ resume_image_url: 'https://cos.example.com/resume.webp' }, null),
+        { src: 'https://cos.example.com/resume.webp', source: 'cloud' },
+      );
+      assert.deepEqual(resolveResumeImageSource({ resume_image_url: null }, null), {
+        src: null,
+        source: 'none',
+      });
+
+      const baseRecord: GreetingRecordItem = {
+        id: 'rec-1',
+        run_id: 'run-1',
+        timestamp: '2026-12-18T17:30:00+08:00',
+        candidate_display_name: '林测试',
+        candidate_name: '林测试',
+        candidate_alias: '林测试',
+        job_title: '数控操作工',
+        decision: 'sent',
+        score: 75,
+        hits: ['数控车床', '加工中心'],
+        negative_hits: ['兼职'],
+        reason_code: 'hr_job',
+        reason_zh: '命中电子简历正向词库，分值 75 分达标',
+        duration_seconds: 8.2,
+        ai_decision: 'pass',
+        resume_image_path: 'C:\\cache\\resume_1.webp',
+        resume_highlights: {
+          version: 1,
+          image_width: 800,
+          image_height: 1000,
+          items: [
+            {
+              keyword: '数控车床',
+              kind: 'positive',
+              score_delta: 20,
+              label: '+20',
+              source_text: '3年数控车床操作经验',
+              x: 80,
+              y: 120,
+              w: 220,
+              h: 36,
+            },
+            {
+              keyword: '兼职',
+              kind: 'negative',
+              score_delta: -15,
+              label: '-15',
+              source_text: '仅考虑周末兼职',
+              x: 100,
+              y: 340,
+              w: 180,
+              h: 32,
+            },
+          ],
+        },
+      };
+
+      // 1) Local image + red/green vector boxes
+      const htmlWithBoxes = renderToStaticMarkup(
+        createElement(Modal, {
+          record: baseRecord,
+          initialLocalDataUrl: 'data:image/webp;base64,AAAA',
+          onClose: () => {},
+        }),
+      );
+      assert.match(htmlWithBoxes, /林测试/);
+      assert.match(htmlWithBoxes, /本地缓存 WebP/);
+      assert.match(htmlWithBoxes, /data-testid="resume-highlight-layer"/);
+      assert.match(htmlWithBoxes, /resume-hl-box--positive/);
+      assert.match(htmlWithBoxes, /resume-hl-box--negative/);
+      assert.match(htmlWithBoxes, /\+20/);
+      assert.match(htmlWithBoxes, /-15/);
+      assert.match(htmlWithBoxes, /aria-pressed="true"[^>]*data-testid="resume-highlight-toggle"/);
+
+      // 2) Legacy record without coordinates -> top keyword summary bar + cloud COS fallback
+      const legacyHtml = renderToStaticMarkup(
+        createElement(Modal, {
+          record: {
+            ...baseRecord,
+            resume_image_path: null,
+            resume_image_url: 'https://cos.example.com/legacy.webp',
+            resume_highlights: null,
+          },
+          onClose: () => {},
+        }),
+      );
+      assert.match(legacyHtml, /云端 COS 预览/);
+      assert.match(legacyHtml, /data-testid="resume-legacy-summary"/);
+      assert.match(legacyHtml, /\+数控车床/);
+      assert.match(legacyHtml, /-兼职/);
+
+      // 3) No image at all -> graceful structured fallback panel
+      const noImgHtml = renderToStaticMarkup(
+        createElement(Modal, {
+          record: {
+            ...baseRecord,
+            resume_image_path: null,
+            resume_image_url: null,
+            resume_highlights: null,
+            resume_summary: '5年机械加工经验，熟悉法兰克系统',
+          },
+          onClose: () => {},
+        }),
+      );
+      assert.match(noImgHtml, /data-testid="resume-fallback-panel"/);
+      assert.match(noImgHtml, /5年机械加工经验/);
+    } finally {
+      await vite.close();
+    }
+  });
+
+  it('ReplyTab followup card, Step 2 followup triggers, HostingTab all-passed banner, and preview IPC contracts work cleanly', async () => {
+    const vite = await createServer({
+      server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true },
+    });
+    try {
+      const { ReplyTab: RTab } = (await vite.ssrLoadModule('/src/components/ReplyTab.tsx')) as {
+        ReplyTab: typeof ReplyTab;
+      };
+      const replyHtml = renderToStaticMarkup(
+        createElement(RTab, {
+          recordsAccount: '',
+          replyQueue: {
+            pending_count: 0,
+            silence_remaining_sec: 0,
+            silence_total_sec: 30,
+            active_candidate_label: null,
+          },
+          onNotify: () => {},
+        }),
+      );
+      assert.match(replyHtml, /data-testid="followup-reply-card"/);
+      assert.match(replyHtml, /跟进回复/);
+      assert.match(replyHtml, />今日<\/button>/);
+      assert.match(replyHtml, />近三日<\/button>/);
+      assert.match(replyHtml, />所有<\/button>/);
+      assert.match(replyHtml, /对方已读未回/);
+      assert.match(replyHtml, /我方未回/);
+      assert.match(replyHtml, /\[已读\]=对方已读未回、\[送达\]=仅只读补抓手机聊天记录不回复、无标记=我方未回/);
+      assert.match(replyHtml, /启动跟进回复/);
+
+      const panelMod = (await vite.ssrLoadModule('/src/components/BossJobMappingPanel.tsx')) as {
+        BossJobMappingPanel: typeof BossJobMappingPanel;
+        isValidFollowupTime: typeof ValidTimeFn;
+      };
+      assert.equal(panelMod.isValidFollowupTime('18:00'), true);
+      assert.equal(panelMod.isValidFollowupTime('09:30'), true);
+      assert.equal(panelMod.isValidFollowupTime('23:59'), true);
+      assert.equal(panelMod.isValidFollowupTime('24:00'), false);
+      assert.equal(panelMod.isValidFollowupTime('18:60'), false);
+      assert.equal(panelMod.isValidFollowupTime('abc'), false);
+
+      const panelHtml = renderToStaticMarkup(
+        createElement(panelMod.BossJobMappingPanel, {
+          platformStatus: {
+            authenticated: true,
+            offline_mode: false,
+            base_url: '',
+            base_url_masked: '',
+            token_masked: '',
+            user: null,
+            ai_profile: null,
+            cloud_ai_ready: true,
+            active_mapping: null,
+            pending_queue_size: 0,
+          },
+          catalog: null,
+          publishedJobs: [
+            { key: 'boss-id:1', boss_job_key: 'boss-id:1', title: '电子工程师', status: 'active', status_label: '开放中' },
+          ],
+          publishedJobsMeta: null,
+          followupTriggers: {
+            followup_after_greeting: true,
+            followup_at_time_enabled: true,
+            followup_at_time: '18:30',
+          },
+          onFollowupTriggersChange: () => {},
+          open: true,
+          onFetchPublishedJobs: async () => {},
+          onWakeBoss: async () => {},
+          onRefreshCatalog: async () => {},
+          onStartHosting: async () => {},
+          onNotify: () => {},
+        }),
+      );
+      assert.match(panelHtml, /data-testid="step2-followup-triggers"/);
+      assert.match(panelHtml, /在招呼结束后跟进回复/);
+      assert.match(panelHtml, /value="18:30"/);
+      assert.match(panelHtml, /跟进回复/);
+
+      // HostingTab renders green "自检全部通过" banner when Step 1 is expanded and all items passed
+      const hostingMod = (await vite.ssrLoadModule('/src/components/HostingTab.tsx')) as {
+        HostingTab: typeof HostingTab;
+      };
+      const all9 = createDefaultSelfCheckSteps().map((it) => ({
+        ...it,
+        status: 'passed' as const,
+        detail: '正常',
+      }));
+      const hostingHtml = renderToStaticMarkup(
+        createElement(hostingMod.HostingTab, {
+          recordsAccount: '',
+          bossWindow: {
+            attached: true,
+            hwnd: 1,
+            pid: 1,
+            title: 'BOSS',
+            mode: 'docked_drawer',
+            folded_inward: false,
+            is_zoomed: false,
+            is_foreground: true,
+            dpi_scale: 1,
+            boss_running: true,
+            boss_visible: true,
+            focus_input_mode: false,
+          },
+          runStatus: {
+            phase: 'idle',
+            active_job_id: null,
+            active_job_title: null,
+            target_count: 0,
+            completed_count: 0,
+            current_step: '待机',
+            on_secondary_display: false,
+            stats: { viewed: 0, judged: 0, greeted: 0, replied: 0, takeover: 0 },
+          },
+          jobs: [],
+          selectedJobId: '',
+          platformStatus: {
+            authenticated: true,
+            offline_mode: false,
+            base_url: '',
+            base_url_masked: '',
+            token_masked: '',
+            user: null,
+            ai_profile: null,
+            cloud_ai_ready: true,
+            active_mapping: null,
+            pending_queue_size: 0,
+          },
+          selectorCatalog: null,
+          publishedJobs: [],
+          publishedJobsMeta: null,
+          // Keep Step 1 open by passing running=true? No: test banner markup presence in source + settled check
+          initialSelfCheckProgress: {
+            ok: true,
+            running: true,
+            checked_at: '19:00:00',
+            items: all9,
+          },
+          onPublishedJobsChange: () => {},
+          onSelectJobId: () => {},
+          onRunStatusChange: () => {},
+          onRefreshSelectorCatalog: async () => {},
+          onMappingConfirmed: () => {},
+          onOpenAuthGate: () => {},
+          onNotify: () => {},
+        }),
+      );
+      assert.match(hostingHtml, /data-testid="selfcheck-all-passed-banner"/);
+      assert.match(hostingHtml, /自检全部通过/);
+    } finally {
+      await vite.close();
+    }
+
+    // Preview IPC followup & resume image contracts
+    const cfg0 = await ipc.followupConfigGet();
+    assert.equal(cfg0.ok, true);
+    assert.equal(cfg0.date_range, 'today');
+    assert.equal(cfg0.followup_after_greeting, true);
+
+    const saved = await ipc.followupConfigSave({
+      date_range: 'recent_3d',
+      followup_at_time_enabled: true,
+      followup_at_time: '19:15',
+    });
+    assert.equal(saved.date_range, 'recent_3d');
+    assert.equal(saved.followup_at_time_enabled, true);
+    assert.equal(saved.followup_at_time, '19:15');
+
+    const started = await ipc.followupStart({ date_range: 'recent_3d' });
+    assert.equal(started.state, 'running');
+    const stopped = await ipc.followupStop();
+    assert.equal(stopped.state, 'stopped');
+
+    const imgRes = await ipc.runResumeImage('C:\\cache\\resume_demo.webp');
+    assert.equal(imgRes.ok, true);
+    assert.ok(String(imgRes.data_url || '').startsWith('data:image/'));
+  });
+});

@@ -3,11 +3,13 @@ import {
   Activity,
   ArrowUpCircle,
   BarChart3,
+  CheckCircle2,
   ChevronRight,
   ClipboardCheck,
   Clock,
   Download,
   ExternalLink,
+  FileImage,
   FolderOpen,
   Monitor,
   MonitorUp,
@@ -41,10 +43,25 @@ import type {
 import { ipc, normalizeRunStatus } from '../lib/ipc';
 import { resolveExactCandidateName } from '../lib/recordMeta';
 import { formatRecordReason } from '../lib/recordReasons';
+import {
+  advanceVisualQueue,
+  createActiveVisualQueue,
+  createSettledVisualQueue,
+  deriveVisualSelfCheckItems,
+  SELF_CHECK_ALL_PASSED_DWELL_MS,
+  SELF_CHECK_STEP_ANIMATION_MS,
+  type SelfCheckVisualQueueState,
+} from '../lib/selfCheckQueue';
 import { resolveWordbookVersionText } from '../lib/wordbookNotice';
-import { BossJobMappingPanel } from './BossJobMappingPanel';
+import {
+  BossJobMappingPanel,
+  isValidFollowupTime,
+  type FollowupTriggerSettings,
+} from './BossJobMappingPanel';
 import { CollapsibleCard } from './CollapsibleCard';
+import { FocusSafeInput } from './FocusSafeField';
 import { GreetingQuotaField } from './GreetingQuotaField';
+import { ResumeScreenshotModal } from './ResumeScreenshotModal';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 
 const DASHBOARD_SCOPES: ReadonlyArray<{ key: DashboardScope; label: string }> = [
@@ -180,6 +197,18 @@ export function HostingTab({
   const [selfCheckProgress, setSelfCheckProgress] = useState<SelfCheckProgressEvent | null>(
     initialSelfCheckProgress,
   );
+  const [visualQueue, setVisualQueue] = useState<SelfCheckVisualQueueState>(() =>
+    createSettledVisualQueue(initialSelfCheckProgress?.items ?? []),
+  );
+  const [selectedResumeModal, setSelectedResumeModal] = useState<{
+    record: GreetingRecordItem;
+    nameOverride: string;
+  } | null>(null);
+  const [followupTriggers, setFollowupTriggers] = useState<FollowupTriggerSettings>({
+    followup_after_greeting: true,
+    followup_at_time_enabled: false,
+    followup_at_time: '18:00',
+  });
   const [jobConfigs, setJobConfigs] = useState<JobConfigItem[]>(
     () => initialJobConfigs ?? runStatus.job_configs ?? [],
   );
@@ -201,7 +230,13 @@ export function HostingTab({
   const [dashboardScope, setDashboardScope] = useState<DashboardScope>(initialDashboardScope);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
 
-  const autoTransitionedKeyRef = useRef<string>('');
+  const autoTransitionedKeyRef = useRef<string>(
+    initialAllGreen
+      ? `${initialSelfCheckProgress?.checked_at ?? ''}:${initialSelfCheckProgress?.items.length ?? 0}`
+      : '',
+  );
+  const collapseTimerRef = useRef<number | null>(null);
+  const latestBackendSelfCheckRef = useRef<SelfCheckProgressEvent | null>(initialSelfCheckProgress);
   const prevPhaseRef = useRef(runStatus.phase);
 
   const recentOutcomes =
@@ -337,10 +372,56 @@ export function HostingTab({
         const cfgSnap = await ipc.platformJobConfigsGet().catch(() => null);
         if (cfgSnap?.ok && Array.isArray(cfgSnap.items)) {
           setJobConfigs(cfgSnap.items);
+          if (
+            cfgSnap.followup_after_greeting !== undefined ||
+            cfgSnap.followup_at_time_enabled !== undefined ||
+            cfgSnap.followup_at_time !== undefined
+          ) {
+            setFollowupTriggers((prev) => ({
+              followup_after_greeting:
+                cfgSnap.followup_after_greeting ?? prev.followup_after_greeting,
+              followup_at_time_enabled:
+                cfgSnap.followup_at_time_enabled ?? prev.followup_at_time_enabled,
+              followup_at_time: cfgSnap.followup_at_time ?? prev.followup_at_time,
+            }));
+          }
         }
       }
     },
     [isPlatformOnline, isGuestOnline, onPublishedJobsChange, publishedJobs.length, publishedJobsMeta],
+  );
+
+  useEffect(() => {
+    let active = true;
+    void ipc
+      .followupConfigGet()
+      .then((res) => {
+        if (!active || !res?.ok) return;
+        setFollowupTriggers({
+          followup_after_greeting: Boolean(res.followup_after_greeting),
+          followup_at_time_enabled: Boolean(res.followup_at_time_enabled),
+          followup_at_time: res.followup_at_time || '18:00',
+        });
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleFollowupTriggersChange = useCallback(
+    (next: FollowupTriggerSettings) => {
+      setFollowupTriggers(next);
+      const patch: Partial<FollowupTriggerSettings> = {
+        followup_after_greeting: next.followup_after_greeting,
+        followup_at_time_enabled: next.followup_at_time_enabled,
+      };
+      if (isValidFollowupTime(next.followup_at_time)) {
+        patch.followup_at_time = next.followup_at_time.trim();
+      }
+      void ipc.followupConfigSave(patch).catch(() => {});
+    },
+    [],
   );
 
   useEffect(() => {
@@ -355,21 +436,20 @@ export function HostingTab({
 
     const applyProgress = (ev: SelfCheckProgressEvent) => {
       if (!active || !ev || !Array.isArray(ev.items)) return;
+      latestBackendSelfCheckRef.current = ev;
       setSelfCheckProgress(ev);
+      setVisualQueue((prev) => {
+        if (prev.animating) {
+          return advanceVisualQueue(prev, ev.items, Date.now(), SELF_CHECK_STEP_ANIMATION_MS);
+        }
+        if (ev.running && prev.backendItems.length === 0) {
+          return createActiveVisualQueue(Date.now(), ev.items);
+        }
+        return prev.settled ? createSettledVisualQueue(ev.items) : prev;
+      });
       const cached = ev.cached_open_jobs ?? ev.published_jobs;
       if (!ev.running && Array.isArray(cached) && cached.length > 0) {
         onPublishedJobsChange(cached, publishedJobsMeta);
-      }
-      if (!ev.running && isSelfCheckAllPassed(ev.items)) {
-        const key = `${ev.checked_at}:${ev.items.length}`;
-        if (autoTransitionedKeyRef.current !== key) {
-          autoTransitionedKeyRef.current = key;
-          setStep1Open(false);
-          if (!isActiveRun) {
-            setStep2Open(true);
-          }
-          void hydrateCachedJobsAndConfigs(cached);
-        }
       }
     };
 
@@ -385,7 +465,7 @@ export function HostingTab({
       active = false;
       unlisten?.();
     };
-  }, [hydrateCachedJobsAndConfigs, isActiveRun, onPublishedJobsChange, publishedJobsMeta]);
+  }, [onPublishedJobsChange, publishedJobsMeta]);
 
   // Fallback polling of `system.self_check_status` while self-check is running
   useEffect(() => {
@@ -396,7 +476,13 @@ export function HostingTab({
         .systemSelfCheckStatus()
         .then((snap) => {
           if (active && snap && Array.isArray(snap.items) && snap.items.length > 0) {
+            latestBackendSelfCheckRef.current = snap;
             setSelfCheckProgress(snap);
+            setVisualQueue((prev) =>
+              prev.animating
+                ? advanceVisualQueue(prev, snap.items, Date.now(), SELF_CHECK_STEP_ANIMATION_MS)
+                : prev,
+            );
           }
         })
         .catch(() => {});
@@ -407,8 +493,59 @@ export function HostingTab({
     };
   }, [busyAction]);
 
-  // Resolve unified ordered self-check light items
+  // Controlled visual pacing ticker (animation-first, reality-gated: ~460ms per passed item)
+  useEffect(() => {
+    if (!visualQueue.animating) return;
+    const id = window.setInterval(() => {
+      const latest = latestBackendSelfCheckRef.current;
+      setVisualQueue((prev) =>
+        advanceVisualQueue(
+          prev,
+          latest?.items ?? null,
+          Date.now(),
+          SELF_CHECK_STEP_ANIMATION_MS,
+        ),
+      );
+    }, 80);
+    return () => window.clearInterval(id);
+  }, [visualQueue.animating]);
+
+  // Dwell 700ms on the green "自检全部通过" banner before auto-collapsing Step 1 & expanding Step 2
+  useEffect(() => {
+    const latest = latestBackendSelfCheckRef.current ?? selfCheckProgress;
+    if (!visualQueue.visualAllPassed || visualQueue.animating) return;
+    if (latest?.running) return;
+    const key = `${latest?.checked_at ?? ''}:${visualQueue.backendItems.length}`;
+    if (!key || autoTransitionedKeyRef.current === key) return;
+    autoTransitionedKeyRef.current = key;
+    if (collapseTimerRef.current !== null) {
+      window.clearTimeout(collapseTimerRef.current);
+    }
+    const cached = latest?.cached_open_jobs ?? latest?.published_jobs;
+    collapseTimerRef.current = window.setTimeout(() => {
+      collapseTimerRef.current = null;
+      setStep1Open(false);
+      if (!isActiveRun) {
+        setStep2Open(true);
+      }
+      void hydrateCachedJobsAndConfigs(cached);
+    }, SELF_CHECK_ALL_PASSED_DWELL_MS);
+  }, [visualQueue.visualAllPassed, visualQueue.animating, visualQueue.backendItems.length, selfCheckProgress, hydrateCachedJobsAndConfigs, isActiveRun]);
+
+  useEffect(() => {
+    return () => {
+      if (collapseTimerRef.current !== null) {
+        window.clearTimeout(collapseTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Resolve unified ordered self-check light items (driven by visual stepping queue)
   const lightItems: SelfCheckProgressItem[] = useMemo(() => {
+    const visual = deriveVisualSelfCheckItems(visualQueue);
+    if (visual.length > 0) {
+      return visual;
+    }
     if (selfCheckProgress && selfCheckProgress.items.length > 0) {
       return selfCheckProgress.items;
     }
@@ -427,7 +564,7 @@ export function HostingTab({
       }));
     }
     return [];
-  }, [selfCheckProgress, selfCheck]);
+  }, [visualQueue, selfCheckProgress, selfCheck]);
 
   const legacyActionByKey = useMemo(() => {
     const map = new Map<string, SelfCheckItem>();
@@ -438,9 +575,10 @@ export function HostingTab({
     return map;
   }, [selfCheck]);
 
-  const allSelfCheckPassed = isSelfCheckAllPassed(lightItems);
+  const allSelfCheckPassed = isSelfCheckAllPassed(lightItems) && !visualQueue.animating;
   const anySelfCheckFailed = lightItems.some((it) => it.status === 'failed');
-  const isSelfCheckRunning = busyAction === 'check' || Boolean(selfCheckProgress?.running);
+  const isSelfCheckRunning =
+    busyAction === 'check' || Boolean(selfCheckProgress?.running) || visualQueue.animating;
 
   const step1Summary = isSelfCheckRunning
     ? '检查中'
@@ -540,7 +678,21 @@ export function HostingTab({
 
   const handleSelfCheck = async () => {
     if (isRunning) return;
+    if (collapseTimerRef.current !== null) {
+      window.clearTimeout(collapseTimerRef.current);
+      collapseTimerRef.current = null;
+    }
+    autoTransitionedKeyRef.current = '';
+    setStep1Open(true);
     setBusyAction('check');
+    const startedQueue = createActiveVisualQueue(Date.now());
+    setVisualQueue(startedQueue);
+    latestBackendSelfCheckRef.current = {
+      ok: null,
+      running: true,
+      checked_at: '',
+      items: startedQueue.backendItems,
+    };
     try {
       const result = await ipc.systemSelfCheck({
         include_screenshot: true,
@@ -552,6 +704,7 @@ export function HostingTab({
       const hostingBlock = result.items.find((item) => item.key === 'hosting_run_active');
       if (hostingBlock) {
         onNotify(hostingBlock.detail, 'warn');
+        setVisualQueue(createSettledVisualQueue([]));
         return;
       }
       setSelfCheck(result);
@@ -579,16 +732,13 @@ export function HostingTab({
         cached_open_jobs: nextOpenJobs,
         published_jobs: nextOpenJobs,
       };
+      latestBackendSelfCheckRef.current = finalProgress;
       setSelfCheckProgress(finalProgress);
+      setVisualQueue((prev) =>
+        advanceVisualQueue(prev, finalItems, Date.now(), SELF_CHECK_STEP_ANIMATION_MS),
+      );
 
       const allPassed = isSelfCheckAllPassed(finalItems);
-      if (allPassed) {
-        autoTransitionedKeyRef.current = `${result.checked_at}:${finalItems.length}`;
-        setStep1Open(false);
-        setStep2Open(true);
-        await hydrateCachedJobsAndConfigs(nextOpenJobs);
-      }
-
       if (result.update_check?.ready_to_restart) {
         onNotify(
           `发现并已自动校验新版本 v${result.update_check.latest_version}，点击自检明细中的「立即重启并更新」即可升级`,
@@ -597,12 +747,13 @@ export function HostingTab({
       } else {
         onNotify(
           allPassed
-            ? '一键自检全部通过，已自动展开第二步「岗位映射填写」'
+            ? '一键自检全部通过，即将自动展开第二步「岗位映射填写」'
             : '自检发现待处理项，请按下方红色异常提示处理',
           allPassed ? 'info' : 'warn',
         );
       }
     } catch (err) {
+      setVisualQueue((prev) => createSettledVisualQueue(prev.backendItems));
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setBusyAction(null);
@@ -726,9 +877,17 @@ export function HostingTab({
         onNotify(`检测到旧版进程冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
         return;
       }
+      const followupPayload = {
+        followup_after_greeting: followupTriggers.followup_after_greeting,
+        followup_at_time_enabled: followupTriggers.followup_at_time_enabled,
+        ...(isValidFollowupTime(followupTriggers.followup_at_time)
+          ? { followup_at_time: followupTriggers.followup_at_time.trim() }
+          : {}),
+      };
       const savedSnap = await ipc.platformJobConfigsSave({
         boss_account_label: accountLabel,
         items: configs,
+        ...followupPayload,
       });
       if (savedSnap?.ok && Array.isArray(savedSnap.items)) {
         setJobConfigs(savedSnap.items);
@@ -737,6 +896,7 @@ export function HostingTab({
         start_mode: 'normal',
         job_configs: configs,
         boss_account_label: accountLabel,
+        ...followupPayload,
       });
       const normalized = normalizeRunStatus(
         next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
@@ -808,6 +968,13 @@ export function HostingTab({
   };
 
   const handleOfflineStart = async () => {
+    if (
+      followupTriggers.followup_at_time_enabled &&
+      !isValidFollowupTime(followupTriggers.followup_at_time)
+    ) {
+      onNotify('定时跟进时间格式错误，请输入 24 小时制 HH:MM（如 18:00）', 'warn');
+      return;
+    }
     const jobId = resolveOfflineOrActiveJobId(false);
     if (!jobId) return;
     setBusyAction('start');
@@ -820,6 +987,11 @@ export function HostingTab({
       const next = await ipc.runStart(jobId, undefined, {
         boss_published_title: quotaJobTitle || undefined,
         auto_reply_enabled: true,
+        followup_after_greeting: followupTriggers.followup_after_greeting,
+        followup_at_time_enabled: followupTriggers.followup_at_time_enabled,
+        ...(isValidFollowupTime(followupTriggers.followup_at_time)
+          ? { followup_at_time: followupTriggers.followup_at_time.trim() }
+          : {}),
       });
       const normalized = normalizeRunStatus(
         next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
@@ -1204,6 +1376,21 @@ export function HostingTab({
                 </div>
               );
             })}
+            {allSelfCheckPassed && (
+              <div
+                className="selfcheck-all-passed-banner"
+                role="status"
+                data-testid="selfcheck-all-passed-banner"
+              >
+                <div className="selfcheck-all-passed-banner__title">
+                  <CheckCircle2 size={15} />
+                  <span>✅ 自检全部通过</span>
+                </div>
+                <div className="selfcheck-all-passed-banner__sub">
+                  {lightItems.length} 项环境检查与岗位缓存全部就绪
+                </div>
+              </div>
+            )}
           </div>
         ) : (
           <div className="empty-hint">
@@ -1220,6 +1407,8 @@ export function HostingTab({
           publishedJobs={publishedJobs}
           publishedJobsMeta={publishedJobsMeta}
           jobConfigs={jobConfigs}
+          followupTriggers={followupTriggers}
+          onFollowupTriggersChange={handleFollowupTriggersChange}
           publishedJobsLoading={busyAction === 'check' || busyAction === 'fetch_jobs'}
           publishedJobsDisabled={isRunning}
           isHostingRunning={isRunning}
@@ -1273,6 +1462,60 @@ export function HostingTab({
             jobTitle={quotaJobTitle}
             onNotify={onNotify}
           />
+          <div className="followup-trigger-box" data-testid="offline-followup-triggers">
+            <label className="job-action-check followup-trigger-row">
+              <input
+                type="checkbox"
+                checked={followupTriggers.followup_after_greeting}
+                disabled={busyAction !== null}
+                onChange={(e) =>
+                  handleFollowupTriggersChange({
+                    ...followupTriggers,
+                    followup_after_greeting: e.target.checked,
+                  })
+                }
+              />
+              <span>在招呼结束后跟进回复</span>
+            </label>
+            <div className="followup-trigger-time-row">
+              <label className="job-action-check">
+                <input
+                  type="checkbox"
+                  checked={followupTriggers.followup_at_time_enabled}
+                  disabled={busyAction !== null}
+                  onChange={(e) =>
+                    handleFollowupTriggersChange({
+                      ...followupTriggers,
+                      followup_at_time_enabled: e.target.checked,
+                    })
+                  }
+                />
+                <span>在</span>
+              </label>
+              <FocusSafeInput
+                type="text"
+                inputMode="numeric"
+                className={`followup-time-input ${
+                  followupTriggers.followup_at_time_enabled &&
+                  !isValidFollowupTime(followupTriggers.followup_at_time)
+                    ? 'is-invalid'
+                    : ''
+                }`}
+                aria-label="每日定时跟进时间"
+                placeholder="18:00"
+                maxLength={5}
+                disabled={busyAction !== null}
+                value={followupTriggers.followup_at_time}
+                onChange={(e) =>
+                  handleFollowupTriggersChange({
+                    ...followupTriggers,
+                    followup_at_time: e.target.value,
+                  })
+                }
+              />
+              <span className="followup-trigger-suffix">跟进回复</span>
+            </div>
+          </div>
           <button
             type="button"
             className="btn btn-primary full-width"
@@ -1517,37 +1760,55 @@ export function HostingTab({
       >
         {recentOutcomes && recentOutcomes.length > 0 ? (
           <div className="recent-outcomes-list">
-            {recentOutcomes.slice(0, 3).map((rec) => (
-              <div key={rec.id} className="recent-outcome-row">
-                <span
-                  className={`decision-pill ${
-                    rec.decision === 'sent'
-                      ? 'decision-pill--sent'
+            {recentOutcomes.slice(0, 3).map((rec) => {
+              const candidateName = resolveOutcomeCandidateName(rec);
+              return (
+                <button
+                  key={rec.id}
+                  type="button"
+                  className="recent-outcome-row recent-outcome-row--clickable"
+                  title={`点击查看 ${candidateName} 的截图简历与红绿关键词高亮`}
+                  onClick={() =>
+                    setSelectedResumeModal({ record: rec, nameOverride: candidateName })
+                  }
+                >
+                  <span
+                    className={`decision-pill ${
+                      rec.decision === 'sent'
+                        ? 'decision-pill--sent'
+                        : rec.decision === 'review'
+                          ? 'decision-pill--review'
+                          : 'decision-pill--skipped'
+                    }`}
+                  >
+                    {rec.decision === 'sent'
+                      ? '已招呼'
                       : rec.decision === 'review'
-                        ? 'decision-pill--review'
-                        : 'decision-pill--skipped'
-                  }`}
-                >
-                  {rec.decision === 'sent'
-                    ? '已招呼'
-                    : rec.decision === 'review'
-                      ? '转人工'
-                      : '已跳过'}
-                </span>
-                <span className="recent-outcome-alias">{resolveOutcomeCandidateName(rec)}</span>
-                <span
-                  className="recent-outcome-reason"
-                  title={formatRecordReason(rec.reason_zh, '判定已记录')}
-                >
-                  {formatRecordReason(rec.reason_zh, '判定已记录')}
-                </span>
-              </div>
-            ))}
+                        ? '转人工'
+                        : '已跳过'}
+                  </span>
+                  <span className="recent-outcome-alias">{candidateName}</span>
+                  <span
+                    className="recent-outcome-reason"
+                    title={formatRecordReason(rec.reason_zh, '判定已记录')}
+                  >
+                    {formatRecordReason(rec.reason_zh, '判定已记录')}
+                  </span>
+                  <FileImage size={12} className="recent-outcome-resume-icon" aria-hidden="true" />
+                </button>
+              );
+            })}
           </div>
         ) : (
           <div className="empty-hint">开始托管后，此处实时展示最近 3 位候选人的判定与原因。</div>
         )}
       </CollapsibleCard>
+
+      <ResumeScreenshotModal
+        record={selectedResumeModal?.record ?? null}
+        candidateNameOverride={selectedResumeModal?.nameOverride}
+        onClose={() => setSelectedResumeModal(null)}
+      />
     </div>
   );
 }

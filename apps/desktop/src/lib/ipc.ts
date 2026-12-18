@@ -7,6 +7,7 @@ import type {
   AnomalyStatusResult,
   AppConfigResult,
   AppConfigSavePayload,
+  BossJobsFetchStateEvent,
   BossPublishedJob,
   BossPublishedJobsResult,
   BossWindowEvent,
@@ -23,6 +24,10 @@ import type {
   ErrorReportStatusResult,
   ErrorReportSubmitPayload,
   ErrorReportSubmitResult,
+  FollowupConfig,
+  FollowupConfigResult,
+  FollowupDateRange,
+  FollowupStatusResult,
   ForceCurrentDialogReplyResult,
   GreetingQuota,
   GreetingRecordItem,
@@ -52,6 +57,7 @@ import type {
   ReplyHostingStatus,
   ReplyQueueEvent,
   ReplyRecordsResult,
+  ResumeImageResult,
   RunPhase,
   RunStatusResult,
   ScopedRunMetrics,
@@ -301,6 +307,8 @@ export function normalizeRunStatus(
 interface PreviewEventHandlers {
   onRunState?: (payload: RunStatusResult) => void;
   onReplyQueue?: (payload: ReplyQueueEvent) => void;
+  onFollowupProgress?: (payload: FollowupStatusResult) => void;
+  onBossJobsFetchState?: (payload: BossJobsFetchStateEvent) => void;
   onBossWindow?: (payload: BossWindowEvent) => void;
   onLog?: (payload: LogEntry) => void;
   onHealthAlert?: (payload: HealthAlertEvent) => void;
@@ -338,6 +346,8 @@ const previewState: {
   jobs: JobSummary[];
   publishedJobs: BossPublishedJob[];
   jobConfigs: JobConfigItem[];
+  followupConfig: FollowupConfig;
+  followupStatus: FollowupStatusResult;
   selfCheckProgress: SelfCheckProgressEvent;
   previewHasSecondaryDisplay: boolean;
   previewSwitchVerified: boolean;
@@ -509,6 +519,58 @@ const previewState: {
       greet_completed: 0,
     },
   ],
+  followupConfig: {
+    date_range: 'today',
+    reply_peer_read_unreplied: true,
+    reply_we_unreplied: true,
+    followup_after_greeting: true,
+    followup_at_time_enabled: false,
+    followup_at_time: '18:00',
+  },
+  followupStatus: {
+    ok: true,
+    state: 'idle',
+    run_id: '',
+    trigger: '',
+    started_at: '',
+    finished_at: '',
+    current_candidate: '',
+    current_job_title: '',
+    current_stage: 'idle',
+    message: '跟进回复待机中（预览模式）',
+    stop_reason: '',
+    config: {
+      date_range: 'today',
+      reply_peer_read_unreplied: true,
+      reply_we_unreplied: true,
+      followup_after_greeting: true,
+      followup_at_time_enabled: false,
+      followup_at_time: '18:00',
+    },
+    stats: {
+      scanned: 0,
+      in_range: 0,
+      opened: 0,
+      history_synced: 0,
+      replied_we_unreplied: 0,
+      replied_peer_read: 0,
+      backfilled_sent_unread: 0,
+      backfill_skipped_dedup: 0,
+      exchange_triggered: 0,
+      exchange_succeeded: 0,
+      skipped: 0,
+      handoffs: 0,
+      errors: 0,
+    },
+    scheduler: {
+      followup_after_greeting: true,
+      followup_at_time_enabled: false,
+      followup_at_time: '18:00',
+      last_scheduled_date: '',
+      last_scheduled_triggered_at: '',
+      pending_scheduled: false,
+    },
+  },
   selfCheckProgress: {
     ok: null,
     running: false,
@@ -2070,6 +2132,129 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         message: '暂无待补传的离线错误报告',
       } satisfies ErrorReportFlushResult as T;
 
+    case 'run.resume_image': {
+      const p = String(params.path || '').trim();
+      if (!p) {
+        return { ok: false, code: 'missing_path', message: '未提供本地简历截图路径' } satisfies ResumeImageResult as T;
+      }
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000"><rect width="800" height="1000" fill="#ffffff"/><text x="48" y="80" font-size="28" fill="#0f172a">简历预览（本地缓存演示）</text></svg>`;
+      return {
+        ok: true,
+        data_url: `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`,
+        mime_type: 'image/svg+xml',
+        byte_size: svg.length,
+        path: p,
+      } satisfies ResumeImageResult as T;
+    }
+
+    case 'followup.config.get': {
+      const cfg = structuredClone(previewState.followupConfig);
+      return {
+        ok: true,
+        config: cfg,
+        ...cfg,
+      } satisfies FollowupConfigResult as T;
+    }
+
+    case 'followup.config.save': {
+      const raw =
+        (params.config && typeof params.config === 'object'
+          ? (params.config as Record<string, unknown>)
+          : params.followup_config && typeof params.followup_config === 'object'
+            ? (params.followup_config as Record<string, unknown>)
+            : params) ?? {};
+      const next: FollowupConfig = { ...previewState.followupConfig };
+      if (raw.date_range !== undefined) {
+        const dr = String(raw.date_range) as FollowupDateRange;
+        if (dr !== 'today' && dr !== 'recent_3d' && dr !== 'all') {
+          throw new Error('invalid_followup_date_range');
+        }
+        next.date_range = dr;
+      }
+      if (raw.reply_peer_read_unreplied !== undefined) {
+        next.reply_peer_read_unreplied = Boolean(raw.reply_peer_read_unreplied);
+      }
+      if (raw.reply_we_unreplied !== undefined) {
+        next.reply_we_unreplied = Boolean(raw.reply_we_unreplied);
+      }
+      if (raw.followup_after_greeting !== undefined) {
+        next.followup_after_greeting = Boolean(raw.followup_after_greeting);
+      }
+      if (raw.followup_at_time_enabled !== undefined) {
+        next.followup_at_time_enabled = Boolean(raw.followup_at_time_enabled);
+      }
+      if (raw.followup_at_time !== undefined) {
+        const tm = String(raw.followup_at_time).trim();
+        if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(tm)) {
+          throw new Error('invalid_followup_at_time');
+        }
+        next.followup_at_time = tm;
+      }
+      previewState.followupConfig = next;
+      previewState.followupStatus = {
+        ...previewState.followupStatus,
+        config: structuredClone(next),
+        scheduler: {
+          ...previewState.followupStatus.scheduler,
+          followup_after_greeting: next.followup_after_greeting,
+          followup_at_time_enabled: next.followup_at_time_enabled,
+          followup_at_time: next.followup_at_time,
+        },
+      };
+      return {
+        ok: true,
+        config: structuredClone(next),
+        ...structuredClone(next),
+      } satisfies FollowupConfigResult as T;
+    }
+
+    case 'followup.start': {
+      const cfg: FollowupConfig = {
+        ...previewState.followupConfig,
+        ...(params.date_range ? { date_range: String(params.date_range) as FollowupDateRange } : {}),
+        ...(params.reply_peer_read_unreplied !== undefined
+          ? { reply_peer_read_unreplied: Boolean(params.reply_peer_read_unreplied) }
+          : {}),
+        ...(params.reply_we_unreplied !== undefined
+          ? { reply_we_unreplied: Boolean(params.reply_we_unreplied) }
+          : {}),
+      };
+      previewState.followupStatus = {
+        ...previewState.followupStatus,
+        ok: true,
+        state: 'running',
+        run_id: `followup-${Date.now().toString(16)}`,
+        trigger: String(params.trigger || 'manual'),
+        started_at: new Date().toISOString(),
+        finished_at: '',
+        current_candidate: '示例候选人',
+        current_job_title: '数控车床操作工',
+        current_stage: 'scanning',
+        message: '正在按所选日期范围扫描沟通列表（预览模式）',
+        stop_reason: '',
+        config: cfg,
+      };
+      emitPreviewEvent('onFollowupProgress', structuredClone(previewState.followupStatus));
+      return structuredClone(previewState.followupStatus) as T;
+    }
+
+    case 'followup.stop': {
+      previewState.followupStatus = {
+        ...previewState.followupStatus,
+        ok: true,
+        state: 'stopped',
+        finished_at: new Date().toISOString(),
+        current_stage: 'stopped',
+        message: '已手动停止跟进回复',
+        stop_reason: 'manual_stop',
+      };
+      emitPreviewEvent('onFollowupProgress', structuredClone(previewState.followupStatus));
+      return structuredClone(previewState.followupStatus) as T;
+    }
+
+    case 'followup.status':
+      return structuredClone(previewState.followupStatus) as T;
+
     default:
       throw new Error(`Unsupported preview RPC method: ${method}`);
   }
@@ -2222,6 +2407,10 @@ export const ipc = {
       clear_anomalies?: boolean;
       job_configs?: JobConfigItem[];
       boss_account_label?: string;
+      followup_after_greeting?: boolean;
+      followup_at_time_enabled?: boolean;
+      followup_at_time?: string;
+      followup_config?: Partial<FollowupConfig>;
     },
   ) =>
     rpcCall<RunStatusResult>('run.start', {
@@ -2240,6 +2429,16 @@ export const ipc = {
         : {}),
       ...(options?.start_mode ? { start_mode: options.start_mode } : {}),
       ...(options?.clear_anomalies !== undefined ? { clear_anomalies: options.clear_anomalies } : {}),
+      ...(options?.followup_after_greeting !== undefined
+        ? { followup_after_greeting: options.followup_after_greeting }
+        : {}),
+      ...(options?.followup_at_time_enabled !== undefined
+        ? { followup_at_time_enabled: options.followup_at_time_enabled }
+        : {}),
+      ...(options?.followup_at_time !== undefined
+        ? { followup_at_time: options.followup_at_time }
+        : {}),
+      ...(options?.followup_config ? { followup_config: options.followup_config } : {}),
     }),
   runForceStartFromCurrentResume: (options?: {
     job_id?: string;
@@ -2275,6 +2474,25 @@ export const ipc = {
     limit?: number;
     offset?: number;
   }) => rpcCall<GreetingRecordsResult>('run.greeting_records', options ?? {}),
+  runResumeImage: (path: string) =>
+    rpcCall<ResumeImageResult>('run.resume_image', { path }),
+
+  // --- Followup reply & scheduling ---
+  followupConfigGet: () => rpcCall<FollowupConfigResult>('followup.config.get'),
+  followupConfigSave: (patch: Partial<FollowupConfig>) =>
+    rpcCall<FollowupConfigResult>(
+      'followup.config.save',
+      patch as unknown as Record<string, unknown>,
+    ),
+  followupStart: (options?: {
+    date_range?: FollowupDateRange;
+    reply_peer_read_unreplied?: boolean;
+    reply_we_unreplied?: boolean;
+    trigger?: 'manual' | 'after_greeting' | 'scheduled';
+  }) => rpcCall<FollowupStatusResult>('followup.start', (options ?? {}) as Record<string, unknown>),
+  followupStop: (options?: { join_timeout?: number }) =>
+    rpcCall<FollowupStatusResult>('followup.stop', (options ?? {}) as Record<string, unknown>),
+  followupStatus: () => rpcCall<FollowupStatusResult>('followup.status'),
 
   // --- Reply hosting, force-current dialog, mappings, takeovers & records ---
   replyStatus: () => rpcCall<ReplyHostingStatus>('reply.status'),
@@ -2374,6 +2592,10 @@ export const ipc = {
     boss_account_label?: string;
     mapping_date?: string;
     items: JobConfigItem[];
+    followup_after_greeting?: boolean;
+    followup_at_time_enabled?: boolean;
+    followup_at_time?: string;
+    followup_config?: Partial<FollowupConfig>;
   }) =>
     rpcCall<JobConfigsSnapshot>(
       'platform.job_configs.save',
@@ -2748,9 +2970,33 @@ export const ipc = {
     return listen<SelfCheckProgressEvent>('event:self_check_progress', (e) => callback(e.payload));
   },
 
+  onFollowupProgress: (callback: (payload: FollowupStatusResult) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) {
+      const handler: PreviewEventHandlers = { onFollowupProgress: callback };
+      previewSubscribers.add(handler);
+      return Promise.resolve(() => {
+        previewSubscribers.delete(handler);
+      });
+    }
+    return listen<FollowupStatusResult>('event:followup_progress', (e) => callback(e.payload));
+  },
+
+  onBossJobsFetchState: (callback: (payload: BossJobsFetchStateEvent) => void): Promise<UnlistenFn> => {
+    if (!isTauriRuntime()) {
+      const handler: PreviewEventHandlers = { onBossJobsFetchState: callback };
+      previewSubscribers.add(handler);
+      return Promise.resolve(() => {
+        previewSubscribers.delete(handler);
+      });
+    }
+    return listen<BossJobsFetchStateEvent>('event:boss_jobs_fetch_state', (e) => callback(e.payload));
+  },
+
   subscribeEvents: async (handlers: {
     onRunState?: (payload: RunStatusResult) => void;
     onReplyQueue?: (payload: ReplyQueueEvent) => void;
+    onFollowupProgress?: (payload: FollowupStatusResult) => void;
+    onBossJobsFetchState?: (payload: BossJobsFetchStateEvent) => void;
     onBossWindow?: (payload: BossWindowEvent) => void;
     onLog?: (payload: LogEntry) => void;
     onHealthAlert?: (payload: HealthAlertEvent) => void;
@@ -2773,6 +3019,20 @@ export const ipc = {
     if (handlers.onReplyQueue) {
       unlisteners.push(
         await listen<ReplyQueueEvent>('event:reply_queue', (e) => handlers.onReplyQueue?.(e.payload)),
+      );
+    }
+    if (handlers.onFollowupProgress) {
+      unlisteners.push(
+        await listen<FollowupStatusResult>('event:followup_progress', (e) =>
+          handlers.onFollowupProgress?.(e.payload),
+        ),
+      );
+    }
+    if (handlers.onBossJobsFetchState) {
+      unlisteners.push(
+        await listen<BossJobsFetchStateEvent>('event:boss_jobs_fetch_state', (e) =>
+          handlers.onBossJobsFetchState?.(e.payload),
+        ),
       );
     }
     if (handlers.onBossWindow) {

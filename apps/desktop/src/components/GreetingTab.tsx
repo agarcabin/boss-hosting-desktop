@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Clock,
   Copy,
+  FileImage,
   Filter,
   FolderOpen,
   RefreshCw,
@@ -30,6 +31,7 @@ import { greetingRecordView } from '../lib/recordMeta';
 import { resolveWordbookVersionText } from '../lib/wordbookNotice';
 import { CollapsibleCard } from './CollapsibleCard';
 import { JobsTab } from './JobsTab';
+import { ResumeScreenshotModal } from './ResumeScreenshotModal';
 import { WordbookVersionNotice } from './WordbookVersionNotice';
 
 export type GreetingSubTab = 'settings' | 'records';
@@ -100,6 +102,7 @@ export function GreetingTab({
   const [page, setPage] = useState(0);
   const [summaryCopied, setSummaryCopied] = useState<boolean>(false);
   const [refreshingWb, setRefreshingWb] = useState<boolean>(false);
+  const [selectedResumeRecord, setSelectedResumeRecord] = useState<GreetingRecordItem | null>(null);
   const [offlineSectionOpen, setOfflineSectionOpen] = useState<boolean>(
     Boolean(platformStatus.offline_mode),
   );
@@ -392,7 +395,7 @@ export function GreetingTab({
                 const badge = decisionBadgeMeta(item.decision);
                 const view = greetingRecordView(item);
                 return (
-                  <article key={item.id} className="record-card">
+                  <article key={item.id} className="record-card record-card--clickable">
                     <div className="record-card__top">
                       <div className="record-card__who">
                         <span className={`decision-pill ${badge.cls}`}>
@@ -401,7 +404,15 @@ export function GreetingTab({
                           {item.decision === 'review' && <AlertTriangle size={10} />}
                           {badge.label}
                         </span>
-                        <span className="record-card__alias">{view.displayName}</span>
+                        <button
+                          type="button"
+                          className="record-card__alias-btn"
+                          title={`点击查看 ${view.displayName} 的截图简历与红绿关键词高亮`}
+                          onClick={() => setSelectedResumeRecord(item)}
+                        >
+                          <span className="record-card__alias">{view.displayName}</span>
+                          <FileImage size={11} className="record-card__resume-icon" aria-hidden="true" />
+                        </button>
                         {item.score !== null && (
                           <span className="record-card__score">{item.score}分</span>
                         )}
@@ -417,7 +428,13 @@ export function GreetingTab({
                       <div className="record-card__job">岗位：{item.job_title}</div>
                     )}
 
-                    <div className="record-card__reason">{formatRecordReason(item.reason_zh, badge.label)}</div>
+                    <button
+                      type="button"
+                      className="record-card__reason-btn"
+                      onClick={() => setSelectedResumeRecord(item)}
+                    >
+                      <div className="record-card__reason">{formatRecordReason(item.reason_zh, badge.label)}</div>
+                    </button>
 
                     <details className="record-details">
                       <summary>判定详情</summary>
@@ -454,6 +471,11 @@ export function GreetingTab({
           )}
         </CollapsibleCard>
       )}
+
+      <ResumeScreenshotModal
+        record={selectedResumeRecord}
+        onClose={() => setSelectedResumeRecord(null)}
+      />
     </div>
   );
 }

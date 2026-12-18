@@ -2,6 +2,7 @@ pub mod alerts;
 pub mod dock_geometry;
 pub mod dock_manager;
 mod engine_digest;
+pub mod fetch_overlay;
 pub mod sidecar;
 pub mod single_instance;
 mod startup;
@@ -21,6 +22,7 @@ use crate::dock_geometry::{
     DockMode, MIN_WINDOW_PHYSICAL_HEIGHT, MIN_WINDOW_PHYSICAL_WIDTH,
 };
 use crate::dock_manager::{BossWindowEvent, DockManager};
+use crate::fetch_overlay::BossFetchOverlayManager;
 use crate::sidecar::SidecarManager;
 use crate::single_instance::{detect_legacy_conflicts, SingleInstanceGuard};
 use crate::updater::{verify_release_artifact, UpdateManifest};
@@ -38,6 +40,7 @@ pub fn tauri_event_name(rpc_method: &str) -> String {
 
 pub struct AppState {
     pub dock: DockManager,
+    pub fetch_overlay: BossFetchOverlayManager,
     pub sidecar: SidecarManager,
     pub legacy_conflicts: Mutex<Vec<String>>,
     pub exit_cleanup_started: AtomicBool,
@@ -497,7 +500,8 @@ pub fn run_exit_cleanup<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
 
-    // Step 0: Hide top floating HUD bar cleanly before restoring primary layout.
+    // Step 0: Hide any active BOSS fetch overlay and top floating HUD bar cleanly.
+    state.fetch_overlay.force_hide();
     let _ = set_hud_bar_visible_inner(app, false);
 
     // Step 1: Restore pinned BOSS geometry and pull BOSS + app window safely onto primary work area.
@@ -572,6 +576,7 @@ fn run_application() {
 
     let app_state = AppState {
         dock: DockManager::new(),
+        fetch_overlay: BossFetchOverlayManager::new(),
         sidecar: SidecarManager::new(),
         legacy_conflicts: Mutex::new(initial_conflicts.clone()),
         exit_cleanup_started: AtomicBool::new(false),

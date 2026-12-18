@@ -642,6 +642,10 @@ mod win_pipe {
 
             let run_result = run_single_session(&app, &shared, &python_exe, &script_path);
             shared.connected.store(false, Ordering::SeqCst);
+            {
+                use tauri::Manager;
+                app.state::<crate::AppState>().fetch_overlay.force_hide();
+            }
             if let Ok(mut tx_slot) = shared.outbound_tx.lock() {
                 *tx_slot = None;
             }
@@ -846,6 +850,11 @@ mod win_pipe {
                             let _ = app.emit(&tauri_ev, &params);
                             if method == "event.health_alert" {
                                 let _ = crate::alerts::handle_incoming_health_alert(app, &params);
+                            } else if method == "event.boss_jobs_fetch_state" {
+                                use tauri::Manager;
+                                let app_state = app.state::<crate::AppState>();
+                                let fallback_hwnd = app_state.dock.current_boss_hwnd();
+                                app_state.fetch_overlay.handle_event(&params, fallback_hwnd);
                             }
                         }
                     }
@@ -994,6 +1003,8 @@ mod tests {
             "event.log",
             "event.health_alert",
             "event.update_status",
+            "event.followup_progress",
+            "event.boss_jobs_fetch_state",
         ] {
             let mapped = crate::tauri_event_name(rpc_ev);
             assert!(

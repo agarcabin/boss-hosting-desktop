@@ -63,7 +63,7 @@ export function CollapsibleCard({
       data-testid={testId}
       data-open={isOpen ? 'true' : 'false'}
     >
-      <div className="collapsible-card__header">
+      <div className={`collapsible-card__header ${headerActions ? 'has-actions' : ''}`.trim()}>
         <button
           type="button"
           className="collapsible-card__trigger"
@@ -73,7 +73,7 @@ export function CollapsibleCard({
           <span className="collapsible-card__title-group">
             {stepBadge && <span className="collapsible-card__step">{stepBadge}</span>}
             {icon && <span className="collapsible-card__icon" aria-hidden="true">{icon}</span>}
-            <span className="collapsible-card__title">{title}</span>
+            <span className="collapsible-card__title" title={title}>{title}</span>
           </span>
           <span className="collapsible-card__meta">
             {showSummary && (

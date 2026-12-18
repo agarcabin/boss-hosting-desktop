@@ -243,6 +243,10 @@ export interface JobConfigsSnapshot {
   total_greet_target: number;
   auto_greet_job_count: number;
   auto_reply_job_count: number;
+  followup_after_greeting?: boolean;
+  followup_at_time_enabled?: boolean;
+  followup_at_time?: string;
+  followup_config?: FollowupConfig;
 }
 
 export interface BossPublishedJobsResult {
@@ -463,7 +467,89 @@ export interface GreetingRecordItem {
   duration_seconds: number | null;
   ai_decision: string;
   resume_image_path?: string | null;
+  resume_image_url?: string | null;
+  resume_summary?: string | null;
   resume_highlights?: ResumeHighlights | null;
+}
+
+export interface ResumeImageResult {
+  ok: boolean;
+  data_url?: string;
+  mime_type?: string;
+  byte_size?: number;
+  path?: string;
+  code?: string;
+  message?: string;
+}
+
+export type FollowupDateRange = 'today' | 'recent_3d' | 'all';
+
+export interface FollowupConfig {
+  date_range: FollowupDateRange;
+  reply_peer_read_unreplied: boolean;
+  reply_we_unreplied: boolean;
+  followup_after_greeting: boolean;
+  followup_at_time_enabled: boolean;
+  followup_at_time: string;
+}
+
+export interface FollowupConfigResult extends FollowupConfig {
+  ok: boolean;
+  config: FollowupConfig;
+}
+
+export interface FollowupStats {
+  scanned: number;
+  in_range: number;
+  opened: number;
+  history_synced: number;
+  replied_we_unreplied: number;
+  replied_peer_read: number;
+  backfilled_sent_unread: number;
+  backfill_skipped_dedup: number;
+  exchange_triggered: number;
+  exchange_succeeded: number;
+  skipped: number;
+  handoffs: number;
+  errors: number;
+}
+
+export interface FollowupSchedulerState {
+  followup_after_greeting: boolean;
+  followup_at_time_enabled: boolean;
+  followup_at_time: string;
+  last_scheduled_date: string;
+  last_scheduled_triggered_at: string;
+  pending_scheduled: boolean;
+}
+
+export interface FollowupStatusResult {
+  ok: boolean;
+  state: 'idle' | 'running' | 'stopping' | 'completed' | 'stopped' | 'frozen' | 'error' | string;
+  run_id: string;
+  trigger: 'manual' | 'after_greeting' | 'scheduled' | '' | string;
+  started_at: string;
+  finished_at: string;
+  current_candidate: string;
+  current_job_title: string;
+  current_stage:
+    | 'idle'
+    | 'scanning'
+    | 'opening'
+    | 'syncing_history'
+    | 'replying'
+    | 'finished'
+    | 'stopped'
+    | 'frozen'
+    | 'error'
+    | string;
+  message: string;
+  stop_reason: string;
+  config: FollowupConfig;
+  stats: FollowupStats;
+  scheduler: FollowupSchedulerState;
+  active_alert?: ActiveAlert | null;
+  already_running?: boolean;
 }
 
 export interface GreetingRecordsResult {

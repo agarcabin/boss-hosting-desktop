@@ -18,6 +18,7 @@ Provides the complete RPC surface agreed with the Tauri 2 Rust/React host:
 from __future__ import annotations
 
 import argparse
+import base64
 from collections import Counter, deque
 import contextlib
 from datetime import datetime, timedelta, timezone
@@ -29,6 +30,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
@@ -359,6 +361,7 @@ class SidecarServer:
             "records.account": self._rpc_records_account,
             "statistics.operations": lambda _params: self.operation_counts.current(),
             "run.greeting_records": self._rpc_run_greeting_records,
+            "run.resume_image": self._rpc_run_resume_image,
             "reply.status": self._rpc_reply_status,
             "reply.start": self._rpc_reply_start,
             "reply.pause": self._rpc_reply_pause,
@@ -5677,6 +5680,8 @@ class SidecarServer:
                         "display": str(ev.get("display") or ""),
                         "display_label": str(ev.get("display_label") or ""),
                         "resume_image_path": str(ev.get("resume_image_path") or r["resume_image_path"] or "") or None,
+                        "resume_image_url": str(ev.get("resume_image_url") or ev.get("asset_url") or "") or None,
+                        "resume_summary": str(ev.get("resume_summary") or ev.get("electronic_text_preview") or "") or None,
                         "resume_highlights": ev.get("resume_highlights") if isinstance(ev.get("resume_highlights"), dict) else None,
                     }
                 )
@@ -5744,6 +5749,53 @@ class SidecarServer:
         if day:
             return "record_business_date(assessed_at) = ?", [day]
         return "1 = 1", []
+
+    def _rpc_run_resume_image(self, params: dict[str, Any]) -> dict[str, Any]:
+        raw_path = str(params.get("path") or "").strip()
+        if not raw_path:
+            return {"ok": False, "code": "missing_path", "message": "未提供本地简历截图路径"}
+        candidate = Path(raw_path)
+        ext = candidate.suffix.lower()
+        mime_map = {
+            ".webp": "image/webp",
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+        }
+        mime = mime_map.get(ext)
+        if not mime:
+            return {"ok": False, "code": "path_not_allowed", "message": "仅支持读取 WebP/PNG/JPG 简历截图文件"}
+        allowed_roots = [
+            state_paths.resume_capture_cache_dir().resolve(),
+            (state_paths.state_dir() / "resume-archive").resolve(),
+        ]
+        try:
+            if not candidate.exists():
+                return {"ok": False, "code": "not_found", "message": "本地简历截图缓存不存在或已清理"}
+            linfo = candidate.lstat()
+            if not stat.S_ISREG(linfo.st_mode) or bool(getattr(linfo, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return {"ok": False, "code": "path_not_allowed", "message": "不允许读取非普通文件或符号链接"}
+            resolved = candidate.resolve(strict=True)
+            in_allowed = any(
+                resolved == root or root in resolved.parents
+                for root in allowed_roots
+            )
+            if not in_allowed:
+                return {"ok": False, "code": "path_not_allowed", "message": "仅允许读取本机简历截图缓存目录中的图片文件"}
+            max_bytes = 12 * 1024 * 1024
+            if linfo.st_size > max_bytes:
+                return {"ok": False, "code": "file_too_large", "message": "简历截图文件超过 12MB 上限"}
+            data = resolved.read_bytes()
+        except OSError as exc:
+            return {"ok": False, "code": "read_failed", "message": f"读取本地简历截图失败：{exc}"}
+        encoded = base64.b64encode(data).decode("ascii")
+        return {
+            "ok": True,
+            "data_url": f"data:{mime};base64,{encoded}",
+            "mime_type": mime,
+            "byte_size": len(data),
+            "path": str(resolved),
+        }
 
     def _rpc_run_greeting_records(self, params: dict[str, Any]) -> dict[str, Any]:
         requested_run = str(params.get("run_id") or "").strip() or None

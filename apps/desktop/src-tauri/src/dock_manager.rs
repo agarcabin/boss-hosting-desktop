@@ -128,6 +128,20 @@ impl DockManager {
             .unwrap_or_default()
     }
 
+    pub fn current_boss_hwnd(&self) -> isize {
+        self.inner
+            .lock()
+            .map(|g| {
+                if let Some(snap) = g.last_snapshot.as_ref() {
+                    if snap.hwnd != 0 {
+                        return snap.hwnd;
+                    }
+                }
+                g.last_event.hwnd
+            })
+            .unwrap_or(0)
+    }
+
     pub fn is_standalone_auth(&self) -> bool {
         self.inner
             .lock()

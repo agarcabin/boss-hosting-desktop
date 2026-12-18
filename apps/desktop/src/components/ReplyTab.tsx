@@ -8,6 +8,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  Send,
   ShieldCheck,
   Sliders,
   Square,
@@ -15,6 +16,9 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  FollowupConfig,
+  FollowupDateRange,
+  FollowupStatusResult,
   ForceCurrentDialogReplyResult,
   ReplyHostingStatus,
   ReplyQueueEvent,
@@ -39,6 +43,63 @@ type ReplySubTab = 'settings' | 'records';
 const REPLY_FILTERS = { all: '全部', sent: '已回复', handoff: '待人工' } as const;
 type ReplyFilter = keyof typeof REPLY_FILTERS;
 
+const FOLLOWUP_DATE_RANGES: ReadonlyArray<{ key: FollowupDateRange; label: string }> = [
+  { key: 'today', label: '今日' },
+  { key: 'recent_3d', label: '近三日' },
+  { key: 'all', label: '所有' },
+];
+
+const DEFAULT_FOLLOWUP_CONFIG: FollowupConfig = {
+  date_range: 'today',
+  reply_peer_read_unreplied: true,
+  reply_we_unreplied: true,
+  followup_after_greeting: true,
+  followup_at_time_enabled: false,
+  followup_at_time: '18:00',
+};
+
+function followupStageLabel(stage: string): string {
+  switch (stage) {
+    case 'scanning':
+      return '扫描会话列表';
+    case 'opening':
+      return '打开目标会话';
+    case 'syncing_history':
+      return '同步全量聊天';
+    case 'replying':
+      return '生成并发送跟进';
+    case 'finished':
+      return '本轮已完成';
+    case 'stopped':
+      return '已手动停止';
+    case 'frozen':
+      return '异常已冻结';
+    case 'error':
+      return '执行异常';
+    default:
+      return '待机';
+  }
+}
+
+function followupStateBadge(state: string): { label: string; tone: 'neutral' | 'ok' | 'warn' | 'err' } {
+  switch (state) {
+    case 'running':
+      return { label: '跟进中', tone: 'ok' };
+    case 'stopping':
+      return { label: '停止中', tone: 'warn' };
+    case 'completed':
+      return { label: '已完成', tone: 'ok' };
+    case 'stopped':
+      return { label: '已停止', tone: 'neutral' };
+    case 'frozen':
+      return { label: '已冻结', tone: 'err' };
+    case 'error':
+      return { label: '异常', tone: 'err' };
+    default:
+      return { label: '待机', tone: 'neutral' };
+  }
+}
+
 interface ReplyTabProps {
   recordsAccount: string;
   replyQueue: ReplyQueueEvent;
@@ -61,6 +122,9 @@ export function ReplyTab({
   const [replyStatus, setReplyStatus] = useState<ReplyHostingStatus | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [forceResult, setForceResult] = useState<ForceCurrentDialogReplyResult | null>(null);
+  const [followupConfig, setFollowupConfig] = useState<FollowupConfig>(DEFAULT_FOLLOWUP_CONFIG);
+  const [followupStatus, setFollowupStatus] = useState<FollowupStatusResult | null>(null);
+  const [followupOpen, setFollowupOpen] = useState<boolean>(true);
 
   const refreshReplyStatus = useCallback(async () => {
     try {
@@ -96,6 +160,104 @@ export function ReplyTab({
   useEffect(() => {
     void refreshReplyStatus();
   }, [refreshReplyStatus, replyQueue.state, replyQueue.pending_count]);
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+
+    void Promise.allSettled([ipc.followupConfigGet(), ipc.followupStatus()]).then(
+      ([cfgRes, stRes]) => {
+        if (!active) return;
+        if (cfgRes.status === 'fulfilled' && cfgRes.value?.ok) {
+          setFollowupConfig({
+            ...DEFAULT_FOLLOWUP_CONFIG,
+            ...(cfgRes.value.config ?? cfgRes.value),
+          });
+        }
+        if (stRes.status === 'fulfilled' && stRes.value?.ok) {
+          setFollowupStatus(stRes.value);
+          if (stRes.value.config) {
+            setFollowupConfig((prev) => ({ ...prev, ...stRes.value.config }));
+          }
+        }
+      },
+    );
+
+    void ipc
+      .onFollowupProgress((payload) => {
+        if (!active || !payload) return;
+        setFollowupStatus(payload);
+        if (payload.config) {
+          setFollowupConfig((prev) => ({ ...prev, ...payload.config }));
+        }
+      })
+      .then((stop) => {
+        if (active) unlisten = stop;
+        else stop();
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleFollowupConfigPatch = async (patch: Partial<FollowupConfig>) => {
+    const next = { ...followupConfig, ...patch };
+    setFollowupConfig(next);
+    try {
+      const saved = await ipc.followupConfigSave(patch);
+      if (saved?.ok && saved.config) {
+        setFollowupConfig((prev) => ({ ...prev, ...saved.config }));
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleFollowupStart = async () => {
+    if (isGuestOnline) {
+      onNotify('当前账号无法启动跟进回复', 'warn');
+      return;
+    }
+    setBusyAction('followup_start');
+    try {
+      await ipc.followupConfigSave({
+        date_range: followupConfig.date_range,
+        reply_peer_read_unreplied: followupConfig.reply_peer_read_unreplied,
+        reply_we_unreplied: followupConfig.reply_we_unreplied,
+      });
+      const res = await ipc.followupStart({
+        date_range: followupConfig.date_range,
+        reply_peer_read_unreplied: followupConfig.reply_peer_read_unreplied,
+        reply_we_unreplied: followupConfig.reply_we_unreplied,
+        trigger: 'manual',
+      });
+      setFollowupStatus(res);
+      onNotify(
+        res.already_running ? '跟进回复正在运行中' : res.message || '已启动跟进回复',
+        'info',
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleFollowupStop = async () => {
+    setBusyAction('followup_stop');
+    try {
+      const res = await ipc.followupStop();
+      setFollowupStatus(res);
+      onNotify(res.message || '已请求停止跟进回复', 'info');
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const handleReplyControl = async (action: 'start' | 'pause' | 'resume' | 'stop') => {
     if (isGuestOnline && (action === 'start' || action === 'resume')) {
@@ -190,6 +352,13 @@ export function ReplyTab({
     ? resolveExactCandidateName(forceResult.candidate_name, forceResult.candidate_alias)
     : '';
 
+  const followupState = followupStatus?.state || 'idle';
+  const followupRunning = followupState === 'running' || followupState === 'stopping';
+  const followupBadge = followupStateBadge(followupState);
+  const followupStats = followupStatus?.stats;
+  const followupRepliedTotal =
+    (followupStats?.replied_we_unreplied ?? 0) + (followupStats?.replied_peer_read ?? 0);
+
   return (
     <div className="tab-stack">
       {/* Sub-navigation: 回复记录 / 回复设置 */}
@@ -220,6 +389,135 @@ export function ReplyTab({
           <span>回复设置</span>
         </button>
       </div>
+
+      {/* Collapsible Followup Reply Card (accessible in Reply tab) */}
+      <CollapsibleCard
+        title="跟进回复"
+        icon={<Send size={15} className="text-brand" />}
+        summary={
+          followupRunning
+            ? `${followupBadge.label} · 已跟进 ${followupRepliedTotal}`
+            : followupBadge.label
+        }
+        summaryTone={followupBadge.tone}
+        alwaysShowSummary
+        open={followupOpen}
+        onToggle={setFollowupOpen}
+        className="followup-card"
+        ariaLabel="跟进回复面板"
+        testId="followup-reply-card"
+      >
+        <div className="followup-range-row">
+          <span className="field-label">日期范围</span>
+          <div className="dashboard-scope-switch followup-range-switch" role="group" aria-label="跟进回复日期范围">
+            {FOLLOWUP_DATE_RANGES.map((opt) => (
+              <button
+                key={opt.key}
+                type="button"
+                aria-pressed={followupConfig.date_range === opt.key}
+                disabled={followupRunning}
+                className={`dashboard-scope-btn ${
+                  followupConfig.date_range === opt.key ? 'is-active' : ''
+                }`}
+                onClick={() => void handleFollowupConfigPatch({ date_range: opt.key })}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="followup-checks-row">
+          <label className="job-action-check">
+            <input
+              type="checkbox"
+              checked={followupConfig.reply_peer_read_unreplied}
+              disabled={followupRunning}
+              onChange={(e) =>
+                void handleFollowupConfigPatch({ reply_peer_read_unreplied: e.target.checked })
+              }
+            />
+            <span>对方已读未回</span>
+          </label>
+          <label className="job-action-check">
+            <input
+              type="checkbox"
+              checked={followupConfig.reply_we_unreplied}
+              disabled={followupRunning}
+              onChange={(e) =>
+                void handleFollowupConfigPatch({ reply_we_unreplied: e.target.checked })
+              }
+            />
+            <span>我方未回</span>
+          </label>
+        </div>
+
+        <div className="followup-legend-hint">
+          [已读]=对方已读未回、[送达]=仅只读补抓手机聊天记录不回复、无标记=我方未回
+        </div>
+
+        <div className="followup-action-row">
+          {!followupRunning ? (
+            <button
+              type="button"
+              className="btn btn-primary btn-sm full-width"
+              disabled={busyAction !== null || isGuestOnline}
+              onClick={() => void handleFollowupStart()}
+            >
+              <Play size={13} />
+              {busyAction === 'followup_start' ? '正在启动跟进回复...' : '启动跟进回复'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-danger btn-sm full-width"
+              disabled={busyAction !== null || followupState === 'stopping'}
+              onClick={() => void handleFollowupStop()}
+            >
+              <Square size={12} />
+              {followupState === 'stopping' || busyAction === 'followup_stop'
+                ? '正在停止跟进...'
+                : '停止跟进'}
+            </button>
+          )}
+        </div>
+
+        {followupStatus && (
+          <div className="followup-status-box" data-testid="followup-status-box">
+            <div className="followup-status-head">
+              <span className="followup-status-stage">
+                阶段：{followupStageLabel(followupStatus.current_stage)}
+              </span>
+              {followupStatus.current_candidate && (
+                <span className="followup-status-candidate" title={followupStatus.current_candidate}>
+                  当前：{followupStatus.current_candidate}
+                  {followupStatus.current_job_title ? `（${followupStatus.current_job_title}）` : ''}
+                </span>
+              )}
+            </div>
+            {followupStatus.message && (
+              <div className="followup-status-msg">{followupStatus.message}</div>
+            )}
+            <div className="followup-stats-grid">
+              <span className="followup-stat-chip">
+                已扫描 <strong>{followupStats?.scanned ?? 0}</strong>
+              </span>
+              <span className="followup-stat-chip">
+                已同步聊天 <strong>{followupStats?.history_synced ?? 0}</strong>
+              </span>
+              <span className="followup-stat-chip followup-stat-chip--ok">
+                已跟进 <strong>{followupRepliedTotal}</strong>
+              </span>
+              <span className="followup-stat-chip">
+                只读补抓 <strong>{followupStats?.backfilled_sent_unread ?? 0}</strong>
+              </span>
+              <span className="followup-stat-chip followup-stat-chip--brand">
+                触发加微 <strong>{followupStats?.exchange_triggered ?? 0}</strong>
+              </span>
+            </div>
+          </div>
+        )}
+      </CollapsibleCard>
 
       {subTab === 'settings' ? (
         <>
