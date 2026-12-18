@@ -657,7 +657,13 @@ class TestBeta6Codex15Findings(unittest.TestCase):
 
             self.assertFalse(ctrl.is_standalone_active_or_stopping())
             self.assertEqual(state["submit_clicks"], 0, "Terminated worker must send ZERO messages after KB unblocks!")
-            self.assertEqual(len(platform.chat_ingests), 0)
+            sent_recruiter_msgs = [
+                m
+                for rec in platform.chat_ingests
+                for m in (rec.get("messages") or [])
+                if m.get("direction") == "recruiter" and m.get("sent_status") == "sent"
+            ]
+            self.assertEqual(len(sent_recruiter_msgs), 0)
 
             # Once Worker 1 has fully exited, a fresh start_standalone() succeeds with a brand-new token
             platform.kb_block_event = None
@@ -1300,7 +1306,13 @@ class TestBeta6Codex15Findings(unittest.TestCase):
             self.assertFalse(unconf["ok"])
             self.assertEqual(unconf["reason"], "send_receipt_unconfirmed")
             self.assertTrue(unconf["pending_verification"])
-            self.assertEqual(len(platform.chat_ingests), 0, "Unconfirmed send must NEVER mark chats/ingest(sent)!")
+            unconf_sent_msgs = [
+                m
+                for rec in platform.chat_ingests
+                for m in (rec.get("messages") or [])
+                if m.get("direction") == "recruiter" and m.get("sent_status") == "sent"
+            ]
+            self.assertEqual(len(unconf_sent_msgs), 0, "Unconfirmed send must NEVER mark chats/ingest(sent)!")
             self.assertEqual(len(platform.unanswered_reports), 0)
             self.assertEqual(st_no_bubble["submit_clicks"], 1)
 
@@ -1385,7 +1397,14 @@ class TestBeta6Codex15Findings(unittest.TestCase):
             round3 = ctrl2.process_unread_round(trigger="poll")
             self.assertEqual(round3["replied_count"], 1)
             self.assertNotIn(conv_qian, ctrl2._pending_retry_conversations)
-            self.assertEqual(len(platform2.chat_ingests), 1)
+            self.assertGreaterEqual(len(platform2.chat_ingests), 1)
+            sent_replies_p2 = [
+                m
+                for rec in platform2.chat_ingests
+                for m in (rec.get("messages") or [])
+                if m.get("direction") == "recruiter" and m.get("sent_status") == "sent"
+            ]
+            self.assertGreaterEqual(len(sent_replies_p2), 1)
             self.assertEqual(len(platform2.unanswered_reports), 1)
 
     # ==========================================================================

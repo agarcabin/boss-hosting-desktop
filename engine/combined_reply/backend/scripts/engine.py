@@ -969,10 +969,10 @@ class Store:
         return count
 
     def exchange_kind(self, conversation, text):
-        """First contact request -> WeChat, second -> phone, then stop."""
+        """First contact request -> WeChat, second -> phone, third -> resume, then stop."""
         if not re.search(
-                r'微信|联系方式|手机号|加个?我|加下我|留个?号|加个?[vV]|'
-                r'留.{0,4}电话|电话联系|交换电话|打个?电话',
+                r'加微|加微信|换微信|微信号|发微信|微信|绿泡泡|联系方式|手机号|加个?我|加下我|留个?号|加个?[vV]|'
+                r'留.{0,4}电话|电话联系|交换电话|打个?电话|方便发定位|发定位和资料|发资料给您',
                 text or ''):
             return ''
         counts = self.exchange_counts(conversation)
@@ -980,32 +980,40 @@ class Store:
             return 'wechat'
         if not counts.get('phone'):
             return 'phone'
+        if not counts.get('resume'):
+            return 'resume'
         return ''
 
     def fallback_exchange_kind(self, conversation):
-        """Fallback prompts also follow WeChat-then-phone, never WeChat twice."""
+        """Fallback prompts follow WeChat -> phone -> resume, never repeating the same step."""
         counts = self.exchange_counts(conversation)
         if not counts.get('wechat'):
             return 'wechat'
         if not counts.get('phone'):
             return 'phone'
+        if not counts.get('resume'):
+            return 'resume'
         return ''
 
     def usable_exchange_kind(self, conversation, kind, adapter):
-        """Skip a disabled WeChat button and use phone on the second request."""
-        counts = self.exchange_counts(conversation)
-        if kind == 'wechat' and counts.get('wechat'):
-            kind = 'phone'
-        if kind == 'wechat' and hasattr(adapter, 'exchange_target'):
-            try:
-                target = adapter.exchange_target('wechat')
-                if target.get('state') == 'target' and target.get('enabled') is False:
-                    kind = 'phone'
-            except Exception:
-                pass
-        if kind and counts.get(kind):
+        """Skip already-requested or disabled buttons along the wechat -> phone -> resume ladder."""
+        if not kind:
             return ''
-        return kind
+        counts = self.exchange_counts(conversation)
+        ladder = ('wechat', 'phone', 'resume')
+        start = ladder.index(kind) if kind in ladder else 0
+        for candidate in ladder[start:]:
+            if counts.get(candidate):
+                continue
+            if hasattr(adapter, 'exchange_target'):
+                try:
+                    target = adapter.exchange_target(candidate)
+                    if target.get('state') == 'target' and target.get('enabled') is False:
+                        continue
+                except Exception:
+                    pass
+            return candidate
+        return ''
 
     def dispatch(self, request_id, fresh, adapter, enabled=False):
         self.validate(fresh)

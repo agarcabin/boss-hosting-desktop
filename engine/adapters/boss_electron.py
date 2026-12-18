@@ -9431,6 +9431,735 @@ class BossElectronAdapter:
             dialog["native_account_id"] = account
         return dialog
 
+    def read_full_chat_dialog(
+        self,
+        chat_doc: DocumentInfo | Any | None = None,
+        *,
+        walker: Any = None,
+        known_job_titles: Any = (),
+        max_scroll_steps: int = 12,
+        scroll_pause_s: float = 0.22,
+        cancel_check_fn: Callable[[], str | None] | None = None,
+        safety_check_fn: Callable[[], dict[str, Any] | None] | None = None,
+    ) -> dict[str, Any]:
+        """Read full chat history by scrolling the transcript upward and deduplicating chronologically."""
+        initial = self.read_current_chat_dialog(
+            chat_doc=chat_doc,
+            walker=walker,
+            known_job_titles=known_job_titles,
+        )
+        if not initial.get("ok") or int(max_scroll_steps or 0) <= 0:
+            return initial
+
+        scroller = _find_chat_transcript_scroller(
+            initial.get("_transcript_node"),
+            walker=self._resolve_walker(walker),
+        )
+        if scroller is None:
+            out = dict(initial)
+            out["history_scrolled"] = False
+            out["history_scroll_steps"] = 0
+            return out
+
+        def _read_vertical_percent(pat: Any) -> float | None:
+            try:
+                val = float(getattr(pat, "CurrentVerticalScrollPercent", -1.0))
+                return val if val >= 0.0 else None
+            except Exception:
+                return None
+
+        def _is_vertically_scrollable(pat: Any) -> bool:
+            try:
+                val = getattr(pat, "CurrentVerticallyScrollable", None)
+                if val is not None:
+                    return bool(val)
+            except Exception:
+                pass
+            pct = _read_vertical_percent(pat)
+            return pct is None or pct > 0.0
+
+        def _top_signature(dlg: dict[str, Any]) -> tuple[Any, ...]:
+            items = dlg.get("all_messages") or dlg.get("archive_messages") or dlg.get("messages") or []
+            head = items[:3]
+            return tuple(
+                (
+                    str(m.get("native_id") or ""),
+                    str(m.get("role") or ""),
+                    str(m.get("kind") or "text"),
+                    _normalize_chat_editor_text(str(m.get("text") or m.get("card_text") or "")),
+                    str(m.get("sent_at_text") or ""),
+                )
+                for m in head
+            )
+
+        if not _is_vertically_scrollable(scroller):
+            out = dict(initial)
+            out["history_scrolled"] = False
+            out["history_scroll_steps"] = 0
+            return out
+
+        start_pct = _read_vertical_percent(scroller)
+        if start_pct is not None and start_pct <= 0.5:
+            out = dict(initial)
+            out["history_scrolled"] = False
+            out["history_scroll_steps"] = 0
+            return out
+
+        frames: list[dict[str, Any]] = [initial]
+        expected_name = str(initial.get("candidate_name") or "")
+        expected_job = str(initial.get("job_title") or "")
+        expected_cid = str(initial.get("conversation_id") or "")
+        native_exp = _chat_native_expectations(initial)
+        prev_sig = _top_signature(initial)
+        prev_pct = start_pct
+        unchanged_steps = 0
+        scrolled_any = False
+        sleep_fn = getattr(self, "_sleep", time.sleep)
+        steps_limit = max(1, int(max_scroll_steps))
+
+        try:
+            for step in range(steps_limit):
+                if cancel_check_fn is not None and cancel_check_fn():
+                    break
+                if safety_check_fn is not None and safety_check_fn() is not None:
+                    break
+                cur_scroller = _find_chat_transcript_scroller(
+                    frames[0].get("_transcript_node"),
+                    walker=self._resolve_walker(walker),
+                ) or scroller
+                if cur_scroller is None:
+                    break
+                moved = False
+                cur_pct = _read_vertical_percent(cur_scroller)
+                if cur_pct is not None and cur_pct <= 0.5:
+                    break
+                try:
+                    if hasattr(cur_scroller, "Scroll"):
+                        # ScrollAmount_NoAmount=2, ScrollAmount_LargeDecrement=0
+                        cur_scroller.Scroll(2, 0)
+                        moved = True
+                except Exception:
+                    moved = False
+                if not moved and hasattr(cur_scroller, "SetScrollPercent"):
+                    try:
+                        base_pct = cur_pct if cur_pct is not None else max(0.0, 100.0 - (step + 1) * 20.0)
+                        next_pct = max(0.0, base_pct - 25.0)
+                        cur_scroller.SetScrollPercent(-1.0, next_pct)
+                        moved = True
+                    except Exception:
+                        moved = False
+                if not moved:
+                    break
+                scrolled_any = True
+                if scroll_pause_s > 0:
+                    sleep_fn(float(scroll_pause_s))
+                snap = self.read_current_chat_dialog(
+                    chat_doc=chat_doc,
+                    walker=walker,
+                    known_job_titles=known_job_titles,
+                )
+                if not snap.get("ok"):
+                    break
+                matched, _ = _chat_dialog_matches_expected(
+                    snap,
+                    expected_name=expected_name,
+                    expected_job=expected_job,
+                    expected_conv_id=expected_cid,
+                    **native_exp,
+                )
+                if not matched:
+                    break
+                sig = _top_signature(snap)
+                new_pct = _read_vertical_percent(
+                    _find_chat_transcript_scroller(snap.get("_transcript_node"), walker=self._resolve_walker(walker))
+                    or cur_scroller
+                )
+                if sig == prev_sig and (new_pct is None or prev_pct is None or abs(new_pct - prev_pct) < 0.5):
+                    unchanged_steps += 1
+                    if unchanged_steps >= 2:
+                        break
+                else:
+                    unchanged_steps = 0
+                    frames.insert(0, snap)
+                    prev_sig = sig
+                    prev_pct = new_pct
+                if new_pct is not None and new_pct <= 0.5:
+                    break
+        finally:
+            if scrolled_any:
+                with contextlib.suppress(Exception):
+                    restore_scroller = _find_chat_transcript_scroller(
+                        frames[-1].get("_transcript_node"),
+                        walker=self._resolve_walker(walker),
+                    ) or scroller
+                    if restore_scroller is not None and hasattr(restore_scroller, "SetScrollPercent"):
+                        restore_scroller.SetScrollPercent(-1.0, 100.0)
+                        if scroll_pause_s > 0:
+                            sleep_fn(min(0.15, float(scroll_pause_s)))
+
+        return merge_chat_dialog_snapshots(frames)
+
+    def _find_chat_conversation_list_scroller(
+        self,
+        chat_doc: DocumentInfo | Any | None = None,
+        *,
+        walker: Any = None,
+    ) -> Any:
+        doc_obj = chat_doc if chat_doc is not None else self._find_chat_document()
+        root = doc_obj.element if isinstance(doc_obj, DocumentInfo) else doc_obj
+        if not _is_live_element(root):
+            return None
+        resolved_walker = self._resolve_walker(walker)
+        doc_b = _element_bounds(root)
+        doc_x = doc_b["x"]
+        doc_w = max(1, doc_b["width"])
+        has_doc_bounds = doc_b["width"] > 0 and doc_b["height"] > 0
+        for desc in iter_raw_descendants(root, walker=resolved_walker, max_nodes=800):
+            if _element_is_offscreen(desc):
+                continue
+            b = _element_bounds(desc)
+            if has_doc_bounds and b["width"] > 0 and b["x"] > doc_x + doc_w * 0.42:
+                continue
+            ct = _element_control_type(desc)
+            cls = set(_element_class_name(desc).split())
+            if ct in (CT_LIST, CT_GROUP, CT_PANE) or (cls & {"user-list", "chat-user-list", "geek-list", "scroll-box"}):
+                pat = _vertical_scroll_pattern(desc)
+                if pat is not None:
+                    return pat
+        return None
+
+    def reset_chat_conversation_list_top(self, *, chat_doc: DocumentInfo | Any | None = None) -> bool:
+        """Scroll the left-hand chat conversation list back to the top."""
+        pat = self._find_chat_conversation_list_scroller(chat_doc=chat_doc)
+        if pat is None:
+            return False
+        try:
+            pat.SetScrollPercent(-1.0, 0.0)
+            return True
+        except Exception:
+            return False
+
+    def scroll_chat_conversation_list(
+        self,
+        *,
+        chat_doc: DocumentInfo | Any | None = None,
+        direction: str = "down",
+        step_percent: float = 18.0,
+    ) -> dict[str, Any]:
+        """Scroll the left-hand BOSS chat conversation list down or up by one step."""
+        pat = self._find_chat_conversation_list_scroller(chat_doc=chat_doc)
+        if pat is None:
+            return {"ok": False, "moved": False, "at_end": True, "reason": "scroller_not_found"}
+        try:
+            scrollable = getattr(pat, "CurrentVerticallyScrollable", True)
+            if scrollable is False:
+                return {"ok": True, "moved": False, "at_end": True, "percent": 100.0}
+        except Exception:
+            pass
+        try:
+            cur_pct = float(getattr(pat, "CurrentVerticalScrollPercent", -1.0))
+        except Exception:
+            cur_pct = -1.0
+        delta = abs(float(step_percent)) if direction == "down" else -abs(float(step_percent))
+        if cur_pct >= 0.0:
+            if direction == "down" and cur_pct >= 99.5:
+                return {"ok": True, "moved": False, "at_end": True, "percent": cur_pct}
+            if direction == "up" and cur_pct <= 0.5:
+                return {"ok": True, "moved": False, "at_end": True, "percent": cur_pct}
+            target_pct = max(0.0, min(100.0, cur_pct + delta))
+            try:
+                pat.SetScrollPercent(-1.0, target_pct)
+                return {"ok": True, "moved": True, "at_end": target_pct >= 99.5 if direction == "down" else target_pct <= 0.5, "percent": target_pct}
+            except Exception:
+                pass
+        if hasattr(pat, "Scroll"):
+            try:
+                # ScrollAmount_LargeIncrement=4, ScrollAmount_LargeDecrement=0
+                pat.Scroll(2, 4 if direction == "down" else 0)
+                return {"ok": True, "moved": True, "at_end": False, "percent": cur_pct}
+            except Exception as exc:
+                return {"ok": False, "moved": False, "at_end": True, "reason": f"scroll_failed:{exc}"}
+        return {"ok": False, "moved": False, "at_end": True, "reason": "scroll_pattern_unsupported"}
+
+    def _click_uia_or_direct(
+        self,
+        element: Any,
+        *,
+        walker: Any = None,
+        prefer_direct: bool = False,
+    ) -> tuple[bool, str]:
+        """Invoke a UIA control (or close parent up to depth 2) with direct coordinate fallback."""
+        if not _is_live_element(element):
+            return False, "element_not_live"
+        resolved_walker = self._resolve_walker(walker)
+
+        def _try_uia() -> tuple[bool, str]:
+            node = element
+            for depth in range(3):
+                if not _is_live_element(node):
+                    break
+                try:
+                    assert_safe_action_target(node, walker=resolved_walker)
+                except BossElectronError:
+                    break
+                inv = _resolve_invoke_action(node)
+                if inv is not None:
+                    import focus_guard
+
+                    with focus_guard.self_input_scope():
+                        try:
+                            inv()
+                            return True, f"uia_invoke_d{depth}"
+                        except Exception:
+                            pass
+                try:
+                    pat = node.GetCurrentPattern(PAT_LEGACY)
+                    if pat is not None and not hasattr(pat, "DoDefaultAction"):
+                        import comtypes.gen.UIAutomationClient as U
+
+                        pat = pat.QueryInterface(U.IUIAutomationLegacyIAccessiblePattern)
+                    if pat is not None and getattr(pat, "CurrentDefaultAction", ""):
+                        import focus_guard
+
+                        with focus_guard.self_input_scope():
+                            try:
+                                pat.DoDefaultAction()
+                                return True, f"uia_legacy_d{depth}"
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                try:
+                    parent = resolved_walker.GetParentElement(node) if resolved_walker is not None else None
+                    if parent is None or _element_control_type(parent) in (CT_DOCUMENT, CT_WINDOW):
+                        break
+                    node = parent
+                except Exception:
+                    break
+            return False, ""
+
+        def _try_direct() -> tuple[bool, str]:
+            win = getattr(self, "bound_window", None)
+            if win is None:
+                return False, "window_unbound"
+            bounds = _element_bounds(element)
+            if bounds["width"] <= 0 or bounds["height"] <= 0:
+                return False, "bounds_invalid"
+            cx = bounds["x"] + bounds["width"] // 2
+            cy = bounds["y"] + bounds["height"] // 2
+            click_direct = getattr(getattr(self, "backend", None), "click_chat_point_direct", None)
+            if callable(click_direct):
+                try:
+                    if bool(click_direct(win.hwnd, element, (cx, cy))):
+                        return True, "direct_click"
+                except Exception:
+                    pass
+            click_el = getattr(getattr(self, "backend", None), "click_element_point", None)
+            if callable(click_el):
+                try:
+                    if bool(click_el(win.hwnd, element, (cx, cy))):
+                        return True, "element_click"
+                except Exception:
+                    pass
+            click_pt = getattr(getattr(self, "backend", None), "click_screen_point", None)
+            if callable(click_pt):
+                try:
+                    if bool(click_pt(win.hwnd, cx, cy)):
+                        return True, "screen_click"
+                except Exception:
+                    pass
+            return False, "click_failed"
+
+        if prefer_direct:
+            ok, route = _try_direct()
+            if ok:
+                return True, route
+            return _try_uia()
+        ok, route = _try_uia()
+        if ok:
+            return True, route
+        return _try_direct()
+
+    def inspect_chat_exchange_button(
+        self,
+        kind: str,
+        *,
+        chat_doc: DocumentInfo | Any | None = None,
+        walker: Any = None,
+    ) -> dict[str, Any]:
+        """Inspect availability and enabled state of BOSS chat toolbar exchange button (wechat/phone/resume)."""
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind not in EXCHANGE_TOOLBAR_LABELS:
+            return {"ok": False, "found": False, "enabled": False, "kind": norm_kind, "reason": "unsupported_exchange_kind"}
+        doc_obj = chat_doc if chat_doc is not None else self._find_chat_document()
+        if doc_obj is None:
+            self.detect_state(ax_timeout_s=0.3)
+            doc_obj = self._find_chat_document()
+        root = doc_obj.element if isinstance(doc_obj, DocumentInfo) else doc_obj
+        if not _is_live_element(root):
+            return {"ok": False, "found": False, "enabled": False, "kind": norm_kind, "reason": "chat_page_not_open"}
+        resolved_walker = self._resolve_walker(walker)
+        buttons = self._read_uia(extract_chat_exchange_buttons, root, walker=resolved_walker)
+        entry = buttons.get(norm_kind)
+        if not entry:
+            return {"ok": False, "found": False, "enabled": False, "kind": norm_kind, "reason": "toolbar_target_not_found"}
+        return {
+            "ok": True,
+            "found": True,
+            "enabled": bool(entry.get("enabled", True)),
+            "disabled": not bool(entry.get("enabled", True)),
+            "kind": norm_kind,
+            "label": str(entry.get("label") or ""),
+            "bounds": dict(entry.get("bounds") or {}),
+            "element": entry.get("element"),
+            "reason": "ready" if entry.get("enabled", True) else "toolbar_target_disabled",
+        }
+
+    def _find_exchange_confirm_dialog(
+        self,
+        kind: str,
+        *,
+        chat_doc: DocumentInfo | Any | None = None,
+        walker: Any = None,
+    ) -> dict[str, Any]:
+        """Locate BOSS secondary confirmation modal for exchange WeChat/phone/resume and any blocked toast."""
+        resolved_walker = self._resolve_walker(walker)
+        roots: list[Any] = []
+        doc_obj = chat_doc if chat_doc is not None else self._find_chat_document()
+        doc_root = doc_obj.element if isinstance(doc_obj, DocumentInfo) else doc_obj
+        if _is_live_element(doc_root):
+            roots.append(doc_root)
+        layers = getattr(self, "bound_layers", None)
+        if layers is not None and _is_live_element(getattr(layers, "client_host", None)):
+            if layers.client_host is not doc_root:
+                roots.append(layers.client_host)
+        win = getattr(self, "bound_window", None)
+        if win is not None and getattr(self, "backend", None) is not None:
+            get_root = getattr(self.backend, "element_from_handle", None)
+            if callable(get_root):
+                with contextlib.suppress(Exception):
+                    win_root = get_root(win.hwnd)
+                    if _is_live_element(win_root) and win_root not in roots:
+                        roots.append(win_root)
+
+        patterns = EXCHANGE_CONFIRM_DIALOG_PATTERNS.get(kind, ())
+        for root in roots:
+            prompts: list[tuple[dict[str, int], str]] = []
+            confirms: list[tuple[dict[str, int], Any, str]] = []
+            cancels: list[tuple[dict[str, int], Any]] = []
+            blocked_toast = ""
+            for desc in iter_raw_descendants(root, walker=resolved_walker, max_nodes=1400):
+                if _element_is_offscreen(desc):
+                    continue
+                nm = " ".join(_element_name(desc).split()).strip()
+                if not nm:
+                    continue
+                if any(pat in nm for pat in EXCHANGE_BLOCKED_TOAST_PATTERNS):
+                    blocked_toast = nm
+                ct = _element_control_type(desc)
+                b = _element_bounds(desc)
+                if any(pat in nm for pat in patterns):
+                    prompts.append((b, nm))
+                if nm in ("确定", "确认", "发送", "同意", "OK") and ct in (CT_BUTTON, CT_HYPERLINK, CT_GROUP, CT_TEXT):
+                    confirms.append((b, desc, nm))
+                elif nm == "取消" and ct in (CT_BUTTON, CT_HYPERLINK, CT_GROUP, CT_TEXT):
+                    cancels.append((b, desc))
+            if blocked_toast:
+                return {"found": False, "blocked": True, "blocked_text": blocked_toast}
+            if prompts:
+                p_box, p_text = prompts[0]
+                px = p_box["x"] + p_box["width"] / 2
+                py = p_box["y"] + p_box["height"] / 2
+
+                def _dist(item: tuple[dict[str, int], Any, str]) -> tuple[int, float]:
+                    ib, node, _ = item
+                    ix = ib["x"] + ib["width"] / 2
+                    iy = ib["y"] + ib["height"] / 2
+                    ct_rank = 0 if _element_control_type(node) in (CT_BUTTON, CT_HYPERLINK) else 1
+                    return ct_rank, abs(ix - px) + abs(iy - py)
+
+                confirm_el = None
+                if confirms:
+                    confirms.sort(key=_dist)
+                    confirm_el = confirms[0][1]
+                cancel_el = cancels[0][1] if cancels else None
+                return {
+                    "found": True,
+                    "blocked": False,
+                    "prompt_text": p_text,
+                    "confirm_element": confirm_el,
+                    "cancel_element": cancel_el,
+                }
+        return {"found": False, "blocked": False}
+
+    def request_chat_exchange(
+        self,
+        kind: str,
+        *,
+        expected_candidate_name: str = "",
+        expected_job_title: str = "",
+        expected_conversation_id: str = "",
+        expected_native_conv_id: str = "",
+        expected_native_candidate_id: str = "",
+        expected_native_geek_id: str = "",
+        expected_native_account_id: str = "",
+        safety_check_fn: Callable[[], dict[str, Any] | None] | None = None,
+        cancel_check_fn: Callable[[], str | None] | None = None,
+        confirm_timeout_s: float = 2.2,
+        poll_interval_s: float = 0.2,
+    ) -> dict[str, Any]:
+        """Click BOSS chat toolbar exchange button (wechat/phone/resume) and confirm secondary modal with explicit receipt."""
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind not in EXCHANGE_TOOLBAR_LABELS:
+            return {"ok": False, "state": "error", "kind": norm_kind, "reason": "unsupported_exchange_kind"}
+
+        if cancel_check_fn is not None:
+            creason = cancel_check_fn()
+            if creason:
+                return {"ok": False, "state": "cancelled", "kind": norm_kind, "reason": f"cancelled:{creason}"}
+        if safety_check_fn is not None:
+            alert = safety_check_fn()
+            if alert is not None:
+                return {
+                    "ok": False,
+                    "state": "frozen",
+                    "kind": norm_kind,
+                    "reason": f"anomaly:{alert.get('code') or 'anomaly_active'}",
+                    "active_alert": alert,
+                }
+
+        before_dialog = self.read_current_chat_dialog()
+        if not before_dialog.get("ok"):
+            return {
+                "ok": False,
+                "state": "error",
+                "kind": norm_kind,
+                "reason": str(before_dialog.get("reason") or "dialog_unavailable"),
+            }
+        if before_dialog.get("closed"):
+            return {"ok": False, "state": "disabled", "disabled": True, "kind": norm_kind, "reason": "conversation_closed"}
+        if expected_candidate_name or expected_job_title or expected_conversation_id or expected_native_conv_id:
+            matched, m_reason = _chat_dialog_matches_expected(
+                before_dialog,
+                expected_name=expected_candidate_name,
+                expected_job=expected_job_title,
+                expected_conv_id=expected_conversation_id,
+                expected_native_conv_id=expected_native_conv_id,
+                expected_native_candidate_id=expected_native_candidate_id,
+                expected_native_geek_id=expected_native_geek_id,
+                expected_native_account_id=expected_native_account_id,
+            )
+            if not matched:
+                return {
+                    "ok": False,
+                    "state": "error",
+                    "kind": norm_kind,
+                    "reason": f"conversation_changed_before_exchange:{m_reason}",
+                }
+
+        before_exchange_count = sum(
+            1
+            for m in (before_dialog.get("archive_messages") or ())
+            if m.get("kind") == "contact_exchange"
+        )
+
+        btn_info = self.inspect_chat_exchange_button(norm_kind)
+        if not btn_info.get("found"):
+            return {
+                "ok": False,
+                "state": "unavailable",
+                "disabled": True,
+                "kind": norm_kind,
+                "reason": str(btn_info.get("reason") or "toolbar_target_not_found"),
+            }
+        if not btn_info.get("enabled"):
+            return {
+                "ok": False,
+                "state": "disabled",
+                "disabled": True,
+                "kind": norm_kind,
+                "label": str(btn_info.get("label") or ""),
+                "reason": "toolbar_target_disabled",
+            }
+
+        clicked, click_route = self._click_uia_or_direct(btn_info["element"])
+        if not clicked:
+            return {
+                "ok": False,
+                "state": "error",
+                "kind": norm_kind,
+                "label": str(btn_info.get("label") or ""),
+                "reason": f"exchange_button_click_failed:{click_route}",
+            }
+
+        monotonic_fn = getattr(self, "_monotonic", time.monotonic)
+        sleep_fn = getattr(self, "_sleep", time.sleep)
+        deadline = monotonic_fn() + max(0.3, float(confirm_timeout_s))
+        confirmed_dialog = False
+        confirm_route = ""
+        saw_dialog = False
+        while True:
+            if cancel_check_fn is not None:
+                creason = cancel_check_fn()
+                if creason:
+                    return {
+                        "ok": False,
+                        "state": "cancelled",
+                        "kind": norm_kind,
+                        "label": str(btn_info.get("label") or ""),
+                        "route": click_route,
+                        "reason": f"cancelled:{creason}",
+                    }
+            if safety_check_fn is not None:
+                alert = safety_check_fn()
+                if alert is not None:
+                    return {
+                        "ok": False,
+                        "state": "frozen",
+                        "kind": norm_kind,
+                        "label": str(btn_info.get("label") or ""),
+                        "route": click_route,
+                        "reason": f"anomaly:{alert.get('code') or 'anomaly_active'}",
+                        "active_alert": alert,
+                    }
+
+            modal = self._find_exchange_confirm_dialog(norm_kind)
+            if modal.get("blocked"):
+                return {
+                    "ok": False,
+                    "state": "disabled",
+                    "disabled": True,
+                    "kind": norm_kind,
+                    "label": str(btn_info.get("label") or ""),
+                    "route": click_route,
+                    "reason": "exchange_blocked_by_boss",
+                    "blocked_text": str(modal.get("blocked_text") or ""),
+                }
+            if modal.get("found"):
+                saw_dialog = True
+                confirm_el = modal.get("confirm_element")
+                if confirm_el is None:
+                    cancel_el = modal.get("cancel_element")
+                    if cancel_el is not None:
+                        with contextlib.suppress(Exception):
+                            self._click_uia_or_direct(cancel_el)
+                    return {
+                        "ok": False,
+                        "state": "error",
+                        "kind": norm_kind,
+                        "label": str(btn_info.get("label") or ""),
+                        "route": click_route,
+                        "reason": f"exchange_confirm_unavailable:{norm_kind}",
+                    }
+                c_ok, c_route = self._click_uia_or_direct(confirm_el)
+                if not c_ok:
+                    return {
+                        "ok": False,
+                        "state": "error",
+                        "kind": norm_kind,
+                        "label": str(btn_info.get("label") or ""),
+                        "route": click_route,
+                        "reason": f"exchange_confirm_click_failed:{c_route}",
+                    }
+                confirmed_dialog = True
+                confirm_route = c_route
+                sleep_fn(min(0.2, float(poll_interval_s)))
+                break
+
+            after_check = self.read_current_chat_dialog()
+            if after_check.get("ok"):
+                after_exchange_count = sum(
+                    1
+                    for m in (after_check.get("archive_messages") or ())
+                    if m.get("kind") == "contact_exchange"
+                )
+                if after_exchange_count > before_exchange_count:
+                    return {
+                        "ok": True,
+                        "state": "exchange_sent",
+                        "kind": norm_kind,
+                        "label": str(btn_info.get("label") or ""),
+                        "route": click_route,
+                        "confirm_route": "",
+                        "confirmed_dialog": False,
+                        "receipt_observed": True,
+                        "reason": "exchange_bubble_observed",
+                    }
+
+            remaining = deadline - monotonic_fn()
+            if remaining <= 0:
+                break
+            sleep_fn(min(max(0.05, float(poll_interval_s)), remaining))
+
+        receipt_observed = False
+        after_dialog = self.read_current_chat_dialog()
+        if after_dialog.get("ok"):
+            after_exchange_count = sum(
+                1
+                for m in (after_dialog.get("archive_messages") or ())
+                if m.get("kind") == "contact_exchange"
+            )
+            receipt_observed = after_exchange_count > before_exchange_count
+        if confirmed_dialog:
+            still_modal = self._find_exchange_confirm_dialog(norm_kind)
+            if still_modal.get("blocked"):
+                return {
+                    "ok": False,
+                    "state": "disabled",
+                    "disabled": True,
+                    "kind": norm_kind,
+                    "label": str(btn_info.get("label") or ""),
+                    "route": click_route,
+                    "confirm_route": confirm_route,
+                    "reason": "exchange_blocked_by_boss",
+                    "blocked_text": str(still_modal.get("blocked_text") or ""),
+                }
+            if still_modal.get("found") and not receipt_observed:
+                return {
+                    "ok": False,
+                    "state": "error",
+                    "kind": norm_kind,
+                    "label": str(btn_info.get("label") or ""),
+                    "route": click_route,
+                    "confirm_route": confirm_route,
+                    "reason": "exchange_confirm_not_dismissed",
+                }
+            return {
+                "ok": True,
+                "state": "exchange_sent",
+                "kind": norm_kind,
+                "label": str(btn_info.get("label") or ""),
+                "route": click_route,
+                "confirm_route": confirm_route,
+                "confirmed_dialog": True,
+                "receipt_observed": receipt_observed,
+                "reason": "exchange_confirmed",
+            }
+        btn_after = self.inspect_chat_exchange_button(norm_kind)
+        if btn_after.get("found") and not btn_after.get("enabled"):
+            return {
+                "ok": True,
+                "state": "exchange_sent",
+                "kind": norm_kind,
+                "label": str(btn_info.get("label") or ""),
+                "route": click_route,
+                "confirm_route": "",
+                "confirmed_dialog": False,
+                "receipt_observed": True,
+                "reason": "exchange_button_disabled_after_click",
+            }
+        return {
+            "ok": True,
+            "state": "exchange_clicked",
+            "kind": norm_kind,
+            "label": str(btn_info.get("label") or ""),
+            "route": click_route,
+            "confirm_route": "",
+            "confirmed_dialog": saw_dialog,
+            "receipt_observed": receipt_observed,
+            "reason": "exchange_clicked_no_modal",
+        }
+
     def send_chat_reply_segments(
         self,
         segments: list[str],
@@ -10027,7 +10756,9 @@ class BossElectronAdapter:
 # ------------------------------------------------------------------ Pure Chat UIA Parsing Helpers
 
 _CHAT_CONTACT_DATE_RE = re.compile(
-    r"^(?:刚刚|今天|昨天|前天|(?:今天|昨天|前天)\s*\d{1,2}:\d{2}|\d{1,2}分钟前|\d{1,2}小时前|\d{1,2}:\d{2}|"
+    r"^(?:刚刚|今天|昨天|前天|(?:今天|昨天|前天)\s*\d{1,2}:\d{2}|"
+    r"(?:星期|周)[一二三四五六日天](?:\s*\d{1,2}:\d{2})?|"
+    r"\d{1,2}分钟前|\d{1,2}小时前|\d{1,2}:\d{2}|"
     r"\d{2,4}[-/.]\d{1,2}(?:[-/.]\d{1,2})?|\d{1,2}月\d{1,2}日)$"
 )
 _CHAT_UNREAD_NUM_RE = re.compile(r"^(\d{1,3})\+?$")
@@ -10050,21 +10781,30 @@ _CHAT_SYSTEM_NOTICE_MARKERS = (
     "请求交换简历",
     "交换微信已发送",
     "交换电话已发送",
+    "交换简历已发送",
     "撤回了一条消息",
     "对方撤回了一条消息",
 )
 _CHAT_CLOSED_RE = re.compile(r"^(?:沟通职位已关闭|沟通已关闭|对方已关闭沟通)")
 _CHAT_POSITION_CARD_RE = re.compile(r"(?:(?:\d{4}年)?\d{1,2}月\d{1,2}日\s*)?沟通的?职位\s*[-－—：:]\s*(.+)")
 _CHAT_PURE_CLOCK_RE = re.compile(
-    r"^(?:(?:今天|昨天|前天|\d{2,4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}月\d{1,2}日)\s*)?\d{1,2}:\d{2}(?::\d{2})?$"
+    r"^(?:(?:今天|昨天|前天|(?:星期|周)[一二三四五六日天]|\d{2,4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?|\d{1,2}月\d{1,2}日)\s*)?\d{1,2}:\d{2}(?::\d{2})?$"
 )
 _CHAT_TIME_FULL_DATE_RE = re.compile(
     r"^(?P<year>\d{4})[-/.年](?P<month>\d{1,2})[-/.月](?P<day>\d{1,2})日?"
     r"(?:\s+(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?)?$"
 )
+_CHAT_TIME_SHORT_YEAR_DATE_RE = re.compile(
+    r"^(?P<year>\d{2})[-/.](?P<month>\d{1,2})[-/.](?P<day>\d{1,2})"
+    r"(?:\s+(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?)?$"
+)
 _CHAT_TIME_REL_DAY_RE = re.compile(
     r"^(?P<day>今天|昨天|前天)(?:\s*(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?)?$"
 )
+_CHAT_TIME_WEEKDAY_RE = re.compile(
+    r"^(?:星期|周)(?P<weekday>[一二三四五六日天])(?:\s*(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?)?$"
+)
+_CHAT_WEEKDAY_MAP = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
 _CHAT_TIME_MONTH_DAY_RE = re.compile(
     r"^(?P<month>\d{1,2})[-/.月](?P<day>\d{1,2})日?"
     r"(?:\s+(?P<hour>\d{1,2}):(?P<minute>\d{2})(?::(?P<second>\d{2}))?)?$"
@@ -10075,6 +10815,34 @@ _CHAT_TIME_MINUTES_AGO_RE = re.compile(r"^(?P<value>\d{1,4})分钟前$")
 _CHAT_TIME_HOURS_AGO_RE = re.compile(r"^(?P<value>\d{1,3})小时前$")
 _CHAT_TIME_DAYS_AGO_RE = re.compile(r"^(?P<value>\d{1,3})天前$")
 _FULLWIDTH_CHAT_TRANSLATION = str.maketrans("０１２３４５６７８９：", "0123456789:")
+_CHAT_PREVIEW_READ_PREFIX_RE = re.compile(r"^(?:\[已读\]|【已读】|［已读］)")
+_CHAT_PREVIEW_SENT_PREFIX_RE = re.compile(r"^(?:\[送达\]|【送达】|［送达］|\[已送达\]|【已送达】)")
+
+
+def classify_chat_row_followup_state(
+    preview: str,
+    *,
+    unread_count: int = 0,
+    is_unread: bool = False,
+) -> tuple[str, str]:
+    """Classify a BOSS chat list row into one of the three real UI states.
+
+    - ``[已读]`` prefix -> ``("peer_read_unreplied", "[已读]")``
+    - ``[送达]`` prefix -> ``("sent_unread", "[送达]")``
+    - No ``[已读]``/``[送达]`` prefix (or unread badge) -> ``("we_unreplied", "")``
+    """
+    clean = " ".join(str(preview or "").split()).strip()
+    if int(unread_count or 0) > 0:
+        return "we_unreplied", ""
+    m_read = _CHAT_PREVIEW_READ_PREFIX_RE.match(clean)
+    if m_read:
+        return "peer_read_unreplied", "[已读]"
+    m_sent = _CHAT_PREVIEW_SENT_PREFIX_RE.match(clean)
+    if m_sent:
+        return "sent_unread", "[送达]"
+    if is_unread:
+        return "we_unreplied", ""
+    return "we_unreplied", ""
 
 
 def _normalize_chat_time_text(raw: str) -> str:
@@ -10093,7 +10861,9 @@ def _is_chat_time_text(raw: str) -> bool:
         pattern.fullmatch(clean)
         for pattern in (
             _CHAT_TIME_FULL_DATE_RE,
+            _CHAT_TIME_SHORT_YEAR_DATE_RE,
             _CHAT_TIME_REL_DAY_RE,
+            _CHAT_TIME_WEEKDAY_RE,
             _CHAT_TIME_MONTH_DAY_RE,
             _CHAT_TIME_CLOCK_RE,
             _CHAT_TIME_JUST_NOW_RE,
@@ -10153,11 +10923,38 @@ def _parse_chat_sent_time(raw: str, observed_dt: datetime) -> dict[str, Any]:
             return result
         return _accept(dt, "minute" if has_time else "day")
 
+    match = _CHAT_TIME_SHORT_YEAR_DATE_RE.fullmatch(text)
+    if match:
+        has_time = match.group("hour") is not None
+        dt = _make(
+            2000 + int(match["year"]), int(match["month"]), int(match["day"]),
+            int(match["hour"] or 0), int(match["minute"] or 0), int(match["second"] or 0),
+        )
+        if dt is None:
+            return result
+        return _accept(dt, "minute" if has_time else "day")
+
     match = _CHAT_TIME_REL_DAY_RE.fullmatch(text)
     if match:
         offset = {"今天": 0, "昨天": 1, "前天": 2}[match["day"]]
         has_time = match.group("hour") is not None
         base_date = (observed_dt - timedelta(days=offset)).date()
+        dt = _make(
+            base_date.year, base_date.month, base_date.day,
+            int(match["hour"] or 0), int(match["minute"] or 0), int(match["second"] or 0),
+        )
+        if dt is None:
+            return result
+        return _accept(dt, "minute" if has_time else "day")
+
+    match = _CHAT_TIME_WEEKDAY_RE.fullmatch(text)
+    if match:
+        target_wd = _CHAT_WEEKDAY_MAP[match["weekday"]]
+        delta = (observed_dt.weekday() - target_wd) % 7
+        if delta == 0:
+            delta = 7
+        has_time = match.group("hour") is not None
+        base_date = (observed_dt - timedelta(days=delta)).date()
         dt = _make(
             base_date.year, base_date.month, base_date.day,
             int(match["hour"] or 0), int(match["minute"] or 0), int(match["second"] or 0),
@@ -10240,6 +11037,56 @@ def _parse_chat_sent_time(raw: str, observed_dt: datetime) -> dict[str, Any]:
         return result
 
     return result
+
+
+def parse_chat_list_date(raw: str, observed_at: datetime | None = None) -> dict[str, Any]:
+    """Parse a BOSS chat sidebar right-hand date/time label into calendar date and days_ago.
+
+    Handles ``17:42``, ``刚刚``, ``今天``, ``昨天``, ``前天``, ``星期一..星期日``/``周一..周日``,
+    ``M月D日``, ``MM-DD``, ``YYYY-MM-DD``, ``YY-MM-DD`` and relative minutes/hours/days.
+    """
+    observed_dt = _chat_observed_datetime(observed_at)
+    today = observed_dt.date()
+    text = _normalize_chat_time_text(raw)
+    if not text:
+        return {"recognized": False, "raw": "", "date": None, "days_ago": None}
+    if _CHAT_TIME_CLOCK_RE.fullmatch(text) or _CHAT_TIME_JUST_NOW_RE.fullmatch(text):
+        return {"recognized": True, "raw": text, "date": today.isoformat(), "days_ago": 0}
+    m_min = _CHAT_TIME_MINUTES_AGO_RE.fullmatch(text)
+    if m_min:
+        dt = observed_dt - timedelta(minutes=int(m_min["value"]))
+        return {"recognized": True, "raw": text, "date": dt.date().isoformat(), "days_ago": max(0, (today - dt.date()).days)}
+    m_hr = _CHAT_TIME_HOURS_AGO_RE.fullmatch(text)
+    if m_hr:
+        dt = observed_dt - timedelta(hours=int(m_hr["value"]))
+        return {"recognized": True, "raw": text, "date": dt.date().isoformat(), "days_ago": max(0, (today - dt.date()).days)}
+    parsed = _parse_chat_sent_time(text, observed_dt)
+    if parsed.get("recognized") and parsed.get("sent_at"):
+        dt = datetime.fromisoformat(str(parsed["sent_at"]))
+        days_ago = (today - dt.date()).days
+        return {"recognized": True, "raw": text, "date": dt.date().isoformat(), "days_ago": days_ago}
+    return {"recognized": False, "raw": text, "date": None, "days_ago": None}
+
+
+def is_chat_list_date_in_range(
+    raw: str,
+    date_range: str,
+    *,
+    observed_at: datetime | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Return ``(in_range, parsed_date_info)`` for ``date_range in ('today', 'recent_3d', 'all')``."""
+    parsed = parse_chat_list_date(raw, observed_at=observed_at)
+    norm_range = str(date_range or "today").strip().lower()
+    if norm_range == "all":
+        return True, parsed
+    if not parsed.get("recognized") or parsed.get("days_ago") is None:
+        return False, parsed
+    days_ago = int(parsed["days_ago"])
+    if norm_range == "today":
+        return days_ago == 0, parsed
+    if norm_range == "recent_3d":
+        return 0 <= days_ago <= 2, parsed
+    return days_ago == 0, parsed
 
 
 def _normalize_chat_editor_text(raw: str) -> str:
@@ -10760,8 +11607,13 @@ def parse_chat_contact_row_texts(
         preview = " ".join(part for part in (job_title, preview) if part)
         job_title = ""
         title_source = "none"
-    outbound_preview = preview.startswith(("[送达]", "[已读]", "[未读]"))
+    outbound_preview = preview.startswith(("[送达]", "[已读]", "[未读]", "【送达】", "【已读】", "［送达］", "［已读］"))
     is_unread = bool(unread_count > 0 or ("[新招呼]" in preview and not outbound_preview))
+    followup_state, delivery_prefix = classify_chat_row_followup_state(
+        preview,
+        unread_count=unread_count,
+        is_unread=is_unread,
+    )
     return {
         "unread_count": unread_count,
         "is_unread": is_unread,
@@ -10769,6 +11621,8 @@ def parse_chat_contact_row_texts(
         "candidate_name": candidate_name,
         "job_title": job_title,
         "preview": preview,
+        "followup_state": followup_state,
+        "delivery_prefix": delivery_prefix,
         "chat_diagnostics": {
             "layout": layout,
             "token_count": len(tokens),
@@ -11148,6 +12002,18 @@ def extract_chat_conversations(
         if has_unread_class and not parsed["is_unread"]:
             parsed["is_unread"] = True
             parsed["unread_count"] = max(1, int(parsed["unread_count"] or 0))
+        followup_state, delivery_prefix = classify_chat_row_followup_state(
+            str(parsed.get("preview") or ""),
+            unread_count=int(parsed.get("unread_count") or 0),
+            is_unread=bool(parsed.get("is_unread")),
+        )
+        parsed["followup_state"] = followup_state
+        parsed["delivery_prefix"] = delivery_prefix
+        row_classes_low = _element_class_name(row).lower()
+        is_pinned = any(tok in row_classes_low for tok in ("top", "pinned", "is-top", "sticky")) or any(
+            "置顶" in " ".join(c).lower() or any(tok in " ".join(c).lower() for tok in ("icon-top", "top-tag", "pinned"))
+            for _, _, c, _, _, _ in row_nodes
+        )
         sources = _chat_native_id_sources(row, (entry[0] for entry in row_nodes))
         native_token, native_source = _extract_chat_native_row_identity(row, sources)
         native_conv_id = _chat_native_conversation_id(native_token) if native_token else ""
@@ -11194,6 +12060,7 @@ def extract_chat_conversations(
             "identity_ambiguous": False,
             "title_conflict": title_conflict,
             "is_selected": selected,
+            "is_pinned": is_pinned,
             "bounds": bounds,
             "element": row,
         }
@@ -11761,14 +12628,14 @@ def _read_chat_panel_header(
 
 def _chat_message_rows(
     transcript: _ChatTranscriptScope, doc: dict[str, int], header_bottom: int, editor: dict[str, int],
-) -> tuple[list[Any], list[tuple[dict[str, int], str, Any]], dict[str, int]]:
+) -> tuple[list[Any], list[tuple[dict[str, int], str, Any]], dict[str, int], Any]:
     """Choose a single source before reading any text or de-duplicating native IDs."""
     left = doc["x"] + doc["width"] * 0.30
     right = doc["x"] + doc["width"]
     bottom = editor["y"] if editor["height"] > 0 else doc["y"] + doc["height"]
     candidates = []
     if transcript.bubbles:
-        candidates.append(((False, True, False), transcript.bubbles, [], {}))
+        candidates.append(((False, True, False), transcript.bubbles, [], {}, None))
     for collection in transcript.lists:
         node = collection.node
         box = _element_bounds(node)
@@ -11791,13 +12658,13 @@ def _chat_message_rows(
         has_native_message = any(_CHAT_MESSAGE_ID_RE.search(aid) or _CHAT_MESSAGE_SEQ_RE.search(aid) for aid in ids)
         if rows or declared_history:
             rank = (2 if collection.bound_to_thread else int(declared_history), bool(collection.bubbles), has_native_message)
-            candidates.append((rank, rows, collection.timestamps, box))
-    best = max((rank for rank, _, _, _ in candidates), default=None)
-    winners = [(rows, timestamps, box) for rank, rows, timestamps, box in candidates if rank == best]
+            candidates.append((rank, rows, collection.timestamps, box, node))
+    best = max((rank for rank, _, _, _, _ in candidates), default=None)
+    winners = [(rows, timestamps, box, node) for rank, rows, timestamps, box, node in candidates if rank == best]
     if len(winners) != 1:
-        return [], [], {}
-    rows, timestamps, box = winners[0]
-    return sorted(rows, key=lambda row: transcript.order[id(row)]), timestamps, box
+        return [], [], {}, None
+    rows, timestamps, box, node = winners[0]
+    return sorted(rows, key=lambda row: transcript.order[id(row)]), timestamps, box, node
 
 
 def extract_current_chat_dialog(
@@ -11956,10 +12823,13 @@ def extract_current_chat_dialog(
     # Extract ordered transcript messages (CSS-class-first, RawView list/geometry fallback)
     messages: list[dict[str, Any]] = []
     archive_messages: list[dict[str, Any]] = []
+    all_messages: list[dict[str, Any]] = []
+    all_message_bounds: list[dict[str, int] | None] = []
+    all_message_orders: list[int] = []
     system_notices: list[dict[str, Any]] = []
     pane_left = doc_x + int(doc_w * 0.33) if has_doc_bounds else 0
     pane_right = doc_x + doc_w if has_doc_bounds else 1000
-    raw_msg_containers, list_timestamps, history_box = _chat_message_rows(
+    raw_msg_containers, list_timestamps, history_box, transcript_node = _chat_message_rows(
         transcript, doc_b, header_bottom, _element_bounds(editor_el),
     )
     diagnostics["transcript_list_count"] = len(transcript.lists)
@@ -12052,10 +12922,32 @@ def extract_current_chat_dialog(
                     if mb["width"] > 0:
                         text_bounds.append(mb)
         body = "\n".join(sub_texts).strip()
-        attachment = bool(card_classes & {"attachment-card", "resume-card", "file-card"})
-        exchange = bool(card_classes & {"exchange-card", "exchange-contact-card", "contact-exchange-card"}) or bool(
-            re.fullmatch(r"(?:(?:对方|我)?请求交换(?:微信|电话)|交换(?:微信|电话)已发送)", body)
+        attachment = bool(card_classes & {"attachment-card", "resume-card", "file-card", "message-card-resume"}) or bool(
+            re.search(
+                r"(?:附件简历|在线简历|查看简历|点击查看简历|对方发送了简历|简历已发送|这是我的简历|\.(?:pdf|docx?|png|jpg)$)",
+                body,
+                re.I,
+            )
         )
+        exchange = bool(card_classes & {"exchange-card", "exchange-contact-card", "contact-exchange-card"}) or bool(
+            re.search(
+                r"(?:(?:对方|我)?(?:请求|申请)交换(?:微信|电话|手机|简历)|交换(?:微信|电话|手机|简历)(?:已发送|成功)|"
+                r"(?:同意|拒绝)交换(?:微信|电话|手机|简历)|复制(?:微信号|手机号|电话号码))",
+                body,
+            )
+        )
+        card_type = ""
+        if exchange:
+            if "微信" in body:
+                card_type = "wechat_exchange"
+            elif "电话" in body or "手机" in body:
+                card_type = "phone_exchange"
+            elif "简历" in body:
+                card_type = "resume_exchange"
+            else:
+                card_type = "contact_exchange"
+        elif attachment:
+            card_type = "resume" if ("简历" in body or "resume-card" in card_classes) else "attachment"
         m_bounds = _element_bounds(m_node)
         container_order = scan_order.get(id(m_node), 10**9)
         if not body and not (attachment or exchange):
@@ -12103,11 +12995,6 @@ def extract_current_chat_dialog(
 
         if not body:
             empty_body_skipped_count += 1
-        if role == "system" and not (attachment or exchange):
-            # Keep a diagnostic signal for notice-only dialogs without changing
-            # the outbox's sequence or adding a new kind to its wire format.
-            system_notices.append({"role": "system", "kind": "system", "text": ""})
-            continue
 
         aid = _element_automation_id(m_node)
         native_id = _CHAT_MESSAGE_ID_RE.search(aid)
@@ -12122,38 +13009,91 @@ def extract_current_chat_dialog(
             sent_state = "source_message"
         else:
             sent_state = "unknown"
+
+        if role == "system" and not (attachment or exchange):
+            # Keep a diagnostic signal for notice-only dialogs without changing
+            # the outbox's sequence or adding a new kind to its wire format.
+            system_notices.append({"role": "system", "kind": "system", "text": ""})
+            if body:
+                all_messages.append({
+                    "id": f"aid:{aid}" if aid else f"sys-{len(all_messages)}-{hashlib.sha256(body.encode('utf-8')).hexdigest()[:10]}",
+                    "native_id": native_id[1] if native_id else None,
+                    "source_sequence": int(sequence[1]) if sequence else None,
+                    "role": "system",
+                    "kind": "system",
+                    "card_type": "system_notice",
+                    "text": body,
+                    "card_text": body,
+                    "sent_at_text": parsed_internal["sent_at_text"] if parsed_internal else None,
+                    "sent_at": parsed_internal["sent_at"] if parsed_internal else None,
+                    "sent_at_precision": parsed_internal["sent_at_precision"] if parsed_internal else "unknown",
+                    "sent_time_state": sent_state,
+                    "observed_at": observed_iso,
+                })
+                all_message_bounds.append(m_bounds if _bounds_available(m_bounds) else None)
+                all_message_orders.append(container_order)
+            continue
+
         message_kind = "contact_exchange" if exchange else "attachment" if attachment else "text"
-        archive_messages.append({
+        archive_entry = {
             "native_id": native_id[1] if native_id else None,
             "source_sequence": int(sequence[1]) if sequence else None,
             "role": role,
             "kind": message_kind,
+            "card_type": card_type or ("text" if message_kind == "text" else message_kind),
             "text": "\n".join(archive_texts) if message_kind == "text" else "",
+            "card_text": body if message_kind != "text" else "",
             "sent_at_text": parsed_internal["sent_at_text"] if parsed_internal else None,
             "sent_at": parsed_internal["sent_at"] if parsed_internal else None,
             "sent_at_precision": parsed_internal["sent_at_precision"] if parsed_internal else "unknown",
             "sent_time_state": sent_state,
             "observed_at": observed_iso,
-        })
+        }
+        archive_messages.append(archive_entry)
         archive_bounds.append(m_bounds if _bounds_available(m_bounds) else None)
         archive_scan_orders.append(container_order)
-        if role == "system" or attachment or exchange or not body:
-            continue
 
-        occ_key = (role, _normalize_chat_editor_text(body))
+        occ_body = body or card_type or message_kind
+        occ_key = (role, _normalize_chat_editor_text(occ_body))
         occ_idx = msg_occ_counts.get(occ_key, 0)
         msg_occ_counts[occ_key] = occ_idx + 1
         msg_id = (
             f"aid:{aid}"
             if aid
-            else f"msg-{occ_idx}-{hashlib.sha256(f'{role}:{occ_key[1]}'.encode('utf-8')).hexdigest()[:12]}"
+            else f"msg-{occ_idx}-{hashlib.sha256(f'{role}:{message_kind}:{occ_key[1]}'.encode('utf-8')).hexdigest()[:12]}"
         )
+        all_entry = {
+            "id": msg_id,
+            "native_id": native_id[1] if native_id else None,
+            "source_sequence": int(sequence[1]) if sequence else None,
+            "role": role,
+            "kind": message_kind,
+            "card_type": card_type or ("text" if message_kind == "text" else message_kind),
+            "text": body if message_kind == "text" else "",
+            "card_text": body if message_kind != "text" else "",
+            "sent_at_text": parsed_internal["sent_at_text"] if parsed_internal else None,
+            "sent_at": parsed_internal["sent_at"] if parsed_internal else None,
+            "sent_at_precision": parsed_internal["sent_at_precision"] if parsed_internal else "unknown",
+            "sent_time_state": sent_state,
+            "observed_at": observed_iso,
+        }
+        all_messages.append(all_entry)
+        all_message_bounds.append(m_bounds if _bounds_available(m_bounds) else None)
+        all_message_orders.append(container_order)
+        if role == "system" or attachment or exchange or not body:
+            continue
+
         messages.append(
             {
                 "id": msg_id,
+                "native_id": native_id[1] if native_id else None,
+                "source_sequence": int(sequence[1]) if sequence else None,
                 "role": role,
                 "text": body,
                 "kind": "text",
+                "sent_at_text": parsed_internal["sent_at_text"] if parsed_internal else None,
+                "sent_at": parsed_internal["sent_at"] if parsed_internal else None,
+                "observed_at": observed_iso,
             }
         )
 
@@ -12187,39 +13127,53 @@ def extract_current_chat_dialog(
             int(sep.get("order") or 0),
         )
     )
-    for entry, mb, m_order in zip(archive_messages, archive_bounds, archive_scan_orders):
-        if entry.get("sent_time_state") != "observed_only":
-            continue
-        chosen: dict[str, Any] | None = None
-        if _bounds_available(mb):
-            preceding = [
-                sep for sep in separators
-                if _bounds_available(sep.get("bounds")) and sep["bounds"]["y"] <= mb["y"]
-            ]
-            if not preceding:
+    def _apply_separator_times(
+        entries: list[dict[str, Any]],
+        bounds_list: list[dict[str, int] | None],
+        orders_list: list[int],
+    ) -> None:
+        for entry, mb, m_order in zip(entries, bounds_list, orders_list):
+            if entry.get("sent_time_state") != "observed_only":
+                continue
+            chosen: dict[str, Any] | None = None
+            if _bounds_available(mb):
                 preceding = [
                     sep for sep in separators
-                    if not _bounds_available(sep.get("bounds")) and int(sep.get("order") or 0) < m_order
+                    if _bounds_available(sep.get("bounds")) and sep["bounds"]["y"] <= mb["y"]
                 ]
-            if preceding:
-                chosen = max(
-                    preceding,
-                    key=lambda sep: (
-                        sep["bounds"]["y"] if _bounds_available(sep.get("bounds")) else -1,
-                        int(sep.get("order") or 0),
-                    ),
-                )
-        else:
-            preceding = [sep for sep in separators if int(sep.get("order") or 0) < m_order]
-            if preceding:
-                chosen = max(preceding, key=lambda sep: int(sep.get("order") or 0))
-        if chosen is None:
-            continue
-        parsed_separator = _parse_chat_sent_time(chosen["text"], observed_dt)
-        entry["sent_at_text"] = parsed_separator["sent_at_text"]
-        entry["sent_at"] = parsed_separator["sent_at"]
-        entry["sent_at_precision"] = parsed_separator["sent_at_precision"]
-        entry["sent_time_state"] = "source_separator" if parsed_separator["recognized"] else "unknown"
+                if not preceding:
+                    preceding = [
+                        sep for sep in separators
+                        if not _bounds_available(sep.get("bounds")) and int(sep.get("order") or 0) < m_order
+                    ]
+                if preceding:
+                    chosen = max(
+                        preceding,
+                        key=lambda sep: (
+                            sep["bounds"]["y"] if _bounds_available(sep.get("bounds")) else -1,
+                            int(sep.get("order") or 0),
+                        ),
+                    )
+            else:
+                preceding = [sep for sep in separators if int(sep.get("order") or 0) < m_order]
+                if preceding:
+                    chosen = max(preceding, key=lambda sep: int(sep.get("order") or 0))
+            if chosen is None:
+                continue
+            parsed_separator = _parse_chat_sent_time(chosen["text"], observed_dt)
+            entry["sent_at_text"] = parsed_separator["sent_at_text"]
+            entry["sent_at"] = parsed_separator["sent_at"]
+            entry["sent_at_precision"] = parsed_separator["sent_at_precision"]
+            entry["sent_time_state"] = "source_separator" if parsed_separator["recognized"] else "unknown"
+
+    _apply_separator_times(archive_messages, archive_bounds, archive_scan_orders)
+    _apply_separator_times(all_messages, all_message_bounds, all_message_orders)
+    by_msg_id = {entry["id"]: entry for entry in all_messages if entry.get("id")}
+    for msg in messages:
+        matched_entry = by_msg_id.get(msg.get("id"))
+        if matched_entry is not None:
+            msg["sent_at_text"] = matched_entry.get("sent_at_text")
+            msg["sent_at"] = matched_entry.get("sent_at")
 
     candidate_name = " ".join(header_name.split()).strip()
     job_title = " ".join(header_job.split()).strip()
@@ -12274,6 +13228,267 @@ def extract_current_chat_dialog(
         "closed": closed,
         "draft": draft,
         "messages": messages,
+        "all_messages": all_messages,
+        "_transcript_node": transcript_node,
         "editor_element": editor_el,
         "send_button": send_btn,
     }
+
+
+# ------------------------------------------------------------------ Full-History Merge & Exchange Toolbar Helpers
+
+EXCHANGE_TOOLBAR_LABELS: dict[str, tuple[str, ...]] = {
+    "wechat": ("换微信", "微信号", "交换微信"),
+    "phone": ("换电话", "换手机", "手机号", "交换电话", "交换手机"),
+    "resume": ("求简历", "要简历", "索要简历", "交换简历"),
+}
+EXCHANGE_CONFIRM_DIALOG_PATTERNS: dict[str, tuple[str, ...]] = {
+    "wechat": ("确定与对方交换微信", "是否与对方交换微信", "与对方交换微信", "交换微信吗"),
+    "phone": ("确定与对方交换电话", "确定与对方交换手机", "确定与对方交换手机号", "是否与对方交换电话", "交换电话吗", "交换手机吗"),
+    "resume": ("确定与对方交换简历", "确定向对方求简历", "是否向对方求简历", "交换简历吗", "求简历吗"),
+}
+EXCHANGE_BLOCKED_TOAST_PATTERNS: tuple[str, ...] = (
+    "今日交换次数已用完",
+    "交换次数已达上限",
+    "交换权益不足",
+    "暂不支持交换",
+    "对方回复后才可交换",
+    "对方未回复前无法交换",
+    "已发送过交换",
+    "请勿重复发送",
+)
+
+
+def _find_chat_transcript_scroller(node: Any, *, walker: Any = None) -> Any:
+    """Resolve UIA ScrollPattern on the chat transcript container or its close ancestor/descendant."""
+    if not _is_live_element(node):
+        return None
+    cur = node
+    for _ in range(4):
+        if not _is_live_element(cur):
+            break
+        pat = _vertical_scroll_pattern(cur)
+        if pat is not None:
+            return pat
+        if walker is None:
+            break
+        try:
+            parent = walker.GetParentElement(cur)
+            if parent is None or _element_control_type(parent) in (CT_DOCUMENT, CT_WINDOW):
+                break
+            cur = parent
+        except Exception:
+            break
+    for child in iter_raw_children(node, walker)[:6]:
+        pat = _vertical_scroll_pattern(child)
+        if pat is not None:
+            return pat
+    return None
+
+
+def _chat_merge_key(item: dict[str, Any], *, include_time: bool = True) -> tuple[Any, ...]:
+    nid = str(item.get("native_id") or "").strip()
+    if nid:
+        return ("native", nid)
+    role = str(item.get("role") or "")
+    kind = str(item.get("kind") or "text")
+    body = _normalize_chat_editor_text(str(item.get("text") or item.get("card_text") or ""))
+    if include_time:
+        return ("content", role, kind, body, str(item.get("sent_at_text") or ""))
+    return ("content", role, kind, body)
+
+
+def _enrich_merged_message(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(existing)
+    for field in ("sent_at", "sent_at_text", "sent_at_precision", "sent_time_state", "native_id", "source_sequence", "card_text", "card_type"):
+        if not merged.get(field) and incoming.get(field):
+            merged[field] = incoming[field]
+    return merged
+
+
+def merge_chat_message_lists(older: list[dict[str, Any]], newer: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Chronologically merge two overlapping message slices while preserving genuine repeated turns."""
+    if not older:
+        return [dict(m) for m in (newer or [])]
+    if not newer:
+        return [dict(m) for m in (older or [])]
+
+    acc = [dict(m) for m in older]
+    inc = [dict(m) for m in newer]
+
+    acc_native_idx = {
+        str(m.get("native_id")): i
+        for i, m in enumerate(acc)
+        if str(m.get("native_id") or "").strip()
+    }
+    matched_positions = [
+        (acc_native_idx[str(m.get("native_id"))], j)
+        for j, m in enumerate(inc)
+        if str(m.get("native_id") or "").strip() in acc_native_idx
+    ]
+    if matched_positions:
+        for ai, ij in matched_positions:
+            acc[ai] = _enrich_merged_message(acc[ai], inc[ij])
+        last_matched_inc = max(ij for _, ij in matched_positions)
+        seen_native = set(acc_native_idx.keys())
+        for m in inc[last_matched_inc + 1 :]:
+            nid = str(m.get("native_id") or "").strip()
+            if nid and nid in seen_native:
+                continue
+            if nid:
+                seen_native.add(nid)
+            acc.append(m)
+        return acc
+
+    for include_time in (True, False):
+        acc_keys = [_chat_merge_key(m, include_time=include_time) for m in acc]
+        inc_keys = [_chat_merge_key(m, include_time=include_time) for m in inc]
+        max_k = min(len(acc_keys), len(inc_keys))
+        overlap = 0
+        for k in range(max_k, 0, -1):
+            if acc_keys[-k:] == inc_keys[:k]:
+                overlap = k
+                break
+        if overlap > 0:
+            for offset in range(overlap):
+                ai = len(acc) - overlap + offset
+                acc[ai] = _enrich_merged_message(acc[ai], inc[offset])
+            acc.extend(inc[overlap:])
+            return acc
+        if len(inc_keys) <= len(acc_keys):
+            for start in range(len(acc_keys) - len(inc_keys), -1, -1):
+                if acc_keys[start : start + len(inc_keys)] == inc_keys:
+                    for offset in range(len(inc_keys)):
+                        acc[start + offset] = _enrich_merged_message(acc[start + offset], inc[offset])
+                    return acc
+
+    acc.extend(inc)
+    return acc
+
+
+def merge_chat_dialog_snapshots(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge chronological dialog snapshots (oldest first, newest last) into one full dialog."""
+    valid = [s for s in (snapshots or []) if isinstance(s, dict) and s.get("ok")]
+    if not valid:
+        return dict(snapshots[-1]) if snapshots else {"ok": False, "reason": "no_valid_snapshots"}
+    latest = dict(valid[-1])
+    if len(valid) == 1:
+        latest.setdefault("history_scrolled", False)
+        latest.setdefault("history_scroll_steps", 0)
+        return latest
+
+    merged_messages: list[dict[str, Any]] = []
+    merged_archive: list[dict[str, Any]] = []
+    merged_all: list[dict[str, Any]] = []
+    for snap in valid:
+        merged_messages = merge_chat_message_lists(merged_messages, list(snap.get("messages") or []))
+        merged_archive = merge_chat_message_lists(merged_archive, list(snap.get("archive_messages") or []))
+        merged_all = merge_chat_message_lists(merged_all, list(snap.get("all_messages") or []))
+
+    latest["messages"] = merged_messages
+    latest["archive_messages"] = merged_archive
+    latest["all_messages"] = merged_all
+    latest["history_scrolled"] = True
+    latest["history_scroll_steps"] = len(valid) - 1
+    return latest
+
+
+def _is_exchange_node_disabled(node: Any) -> bool:
+    try:
+        enabled = _element_prop(node, "CurrentIsEnabled", True)
+        if enabled is False:
+            return True
+    except Exception:
+        pass
+    cls = _element_class_name(node).lower()
+    if any(tok in cls.split() for tok in ("disabled", "is-disabled", "btn-disabled", "unable", "invalid")):
+        return True
+    aria = str(_element_prop(node, "CurrentAriaProperties", "")).lower()
+    if "disabled=true" in aria:
+        return True
+    return False
+
+
+def _match_exchange_button_kind(label: str) -> tuple[str, int] | None:
+    clean = " ".join(str(label or "").split()).strip()
+    if not clean or len(clean) > 16:
+        return None
+    for kind, aliases in EXCHANGE_TOOLBAR_LABELS.items():
+        for priority, alias in enumerate(aliases):
+            if clean == alias:
+                return kind, priority
+            if clean.startswith(alias):
+                suffix = clean[len(alias) :].strip()
+                if re.fullmatch(r"[（(]?\d{1,3}\+?[)）]?", suffix):
+                    return kind, priority + 10
+    return None
+
+
+def extract_chat_exchange_buttons(
+    chat_doc_element: Any,
+    *,
+    walker: Any = None,
+) -> dict[str, dict[str, Any]]:
+    """Locate visible BOSS chat toolbar exchange buttons (wechat/phone/resume), excluding message bubbles."""
+    if not _is_live_element(chat_doc_element):
+        return {}
+    doc_b = _element_bounds(chat_doc_element)
+    doc_x, doc_y = doc_b["x"], doc_b["y"]
+    doc_w = max(1, doc_b["width"])
+    has_doc_bounds = doc_b["width"] > 0 and doc_b["height"] > 0
+
+    def _skip_transcript(node: Any) -> bool:
+        if _element_is_offscreen(node):
+            return True
+        cls = set(_element_class_name(node).split())
+        if cls & (_CHAT_BUBBLE_CLASSES | _CHAT_CONTACT_ROW_OR_LIST_CLASSES | {"chat-message-list"}):
+            return True
+        if _declared_chat_history(node):
+            return True
+        return False
+
+    candidates: dict[str, list[tuple[tuple[int, int, int], dict[str, Any]]]] = {}
+    for desc in iter_raw_descendants(chat_doc_element, walker=walker, max_nodes=1800, skip_subtree=_skip_transcript):
+        if _element_is_offscreen(desc):
+            continue
+        ct = _element_control_type(desc)
+        if ct not in (CT_BUTTON, CT_HYPERLINK, CT_GROUP, CT_TEXT):
+            continue
+        nm = " ".join(_element_name(desc).split()).strip()
+        if not nm:
+            continue
+        matched = _match_exchange_button_kind(nm)
+        if matched is None:
+            continue
+        kind, alias_priority = matched
+        b = _element_bounds(desc)
+        if has_doc_bounds and b["width"] > 0 and b["height"] > 0:
+            rel_x = (b["x"] - doc_x) / doc_w
+            if rel_x < 0.25:
+                continue
+        ct_rank = {CT_BUTTON: 0, CT_HYPERLINK: 1, CT_GROUP: 2, CT_TEXT: 3}.get(ct, 4)
+        area = max(0, b["width"]) * max(0, b["height"])
+        disabled = _is_exchange_node_disabled(desc)
+        if not disabled and walker is not None:
+            with contextlib.suppress(Exception):
+                parent = walker.GetParentElement(desc)
+                if parent is not None and _is_exchange_node_disabled(parent):
+                    disabled = True
+        candidates.setdefault(kind, []).append(
+            (
+                (alias_priority, ct_rank, -area),
+                {
+                    "kind": kind,
+                    "label": nm,
+                    "enabled": not disabled,
+                    "bounds": b,
+                    "element": desc,
+                },
+            )
+        )
+
+    out: dict[str, dict[str, Any]] = {}
+    for kind, items in candidates.items():
+        items.sort(key=lambda pair: pair[0])
+        out[kind] = items[0][1]
+    return out

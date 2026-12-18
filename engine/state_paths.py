@@ -102,6 +102,10 @@ def boss_jobs_fetch_timings_path() -> Path:
     return state_dir() / "boss_jobs_fetch_timings.json"
 
 
+def followup_state_path() -> Path:
+    return state_dir() / "followup_state.json"
+
+
 def workflow_root() -> Path:
     return state_dir() / "workflow"
 
