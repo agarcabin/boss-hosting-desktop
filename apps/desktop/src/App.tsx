@@ -40,6 +40,7 @@ import { EdgeStrip } from './components/EdgeStrip';
 import { AnomalyAlertBanner, type AlertBusyAction } from './components/AnomalyAlertBanner';
 import { OnboardingBanner } from './components/OnboardingBanner';
 import { PlatformAuthGate } from './components/PlatformAuthGate';
+import { waitForBossWindow } from './components/waitForBossWindow';
 import { HostingTab } from './components/HostingTab';
 import { GreetingTab, type GreetingSubTab } from './components/GreetingTab';
 import { ReplyTab } from './components/ReplyTab';
@@ -240,36 +241,6 @@ export function App(): React.JSX.Element {
       window.removeEventListener('unhandledrejection', onRejection);
     };
   }, []);
-
-  /** Launch or wake BOSS Electron if it isn't currently visible so companion sidebar docks smoothly. */
-  const ensureBossLaunchedAfterLogin = useCallback(async () => {
-    try {
-      const dock = await ipc.getDockStatus();
-      if (dock.boss_running && dock.boss_visible) {
-        setBossWindow(dock);
-        return;
-      }
-      await ipc.wakeBossClient();
-      notify('已自动启动 BOSS 客户端，窗口出现后将自动平滑磁吸', 'info');
-      try {
-        await ipc.systemWakeBoss();
-      } catch {
-        // Ignore transient sidecar errors while BOSS Electron warms up.
-      }
-      // Refresh authoritative Rust dock state once BOSS finishes warming up.
-      try {
-        const refreshed = await ipc.getDockStatus();
-        setBossWindow(refreshed);
-      } catch {
-        // Background event.boss_window will still sync when BOSS becomes visible.
-      }
-    } catch (err) {
-      notify(
-        `自动打开 BOSS 未成功：${err instanceof Error ? err.message : String(err)}`,
-        'warn',
-      );
-    }
-  }, [notify]);
 
   // Hydrate initial state from Tauri host + Python sidecar RPC.
   useEffect(() => {
@@ -707,9 +678,15 @@ export function App(): React.JSX.Element {
   }, []);
 
   const handlePlatformAuthenticated = useCallback(
-    (next: PlatformStatusResult, options?: { autoLaunchBoss: boolean }) => {
-      setPlatformStatus(next);
+    async (next: PlatformStatusResult, options?: { autoLaunchBoss: boolean }) => {
       const guestFlag = Boolean(next.is_guest || next.user?.role === 'guest');
+      if (next.authenticated && !guestFlag) {
+        const shouldLaunchBoss =
+          options?.autoLaunchBoss ?? next.login_prefs?.auto_launch_boss ?? true;
+        const dock = await waitForBossWindow(ipc, shouldLaunchBoss);
+        setBossWindow(dock);
+      }
+      setPlatformStatus(next);
       setShowAuthGateOverride(false);
       refreshConfigSnapshot();
       if (!guestFlag) {
@@ -731,14 +708,9 @@ export function App(): React.JSX.Element {
             }
           })
           .catch(() => {});
-        const shouldLaunchBoss =
-          options?.autoLaunchBoss ?? next.login_prefs?.auto_launch_boss ?? true;
-        if (shouldLaunchBoss) {
-          void ensureBossLaunchedAfterLogin();
-        }
       }
     },
-    [ensureBossLaunchedAfterLogin, refreshConfigSnapshot],
+    [refreshConfigSnapshot],
   );
 
   const handlePlatformOffline = useCallback(
@@ -800,16 +772,10 @@ export function App(): React.JSX.Element {
 
   const handleRefreshPlatformPermissions = useCallback(async () => {
     const next = await ipc.platformStatus({ refresh: true });
-    setPlatformStatus(next);
-    refreshConfigSnapshot();
     const stillGuest = Boolean(next.is_guest || next.user?.role === 'guest');
-    if (next.authenticated && !stillGuest) {
-      void ipc
-        .platformSelectorCatalog()
-        .then((cat) => setSelectorCatalog(cat))
-        .catch(() => {
-          // User can retry from selector card.
-        });
+    if (stillGuest || !next.authenticated) {
+      setPlatformStatus(next);
+      refreshConfigSnapshot();
     }
     return next;
   }, [refreshConfigSnapshot]);

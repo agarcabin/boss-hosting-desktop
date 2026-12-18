@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { waitForBossWindow } from '../src/components/waitForBossWindow.ts';
+import type { BossWindowEvent } from '../src/types/ipc.ts';
 import {
   buildPlatformRegisterUrl,
   DEFAULT_WEB_PLATFORM_BASE_URL,
@@ -113,6 +115,39 @@ describe('minimal standalone login gate and external register URL', () => {
     assert.ok(gate.includes('onChange={(e) => setUsername(e.target.value)}'));
     assert.ok(gate.includes('onChange={(e) => setPassword(e.target.value)}'));
     assert.match(gate, /if \(!checked\) \{\s*setUseSavedPassword\(false\)/);
+    assert.match(gate, /placeholder=\{\s*savedCredReadyForCurrentUser\s*\? '\*{6}'/);
+    assert.match(gate, /use_saved_password: savedCredReadyForCurrentUser/);
+  });
+
+  it('keeps the login busy until the BOSS window becomes visible', async () => {
+    const hidden = { boss_running: true, boss_visible: false } as BossWindowEvent;
+    const visible = { ...hidden, boss_visible: true };
+    const statuses = [hidden, hidden, visible];
+    let launches = 0;
+    const result = await waitForBossWindow({
+      getDockStatus: async () => statuses.shift()!,
+      wakeBossClient: async () => { launches += 1; return ''; },
+    }, true, 1000, 0);
+    assert.equal(result, visible);
+    assert.equal(launches, 1);
+    const gate = readFileSync(path.join(DESKTOP_ROOT, 'src', 'components', 'PlatformAuthGate.tsx'), 'utf-8');
+    assert.match(gate, /await onAuthenticated\(next, \{ autoLaunchBoss \}\);\s*setPassword\(''\)/);
+    assert.match(gate, /busy \? '登录中……' : '立即登录'/);
+    const app = readFileSync(path.join(DESKTOP_ROOT, 'src', 'App.tsx'), 'utf-8');
+    assert.match(app, /await waitForBossWindow[\s\S]*?setPlatformStatus\(next\)/);
+  });
+
+  it('times out with guidance and honors the option to open BOSS manually', async () => {
+    const hidden = { boss_running: true, boss_visible: false } as BossWindowEvent;
+    let launches = 0;
+    const host = {
+      getDockStatus: async () => hidden,
+      wakeBossClient: async () => { launches += 1; throw new Error('launch failed'); },
+    };
+    await assert.rejects(waitForBossWindow(host, false, 10, 0), /等待 BOSS 窗口超时/);
+    assert.equal(launches, 0);
+    await assert.rejects(waitForBossWindow(host, true), /无法自动打开 BOSS/);
+    assert.equal(launches, 1);
   });
 
   it('keeps login disabled until saved settings arrive after a delayed sidecar connection', () => {

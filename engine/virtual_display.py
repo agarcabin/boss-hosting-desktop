@@ -218,7 +218,7 @@ def is_virtual_device(device):
 def physical_monitors(monitors):
     names = adapter_names()
     return [item for item in monitors
-            if not any(word in str(names.get(item["device"], "")).lower() for word in VIRTUAL_NAMES)]
+            if not any(word in str(names.get(item.get("device"), "")).lower() for word in VIRTUAL_NAMES)]
 
 
 def _wait_monitor(native, predicate, timeout):
@@ -351,18 +351,19 @@ class _Session:
     def touch(self):
         self.last_used = time.monotonic()
 
-    def start(self):
+    def start(self, *, timeout_s=35):
         if self.index is not None:
             self.touch()
             return dict(state="reused", device=self.device, startup_ms=self.startup_ms, mode=self.mode)
         primary = _primary(self.native.monitors())
         first_start = time.perf_counter()
         self.index = _ioctl(self.handle, IOCTL_ADD)
-        subprocess.run(["DisplaySwitch.exe", "/extend"], capture_output=True, timeout=15,
-                       **hidden_options())
+        subprocess.run(["DisplaySwitch.exe", "/extend"], capture_output=True,
+                       timeout=min(15, timeout_s), **hidden_options())
+        remaining = max(0.0, timeout_s - (time.perf_counter() - first_start))
         monitor, monitors = _wait_monitor(self.native,
                                           lambda item: not item["primary"] and is_virtual_device(item["device"]),
-                                          20)
+                                          min(20, remaining))
         elapsed = (time.perf_counter() - first_start) * 1000
         if monitor is None:
             self.release()
@@ -561,20 +562,22 @@ def is_virtual_active() -> bool:
         return bool(_session is not None and _session.index is not None and not _session.stop.is_set())
 
 
-def install_and_activate_virtual_display(
-    *,
-    db=None,
-    hwnd: int = 0,
-    native=None,
-    keep_persistent: bool = True,
-) -> dict:
-    """Install Parsec VDD driver if missing and activate a verified right-side virtual secondary display.
+def install_virtual_display_driver() -> dict:
+    """Install the verified Parsec VDD driver without creating a monitor."""
+    if os.name != "nt":
+        raise VirtualDisplayError("virtual_display_windows_only")
+    with _session_lock:
+        status = _ensure_driver()
+    return {
+        "ok": True,
+        "driver_installed": bool(status["installed"]),
+        "driver_version": status.get("version"),
+        "message": "虚拟副屏驱动已安装，切到副屏时自动启用",
+    }
 
-    Designed for Boss Hosting Desktop self-check & one-click setup:
-    - Physical secondary monitor always wins (no virtual screen created when >= 2 physical monitors exist).
-    - Reuses the exact verified Parsec VDD 0.41 installer (SHA-256 + Authenticode Parsec Cloud + UAC /S).
-    - Keeps the virtual screen alive with 50ms IOCTL heartbeat in persistent mode until shutdown.
-    """
+
+def activate_virtual_display(*, hwnd: int = 0, native=None) -> dict:
+    """Create a secondary monitor using an already installed driver."""
     global _session
     if os.name != "nt" and native is None:
         raise VirtualDisplayError("virtual_display_windows_only")
@@ -586,7 +589,6 @@ def install_and_activate_virtual_display(
             "ok": True,
             "state": "physical",
             "virtual_display_active": False,
-            "driver_installed": bool(driver_status().get("installed")),
             "monitor_count": len(monitors),
             "message": "已检测到真实物理副屏，无需安装虚拟副屏",
         }
@@ -595,33 +597,25 @@ def install_and_activate_virtual_display(
         if _session is not None and (_session.index is None or _session.stop.is_set()):
             _session = None
 
-        driver_before = driver_status()
-        installed_now = False
-        if not driver_before.get("installed"):
-            driver_after = _ensure_driver()
-            installed_now = bool(driver_after.get("installed"))
-        else:
-            driver_after = driver_before
+        if not driver_status().get("installed"):
+            raise VirtualDisplayError("virtual_display_driver_missing")
 
         if _session is None:
             _session = _Session(native, hwnd)
 
-        if keep_persistent:
-            _session.mode = "persistent"
-        elif db is not None:
-            stored = _stored_startup(db)
-            if stored is not None:
-                _session.startup_ms = stored
-                _session.mode = _mode_for(stored)
+        _session.mode = "persistent"
         _session.touch()
-        started = _session.start()
-        if db is not None and started.get("startup_ms") is not None:
-            try:
-                _remember_startup(db, float(started["startup_ms"]))
-            except Exception:
-                pass
-        if keep_persistent:
-            _session.mode = "persistent"
+        # Leave time for the adapter move and response within the switch RPC deadline.
+        try:
+            started = _session.start(timeout_s=22)
+        except (OSError, subprocess.SubprocessError) as exc:
+            _session.release()
+            _session = None
+            raise VirtualDisplayError("virtual_display_monitor_not_detected") from exc
+        except VirtualDisplayError:
+            _session.release()
+            _session = None
+            raise
         current_monitors = native.monitors()
         monitor_info = started.get("monitor") or next(
             (item for item in current_monitors if item["device"] == _session.device),
@@ -633,17 +627,11 @@ def install_and_activate_virtual_display(
             "device": _session.device,
             "mode": _session.mode,
             "startup_ms": started.get("startup_ms"),
-            "driver_installed": bool(driver_after.get("installed", True)),
-            "driver_installed_now": installed_now,
-            "driver_version": driver_after.get("version"),
+            "driver_installed": True,
             "virtual_display_active": True,
             "monitor": monitor_info,
             "monitor_count": len(current_monitors),
-            "message": (
-                "已安装 Parsec VDD 驱动并启用虚拟副屏"
-                if installed_now
-                else "已启用虚拟副屏"
-            ),
+            "message": "已启用虚拟副屏",
         }
 
 

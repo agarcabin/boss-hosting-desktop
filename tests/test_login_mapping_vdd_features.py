@@ -545,18 +545,14 @@ class LiveMappingHotSwapAndVddSelfCheckTests(unittest.TestCase):
                 }
 
         boss = _VddTestBoss()
+        driver_installed = False
 
         def fake_vdd_install() -> dict:
-            boss.monitors = [primary_mon, virtual_sec_mon]
+            nonlocal driver_installed
+            driver_installed = True
             return {
                 "ok": True,
-                "state": "started",
-                "device": r"\\.\DISPLAY2",
-                "mode": "persistent",
                 "driver_installed": True,
-                "driver_installed_now": True,
-                "virtual_display_active": True,
-                "message": "已安装 Parsec VDD 驱动并启用虚拟副屏",
             }
 
         pclient = pc.PlatformClient(
@@ -583,34 +579,35 @@ class LiveMappingHotSwapAndVddSelfCheckTests(unittest.TestCase):
 
         _rpc_call(c_conn, "auth.hello", {"token": self.token, "client": "boss-hosting-desktop", "protocol": "2.0"}, req_id=1)
 
-        # 1) Single display -> self_check fails secondary_display AND auto-fetches BOSS published jobs!
-        sc1, _ = _rpc_call(c_conn, "system.self_check", {"include_screenshot": False}, req_id=2)
+        # A single display offers optional driver installation and still fetches published jobs.
+        with patch.object(srv, "_vdd_driver_status_safe", return_value={"installed": False}):
+            sc1, _ = _rpc_call(c_conn, "system.self_check", {"include_screenshot": False}, req_id=2)
         res1 = sc1["result"]
         self.assertEqual(len(res1["published_jobs"]), 2)
         pub_item = next(i for i in res1["items"] if i["key"] == "boss_published_jobs")
         self.assertEqual(pub_item["status"], "pass")
         disp_item1 = next(i for i in res1["items"] if i["key"] == "secondary_display")
-        self.assertEqual(disp_item1["status"], "fail")
+        self.assertEqual(disp_item1["status"], "warn")
         self.assertEqual(disp_item1["action"], "install_virtual_display")
         self.assertFalse(res1["secondary_switch_verified"])
 
-        # 2) Install virtual display -> activates 2nd screen and checks readiness ONLY (never auto-moves BOSS!)
+        # Installing the driver leaves the virtual monitor inactive.
         inst, _ = _rpc_call(c_conn, "display.install_virtual_display", {"verify_after": True, "settle_seconds": 0.0}, req_id=3)
         self.assertTrue(inst["result"]["ok"])
-        self.assertEqual(inst["result"]["monitor_count"], 2)
-        self.assertTrue(inst["result"]["secondary_display_ready"])
+        self.assertEqual(inst["result"]["monitor_count"], 1)
+        self.assertFalse(inst["result"]["secondary_display_ready"])
         self.assertFalse(inst["result"]["window_moved"])
-        # Window must remain on primary (never auto-moved to secondary)!
         self.assertFalse(boss.is_on_secondary_display())
 
-        # 3) Re-run self_check -> secondary_display item is GREEN PASS without moving BOSS window!
-        sc2, _ = _rpc_call(c_conn, "system.self_check", {"include_screenshot": False}, req_id=4)
+        with patch.object(srv, "_vdd_driver_status_safe", return_value={"installed": driver_installed}):
+            sc2, _ = _rpc_call(c_conn, "system.self_check", {"include_screenshot": False}, req_id=4)
         disp_item2 = next(i for i in sc2["result"]["items"] if i["key"] == "secondary_display")
         self.assertEqual(disp_item2["status"], "pass")
-        self.assertTrue(sc2["result"]["secondary_display_ready"])
+        self.assertFalse(sc2["result"]["secondary_display_ready"])
         self.assertFalse(boss.is_on_secondary_display())
 
-        # 4) Even if switch_display would fail, self_check only checks monitor readiness and never triggers auto-switch!
+        # With an active monitor, detection still passes even if moving the window would fail.
+        boss.monitors = [primary_mon, virtual_sec_mon]
         boss.fail_secondary_move = True
         srv._secondary_switch_verified = False
         srv._secondary_switch_verified_sig = ""

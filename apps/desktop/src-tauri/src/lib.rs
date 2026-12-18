@@ -226,8 +226,10 @@ fn get_dock_status(state: State<'_, AppState>) -> Result<BossWindowEvent, String
 }
 
 #[tauri::command]
-fn wake_boss_client(state: State<'_, AppState>) -> Result<String, String> {
-    state.dock.wake_boss_client()
+async fn wake_boss_client(app: AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().dock.wake_boss_client())
+        .await
+        .map_err(|e| format!("BOSS launch worker join error: {e}"))?
 }
 
 #[tauri::command]

@@ -44,7 +44,7 @@ interface PlatformAuthGateProps {
   onAuthenticated: (
     next: PlatformStatusResult,
     options?: { autoLaunchBoss: boolean },
-  ) => void;
+  ) => Promise<void>;
   onEnterOffline: (next: PlatformStatusResult) => void;
   onRefreshPermissions?: () => Promise<PlatformStatusResult>;
   onLogout?: () => void;
@@ -266,8 +266,7 @@ export function PlatformAuthGate({
       } else if (stillGuest) {
         onNotify('当前仍为游客身份，请联系管理员在平台升级为正式角色后再刷新', 'warn');
       } else {
-        onAuthenticated(next, { autoLaunchBoss });
-      onNotify('云端平台登录成功', 'info');
+        await onAuthenticated(next, { autoLaunchBoss });
         onNotify(
           `权限已升级为「${next.user ? ROLE_LABELS[next.user.role] ?? next.user.role : '正式成员'}」，已解锁全部托管功能`,
           'info',
@@ -283,7 +282,7 @@ export function PlatformAuthGate({
 
   const handleOpenExternalRegister = async (e: React.MouseEvent<HTMLAnchorElement>) => {
     e.preventDefault();
-    if (connectionPending) return;
+    if (formDisabled) return;
     try {
       await ipc.openExternalUrl(registerUrl);
     } catch (err) {
@@ -322,8 +321,8 @@ export function PlatformAuthGate({
         auto_launch_boss: autoLaunchBoss,
         use_saved_password: savedCredReadyForCurrentUser,
       });
+      await onAuthenticated(next, { autoLaunchBoss });
       setPassword('');
-      onAuthenticated(next, { autoLaunchBoss });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMsg(msg);
@@ -526,7 +525,7 @@ export function PlatformAuthGate({
                   className="text-input text-input--auth pwd-input"
                   placeholder={
                     savedCredReadyForCurrentUser
-                      ? '已记住密码，直接点登录或输入新密码替换'
+                      ? '******'
                       : '请输入密码'
                   }
                   value={password}
@@ -540,6 +539,7 @@ export function PlatformAuthGate({
                   aria-label={showPassword ? '隐藏密码' : '显示密码'}
                   title={showPassword ? '隐藏密码' : '显示密码'}
                   tabIndex={-1}
+                  disabled={formDisabled}
                   onClick={() => setShowPassword((prev) => !prev)}
                 >
                   {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
@@ -550,8 +550,8 @@ export function PlatformAuthGate({
             {/* Same-row left/right: Register web hyperlink on left, Remember Password on right */}
             <div className="auth-inline-row">
               <a
-                href={connectionPending ? undefined : registerUrl}
-                aria-disabled={connectionPending}
+                href={formDisabled ? undefined : registerUrl}
+                aria-disabled={formDisabled}
                 className="auth-register-link"
                 title={`在浏览器中打开网页端注册页面（${registerUrl}）`}
                 onClick={(e) => void handleOpenExternalRegister(e)}
@@ -588,8 +588,8 @@ export function PlatformAuthGate({
               className="btn btn-primary btn-auth-submit full-width"
               disabled={formDisabled}
             >
-              <LogIn size={15} />
-              {busy ? '正在安全登录...' : '立即登录'}
+              {busy ? <RefreshCw size={15} className="spin" /> : <LogIn size={15} />}
+              <span aria-live="polite">{busy ? '登录中……' : '立即登录'}</span>
             </button>
 
             {/* Collapsed Advanced Settings disclosure (default collapsed) */}

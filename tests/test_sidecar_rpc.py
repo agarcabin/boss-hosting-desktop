@@ -1454,13 +1454,14 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         self.addCleanup(c1.close)
 
         _rpc_call(c1, "auth.hello", {"token": self.token, "client": "boss-hosting-desktop", "protocol": "2.0"}, req_id=1)
-        sc1, _ = _rpc_call(c1, "system.self_check", {"include_screenshot": False}, req_id=2)
+        with patch.object(srv_single, "_vdd_driver_status_safe", return_value={"installed": False}):
+            sc1, _ = _rpc_call(c1, "system.self_check", {"include_screenshot": False}, req_id=2)
         self.assertFalse(sc1["result"]["secondary_display_available"])
         self.assertEqual(sc1["result"]["monitor_count"], 1)
         disp_item1 = next(i for i in sc1["result"]["items"] if i["key"] == "secondary_display")
-        self.assertEqual(disp_item1["status"], "fail")
+        self.assertEqual(disp_item1["status"], "warn")
         self.assertEqual(disp_item1.get("action"), "install_virtual_display")
-        self.assertIn("1 块主显示器", disp_item1["detail"])
+        self.assertIn("未安装（可选）", disp_item1["detail"])
 
         # Standby run.switch_display (no active run!) MUST NOT raise no_active_run
         sw1, _ = _rpc_call(c1, "run.switch_display", {}, req_id=3)
@@ -1470,6 +1471,11 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         self.assertIn("1 块主显示器", sw1["result"]["message"])
         self.assertFalse(sw1["result"]["on_secondary_display"])
         self.assertEqual(sw1["result"]["display_target"], "primary")
+        with patch.object(srv_single, "_vdd_driver_status_safe", return_value={"installed": False}), \
+             patch("virtual_display.activate_virtual_display") as activate:
+            explicit, _ = _rpc_call(c1, "run.switch_display", {"target": "secondary"}, req_id=4)
+        self.assertIn("请先安装虚拟副屏驱动", explicit["result"]["message"])
+        activate.assert_not_called()
         c1.close()
         t1.join(timeout=2)
 

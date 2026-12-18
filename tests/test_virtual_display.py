@@ -89,6 +89,28 @@ class VirtualDisplayTests(unittest.TestCase):
         self.assertEqual(len(vdd_installer.INSTALLER_SHA256), 64)
         self.assertTrue(vdd_installer.INSTALLER_PATH.endswith(".exe"))
 
+    def test_activation_requires_installed_driver_and_releases_failed_session(self):
+        primary = monitor(1, "PRIMARY", True, (0, 0, 2560, 1600))
+        native = FakeNative([primary], current=1)
+        with patch.object(virtual_display, "_session", None), \
+             patch.object(virtual_display, "adapter_names", return_value={}), \
+             patch.object(virtual_display, "_ensure_driver") as install, \
+             patch.object(virtual_display, "_Session") as create_session, \
+             patch.object(virtual_display, "driver_status", return_value={"installed": False}) as status:
+            with self.assertRaisesRegex(virtual_display.VirtualDisplayError, "driver_missing"):
+                virtual_display.activate_virtual_display(native=native)
+            create_session.assert_not_called()
+            install.assert_not_called()
+
+            status.return_value = {"installed": True}
+            session = create_session.return_value
+            session.start.side_effect = virtual_display.VirtualDisplayError("virtual_display_monitor_not_detected")
+            with self.assertRaisesRegex(virtual_display.VirtualDisplayError, "monitor_not_detected"):
+                virtual_display.activate_virtual_display(native=native)
+            session.release.assert_called_once()
+            self.assertIsNone(virtual_display._session)
+            install.assert_not_called()
+
     def test_mode_thresholds(self):
         self.assertEqual(virtual_display._mode_for(999), "fast")
         self.assertEqual(virtual_display._mode_for(3487), "session")

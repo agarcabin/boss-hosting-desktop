@@ -1676,33 +1676,13 @@ class SidecarServer:
         return result
 
     def _rpc_display_install_virtual_display(self, params: dict[str, Any]) -> dict[str, Any]:
-        """Install/activate Parsec VDD virtual secondary display and check readiness ONLY.
-
-        NEVER moves BOSS or the desktop window to the secondary display automatically;
-        switching to secondary is strictly user-initiated via UI or tray menu.
-        """
-        _ = params  # verify_after is intentionally not used to auto-move BOSS windows
+        """Install the Parsec VDD driver without activating a virtual monitor."""
         if self._vdd_installer_fn is not None:
             install_res = dict(self._vdd_installer_fn())
         else:
             import virtual_display as vdd_mod
-            boss_hwnd = 0
             try:
-                state = self.boss.detect_state(ax_timeout_s=0.2)
-                win = state.get("window")
-                if isinstance(win, dict) and win.get("hwnd"):
-                    boss_hwnd = int(win["hwnd"])
-            except Exception:
-                pass
-            try:
-                with contextlib.closing(self._open_ledger()) as db:
-                    install_res = dict(
-                        vdd_mod.install_and_activate_virtual_display(
-                            db=db,
-                            hwnd=boss_hwnd,
-                            keep_persistent=True,
-                        )
-                    )
+                install_res = vdd_mod.install_virtual_display_driver()
             except vdd_mod.VirtualDisplayError as exc:
                 code = str(exc)
                 install_res = {
@@ -1715,7 +1695,7 @@ class SidecarServer:
                 install_res = {
                     "ok": False,
                     "code": "virtual_display_install_error",
-                    "message": f"安装或启用虚拟副屏失败：{exc}",
+                    "message": f"安装虚拟副屏驱动失败：{exc}",
                     "virtual_display_active": False,
                 }
 
@@ -1728,17 +1708,6 @@ class SidecarServer:
         install_res["secondary_display_ready"] = secondary_ready
         install_res["secondary_switch_verified"] = secondary_ready
         install_res["window_moved"] = False
-
-        if secondary_ready:
-            mon_sig = self._monitors_signature(monitors)
-            with self._lock:
-                self._secondary_switch_verified = True
-                self._secondary_switch_verified_sig = mon_sig
-                self._secondary_switch_verified_at = time.time()
-                self._secondary_switch_last_error = ""
-            base_msg = str(install_res.get("message") or "虚拟副屏已启用")
-            if "就绪" not in base_msg and "识别" not in base_msg:
-                install_res["message"] = f"{base_msg}（系统已识别副屏并就绪，未自动切屏）"
 
         self.log(
             "info" if install_res.get("ok") else "warn",
@@ -1800,7 +1769,7 @@ class SidecarServer:
             {
                 "key": "uia3",
                 "label": "Win32 UIA3 文档读取",
-                "status": "pass" if (doc_count > 0 and not report.get("msaa_proxy_detected")) else "warn",
+                "status": "pass" if doc_count > 0 else "warn",
                 "detail": (
                     f"已挂载 {doc_count} 个网页文档节点"
                     if doc_count > 0
@@ -1893,21 +1862,24 @@ class SidecarServer:
             except Exception:
                 monitors = []
         secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
-        vdd_active = bool(report.get("virtual_display_active", False))
+        physical_secondary = self._physical_secondary_monitors(monitors)
         display_action = ""
         if len(monitors) >= 2 and secondary_monitors:
-            sec = secondary_monitors[0]
+            sec = (physical_secondary or secondary_monitors)[0]
             sec_w = int(sec.get("width") or 0)
             sec_h = int(sec.get("height") or 0)
             res_part = f"分辨率 {sec_w}x{sec_h}" if sec_w > 0 and sec_h > 0 else "已就绪"
-            kind_part = "虚拟副屏" if vdd_active else "副屏"
+            kind_part = "物理副屏" if physical_secondary else "虚拟副屏"
             display_status = "pass"
             display_detail = (
                 f"已检测到 {len(monitors)} 块显示器，{kind_part}已就绪（{res_part}），可随时手动切副屏"
             )
+        elif report.get("vdd_driver_installed"):
+            display_status = "pass"
+            display_detail = "虚拟副屏驱动已安装，需要切副屏时自动启用"
         else:
-            display_status = "fail"
-            display_detail = "当前仅检测到 1 块主显示器（无副屏），请点击「安装/启用虚拟副屏」自动部署并检测就绪"
+            display_status = "warn"
+            display_detail = "虚拟副屏未安装（可选），安装驱动后即可切到副屏"
             display_action = "install_virtual_display"
         disp_item: dict[str, Any] = {
             "key": "secondary_display",
@@ -3983,6 +3955,48 @@ class SidecarServer:
     def _rpc_run_stop(self, params: dict[str, Any]) -> dict[str, Any]:
         return self._control_run(params, "stop")
 
+    @staticmethod
+    def _physical_secondary_monitors(monitors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        secondaries = [monitor for monitor in monitors if not monitor.get("is_primary")]
+        if not secondaries or os.name != "nt":
+            return secondaries
+        import virtual_display as vdd_mod
+
+        return vdd_mod.physical_monitors(secondaries)
+
+    def _switch_to_secondary_display(self) -> dict[str, Any]:
+        import virtual_display as vdd_mod
+
+        list_monitors = getattr(self.boss, "list_display_monitors", None)
+        monitors = list(list_monitors()) if callable(list_monitors) else []
+        first_secondary = next((m for m in monitors if not m.get("is_primary")), None)
+        physical = self._physical_secondary_monitors(monitors)
+        if physical and physical[0] != first_secondary:
+            # The adapter otherwise chooses the first secondary, which may be virtual.
+            state = self.boss.detect_state(ax_timeout_s=0.2)
+            hwnd = int((state.get("window") or {}).get("hwnd") or 0)
+            if not hwnd:
+                return {"ok": False, "code": "boss_window_not_found", "message": "请先唤起 BOSS 主窗口"}
+            result = dict(self.boss.backend.move_window_to_monitor(hwnd, physical[0]))
+            if result.get("ok") and result.get("device") == physical[0].get("device"):
+                self.boss.detect_state(ax_timeout_s=0.2)
+                return {**result, "secondary_display_available": True, "message": "BOSS 已切换至物理副屏"}
+            return {"ok": False, "code": "switch_failed", "message": "BOSS 未能切换至物理副屏"}
+
+        result = dict(self.boss.switch_display(target="secondary"))
+        if physical or result.get("ok") or result.get("code") != "no_secondary_display":
+            return result
+        if not self._vdd_driver_status_safe().get("installed"):
+            return {**result, "message": "未检测到物理副屏，请先安装虚拟副屏驱动"}
+
+        hwnd = int(getattr(getattr(self.boss, "bound_window", None), "hwnd", 0) or 0)
+        try:
+            vdd_mod.activate_virtual_display(hwnd=hwnd)
+        except vdd_mod.VirtualDisplayError as exc:
+            code = str(exc)
+            return {**result, "code": code.split(":", 1)[0], "message": vdd_mod.describe_error(code)}
+        return dict(self.boss.switch_display(target="secondary"))
+
     def _rpc_run_switch_display(self, params: dict[str, Any]) -> dict[str, Any]:
         run_id = params.get("run_id") or self._active_run_id
         if self._display_switcher is not None:
@@ -4013,7 +4027,11 @@ class SidecarServer:
 
         # Standby & active runs both switch directly via BOSS Electron HWND + Win32 monitor enumeration.
         target_arg = str(params.get("target") or "").strip().lower() or None
-        result = dict(self.boss.switch_display(target=target_arg))
+        if target_arg == "secondary":
+            with self._boss_ui_lock:
+                result = self._switch_to_secondary_display()
+        else:
+            result = dict(self.boss.switch_display(target=target_arg))
         # Defensive guard: target=='primary' must never fail with no_secondary_display on single-monitor hosts.
         if target_arg == "primary" and not result.get("ok") and str(result.get("code") or "") == "no_secondary_display":
             recall_fn = getattr(self.boss, "recall_to_primary", None)

@@ -226,8 +226,8 @@ export function HostingTab({
   const isOnSecondaryDisplay = Boolean(
     runStatus.on_secondary_display || runStatus.display_target === 'secondary',
   );
-  const switchDisplayDisabled =
-    busyAction !== null || (!isOnSecondaryDisplay && secondaryDisplayAvailable === false);
+  const showVirtualDisplayInstall =
+    !isOnSecondaryDisplay && secondaryDisplayAvailable === false && !selfCheck?.vdd_driver_installed;
 
   const dockSideLabel = bossWindow.is_fullscreen_embedded
     ? '全屏内嵌固定'
@@ -415,20 +415,15 @@ export function HostingTab({
 
   const handleInstallVirtualDisplay = async () => {
     setBusyAction('vdd_install');
-    onNotify('正在检测并启用 Parsec VDD 虚拟副屏（若弹出 UAC 请允许管理员授权）...', 'info');
+    onNotify('正在安装 Parsec VDD 虚拟副屏驱动（若弹出 UAC 请允许管理员授权）...', 'info');
     try {
       const installRes = await ipc.displayInstallVirtualDisplay({ verify_after: false });
       if (!installRes.ok) {
-        onNotify(installRes.message || '虚拟副屏安装或启用失败', 'error');
-      } else if (installRes.secondary_display_ready || installRes.secondary_display_available) {
-        onNotify(
-          installRes.message || '虚拟副屏已启用并检测就绪（不会自动切屏，可随时手动切副屏）',
-          'info',
-        );
+        onNotify(installRes.message || '虚拟副屏驱动安装失败', 'error');
       } else {
         onNotify(
-          installRes.message || '虚拟副屏已启用，正在复检副屏状态',
-          'warn',
+          installRes.message || '虚拟副屏驱动已安装，切到副屏时自动启用',
+          'info',
         );
       }
       // Re-run self-check in read-only detection mode (never auto-moves BOSS window)
@@ -639,7 +634,7 @@ export function HostingTab({
           setSelfCheck({ ...selfCheck, secondary_display_available: false });
         }
         onNotify(
-          rawNext.message || '当前仅检测到 1 块主显示器，请先安装/启用虚拟副屏',
+          rawNext.message || '切换显示器失败，请确认副屏连接或虚拟副屏驱动安装状态',
           'warn',
         );
       } else {
@@ -673,7 +668,7 @@ export function HostingTab({
           onClick={() => void handleInstallVirtualDisplay()}
         >
           <MonitorUp size={11} className={busyAction === 'vdd_install' ? 'spin' : ''} />
-          {busyAction === 'vdd_install' ? '安装启用中...' : '安装/启用虚拟副屏'}
+          {busyAction === 'vdd_install' ? '正在安装驱动...' : '安装虚拟副屏驱动'}
         </button>
       );
     }
@@ -832,22 +827,24 @@ export function HostingTab({
           <div className="selfcheck-list" aria-label="一键自检明细">
             {selfCheck.items.map((item) => {
               const isPass = item.status === 'pass' || item.status === 'ok';
+              const isOptional = item.key === 'secondary_display' && item.action === 'install_virtual_display';
+              const rowStatus = isOptional ? 'optional' : isPass ? 'pass' : item.status;
               return (
                 <div
                   key={item.key}
-                  className={`selfcheck-row selfcheck-row--${isPass ? 'pass' : item.status}`}
+                  className={`selfcheck-row selfcheck-row--${rowStatus}`}
                 >
                   <div className="selfcheck-row__top">
                     <span className="selfcheck-row__title">
                       {isPass && <CheckCircle2 size={13} className="text-ok" />}
-                      {item.status === 'warn' && <AlertTriangle size={13} className="text-warn" />}
+                      {!isOptional && item.status === 'warn' && <AlertTriangle size={13} className="text-warn" />}
                       {item.status === 'fail' && <XCircle size={13} className="text-err" />}
                       <span className="selfcheck-label">{item.label}</span>
                     </span>
                     <span
-                      className={`status-chip status-chip--${isPass ? 'pass' : item.status}`}
+                      className={`status-chip status-chip--${rowStatus}`}
                     >
-                      {isPass ? '通过' : item.status === 'warn' ? '待确认' : '未通过'}
+                      {isOptional ? '可选' : isPass ? '通过' : item.status === 'warn' ? '待确认' : '未通过'}
                     </span>
                   </div>
                   <div className="selfcheck-row__detail">{item.detail}</div>
@@ -1025,18 +1022,16 @@ export function HostingTab({
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={switchDisplayDisabled}
+            disabled={busyAction !== null}
             onClick={() => void handleSwitchDisplay()}
             title={
-              !isOnSecondaryDisplay && secondaryDisplayAvailable === false
-                ? '未检测到副屏，请点击下方「安装/启用虚拟副屏」或连接物理副屏'
-                : isOnSecondaryDisplay
-                  ? '将 BOSS 窗口拉回主屏并收起悬浮条'
-                  : '将 BOSS 窗口切换至副屏，同时在主屏顶部展开悬浮看板条'
+              isOnSecondaryDisplay
+                ? '将 BOSS 窗口拉回主屏并收起悬浮条'
+                : '优先切到物理副屏，需要时自动启用已安装的虚拟副屏'
             }
           >
             <Monitor size={13} />
-            {isOnSecondaryDisplay ? '拉回主屏' : '切到副屏'}
+            {isOnSecondaryDisplay ? '拉回主屏' : '切换到副屏'}
           </button>
         </div>
 
@@ -1065,7 +1060,7 @@ export function HostingTab({
           </button>
         )}
 
-        {!isOnSecondaryDisplay && secondaryDisplayAvailable === false && (
+        {showVirtualDisplayInstall && (
           <div className="display-single-bar">
             <span className="display-single-hint">
               当前仅 1 块主屏，安装虚拟副屏后即可一键切副屏托管。

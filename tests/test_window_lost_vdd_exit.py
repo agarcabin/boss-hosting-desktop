@@ -303,20 +303,17 @@ class WindowLostVddExitTests(unittest.TestCase):
                 runtime_id=(5, 1),
                 url="https://www.zhipin.com/web/client/recommend",
                 source_hwnd=0x5005,
-            )
+                provider_description="MSAA Proxy",
+            ),
+            be.DocumentInfo(runtime_id=(5, 2), url="file:///index.html#/main/webview", source_hwnd=0x5005),
+            be.DocumentInfo(runtime_id=(5, 3), url="https://www.zhipin.com/web/client/chat", source_hwnd=0x5005),
         ]
         adapter = be.BossElectronAdapter(backend=backend)
 
-        def fake_vdd_install():
+        def fake_vdd_activate(*, hwnd):
+            self.assertEqual(hwnd, main_win.hwnd)
             backend.monitors = [self.primary_mon, self.secondary_mon]
-            return {
-                "ok": True,
-                "state": "started",
-                "device": r"\\.\DISPLAY2",
-                "driver_installed": True,
-                "virtual_display_active": True,
-                "message": "已启用虚拟副屏",
-            }
+            return {"ok": True}
 
         srv = SidecarServer(
             bearer_token=self.token,
@@ -325,31 +322,46 @@ class WindowLostVddExitTests(unittest.TestCase):
             db_path=self.root / "ledger_vdd.sqlite3",
             reply_db_path=self.root / "reply_vdd.sqlite3",
             reply_prefs_root=self.root / "Desktop" / "自动招呼" / "04 回复配置",
-            vdd_installer_fn=fake_vdd_install,
         )
-        # Install virtual display even if verify_after=True is passed -> must NOT move BOSS window!
-        inst = srv.dispatch("display.install_virtual_display", {"verify_after": True})
+        with patch.object(vdd, "install_virtual_display_driver", return_value={"ok": True, "driver_installed": True}):
+            inst = srv.dispatch("display.install_virtual_display", {"verify_after": True})
         self.assertTrue(inst["ok"])
-        self.assertTrue(inst["secondary_display_available"])
-        self.assertTrue(inst["secondary_display_ready"])
+        self.assertFalse(inst["secondary_display_available"])
+        self.assertFalse(inst["secondary_display_ready"])
         self.assertFalse(inst["window_moved"])
         self.assertEqual(backend.moved_calls, [])
         self.assertFalse(adapter.is_on_secondary_display())
 
-        # Self-check with dual monitors -> passes secondary_display without moving BOSS window!
-        sc = srv.dispatch(
-            "system.self_check",
-            {
-                "include_screenshot": False,
-                "fetch_jobs": False,
-                "sync_performance": False,
-                "verify_display_switch": True,
-            },
-        )
-        disp_item = next(i for i in sc["items"] if i["key"] == "secondary_display")
-        self.assertEqual(disp_item["status"], "pass")
-        self.assertNotIn("action", disp_item)
-        self.assertEqual(backend.moved_calls, [])
+        with patch.object(vdd, "driver_status", return_value={"installed": True}), \
+             patch.object(vdd, "is_virtual_active", return_value=False), \
+             patch.object(vdd, "activate_virtual_display", side_effect=fake_vdd_activate) as activate:
+            sc = srv.dispatch("system.self_check", {
+                "include_screenshot": False, "fetch_jobs": False, "sync_performance": False,
+            })
+            self.assertTrue(sc["msaa_proxy_detected"])
+            self.assertEqual(sc["document_count"], 3)
+            items = {item["key"]: item for item in sc["items"]}
+            self.assertEqual(items["uia3"]["status"], "pass")
+            self.assertEqual(items["secondary_display"]["status"], "pass")
+            self.assertIn("自动启用", items["secondary_display"]["detail"])
+            self.assertFalse(sc["secondary_display_available"])
+            empty = srv._build_self_check_items({**sc, "document_count": 0})
+            self.assertEqual(next(i for i in empty if i["key"] == "uia3")["status"], "warn")
+            activate.assert_not_called()
+            self.assertEqual(backend.moved_calls, [])
+
+            switched = srv.dispatch("run.switch_display", {"target": "secondary"})
+            self.assertTrue(switched["ok"])
+            activate.assert_called_once_with(hwnd=main_win.hwnd)
+            self.assertEqual(backend.moved_calls, [(main_win.hwnd, "secondary")])
+
+            physical = {**self.secondary_mon, "device": "PHYSICAL"}
+            backend.monitors.append(physical)
+            with patch.object(srv, "_physical_secondary_monitors", return_value=[physical]):
+                switched = srv.dispatch("run.switch_display", {"target": "secondary"})
+            self.assertTrue(switched["ok"])
+            self.assertEqual(switched["device"], "PHYSICAL")
+            activate.assert_called_once()
 
     def test_exit_cleanup_moves_boss_to_primary_before_closing_virtual_display_only(self):
         order: list[str] = []
