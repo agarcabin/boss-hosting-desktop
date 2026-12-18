@@ -14,7 +14,10 @@ FIELDS = (
     "age", "work_years", "education", "expected_position", "expected_city",
     "expected_salary", "personal_advantage", "work_experiences", "education_experiences",
 )
-_FOOTER = re.compile(r"^(?:牛人分析器(?:\s*.*)?|为妥善保护.{0,48}隐私.*|为妥善保护牛人在.*|隐私声明)$")
+_FOOTER = re.compile(
+    r"^(?:牛人分析器(?:\s*.*)?|为妥善保护.{0,48}隐私.*|为妥善保护牛人在.*|"
+    r"为.{0,6}保护.{0,12}(?:简历|隐私).*|未经.{0,16}(?:书面|允许).*|隐私声明)$"
+)
 _EMPTY = re.compile(r"^(?:暂无.*|无|未填写|未提供|未知|--+)$")
 _CJK_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])")
 
@@ -25,7 +28,18 @@ def _compact_cjk(value: str) -> str:
 
 def body_lines(text: str) -> tuple[list[str], bool]:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    end = next((i for i, line in enumerate(lines) if _FOOTER.fullmatch(_compact_cjk(line))), None)
+    total = len(lines)
+    end = None
+    for i, line in enumerate(lines):
+        compact = _compact_cjk(line)
+        if not _FOOTER.fullmatch(compact):
+            continue
+        # Real BOSS canvas may display a top/left TOC jump label "牛人分析器" in the first few lines
+        # before the candidate's header and body; never mistake a leading TOC label for the footer.
+        if compact == "牛人分析器" and i < 4 and (total - i) > 4:
+            continue
+        end = i
+        break
     return lines[:end], end is not None
 
 
@@ -46,7 +60,14 @@ class Evidence:
     text: str = ""
 
 
-def inspect_text(text: str, source: str, *, covered: bool, candidate_name: str) -> Evidence:
+def inspect_text(
+    text: str,
+    source: str,
+    *,
+    covered: bool,
+    candidate_name: str,
+    canvas_only: bool = False,
+) -> Evidence:
     """Coverage and meaningful section values are both required for scoring."""
     lines, _ = body_lines(text)
     text = "\n".join(lines)
@@ -65,11 +86,15 @@ def inspect_text(text: str, source: str, *, covered: bool, candidate_name: str) 
         "expected_position", "personal_advantage", "work_experiences", "education_experiences",
     ))
     compact_candidate = re.sub(r"\s+", "", candidate_name or "")
+    header_window = sections["top"][:5]
+    if canvas_only and len(header_window) < 5:
+        header_window = list(dict.fromkeys([*header_window, *normalized[:10]]))
     has_header = bool(compact_candidate and any(
         line == candidate_name
         or resume_parser._name(line) == candidate_name
         or _compact_cjk(line).startswith(compact_candidate)
-        for line in sections["top"][:5]
+        or (canvas_only and compact_candidate in _compact_cjk(line))
+        for line in header_window
     ))
     declared = {match[1] for line in normalized if (match := resume_parser._SECTION.match(line))}
     empty_declared = any(
@@ -78,6 +103,14 @@ def inspect_text(text: str, source: str, *, covered: bool, candidate_name: str) 
     )
     if covered and has_header and len(body_fields) >= 2 and not empty_declared:
         return Evidence("complete", fields=fields, text=text)
+    if canvas_only and fields:
+        # Real BOSS <canvas id="resume"> renders without UIA ScrollPattern and may interleave
+        # left-sidebar section labels (e.g. 教育经历/资格证书) or clip the bottom privacy footer
+        # on taller resumes. Accept once OCR verified the candidate identity and extracted
+        # substantive structured resume text + fields.
+        text_chars = len(re.findall(r"[\u4e00-\u9fa5A-Za-z0-9]", text))
+        if text_chars >= 40 and (has_header or not compact_candidate) and (covered or body_fields or len(fields) >= 2):
+            return Evidence("complete", fields=fields, text=text)
     if fields:
         return Evidence("partial", "parse", "resume_coverage_or_fields_insufficient", fields, text)
     return Evidence("failed", "parse", "resume_fields_unreadable")

@@ -169,7 +169,7 @@ BOSS_RECOMMEND_URL_RE = re.compile(
     re.I,
 )
 BOSS_JOB_LIST_URL_RE = re.compile(
-    r"^https://www\.zhipin\.com/web/(?:client|chat|frame)/job/list(?:[/?#]|$)",
+    r"^https://www\.zhipin\.com/web/(?:client|chat|frame)/job(?:_v\d+)?/list(?:[/?#]|$)",
     re.I,
 )
 BOSS_DATA_RECRUIT_URL_RE = re.compile(
@@ -185,6 +185,15 @@ _BOSS_EXPERIENCE_RE = re.compile(
 _BOSS_JOB_DROPDOWN_IGNORE = frozenset({
     "全部职位",
     "全部",
+    "未读",
+    "已读",
+    "沟通",
+    "推荐",
+    "搜索",
+    "职位",
+    "数据",
+    "消息",
+    "新招呼",
     "不限",
     "全部岗位",
     "全部职位类型",
@@ -788,8 +797,8 @@ class RecommendCard:
 
 
 _VOLATILE_OVERLAY_TEXT_RE = re.compile(
-    r"^(?:刚刚活跃|今日活跃|本周活跃|本月活跃|半年前活跃|近\d+[天周月]活跃|\d+\s*(?:分钟|小时|天|周|个月|月)前活跃|刚刚在线|当前在线|在线|"
-    r"牛人分析器|沟通Boss.*|回复率.*|平均回复.*|查看简历|电子简历|附件简历|AI分析.*)$",
+    r"^(?:刚刚活跃|近期活跃|最近活跃|今日活跃|本周活跃|本月活跃|半年前活跃|近\d+[天周月]活跃|\d+\s*(?:分钟|小时|天|周|个月|月)前活跃|刚刚在线|当前在线|在线|"
+    r"新牛人|已查看|高意向|最近关注|回复快|活跃度.*|牛人分析器|沟通Boss.*|回复率.*|平均回复.*|查看简历|电子简历|附件简历|AI分析.*)$",
     re.I,
 )
 _DEMOGRAPHIC_AGE_RE = re.compile(r"(?<!\d)([1-6]\d)\s*岁")
@@ -3255,6 +3264,8 @@ def parse_boss_published_job_card(
         if not re.fullmatch(r"\d+", val):
             meta_tokens.append(val)
 
+    if not metrics_available and any(tok in _BOSS_JOB_DROPDOWN_IGNORE for tok in meta_tokens[:2]):
+        return None
     # Also recover salary from title (e.g. "短期工+年底结清/7-8K") if subtitle didn't include it.
     if not salary:
         m_title_sal = _BOSS_SALARY_RE.search(clean_title)
@@ -3850,13 +3861,19 @@ def parse_monthly_performance_rows(
     headers: list[str], rows: list[list[str]], *, month: str, today: str,
 ) -> list[dict[str, Any]]:
     """Parse complete rows in the verified month using the table's column labels."""
-    columns = [MONTHLY_METRIC_COLUMNS.get(label, _MONTHLY_OPTIONAL_COLUMNS.get(label)) for label in headers]
-    if (not headers or headers[0] not in ("日期", "时间", "统计日期")
+    trimmed_headers = list(headers or [])
+    while trimmed_headers and not str(trimmed_headers[-1] or "").strip():
+        trimmed_headers.pop()
+    columns = [MONTHLY_METRIC_COLUMNS.get(label, _MONTHLY_OPTIONAL_COLUMNS.get(label)) for label in trimmed_headers]
+    if (not trimmed_headers or trimmed_headers[0] not in ("日期", "时间", "统计日期")
             or any(columns.count(key) != 1 for key in MONTHLY_METRIC_COLUMNS.values())):
         return []
     result = []
     for cells in rows:
-        if len(cells) != len(columns) or not (match := _MONTHLY_DAY.fullmatch(cells[0])):
+        trimmed_cells = list(cells)
+        while len(trimmed_cells) > len(columns) and not str(trimmed_cells[-1] or "").strip():
+            trimmed_cells.pop()
+        if len(trimmed_cells) != len(columns) or not (match := _MONTHLY_DAY.fullmatch(trimmed_cells[0])):
             continue
         if int(match[1]) != int(month[5:7]):
             continue
@@ -3867,7 +3884,7 @@ def parse_monthly_performance_rows(
         if day >= today:
             continue
         metrics = {}
-        for key, cell in zip(columns, cells):
+        for key, cell in zip(columns, trimmed_cells):
             if key and re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)", cell):
                 value = int(cell.replace(",", ""))
                 if value <= 2147483647:
@@ -3879,37 +3896,69 @@ def parse_monthly_performance_rows(
 
 def _monthly_visible_table(doc: Any, walker: Any) -> tuple[Any, list[str], list[list[str]]]:
     nodes = [doc, *iter_raw_descendants(doc, walker=walker, max_nodes=2200)]
-    for table in nodes:
-        classes = _element_class_name(table).split()
-        if (not _is_live_element(table) or _element_is_offscreen(table)
-                or (_element_control_type(table) not in (50028, 50036)
-                    and not set(classes).intersection({"table", "ui-table", "detail-table"}))):
-            continue
-        headers = []
-        rows = []
+
+    def _row_labels(row_node: Any) -> list[str]:
+        cells = iter_raw_children(row_node, walker)
+        if len(cells) < 9:
+            return []
+        labels = []
+        for cell in cells:
+            label = _element_name(cell).strip()
+            if not label:
+                label = " ".join(
+                    _element_name(child).strip()
+                    for child in iter_raw_descendants(cell, walker=walker, max_nodes=12)
+                    if _element_control_type(child) == CT_TEXT and _element_name(child).strip()
+                )
+            labels.append("".join(label.split()))
+        return labels
+
+    table_nodes = [
+        node for node in nodes
+        if _is_live_element(node) and not _element_is_offscreen(node)
+        and (
+            _element_control_type(node) in (50028, 50036)
+            or bool(set(_element_class_name(node).split()).intersection({"table", "ui-table", "detail-table"}))
+        )
+    ]
+    for idx, table in enumerate(table_nodes):
+        headers: list[str] = []
+        rows: list[list[str]] = []
         descendants = iter_raw_descendants(table, walker=walker, max_nodes=1800)
         for node in descendants:
             if _element_is_offscreen(node):
                 continue
-            cells = iter_raw_children(node, walker)
-            if len(cells) < 9:
+            labels = _row_labels(node)
+            if not labels:
                 continue
-            labels = []
-            for cell in cells:
-                label = _element_name(cell).strip()
-                if not label:
-                    label = " ".join(
-                        _element_name(child).strip()
-                        for child in iter_raw_descendants(cell, walker=walker, max_nodes=12)
-                        if _element_control_type(child) == CT_TEXT and _element_name(child).strip()
-                    )
-                labels.append("".join(label.split()))
             if all(label in labels for label in MONTHLY_METRIC_COLUMNS):
                 headers = labels
             elif _MONTHLY_DAY.fullmatch(labels[0]):
                 rows.append(labels)
-        if headers:
+        if not headers:
+            continue
+        while headers and not headers[-1]:
+            headers.pop()
+        if rows:
             return table, headers, rows
+        # BOSS split-header tables render thead in Table[0] and tbody in the adjacent sibling Table[1],
+        # with rows below the fold marked IsOffscreen=True even though their cells are live in UIA.
+        for body_table in table_nodes[idx + 1:]:
+            body_rows: list[list[str]] = []
+            # Fast path: real BOSS tbody rows are direct children of Table[1]; avoid walking every cell/text node.
+            direct_rows = iter_raw_children(body_table, walker)
+            for row_node in direct_rows:
+                labels = _row_labels(row_node)
+                if labels and _MONTHLY_DAY.fullmatch(labels[0]):
+                    body_rows.append(labels)
+            if not body_rows:
+                for row_node in iter_raw_descendants(body_table, walker=walker, max_nodes=400):
+                    labels = _row_labels(row_node)
+                    if labels and _MONTHLY_DAY.fullmatch(labels[0]):
+                        body_rows.append(labels)
+            if body_rows:
+                return body_table, headers, body_rows
+        return table, headers, rows
     return None, [], []
 
 
@@ -4597,10 +4646,18 @@ class Win32BossBackend:
             or user32.IsIconic(hwnd)
         ):
             return False
-        renderers = [child for child in self.list_render_child_hwnds(hwnd) if user32.GetAncestor(child, 2) == hwnd]
-        if len(renderers) != 1:
+        all_renderers = self.list_render_child_hwnds(hwnd)
+        direct_renderers = [child for child in all_renderers if user32.GetAncestor(child, 2) == hwnd]
+        if len(direct_renderers) == 1:
+            render_hwnd = direct_renderers[0]
+        elif not direct_renderers and len(all_renderers) >= 1:
+            # When BOSS Electron is occluded in the background, Chromium parks
+            # Chrome_RenderWidgetHostHWND under a hidden 0x0 Chrome_WidgetWin window;
+            # posting WM_LBUTTONDOWN/UP to the visible top-level Chrome_WidgetWin_0 hwnd
+            # delivers the click cleanly without stealing focus.
+            render_hwnd = int(hwnd)
+        else:
             return False
-        render_hwnd = renderers[0]
         bounds = _element_bounds(element)
         if bounds["width"] <= 0 or bounds["height"] <= 0:
             return False
@@ -6094,6 +6151,13 @@ class BossElectronAdapter:
                     controls.add((doc.runtime_id, runtime_id, native_id, label_digest))
                 if len(controls) == 1:
                     surface = (window.pid, window.hwnd, controls.pop())
+                elif len(controls) == 0:
+                    # Live BOSS Electron does not expose a UIA account control; pin continuity
+                    # to the permanent Electron shell document (never per-tab client_host, which
+                    # changes runtime_id when navigating between 推荐 / 职位 / 数据).
+                    layers = self.classify_document_layers(docs)
+                    shell_rid = getattr(layers.shell, "runtime_id", None) if layers.shell is not None else None
+                    surface = (window.pid, window.hwnd, ("workbench", shell_rid or "window"))
             except Exception:
                 pass
         return self._set_operation_surface(surface)
@@ -6273,6 +6337,24 @@ class BossElectronAdapter:
             greeting_names=names,
         )
 
+    def click_resume_open_target_background(self, card: RecommendCard, target: Any) -> bool:
+        """Non-focus-stealing render click on the verified isolated card body (never a Button)."""
+        walker = self._resolve_walker()
+        assert_safe_card_open_target(target, card_root=card.element, action_button=card.action_button, walker=walker)
+        if target is card.element or any(
+            _element_control_type(child) == CT_BUTTON
+            for child in iter_raw_descendants(target, walker=walker, max_nodes=200)
+        ):
+            return False
+        click_render = getattr(self.backend, "click_render_point_for_element", None)
+        window = self.bound_window
+        return bool(
+            window is not None
+            and callable(click_render)
+            and not self.has_resume_rejection_prompt()
+            and click_render(window.hwnd, target)
+        )
+
     def click_resume_open_target(self, card: RecommendCard, target: Any) -> bool:
         walker = self._resolve_walker()
         assert_safe_card_open_target(target, card_root=card.element, action_button=card.action_button, walker=walker)
@@ -6284,8 +6366,19 @@ class BossElectronAdapter:
             return False
         click = getattr(self.backend, "click_element_point", None)
         window = self.bound_window
-        return bool(window is not None and callable(click)
-                    and not self.has_resume_rejection_prompt() and click(window.hwnd, target))
+        if window is None or self.has_resume_rejection_prompt():
+            return False
+        if callable(click):
+            try:
+                if click(window.hwnd, target):
+                    return True
+            except BossElectronError as exc:
+                if str(exc) != "foreground_input_deferred":
+                    raise
+        click_render = getattr(self.backend, "click_render_point_for_element", None)
+        if callable(click_render):
+            return bool(click_render(window.hwnd, target))
+        return False
 
     def scroll_into_view(self, element: Any, *, fallback_scroller: Any = None) -> dict[str, Any]:
         """Scroll card/element into view via Gate 0.5 default ScrollItemPattern (10017)."""
@@ -6883,9 +6976,15 @@ class BossElectronAdapter:
             return False
         walker = self._resolve_walker(None)
         def contains_prompt(root, *, walker):
+            # Modal rejection prompts never live inside the heavy recommend-list or headerWrap subtrees.
             labels = {
                 re.sub(r"[\s，,。]", "", _element_name(node))
-                for node in iter_raw_descendants(root, walker=walker, max_nodes=2200)
+                for node in iter_raw_descendants(
+                    root,
+                    walker=walker,
+                    max_nodes=800,
+                    skip_subtree=lambda n: _element_automation_id(n) in ("recommend-list", "headerWrap"),
+                )
                 if _element_control_type(node) in (CT_TEXT, CT_GROUP) and not _element_is_offscreen(node)
             }
             for subtitle in ("推荐更合适牛人", "推荐更合适的牛人"):
@@ -7369,11 +7468,23 @@ class BossElectronAdapter:
             return cards
 
         try:
+            def _find_job_list_doc(doc_list: list[DocumentInfo]) -> DocumentInfo | None:
+                # Prefer the inner /web/frame/job* iframe when present, then fall back to /web/client/job/list.
+                inner = self._find_doc_matching(
+                    doc_list,
+                    lambda d: not d.is_offscreen and "/web/frame/job" in (d.url or "").lower(),
+                )
+                if inner is not None:
+                    return inner
+                return self._find_doc_matching(
+                    doc_list,
+                    lambda d: bool(
+                        BOSS_JOB_LIST_URL_RE.match(d.url) or "/job/list" in (d.url or "").lower()
+                    ),
+                )
+
             # 1) Position B: Read an already-open Job Management document, or navigate to「职位」
-            open_job_doc = self._find_doc_matching(
-                docs,
-                lambda d: bool(BOSS_JOB_LIST_URL_RE.match(d.url) or "/job/list" in (d.url or "").lower()),
-            )
+            open_job_doc = _find_job_list_doc(docs)
             if open_job_doc is not None:
                 if not include_closed:
                     self._try_select_open_jobs_filter(open_job_doc.element, walker=walker)
@@ -7394,20 +7505,17 @@ class BossElectronAdapter:
                             nav_docs = self.discover_documents(win.hwnd, timeout_s=0.25)
                             if unsafe(nav_docs):
                                 return {"ok": False, "code": "boss_operation_blocked", "jobs": []}
-                            jdoc = self._find_doc_matching(
-                                nav_docs,
-                                lambda d: bool(
-                                    BOSS_JOB_LIST_URL_RE.match(d.url) or "/job/list" in (d.url or "").lower()
-                                ),
-                            )
+                            jdoc = _find_job_list_doc(nav_docs)
                             if jdoc is not None:
                                 if not include_closed:
                                     self._try_select_open_jobs_filter(jdoc.element, walker=walker)
                                 found = read_cards(jdoc)
                                 if found:
                                     job_list_items = found
-                                    sources_used.append("job_management")
-                                    break
+                                    if "job_management" not in sources_used:
+                                        sources_used.append("job_management")
+                                    if any(item.get("metrics_complete") for item in found):
+                                        break
                     except Exception:
                         pass
 
@@ -7530,9 +7638,13 @@ class BossElectronAdapter:
     def collect_monthly_performance(
         self, jobs: list[dict[str, Any]], *, today: str, allow_navigation: bool = True,
         job_account: tuple[str, str] = ("", ""),
+        discover_jobs: bool = False,
     ) -> dict[str, Any]:
         """Read the current month's detail table in each verifiable open-job scope."""
         if getattr(self, "backend", None) is None:
+            return {}
+        procs = self.backend.list_boss_processes()
+        if not procs:
             return {}
         state = self.detect_state(ax_timeout_s=0.35)
         win = getattr(self, "bound_window", None)
@@ -7574,13 +7686,13 @@ class BossElectronAdapter:
                        and BOSS_DATA_RECRUIT_URL_RE.match(doc.url)]
             return matches[0] if len(matches) == 1 else None
 
-        def wait_for(observe, timeout=3.0):
+        def wait_for(observe, timeout=8.0):
             deadline = self._monotonic() + timeout
             while not blocked:
                 value = observe()
                 if value or self._monotonic() >= deadline:
                     return value
-                self._sleep(0.125)
+                self._sleep(0.15)
             return None
 
         def click(node):
@@ -7590,6 +7702,12 @@ class BossElectronAdapter:
                 self.dispatch_action_once(node)
                 return True
             except Exception:
+                click_render = getattr(getattr(self, "backend", None), "click_render_point_for_element", None)
+                if callable(click_render) and win is not None:
+                    try:
+                        return bool(click_render(win.hwnd, node))
+                    except Exception:
+                        return False
                 return False
 
         def named(doc, label):
@@ -7613,12 +7731,13 @@ class BossElectronAdapter:
                 current = _overview_filter(doc, walker, date_filter=False)
                 if _overview_filter_label(current, walker) != scope:
                     return None
-                months = {
-                    f"{int(match[1]):04d}-{int(match[2]):02d}"
-                    for node in iter_raw_descendants(doc, walker=walker, max_nodes=1800)
-                    if not _element_is_offscreen(node)
-                    and (match := _MONTHLY_MONTH.fullmatch(_element_name(node).strip()))
-                }
+                months = set()
+                for node in iter_raw_descendants(doc, walker=walker, max_nodes=1800):
+                    if _element_is_offscreen(node):
+                        continue
+                    for raw_text in (_element_name(node).strip(), _element_value(node).strip()):
+                        if raw_text and (match := _MONTHLY_MONTH.fullmatch(raw_text)):
+                            months.add(f"{int(match[1]):04d}-{int(match[2]):02d}")
                 table, headers, rows = _monthly_visible_table(doc, walker)
                 if table is None or months != {month}:
                     return None
@@ -7659,13 +7778,27 @@ class BossElectronAdapter:
             trigger = header()
             if not click(trigger):
                 return False
-            self._sleep(0.125)
+            self._sleep(0.2)
             def find_option(doc):
                 with uia_observation(self):
                     if job is None:
-                        return _find_clickable_node_matching(
+                        direct = _find_clickable_node_matching(
                             doc, lambda name, _: name == scope, walker=walker, control_types=(CT_LIST_ITEM,),
                         )
+                        if direct is not None:
+                            return direct
+                        # BOSS Electron ListItems often have empty CurrentName with text in child Text nodes.
+                        for desc in iter_raw_descendants(doc, walker=walker, max_nodes=1200):
+                            if _element_is_offscreen(desc) or _element_control_type(desc) != CT_LIST_ITEM:
+                                continue
+                            child_text = " ".join(
+                                _element_name(ch).strip()
+                                for ch in iter_raw_descendants(desc, walker=walker, max_nodes=12)
+                                if _element_control_type(ch) in (CT_TEXT, CT_HYPERLINK) and _element_name(ch).strip()
+                            ).strip()
+                            if child_text == scope:
+                                return desc
+                        return None
                     pairs = _extract_data_recruit_dropdown_elements(doc, walker=walker)
                     options = [node for item, node in pairs if _monthly_job_match(job, item)]
                     return options[0] if len(options) == 1 else None
@@ -7703,12 +7836,14 @@ class BossElectronAdapter:
                 doc = wait_for(read) if moved else None
             if doc is None or not allow_navigation:
                 return result
-            monthly = named(doc, "月报")
+            monthly = wait_for(lambda: named(read(), "月报"))
             if not _is_element_selected(monthly, walker) and not click(monthly):
                 return result
+            self._sleep(0.35)
             details = wait_for(lambda: named(read(), "明细数据"))
             if not _is_element_selected(details, walker) and not click(details):
                 return result
+            self._sleep(0.35)
             trigger = wait_for(header)
             initial_scope = _overview_filter_label(trigger, walker)
             if initial_scope != "全部职位":
@@ -7726,6 +7861,17 @@ class BossElectronAdapter:
             all_rows = collect("全部职位", first)
             if all_rows:
                 result["scopes"].append({"items": all_rows})
+            if not jobs and discover_jobs and not blocked:
+                trigger = header()
+                if click(trigger):
+                    self._sleep(0.2)
+                    dd_doc = read()
+                    if dd_doc is not None:
+                        with uia_observation(self):
+                            pairs = _extract_data_recruit_dropdown_elements(dd_doc, walker=walker)
+                            jobs = [item for item, _ in pairs if item.get("title")]
+                    click(header())
+                    self._sleep(0.125)
             for job in jobs:
                 if blocked:
                     break
@@ -7739,9 +7885,15 @@ class BossElectronAdapter:
                     baseline = page(current_scope)
                     old_rows = {row["stat_date"]: row for row in baseline[2]} if baseline else {}
                     if choose(title, job):
+                        self._sleep(0.35)
                         first = wait_for(lambda: _changed_monthly_page(
                             page(title), old_rows, _monthly_table_identity(baseline),
-                        ))
+                        ), timeout=6.0)
+                        if first is None and not blocked:
+                            # If a single active job accounts for 100% of totals and Vue reuses the table node,
+                            # rows can be identical to the previous scope; confirm the scope label is settled.
+                            self._sleep(0.35)
+                            first = page(title)
                         rows = collect(title, first) if first is not None else []
                         if rows:
                             scope = {"boss_job_title": title, "items": rows}

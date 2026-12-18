@@ -21,6 +21,19 @@ const REASONS = new Map([
   ['send_failed', '回复发送失败'],
   ['skipped_by_policy', '按回复规则无需发送'],
   ['cancelled', '自动回复已取消'],
+  ['resume_identity_unconfirmed', '未能确认当前简历浮层与候选人卡片一致，转人工复核'],
+  ['resume_identity_unconfirmed_before_greet', '打招呼前简历浮层身份核验未通过，保守转人工'],
+  ['resume_card_reacquire_unverified', '推荐页候选人卡片滚动重定位未确认，转人工复核'],
+  ['resume_open_target_unavailable', '未找到候选人卡片的安全打开区域，转人工复核'],
+  ['resume_open_dispatch_failed', '触发打开电子简历失败，转人工复核'],
+  ['resume_overlay_open_timeout', '打开电子简历浮层超时，转人工复核'],
+  ['resume_overlay_identity_unverified', '简历浮层候选人身份核验未通过，转人工复核'],
+  ['resume_coverage_or_fields_insufficient', '电子简历有效字段或内容识别不完整，转人工复核'],
+  ['resume_fields_unreadable', '未能从电子简历解析出有效字段，转人工复核'],
+  ['resume_ocr_card_mismatch', '简历画布 OCR 内容与候选人卡片不匹配，转人工复核'],
+  ['resume_ocr_anchor_unconfirmed', '简历 OCR 内容缺少可核验的身份锚点，转人工复核'],
+  ['resume_ocr_failed', '电子简历本地 OCR 识别失败，转人工复核'],
+  ['foreground_input_deferred', '检测到当前有前台输入操作，暂缓点击并转人工'],
 ]);
 
 export function formatRecordReason(reason: string | null | undefined, fallback: string): string {

@@ -299,13 +299,18 @@ export function HostingTab({
         allow_navigation: true,
       });
       const observed = Object.values(res.all_jobs_metrics ?? {}).some((value) => value != null);
+      if (observed && owner && res.owner === owner) {
+        setSnapshot(res);
+      }
       if (res.dashboard_result === 'not_applied') {
         onNotify('人员看板已处理相同或更新的采集序号，本次上报未写入', 'info');
         return;
       }
-      onNotify(res.dashboard_uploaded ? '昨日业绩已同步至人员看板' : observed
-        ? '本机已采集昨日业绩，人员看板尚未同步' : '当前会话昨日业绩未采集',
-      res.dashboard_uploaded ? 'info' : 'warn');
+      onNotify(res.dashboard_uploaded ? '昨日业绩已同步至人员看板' : res.uploaded
+        ? `昨日业绩(${res.stat_date})已采集并同步云端`
+        : observed
+          ? '本机已采集昨日业绩，人员看板尚未同步' : '当前会话昨日业绩未采集',
+      res.dashboard_uploaded || res.uploaded ? 'info' : 'warn');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {

@@ -1025,7 +1025,9 @@ class YesterdayPerformanceCollectionAndIngestTests(unittest.TestCase):
 
             changed = {**all_rec, "viewed_by_me": 999}
             duplicate = client.ingest_daily_performance(
-                stat_date="2026-12-10", boss_account_label="当前BOSS账号", records=[changed],
+                stat_date="2026-12-10",
+                boss_account_label=perf_res["boss_account_label"],
+                records=[changed],
             )
             self.assertTrue(duplicate["skipped_duplicate"])
             self.assertEqual(len(_PlatformStubHandler.state["perf_ingests"]), 1)

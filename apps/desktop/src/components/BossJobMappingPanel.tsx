@@ -743,7 +743,7 @@ export function BossJobMappingPanel({
 
       {/* Minimalist 1-Line Yesterday Performance Sync Strip */}
       <div
-        className={`perf-sync-bar ${performanceSync?.synced ? 'is-synced' : ''}`}
+        className={`perf-sync-bar ${performanceSync?.synced || performanceSync?.uploaded ? 'is-synced' : ''}`}
         role="status"
         aria-live="polite"
       >
@@ -757,7 +757,7 @@ export function BossJobMappingPanel({
         >
           {performanceSyncing ? (
             <Loader2 size={12} className="spin text-brand" />
-          ) : performanceSync?.synced ? (
+          ) : performanceSync?.synced || performanceSync?.uploaded ? (
             <CheckCircle2 size={12} className="text-ok" />
           ) : performanceSync ? (
             <Clock size={12} className="text-muted" />
@@ -767,7 +767,7 @@ export function BossJobMappingPanel({
           <span className="perf-sync-bar__text">
             {performanceSyncing
               ? '正在采集昨日业绩数据...'
-              : performanceSync?.synced
+              : performanceSync?.synced || performanceSync?.uploaded
                 ? `昨日业绩(${performanceSync.stat_date})已同步`
                 : performanceSync?.stat_date
                   ? performanceSync.message || `昨日业绩(${performanceSync.stat_date})待同步`

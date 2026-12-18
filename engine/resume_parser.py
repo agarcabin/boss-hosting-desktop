@@ -64,10 +64,26 @@ def _name(line: str) -> str:
     return name if line.startswith(("姓名:", "姓名：")) or "*" in name or len(name) <= 4 else ""
 
 
+_NAV_TOC_LABEL = re.compile(
+    r"^(?:求职期望|期望职位|期望岗位|期望工作|求职意向|个人优势|自我评价|个人简介|"
+    r"工作经历|工作经验|实习经历|教育经历|教育背景|项目经历|资格证书|技能证书|职业技能|牛人分析器)$"
+)
+
+
+def _strip_leading_toc_labels(lines: list[str]) -> list[str]:
+    """Skip consecutive leading standalone canvas TOC jump labels before the candidate header."""
+    prefix = 0
+    while prefix < len(lines) and _NAV_TOC_LABEL.fullmatch(lines[prefix].strip()):
+        prefix += 1
+    if prefix >= 2 and prefix < len(lines):
+        return lines[prefix:]
+    return lines
+
+
 def _split_sections(lines: list[str]) -> dict[str, list[str]]:
     sections: dict[str, list[str]] = {key: [] for key in ("top", *_SECTIONS)}
     current = "top"
-    for line in lines:
+    for line in _strip_leading_toc_labels(lines):
         found = _SECTION.match(line)
         if found:
             label, line = found.groups()
@@ -219,14 +235,18 @@ def parse_resume_profile(
         parse_confidence=0.0, captured_at=captured_at.isoformat(),
     )
     try:
-        source = _split_sections(_lines(raw_ocr))
+        raw_lines = _strip_leading_toc_labels(_lines(raw_ocr))
+        source = _split_sections(raw_lines)
         header = _split_sections(_lines(header_texts))
         card = _split_sections(_lines(card_texts))
-        top = " | ".join(header["top"] + source["top"][:10] + card["top"][:10])
+        # Canvas resumes may interleave a left-sidebar section label (e.g. 工作经历) near the top;
+        # keep the leading raw lines available for header demographics when source["top"] was truncated.
+        source_top = source["top"][:10] if len(source["top"]) >= 3 else list(dict.fromkeys(source["top"] + raw_lines[:10]))[:10]
+        top = " | ".join(header["top"] + source_top + card["top"][:10])
         age = _match(r"(?<!\d)(\d{2})\s*岁|年龄\s*:\s*(\d{2})", top)
         position, city, salary = _intent(source["intent"] + header["intent"] + card["intent"])
         profile.update(
-            candidate_name=_text(candidate_name)[:64] or next((name for line in header["top"][:2] + source["top"][:2] + card["top"][:2] if (name := _name(line))), ""),
+            candidate_name=_text(candidate_name)[:64] or next((name for line in header["top"][:2] + source_top[:4] + card["top"][:2] if (name := _name(line))), ""),
             gender=_match(r"([男女])(?=\s*\d{2}\s*岁)|(?:性别\s*:\s*|(?<![\u3400-\u9fff]))([男女])(?=[^\u3400-\u9fff]|$)", top),
             age=int(age) if age else None,
             work_years=re.sub(r"\s+", "", _match(rf"(?<![\d.])(\d{{1,2}}\s*年(?:以上)?(?:\s*\d{{1,2}}\s*个?月)?)(?=\s*(?:工作|经验|[|·,;]|{_EDUCATION}|$))|(应届生|在校生)", top)),

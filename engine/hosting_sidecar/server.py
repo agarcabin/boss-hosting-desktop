@@ -1427,10 +1427,18 @@ class SidecarServer:
                         meta = dict(self._published_jobs_meta)
                     try:
                         has_job_list = collect_per_job and "job_management" in meta.get("sources", [])
-                        monthly = monthly_fn(
-                            jobs if has_job_list else [], today=today_iso, allow_navigation=allow_navigation,
-                            job_account=(meta.get("boss_account_id") or "", meta.get("observed_account_label") or ""),
-                        )
+                        kwargs_monthly: dict[str, Any] = {
+                            "today": today_iso,
+                            "allow_navigation": allow_navigation,
+                            "job_account": (meta.get("boss_account_id") or "", meta.get("observed_account_label") or ""),
+                        }
+                        if collect_per_job and not has_job_list:
+                            kwargs_monthly["discover_jobs"] = True
+                        try:
+                            monthly = monthly_fn(jobs if has_job_list else [], **kwargs_monthly)
+                        except TypeError:
+                            kwargs_monthly.pop("discover_jobs", None)
+                            monthly = monthly_fn(jobs if has_job_list else [], **kwargs_monthly)
                     except Exception as exc:
                         self.log("warn", "boss_electron", f"boss_monthly_collect_failed type={type(exc).__name__}")
                 from_monthly = self._monthly_legacy_snapshot(monthly, target_date)
@@ -1475,7 +1483,7 @@ class SidecarServer:
                 )
                 continue
             break
-        account_label = str(collected.get("boss_account_label") or "当前BOSS账号").strip() or "当前BOSS账号"
+        account_label = self._effective_boss_account_label(str(collected.get("boss_account_label") or ""))
         records = list(collected.get("records") or []) if verified and collected.get("ok") else []
         collected_ok = bool(records)
         complete = collected_ok and any(
@@ -1596,6 +1604,24 @@ class SidecarServer:
         )
         return state_record
 
+    def _effective_boss_account_label(self, observed_label: str = "") -> str:
+        """Return a stable non-empty BOSS session label, falling back to the logged-in platform user."""
+        clean = str(observed_label or "").strip()
+        if clean and clean != "当前BOSS账号":
+            return clean
+        user = getattr(getattr(self, "platform_client", None), "user", None)
+        if isinstance(user, dict):
+            for key in ("display_name", "employee_name", "full_name", "username"):
+                val = str(user.get(key) or "").strip()
+                if val:
+                    return val[:64]
+            uid = user.get("id")
+            if isinstance(uid, int) and not isinstance(uid, bool):
+                return f"platform:{uid}"
+            if isinstance(uid, str) and uid.strip():
+                return f"platform:{uid.strip()}"[:64]
+        return "当前BOSS账号"
+
     def _rpc_boss_performance_sync_status(self, _params: dict[str, Any]) -> dict[str, Any]:
         origin = self.operation_counts.observe()
         self.current_performance.expire_lease()
@@ -1604,9 +1630,16 @@ class SidecarServer:
             if origin is not None and cached.get("stat_date") == yesterday_china_iso():
                 result = {key: cached[key] for key in ("ok", "owner", "stat_date", "all_jobs_metrics",
                                                         "dashboard_uploaded", "synced_at")}
+                result["uploaded"] = bool(cached.get("uploaded"))
                 result["synced"] = result["dashboard_uploaded"]
-                result["message"] = ("当前会话昨日业绩已同步至人员看板" if result["synced"]
-                                     else "人员看板尚未同步")
+                if result["synced"]:
+                    result["message"] = "当前会话昨日业绩已同步至人员看板"
+                elif result["uploaded"]:
+                    result["message"] = f"昨日业绩({result['stat_date']})已同步云端"
+                elif any(v is not None for v in (result.get("all_jobs_metrics") or {}).values()):
+                    result["message"] = f"昨日业绩({result['stat_date']})已采集"
+                else:
+                    result["message"] = "人员看板尚未同步"
                 return result
         return self._performance_unavailable()
 
@@ -1617,6 +1650,7 @@ class SidecarServer:
             collect_per_job=bool(params.get("collect_per_job", True)),
             allow_navigation=bool(params.get("allow_navigation", True)),
             require_idle=True,
+            backfill_monthly=bool(params.get("backfill_monthly", True)),
         )
 
     @staticmethod
@@ -1624,7 +1658,18 @@ class SidecarServer:
         records = []
         for scope in monthly.get("scopes", []):
             row = next((row for row in scope["items"] if row["stat_date"] == target_date), {})
-            metrics = {key: row[key] for key in platform_mod._PERFORMANCE_COUNTS if key in row}
+            if not row:
+                continue
+            normalized = dict(row)
+            if (
+                "exchanged_contact" not in normalized
+                and type(normalized.get("exchanged_phone")) is int
+                and type(normalized.get("exchanged_wechat")) is int
+                and normalized["exchanged_phone"] >= 0
+                and normalized["exchanged_wechat"] >= 0
+            ):
+                normalized["exchanged_contact"] = normalized["exchanged_phone"] + normalized["exchanged_wechat"]
+            metrics = {key: normalized[key] for key in platform_mod._PERFORMANCE_COUNTS if key in normalized}
             if len(metrics) != len(platform_mod._PERFORMANCE_COUNTS):
                 continue
             title = scope.get("boss_job_title")
@@ -1644,7 +1689,7 @@ class SidecarServer:
     def _save_boss_history(self, kind, body, person, period):
         if not body["items"] or person != self.platform_client.operation_person_stamp():
             return
-        label = str(body.get("boss_account_label") or "").strip() or "当前BOSS账号"
+        label = self._effective_boss_account_label(str(body.get("boss_account_label") or ""))
         body = {**body, "boss_account_label": label}
         account = body.get("boss_account_id") or label
         identity = (person[0], kind, bool(body.get("boss_account_id")), account, period,
@@ -1680,10 +1725,10 @@ class SidecarServer:
     def _save_monthly_backfill(self, monthly, person, today):
         if monthly.get("skipped_count"):
             self.log("warn", "boss_electron", f"boss_monthly_jobs_skipped count={monthly['skipped_count']}")
-        label = monthly.get("boss_account_label") or ""
+        label = self._effective_boss_account_label(str(monthly.get("boss_account_label") or ""))
         account = monthly.get("boss_account_id")
         for scope in monthly.get("scopes", []):
-            body = {**scope, "boss_account_label": label or "当前BOSS账号"}
+            body = {**scope, "boss_account_label": label}
             if account:
                 body["boss_account_id"] = account
             body["items"] = [
@@ -1748,17 +1793,17 @@ class SidecarServer:
         if result.get("ok") and published_jobs:
             if "job_management" in result.get("sources", []):
                 items = self._open_job_history_items(filtered_jobs)
-                label = result.get("observed_account_label") or ""
+                label = self._effective_boss_account_label(str(result.get("observed_account_label") or ""))
                 account = result.get("boss_account_id")
                 for start in range(0, len(items), 100):
-                    body = {"boss_account_label": label or "当前BOSS账号",
+                    body = {"boss_account_label": label,
                             "items": items[start:start + 100]}
                     if account:
                         body["boss_account_id"] = account
                     self._save_boss_history("open-jobs", body, person, "")
             batch_res = self._sync_mapped_job_metrics_batch(
                 published_jobs,
-                account_label=str(result.get("account_label") or ""),
+                account_label=self._effective_boss_account_label(str(result.get("account_label") or "")),
             )
             if batch_res is not None:
                 result["mappings_metrics_synced"] = int(batch_res.get("count") or 0)
