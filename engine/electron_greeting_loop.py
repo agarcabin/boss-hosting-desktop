@@ -1885,6 +1885,12 @@ class ElectronGreetingLoop:
         }
         if isinstance(resume_highlights, dict):
             record["resume_highlights"] = resume_highlights
+        with self._config_lock:
+            active_map = dict(self._active_mapping_context or {})
+        if active_map.get("company_id") is not None:
+            record["company_id"] = active_map["company_id"]
+        if active_map.get("job_id") is not None:
+            record["job_id"] = active_map["job_id"]
         try:
             if capture_frame is not None:
                 try:
@@ -3317,7 +3323,48 @@ class ElectronGreetingLoop:
                 read_title = getattr(self.boss, "read_current_recommend_job_title", None)
                 title = read_title() if callable(read_title) else ""
                 if be.match_recommend_job_title(title, self.boss_job_title) < 3:
-                    raise _LoopHalt("recommend_job_mapping_mismatch")
+                    with self._config_lock:
+                        expected_boss_job = str(self.boss_job_title or "").strip()
+                        self._recommend_job_synced = False
+                        self._pending_job_switch = True
+                    if close_when_done:
+                        with contextlib.suppress(Exception):
+                            self._close_resume_overlay(overlay)
+                    self._emit_log(
+                        "warning",
+                        (
+                            f"打招呼前检测到 BOSS 推荐页当前岗位「{title or '未知'}」与目标托管岗位「{expected_boss_job}」不一致，"
+                            "已关闭当前旧岗简历并自动触发切岗纠偏重试"
+                        ),
+                    )
+                    recovered, rec_res = self._recover_recommend_job_sync(
+                        expected_boss_job,
+                        lock_held=True,
+                        require_exact_score=3,
+                    )
+                    if recovered:
+                        with self._config_lock:
+                            self._recommend_job_synced = True
+                            self._pending_job_switch = False
+                        self._emit_log(
+                            "info",
+                            (
+                                f"切岗自动纠偏成功（目标岗位「{expected_boss_job}」，"
+                                f"当前岗位「{rec_res.get('current_job_title') or expected_boss_job}」），"
+                                "已跳过旧岗候选人并重新扫描目标岗位列表"
+                            ),
+                        )
+                        return "job_resynced"
+                    fail_reason = str(rec_res.get("reason") or "recommend_job_mapping_mismatch")
+                    self._emit_log(
+                        "warning",
+                        (
+                            f"自动切岗纠偏多轮重试均失败（目标岗位「{expected_boss_job}」，原因={fail_reason}），"
+                            "已安全暂停防止串岗打招呼；请确认 BOSS「推荐」页顶部岗位下拉可正常展开后点击「继续托管」"
+                        ),
+                    )
+                    self._freeze_run_with_reason("recommend_job_mapping_mismatch")
+                    raise _LoopHalt("recommend_job_mapping_mismatch", state="paused")
                 dispatch = self._prepare_greeting_dispatch(overlay.greeting_button)
                 if dispatch is None:
                     summary.skipped += 1
@@ -3707,6 +3754,106 @@ class ElectronGreetingLoop:
                 nav_result["job_switch"] = sw_res
             return nav_result
 
+    def _recover_recommend_job_sync(
+        self,
+        target_boss_job: str,
+        *,
+        initial_result: dict[str, Any] | None = None,
+        max_outer_rounds: int = 2,
+        lock_held: bool = False,
+        require_exact_score: int = 1,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Run progressive outer recovery rounds to sync BOSS Recommend job before ever scanning/greeting."""
+        target = " ".join(str(target_boss_job or "").split()).strip()
+        if not target:
+            return True, {"ok": True, "already_selected": True, "reason": "no_target_job_specified"}
+        select_fn = getattr(self.boss, "select_recommend_job", None)
+        if not callable(select_fn):
+            return False, dict(initial_result or {"ok": False, "reason": "select_recommend_job_unavailable"})
+
+        last_res: dict[str, Any] = dict(initial_result or {"ok": False, "reason": "recommend_job_sync_failed"})
+        rounds = max(1, int(max_outer_rounds))
+
+        for round_idx in range(1, rounds + 1):
+            self._pre_action_gate()
+            if round_idx > 1 or initial_result is not None:
+                backoff_s = min(1.0, max(0.05, float(self.config.poll_interval_s) * 2.0 * round_idx))
+                self._interruptible_sleep(backoff_s)
+
+            def _do_round() -> tuple[bool, dict[str, Any]]:
+                self._pre_action_gate()
+                state_now = self.boss.detect_state(ax_timeout_s=0.4)
+                if isinstance(state_now, dict) and str(state_now.get("state") or "workbench_ready") != "workbench_ready":
+                    return False, {
+                        "ok": False,
+                        "reason": f"boss_not_ready:{state_now.get('state')}",
+                        "current_job_title": "",
+                    }
+                ensure_fn = getattr(self.boss, "ensure_recommend_page", None)
+                if callable(ensure_fn):
+                    try:
+                        ensure_fn(
+                            timeout_s=min(6.0, float(self.config.recommend_ready_timeout_s)),
+                            poll_interval_s=max(0.1, min(0.4, float(self.config.poll_interval_s))),
+                            wait_for_cards=False,
+                            force_refresh=True,
+                        )
+                    except TypeError:
+                        with contextlib.suppress(Exception):
+                            ensure_fn(
+                                timeout_s=min(6.0, float(self.config.recommend_ready_timeout_s)),
+                                poll_interval_s=max(0.1, min(0.4, float(self.config.poll_interval_s))),
+                                wait_for_cards=False,
+                            )
+                    except Exception:
+                        pass
+                sw_res = select_fn(
+                    target,
+                    wait_cards_timeout_s=min(6.0, float(self.config.recommend_ready_timeout_s)),
+                    poll_interval_s=max(0.1, min(0.4, float(self.config.poll_interval_s))),
+                )
+                if not isinstance(sw_res, dict):
+                    sw_res = {"ok": False, "reason": "invalid_select_recommend_job_response"}
+                self._emit_log(
+                    "info" if sw_res.get("ok") else "warning",
+                    (
+                        f"recommend_job_sync_recovery round={round_idx}/{rounds} ok={sw_res.get('ok')} "
+                        f"switched={sw_res.get('switched')} already={sw_res.get('already_selected')} "
+                        f"target={target!r} current={sw_res.get('current_job_title')!r} "
+                        f"cards={sw_res.get('cards_count')} reason={sw_res.get('reason')}"
+                    ),
+                )
+                if not sw_res.get("ok"):
+                    return False, sw_res
+                read_title = getattr(self.boss, "read_current_recommend_job_title", None)
+                live_title = str(read_title() or "").strip() if callable(read_title) else ""
+                if live_title:
+                    score = be.match_recommend_job_title(live_title, target)
+                    if score < max(1, int(require_exact_score)):
+                        return False, {
+                            **sw_res,
+                            "ok": False,
+                            "current_job_title": live_title,
+                            "reason": f"recommend_job_verify_mismatch:current={live_title}",
+                        }
+                    sw_res = {**sw_res, "current_job_title": live_title}
+                return True, sw_res
+
+            if lock_held:
+                ok, res = _do_round()
+            else:
+                with self._ui_lock:
+                    ok, res = _do_round()
+            last_res = res
+            if ok:
+                self._recommend_job_synced = True
+                return True, res
+            if str(res.get("reason") or "").startswith("boss_not_ready:"):
+                break
+
+        self._recommend_job_synced = False
+        return False, last_res
+
     def _emit_no_cards_diagnostic(self, state_info: dict[str, Any]) -> None:
         """Emit rich read-only diagnostics whenever recommend cards are genuinely empty."""
         diag_fn = getattr(self.boss, "diagnose_recommend_page", None)
@@ -3934,7 +4081,7 @@ class ElectronGreetingLoop:
                         close_when_done=False,
                     )
                     self._emit_progress(summary, stage="candidate_processed", detail=outcome)
-                    if outcome == "greeting_dispatch_revoked":
+                    if outcome in ("greeting_dispatch_revoked", "job_resynced"):
                         return consecutive_greetings
                     if self.config.quota_store is not None and outcome in ("job_quota_reached", "quota_day_changed"):
                         self._close_resume_overlay(cur_ov)
@@ -4127,6 +4274,11 @@ class ElectronGreetingLoop:
                 # Check unread messages before scanning next batch of recommend cards
                 self._maybe_interleave_auto_reply(summary, trigger="batch_boundary")
 
+                need_job_sync_recovery = False
+                failed_sync_res: dict[str, Any] | None = None
+                failed_sync_target = ""
+                failed_sync_pending_switch = False
+
                 with self._ui_lock:
                     self._pre_action_gate_recent()
                     state_info = self.boss.detect_state(ax_timeout_s=0.3)
@@ -4138,21 +4290,72 @@ class ElectronGreetingLoop:
                     # Ensure BOSS is on「推荐」page and synced to the mapped BOSS job before reading cards
                     with self._config_lock:
                         pending_switch = self._pending_job_switch
-                        needs_job_sync = bool(self.boss_job_title and not self._recommend_job_synced)
+                        target_boss_job_now = self.boss_job_title
+                        needs_job_sync = bool(target_boss_job_now and not self._recommend_job_synced)
                     layers = getattr(self.boss, "bound_layers", None)
                     active_module = self._infer_active_module(state_info)
                     missing_rec_frame = layers is not None and layers.recommend_frame is None
                     if pending_switch or needs_job_sync or active_module != "recommend" or missing_rec_frame:
-                        self._ensure_recommend_ready(state_info, force_job_sync=pending_switch or needs_job_sync)
-                        if pending_switch:
+                        nav_res = self._ensure_recommend_ready(
+                            state_info, force_job_sync=pending_switch or needs_job_sync
+                        )
+                        sw_res = nav_res.get("job_switch") if isinstance(nav_res, dict) else None
+                        if (pending_switch or needs_job_sync) and isinstance(sw_res, dict) and not sw_res.get("ok"):
+                            # NEVER fall through to extract_recommend_cards() on the old job!
+                            self._recommend_job_synced = False
+                            need_job_sync_recovery = True
+                            failed_sync_res = sw_res
+                            failed_sync_target = target_boss_job_now
+                            failed_sync_pending_switch = pending_switch
+                        elif pending_switch:
                             with self._config_lock:
                                 self._pending_job_switch = False
                             if self.config.quota_store is None:
                                 seen_candidates.clear()
                             empty_scroll_rounds = 0
 
-                    cards = self.boss.extract_recommend_cards()
-                    self._fresh_batch_cards_mono = self._monotonic()
+                    if not need_job_sync_recovery:
+                        cards = self.boss.extract_recommend_cards()
+                        self._fresh_batch_cards_mono = self._monotonic()
+
+                if need_job_sync_recovery:
+                    self._emit_log(
+                        "warning",
+                        (
+                            f"切岗同步失败（目标岗位「{failed_sync_target}」，原因={(failed_sync_res or {}).get('reason')}），"
+                            "已阻止在旧岗继续扫描候选人并立即启动多轮切岗恢复"
+                        ),
+                    )
+                    recovered, rec_res = self._recover_recommend_job_sync(
+                        failed_sync_target,
+                        initial_result=failed_sync_res,
+                        lock_held=False,
+                    )
+                    if recovered:
+                        if failed_sync_pending_switch:
+                            with self._config_lock:
+                                self._pending_job_switch = False
+                            if self.config.quota_store is None:
+                                seen_candidates.clear()
+                            empty_scroll_rounds = 0
+                        self._emit_log(
+                            "info",
+                            (
+                                f"切岗多轮恢复成功（目标岗位「{failed_sync_target}」，"
+                                f"当前岗位「{rec_res.get('current_job_title') or failed_sync_target}」），开始扫描新岗推荐列表"
+                            ),
+                        )
+                        continue
+                    fail_reason = str(rec_res.get("reason") or (failed_sync_res or {}).get("reason") or "recommend_job_sync_failed")
+                    self._emit_log(
+                        "warning",
+                        (
+                            f"推荐页切岗多轮恢复均失败（目标岗位「{failed_sync_target}」，原因={fail_reason}），"
+                            "已安全暂停防止串岗打招呼；请检查 BOSS「推荐」页顶部岗位下拉框是否可正常展开后点击「继续托管」"
+                        ),
+                    )
+                    self._freeze_run_with_reason("recommend_job_mapping_mismatch")
+                    raise _LoopHalt("recommend_job_mapping_mismatch", state="paused")
 
                 if not cards and int(self.config.empty_cards_retry_rounds) > 0:
                     retry_wait_s = min(0.6, max(0.05, float(self.config.poll_interval_s) * 2.0))
@@ -4244,7 +4447,7 @@ class ElectronGreetingLoop:
                         self._pre_action_gate_recent()
                         seen_candidates.add(visit_key)
                         outcome = self._process_single_card(card, candidate_fingerprint(card), summary)
-                    if outcome == "greeting_dispatch_revoked":
+                    if outcome in ("greeting_dispatch_revoked", "job_resynced"):
                         # Re-enter the loop through its pause/stop checks and fetch fresh cards.
                         break
                     self._emit_progress(summary, stage="candidate_processed", detail=outcome)

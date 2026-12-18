@@ -43,6 +43,7 @@ from operation_counts import OperationCounts, OperationSession
 import config_provider as cfg_mod  # noqa: E402
 import focus_guard  # noqa: E402
 import llm_client  # noqa: E402
+import platform_client as platform_mod  # noqa: E402
 import state_paths  # noqa: E402
 import updater  # noqa: E402
 
@@ -1016,13 +1017,13 @@ class ElectronAutoReplyController:
             )
             if role == "candidate":
                 sent_status = "received"
-                source = "observed"
+                source = "manual"
             elif is_auto:
                 sent_status = "sent"
                 source = "auto_rag"
             else:
-                sent_status = "observed"
-                source = "observed"
+                sent_status = "sent"
+                source = "manual"
 
             entry: dict[str, Any] = {
                 "client_message_id": client_msg_id,
@@ -1143,8 +1144,9 @@ class ElectronAutoReplyController:
                     ingest_count = len(payload_msgs)
                     ingest_queued = bool(isinstance(resp, dict) and resp.get("queued"))
                 except Exception as exc:
-                    ingest_error = f"{type(exc).__name__}: {exc}"
-                    self._log("warning", f"全量聊天记录上传异常（trigger={trigger}）：{type(exc).__name__}")
+                    diag = platform_mod.format_platform_error_diag(exc)
+                    ingest_error = diag
+                    self._log("warning", f"全量聊天记录上传异常（trigger={trigger}）：{diag}")
 
         if d06_captured > 0 or ingest_called:
             with self._state_lock:

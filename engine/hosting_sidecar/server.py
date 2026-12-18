@@ -166,6 +166,12 @@ class SidecarServer:
         self._boss_ui_lock = threading.RLock()
         self._performance_sync_lock = threading.Lock()
         self._boss_history_lock = threading.Lock()
+        self._boss_history_backoff: dict[str, Any] = {
+            "person": None,
+            "until": 0.0,
+            "streak": 0,
+            "last_sig": None,
+        }
         self._logs: deque[dict[str, Any]] = deque(maxlen=max(50, int(max_log_entries)))
         self._log_seq = 0
         self._connections: set[protocol.RpcConnection] = set()
@@ -513,12 +519,17 @@ class SidecarServer:
                     ),
                 )
             with contextlib.suppress(Exception):
-                history_flush = self.flush_boss_history_cache()
+                history_flush = self.flush_boss_history_cache(ignore_backoff=ignore_backoff)
                 if history_flush.get("attempted"):
                     flushed["boss_history"] = history_flush
             return flushed
         except Exception as exc:
-            self.log("warning", "platform", f"retry_queue_flush_failed trigger={trigger} err={type(exc).__name__}: {exc}")
+            err_diag = (
+                platform_mod.format_platform_error_diag(exc)
+                if isinstance(exc, platform_mod.PlatformClientError)
+                else f"err={type(exc).__name__}"
+            )
+            self.log("warning", "platform", f"retry_queue_flush_failed trigger={trigger} {err_diag}")
             return None
 
     def _retry_flush_loop(self) -> None:
@@ -2044,7 +2055,20 @@ class SidecarServer:
                 f"boss_history_{kind} cached {self._format_boss_history_upload_diag(upload)}",
             )
 
-    def flush_boss_history_cache(self, *, max_files: int = 20) -> dict[str, Any]:
+    def _get_boss_history_backoff(self) -> dict[str, Any]:
+        state = getattr(self, "_boss_history_backoff", None)
+        if not isinstance(state, dict):
+            state = {"person": None, "until": 0.0, "streak": 0, "last_sig": None}
+            self._boss_history_backoff = state
+        return state
+
+    def flush_boss_history_cache(
+        self,
+        *,
+        max_files: int = 20,
+        ignore_backoff: bool = False,
+        monotonic_fn: Callable[[], float] | None = None,
+    ) -> dict[str, Any]:
         """Replay pending cached real BOSS history batches for the current authenticated owner."""
         person = self.platform_client.operation_person_stamp()
         if (
@@ -2057,12 +2081,30 @@ class SidecarServer:
         history_dir = state_paths.state_dir() / "boss_history"
         if not history_dir.is_dir():
             return {"attempted": 0, "uploaded": 0, "failed": 0}
+        now_mono = float((monotonic_fn or time.monotonic)())
         attempted = 0
         uploaded = 0
         failed = 0
         last_status: int | None = None
         last_detail = ""
+        backoff_delay_s = 0.0
+        suppress_warn = False
         with self._boss_history_lock:
+            backoff = self._get_boss_history_backoff()
+            if backoff.get("person") != person:
+                backoff["person"] = person
+                backoff["until"] = 0.0
+                backoff["streak"] = 0
+                backoff["last_sig"] = None
+            until = float(backoff.get("until") or 0.0)
+            if not ignore_backoff and until > now_mono:
+                return {
+                    "attempted": 0,
+                    "uploaded": 0,
+                    "failed": 0,
+                    "deferred_backoff": True,
+                    "backoff_remaining_s": round(until - now_mono, 1),
+                }
             pending_files = sorted(history_dir.glob("*.pending.json"))[: max(1, int(max_files))]
             for pending_path in pending_files:
                 try:
@@ -2109,18 +2151,42 @@ class SidecarServer:
                         "local_only", "endpoint_unavailable", "performance_owner_changed",
                     ):
                         break
+            if uploaded > 0:
+                backoff["until"] = 0.0
+                backoff["streak"] = 0
+                backoff["last_sig"] = None
+            elif failed > 0 and last_status == 403:
+                sig = (last_status, last_detail)
+                prev_sig = backoff.get("last_sig")
+                streak = int(backoff.get("streak") or 0) + 1
+                backoff_delay_s = min(3600.0, 120.0 * (2 ** (streak - 1)))
+                backoff["streak"] = streak
+                backoff["until"] = now_mono + backoff_delay_s
+                backoff["last_sig"] = sig
+                suppress_warn = (not ignore_backoff) and (streak >= 2) and (prev_sig == sig)
+            elif failed > 0:
+                backoff["until"] = 0.0
+                backoff["streak"] = 0
+                backoff["last_sig"] = None
         if uploaded > 0:
             self.log("info", "platform", f"boss_history_cache_flushed uploaded={uploaded} failed={failed}")
-        elif failed > 0:
+        elif failed > 0 and not suppress_warn:
             status_part = f" status={last_status}" if last_status is not None else ""
             detail_part = f" detail={last_detail}" if last_detail else ""
-            self.log("warn", "platform", f"boss_history_cache_flush_failed failed={failed}{status_part}{detail_part}")
+            backoff_part = f" backoff_s={int(backoff_delay_s)}" if backoff_delay_s > 0 else ""
+            self.log(
+                "warn",
+                "platform",
+                f"boss_history_cache_flush_failed failed={failed}{status_part}{detail_part}{backoff_part}",
+            )
         return {
             "attempted": attempted,
             "uploaded": uploaded,
             "failed": failed,
             "last_status_code": last_status,
             "last_detail": last_detail,
+            "backoff_seconds": int(backoff_delay_s),
+            "warn_suppressed": suppress_warn,
         }
 
     @staticmethod
@@ -3622,6 +3688,8 @@ class SidecarServer:
                 return "人机验证暂停（等待人工完成）"
             if pause_reason == "boss_app_error":
                 return "BOSS 自身错误暂停（等待人工处理）"
+            if pause_reason == "recommend_job_mapping_mismatch":
+                return "推荐页切岗失败已暂停（请核对 BOSS 推荐页岗位下拉后点击继续）"
             return f"已暂停（{pause_reason}）" if pause_reason else "已暂停"
         if control == "stopped":
             return "已安全终止"
@@ -7150,7 +7218,7 @@ class SidecarServer:
             max_items=int(max_items) if max_items is not None else None,
             ignore_backoff=ignore_backoff,
         )
-        history_flush = self.flush_boss_history_cache()
+        history_flush = self.flush_boss_history_cache(ignore_backoff=ignore_backoff)
         return {"ok": True, **flushed, "boss_history": history_flush}
 
     # ------------------------------------------------------------------ RPC: updater.*

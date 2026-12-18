@@ -231,6 +231,57 @@ class PlatformClientError(RuntimeError):
         }
 
 
+_SAFE_ERROR_DETAIL_RE = re.compile(r"^[A-Za-z0-9_.:/-]{1,80}$")
+
+
+def sanitize_platform_error_detail(exc: Exception) -> str:
+    """Return a short, PII-free, credential-free diagnostic error token."""
+    if isinstance(exc, PlatformClientError):
+        detail = exc.detail
+        if isinstance(detail, str):
+            clean = detail.strip()
+            if clean and _SAFE_ERROR_DETAIL_RE.fullmatch(clean):
+                return clean
+        elif isinstance(detail, dict):
+            nested_code = str(detail.get("code") or detail.get("error") or "").strip()
+            if nested_code and _SAFE_ERROR_DETAIL_RE.fullmatch(nested_code):
+                return nested_code
+        elif isinstance(detail, list) and detail:
+            parts: list[str] = []
+            for item in detail[:3]:
+                if not isinstance(item, dict):
+                    continue
+                loc = ".".join(str(seg) for seg in (item.get("loc") or ()) if str(seg))[:36]
+                err_type = str(item.get("type") or "").strip()[:24]
+                seg = f"{loc}:{err_type}" if loc and err_type else (loc or err_type)
+                if seg and _SAFE_ERROR_DETAIL_RE.fullmatch(seg):
+                    parts.append(seg)
+            if parts:
+                return ",".join(parts)[:80]
+        code = str(exc.code or "").strip()
+        if code and _SAFE_ERROR_DETAIL_RE.fullmatch(code):
+            return code
+        if type(exc.status_code) is int and 100 <= exc.status_code <= 599:
+            return f"http_{exc.status_code}"
+        return "request_failed"
+    if isinstance(exc, sqlite3.Error):
+        return "sqlite_error"
+    if isinstance(exc, OSError):
+        return "io_error"
+    name = type(exc).__name__
+    return name if _SAFE_ERROR_DETAIL_RE.fullmatch(name) else "unexpected_error"
+
+
+def format_platform_error_diag(exc: Exception) -> str:
+    """Format a strictly sanitized ``status=<code|none> detail=<token>`` diagnostic string."""
+    detail = sanitize_platform_error_detail(exc)
+    if isinstance(exc, PlatformClientError):
+        status = exc.status_code if (type(exc.status_code) is int and 100 <= exc.status_code <= 599) else None
+        status_str = str(status) if status is not None else "none"
+        return f"status={status_str} detail={detail}"
+    return f"status=none detail={detail}"
+
+
 def telemetry_error_summary(exc: Exception) -> str:
     # Server messages, details and even error codes can echo the request.
     status = exc.status_code if isinstance(exc, PlatformClientError) else None
@@ -3160,33 +3211,45 @@ class PlatformClient:
     ) -> dict[str, Any]:
         if candidate_owner is None:
             candidate_owner = self.candidate_name_scope()
-        cname = str(candidate_name or "").strip()
+        cname = str(candidate_name or "").strip()[:128]
         if not cname or not messages:
             raise ValueError("candidate_name_and_messages_required")
+        valid_directions = ("candidate", "recruiter", "system")
+        valid_sources = ("auto_rag", "manual", "fallback", "greeting")
+        valid_sent_statuses = ("sent", "delivered", "failed", "received")
         normalized_msgs: list[dict[str, Any]] = []
         for idx, m in enumerate(messages):
             if not isinstance(m, dict) or not str(m.get("content") or "").strip():
                 continue
             item = dict(m)
-            item.setdefault("direction", "candidate")
-            item.setdefault("source", "manual")
-            item.setdefault("sent_status", "sent")
+            raw_dir = str(item.get("direction") or "candidate").strip().lower()
+            item["direction"] = raw_dir if raw_dir in valid_directions else "candidate"
+            raw_src = str(item.get("source") or "manual").strip().lower()
+            item["source"] = raw_src if raw_src in valid_sources else "manual"
+            raw_status = str(item.get("sent_status") or "").strip().lower()
+            if raw_status not in valid_sent_statuses:
+                raw_status = "received" if item["direction"] == "candidate" else "sent"
+            item["sent_status"] = raw_status
             explicit_time = str(item.get("message_time") or item.get("sent_at") or item.get("sent_at_text") or "").strip()
             item.setdefault("message_time", _utc_now_iso())
             if not item.get("client_message_id"):
                 seed = f"{candidate_uid or cname}:{idx}:{item['direction']}:{item['content']}:{explicit_time}"
                 item["client_message_id"] = "msg-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+            else:
+                item["client_message_id"] = str(item["client_message_id"])[:128]
             normalized_msgs.append(item)
         if not normalized_msgs:
             raise ValueError("messages_required")
 
+        clean_uid = str(candidate_uid).strip()[:96] if candidate_uid else None
+        clean_hash = str(candidate_hash).strip()[:96] if candidate_hash else None
         body: dict[str, Any] = {
-            "candidate_uid": candidate_uid,
+            "candidate_uid": clean_uid,
             "candidate_name": cname,
-            "candidate_hash": candidate_hash,
+            "candidate_hash": clean_hash,
             "company_id": company_id,
             "job_id": job_id,
-            "job_title": str(job_title or ""),
+            "job_title": str(job_title or "")[:160],
             "messages": normalized_msgs,
         }
         try:
@@ -3247,34 +3310,7 @@ class PlatformClient:
     @staticmethod
     def _sanitize_boss_history_error_detail(exc: PlatformClientError) -> str:
         """Return a short, PII-free, credential-free diagnostic token for history upload errors."""
-        safe_token_re = re.compile(r"^[A-Za-z0-9_.:/-]{1,80}$")
-        detail = exc.detail
-        if isinstance(detail, str):
-            clean = detail.strip()
-            if clean and safe_token_re.fullmatch(clean):
-                return clean
-        elif isinstance(detail, dict):
-            nested_code = str(detail.get("code") or detail.get("error") or "").strip()
-            if nested_code and safe_token_re.fullmatch(nested_code):
-                return nested_code
-        elif isinstance(detail, list) and detail:
-            parts: list[str] = []
-            for item in detail[:3]:
-                if not isinstance(item, dict):
-                    continue
-                loc = ".".join(str(seg) for seg in (item.get("loc") or ()) if str(seg))[:36]
-                err_type = str(item.get("type") or "").strip()[:24]
-                seg = f"{loc}:{err_type}" if loc and err_type else (loc or err_type)
-                if seg and safe_token_re.fullmatch(seg):
-                    parts.append(seg)
-            if parts:
-                return ",".join(parts)[:80]
-        code = str(exc.code or "").strip()
-        if code and safe_token_re.fullmatch(code):
-            return code
-        if exc.status_code is not None:
-            return f"http_{exc.status_code}"
-        return "request_failed"
+        return sanitize_platform_error_detail(exc)
 
     @staticmethod
     def _normalize_boss_history_body(kind: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -4221,7 +4257,7 @@ class PlatformTelemetryReporter:
             except Exception as exc:
                 if self._on_error is not None:
                     try:
-                        self._on_error(f"{action} {telemetry_error_summary(exc)}")
+                        self._on_error(f"{action} {format_platform_error_diag(exc)}")
                     except Exception:
                         pass
             finally:
@@ -4255,14 +4291,21 @@ class PlatformTelemetryReporter:
                 if highlights is not None:
                     upload_kwargs["resume_highlights"] = highlights
                 try:
-                    asset = self.client.upload_resume_asset(uid, frame, **upload_kwargs)
-                except TypeError:
-                    upload_kwargs.pop("resume_highlights", None)
-                    upload_kwargs.pop("asset_purpose", None)
-                    upload_kwargs.pop("retention_days", None)
-                    asset = self.client.upload_resume_asset(uid, frame, **upload_kwargs)
-                if asset.get("code") == _DISK_IMAGE_PAUSED and self._on_warning is not None:
-                    self._on_warning(f"{_DISK_IMAGE_PAUSED} (HTTP 507)，已跳过复核截图，候选人 JSON 已上报")
+                    try:
+                        asset = self.client.upload_resume_asset(uid, frame, **upload_kwargs)
+                    except TypeError:
+                        upload_kwargs.pop("resume_highlights", None)
+                        upload_kwargs.pop("asset_purpose", None)
+                        upload_kwargs.pop("retention_days", None)
+                        asset = self.client.upload_resume_asset(uid, frame, **upload_kwargs)
+                    if isinstance(asset, dict) and asset.get("code") == _DISK_IMAGE_PAUSED and self._on_warning is not None:
+                        self._on_warning(f"{_DISK_IMAGE_PAUSED} (HTTP 507)，已跳过复核截图，候选人 JSON 已上报")
+                except Exception as exc:
+                    if self._on_error is not None:
+                        try:
+                            self._on_error(f"resume_asset_upload {format_platform_error_diag(exc)}")
+                        except Exception:
+                            pass
 
             # Opportunistically drain any previously queued retry items.
             if self.client.pending_queue_size > 0:

@@ -1638,6 +1638,12 @@ export function HostingTab({
           <p role="status">上一张简历还未关闭。请返回 BOSS 推荐列表，再点「继续托管」。</p>
         )}
 
+        {isPaused && runStatus.pause_reason === 'recommend_job_mapping_mismatch' && (
+          <p role="status">
+            自动切换 BOSS 推荐页岗位多轮重试未成功，已暂停以防串岗。请确认 BOSS「推荐」页顶部岗位下拉可正常展开后，再点「继续托管」。
+          </p>
+        )}
+
         <div className="control-grid">
           {!isRunning && !isPaused ? (
             <button
