@@ -73,8 +73,10 @@ describe('0.3.1-beta.13 HUD auto-collapse hairline + 3-color status & reply UI u
         label: '待机中',
         isCriticalAlert: false,
       });
-      // Red: error phase & critical/captcha alert
+      // Red: error/frozen/captcha phase & critical/captcha alert
       assert.equal(hudMod.resolveHudStatus(makeRun('error'), null).tone, 'alert');
+      assert.equal(hudMod.resolveHudStatus({ phase: 'frozen' as RunStatusResult['phase'] }, null).tone, 'alert');
+      assert.equal(hudMod.resolveHudStatus({ phase: 'captcha' as RunStatusResult['phase'] }, null).tone, 'alert');
       assert.equal(hudMod.resolveHudStatus(makeRun('running'), makeAlert()).tone, 'alert');
       assert.equal(hudMod.resolveHudStatus(makeRun('running'), makeAlert()).label, '异常告警');
 
@@ -148,11 +150,13 @@ describe('0.3.1-beta.13 HUD auto-collapse hairline + 3-color status & reply UI u
 
       // Reply source normalization
       assert.equal(metaMod.formatReplySource('auto_rag').label, '托管回复');
+      assert.equal(metaMod.formatReplySource('auto_followup').label, '托管回复');
       assert.equal(metaMod.formatReplySource('自动 RAG').label, '托管回复');
       assert.equal(metaMod.formatReplySource('自动RAG').label, '托管回复');
       assert.equal(metaMod.formatReplySource('fallback').label, '托管回复');
       assert.equal(metaMod.formatReplySource(undefined).label, '托管回复');
       assert.equal(metaMod.formatReplySource('manual').label, '人工回复');
+      assert.equal(metaMod.formatReplySource('manual_takeover').label, '人工回复');
       assert.equal(metaMod.formatReplySource('人工接管').label, '人工回复');
       assert.equal(metaMod.formatReplySource('人工回复').label, '人工回复');
 
@@ -178,6 +182,17 @@ describe('0.3.1-beta.13 HUD auto-collapse hairline + 3-color status & reply UI u
         resume_exchanged: true,
       });
       assert.equal(boolOnlyEx.summaryText, '微信(已交换) · 手机(已交换) · 简历');
+
+      // Backend status placeholder strings (e.g. exchanged_resume='已交换简历') degrade cleanly without redundant labels
+      const placeholderEx = metaMod.resolveExchangedInfo({
+        exchanged_wechat: '已交换微信',
+        exchanged_phone: '已交换电话',
+        exchanged_resume: '已交换简历',
+        wechat_exchanged: true,
+        phone_exchanged: true,
+        resume_exchanged: true,
+      });
+      assert.equal(placeholderEx.summaryText, '微信(已交换) · 手机(已交换) · 简历');
 
       const emptyEx = metaMod.resolveExchangedInfo({});
       assert.equal(emptyEx.isEmpty, true);

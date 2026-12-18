@@ -57,7 +57,7 @@ export function resolveHudStatus(
         activeAlert.requires_manual_resume ||
         ALERT_CODES.has(String(activeAlert.code || '').toLowerCase())),
   );
-  const isPhaseAlert = phase === 'error' || phase === 'frozen';
+  const isPhaseAlert = phase === 'error' || phase === 'frozen' || phase === 'captcha';
 
   if (hasSevereAlert || isPhaseAlert) {
     return {
@@ -180,12 +180,18 @@ export function HudBarApp({
         .runStatus()
         .then((st) => {
           if (!active) return;
-          setRunStatus((prev) =>
-            normalizeRunStatus(
+          setRunStatus((prev) => {
+            const norm = normalizeRunStatus(
               st as unknown as Partial<RunStatusResult> & Record<string, unknown>,
               prev,
-            ),
-          );
+            );
+            if (norm.active_alert) {
+              setActiveAlert(norm.active_alert);
+            } else if (norm.active_alert === null && norm.phase === 'running') {
+              setActiveAlert(null);
+            }
+            return norm;
+          });
         })
         .catch(() => {});
     }, 3500);

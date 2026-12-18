@@ -601,6 +601,7 @@ export interface SentReplyRecordItem {
   reply_text: string;
   knowledge_track: string;
   reply_source?: string | null;
+  reply_source_label?: string | null;
   source?: string | null;
   wechat_exchanged?: boolean;
   phone_exchanged?: boolean;

@@ -120,13 +120,14 @@ export interface ReplySourceMeta {
 
 /**
  * Normalize backend reply source values to unified Chinese labels:
- * - `auto_rag` / `自动 RAG` / `fallback` / `greeting` / default -> `托管回复`
- * - `manual` / `人工接管` / `人工回复` -> `人工回复`
+ * - `auto_rag` / `auto_followup` / `自动 RAG` / `fallback` / `greeting` / default -> `托管回复`
+ * - `manual` / `manual_takeover` / `人工接管` / `人工回复` -> `人工回复`
  */
 export function formatReplySource(raw?: string | null): ReplySourceMeta {
   const norm = String(raw ?? '').trim().toLowerCase();
   if (
     norm === 'manual' ||
+    norm === 'manual_takeover' ||
     norm === 'human' ||
     norm === 'human_reply' ||
     norm === 'takeover' ||
@@ -180,11 +181,24 @@ function normalizeExchangeValue(raw: unknown): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
-  if (lower === 'true' || lower === 'false' || lower === 'null' || lower === 'none' || lower === 'undefined') {
+  if (
+    lower === 'true' ||
+    lower === 'false' ||
+    lower === 'null' ||
+    lower === 'none' ||
+    lower === 'undefined' ||
+    trimmed === '否' ||
+    trimmed === '无' ||
+    trimmed === '未交换'
+  ) {
     return null;
   }
   return trimmed;
 }
+
+const WECHAT_STATUS_PLACEHOLDERS = new Set(['已交换微信', '已交换']);
+const PHONE_STATUS_PLACEHOLDERS = new Set(['已交换电话', '已交换']);
+const RESUME_STATUS_PLACEHOLDERS = new Set(['已交换简历', '简历', '已交换']);
 
 function isExchangeFlagTrue(raw: unknown): boolean {
   if (raw === true) return true;
@@ -201,23 +215,26 @@ function isExchangeFlagTrue(raw: unknown): boolean {
  * (`wechat_exchanged` / `phone_exchanged` / `resume_exchanged`, `wechat_id` / `phone` / `resume_name`).
  */
 export function resolveExchangedInfo(rec: ExchangedInfoFields): ExchangedInfoView {
-  const wechatValue =
+  const rawWechatValue =
     normalizeExchangeValue(rec.exchanged_wechat) ?? normalizeExchangeValue(rec.wechat_id);
-  const phoneValue =
+  const rawPhoneValue =
     normalizeExchangeValue(rec.exchanged_phone) ?? normalizeExchangeValue(rec.phone);
   const rawResumeValue =
     normalizeExchangeValue(rec.exchanged_resume) ?? normalizeExchangeValue(rec.resume_name);
+
+  const wechatValue =
+    rawWechatValue && !WECHAT_STATUS_PLACEHOLDERS.has(rawWechatValue) ? rawWechatValue : null;
+  const phoneValue =
+    rawPhoneValue && !PHONE_STATUS_PLACEHOLDERS.has(rawPhoneValue) ? rawPhoneValue : null;
   const resumeValue =
-    rawResumeValue && rawResumeValue !== '简历' && rawResumeValue !== '已交换'
-      ? rawResumeValue
-      : null;
+    rawResumeValue && !RESUME_STATUS_PLACEHOLDERS.has(rawResumeValue) ? rawResumeValue : null;
 
   const hasWechat =
-    Boolean(wechatValue) ||
+    Boolean(rawWechatValue) ||
     isExchangeFlagTrue(rec.exchanged_wechat) ||
     rec.wechat_exchanged === true;
   const hasPhone =
-    Boolean(phoneValue) ||
+    Boolean(rawPhoneValue) ||
     isExchangeFlagTrue(rec.exchanged_phone) ||
     rec.phone_exchanged === true;
   const hasResume =
