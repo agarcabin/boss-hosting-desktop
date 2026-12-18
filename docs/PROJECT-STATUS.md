@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v0.3.1-beta.10`（`beta`，纪元 2）。
+- **本机快测版**：`v0.3.1-beta.11`（`beta`，纪元 2）。
 - **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
@@ -22,7 +22,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.10）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.11）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -72,9 +72,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.10）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.10）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.10）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.11）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.11）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.11）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -86,7 +86,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.1-beta.10、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.3.1-beta.11、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -131,7 +131,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.10`，Windows 清单为 `0.3.1.10`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.11`，Windows 清单为 `0.3.1.11`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -144,7 +144,7 @@ boss-hosting-desktop/
 
 - 已发布 beta.22 的内置升级入口遇到引擎锁可能拆散旧目录。固定路径安装使用独立恢复工具和官方发行包。恢复工具使用 Windows 扩展路径读取旧包、保存快照并原子归档事务，支持含中文和空格的深目录。修复版脚本使用同卷原子重命名和旧组件摘要清单，成功后保留完整旧配对备份。操作说明见[便携版升级与恢复](BETA22-PORTABLE-RECOVERY.md)。
 - **Beta 更新开关**：设置页新增「检测 Beta 版本更新」（`check_beta_updates`），默认不勾选（`false`），持久化保存在 `settings.json`。
-- **后台非阻塞自动更新检查与准备**：`system.self_check` 在 8 项快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.10`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
+- **后台非阻塞自动更新检查与准备**：`system.self_check` 在 8 项快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.11`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
 - **关键防回退保护**：明确拦截历史预重置归档 `v0.1.0`（结合已知旧包 SHA-256、纪元截止时间 `2026-12-11T04:00:00Z` 与 `epoch >= 2` 校验），确保 `v0.0.1+` 绝不会误判旧 `v0.1.0` 为新版触发回退。
 - **安全下载与热更新**。便携 Beta.21 及后续版本从官方发布校验文件取得 ZIP 的 SHA-256。脚本在隔离暂存目录检查文件清单和摘要，再运行暂存宿主的只读配对预检。预检通过后才获取安装锁并成对替换宿主与引擎，保留 `runtime/` 和引擎目录外的配置。替换或启动调用失败时恢复上一对文件。恢复受阻时保留备份及恢复说明，释放锁后可用同一脚本重试。安装版启动已校验的 NSIS 升级包。
 - **Windows PowerShell 摘要兼容性**。应用脚本使用 .NET 流式计算 SHA-256，避免 Windows PowerShell 5.1 从 `pwsh` 继承模块路径时无法解析 `Get-FileHash`。暂存全量文件和安装卷上的宿主及引擎副本均须通过原有摘要比对。
@@ -207,6 +207,8 @@ boss-hosting-desktop/
 ---
 
 ## 三、当前待办与端云联调注意事项
+
+**0.3.1-beta.11 本机快测**。现场实机无损诊断并根治 `0.3.1-beta.10` 启动后仅见系统托盘图标、无登录/主界面缺陷：① 锁定现场铁证为 `beta.10` 快编遗漏 `tauri/custom-protocol` 导致 `DEP_TAURI_DEV=true`、未嵌入 `assets/index-*.js/css`（exe 缩水 160 KB）、WebView2 指向 `http://localhost:1420` 停滞（子窗标题 `localhost`），叠加上 `main` 初始 `visible:false` + 无限 `bootstrap_hold` 死锁；② 在 `Cargo.toml` 声明 `custom-protocol = ["tauri/custom-protocol"]`、`build.rs` 增设 release 强制编译守卫（缺 `custom-protocol` 或缺 `../dist/assets/*.js` 编译即报错）与 `startup.rs` 校验；③ 全面加固窗口显隐不变量：新增 1.5s Rust 启动看门狗 + 450ms 前端保底显现与 `ErrorBoundary` 崩溃自显、非阻塞 `platformStatus()` 优先水合、已登录且 BOSS 关闭/最小化时在主屏有效工作区展示可见浮窗侧栏（杜绝 `SW_HIDE` 消失及离屏/0 宽）、托盘右键菜单首位新增「显示主窗口」且单击/双击托盘强制恢复置前、以及基于命名事件 `Local\BossHostingDesktop_ActivateWindow` 的单实例二次启动前台唤醒；全仓升至 `0.3.1-beta.11`（`app.manifest` `0.3.1.11`）并完成本机 `--features custom-protocol` 快编覆盖安装、三项基础核验及实机拉起窗口可见性实测。完整 Windows 制品仍走双分支打包流程。
 
 **0.3.1-beta.10 本机快测**。全面核查并修复桌面端截图简历弹窗「关键词标注」红绿框坐标缩放缺陷（后端 `engine/resume_ocr.py` 输出归一化 `[0.0, 1.0]` 坐标，实测 `%LOCALAPPDATA%\BossHostingDesktop\ledger.sqlite3` 确认全部 `resume_highlights` 为归一化浮点坐标，而原 `ResumeScreenshotModal.tsx` `getPositionedHighlights()` 误除以 `image_width`/`image_height` 导致所有红绿框被缩聚挤在左上角 `(0.02%, 0.02%)`；现改为自动识别归一化 `[0, 1]` 并直接乘 `100%` 定位、同时向后兼容像素坐标，保持「关键词标注」默认开启并在打开/切换候选人时自动重置为 `true`，补充 `.resume-hl-layer` `z-index` 与贴顶角标防裁切样式）；全仓升至 `0.3.1-beta.10`（`app.manifest` `0.3.1.10`）并完成本机快编成对覆盖安装与三项实机复验。完整 Windows 制品仍走双分支打包流程。
 
@@ -297,6 +299,20 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.3.1-beta.11` — `2026-12-18`（根治启动仅见托盘图标无界面缺陷、增加 release 前端嵌入编译守卫并全面加固窗口显隐不变量）
+
+- **现场无损实机诊断证据锁定根因**：
+  - 实机捕获运行中的 `0.3.1-beta.10` 进程与窗口状态：主窗 `招呼托管平台桌面端`（`Class='Tauri Window'`）处于 `IsWindowVisible=False`、`IsIconic=False`、初始尺寸 `380x760`、`ExStyle=0x00040110`（从未被 `set_standalone_auth_mode` 切换），其 WebView2 子窗 `Chrome_WidgetWin_1` 标题为 `localhost` 且渲染进程 CPU 停滞；
+  - 对比 `beta.9`（`4,076,544` bytes，内嵌 `assets/index-*.css/js`）与 `beta.10`（`3,916,800` bytes，缺少 `assets/index-*`），结合 `tauri-2.13.1` 与 `tauri-build-2.8.1` 机制 100% 证实：`beta.10` 快编未启用 `tauri/custom-protocol` 特性，导致即使 `--release` 也按 `DEP_TAURI_DEV=true` 编译、跳过前端静态资源嵌入并将 WebView2 导向 `http://localhost:1420`；同时 `main` 窗口初始 `visible:false` 配合无超时的 `bootstrap_hold(true)` 导致前端未就绪时窗口永久隐藏、托盘点击在 BOSS 未启动时触发 `SW_HIDE`、单实例二次启动静默退出不唤醒主窗。
+- **编译期防呆守卫与窗口显隐不变量全面加固**：
+  - `apps/desktop/src-tauri/Cargo.toml`、`build.rs`、`src/startup.rs`：显式声明 `[features] custom-protocol = ["tauri/custom-protocol"]`；`build.rs` 新增 `verify_release_frontend_bundle()`，强制拒绝任何未启用 `custom-protocol` 或缺少非空 `../dist/index.html` 与 `../dist/assets/*.js` 的 `release` 编译，`startup.rs` 同步增加生产配对防呆守卫；
+  - `apps/desktop/src-tauri/src/dock_geometry.rs`、`dock_manager.rs`、`lib.rs`：新增 `compute_floating_sidebar_rect()`、`is_rect_visibly_on_monitor()` 与 `ensure_sidebar_rect_visible()` 杜绝离屏或 0 宽不可见；新增 `show_and_focus_main_window()` 与 `ensure_main_window_visible()` 命令及 1.5s Rust 启动可见性看门狗；已登录且 BOSS 关闭或最小化时自动在主屏有效工作区展示可见浮窗侧栏并保留任务栏入口，BOSS 恢复后无缝回切伴生磁吸；
+  - `apps/desktop/src-tauri/src/tray.rs`、`single_instance.rs`：托盘菜单首位新增「显示主窗口」，左键单击/双击托盘 100% 解除隐藏/最小化、钳制回有效工作区并置前唤起；单实例新增命名唤醒事件 `Local\BossHostingDesktop_ActivateWindow` 与 `AllowSetForegroundWindow(ASFW_ANY)`，二次启动强制唤醒并置前已有主窗/登录窗；
+  - `apps/desktop/src/App.tsx`、`lib/ipc.ts`、`components/ErrorBoundary.tsx`：冷启动 450ms 自动兜底显现加载窗、`platformStatus()` 独立优先水合不被其他 RPC 阻塞、`ErrorBoundary` 崩溃自动调用 `showMainWindow()` 保证可见；
+  - 补充 Rust 单元测试（`dock_geometry`、`dock_manager`、`tray`、`single_instance`）及前端契约单测（`apps/desktop/tests/auth_gate.test.ts`）。
+- **全仓版本升至 `0.3.1-beta.11`、本机快编覆盖安装与实机可见性复验**：
+  - 全仓 8 处版本号/锁文件/清单与前端回退常量统一升至 `0.3.1-beta.11`（`app.manifest` `0.3.1.11`），提交至 `agarcabin/fix-030-desktop-integration` 并快进本地 `beta` 分支（`main` 零改动），完成 `--features custom-protocol` 本机 GNU 快编成对覆盖安装、三项基础核验及真实启动窗口可见性 Win32 实测。
 
 ### `v0.3.1-beta.10` — `2026-12-18`（修复截图简历「关键词标注」归一化坐标缩放缺陷并确保默认勾选开启与层级清晰）
 

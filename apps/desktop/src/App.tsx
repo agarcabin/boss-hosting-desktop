@@ -289,38 +289,23 @@ export function App(): React.JSX.Element {
         }
       }
       if (!active) return;
-      const [
-        cfgRes,
-        jobsRes,
-        statusRes,
-        anomalyRes,
-        logRes,
-        platRes,
-        errStatRes,
-        updStatRes,
-      ] = await Promise.allSettled([
+      const platPromise = ipc.platformStatus().catch(() => null);
+      const otherPromises = Promise.allSettled([
         ipc.configGet(),
         ipc.jobsList(),
         ipc.runStatus(),
         ipc.getAnomalyStatus(),
         ipc.logsRecent(60),
-        ipc.platformStatus(),
         ipc.errorReportStatus(),
         ipc.updaterStatus(),
       ]);
+
+      let resolvedPlat = await platPromise;
       if (!active) return;
-      if (errStatRes.status === 'fulfilled') {
-        setErrorReportsPending(errStatRes.value.pending_count || 0);
-      }
-      if (updStatRes.status === 'fulfilled') {
-        const prepared = updStatRes.value.prepared_update ?? updStatRes.value.last_check;
-        if (prepared) setUpdateState(prepared);
-      }
-      if (cfgRes.status === 'fulfilled') setConfig(cfgRes.value);
-      let resolvedPlat = platRes.status === 'fulfilled' ? platRes.value : null;
       if (!resolvedPlat) {
         // Show the login window even if the sidecar exceeds the startup wait.
         setPlatformHydrated(true);
+        void ipc.showMainWindow().catch(() => {});
         while (active && !resolvedPlat) {
           await new Promise((resolve) => window.setTimeout(resolve, 1000));
           if (!active) return;
@@ -356,6 +341,25 @@ export function App(): React.JSX.Element {
           });
       }
       setPlatformHydrated(true);
+
+      const [
+        cfgRes,
+        jobsRes,
+        statusRes,
+        anomalyRes,
+        logRes,
+        errStatRes,
+        updStatRes,
+      ] = await otherPromises;
+      if (!active) return;
+      if (errStatRes.status === 'fulfilled') {
+        setErrorReportsPending(errStatRes.value.pending_count || 0);
+      }
+      if (updStatRes.status === 'fulfilled') {
+        const prepared = updStatRes.value.prepared_update ?? updStatRes.value.last_check;
+        if (prepared) setUpdateState(prepared);
+      }
+      if (cfgRes.status === 'fulfilled') setConfig(cfgRes.value);
       if (jobsRes.status === 'fulfilled') {
         setJobs(jobsRes.value);
         if (jobsRes.value.length > 0) {
@@ -803,6 +807,18 @@ export function App(): React.JSX.Element {
       isGuestOnline ||
       showAuthGateOverride);
 
+  // Promptly reveal the centered loading splash if cold-start hydration takes >450ms
+  // so startup never appears to vanish into only a system tray icon.
+  useEffect(() => {
+    if (platformHydrated) return;
+    const timer = window.setTimeout(() => {
+      void ipc.ensureMainWindowVisible().catch(() => {
+        // Ignore in pure browser preview mode.
+      });
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [platformHydrated]);
+
   // Sync Tauri window geometry between centered standalone login window and docked BOSS sidebar.
   useEffect(() => {
     if (!platformHydrated) return;
@@ -865,7 +881,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.10';
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.11';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,

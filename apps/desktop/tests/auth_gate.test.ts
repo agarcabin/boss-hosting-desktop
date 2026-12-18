@@ -162,4 +162,18 @@ describe('minimal standalone login gate and external register URL', () => {
     assert.match(gate, /const formDisabled = busy \|\| connectionPending/);
     assert.match(gate, /type="submit"[\s\S]*?disabled=\{formDisabled\}/);
   });
+
+  it('guards release builds with custom-protocol and guarantees startup/crash window visibility', () => {
+    const app = readFileSync(path.join(DESKTOP_ROOT, 'src', 'App.tsx'), 'utf-8');
+    const eb = readFileSync(path.join(DESKTOP_ROOT, 'src', 'components', 'ErrorBoundary.tsx'), 'utf-8');
+    const cargo = readFileSync(path.join(DESKTOP_ROOT, 'src-tauri', 'Cargo.toml'), 'utf-8');
+    const buildRs = readFileSync(path.join(DESKTOP_ROOT, 'src-tauri', 'build.rs'), 'utf-8');
+
+    assert.ok(app.includes('ipc.ensureMainWindowVisible()'));
+    assert.ok(app.includes('ipc.showMainWindow()'));
+    assert.ok(eb.includes('ipc.showMainWindow()'));
+    assert.match(cargo, /custom-protocol\s*=\s*\["tauri\/custom-protocol"\]/);
+    assert.ok(buildRs.includes('DEP_TAURI_DEV'));
+    assert.ok(buildRs.includes('verify_release_frontend_bundle'));
+  });
 });

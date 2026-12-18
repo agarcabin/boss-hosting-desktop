@@ -186,9 +186,49 @@ fn set_standalone_auth_mode(
         relax_window_min_size_for_docking(&app);
     }
     let ev = state.dock.set_standalone_auth_mode(enabled)?;
-    sync_window_taskbar_visibility(&app, enabled);
+    sync_window_taskbar_visibility(&app, enabled || !ev.attached);
     let _ = app.emit(TAURI_EVENT_BOSS_WINDOW, &ev);
     Ok(ev)
+}
+
+/// Unconditionally restore, clamp to a valid active monitor work area, unhide, and focus
+/// the main/login window (used by tray clicks, tray menu「显示主窗口」, second-instance wake,
+/// and frontend ErrorBoundary recovery).
+pub fn show_and_focus_main_window<R: Runtime>(
+    app: &AppHandle<R>,
+) -> Result<BossWindowEvent, String> {
+    let state = app.state::<AppState>();
+    if !state.dock.is_standalone_auth() && !state.dock.is_bootstrap_hold() {
+        relax_window_min_size_for_docking(app);
+    }
+    let (ev, show_in_taskbar) = state.dock.show_and_focus_main_window()?;
+    sync_window_taskbar_visibility(app, show_in_taskbar);
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.unminimize();
+        let _ = main_win.show();
+        let _ = main_win.set_focus();
+    }
+    let _ = app.emit(TAURI_EVENT_BOSS_WINDOW, &ev);
+    Ok(ev)
+}
+
+#[tauri::command]
+fn show_main_window(app: AppHandle) -> Result<BossWindowEvent, String> {
+    show_and_focus_main_window(&app)
+}
+
+#[tauri::command]
+fn ensure_main_window_visible(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let revealed = state.dock.ensure_visible_if_bootstrapping();
+    if revealed {
+        sync_window_taskbar_visibility(&app, true);
+        if let Some(main_win) = app.get_webview_window("main") {
+            let _ = main_win.unminimize();
+            let _ = main_win.show();
+            let _ = main_win.set_focus();
+        }
+    }
+    Ok(revealed)
 }
 
 #[tauri::command]
@@ -607,6 +647,8 @@ fn run_application() {
             dock_pointer_leave,
             set_input_focus_mode,
             set_standalone_auth_mode,
+            show_main_window,
+            ensure_main_window_visible,
             resize_standalone_auth_window,
             start_window_drag,
             minimize_window,
@@ -630,6 +672,19 @@ fn run_application() {
 
             let state = app.state::<AppState>();
 
+            // Wake and foreground the existing main/login window whenever a second instance launches.
+            if let Ok(guard_slot) = state._single_instance.lock() {
+                if let Some(ref guard) = *guard_slot {
+                    let app_for_wake = handle.clone();
+                    guard.start_activation_listener(move || {
+                        let app_inner = app_for_wake.clone();
+                        let _ = app_for_wake.run_on_main_thread(move || {
+                            let _ = show_and_focus_main_window(&app_inner);
+                        });
+                    });
+                }
+            }
+
             #[cfg(windows)]
             if let Some(main_win) = app.get_webview_window("main") {
                 let _ = main_win.set_skip_taskbar(false);
@@ -642,6 +697,28 @@ fn run_application() {
                     // Hold initial placement until frontend resolves standalone login vs docked mode.
                     state.dock.set_bootstrap_hold(true);
                     state.dock.start(handle.clone(), raw_hwnd);
+
+                    // Startup visibility watchdog: if frontend has not resolved auth/dock mode
+                    // within 1.5s, reveal the centered window on the primary work area so startup
+                    // can never silently vanish into only a tray icon.
+                    let watchdog_handle = handle.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("boss-bootstrap-visibility-watchdog".to_string())
+                        .spawn(move || {
+                            std::thread::sleep(Duration::from_millis(1500));
+                            let app_inner = watchdog_handle.clone();
+                            let _ = watchdog_handle.run_on_main_thread(move || {
+                                let st = app_inner.state::<AppState>();
+                                if st.dock.ensure_visible_if_bootstrapping() {
+                                    sync_window_taskbar_visibility(&app_inner, true);
+                                    if let Some(win) = app_inner.get_webview_window("main") {
+                                        let _ = win.unminimize();
+                                        let _ = win.show();
+                                        let _ = win.set_focus();
+                                    }
+                                }
+                            });
+                        });
                 }
             }
 

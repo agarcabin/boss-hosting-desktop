@@ -9,6 +9,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 use crate::dock_geometry::DockMode;
 use crate::{open_desktop_config_directory, perform_safe_exit, AppState};
 
+pub const MENU_SHOW_MAIN_WINDOW: &str = "tray_show_main_window";
 pub const MENU_WAKE_BOSS: &str = "tray_wake_boss";
 pub const MENU_TOGGLE_SIDEBAR: &str = "tray_toggle_sidebar";
 pub const MENU_SWITCH_PRIMARY: &str = "tray_switch_primary";
@@ -20,6 +21,7 @@ pub const MENU_SAFE_EXIT: &str = "tray_safe_exit";
 /// Static specification of tray menu items (id, Chinese label) for UI consistency and unit tests.
 pub fn tray_menu_spec() -> Vec<(&'static str, &'static str)> {
     vec![
+        (MENU_SHOW_MAIN_WINDOW, "显示主窗口"),
         (MENU_WAKE_BOSS, "唤起 BOSS 客户端"),
         (MENU_TOGGLE_SIDEBAR, "展开 / 收起侧边栏"),
         (MENU_SWITCH_PRIMARY, "切到主屏"),
@@ -98,14 +100,20 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> Result<(), Box<dyn std::err
     app.on_menu_event(|app, event| handle_menu_event(app, event.id().as_ref()));
     let handle = app.clone();
     TrayIconEvent::set_event_handler(Some(move |event| {
-        if let TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        } = event
-        {
+        let should_show = matches!(
+            event,
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } | TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
+            }
+        );
+        if should_show {
             let app = handle.clone();
-            let _ = handle.run_on_main_thread(move || handle_menu_event(&app, MENU_TOGGLE_SIDEBAR));
+            let _ = handle.run_on_main_thread(move || handle_menu_event(&app, MENU_SHOW_MAIN_WINDOW));
         }
     }));
     Ok(())
@@ -118,15 +126,19 @@ pub fn remove_tray() {
 fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
     let state = app.state::<AppState>();
     match menu_id {
+        MENU_SHOW_MAIN_WINDOW => {
+            let _ = crate::show_and_focus_main_window(app);
+        }
         MENU_WAKE_BOSS => {
             let _ = state.dock.wake_boss_client();
         }
         MENU_TOGGLE_SIDEBAR => {
-            if state.dock.is_standalone_auth() {
-                if let Ok(ev) = state.dock.set_standalone_auth_mode(true) {
-                    crate::sync_window_taskbar_visibility(app, true);
-                    let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
-                }
+            if state.dock.is_standalone_auth()
+                || state.dock.is_bootstrap_hold()
+                || !state.dock.is_main_window_visible_on_screen()
+                || !state.dock.current_status().attached
+            {
+                let _ = crate::show_and_focus_main_window(app);
                 return;
             }
             let current = state.dock.current_mode();
@@ -272,6 +284,7 @@ mod tests {
     #[test]
     fn test_tray_menu_contains_primary_and_secondary_display_switch_items() {
         let spec = tray_menu_spec();
+        assert_eq!(spec.first().copied(), Some((MENU_SHOW_MAIN_WINDOW, "显示主窗口")));
         assert!(spec.contains(&(MENU_SWITCH_PRIMARY, "切到主屏")));
         assert!(spec.contains(&(MENU_SWITCH_SECONDARY, "切到副屏")));
         assert!(spec.contains(&(MENU_SAFE_EXIT, "安全退出")));

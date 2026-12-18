@@ -69,6 +69,9 @@ struct DockInner {
     standalone_positioned: bool,
     standalone_logical_height: u32,
     bootstrap_hold: bool,
+    bootstrap_shown: bool,
+    floating_visible: bool,
+    user_hidden: bool,
     hook_thread_id: u32,
 }
 
@@ -96,6 +99,9 @@ impl DockInner {
             standalone_positioned: false,
             standalone_logical_height: STANDALONE_AUTH_LOGICAL_HEIGHT,
             bootstrap_hold: false,
+            bootstrap_shown: false,
+            floating_visible: false,
+            user_hidden: false,
             hook_thread_id: 0,
         }
     }
@@ -149,12 +155,150 @@ impl DockManager {
             .unwrap_or(false)
     }
 
+    pub fn is_bootstrap_hold(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.bootstrap_hold)
+            .unwrap_or(false)
+    }
+
+    pub fn is_floating_visible(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.floating_visible)
+            .unwrap_or(false)
+    }
+
+    pub fn is_main_window_visible_on_screen(&self) -> bool {
+        let hwnd = self
+            .inner
+            .lock()
+            .map(|g| g.sidebar_hwnd)
+            .unwrap_or(0);
+        #[cfg(windows)]
+        {
+            win_imp::is_hwnd_visibly_on_screen(hwnd)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = hwnd;
+            false
+        }
+    }
+
     /// Hold window placement during initial app bootstrap until the frontend confirms
     /// whether to show the centered standalone login window or dock alongside BOSS.
     pub fn set_bootstrap_hold(&self, hold: bool) {
         if let Ok(mut g) = self.inner.lock() {
             g.bootstrap_hold = hold;
+            if !hold {
+                g.bootstrap_shown = false;
+            }
         }
+    }
+
+    /// Watchdog & early-splash helper: if initial bootstrap has not resolved yet,
+    /// ensure the main window is visibly centered inside the primary monitor work area
+    /// so the user never sees only a silent tray icon.
+    pub fn ensure_visible_if_bootstrapping(&self) -> bool {
+        let (sidebar_hwnd, logical_h) = {
+            let Ok(mut g) = self.inner.lock() else {
+                return false;
+            };
+            if !g.bootstrap_hold {
+                return false;
+            }
+            g.bootstrap_shown = true;
+            (g.sidebar_hwnd, g.standalone_logical_height)
+        };
+        #[cfg(windows)]
+        {
+            win_imp::apply_standalone_auth_window(sidebar_hwnd, true, logical_h);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (sidebar_hwnd, logical_h);
+        }
+        true
+    }
+
+    /// Unconditionally unhide, unminimize, clamp back into an active monitor work area,
+    /// expand if collapsed to a 10px edge strip, and bring the main/login window to foreground.
+    /// Returns `(latest_event, show_in_taskbar)`.
+    pub fn show_and_focus_main_window(&self) -> Result<(BossWindowEvent, bool), String> {
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| "dock manager lock poisoned".to_string())?;
+        g.user_hidden = false;
+        let sidebar_hwnd = g.sidebar_hwnd;
+
+        if g.standalone_auth || g.bootstrap_hold {
+            if g.bootstrap_hold {
+                g.bootstrap_shown = true;
+            }
+            let logical_h = g.standalone_logical_height;
+            #[cfg(windows)]
+            {
+                win_imp::apply_standalone_auth_window(sidebar_hwnd, false, logical_h);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (sidebar_hwnd, logical_h);
+            }
+            return Ok((g.last_event.clone(), true));
+        }
+
+        let boss_snap = g
+            .last_snapshot
+            .clone()
+            .filter(|s| s.is_visible && !s.is_iconic);
+        if let Some(ref snap) = boss_snap {
+            g.floating_visible = false;
+            let (placement, restore_opt) = g.sm.expand_drawer(Some(snap));
+            #[cfg(windows)]
+            {
+                if let Some(restore) = restore_opt {
+                    win_imp::restore_boss_window(restore);
+                }
+                win_imp::apply_sidebar_ex_style(sidebar_hwnd, g.focus_input_mode);
+                g.apply_placement(sidebar_hwnd, Some(snap), placement);
+                win_imp::bring_window_to_foreground_raw(sidebar_hwnd);
+                win_imp::signal_reconcile_now();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (sidebar_hwnd, restore_opt);
+            }
+            g.last_event.attached = placement.visible;
+            g.last_event.mode = placement.mode;
+            g.last_event.folded_inward = placement.folded_inward;
+            g.last_event.is_pinned = placement.is_pinned;
+            g.last_event.is_fullscreen_embedded = placement.is_fullscreen_embedded;
+            g.last_event.dock_side = placement.dock_side;
+            return Ok((g.last_event.clone(), false));
+        }
+
+        // Logged-in state with BOSS closed or minimized: show as a visible floating drawer
+        // safely inside the primary monitor work area so the user can always access the app.
+        g.floating_visible = true;
+        g.last_event.attached = false;
+        g.last_event.mode = DockMode::DockedDrawer;
+        g.last_event.folded_inward = false;
+        g.last_event.is_pinned = false;
+        g.last_event.is_fullscreen_embedded = false;
+        g.last_event.dock_side = DockSide::RightExternal;
+        g.last_event.standalone_auth = false;
+
+        #[cfg(windows)]
+        {
+            win_imp::apply_floating_sidebar_window(sidebar_hwnd, true);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = sidebar_hwnd;
+        }
+        Ok((g.last_event.clone(), true))
     }
 
     /// Switch between the centered standalone login window (`enabled = true`) and
@@ -165,6 +309,8 @@ impl DockManager {
             .lock()
             .map_err(|_| "dock manager lock poisoned".to_string())?;
         g.bootstrap_hold = false;
+        g.bootstrap_shown = false;
+        g.user_hidden = false;
         let sidebar_hwnd = g.sidebar_hwnd;
         let boss_snap = g.last_snapshot.clone();
 
@@ -173,6 +319,7 @@ impl DockManager {
             let logical_h = g.standalone_logical_height;
             g.standalone_auth = true;
             g.standalone_positioned = true;
+            g.floating_visible = false;
             g.focus_input_mode = true;
             let restore_opt = g.sm.unpin();
             g.last_event.attached = false;
@@ -196,7 +343,8 @@ impl DockManager {
             return Ok(g.last_event.clone());
         }
 
-        // Exiting standalone login mode -> return seamlessly to BOSS companion docking.
+        // Exiting standalone login mode -> dock alongside BOSS if visible, or display
+        // as a visible floating sidebar inside the primary monitor work area if BOSS is closed/minimized.
         g.standalone_auth = false;
         g.standalone_positioned = false;
         g.standalone_logical_height = STANDALONE_AUTH_LOGICAL_HEIGHT;
@@ -205,22 +353,43 @@ impl DockManager {
         g.last_event.focus_input_mode = false;
 
         let placement = g.sm.reconcile(boss_snap.as_ref());
-        g.last_event.attached = placement.visible;
-        g.last_event.mode = placement.mode;
-        g.last_event.folded_inward = placement.folded_inward;
-        g.last_event.is_pinned = placement.is_pinned;
-        g.last_event.is_fullscreen_embedded = placement.is_fullscreen_embedded;
-        g.last_event.dock_side = placement.dock_side;
+        if placement.visible {
+            g.floating_visible = false;
+            g.last_event.attached = true;
+            g.last_event.mode = placement.mode;
+            g.last_event.folded_inward = placement.folded_inward;
+            g.last_event.is_pinned = placement.is_pinned;
+            g.last_event.is_fullscreen_embedded = placement.is_fullscreen_embedded;
+            g.last_event.dock_side = placement.dock_side;
 
-        #[cfg(windows)]
-        {
-            win_imp::apply_sidebar_ex_style(sidebar_hwnd, false);
-            g.apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
-            win_imp::signal_reconcile_now();
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (sidebar_hwnd, boss_snap, placement);
+            #[cfg(windows)]
+            {
+                win_imp::apply_sidebar_ex_style(sidebar_hwnd, false);
+                g.apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
+                win_imp::signal_reconcile_now();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (sidebar_hwnd, boss_snap, placement);
+            }
+        } else {
+            g.floating_visible = true;
+            g.last_event.attached = false;
+            g.last_event.mode = DockMode::DockedDrawer;
+            g.last_event.folded_inward = false;
+            g.last_event.is_pinned = false;
+            g.last_event.is_fullscreen_embedded = false;
+            g.last_event.dock_side = DockSide::RightExternal;
+
+            #[cfg(windows)]
+            {
+                win_imp::apply_floating_sidebar_window(sidebar_hwnd, true);
+                win_imp::signal_reconcile_now();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (sidebar_hwnd, boss_snap, placement);
+            }
         }
 
         Ok(g.last_event.clone())
@@ -326,6 +495,36 @@ impl DockManager {
                 )
             }
         };
+
+        if matches!(mode, DockMode::DockedDrawer | DockMode::PinnedSplit) {
+            g.user_hidden = false;
+        } else if mode == DockMode::DetachedHidden {
+            g.user_hidden = true;
+            g.floating_visible = false;
+        }
+
+        if mode == DockMode::DockedDrawer && !placement.visible {
+            g.floating_visible = true;
+            #[cfg(windows)]
+            {
+                if let Some(restore) = restore_opt {
+                    win_imp::restore_boss_window(restore);
+                }
+                win_imp::apply_floating_sidebar_window(sidebar_hwnd, true);
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (sidebar_hwnd, restore_opt);
+            }
+            g.last_event.attached = false;
+            g.last_event.mode = DockMode::DockedDrawer;
+            g.last_event.folded_inward = false;
+            g.last_event.focus_input_mode = g.focus_input_mode;
+            g.last_event.is_pinned = false;
+            g.last_event.is_fullscreen_embedded = false;
+            g.last_event.dock_side = DockSide::RightExternal;
+            return Ok(g.last_event.clone());
+        }
 
         // Leaving drawer/pinned automatically restores NOACTIVATE focus safety.
         if matches!(mode, DockMode::DockedStrip | DockMode::DetachedHidden) && g.focus_input_mode {
@@ -633,15 +832,15 @@ mod win_imp {
         MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
+        AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, EnumWindows, GetClassNameW, GetClientRect, GetForegroundWindow,
-        GetGUIThreadInfo, GetWindowPlacement, GUITHREADINFO, WINDOWPLACEMENT,
+        BringWindowToTop, DispatchMessageW, EnumWindows, GetClassNameW, GetClientRect,
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowPlacement, GUITHREADINFO, WINDOWPLACEMENT,
         GetMessageW, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
         GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostThreadMessageW,
         SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
@@ -652,15 +851,17 @@ mod win_imp {
         HWND_TOPMOST, MSG,
         OBJID_WINDOW,
         SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, WINEVENT_OUTOFCONTEXT,
-        WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
+        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW,
     };
 
     use crate::dock_geometry::{
-        compute_hud_bar_rect, compute_offscreen_recovery_rect,
+        compute_floating_sidebar_rect, compute_hud_bar_rect, compute_offscreen_recovery_rect,
         compute_standalone_auth_rect_anchored, compute_standalone_auth_rect_for_height,
-        enforce_strip_width_needs_retry, is_eligible_boss_window, FrameInsets, MonitorWorkArea,
-        MoveSizeEvent, Rect, SavedBossRestore,
+        enforce_strip_width_needs_retry, ensure_sidebar_rect_visible, is_eligible_boss_window,
+        is_rect_visibly_on_monitor, FrameInsets, MonitorWorkArea, MoveSizeEvent, Rect,
+        SavedBossRestore,
     };
 
     const MONITORINFOF_PRIMARY_FLAG: u32 = 1;
@@ -901,7 +1102,23 @@ mod win_imp {
             }
         }
 
-        let (sidebar_hwnd, maybe_placement, event_to_emit) = {
+        enum ReconcileAction {
+            None,
+            EnsureStandaloneOnScreen {
+                logical_h: u32,
+            },
+            ApplyDocked {
+                placement: DockPlacement,
+                normal: Option<Rect>,
+                exited_floating: bool,
+                allow_focus: bool,
+            },
+            ApplyFloating {
+                entering_floating: bool,
+            },
+        }
+
+        let (sidebar_hwnd, action, event_to_emit) = {
             let Ok(mut g) = inner.lock() else {
                 return;
             };
@@ -942,7 +1159,14 @@ mod win_imp {
                 let changed = serde_json::to_string(&g.last_event).ok()
                     != serde_json::to_string(&next_event).ok();
                 g.last_event = next_event.clone();
-                (g.sidebar_hwnd, None, if changed { Some(next_event) } else { None })
+                let act = if g.standalone_auth || g.bootstrap_shown {
+                    ReconcileAction::EnsureStandaloneOnScreen {
+                        logical_h: g.standalone_logical_height,
+                    }
+                } else {
+                    ReconcileAction::None
+                };
+                (g.sidebar_hwnd, act, if changed { Some(next_event) } else { None })
             } else {
                 let (normal, arranged) = snapshot.as_ref().map_or((None, None), |snap| {
                     let hwnd = HWND(snap.hwnd as *mut c_void);
@@ -959,13 +1183,49 @@ mod win_imp {
                     snap.is_moving_or_sizing |= matches!(hook_gesture, Some(MoveSizeEvent::Start(_)));
                 }
 
+                let show_floating = !placement.visible && !g.user_hidden;
+                let (act, effective_mode, effective_attached) = if placement.visible {
+                    let exited_floating = g.floating_visible;
+                    g.floating_visible = false;
+                    (
+                        ReconcileAction::ApplyDocked {
+                            placement,
+                            normal,
+                            exited_floating,
+                            allow_focus: g.focus_input_mode,
+                        },
+                        placement.mode,
+                        true,
+                    )
+                } else if show_floating {
+                    let entering_floating = !g.floating_visible;
+                    g.floating_visible = true;
+                    (
+                        ReconcileAction::ApplyFloating { entering_floating },
+                        DockMode::DockedDrawer,
+                        false,
+                    )
+                } else {
+                    g.floating_visible = false;
+                    (
+                        ReconcileAction::ApplyDocked {
+                            placement,
+                            normal,
+                            exited_floating: false,
+                            allow_focus: g.focus_input_mode,
+                        },
+                        placement.mode,
+                        false,
+                    )
+                };
+
                 let next_event = if let Some(ref snap) = snapshot {
                     BossWindowEvent {
-                        attached: placement.visible,
+                        attached: effective_attached,
                         hwnd: snap.hwnd,
                         pid: snap.pid,
                         title: snap.title.clone(),
-                        mode: placement.mode,
+                        mode: effective_mode,
                         folded_inward: placement.folded_inward,
                         is_zoomed: snap.is_zoomed,
                         is_foreground: snap.is_foreground,
@@ -973,9 +1233,17 @@ mod win_imp {
                         boss_running,
                         boss_visible: snap.is_visible && !snap.is_iconic,
                         focus_input_mode: g.focus_input_mode,
-                        is_pinned: placement.is_pinned,
-                        is_fullscreen_embedded: placement.is_fullscreen_embedded,
-                        dock_side: placement.dock_side,
+                        is_pinned: if show_floating { false } else { placement.is_pinned },
+                        is_fullscreen_embedded: if show_floating {
+                            false
+                        } else {
+                            placement.is_fullscreen_embedded
+                        },
+                        dock_side: if show_floating {
+                            DockSide::RightExternal
+                        } else {
+                            placement.dock_side
+                        },
                         standalone_auth: false,
                     }
                 } else {
@@ -984,7 +1252,7 @@ mod win_imp {
                         hwnd: 0,
                         pid: 0,
                         title: String::new(),
-                        mode: placement.mode,
+                        mode: effective_mode,
                         folded_inward: false,
                         is_zoomed: false,
                         is_foreground: false,
@@ -992,9 +1260,9 @@ mod win_imp {
                         boss_running,
                         boss_visible: false,
                         focus_input_mode: g.focus_input_mode,
-                        is_pinned: placement.is_pinned,
-                        is_fullscreen_embedded: placement.is_fullscreen_embedded,
-                        dock_side: placement.dock_side,
+                        is_pinned: false,
+                        is_fullscreen_embedded: false,
+                        dock_side: DockSide::RightExternal,
                         standalone_auth: false,
                     }
                 };
@@ -1004,22 +1272,46 @@ mod win_imp {
                 g.last_event = next_event.clone();
                 (
                     g.sidebar_hwnd,
-                    Some((placement, normal)),
+                    act,
                     if changed { Some(next_event) } else { None },
                 )
             }
         };
 
-        if let Some((placement, normal)) = maybe_placement {
-            if let (Some(snap), Some((before, after))) =
-                (snapshot.as_ref(), apply_placement(sidebar_hwnd, snapshot.as_ref(), placement, normal))
-            {
-                if let Ok(mut g) = inner.lock() {
-                    g.sm.observe_host_normal_write(snap, before, after);
-                    if g.last_normal_position == Some(before)
-                        && g.last_snapshot.as_ref().is_some_and(|s| (s.hwnd, s.pid) == (snap.hwnd, snap.pid))
-                    {
-                        g.last_normal_position = Some(after);
+        match action {
+            ReconcileAction::None => {}
+            ReconcileAction::EnsureStandaloneOnScreen { logical_h } => {
+                recover_standalone_window_if_offscreen(sidebar_hwnd, logical_h);
+            }
+            ReconcileAction::ApplyFloating { entering_floating } => {
+                apply_floating_sidebar_window(sidebar_hwnd, entering_floating);
+                if entering_floating {
+                    crate::sync_window_taskbar_visibility(app, true);
+                }
+            }
+            ReconcileAction::ApplyDocked {
+                placement,
+                normal,
+                exited_floating,
+                allow_focus,
+            } => {
+                if exited_floating {
+                    apply_sidebar_ex_style(sidebar_hwnd, allow_focus);
+                    crate::sync_window_taskbar_visibility(app, false);
+                }
+                if let (Some(snap), Some((before, after))) = (
+                    snapshot.as_ref(),
+                    apply_placement(sidebar_hwnd, snapshot.as_ref(), placement, normal),
+                ) {
+                    if let Ok(mut g) = inner.lock() {
+                        g.sm.observe_host_normal_write(snap, before, after);
+                        if g.last_normal_position == Some(before)
+                            && g.last_snapshot
+                                .as_ref()
+                                .is_some_and(|s| (s.hwnd, s.pid) == (snap.hwnd, snap.pid))
+                        {
+                            g.last_normal_position = Some(after);
+                        }
                     }
                 }
             }
@@ -1150,6 +1442,158 @@ mod win_imp {
         }
     }
 
+    pub fn bring_window_to_foreground_raw(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        bring_window_to_foreground(HWND(hwnd_raw as *mut c_void));
+    }
+
+    fn bring_window_to_foreground(hwnd: HWND) {
+        unsafe {
+            if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
+                return;
+            }
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let fg = GetForegroundWindow();
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg.is_invalid() {
+                GetWindowThreadProcessId(fg, None)
+            } else {
+                0
+            };
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+        }
+    }
+
+    pub fn is_hwnd_visibly_on_screen(hwnd_raw: isize) -> bool {
+        if hwnd_raw == 0 {
+            return false;
+        }
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        unsafe {
+            if !IsWindow(hwnd).as_bool()
+                || !IsWindowVisible(hwnd).as_bool()
+                || IsIconic(hwnd).as_bool()
+            {
+                return false;
+            }
+            let mut win_rect = RECT::default();
+            if GetWindowRect(hwnd, &mut win_rect).is_err() {
+                return false;
+            }
+            let rect = Rect::new(win_rect.left, win_rect.top, win_rect.right, win_rect.bottom);
+            let mon = read_monitor_work_area(hwnd);
+            is_rect_visibly_on_monitor(rect, mon, 8, 40)
+        }
+    }
+
+    fn recover_standalone_window_if_offscreen(sidebar_hwnd_raw: isize, logical_h: u32) {
+        if sidebar_hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(sidebar_hwnd_raw as *mut c_void);
+        unsafe {
+            if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return;
+            }
+            if !IsWindowVisible(hwnd).as_bool() {
+                apply_standalone_auth_window(sidebar_hwnd_raw, true, logical_h);
+                return;
+            }
+            let mut win_rect = RECT::default();
+            if GetWindowRect(hwnd, &mut win_rect).is_ok() {
+                let rect = Rect::new(win_rect.left, win_rect.top, win_rect.right, win_rect.bottom);
+                let mon = read_monitor_work_area(hwnd);
+                if !is_rect_visibly_on_monitor(rect, mon, 80, 80) {
+                    apply_standalone_auth_window(sidebar_hwnd_raw, true, logical_h);
+                }
+            }
+        }
+    }
+
+    pub fn apply_floating_sidebar_window(sidebar_hwnd_raw: isize, force_show_and_focus: bool) {
+        if sidebar_hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(sidebar_hwnd_raw as *mut c_void);
+        unsafe {
+            if !IsWindow(hwnd).as_bool() {
+                return;
+            }
+            let was_visible = IsWindowVisible(hwnd).as_bool();
+            let was_iconic = IsIconic(hwnd).as_bool();
+            if was_iconic && !force_show_and_focus {
+                return;
+            }
+            let current = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            let tool_flag = WS_EX_TOOLWINDOW.0 as i32;
+            let noact_flag = WS_EX_NOACTIVATE.0 as i32;
+            let app_flag = WS_EX_APPWINDOW.0 as i32;
+            let updated = (current | app_flag) & !tool_flag & !noact_flag;
+            if updated != current {
+                if was_visible {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                }
+                SetWindowLongW(hwnd, GWL_EXSTYLE, updated);
+            }
+            if was_iconic {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let cur_rect = {
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r).is_ok() {
+                    Some(Rect::new(r.left, r.top, r.right, r.bottom))
+                } else {
+                    None
+                }
+            };
+            let on_screen = cur_rect.is_some_and(|r| {
+                let mon = read_monitor_work_area(hwnd);
+                is_rect_visibly_on_monitor(r, mon, 80, 80)
+                    && r.width() >= 240
+                    && r.height() >= 240
+            });
+            if !was_visible || !on_screen || force_show_and_focus {
+                let mon = sync_monitor_dpi_with_window(read_primary_monitor_work_area(), hwnd);
+                let rect = if on_screen && was_visible && !was_iconic {
+                    cur_rect.unwrap_or_else(|| compute_floating_sidebar_rect(mon))
+                } else {
+                    compute_floating_sidebar_rect(mon)
+                };
+                let flags = if force_show_and_focus {
+                    SWP_FRAMECHANGED | SWP_SHOWWINDOW
+                } else {
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW
+                };
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    rect.left,
+                    rect.top,
+                    rect.width(),
+                    rect.height(),
+                    flags,
+                );
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            if force_show_and_focus {
+                bring_window_to_foreground(hwnd);
+            }
+        }
+    }
+
     pub fn apply_standalone_auth_window(
         sidebar_hwnd_raw: isize,
         recenter: bool,
@@ -1180,7 +1624,19 @@ mod win_imp {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
-            if recenter || !was_visible {
+            let cur_visibly_on_screen = if was_visible {
+                let mut r = RECT::default();
+                if GetWindowRect(hwnd, &mut r).is_ok() {
+                    let rect = Rect::new(r.left, r.top, r.right, r.bottom);
+                    let mon = read_monitor_work_area(hwnd);
+                    is_rect_visibly_on_monitor(rect, mon, 80, 80)
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if recenter || !was_visible || !cur_visibly_on_screen {
                 let mon = sync_monitor_dpi_with_window(read_primary_monitor_work_area(), hwnd);
                 let (extra_w, extra_h) = standalone_non_client_extra(hwnd);
                 let base_rect = compute_standalone_auth_rect_for_height(mon, logical_height);
@@ -1205,7 +1661,7 @@ mod win_imp {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
                 );
             }
-            let _ = SetForegroundWindow(hwnd);
+            bring_window_to_foreground(hwnd);
         }
     }
 
@@ -1381,7 +1837,15 @@ mod win_imp {
                 }
             }
 
-            if let Some(sb_rect) = effective_sb_rect {
+            if let Some(raw_sb_rect) = effective_sb_rect {
+                let sb_rect = ensure_sidebar_rect_visible(
+                    raw_sb_rect,
+                    boss_snap.monitor,
+                    placement.mode == DockMode::DockedStrip,
+                );
+                if IsIconic(sidebar_hwnd).as_bool() {
+                    let _ = ShowWindow(sidebar_hwnd, SW_RESTORE);
+                }
                 // In windowed mode BOSS gets the first hit on its caption and resize
                 // border even when a DPI change leaves the sidebar briefly overlapping it.
                 let insert_after = if placement.is_fullscreen_embedded {
@@ -2262,5 +2726,59 @@ mod tests {
             assert_eq!(p_after.sidebar_rect, Some(Rect::new(2542, 0, 2560, 1516)));
             assert_eq!(p_after.boss_target_rect, Some(Rect::new(0, 0, 2542, 1516)));
         }
+    }
+
+    #[test]
+    fn test_bootstrap_watchdog_and_logged_in_without_boss_stay_visible() {
+        let dock = DockManager::new();
+        dock.set_bootstrap_hold(true);
+        assert!(dock.is_bootstrap_hold());
+
+        // Watchdog triggers while still bootstrapping
+        assert!(dock.ensure_visible_if_bootstrapping());
+        assert!(dock.is_bootstrap_hold());
+
+        // Resolving to logged-in mode while BOSS is NOT running must enter visible floating drawer
+        let ev = dock.set_standalone_auth_mode(false).unwrap();
+        assert!(!dock.is_bootstrap_hold());
+        assert!(!dock.is_standalone_auth());
+        assert!(dock.is_floating_visible());
+        assert!(!ev.attached);
+        assert_eq!(ev.mode, DockMode::DockedDrawer);
+        // Once bootstrap resolved, watchdog is a no-op
+        assert!(!dock.ensure_visible_if_bootstrapping());
+
+        // Explicit show_and_focus_main_window recovers even after user_hidden=true
+        let _ = dock.set_mode(DockMode::DetachedHidden).unwrap();
+        assert!(!dock.is_floating_visible());
+        let (shown_ev, show_in_taskbar) = dock.show_and_focus_main_window().unwrap();
+        assert!(show_in_taskbar);
+        assert!(dock.is_floating_visible());
+        assert_eq!(shown_ev.mode, DockMode::DockedDrawer);
+        assert!(!shown_ev.attached);
+    }
+
+    #[test]
+    fn test_show_and_focus_main_window_expands_collapsed_strip_and_keeps_standalone_auth() {
+        let dock = DockManager::new();
+        let snap = sample_boss_snapshot();
+        {
+            let mut g = dock.inner.lock().unwrap();
+            let _ = g.sm.reconcile(Some(&snap));
+            g.last_snapshot = Some(snap.clone());
+        }
+        let strip_ev = dock.set_mode(DockMode::DockedStrip).unwrap();
+        assert_eq!(strip_ev.mode, DockMode::DockedStrip);
+
+        let (expanded_ev, show_in_taskbar) = dock.show_and_focus_main_window().unwrap();
+        assert!(!show_in_taskbar);
+        assert!(expanded_ev.attached);
+        assert_eq!(expanded_ev.mode, DockMode::DockedDrawer);
+
+        // Standalone auth mode stays in standalone auth with taskbar visible on show/focus
+        let _ = dock.set_standalone_auth_mode(true).unwrap();
+        let (auth_ev, auth_taskbar) = dock.show_and_focus_main_window().unwrap();
+        assert!(auth_taskbar);
+        assert!(auth_ev.standalone_auth);
     }
 }

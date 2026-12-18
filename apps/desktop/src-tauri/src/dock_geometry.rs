@@ -142,6 +142,96 @@ pub fn compute_standalone_auth_rect_anchored(
     Rect::new(left, top, left + w, top + h)
 }
 
+/// Logical height (in 96-DPI DIPs) of the floating standalone sidebar when BOSS is closed/minimized.
+pub const FLOATING_SIDEBAR_LOGICAL_HEIGHT: u32 = 760;
+
+/// Compute a visible, DPI-aware physical-pixel rectangle inside `monitor.work_rect`
+/// for the logged-in main sidebar when BOSS is not running, minimized, or unreachable.
+/// Anchored cleanly near the right edge of `work_rect` with non-zero dimensions and
+/// center strictly inside `work_rect`.
+pub fn compute_floating_sidebar_rect(monitor: MonitorWorkArea) -> Rect {
+    let work = monitor.work_rect;
+    if !work.is_valid() {
+        return Rect::new(0, 0, 380, 760);
+    }
+    let desired_w = monitor.logical_to_physical_ceil(DRAWER_LOGICAL_WIDTH);
+    let desired_h = monitor.logical_height_to_physical_ceil(FLOATING_SIDEBAR_LOGICAL_HEIGHT);
+    let margin_x = monitor.logical_to_physical_ceil(16);
+    let margin_y = monitor.logical_height_to_physical_ceil(24);
+    let max_w = if work.width() > 360 + margin_x * 2 {
+        work.width() - margin_x * 2
+    } else {
+        work.width()
+    };
+    let max_h = if work.height() > 360 + margin_y * 2 {
+        work.height() - margin_y * 2
+    } else {
+        work.height()
+    };
+    let w = desired_w.min(max_w).max(1).min(work.width());
+    let h = desired_h.min(max_h).max(1).min(work.height());
+    let right_pad = if work.width() >= w + margin_x { margin_x } else { 0 };
+    let right = (work.right - right_pad).min(work.right);
+    let left = (right - w).max(work.left);
+    let top = work.top + (work.height() - h) / 2;
+    Rect::new(left, top, left + w, top + h)
+}
+
+/// Check whether `rect` has valid non-zero dimensions and visibly intersects `monitor.work_rect`.
+pub fn is_rect_visibly_on_monitor(
+    rect: Rect,
+    monitor: MonitorWorkArea,
+    min_visible_w: i32,
+    min_visible_h: i32,
+) -> bool {
+    let work = monitor.work_rect;
+    if !rect.is_valid() || !work.is_valid() {
+        return false;
+    }
+    if rect.width() < MIN_WINDOW_PHYSICAL_WIDTH as i32
+        || rect.height() < MIN_WINDOW_PHYSICAL_HEIGHT as i32
+    {
+        return false;
+    }
+    let inter_w = (rect.right.min(work.right) - rect.left.max(work.left)).max(0);
+    let inter_h = (rect.bottom.min(work.bottom) - rect.top.max(work.top)).max(0);
+    let req_w = min_visible_w.min(rect.width()).max(1);
+    let req_h = min_visible_h.min(rect.height()).max(1);
+    inter_w >= req_w && inter_h >= req_h
+}
+
+/// Ensure a computed sidebar rectangle is never 0-size or completely stranded outside `monitor.work_rect`.
+/// Preserves intentional partial right-edge overflow in windowed external docking as long as a usable
+/// visible portion remains on screen; recovers completely off-screen or degenerate rects back inside
+/// `monitor.work_rect`.
+pub fn ensure_sidebar_rect_visible(rect: Rect, monitor: MonitorWorkArea, is_strip: bool) -> Rect {
+    let min_w = if is_strip { 8 } else { 40 };
+    let min_h = if is_strip { 40 } else { 80 };
+    if is_rect_visibly_on_monitor(rect, monitor, min_w, min_h) {
+        return rect;
+    }
+    let work = monitor.work_rect;
+    if !work.is_valid() {
+        return compute_floating_sidebar_rect(monitor);
+    }
+    if is_strip {
+        let strip_w = compute_pseudo_fullscreen_strip_width(monitor);
+        let h = rect
+            .height()
+            .clamp(
+                monitor.logical_to_physical(MIN_SIDEBAR_LOGICAL_HEIGHT).min(work.height()),
+                work.height(),
+            );
+        let top = if rect.is_valid() {
+            rect.top.clamp(work.top, (work.bottom - h).max(work.top))
+        } else {
+            work.top
+        };
+        return Rect::new((work.right - strip_w).max(work.left), top, work.right, top + h);
+    }
+    compute_floating_sidebar_rect(monitor)
+}
+
 /// Detect whether a visible non-iconic BOSS window sits stranded off-screen relative to its
 /// nearest active monitor (for example, coordinates left behind on a disconnected virtual
 /// secondary display). Returns `Some(safe_rect)` centered in `nearest_monitor.work_rect`
@@ -2596,5 +2686,64 @@ mod tests {
         assert_eq!(hud.get("skipTaskbar").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(hud.get("decorations").and_then(|v| v.as_bool()), Some(false));
         assert_eq!(hud.get("resizable").and_then(|v| v.as_bool()), Some(false));
+    }
+
+    #[test]
+    fn test_compute_floating_sidebar_rect_always_valid_and_inside_work_area() {
+        for (work_w, work_h, dpi) in [
+            (1920, 1040, 96u32),
+            (2560, 1516, 168u32), // 175% DPI
+            (1463, 866, 96u32),
+            (1024, 728, 96u32),
+            (800, 600, 120u32),
+        ] {
+            let mon = MonitorWorkArea {
+                work_rect: Rect::new(0, 0, work_w, work_h),
+                monitor_rect: Rect::new(0, 0, work_w, work_h + 40),
+                dpi_x: dpi,
+                dpi_y: dpi,
+            };
+            let rect = compute_floating_sidebar_rect(mon);
+            assert!(rect.is_valid(), "floating rect invalid for {work_w}x{work_h}@{dpi}");
+            assert!(rect.width() > 0 && rect.height() > 0);
+            assert!(rect.left >= mon.work_rect.left);
+            assert!(rect.right <= mon.work_rect.right);
+            assert!(rect.top >= mon.work_rect.top);
+            assert!(rect.bottom <= mon.work_rect.bottom);
+            let cx = rect.left + rect.width() / 2;
+            let cy = rect.top + rect.height() / 2;
+            assert!(cx > mon.work_rect.left && cx < mon.work_rect.right);
+            assert!(cy > mon.work_rect.top && cy < mon.work_rect.bottom);
+            assert!(is_rect_visibly_on_monitor(rect, mon, 80, 80));
+        }
+    }
+
+    #[test]
+    fn test_ensure_sidebar_rect_visible_recovers_offscreen_and_zero_width_rects() {
+        let mon = gate0_175_monitor(); // 0..2560 x 0..1516
+
+        // Partial right-edge overflow with 202px still visible must be preserved for windowed dock
+        let partial = Rect::new(2358, 10, 3023, 1501);
+        assert_eq!(ensure_sidebar_rect_visible(partial, mon, false), partial);
+
+        // Completely off-screen drawer (e.g. BOSS at right edge or disconnected secondary monitor)
+        let offscreen = Rect::new(2560, 10, 3225, 1501);
+        let recovered = ensure_sidebar_rect_visible(offscreen, mon, false);
+        assert!(is_rect_visibly_on_monitor(recovered, mon, 80, 80));
+        assert!(recovered.right <= mon.work_rect.right);
+
+        // Zero-width degenerate rect must recover to valid visible sidebar
+        let zero = Rect::new(100, 100, 100, 100);
+        let recovered_zero = ensure_sidebar_rect_visible(zero, mon, false);
+        assert!(recovered_zero.width() >= 300);
+        assert!(recovered_zero.height() >= 300);
+        assert!(is_rect_visibly_on_monitor(recovered_zero, mon, 80, 80));
+
+        // Completely off-screen strip must recover to monitor right edge
+        let offscreen_strip = Rect::new(3000, 40, 3018, 900);
+        let recovered_strip = ensure_sidebar_rect_visible(offscreen_strip, mon, true);
+        assert_eq!(recovered_strip.right, mon.work_rect.right);
+        assert!(recovered_strip.width() >= 8);
+        assert!(is_rect_visibly_on_monitor(recovered_strip, mon, 8, 40));
     }
 }

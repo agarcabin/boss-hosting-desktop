@@ -38,6 +38,8 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
+    // Guarantee the main window becomes visible if a render crash occurs during cold bootstrap.
+    void ipc.showMainWindow().catch(() => {});
     const stack = [error?.stack || '', info?.componentStack || ''].filter(Boolean).join('\n');
     void ipc
       .errorReportSubmit({

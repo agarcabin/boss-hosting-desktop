@@ -1,6 +1,6 @@
 [package]
 name = "boss-hosting-desktop"
-version = "0.3.1-beta.10"
+version = "0.3.1-beta.11"
 description = "Independent Windows desktop companion for BOSS Zhipin hosting"
 authors = ["agarcabin"]
 edition = "2021"
@@ -13,6 +13,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 sha2 = "0.10"
 tauri-build = { version = "2", features = [] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
 # Keep both crates on the same muda version so Tauri receives native tray menu events.

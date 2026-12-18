@@ -56,8 +56,47 @@ fn embed_engine_pair() -> io::Result<()> {
     fs::write(Path::new(&out).join("engine_pair.rs"), source)
 }
 
+fn verify_release_frontend_bundle() {
+    let is_release = env::var("PROFILE").as_deref() == Ok("release");
+    let is_dev_protocol = env::var("DEP_TAURI_DEV").as_deref() == Ok("true");
+    if is_release && is_dev_protocol {
+        panic!(
+            "Release builds MUST enable `--features custom-protocol` (or `tauri/custom-protocol` / `npx tauri build`) so frontend assets from ../dist are embedded instead of pointing WebView2 at http://localhost:1420"
+        );
+    }
+    if !is_dev_protocol {
+        let dist = Path::new("../dist");
+        let index_html = dist.join("index.html");
+        let assets_dir = dist.join("assets");
+        println!("cargo:rerun-if-changed={}", index_html.display());
+        println!("cargo:rerun-if-changed={}", assets_dir.display());
+        assert!(
+            index_html.is_file(),
+            "custom-protocol build requires built frontend index at {}",
+            index_html.display()
+        );
+        let has_js_bundle = fs::read_dir(&assets_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let p = entry.path();
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str()) == Some("js")
+                    && entry.metadata().map(|m| m.len() > 0).unwrap_or(false)
+            });
+        assert!(
+            has_js_bundle,
+            "custom-protocol build requires non-empty JS bundle under {}",
+            assets_dir.display()
+        );
+    }
+}
+
 fn main() {
     embed_engine_pair().expect("could not bind host to its engine sources");
+    verify_release_frontend_bundle();
     #[cfg(target_os = "windows")]
     {
         let windows = tauri_build::WindowsAttributes::new()

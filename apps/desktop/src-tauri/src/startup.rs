@@ -88,6 +88,11 @@ fn packaged_channel() -> &'static str {
 }
 
 fn verify_bundle(root: &Path) -> Result<(), &'static str> {
+    #[cfg(all(not(debug_assertions), dev))]
+    {
+        let _ = root;
+        return Err(MISMATCH);
+    }
     let engine = root.join("engine");
     let data = fs::read(engine.join("version.json")).map_err(|_| MISMATCH)?;
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
