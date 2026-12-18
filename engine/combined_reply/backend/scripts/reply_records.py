@@ -52,9 +52,25 @@ def reply_text_matches(body, text):
 
 _WECHAT = re.compile(
     r'(?:微信|wechat|weixin|vx|wx|v信|威信|薇信)'
-    r'\s*(?:账号|号码|号|id)?\s*(?:是|为)?\s*[:：=]?\s*'
+    r'\s*(?:账号|号码|号|id)?\s*(?:是|为)?\s*[:：=\s]*'
     r'([A-Za-z][A-Za-z0-9_-]{5,19}|1[3-9]\d{9})(?![A-Za-z0-9_-])',
     re.IGNORECASE,
+)
+_WECHAT_CARD_EXCHANGE = re.compile(
+    r'(?:\[交换微信\]\s*([A-Za-z0-9_-]{5,24})|'
+    r'的微信号\s*[:：]?\s*[\r\n\s]*([A-Za-z0-9_-]{5,24})|'
+    r'复制微信号)',
+    re.IGNORECASE | re.S,
+)
+_PHONE_CARD_EXCHANGE = re.compile(
+    r'(?:\[交换电话\]\s*(1[3-9]\d{9})|'
+    r'(?:的手机号|的手机号码)\s*[:：]?\s*[\r\n\s]*(1[3-9]\d{9})|'
+    r'复制(?:手机号|电话号码))',
+    re.IGNORECASE | re.S,
+)
+_EXCHANGE_PENDING_REQUEST = re.compile(
+    r'我想要和您交换(?:微信|电话|手机号|简历|联系方式).*?(?:您是否同意|是否同意)',
+    re.IGNORECASE | re.S,
 )
 _PHONE = re.compile(r'(?<!\d)(1[3-9]\d(?:[ -]?\d){8})(?!\d)')
 _PHONE_LABEL = re.compile(
@@ -102,7 +118,15 @@ def _phone_value(text):
 
 
 def _wechat_value(text):
-    match = _WECHAT.search(text or '')
+    raw = text or ''
+    card_m = _WECHAT_CARD_EXCHANGE.search(raw)
+    if card_m:
+        val = (card_m.group(1) or card_m.group(2) or '').strip('_-')
+        if len(val) >= 5:
+            return val
+        if '复制微信号' in raw:
+            return '已交换微信'
+    match = _WECHAT.search(raw)
     if not match:
         return ''
     value = match.group(1).strip('_-')
@@ -154,11 +178,21 @@ def extract_contacts(messages, existing=None):
         del contacts['phone']
     last_phone = ''
     for message in messages:
-        text = message.get('text') or ''
+        if not isinstance(message, dict):
+            continue
+        text = str(message.get('text') or message.get('card_text') or '')
         role = message.get('role') or ''
-        at = message.get('first_seen') or ''
+        kind = str(message.get('kind') or 'text').lower()
+        card_type = str(message.get('card_type') or '').lower()
+        exchange_state = str(message.get('exchange_state') or '').lower()
+        at = message.get('first_seen') or message.get('observed_at') or ''
+        if exchange_state == 'request' or (_EXCHANGE_PENDING_REQUEST.search(text) and not _WECHAT_CARD_EXCHANGE.search(text) and not _PHONE_CARD_EXCHANGE.search(text)):
+            continue
         phone = _phone_value(text)
         wechat = _wechat_value(text)
+        phone_card_m = _PHONE_CARD_EXCHANGE.search(text)
+        if phone_card_m:
+            phone = (phone_card_m.group(1) or phone_card_m.group(2) or phone or '已交换电话')
         labeled_phone = _PHONE_LABEL.search(text)
         if labeled_phone:
             phone = re.sub(r'\D', '', labeled_phone.group(1))
@@ -169,9 +203,18 @@ def extract_contacts(messages, existing=None):
         same_number = re.search(r'微信.{0,6}(?:同号|同手机|一样)', text)
         if not wechat and (phone or last_phone) and same_number:
             wechat = phone or last_phone
+        if kind == 'contact_exchange' and exchange_state == 'exchanged':
+            if card_type == 'wechat_exchange' and not wechat:
+                wechat = '已交换微信'
+            elif card_type == 'phone_exchange' and not phone:
+                phone = '已交换电话'
+            elif card_type == 'resume_exchange':
+                _set_contact(contacts, 'resume', '已交换简历', role or 'candidate', at, text)
         _set_contact(contacts, 'wechat', wechat, role, at, text)
         _set_contact(contacts, 'phone', phone, role, at, text)
         resume = _resume_value(text, role)
+        if not resume and kind == 'attachment' and (card_type == 'resume' or '简历' in text):
+            resume = '已交换简历'
         if resume:
             _set_contact(contacts, 'resume', resume, role, at, text)
     for key in ('wechat', 'phone'):
@@ -413,10 +456,22 @@ class Recorder:
                 if record.get(key) != value:
                     record[key] = value
                     changed = True
-            contacts = extract_contacts(messages, record.get('contacts'))
+            contacts = extract_contacts(
+                [*messages, *(snapshot.get('archive_messages') or []), *(snapshot.get('all_messages') or [])],
+                record.get('contacts'),
+            )
             if contacts != record.get('contacts'):
                 record['contacts'] = contacts
                 changed = True
+            for flag_key, contact_key in (
+                ('wechat_exchanged', 'wechat'),
+                ('phone_exchanged', 'phone'),
+                ('resume_exchanged', 'resume'),
+            ):
+                flag_val = bool((contacts.get(contact_key) or {}).get('value'))
+                if bool(record.get(flag_key)) != flag_val:
+                    record[flag_key] = flag_val
+                    changed = True
             if not changed and path.exists():
                 return {'state': 'unchanged', 'path': str(path), 'record': record}
             temporary = path.with_name(path.name + '.tmp')

@@ -181,8 +181,6 @@ export function BossJobMappingPanel({
   publishedJobs,
   publishedJobsMeta,
   jobConfigs = [],
-  followupTriggers,
-  onFollowupTriggersChange,
   publishedJobsLoading = false,
   publishedJobsDisabled = false,
   isHostingRunning = false,
@@ -504,13 +502,6 @@ export function BossJobMappingPanel({
   };
 
   const handleStartClick = async () => {
-    if (
-      followupTriggers?.followup_at_time_enabled &&
-      !isValidFollowupTime(followupTriggers.followup_at_time)
-    ) {
-      onNotify('定时跟进时间格式错误，请输入 24 小时制 HH:MM（如 18:00）', 'warn');
-      return;
-    }
     const payload = buildPayloadItems();
     const validation = validateJobConfigsBeforeStart(payload, ambiguousTitles);
     if (!validation.ok) {
@@ -927,68 +918,6 @@ export function BossJobMappingPanel({
               {' · '}
               自动回复 <strong>{autoReplyCount}</strong> 岗
             </div>
-            {followupTriggers && onFollowupTriggersChange && (
-              <div className="followup-trigger-box" data-testid="step2-followup-triggers">
-                <label className="job-action-check followup-trigger-row">
-                  <input
-                    type="checkbox"
-                    checked={followupTriggers.followup_after_greeting}
-                    disabled={startingHosting}
-                    onChange={(e) =>
-                      onFollowupTriggersChange({
-                        ...followupTriggers,
-                        followup_after_greeting: e.target.checked,
-                      })
-                    }
-                  />
-                  <span>在招呼结束后跟进回复</span>
-                </label>
-                <div className="followup-trigger-time-row">
-                  <label className="job-action-check">
-                    <input
-                      type="checkbox"
-                      checked={followupTriggers.followup_at_time_enabled}
-                      disabled={startingHosting}
-                      onChange={(e) =>
-                        onFollowupTriggersChange({
-                          ...followupTriggers,
-                          followup_at_time_enabled: e.target.checked,
-                        })
-                      }
-                    />
-                    <span>在</span>
-                  </label>
-                  <FocusSafeInput
-                    type="text"
-                    inputMode="numeric"
-                    className={`followup-time-input ${
-                      followupTriggers.followup_at_time_enabled &&
-                      !isValidFollowupTime(followupTriggers.followup_at_time)
-                        ? 'is-invalid'
-                        : ''
-                    }`}
-                    aria-label="每日定时跟进时间"
-                    placeholder="18:00"
-                    maxLength={5}
-                    disabled={startingHosting}
-                    value={followupTriggers.followup_at_time}
-                    onChange={(e) =>
-                      onFollowupTriggersChange({
-                        ...followupTriggers,
-                        followup_at_time: e.target.value,
-                      })
-                    }
-                  />
-                  <span className="followup-trigger-suffix">跟进回复</span>
-                </div>
-                {followupTriggers.followup_at_time_enabled &&
-                  !isValidFollowupTime(followupTriggers.followup_at_time) && (
-                    <div className="followup-time-error" role="alert">
-                      请输入有效 24 小时制时间（HH:MM，如 18:00）
-                    </div>
-                  )}
-              </div>
-            )}
             <button
               type="button"
               className="btn btn-primary full-width step2-start-btn"

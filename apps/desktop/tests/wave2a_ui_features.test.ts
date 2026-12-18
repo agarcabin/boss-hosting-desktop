@@ -333,9 +333,30 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
       const { ReplyTab: RTab } = (await vite.ssrLoadModule('/src/components/ReplyTab.tsx')) as {
         ReplyTab: typeof ReplyTab;
       };
-      const replyHtml = renderToStaticMarkup(
+      // Req 4: Follow-up card MUST live ONLY in Reply -> Settings, never in Reply -> Records
+      const replyRecordsHtml = renderToStaticMarkup(
         createElement(RTab, {
           recordsAccount: '',
+          initialSubTab: 'records',
+          initialSentRecords: [
+            {
+              id: 'rep-1',
+              timestamp: '2026-12-18 10:00:00',
+              candidate_alias: '张测试',
+              candidate_name: '张测试',
+              job_title: '装配普工',
+              question_summary: '白班还是夜班',
+              reply_text: '白班为主',
+              knowledge_track: '公开轨 (external)',
+              wechat_exchanged: true,
+              phone_exchanged: true,
+              resume_exchanged: true,
+              greeted: true,
+              greeted_at: '2026-12-18 09:00:00',
+              greet_job_title: '装配普工',
+              greet_score: 88,
+            },
+          ],
           replyQueue: {
             pending_count: 0,
             silence_remaining_sec: 0,
@@ -345,15 +366,35 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
           onNotify: () => {},
         }),
       );
-      assert.match(replyHtml, /data-testid="followup-reply-card"/);
-      assert.match(replyHtml, /跟进回复/);
-      assert.match(replyHtml, />今日<\/button>/);
-      assert.match(replyHtml, />近三日<\/button>/);
-      assert.match(replyHtml, />所有<\/button>/);
-      assert.match(replyHtml, /对方已读未回/);
-      assert.match(replyHtml, /我方未回/);
-      assert.match(replyHtml, /\[已读\]=对方已读未回、\[送达\]=仅只读补抓手机聊天记录不回复、无标记=我方未回/);
-      assert.match(replyHtml, /启动跟进回复/);
+      assert.doesNotMatch(replyRecordsHtml, /data-testid="followup-reply-card"/);
+      assert.match(replyRecordsHtml, /已换微信/);
+      assert.match(replyRecordsHtml, /已换电话/);
+      assert.match(replyRecordsHtml, /已换简历/);
+      assert.match(replyRecordsHtml, /已打招呼/);
+
+      const replySettingsHtml = renderToStaticMarkup(
+        createElement(RTab, {
+          recordsAccount: '',
+          initialSubTab: 'settings',
+          replyQueue: {
+            pending_count: 0,
+            silence_remaining_sec: 0,
+            silence_total_sec: 30,
+            active_candidate_label: null,
+          },
+          onNotify: () => {},
+        }),
+      );
+      assert.match(replySettingsHtml, /data-testid="followup-reply-card"/);
+      assert.match(replySettingsHtml, /data-testid="reply-followup-triggers"/);
+      assert.match(replySettingsHtml, /跟进回复/);
+      assert.match(replySettingsHtml, />今日<\/button>/);
+      assert.match(replySettingsHtml, />近三日<\/button>/);
+      assert.match(replySettingsHtml, />所有<\/button>/);
+      assert.match(replySettingsHtml, /对方已读未回/);
+      assert.match(replySettingsHtml, /我方未回/);
+      assert.match(replySettingsHtml, /在招呼结束后跟进回复/);
+      assert.match(replySettingsHtml, /启动跟进回复/);
 
       const panelMod = (await vite.ssrLoadModule('/src/components/BossJobMappingPanel.tsx')) as {
         BossJobMappingPanel: typeof BossJobMappingPanel;
@@ -366,6 +407,7 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
       assert.equal(panelMod.isValidFollowupTime('18:60'), false);
       assert.equal(panelMod.isValidFollowupTime('abc'), false);
 
+      // Req 4: HostingTab / BossJobMappingPanel must NOT render duplicate followup triggers
       const panelHtml = renderToStaticMarkup(
         createElement(panelMod.BossJobMappingPanel, {
           platformStatus: {
@@ -385,12 +427,6 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
             { key: 'boss-id:1', boss_job_key: 'boss-id:1', title: '电子工程师', status: 'active', status_label: '开放中' },
           ],
           publishedJobsMeta: null,
-          followupTriggers: {
-            followup_after_greeting: true,
-            followup_at_time_enabled: true,
-            followup_at_time: '18:30',
-          },
-          onFollowupTriggersChange: () => {},
           open: true,
           onFetchPublishedJobs: async () => {},
           onWakeBoss: async () => {},
@@ -399,10 +435,77 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
           onNotify: () => {},
         }),
       );
-      assert.match(panelHtml, /data-testid="step2-followup-triggers"/);
-      assert.match(panelHtml, /在招呼结束后跟进回复/);
-      assert.match(panelHtml, /value="18:30"/);
-      assert.match(panelHtml, /跟进回复/);
+      assert.doesNotMatch(panelHtml, /data-testid="step2-followup-triggers"/);
+      assert.doesNotMatch(panelHtml, /在招呼结束后跟进回复/);
+
+      // Req 7: GreetingTab renders 已沟通 + exchange badges when linked
+      const { GreetingTab: GTab } = (await vite.ssrLoadModule('/src/components/GreetingTab.tsx')) as {
+        GreetingTab: typeof import('../src/components/GreetingTab.tsx').GreetingTab;
+      };
+      const greetingHtml = renderToStaticMarkup(
+        createElement(GTab, {
+          recordsAccount: '',
+          initialSubTab: 'records',
+          initialItems: [
+            {
+              id: 'run1:abc',
+              run_id: 'run1',
+              timestamp: '2026-12-18 09:00:00',
+              candidate_display_name: '张测试',
+              candidate_name: '张测试',
+              candidate_alias: '张测试',
+              job_title: '装配普工',
+              decision: 'sent',
+              score: 88,
+              hits: ['装配'],
+              negative_hits: [],
+              reason_code: 'score_pass',
+              reason_zh: '符合要求',
+              duration_seconds: 1.5,
+              ai_decision: 'sent',
+              replied: true,
+              reply_count: 2,
+              wechat_exchanged: true,
+              phone_exchanged: false,
+              resume_exchanged: true,
+            },
+          ],
+          runStatus: {
+            run_id: 'run1',
+            phase: 'idle',
+            active_job_id: null,
+            active_job_title: null,
+            target_count: 10,
+            stats: { viewed: 1, judged: 1, greeted: 1, skipped: 0, review: 0, takeover: 0, replied: 0, pending_takeover: 0 },
+            active_alert: null,
+          },
+          jobs: [],
+          selectedJobId: '',
+          platformStatus: {
+            authenticated: true,
+            offline_mode: false,
+            base_url: '',
+            base_url_masked: '',
+            token_masked: '',
+            user: null,
+            ai_profile: null,
+            cloud_ai_ready: true,
+            active_mapping: null,
+            pending_queue_size: 0,
+          },
+          selectorCatalog: null,
+          onSelectJobId: () => {},
+          onJobUpdated: () => {},
+          onRefreshSelectorCatalog: async () => {},
+          onMappingConfirmed: () => {},
+          onOpenAuthGate: () => {},
+          onNotify: () => {},
+        }),
+      );
+      assert.match(greetingHtml, /已沟通/);
+      assert.match(greetingHtml, /已换微信/);
+      assert.match(greetingHtml, /已换简历/);
+      assert.doesNotMatch(greetingHtml, /已换电话/);
 
       // HostingTab renders green "自检全部通过" banner when Step 1 is expanded and all items passed
       const hostingMod = (await vite.ssrLoadModule('/src/components/HostingTab.tsx')) as {

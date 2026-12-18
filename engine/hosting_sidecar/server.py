@@ -70,6 +70,7 @@ from candidate_names import candidate_name_reader, full_name
 from chat_archive import chat_archive_keys
 import llm_client  # noqa: E402
 import platform_client as platform_mod  # noqa: E402
+import record_linking  # noqa: E402
 import secrets_dpapi  # noqa: E402
 import state_paths  # noqa: E402
 import updater as updater_mod  # noqa: E402
@@ -243,7 +244,7 @@ class SidecarServer:
         self._bg_perf_last_attempt_at: float = 0.0
         self._bg_perf_delay_seconds: float = 15.0
         self._bg_perf_cooldown_seconds: float = 600.0
-        self._bg_perf_auto_schedule: bool = "unittest" not in sys.modules
+        self._bg_perf_auto_schedule: bool = False
         self._bg_update_thread: threading.Thread | None = None
         self._bg_flush_thread: threading.Thread | None = None
         self._resume_cache_cleanup_day: str | None = None
@@ -557,16 +558,6 @@ class SidecarServer:
                     self.error_reporter.flush_queue(max_items=10)
                 except Exception:
                     pass
-            if (
-                self._bg_perf_auto_schedule
-                and self.platform_client.is_authenticated
-                and not self.platform_client.offline_mode
-                and not self.platform_client.is_guest
-                and self.is_idle_for_background_boss_ui()
-                and not self._is_yesterday_performance_synced_today()
-                and (time.monotonic() - self._bg_perf_last_attempt_at) >= self._bg_perf_cooldown_seconds
-            ):
-                self.schedule_background_yesterday_performance_sync(delay_seconds=0.0)
 
     @property
     def _should_run_loop(self) -> bool:
@@ -653,23 +644,8 @@ class SidecarServer:
         delay_seconds: float | None = None,
         force: bool = False,
     ) -> bool:
-        if self._bg_perf_stop.is_set():
-            return False
-        if not callable(getattr(self.boss, "collect_daily_performance", None)):
-            return False
-        wait_s = self._bg_perf_delay_seconds if delay_seconds is None else max(0.0, float(delay_seconds))
-        with self._lock:
-            if self._bg_perf_thread is not None and self._bg_perf_thread.is_alive():
-                return False
-            thread = threading.Thread(
-                target=self._run_background_yesterday_performance_once,
-                kwargs={"force": force, "delay_seconds": wait_s},
-                name="bg-yesterday-performance",
-                daemon=True,
-            )
-            self._bg_perf_thread = thread
-            thread.start()
-        return True
+        """Idle/background automatic daily performance scraping has been disabled (manual RPC only)."""
+        return False
 
     def _schedule_background_update_check(
         self,
@@ -2342,20 +2318,22 @@ class SidecarServer:
         allow_nav = bool(params.get("allow_navigation", True))
         include_closed = bool(params.get("include_closed", False))
         trigger_source = str(params.get("_trigger_source") or "manual")
+        overlay_owned_by_caller = bool(params.get("_overlay_owned_by_caller", False))
         boss_window_start = self._resolve_boss_window_rect(params.get("_boss_window_hint"))
         baseline_before = self._fetch_jobs_timing_stats()
         t_fetch = time.monotonic()
-        self.emit_event(
-            "event.boss_jobs_fetch_state",
-            {
-                "phase": "started",
-                "active": True,
-                "source": trigger_source,
-                "step_id": "boss_published_jobs",
-                "boss_window": boss_window_start,
-                "timing_baseline": baseline_before,
-            },
-        )
+        if not overlay_owned_by_caller:
+            self.emit_event(
+                "event.boss_jobs_fetch_state",
+                {
+                    "phase": "started",
+                    "active": True,
+                    "source": trigger_source,
+                    "step_id": "boss_published_jobs",
+                    "boss_window": boss_window_start,
+                    "timing_baseline": baseline_before,
+                },
+            )
         result: dict[str, Any] = {
             "ok": False,
             "code": "fetch_failed",
@@ -2464,20 +2442,21 @@ class SidecarServer:
         finally:
             final_duration_ms = max(0, int(round((time.monotonic() - t_fetch) * 1000)))
             boss_window_end = self._resolve_boss_window_rect(params.get("_boss_window_hint")) or boss_window_start
-            self.emit_event(
-                "event.boss_jobs_fetch_state",
-                {
-                    "phase": "finished",
-                    "active": False,
-                    "source": trigger_source,
-                    "step_id": "boss_published_jobs",
-                    "ok": bool(result.get("ok")),
-                    "count": int(result.get("total_count") or 0),
-                    "duration_ms": final_duration_ms,
-                    "boss_window": boss_window_end,
-                    "timing_baseline": self._fetch_jobs_timing_stats(),
-                },
-            )
+            if not overlay_owned_by_caller:
+                self.emit_event(
+                    "event.boss_jobs_fetch_state",
+                    {
+                        "phase": "finished",
+                        "active": False,
+                        "source": trigger_source,
+                        "step_id": "boss_published_jobs",
+                        "ok": bool(result.get("ok")),
+                        "count": int(result.get("total_count") or 0),
+                        "duration_ms": final_duration_ms,
+                        "boss_window": boss_window_end,
+                        "timing_baseline": self._fetch_jobs_timing_stats(),
+                    },
+                )
 
     @staticmethod
     def _open_job_history_items(jobs):
@@ -2881,6 +2860,10 @@ class SidecarServer:
 
         with self._lock:
             self._self_check_in_progress += 1
+        overlay_started = False
+        self_check_boss_window: dict[str, Any] | None = None
+        self_check_ok = False
+        t_sc_total = time.monotonic()
         try:
             self._init_self_check_progress(
                 include_screenshot=include_screenshot,
@@ -2888,13 +2871,47 @@ class SidecarServer:
                 allow_navigation=allow_nav,
             )
             t0 = time.monotonic()
-            self._update_self_check_step("boss_proc", status="running", detail="正在检测 BOSS 客户端进程...")
+            self_check_boss_window = self._resolve_boss_window_rect(None)
+            self._update_self_check_step(
+                "boss_proc",
+                status="running",
+                detail="正在检测 BOSS 客户端进程...",
+                boss_window=self_check_boss_window,
+            )
+            # Start BOSS native fetch overlay immediately when Step 1 (boss_proc) lights up
+            # and keep it covering BOSS seamlessly until self-check finishes/fails/cancels.
+            self.emit_event(
+                "event.boss_jobs_fetch_state",
+                {
+                    "phase": "started",
+                    "active": True,
+                    "source": "self_check",
+                    "step_id": "boss_proc",
+                    "boss_window": self_check_boss_window,
+                    "timing_baseline": self._fetch_jobs_timing_stats(),
+                },
+            )
+            overlay_started = True
             with self._boss_ui_lock:
                 if self.has_active_loop():
                     return self._self_check_hosting_busy()
                 report = dict(self.boss.self_check(include_screenshot=include_screenshot))
                 dt_base_ms = int((time.monotonic() - t0) * 1000)
                 boss_win_rect = self._resolve_boss_window_rect(report.get("window"))
+                if boss_win_rect is not None:
+                    self_check_boss_window = boss_win_rect
+                    self.emit_event(
+                        "event.boss_jobs_fetch_state",
+                        {
+                            "phase": "update_target",
+                            "active": True,
+                            "preserve_progress": True,
+                            "source": "self_check",
+                            "step_id": "boss_proc",
+                            "boss_window": boss_win_rect,
+                            "timing_baseline": self._fetch_jobs_timing_stats(),
+                        },
+                    )
                 state_name_now = str(report.get("state") or "not_running")
                 main_procs_now = int(report.get("main_process_count") or 0)
                 doc_count_now = int(report.get("document_count") or 0)
@@ -3075,6 +3092,7 @@ class SidecarServer:
                             "allow_navigation": allow_nav,
                             "include_closed": False,
                             "_trigger_source": "self_check",
+                            "_overlay_owned_by_caller": overlay_started,
                             "_boss_window_hint": report.get("window"),
                         }
                     )
@@ -3102,6 +3120,7 @@ class SidecarServer:
                 )
 
             report["ok"] = bool(report.get("healthy"))
+            self_check_ok = bool(report["ok"])
             report["checked_at"] = time.strftime("%H:%M:%S")
             report["boss_window"] = boss_win_rect
             report["boss_jobs_fetch_timing"] = self._fetch_jobs_timing_stats()
@@ -3138,6 +3157,20 @@ class SidecarServer:
                     }
                 )
         finally:
+            if overlay_started:
+                self.emit_event(
+                    "event.boss_jobs_fetch_state",
+                    {
+                        "phase": "finished",
+                        "active": False,
+                        "source": "self_check",
+                        "step_id": "boss_published_jobs",
+                        "ok": self_check_ok,
+                        "duration_ms": max(0, int(round((time.monotonic() - t_sc_total) * 1000))),
+                        "boss_window": self_check_boss_window,
+                        "timing_baseline": self._fetch_jobs_timing_stats(),
+                    },
+                )
             with self._lock:
                 self._self_check_in_progress = max(0, self._self_check_in_progress - 1)
                 if self._self_check_in_progress == 0 and self._self_check_state.get("running"):
@@ -3158,15 +3191,6 @@ class SidecarServer:
         #    (b) Async offline retry queue & error reports flush
         if self._schedule_background_queue_flush(trigger="self_check"):
             report["queue_flush_scheduled"] = True
-
-        #    (c) Idle background silent yesterday performance sync (never blocks self-check or hosting)
-        if (
-            sync_perf_flag
-            and str(report.get("state") or "") == "workbench_ready"
-            and (self._bg_perf_auto_schedule or bool(params.get("schedule_background_performance")))
-        ):
-            self.schedule_background_yesterday_performance_sync()
-            report["yesterday_performance_scheduled"] = True
 
         return report
 
@@ -5751,6 +5775,9 @@ class SidecarServer:
                         "resume_image_url": str(ev.get("resume_image_url") or ev.get("asset_url") or "") or None,
                         "resume_summary": str(ev.get("resume_summary") or ev.get("electronic_text_preview") or "") or None,
                         "resume_highlights": ev.get("resume_highlights") if isinstance(ev.get("resume_highlights"), dict) else None,
+                        "candidate_uid": str(ev.get("candidate_uid") or ev.get("candidate_id") or "") or None,
+                        "native_candidate_id": str(ev.get("native_candidate_id") or "") or None,
+                        "native_geek_id": str(ev.get("native_geek_id") or ev.get("geek_id") or "") or None,
                     }
                 )
             else:
@@ -5920,6 +5947,54 @@ class SidecarServer:
                         item.update(candidate_name=name, candidate_display_name=name, candidate_alias=name, candidate_name_state="source_full")
                     if conversation_key:
                         item.update(conversation_key=conversation_key, chat_link_state="linked")
+        try:
+            prefs = self._open_reply_preferences()
+            ex_status_map = prefs.data.get("conversation_exchange_status")
+            if not isinstance(ex_status_map, dict):
+                ex_status_map = {}
+            owned_replies: list[dict[str, Any]] = []
+            seen_rids: set[str] = set()
+            for storage_key in ("sent_replies", "reply_records"):
+                hist = prefs.data.get(storage_key)
+                if not isinstance(hist, list):
+                    continue
+                for idx, row in reversed(list(enumerate(hist))):
+                    if not isinstance(row, dict) or not self._reply_record_matches_account(row, account_key):
+                        continue
+                    rid = str(row.get("id") or f"{storage_key}-{idx}")
+                    if rid in seen_rids:
+                        continue
+                    seen_rids.add(rid)
+                    owned_replies.append({**row, "id": rid})
+            _, greet_links = record_linking.link_greetings_and_replies(
+                items,
+                owned_replies,
+                exchange_status_map=ex_status_map,
+            )
+            for item in items:
+                g_link = greet_links.get(str(item.get("id") or ""))
+                if g_link:
+                    item["replied"] = True
+                    item["reply_count"] = int(g_link.get("reply_count") or 0)
+                    item["wechat_exchanged"] = bool(g_link.get("wechat_exchanged"))
+                    item["phone_exchanged"] = bool(g_link.get("phone_exchanged"))
+                    item["resume_exchanged"] = bool(g_link.get("resume_exchanged"))
+                    item["chat_link_state"] = "linked"
+                    if not item.get("conversation_key") and g_link.get("conversation_key"):
+                        item["conversation_key"] = g_link["conversation_key"]
+                else:
+                    item.setdefault("replied", False)
+                    item.setdefault("reply_count", 0)
+                    item.setdefault("wechat_exchanged", False)
+                    item.setdefault("phone_exchanged", False)
+                    item.setdefault("resume_exchanged", False)
+        except Exception:
+            for item in items:
+                item.setdefault("replied", False)
+                item.setdefault("reply_count", 0)
+                item.setdefault("wechat_exchanged", False)
+                item.setdefault("phone_exchanged", False)
+                item.setdefault("resume_exchanged", False)
         if not self._record_account_is_current(owner, account_key, strict=True):
             raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         return {
@@ -5966,9 +6041,10 @@ class SidecarServer:
 
         try:
             prefs = self._open_reply_preferences()
+            ex_status_map = prefs.data.get("conversation_exchange_status")
+            if not isinstance(ex_status_map, dict):
+                ex_status_map = {}
             takeovers_data = self._read_reply_takeovers(account_key, preferences=prefs.data)
-            # Keep imported legacy records after the first new reply. Prefer
-            # the richer current row when an import repeats its stable ID.
             rows = []
             seen = set()
             for storage_key in ("sent_replies", "reply_records"):
@@ -6002,6 +6078,7 @@ class SidecarServer:
                 source_name = str(row.get("candidate_name") or "").strip()
                 if not name and source_name and source_name != "候选人" and not source_name.startswith(("候选人#", "未知")):
                     name = source_name
+                ex_flags = record_linking.resolve_reply_exchange_flags(row, exchange_status_map=ex_status_map)
                 sent_records.append(
                     {
                         "id": record_id,
@@ -6018,6 +6095,9 @@ class SidecarServer:
                         "question_summary": llm_client.redact_pii(str(row.get("question_summary") or row.get("question") or ""))[:160],
                         "reply_text": llm_client.redact_pii(str(row.get("reply_text") or row.get("reply") or ""))[:240],
                         "knowledge_track": str(row.get("knowledge_track") or "公开轨 (external)"),
+                        "wechat_exchanged": bool(ex_flags["wechat_exchanged"]),
+                        "phone_exchanged": bool(ex_flags["phone_exchanged"]),
+                        "resume_exchanged": bool(ex_flags["resume_exchanged"]),
                     }
                 )
         except (OSError, ValueError, sqlite3.Error):
@@ -6047,6 +6127,52 @@ class SidecarServer:
                 return reader.resolve(key, source_name=inline)[0] or None
 
             takeovers = self._flatten_takeovers(takeovers_data, handoff_name=handoff_name)
+        try:
+            with contextlib.closing(self._open_ledger()) as db:
+                greeting_items = self._query_greeting_records(
+                    db,
+                    limit=600,
+                    record_owner=account_key,
+                    business_names=True,
+                )
+            with candidate_name_reader(name_store, owner, account_key) as g_reader:
+                if g_reader:
+                    for g_item in greeting_items:
+                        g_name, g_conv = g_reader.resolve(
+                            g_item["id"],
+                            source_name=g_item.get("candidate_name") or "",
+                            alias=g_item.get("candidate_alias") or "",
+                        )
+                        if g_name:
+                            g_item.update(candidate_name=g_name, candidate_display_name=g_name, candidate_alias=g_name)
+                        if g_conv:
+                            g_item["conversation_key"] = g_conv
+            reply_links, _ = record_linking.link_greetings_and_replies(
+                greeting_items,
+                sent_records,
+                exchange_status_map=ex_status_map,
+            )
+            for item in sent_records:
+                r_link = reply_links.get(str(item.get("id") or ""))
+                if r_link:
+                    item["greeted"] = True
+                    item["greeted_at"] = r_link.get("greeted_at")
+                    item["greet_job_title"] = r_link.get("greet_job_title")
+                    item["greet_score"] = r_link.get("greet_score")
+                    item["greet_record"] = r_link.get("greet_record")
+                else:
+                    item.setdefault("greeted", False)
+                    item.setdefault("greeted_at", None)
+                    item.setdefault("greet_job_title", None)
+                    item.setdefault("greet_score", None)
+                    item.setdefault("greet_record", None)
+        except Exception:
+            for item in sent_records:
+                item.setdefault("greeted", False)
+                item.setdefault("greeted_at", None)
+                item.setdefault("greet_job_title", None)
+                item.setdefault("greet_score", None)
+                item.setdefault("greet_record", None)
         if not self._record_account_is_current(owner, account_key, strict=True):
             raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         return {

@@ -96,11 +96,17 @@ export function CollapsibleCard({
           </div>
         )}
       </div>
-      {isOpen && (
-        <div className={`collapsible-card__body ${bodyClassName}`.trim()}>
-          {children}
+      <div
+        className={`collapsible-card__collapse ${isOpen ? 'is-open' : 'is-collapsed'}`}
+        aria-hidden={!isOpen}
+        data-collapsed={isOpen ? 'false' : 'true'}
+      >
+        <div className="collapsible-card__collapse-inner">
+          <div className={`collapsible-card__body ${bodyClassName}`.trim()}>
+            {children}
+          </div>
         </div>
-      )}
+      </div>
     </section>
   );
 }

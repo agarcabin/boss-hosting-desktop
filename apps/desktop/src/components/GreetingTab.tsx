@@ -41,6 +41,7 @@ type DecisionFilter = 'all' | 'sent' | 'skipped' | 'review';
 interface GreetingTabProps {
   recordsAccount: string;
   initialSubTab?: GreetingSubTab;
+  initialItems?: GreetingRecordItem[];
   runStatus: RunStatusResult;
   jobs: JobSummary[];
   selectedJobId: string;
@@ -83,6 +84,7 @@ function decisionBadgeMeta(decision: string): { label: string; cls: string } {
 export function GreetingTab({
   recordsAccount,
   initialSubTab = 'records',
+  initialItems,
   runStatus,
   jobs,
   selectedJobId,
@@ -179,7 +181,10 @@ export function GreetingTab({
     unknown: 0,
   };
 
-  const items: GreetingRecordItem[] = useMemo(() => recordsData?.items ?? [], [recordsData]);
+  const items: GreetingRecordItem[] = useMemo(
+    () => recordsData?.items ?? initialItems ?? [],
+    [recordsData, initialItems],
+  );
 
   return (
     <div className="tab-stack">
@@ -404,6 +409,23 @@ export function GreetingTab({
                           {item.decision === 'review' && <AlertTriangle size={10} />}
                           {badge.label}
                         </span>
+                        {item.replied && (
+                          <span
+                            className="link-pill link-pill--replied"
+                            title={`已沟通过${item.reply_count ? `（${item.reply_count} 条回复）` : ''}`}
+                          >
+                            已沟通
+                          </span>
+                        )}
+                        {item.wechat_exchanged && (
+                          <span className="exchange-pill exchange-pill--wechat">已换微信</span>
+                        )}
+                        {item.phone_exchanged && (
+                          <span className="exchange-pill exchange-pill--phone">已换电话</span>
+                        )}
+                        {item.resume_exchanged && (
+                          <span className="exchange-pill exchange-pill--resume">已换简历</span>
+                        )}
                         <button
                           type="button"
                           className="record-card__alias-btn"

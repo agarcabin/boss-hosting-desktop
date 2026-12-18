@@ -128,7 +128,8 @@ test('defaults both tabs to records, with filtering, scope and expandable detail
   const reply = source('components/ReplyTab.tsx');
   assert.match(app, /useState<GreetingSubTab>\('records'\)/);
   assert.match(greeting, /initialSubTab = 'records'/);
-  assert.match(reply, /useState<ReplySubTab>\('records'\)/);
+  assert.match(reply, /initialSubTab = 'records'/);
+  assert.match(reply, /useState<ReplySubTab>\((?:'records'|initialSubTab)\)/);
   for (const page of [greeting, reply]) {
     assert.match(page, /<RecordScopeTabs/);
     assert.match(page, /aria-pressed=/);

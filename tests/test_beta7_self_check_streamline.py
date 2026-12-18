@@ -546,12 +546,14 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
                 release_lock.set()
                 holder.join(timeout=2.0)
 
-            # 4) Succeeds asynchronously when genuinely idle and uploads to platform
+            # 4) Idle background auto-scheduling is permanently disabled (manual RPC only)
             scheduled = server.schedule_background_yesterday_performance_sync(delay_seconds=0.0, force=True)
-            self.assertTrue(scheduled)
-            self.assertTrue(collect_done.wait(timeout=3.0))
-            if server._bg_perf_thread is not None:
-                server._bg_perf_thread.join(timeout=3.0)
+            self.assertFalse(scheduled)
+            server.boss.collect_daily_performance.assert_not_called()
+
+            # 5) Explicit manual RPC invocation still collects and uploads yesterday performance
+            manual_res = server._rpc_boss_sync_yesterday_performance({"force": True})
+            self.assertTrue(manual_res.get("ok"))
             server.boss.collect_daily_performance.assert_called_once()
             plat.ingest_daily_performance.assert_called_once()
             call_kw = plat.ingest_daily_performance.call_args.kwargs

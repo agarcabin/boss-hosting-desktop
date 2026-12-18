@@ -130,7 +130,10 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
       assert.match(collapsedHtml, /aria-expanded="false"/);
       assert.match(collapsedHtml, /data-open="false"/);
       assert.match(collapsedHtml, /已通过/);
-      assert.doesNotMatch(collapsedHtml, /自检正文内容/);
+      assert.match(collapsedHtml, /collapsible-card__collapse is-collapsed/);
+      assert.match(collapsedHtml, /aria-hidden="true"/);
+      assert.match(cssSrc, /\.collapsible-card__collapse\s*\{[^}]*grid-template-rows:\s*0fr/i);
+      assert.match(cssSrc, /\.collapsible-card__collapse\.is-open\s*\{[^}]*grid-template-rows:\s*1fr/i);
     } finally {
       await vite.close();
     }

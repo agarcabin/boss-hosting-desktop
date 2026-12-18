@@ -13211,23 +13211,10 @@ def extract_current_chat_dialog(
                 re.I,
             )
         )
-        exchange = bool(card_classes & {"exchange-card", "exchange-contact-card", "contact-exchange-card"}) or bool(
-            re.search(
-                r"(?:(?:对方|我)?(?:请求|申请)交换(?:微信|电话|手机|简历)|交换(?:微信|电话|手机|简历)(?:已发送|成功)|"
-                r"(?:同意|拒绝)交换(?:微信|电话|手机|简历)|复制(?:微信号|手机号|电话号码))",
-                body,
-            )
-        )
+        exchange, ex_card_type, exchange_state = classify_exchange_card_text(body, card_classes)
         card_type = ""
         if exchange:
-            if "微信" in body:
-                card_type = "wechat_exchange"
-            elif "电话" in body or "手机" in body:
-                card_type = "phone_exchange"
-            elif "简历" in body:
-                card_type = "resume_exchange"
-            else:
-                card_type = "contact_exchange"
+            card_type = ex_card_type
         elif attachment:
             card_type = "resume" if ("简历" in body or "resume-card" in card_classes) else "attachment"
         m_bounds = _element_bounds(m_node)
@@ -13323,6 +13310,7 @@ def extract_current_chat_dialog(
             "role": role,
             "kind": message_kind,
             "card_type": card_type or ("text" if message_kind == "text" else message_kind),
+            "exchange_state": exchange_state if exchange else None,
             "text": "\n".join(archive_texts) if message_kind == "text" else "",
             "card_text": body if message_kind != "text" else "",
             "sent_at_text": parsed_internal["sent_at_text"] if parsed_internal else None,
@@ -13351,6 +13339,7 @@ def extract_current_chat_dialog(
             "role": role,
             "kind": message_kind,
             "card_type": card_type or ("text" if message_kind == "text" else message_kind),
+            "exchange_state": exchange_state if exchange else None,
             "text": body if message_kind == "text" else "",
             "card_text": body if message_kind != "text" else "",
             "sent_at_text": parsed_internal["sent_at_text"] if parsed_internal else None,
@@ -13518,6 +13507,64 @@ def extract_current_chat_dialog(
 
 
 # ------------------------------------------------------------------ Full-History Merge & Exchange Toolbar Helpers
+
+_EXCHANGE_REQUEST_CARD_RE = re.compile(
+    r"(?:我想要和您交换(?:微信|电话|手机号|简历|联系方式).*?(?:您是否同意|是否同意)|"
+    r"(?:对方|候选人|TA|ta|我)?(?:想要|想|希望)?(?:和您|与您|跟您)?(?:请求|申请)?交换(?:微信|电话|手机号|简历|联系方式).*?(?:您是否同意|是否同意|拒绝\s*同意|同意\s*拒绝)|"
+    r"(?:对方|候选人).{0,16}(?:发送|发给您).{0,6}简历.{0,12}(?:是否同意|是否接收))",
+    re.S | re.I,
+)
+_EXCHANGE_RESULT_CARD_RE = re.compile(
+    r"(?:\[交换(?:微信|电话|手机号|简历)\]|"
+    r"复制(?:微信号|手机号|电话号码)|"
+    r"(?:的微信号|的手机号|的手机号码)\s*[:：]?|"
+    r"交换(?:微信|电话|手机号|简历)(?:成功|已同意|已完成)|"
+    r"(?:已同意|同意了)(?:对方|您)?(?:的)?交换(?:微信|电话|手机号|简历))",
+    re.S | re.I,
+)
+_EXCHANGE_SENT_CARD_RE = re.compile(
+    r"(?:(?:对方|我)?(?:请求|申请)交换(?:微信|电话|手机号|简历)|"
+    r"交换(?:微信|电话|手机号|简历)已发送|"
+    r"(?:同意|拒绝)交换(?:微信|电话|手机号|简历))",
+    re.S | re.I,
+)
+
+
+def classify_exchange_card_text(
+    body: str,
+    card_classes: set[str] | frozenset[str] = frozenset(),
+) -> tuple[bool, str, str]:
+    """Classify BOSS contact-exchange request/result/sent cards.
+
+    Returns ``(is_exchange_card, card_type, exchange_state)`` where ``exchange_state`` is
+    one of ``"exchanged"``, ``"request"``, ``"sent"``, ``"card"``, or ``""``.
+    """
+    text = str(body or "").strip()
+    has_exchange_cls = bool(set(card_classes) & {"exchange-card", "exchange-contact-card", "contact-exchange-card"})
+    is_result = bool(text and _EXCHANGE_RESULT_CARD_RE.search(text))
+    is_request = bool(text and _EXCHANGE_REQUEST_CARD_RE.search(text))
+    is_sent = bool(text and _EXCHANGE_SENT_CARD_RE.search(text))
+    is_exchange = has_exchange_cls or is_result or is_request or is_sent
+    if not is_exchange:
+        return False, "", ""
+    if "微信" in text:
+        card_type = "wechat_exchange"
+    elif "电话" in text or "手机" in text:
+        card_type = "phone_exchange"
+    elif "简历" in text:
+        card_type = "resume_exchange"
+    else:
+        card_type = "contact_exchange"
+    if is_result:
+        exchange_state = "exchanged"
+    elif is_request:
+        exchange_state = "request"
+    elif is_sent:
+        exchange_state = "sent"
+    else:
+        exchange_state = "card"
+    return True, card_type, exchange_state
+
 
 EXCHANGE_TOOLBAR_LABELS: dict[str, tuple[str, ...]] = {
     "wechat": ("换微信", "微信号", "交换微信"),

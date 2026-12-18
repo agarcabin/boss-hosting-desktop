@@ -3922,15 +3922,16 @@ pre,
 
 .record-card__top {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
   gap: 6px;
 }
 
 .record-card__who {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
+  gap: 4px 5px;
   min-width: 0;
 }
 
@@ -4007,6 +4008,58 @@ pre,
 .decision-pill--review {
   background: #fef3c7;
   color: #b45309;
+}
+
+.exchange-pill,
+.link-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.4;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.exchange-pill--wechat {
+  background: #dcfce7;
+  color: #15803d;
+  border: 1px solid #86efac;
+}
+
+.exchange-pill--phone {
+  background: #dbeafe;
+  color: #1d4ed8;
+  border: 1px solid #93c5fd;
+}
+
+.exchange-pill--resume {
+  background: #ede9fe;
+  color: #6d28d9;
+  border: 1px solid #c4b5fd;
+}
+
+.link-pill--replied {
+  background: #e0f2fe;
+  color: #0369a1;
+  border: 1px solid #7dd3fc;
+}
+
+.link-pill--greeted {
+  background: #ccfbf1;
+  color: #0f766e;
+  border: 1px solid #5eead4;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.link-pill--greeted:hover {
+  background: #99f6e4;
+  border-color: #2dd4bf;
 }
 
 .kw-chip {
@@ -4678,11 +4731,46 @@ body.is-hud-window #root {
   justify-content: flex-end;
 }
 
+.collapsible-card__collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition:
+    grid-template-rows 240ms cubic-bezier(0.2, 0, 0, 1),
+    opacity 190ms ease,
+    visibility 0s linear 240ms;
+}
+
+.collapsible-card__collapse.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition:
+    grid-template-rows 240ms cubic-bezier(0.2, 0, 0, 1),
+    opacity 190ms ease,
+    visibility 0s linear 0s;
+}
+
+.collapsible-card__collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
 .collapsible-card__body {
   padding: 11px;
   display: flex;
   flex-direction: column;
   gap: 9px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .collapsible-card__collapse,
+  .collapsible-card__collapse.is-open {
+    transition: none;
+  }
 }
 
 /* Unified big collapsible header styling for native <details class="card settings-diagnostics"> */

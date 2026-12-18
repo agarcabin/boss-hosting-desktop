@@ -20,8 +20,10 @@ import type {
   FollowupDateRange,
   FollowupStatusResult,
   ForceCurrentDialogReplyResult,
+  GreetingRecordItem,
   ReplyHostingStatus,
   ReplyQueueEvent,
+  SentReplyRecordItem,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
 import { useRecordPage } from '../lib/useRecordPage';
@@ -32,12 +34,52 @@ import {
   resolveExactCandidateName,
 } from '../lib/recordMeta';
 import { CollapsibleCard } from './CollapsibleCard';
+import { FocusSafeInput } from './FocusSafeField';
+import { ResumeScreenshotModal } from './ResumeScreenshotModal';
 import {
   RECORDS_PAGE_SIZE,
   RecordPagination,
   RecordScopeTabs,
   type RecordScope,
 } from './RecordScopeControls';
+
+export function buildGreetModalRecord(rec: SentReplyRecordItem): GreetingRecordItem {
+  if (rec.greet_record) {
+    return rec.greet_record;
+  }
+  const exactName =
+    resolveExactCandidateName(
+      rec.candidate_display_name,
+      rec.candidate_name,
+      rec.candidate_alias,
+    ) || '候选人';
+  return {
+    id: `greet-link-${rec.id}`,
+    run_id: rec.run_id || '',
+    timestamp: rec.greeted_at || rec.sent_at || rec.timestamp,
+    candidate_display_name: exactName,
+    candidate_name: exactName,
+    candidate_name_state: 'source_full',
+    candidate_alias: exactName,
+    job_title: rec.greet_job_title || rec.job_title,
+    decision: 'sent',
+    score: rec.greet_score ?? null,
+    hits: [],
+    negative_hits: [],
+    reason_code: 'greeted',
+    reason_zh: '已打招呼候选人（关联自历史打招呼记录）',
+    duration_seconds: null,
+    ai_decision: '',
+    resume_image_path: null,
+    resume_image_url: null,
+    resume_summary: null,
+    resume_highlights: null,
+  };
+}
+
+export function isValidFollowupTime(raw: string): boolean {
+  return /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(String(raw || '').trim());
+}
 
 type ReplySubTab = 'settings' | 'records';
 const REPLY_FILTERS = { all: '全部', sent: '已回复', handoff: '待人工' } as const;
@@ -103,6 +145,8 @@ function followupStateBadge(state: string): { label: string; tone: 'neutral' | '
 interface ReplyTabProps {
   recordsAccount: string;
   replyQueue: ReplyQueueEvent;
+  initialSubTab?: ReplySubTab;
+  initialSentRecords?: SentReplyRecordItem[];
   isGuestOnline?: boolean;
   onClearStaleAlert?: () => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
@@ -111,11 +155,13 @@ interface ReplyTabProps {
 export function ReplyTab({
   recordsAccount,
   replyQueue,
+  initialSubTab = 'records',
+  initialSentRecords,
   isGuestOnline = false,
   onClearStaleAlert,
   onNotify,
 }: ReplyTabProps): React.JSX.Element {
-  const [subTab, setSubTab] = useState<ReplySubTab>('records');
+  const [subTab, setSubTab] = useState<ReplySubTab>(initialSubTab);
   const [filter, setFilter] = useState<ReplyFilter>('all');
   const [scope, setScope] = useState<RecordScope>('recent');
   const [page, setPage] = useState(0);
@@ -125,6 +171,7 @@ export function ReplyTab({
   const [followupConfig, setFollowupConfig] = useState<FollowupConfig>(DEFAULT_FOLLOWUP_CONFIG);
   const [followupStatus, setFollowupStatus] = useState<FollowupStatusResult | null>(null);
   const [followupOpen, setFollowupOpen] = useState<boolean>(true);
+  const [selectedGreetRecord, setSelectedGreetRecord] = useState<GreetingRecordItem | null>(null);
 
   const refreshReplyStatus = useCallback(async () => {
     try {
@@ -206,10 +253,24 @@ export function ReplyTab({
   const handleFollowupConfigPatch = async (patch: Partial<FollowupConfig>) => {
     const next = { ...followupConfig, ...patch };
     setFollowupConfig(next);
+    const toSave: Partial<FollowupConfig> = { ...patch };
+    if (
+      toSave.followup_at_time !== undefined &&
+      !isValidFollowupTime(toSave.followup_at_time)
+    ) {
+      delete toSave.followup_at_time;
+    }
+    if (Object.keys(toSave).length === 0) return;
     try {
-      const saved = await ipc.followupConfigSave(patch);
+      const saved = await ipc.followupConfigSave(toSave);
       if (saved?.ok && saved.config) {
-        setFollowupConfig((prev) => ({ ...prev, ...saved.config }));
+        setFollowupConfig((prev) => ({
+          ...prev,
+          ...saved.config,
+          ...(patch.followup_at_time !== undefined && !isValidFollowupTime(patch.followup_at_time)
+            ? { followup_at_time: patch.followup_at_time }
+            : {}),
+        }));
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
@@ -221,12 +282,24 @@ export function ReplyTab({
       onNotify('当前账号无法启动跟进回复', 'warn');
       return;
     }
+    if (
+      followupConfig.followup_at_time_enabled &&
+      !isValidFollowupTime(followupConfig.followup_at_time)
+    ) {
+      onNotify('定时跟进时间格式错误，请输入 24 小时制 HH:MM（如 18:00）', 'warn');
+      return;
+    }
     setBusyAction('followup_start');
     try {
       await ipc.followupConfigSave({
         date_range: followupConfig.date_range,
         reply_peer_read_unreplied: followupConfig.reply_peer_read_unreplied,
         reply_we_unreplied: followupConfig.reply_we_unreplied,
+        followup_after_greeting: followupConfig.followup_after_greeting,
+        followup_at_time_enabled: followupConfig.followup_at_time_enabled,
+        ...(isValidFollowupTime(followupConfig.followup_at_time)
+          ? { followup_at_time: followupConfig.followup_at_time.trim() }
+          : {}),
       });
       const res = await ipc.followupStart({
         date_range: followupConfig.date_range,
@@ -335,7 +408,7 @@ export function ReplyTab({
       : 0;
 
   const effectiveTakeovers = records?.takeovers ?? [];
-  const sentRecords = records?.sent_records ?? [];
+  const sentRecords = records?.sent_records ?? initialSentRecords ?? [];
   const effectivePhase = replyStatus?.state ?? replyQueue.state ?? 'idle';
   const repliedTotal =
     replyStatus?.stats?.replied ?? replyQueue.stats?.replied ?? sentRecords.length;
@@ -390,137 +463,189 @@ export function ReplyTab({
         </button>
       </div>
 
-      {/* Collapsible Followup Reply Card (accessible in Reply tab) */}
-      <CollapsibleCard
-        title="跟进回复"
-        icon={<Send size={15} className="text-brand" />}
-        summary={
-          followupRunning
-            ? `${followupBadge.label} · 已跟进 ${followupRepliedTotal}`
-            : followupBadge.label
-        }
-        summaryTone={followupBadge.tone}
-        alwaysShowSummary
-        open={followupOpen}
-        onToggle={setFollowupOpen}
-        className="followup-card"
-        ariaLabel="跟进回复面板"
-        testId="followup-reply-card"
-      >
-        <div className="followup-range-row">
-          <span className="field-label">日期范围</span>
-          <div className="dashboard-scope-switch followup-range-switch" role="group" aria-label="跟进回复日期范围">
-            {FOLLOWUP_DATE_RANGES.map((opt) => (
-              <button
-                key={opt.key}
-                type="button"
-                aria-pressed={followupConfig.date_range === opt.key}
-                disabled={followupRunning}
-                className={`dashboard-scope-btn ${
-                  followupConfig.date_range === opt.key ? 'is-active' : ''
-                }`}
-                onClick={() => void handleFollowupConfigPatch({ date_range: opt.key })}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="followup-checks-row">
-          <label className="job-action-check">
-            <input
-              type="checkbox"
-              checked={followupConfig.reply_peer_read_unreplied}
-              disabled={followupRunning}
-              onChange={(e) =>
-                void handleFollowupConfigPatch({ reply_peer_read_unreplied: e.target.checked })
-              }
-            />
-            <span>对方已读未回</span>
-          </label>
-          <label className="job-action-check">
-            <input
-              type="checkbox"
-              checked={followupConfig.reply_we_unreplied}
-              disabled={followupRunning}
-              onChange={(e) =>
-                void handleFollowupConfigPatch({ reply_we_unreplied: e.target.checked })
-              }
-            />
-            <span>我方未回</span>
-          </label>
-        </div>
-
-        <div className="followup-legend-hint">
-          [已读]=对方已读未回、[送达]=仅只读补抓手机聊天记录不回复、无标记=我方未回
-        </div>
-
-        <div className="followup-action-row">
-          {!followupRunning ? (
-            <button
-              type="button"
-              className="btn btn-primary btn-sm full-width"
-              disabled={busyAction !== null || isGuestOnline}
-              onClick={() => void handleFollowupStart()}
-            >
-              <Play size={13} />
-              {busyAction === 'followup_start' ? '正在启动跟进回复...' : '启动跟进回复'}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-danger btn-sm full-width"
-              disabled={busyAction !== null || followupState === 'stopping'}
-              onClick={() => void handleFollowupStop()}
-            >
-              <Square size={12} />
-              {followupState === 'stopping' || busyAction === 'followup_stop'
-                ? '正在停止跟进...'
-                : '停止跟进'}
-            </button>
-          )}
-        </div>
-
-        {followupStatus && (
-          <div className="followup-status-box" data-testid="followup-status-box">
-            <div className="followup-status-head">
-              <span className="followup-status-stage">
-                阶段：{followupStageLabel(followupStatus.current_stage)}
-              </span>
-              {followupStatus.current_candidate && (
-                <span className="followup-status-candidate" title={followupStatus.current_candidate}>
-                  当前：{followupStatus.current_candidate}
-                  {followupStatus.current_job_title ? `（${followupStatus.current_job_title}）` : ''}
-                </span>
-              )}
-            </div>
-            {followupStatus.message && (
-              <div className="followup-status-msg">{followupStatus.message}</div>
-            )}
-            <div className="followup-stats-grid">
-              <span className="followup-stat-chip">
-                已扫描 <strong>{followupStats?.scanned ?? 0}</strong>
-              </span>
-              <span className="followup-stat-chip">
-                已同步聊天 <strong>{followupStats?.history_synced ?? 0}</strong>
-              </span>
-              <span className="followup-stat-chip followup-stat-chip--ok">
-                已跟进 <strong>{followupRepliedTotal}</strong>
-              </span>
-              <span className="followup-stat-chip">
-                只读补抓 <strong>{followupStats?.backfilled_sent_unread ?? 0}</strong>
-              </span>
-              <span className="followup-stat-chip followup-stat-chip--brand">
-                触发加微 <strong>{followupStats?.exchange_triggered ?? 0}</strong>
-              </span>
-            </div>
-          </div>
-        )}
-      </CollapsibleCard>
-
       {subTab === 'settings' ? (
         <>
+          {/* Collapsible Followup Reply Card (unified exclusively inside Reply -> Settings) */}
+          <CollapsibleCard
+            title="跟进回复"
+            icon={<Send size={15} className="text-brand" />}
+            summary={
+              followupRunning
+                ? `${followupBadge.label} · 已跟进 ${followupRepliedTotal}`
+                : followupBadge.label
+            }
+            summaryTone={followupBadge.tone}
+            alwaysShowSummary
+            open={followupOpen}
+            onToggle={setFollowupOpen}
+            className="followup-card"
+            ariaLabel="跟进回复面板"
+            testId="followup-reply-card"
+          >
+            <div className="followup-range-row">
+              <span className="field-label">日期范围</span>
+              <div className="dashboard-scope-switch followup-range-switch" role="group" aria-label="跟进回复日期范围">
+                {FOLLOWUP_DATE_RANGES.map((opt) => (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    aria-pressed={followupConfig.date_range === opt.key}
+                    disabled={followupRunning}
+                    className={`dashboard-scope-btn ${
+                      followupConfig.date_range === opt.key ? 'is-active' : ''
+                    }`}
+                    onClick={() => void handleFollowupConfigPatch({ date_range: opt.key })}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="followup-checks-row">
+              <label className="job-action-check">
+                <input
+                  type="checkbox"
+                  checked={followupConfig.reply_peer_read_unreplied}
+                  disabled={followupRunning}
+                  onChange={(e) =>
+                    void handleFollowupConfigPatch({ reply_peer_read_unreplied: e.target.checked })
+                  }
+                />
+                <span>对方已读未回</span>
+              </label>
+              <label className="job-action-check">
+                <input
+                  type="checkbox"
+                  checked={followupConfig.reply_we_unreplied}
+                  disabled={followupRunning}
+                  onChange={(e) =>
+                    void handleFollowupConfigPatch({ reply_we_unreplied: e.target.checked })
+                  }
+                />
+                <span>我方未回</span>
+              </label>
+            </div>
+
+            <div className="followup-trigger-box" data-testid="reply-followup-triggers">
+              <label className="job-action-check followup-trigger-row">
+                <input
+                  type="checkbox"
+                  checked={followupConfig.followup_after_greeting}
+                  disabled={followupRunning}
+                  onChange={(e) =>
+                    void handleFollowupConfigPatch({ followup_after_greeting: e.target.checked })
+                  }
+                />
+                <span>在招呼结束后跟进回复</span>
+              </label>
+              <div className="followup-trigger-time-row">
+                <label className="job-action-check">
+                  <input
+                    type="checkbox"
+                    checked={followupConfig.followup_at_time_enabled}
+                    disabled={followupRunning}
+                    onChange={(e) =>
+                      void handleFollowupConfigPatch({ followup_at_time_enabled: e.target.checked })
+                    }
+                  />
+                  <span>在</span>
+                </label>
+                <FocusSafeInput
+                  type="text"
+                  inputMode="numeric"
+                  className={`followup-time-input ${
+                    followupConfig.followup_at_time_enabled &&
+                    !isValidFollowupTime(followupConfig.followup_at_time)
+                      ? 'is-invalid'
+                      : ''
+                  }`}
+                  aria-label="每日定时跟进时间"
+                  placeholder="18:00"
+                  maxLength={5}
+                  disabled={followupRunning}
+                  value={followupConfig.followup_at_time}
+                  onChange={(e) =>
+                    void handleFollowupConfigPatch({ followup_at_time: e.target.value })
+                  }
+                />
+                <span className="followup-trigger-suffix">跟进回复</span>
+              </div>
+              {followupConfig.followup_at_time_enabled &&
+                !isValidFollowupTime(followupConfig.followup_at_time) && (
+                  <div className="followup-time-error" role="alert">
+                    请输入有效 24 小时制时间（HH:MM，如 18:00）
+                  </div>
+                )}
+            </div>
+
+            <div className="followup-legend-hint">
+              [已读]=对方已读未回（询问顾虑+结合岗位轻补充+引导并申请换微）、[送达]=仅只读补抓手机聊天记录不回复、无标记=我方未回（正常解答并找契机引导换微）
+            </div>
+
+            <div className="followup-action-row">
+              {!followupRunning ? (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm full-width"
+                  disabled={busyAction !== null || isGuestOnline}
+                  onClick={() => void handleFollowupStart()}
+                >
+                  <Play size={13} />
+                  {busyAction === 'followup_start' ? '正在启动跟进回复...' : '启动跟进回复'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm full-width"
+                  disabled={busyAction !== null || followupState === 'stopping'}
+                  onClick={() => void handleFollowupStop()}
+                >
+                  <Square size={12} />
+                  {followupState === 'stopping' || busyAction === 'followup_stop'
+                    ? '正在停止跟进...'
+                    : '停止跟进'}
+                </button>
+              )}
+            </div>
+
+            {followupStatus && (
+              <div className="followup-status-box" data-testid="followup-status-box">
+                <div className="followup-status-head">
+                  <span className="followup-status-stage">
+                    阶段：{followupStageLabel(followupStatus.current_stage)}
+                  </span>
+                  {followupStatus.current_candidate && (
+                    <span className="followup-status-candidate" title={followupStatus.current_candidate}>
+                      当前：{followupStatus.current_candidate}
+                      {followupStatus.current_job_title ? `（${followupStatus.current_job_title}）` : ''}
+                    </span>
+                  )}
+                </div>
+                {followupStatus.message && (
+                  <div className="followup-status-msg">{followupStatus.message}</div>
+                )}
+                <div className="followup-stats-grid">
+                  <span className="followup-stat-chip">
+                    已扫描 <strong>{followupStats?.scanned ?? 0}</strong>
+                  </span>
+                  <span className="followup-stat-chip">
+                    已同步聊天 <strong>{followupStats?.history_synced ?? 0}</strong>
+                  </span>
+                  <span className="followup-stat-chip followup-stat-chip--ok">
+                    已跟进 <strong>{followupRepliedTotal}</strong>
+                  </span>
+                  <span className="followup-stat-chip">
+                    只读补抓 <strong>{followupStats?.backfilled_sent_unread ?? 0}</strong>
+                  </span>
+                  <span className="followup-stat-chip followup-stat-chip--brand">
+                    触发加微 <strong>{followupStats?.exchange_triggered ?? 0}</strong>
+                  </span>
+                </div>
+              </div>
+            )}
+          </CollapsibleCard>
+
           <CollapsibleCard
             title="自动回复控制中心"
             icon={<Zap size={15} className="text-brand" />}
@@ -720,6 +845,25 @@ export function ReplyTab({
                         <div className="record-card__top">
                           <div className="record-card__who">
                             <span className="decision-pill decision-pill--sent">已回复</span>
+                            {rec.wechat_exchanged && (
+                              <span className="exchange-pill exchange-pill--wechat">已换微信</span>
+                            )}
+                            {rec.phone_exchanged && (
+                              <span className="exchange-pill exchange-pill--phone">已换电话</span>
+                            )}
+                            {rec.resume_exchanged && (
+                              <span className="exchange-pill exchange-pill--resume">已换简历</span>
+                            )}
+                            {rec.greeted && (
+                              <button
+                                type="button"
+                                className="link-pill link-pill--greeted"
+                                title={`已打招呼${rec.greet_job_title ? `（${rec.greet_job_title}）` : ''}${rec.greet_score != null ? ` · ${rec.greet_score}分` : ''}，点击查看当初打招呼的简历快照`}
+                                onClick={() => setSelectedGreetRecord(buildGreetModalRecord(rec))}
+                              >
+                                已打招呼
+                              </button>
+                            )}
                             <span className="record-card__alias">{view.displayName}</span>
                             {view.legacyMissing && (
                               <span className="badge badge--neutral">
@@ -855,6 +999,11 @@ export function ReplyTab({
           )}
         </>
       )}
+
+      <ResumeScreenshotModal
+        record={selectedGreetRecord}
+        onClose={() => setSelectedGreetRecord(null)}
+      />
     </div>
   );
 }

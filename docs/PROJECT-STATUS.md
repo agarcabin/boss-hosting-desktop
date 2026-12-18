@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v0.3.1-beta.11`（`beta`，纪元 2）。
+- **本机快测版**：`v0.3.1-beta.12`（`beta`，纪元 2）。
 - **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
@@ -22,7 +22,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.11）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.12）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -72,9 +72,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.11）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.11）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.11）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.12）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.12）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.12）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -86,7 +86,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.1-beta.11、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.3.1-beta.12、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -131,7 +131,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.11`，Windows 清单为 `0.3.1.11`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.12`，Windows 清单为 `0.3.1.12`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -144,7 +144,7 @@ boss-hosting-desktop/
 
 - 已发布 beta.22 的内置升级入口遇到引擎锁可能拆散旧目录。固定路径安装使用独立恢复工具和官方发行包。恢复工具使用 Windows 扩展路径读取旧包、保存快照并原子归档事务，支持含中文和空格的深目录。修复版脚本使用同卷原子重命名和旧组件摘要清单，成功后保留完整旧配对备份。操作说明见[便携版升级与恢复](BETA22-PORTABLE-RECOVERY.md)。
 - **Beta 更新开关**：设置页新增「检测 Beta 版本更新」（`check_beta_updates`），默认不勾选（`false`），持久化保存在 `settings.json`。
-- **后台非阻塞自动更新检查与准备**：`system.self_check` 在 8 项快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.11`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
+- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.12`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
 - **关键防回退保护**：明确拦截历史预重置归档 `v0.1.0`（结合已知旧包 SHA-256、纪元截止时间 `2026-12-11T04:00:00Z` 与 `epoch >= 2` 校验），确保 `v0.0.1+` 绝不会误判旧 `v0.1.0` 为新版触发回退。
 - **安全下载与热更新**。便携 Beta.21 及后续版本从官方发布校验文件取得 ZIP 的 SHA-256。脚本在隔离暂存目录检查文件清单和摘要，再运行暂存宿主的只读配对预检。预检通过后才获取安装锁并成对替换宿主与引擎，保留 `runtime/` 和引擎目录外的配置。替换或启动调用失败时恢复上一对文件。恢复受阻时保留备份及恢复说明，释放锁后可用同一脚本重试。安装版启动已校验的 NSIS 升级包。
 - **Windows PowerShell 摘要兼容性**。应用脚本使用 .NET 流式计算 SHA-256，避免 Windows PowerShell 5.1 从 `pwsh` 继承模块路径时无法解析 `Get-FileHash`。暂存全量文件和安装卷上的宿主及引擎副本均须通过原有摘要比对。
@@ -207,6 +207,8 @@ boss-hosting-desktop/
 ---
 
 ## 三、当前待办与端云联调注意事项
+
+**0.3.1-beta.12 本机快测**。完成 Item #131 八项桌面端综合改版：① 超过 3 段回复基于动态规划字数均衡分段（保留 `？`/`！` 语义、同气泡中文逗号衔接、杜绝裸空格）并实现 `/api/v1/chats/ingest` 按 `segments` 逐条上传；② 一键自检卡片（`CollapsibleCard`）新增平滑 `grid-template-rows` + `opacity` 展开/折叠过渡动画，且原生 BOSS 遮罩在第 1 项「BOSS 官方客户端进程」亮起时即同步启动并覆盖全程至自检结束平滑关闭；③ 彻底移除闲置状态与自检后自动抓取日报/昨日业绩的后台调度器，仅保留用户显式手动 RPC 抓取；④ 将全部「回复跟进」配置/定时触发/启停入口统一收口到「回复」Tab →「回复设置」，彻底移除托管页重复入口；⑤ 跟进回复区分「对方已读未回」（询问顾虑 + 结合上下文与岗位条件轻补充 + 强调引导加微并主动发起换微）与「我方未回」（正常解答并寻找自然契机引导换微），完全兼容线上 `/api/v1/knowledge/query`；⑥ 回复记录新增并持久化「已换微信 / 已换电话 / 已换简历」多标签展示；⑦ 新增 `engine/record_linking.py` 安全双向串联「沟通过的人」与「已打过招呼的人」（优先 ID 精确匹配，兜底同账号精确非脱敏原名且无重名歧义），回复记录点击「已打招呼」一键看简历快照、招呼记录展示「已沟通」及联系交换标签；⑧ 精准识别 BOSS 交换申请卡片（`我想要和您交换微信，您是否同意`）与已交换结果卡片（`[交换微信]`/`的微信号`/`复制微信号`），绝不送入 RAG 误回「当然同意」，改用多样口语化收微引导话术池请对方主动加微并防重标记 `wechat_exchanged=True`。全仓升至 `0.3.1-beta.12`（`app.manifest` `0.3.1.12`）并完成 `--features custom-protocol` 本机快编覆盖安装、配对校验与实机核验。完整 Windows 制品仍走双分支打包流程。
 
 **0.3.1-beta.11 本机快测**。现场实机无损诊断并根治 `0.3.1-beta.10` 启动后仅见系统托盘图标、无登录/主界面缺陷：① 锁定现场铁证为 `beta.10` 快编遗漏 `tauri/custom-protocol` 导致 `DEP_TAURI_DEV=true`、未嵌入 `assets/index-*.js/css`（exe 缩水 160 KB）、WebView2 指向 `http://localhost:1420` 停滞（子窗标题 `localhost`），叠加上 `main` 初始 `visible:false` + 无限 `bootstrap_hold` 死锁；② 在 `Cargo.toml` 声明 `custom-protocol = ["tauri/custom-protocol"]`、`build.rs` 增设 release 强制编译守卫（缺 `custom-protocol` 或缺 `../dist/assets/*.js` 编译即报错）与 `startup.rs` 校验；③ 全面加固窗口显隐不变量：新增 1.5s Rust 启动看门狗 + 450ms 前端保底显现与 `ErrorBoundary` 崩溃自显、非阻塞 `platformStatus()` 优先水合、已登录且 BOSS 关闭/最小化时在主屏有效工作区展示可见浮窗侧栏（杜绝 `SW_HIDE` 消失及离屏/0 宽）、托盘右键菜单首位新增「显示主窗口」且单击/双击托盘强制恢复置前、以及基于命名事件 `Local\BossHostingDesktop_ActivateWindow` 的单实例二次启动前台唤醒；全仓升至 `0.3.1-beta.11`（`app.manifest` `0.3.1.11`）并完成本机 `--features custom-protocol` 快编覆盖安装、三项基础核验及实机拉起窗口可见性实测。完整 Windows 制品仍走双分支打包流程。
 
@@ -299,6 +301,27 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.3.1-beta.12` — `2026-12-18`（Item #131 八项综合改版：均衡分段与分条归档、自检动画与首项遮罩、移除闲置自动抓数、跟进 UI 收口与话术改版、联系交换标签、安全双向串联与换微申请卡防误回）
+
+- **需求 1：超过 3 段回复均衡智能分段 + 老聚合归档分条上传**：
+  - `engine/combined_reply/backend/scripts/segmentation.py`、`engine/electron_auto_reply.py`：重构 `split_reply_text()` 保留 `？`/`！` 语气边界，新增 `join_reply_clauses()` 与基于动态规划字数均衡划分的 `balance_reply_segments(max_segments=3)`，避免前两段极短第三段堆砌或压成 1 段，同气泡多句严格使用中文标点衔接（严禁裸空格）；
+  - `engine/combined_reply/backend/scripts/cloud.py`：`_dispatch_chat_ingest()` 与 `commit_deferred_side_effects()` 支持 `reply_segments` / `sent_reply_segments`，多段回复逐条生成独立 `recruiter` 消息上传至 `/api/v1/chats/ingest`，向下兼容单段。
+- **需求 2：一键自检平滑折叠/展开动画 + 第 1 项亮起即启动遮罩**：
+  - `apps/desktop/src/components/CollapsibleCard.tsx`、`apps/desktop/src/styles/app.css`：改为 `grid-template-rows: 0fr ↔ 1fr` + `overflow: hidden` + `opacity` 显式属性平滑过渡（遵循 `prefers-reduced-motion` 且零 `transition: all`）；
+  - `engine/hosting_sidecar/server.py`、`apps/desktop/src-tauri/src/fetch_overlay.rs`：自检第 1 项 `boss_proc` 开始时即发射 `event.boss_jobs_fetch_state(phase="started")`，发现窗口后通过 `phase="update_target"`（`preserve_progress=true`）无重置贴合窗口，内层拉岗复用外层遮罩不早关，直至自检结束/失败/取消在 `finally` 中平滑关闭。
+- **需求 3：彻底去掉闲置时自动抓取日报/昨日业绩数据**：
+  - `engine/hosting_sidecar/server.py`：移除 `_periodic_flush_loop` 闲置自动触发与自检结束自动调度，`schedule_background_yesterday_performance_sync()` 禁用返回 `False`，保留用户显式手动调用 `boss.sync_yesterday_performance` / `boss.fetch_daily_performance` RPC 能力。
+- **需求 4 & 5：回复跟进统一收口到「回复设置」+ 区分已读未回与我方未回改版**：
+  - `apps/desktop/src/components/ReplyTab.tsx`、`BossJobMappingPanel.tsx`、`HostingTab.tsx`：将「跟进回复」卡片及「招呼结束后跟进 / 每日定时 HH:MM 跟进」全部统一收口至「回复」Tab →「回复设置」，彻底移除托管页与回复记录页中的重复入口；
+  - `engine/followup_reply.py`、`engine/combined_reply/backend/scripts/cloud.py`：「对方已读未回」改版为询问顾虑 + 结合聊天上下文与岗位核心条件轻度补充 + 强调引导加微并主动发起换微申请（已换微信则跳过），经标准 `question`/`conversation` 字段兼容线上 `/api/v1/knowledge/query`；「我方未回」走正常解答并支持自然契机加微引导与换微。
+- **需求 6 & 7：联系交换多标签 + 沟通过与已打招呼安全双向串联**：
+  - `engine/record_linking.py`、`engine/electron_auto_reply.py`、`engine/combined_reply/backend/scripts/reply_records.py`、`engine/hosting_sidecar/server.py`：全途径识别并持久化 `wechat_exchanged` / `phone_exchanged` / `resume_exchanged`（兼容老记录回填）；在同账号作用域内优先按 `candidate_uid`/`native_candidate_id`/`native_geek_id`/`conversation_key` 精确关联，兜底仅在双方均为非脱敏精确原名且同岗位或全局唯一无重名歧义时关联；回复记录透出 `greeted`/`greeted_at`/`greet_job_title`/`greet_score`/`greet_record`，招呼记录透出 `replied`/`reply_count` 与交换标签；
+  - `apps/desktop/src/components/ReplyTab.tsx`、`GreetingTab.tsx`、`types/ipc.ts`、`styles/app.css`：回复记录支持同时展示「已换微信 / 已换电话 / 已换简历」及可点击打开简历快照弹窗的「已打招呼」标签；招呼记录展示「已沟通」与联系交换标签。
+- **需求 8：根治交换微信同意后误读申请卡片并回复「当然同意」**：
+  - `engine/adapters/boss_electron.py`、`engine/electron_auto_reply.py`、`engine/combined_reply/backend/scripts/cloud.py`：新增 `classify_exchange_card_text()` 精准区分交换申请卡片（含 `我想要和您交换微信，您是否同意\n拒绝\n同意`）与已交换结果卡片（`[交换微信]`/`的微信号`/`复制微信号`），严禁进入 `messages` 或送入 RAG/LLM；检测到刚同意/新交换出微信号卡片时，从多样口语化 `WECHAT_EXCHANGED_ACK_POOL` 轮换发出收微引导（确认收到微信号 + 合理理由请对方主动加我方微信），持久化防重并同步标记 `wechat_exchanged=True`。
+- **全仓版本升至 `0.3.1-beta.12`、定向门禁与本机覆盖安装**：
+  - 全仓版本号、双锁文件与 `app.manifest`（`0.3.1.12`）统一同步；新增 `tests/test_beta12_eight_improvements.py` 覆盖全部 8 项改动，通过定向 Python/前端/Rust 单元测试、`privacy_gate`（0 findings）与 `--features custom-protocol` 本机快编覆盖安装及配对/管道/实机启动核验。
 
 ### `v0.3.1-beta.11` — `2026-12-18`（根治启动仅见托盘图标无界面缺陷、增加 release 前端嵌入编译守卫并全面加固窗口显隐不变量）
 

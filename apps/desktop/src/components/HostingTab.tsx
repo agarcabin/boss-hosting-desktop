@@ -53,13 +53,8 @@ import {
   type SelfCheckVisualQueueState,
 } from '../lib/selfCheckQueue';
 import { resolveWordbookVersionText } from '../lib/wordbookNotice';
-import {
-  BossJobMappingPanel,
-  isValidFollowupTime,
-  type FollowupTriggerSettings,
-} from './BossJobMappingPanel';
+import { BossJobMappingPanel } from './BossJobMappingPanel';
 import { CollapsibleCard } from './CollapsibleCard';
-import { FocusSafeInput } from './FocusSafeField';
 import { GreetingQuotaField } from './GreetingQuotaField';
 import { ResumeScreenshotModal } from './ResumeScreenshotModal';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
@@ -204,11 +199,6 @@ export function HostingTab({
     record: GreetingRecordItem;
     nameOverride: string;
   } | null>(null);
-  const [followupTriggers, setFollowupTriggers] = useState<FollowupTriggerSettings>({
-    followup_after_greeting: true,
-    followup_at_time_enabled: false,
-    followup_at_time: '18:00',
-  });
   const [jobConfigs, setJobConfigs] = useState<JobConfigItem[]>(
     () => initialJobConfigs ?? runStatus.job_configs ?? [],
   );
@@ -372,56 +362,10 @@ export function HostingTab({
         const cfgSnap = await ipc.platformJobConfigsGet().catch(() => null);
         if (cfgSnap?.ok && Array.isArray(cfgSnap.items)) {
           setJobConfigs(cfgSnap.items);
-          if (
-            cfgSnap.followup_after_greeting !== undefined ||
-            cfgSnap.followup_at_time_enabled !== undefined ||
-            cfgSnap.followup_at_time !== undefined
-          ) {
-            setFollowupTriggers((prev) => ({
-              followup_after_greeting:
-                cfgSnap.followup_after_greeting ?? prev.followup_after_greeting,
-              followup_at_time_enabled:
-                cfgSnap.followup_at_time_enabled ?? prev.followup_at_time_enabled,
-              followup_at_time: cfgSnap.followup_at_time ?? prev.followup_at_time,
-            }));
-          }
         }
       }
     },
     [isPlatformOnline, isGuestOnline, onPublishedJobsChange, publishedJobs.length, publishedJobsMeta],
-  );
-
-  useEffect(() => {
-    let active = true;
-    void ipc
-      .followupConfigGet()
-      .then((res) => {
-        if (!active || !res?.ok) return;
-        setFollowupTriggers({
-          followup_after_greeting: Boolean(res.followup_after_greeting),
-          followup_at_time_enabled: Boolean(res.followup_at_time_enabled),
-          followup_at_time: res.followup_at_time || '18:00',
-        });
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  const handleFollowupTriggersChange = useCallback(
-    (next: FollowupTriggerSettings) => {
-      setFollowupTriggers(next);
-      const patch: Partial<FollowupTriggerSettings> = {
-        followup_after_greeting: next.followup_after_greeting,
-        followup_at_time_enabled: next.followup_at_time_enabled,
-      };
-      if (isValidFollowupTime(next.followup_at_time)) {
-        patch.followup_at_time = next.followup_at_time.trim();
-      }
-      void ipc.followupConfigSave(patch).catch(() => {});
-    },
-    [],
   );
 
   useEffect(() => {
@@ -877,17 +821,9 @@ export function HostingTab({
         onNotify(`检测到旧版进程冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
         return;
       }
-      const followupPayload = {
-        followup_after_greeting: followupTriggers.followup_after_greeting,
-        followup_at_time_enabled: followupTriggers.followup_at_time_enabled,
-        ...(isValidFollowupTime(followupTriggers.followup_at_time)
-          ? { followup_at_time: followupTriggers.followup_at_time.trim() }
-          : {}),
-      };
       const savedSnap = await ipc.platformJobConfigsSave({
         boss_account_label: accountLabel,
         items: configs,
-        ...followupPayload,
       });
       if (savedSnap?.ok && Array.isArray(savedSnap.items)) {
         setJobConfigs(savedSnap.items);
@@ -896,7 +832,6 @@ export function HostingTab({
         start_mode: 'normal',
         job_configs: configs,
         boss_account_label: accountLabel,
-        ...followupPayload,
       });
       const normalized = normalizeRunStatus(
         next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
@@ -968,13 +903,6 @@ export function HostingTab({
   };
 
   const handleOfflineStart = async () => {
-    if (
-      followupTriggers.followup_at_time_enabled &&
-      !isValidFollowupTime(followupTriggers.followup_at_time)
-    ) {
-      onNotify('定时跟进时间格式错误，请输入 24 小时制 HH:MM（如 18:00）', 'warn');
-      return;
-    }
     const jobId = resolveOfflineOrActiveJobId(false);
     if (!jobId) return;
     setBusyAction('start');
@@ -987,11 +915,6 @@ export function HostingTab({
       const next = await ipc.runStart(jobId, undefined, {
         boss_published_title: quotaJobTitle || undefined,
         auto_reply_enabled: true,
-        followup_after_greeting: followupTriggers.followup_after_greeting,
-        followup_at_time_enabled: followupTriggers.followup_at_time_enabled,
-        ...(isValidFollowupTime(followupTriggers.followup_at_time)
-          ? { followup_at_time: followupTriggers.followup_at_time.trim() }
-          : {}),
       });
       const normalized = normalizeRunStatus(
         next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
@@ -1407,8 +1330,6 @@ export function HostingTab({
           publishedJobs={publishedJobs}
           publishedJobsMeta={publishedJobsMeta}
           jobConfigs={jobConfigs}
-          followupTriggers={followupTriggers}
-          onFollowupTriggersChange={handleFollowupTriggersChange}
           publishedJobsLoading={busyAction === 'check' || busyAction === 'fetch_jobs'}
           publishedJobsDisabled={isRunning}
           isHostingRunning={isRunning}
@@ -1462,60 +1383,6 @@ export function HostingTab({
             jobTitle={quotaJobTitle}
             onNotify={onNotify}
           />
-          <div className="followup-trigger-box" data-testid="offline-followup-triggers">
-            <label className="job-action-check followup-trigger-row">
-              <input
-                type="checkbox"
-                checked={followupTriggers.followup_after_greeting}
-                disabled={busyAction !== null}
-                onChange={(e) =>
-                  handleFollowupTriggersChange({
-                    ...followupTriggers,
-                    followup_after_greeting: e.target.checked,
-                  })
-                }
-              />
-              <span>在招呼结束后跟进回复</span>
-            </label>
-            <div className="followup-trigger-time-row">
-              <label className="job-action-check">
-                <input
-                  type="checkbox"
-                  checked={followupTriggers.followup_at_time_enabled}
-                  disabled={busyAction !== null}
-                  onChange={(e) =>
-                    handleFollowupTriggersChange({
-                      ...followupTriggers,
-                      followup_at_time_enabled: e.target.checked,
-                    })
-                  }
-                />
-                <span>在</span>
-              </label>
-              <FocusSafeInput
-                type="text"
-                inputMode="numeric"
-                className={`followup-time-input ${
-                  followupTriggers.followup_at_time_enabled &&
-                  !isValidFollowupTime(followupTriggers.followup_at_time)
-                    ? 'is-invalid'
-                    : ''
-                }`}
-                aria-label="每日定时跟进时间"
-                placeholder="18:00"
-                maxLength={5}
-                disabled={busyAction !== null}
-                value={followupTriggers.followup_at_time}
-                onChange={(e) =>
-                  handleFollowupTriggersChange({
-                    ...followupTriggers,
-                    followup_at_time: e.target.value,
-                  })
-                }
-              />
-              <span className="followup-trigger-suffix">跟进回复</span>
-            </div>
-          </div>
           <button
             type="button"
             className="btn btn-primary full-width"

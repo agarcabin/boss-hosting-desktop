@@ -45,6 +45,7 @@ pub enum FetchOverlayCommand {
         boss_hwnd: isize,
         fallback_rect: Option<PhysicalRect>,
         recommended_duration_ms: u64,
+        preserve_progress: bool,
     },
     Finish,
 }
@@ -63,7 +64,7 @@ pub fn parse_fetch_state_event(
         return Some(FetchOverlayCommand::Finish);
     }
 
-    if phase != "started" {
+    if phase != "started" && phase != "update_target" {
         return None;
     }
 
@@ -87,11 +88,17 @@ pub fn parse_fetch_state_event(
         .unwrap_or(DEFAULT_RECOMMENDED_DURATION_MS);
     let recommended_duration_ms =
         raw_duration.clamp(MIN_RECOMMENDED_DURATION_MS, MAX_RECOMMENDED_DURATION_MS);
+    let preserve_progress = phase == "update_target"
+        || params
+            .get("preserve_progress")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
     Some(FetchOverlayCommand::Start {
         boss_hwnd,
         fallback_rect,
         recommended_duration_ms,
+        preserve_progress,
     })
 }
 
@@ -234,11 +241,33 @@ impl BossFetchOverlayManager {
                 boss_hwnd,
                 fallback_rect,
                 recommended_duration_ms,
+                preserve_progress,
             } => {
-                self.start_overlay(boss_hwnd, fallback_rect, recommended_duration_ms);
+                if preserve_progress {
+                    self.update_target_if_active(boss_hwnd, fallback_rect);
+                } else {
+                    self.start_overlay(boss_hwnd, fallback_rect, recommended_duration_ms);
+                }
             }
             FetchOverlayCommand::Finish => {
                 self.finish_overlay();
+            }
+        }
+    }
+
+    pub fn update_target_if_active(
+        &self,
+        boss_hwnd: isize,
+        fallback_rect: Option<PhysicalRect>,
+    ) {
+        if let Ok(mut st) = self.shared.lock() {
+            if st.active && st.finished_at.is_none() {
+                if boss_hwnd != 0 {
+                    st.boss_hwnd = boss_hwnd;
+                }
+                if fallback_rect.is_some() {
+                    st.fallback_rect = fallback_rect;
+                }
             }
         }
     }
@@ -929,7 +958,7 @@ mod win_overlay {
 
             // 5) Percentage label below progress bar
             let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as i32;
-            let pct_text = format!("正在同步 BOSS 在招岗位 · {pct}%");
+            let pct_text = format!("正在执行自检并同步 BOSS 数据 · {pct}%");
             let sub_y = bar_y + bar_h + (8.0 * scale).round() as i32;
             let sub_h = (22.0 * scale).round() as i32;
             let sub_font_px = (12.5 * scale).round() as i32;
@@ -1043,6 +1072,7 @@ mod tests {
                     height: 800,
                 }),
                 recommended_duration_ms: 5200,
+                preserve_progress: false,
             })
         );
 
@@ -1053,6 +1083,29 @@ mod tests {
                 boss_hwnd: 999,
                 fallback_rect: None,
                 recommended_duration_ms: DEFAULT_RECOMMENDED_DURATION_MS,
+                preserve_progress: false,
+            })
+        );
+
+        let updated = parse_fetch_state_event(
+            &json!({
+                "phase": "update_target",
+                "boss_window": { "hwnd": 54321, "x": 10, "y": 20, "width": 1000, "height": 700 }
+            }),
+            0,
+        );
+        assert_eq!(
+            updated,
+            Some(FetchOverlayCommand::Start {
+                boss_hwnd: 54321,
+                fallback_rect: Some(PhysicalRect {
+                    x: 10,
+                    y: 20,
+                    width: 1000,
+                    height: 700,
+                }),
+                recommended_duration_ms: DEFAULT_RECOMMENDED_DURATION_MS,
+                preserve_progress: true,
             })
         );
 

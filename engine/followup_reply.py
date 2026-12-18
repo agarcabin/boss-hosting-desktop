@@ -50,19 +50,49 @@ _CANDIDATE_DECLINE_RE = re.compile(
     r"不考虑|不用了|暂不考虑|不感兴趣|不需要了|已经?找到(?:工作)?了|找到工作|不去|算了|太远了不想|不用联系"
 )
 _RECRUITER_FOLLOWUP_NUDGE_RE = re.compile(
-    r"刚才(?:给您)?发|看到吗|有看到|已读消息|还考虑|方便看|加个?微信|加一下微信|换个?微信|发您参考|随时联系|方便的话"
+    r"刚才(?:给您)?发|看到吗|有看到|已读消息|还考虑|方便看|加个?微信|加一下微信|换个?微信|发您参考|随时联系|方便的话|有什么顾虑|担心哪方面"
 )
 
-_PEER_READ_WECHAT_TEMPLATES: tuple[str, ...] = (
-    "您好，刚才给您发的岗位信息不知道方不方便看？如果有兴趣的话可以加个微信，我把详细岗位资料和定位发您参考一下",
-    "您好，看到您这边已读消息了，关于这个岗位如果还有想了解的可以加一下微信，方便把具体工作内容和资料发给您",
-    "您好，不知道这个岗位合不合适您这边？方便的话可以换个微信，我把岗位说明和面试流程发您看看",
+_CONCERN_INQUIRY_RE = re.compile(r"顾虑|担心|犹豫|考虑哪|哪方面|卡在|介意|不合适的地方")
+
+_PEER_READ_CONCERN_WECHAT_TEMPLATES: tuple[str, ...] = (
+    "您好，请问这边是有什么顾虑吗？{supplement}方便的话可以加一下微信，我把车间现场图和岗位详情单发您看看，细节都能细聊确认",
+    "您好，方便问下您主要担心哪方面吗，我可以再跟您对一下。{supplement}要不先加个微信，我把具体岗位说明、工作环境实拍发给您参考",
+    "您好，看您这边看了消息还没回复，是还有什么顾虑或者想了解的地方吗？{supplement}方便换个微信详聊一下，我把岗位详情单和现场视频发您看看",
 )
-_PEER_READ_GENTLE_TEMPLATES: tuple[str, ...] = (
-    "您好，刚才发您的岗位信息有看到吗？关于这个岗位还有想了解的地方随时问我",
-    "您好，看您之前关注了这个岗位，不知道近期还考虑吗？有需要了解的随时跟我说",
-    "您好，打扰一下，这个岗位目前还在招，如果您这边有意向可以随时沟通",
+_PEER_READ_CONCERN_GENTLE_TEMPLATES: tuple[str, ...] = (
+    "您好，请问这边是有什么顾虑吗？{supplement}有任何担心的地方都可以直接跟我说，我帮您核实清楚",
+    "您好，方便问下您主要担心哪方面吗，我可以再跟您对一下。{supplement}有想确认的细节随时问我",
+    "您好，看您刚才看了消息，是还有什么顾虑或者不太确定的地方吗？{supplement}我这边都可以帮您补充说明",
 )
+
+_CONTEXT_TOPIC_SUPPLEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"工资|薪资|底薪|发薪|多少钱|综合|绩效|计件"), "薪资结构和发薪方式这边都可以给您列清楚，"),
+    (re.compile(r"住|宿舍|吃|餐|食堂|食宿"), "食宿和宿舍环境这块也可以先发实拍给您看看，"),
+    (re.compile(r"白班|夜班|倒班|班次|工时|几点|加班|休息|月休"), "排班节奏和作息时间都能提前跟您核对明白，"),
+    (re.compile(r"地址|在哪|位置|远|通勤|交通|厂址|地点"), "具体上班定位和周边通勤情况也能发您确认，"),
+    (re.compile(r"经验|年龄|学历|体检|面试|入职|要求"), "岗位上岗要求和面试流程都可以提前帮您对好，"),
+)
+
+
+def _extract_peer_read_context_supplement(
+    dialogue: list[dict[str, Any]],
+    *,
+    job_title: str = "",
+) -> str:
+    """Derive a brief, natural job/context supplement from recent chat messages and job title."""
+    recent_cand = " ".join(str(m.get("text") or "") for m in dialogue[-8:] if m.get("role") == "candidate")
+    recent_all = " ".join(str(m.get("text") or "") for m in dialogue[-8:])
+    for text_scope in (recent_cand, recent_all):
+        if not text_scope.strip():
+            continue
+        for pat, supplement in _CONTEXT_TOPIC_SUPPLEMENTS:
+            if pat.search(text_scope):
+                return supplement
+    clean_job = " ".join(str(job_title or "").split()).strip()
+    if clean_job and clean_job not in ("岗位", "职位", "当前对话岗位"):
+        return f"关于「{clean_job}」的岗位核心条件和现场情况都可以再跟您细对，"
+    return "这个岗位的核心条件和工作环境都可以再跟您细对，"
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -290,10 +320,13 @@ def select_peer_read_followup_template(
     dialogue: list[dict[str, Any]],
     *,
     has_candidate_contact: bool,
+    job_title: str = "",
 ) -> str:
-    """Pick a polite, non-repetitive gentle re-engagement / WeChat-nudge follow-up message."""
+    """Pick a contextual, non-repetitive peer-read follow-up: ask concerns + light job supplement + WeChat nudge."""
     recruiter_texts = [str(m.get("text") or "") for m in dialogue if m.get("role") == "recruiter"]
-    pool = _PEER_READ_GENTLE_TEMPLATES if has_candidate_contact else _PEER_READ_WECHAT_TEMPLATES
+    raw_pool = _PEER_READ_CONCERN_GENTLE_TEMPLATES if has_candidate_contact else _PEER_READ_CONCERN_WECHAT_TEMPLATES
+    supplement = _extract_peer_read_context_supplement(dialogue, job_title=job_title)
+    pool = tuple(tpl.format(supplement=supplement) for tpl in raw_pool)
     try:
         import cloud as cloud_mod
 
@@ -655,40 +688,46 @@ class FollowUpController:
         conv_id: str,
         name_owner: str,
     ) -> tuple[list[str], dict[str, Any]]:
-        """Generate a gentle re-engagement / WeChat-nudge follow-up message using full context."""
+        """Generate a peer-read follow-up: ask concerns + contextual job supplement + WeChat nudge."""
         messages = list(dialog.get("messages") or [])
         dialogue = [m for m in messages if m.get("role") in ("candidate", "recruiter") and str(m.get("text") or "").strip()]
         provided = self.auto_reply._candidate_already_provided_kinds(dialog)
+        has_wechat = "wechat" in provided
         has_contact = bool(provided & {"wechat", "phone"})
+        job_title = " ".join(str(dialog.get("job_title") or "").split()).strip()
 
-        # Try cloud/RAG contextual generation first when available.
+        # Try cloud/RAG contextual generation first when available (uses standard /api/v1/knowledge/query fields only).
         cloud_segments: list[str] = []
         gen_result: dict[str, Any] = {}
         try:
             cloud_cli, cleanup = self.auto_reply._build_cloud_engine()
             try:
                 cand_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
-                job_title = " ".join(str(dialog.get("job_title") or "").split()).strip()
                 conv_key = str(dialog.get("native_conversation_id") or conv_id or "").strip()
                 ex_counts = self.auto_reply._get_exchange_counts(conv_key) if conv_key else {}
-                guidance_hint = (
-                    "对方已读我方上一条消息但尚未回复，请结合完整聊天上下文生成一条温和、简短、不重复的回捞跟进消息"
-                    + ("，不重复索要已有联系方式。" if has_contact else "，自然引导加微信以便发详细资料和定位。")
+                guidance_prompt = (
+                    "对方已读未回，请先自然询问对方有什么顾虑或担心哪方面，再结合当前聊天上下文与该岗位核心条件稍作补充回应"
+                    + (
+                        "，不要重复索要已有联系方式。"
+                        if has_wechat
+                        else "，最后重点自然引导加微信（可发车间现场图、岗位详情单并细聊确认细节）。"
+                    )
                 )
                 snapshot = {
                     "_candidate_owner": name_owner,
                     "conversation_id": conv_id,
                     "candidate_name": cand_name,
-                    "candidate_uid": conv_id,
+                    "candidate_uid": str(
+                        dialog.get("native_candidate_id")
+                        or dialog.get("native_geek_id")
+                        or conv_id
+                    ),
                     "candidate_gender": str(dialog.get("candidate_gender") or ""),
                     "job_id": str(mapping_info.get("job_id") or "global"),
                     "job_title": job_title,
                     "platform_job_id": mapping_info.get("job_id"),
                     "platform_company_id": mapping_info.get("company_id"),
-                    "messages": [
-                        *dialogue[-18:],
-                        {"id": "followup-hint", "role": "system", "text": guidance_hint, "kind": "system"},
-                    ],
+                    "messages": dialogue[-18:],
                     "draft": "",
                 }
                 req = {
@@ -700,8 +739,9 @@ class FollowUpController:
                     "allow_active_mapping_fallback": False,
                     "platform_job_id": mapping_info.get("job_id"),
                     "platform_company_id": mapping_info.get("company_id"),
-                    "wechat_already_requested": bool(ex_counts.get("wechat")),
+                    "wechat_already_requested": bool(ex_counts.get("wechat") or has_wechat),
                     "followup_mode": "peer_read_unreplied",
+                    "_focus_text": guidance_prompt,
                 }
                 if hasattr(cloud_cli, "use_platform_knowledge") and cloud_cli.use_platform_knowledge():
                     gen_result = dict(cloud_cli._generate_via_platform_knowledge(req) or {})
@@ -710,7 +750,7 @@ class FollowUpController:
                 if gen_result.get("action") == "reply":
                     raw_segs = gen_result.get("segments")
                     if isinstance(raw_segs, list) and raw_segs:
-                        cloud_segments = [str(s).strip() for s in raw_segs if str(s).strip()][:2]
+                        cloud_segments = [str(s).strip() for s in raw_segs if str(s).strip()][:3]
                     elif str(gen_result.get("text") or "").strip():
                         cloud_segments = [str(gen_result["text"]).strip()]
             finally:
@@ -719,7 +759,7 @@ class FollowUpController:
             cloud_segments = []
             gen_result = {}
 
-        # Verify cloud suggestion isn't duplicate of recent recruiter message; otherwise use safe contextual template.
+        # Verify cloud suggestion isn't duplicate and covers concern-inquiry (+ WeChat nudge when needed).
         recruiter_recent = [str(m.get("text") or "") for m in dialogue[-6:] if m.get("role") == "recruiter"]
         if cloud_segments:
             try:
@@ -729,14 +769,44 @@ class FollowUpController:
             except Exception:
                 sim_fn = lambda a, b: a.strip() == b.strip()
             if not any(sim_fn(seg, prev) for seg in cloud_segments for prev in recruiter_recent):
-                return cloud_segments, gen_result
+                joined = " ".join(cloud_segments)
+                enriched = list(cloud_segments)
+                if not _CONCERN_INQUIRY_RE.search(joined):
+                    enriched.insert(0, "您好，请问这边是有什么顾虑吗？方便问下您主要担心哪方面，我可以再跟您对一下")
+                if not has_wechat and not ear.WECHAT_GUIDANCE_RE.search(" ".join(enriched)):
+                    enriched.append("方便的话可以加一下微信，我把车间现场图和岗位详情单发您细聊确认")
+                try:
+                    from segmentation import balance_reply_segments
 
-        fallback_phrase = select_peer_read_followup_template(dialogue, has_candidate_contact=has_contact)
-        return [fallback_phrase], {
+                    enriched = balance_reply_segments(enriched, max_segments=3)
+                except Exception:
+                    enriched = enriched[:3]
+                gen_result = {
+                    **gen_result,
+                    "segments": enriched,
+                    "text": " ".join(enriched),
+                    "wechat_guided": not has_wechat,
+                    "followup_mode": "peer_read_unreplied",
+                }
+                return enriched, gen_result
+
+        fallback_phrase = select_peer_read_followup_template(
+            dialogue,
+            has_candidate_contact=has_wechat or has_contact,
+            job_title=job_title,
+        )
+        try:
+            from segmentation import balance_reply_segments, split_reply_text
+
+            fallback_segs = balance_reply_segments(split_reply_text(fallback_phrase), max_segments=3) or [fallback_phrase]
+        except Exception:
+            fallback_segs = [fallback_phrase]
+        return fallback_segs, {
             "action": "reply",
-            "text": fallback_phrase,
-            "segments": [fallback_phrase],
-            "wechat_guided": not has_contact,
+            "text": " ".join(fallback_segs),
+            "segments": fallback_segs,
+            "wechat_guided": not has_wechat,
+            "followup_mode": "peer_read_unreplied",
             "followup_template": True,
             "needs_verification": False,
         }
@@ -845,18 +915,29 @@ class FollowUpController:
             with contextlib.suppress(Exception):
                 self.auto_reply.operation_counts.confirm(operation_session, "replied", uuid.uuid4().hex)
 
-        # Task 1: Auto-exchange WeChat -> Phone -> Resume after follow-up message
-        exchange_result = self.auto_reply.maybe_request_contact_exchange(
-            dialog=dialog,
-            conv_id=conv_id,
-            reply_text=full_text,
-            gen_result=gen_result,
-            candidate_name=candidate_name,
-            job_title=job_title,
-            native_identity=native_identity,
-            safety_check_fn=safety_check,
-            cancel_check_fn=cancel_check_fn,
-        )
+        # After peer-read follow-up message, proactively request WeChat exchange unless WeChat is already exchanged.
+        provided_kinds = self.auto_reply._candidate_already_provided_kinds(dialog)
+        if "wechat" in provided_kinds:
+            exchange_result = {
+                "triggered": False,
+                "ok": False,
+                "state": "already_exchanged",
+                "kind": "wechat",
+                "reason": "wechat_already_exchanged",
+            }
+        else:
+            exchange_result = self.auto_reply.maybe_request_contact_exchange(
+                dialog=dialog,
+                conv_id=conv_id,
+                reply_text=full_text,
+                gen_result=gen_result,
+                candidate_name=candidate_name,
+                job_title=job_title,
+                native_identity=native_identity,
+                safety_check_fn=safety_check,
+                cancel_check_fn=cancel_check_fn,
+                force_trigger_reason="peer_read_followup_wechat",
+            )
 
         # Re-sync updated dialog history (including follow-up reply & exchange card)
         with contextlib.suppress(Exception):

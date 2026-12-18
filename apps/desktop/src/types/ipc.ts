@@ -470,6 +470,14 @@ export interface GreetingRecordItem {
   resume_image_url?: string | null;
   resume_summary?: string | null;
   resume_highlights?: ResumeHighlights | null;
+  candidate_uid?: string | null;
+  native_candidate_id?: string | null;
+  native_geek_id?: string | null;
+  replied?: boolean;
+  reply_count?: number;
+  wechat_exchanged?: boolean;
+  phone_exchanged?: boolean;
+  resume_exchanged?: boolean;
 }
 
 export interface ResumeImageResult {
@@ -586,6 +594,14 @@ export interface SentReplyRecordItem {
   question_summary: string;
   reply_text: string;
   knowledge_track: string;
+  wechat_exchanged?: boolean;
+  phone_exchanged?: boolean;
+  resume_exchanged?: boolean;
+  greeted?: boolean;
+  greeted_at?: string | null;
+  greet_job_title?: string | null;
+  greet_score?: number | null;
+  greet_record?: GreetingRecordItem | null;
 }
 
 export type ReplyHostingPhase = 'idle' | 'running' | 'paused' | 'combined';

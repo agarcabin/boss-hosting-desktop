@@ -19,7 +19,7 @@ import urllib.request
 from contextlib import nullcontext
 from difflib import SequenceMatcher
 from credentials import load_bundled_setting, load_key
-from segmentation import split_reply_text
+from segmentation import balance_reply_segments, split_reply_text
 
 _ENGINE_ROOT = str(Path(__file__).resolve().parents[3])
 if _ENGINE_ROOT not in sys.path:
@@ -526,9 +526,19 @@ class Cloud:
                 raw_replies = [str(x).strip() for x in resp['reply'] if isinstance(x, str) and x.strip()]
         if not raw_replies:
             return []
-        return safe_reply_segments(raw_replies[:3])
+        return balance_reply_segments(safe_reply_segments(raw_replies), max_segments=3)
 
-    def _dispatch_chat_ingest(self, *, snapshot, question, reply_text, reply_source, job_id, company_id):
+    def _dispatch_chat_ingest(
+        self,
+        *,
+        snapshot,
+        question,
+        reply_text,
+        reply_source,
+        job_id,
+        company_id,
+        reply_segments=None,
+    ):
         if not self.use_platform_knowledge():
             return
         client = self.platform_client
@@ -540,6 +550,8 @@ class Cloud:
         ).strip()
         candidate_uid = str(
             snapshot.get('candidate_uid')
+            or snapshot.get('native_candidate_id')
+            or snapshot.get('native_geek_id')
             or snapshot.get('conversation_id')
             or ''
         ).strip() or None
@@ -556,10 +568,24 @@ class Cloud:
                 'content': str(question).strip(),
                 'sent_status': 'received',
             })
-        if str(reply_text or '').strip():
+        norm_source = reply_source if reply_source in ('auto_rag', 'manual', 'fallback', 'greeting') else 'auto_rag'
+        seg_list = [
+            str(seg).strip()
+            for seg in (reply_segments or [])
+            if isinstance(seg, str) and str(seg).strip()
+        ] if isinstance(reply_segments, (list, tuple)) else []
+        if seg_list:
+            for seg in seg_list:
+                outbound_msgs.append({
+                    'direction': 'recruiter',
+                    'source': norm_source,
+                    'content': seg,
+                    'sent_status': 'sent',
+                })
+        elif str(reply_text or '').strip():
             outbound_msgs.append({
                 'direction': 'recruiter',
-                'source': reply_source if reply_source in ('auto_rag', 'manual', 'fallback', 'greeting') else 'auto_rag',
+                'source': norm_source,
                 'content': str(reply_text).strip(),
                 'sent_status': 'sent',
             })
@@ -609,16 +635,27 @@ class Cloud:
 
         self._spawn_platform_hook('platform-unanswered-report', _send)
 
-    def commit_deferred_side_effects(self, gen_result, *, sent_reply_text=None):
+    def commit_deferred_side_effects(self, gen_result, *, sent_reply_text=None, sent_reply_segments=None):
         """Commit deferred chats/ingest(sent) and unanswered-question hooks ONLY after verified send receipt."""
         if not isinstance(gen_result, dict):
             return False
         eff = gen_result.get('deferred_platform_effects')
         if not isinstance(eff, dict):
             return False
+        actual_segments = []
+        if isinstance(sent_reply_segments, (list, tuple)):
+            actual_segments = [str(s).strip() for s in sent_reply_segments if str(s or '').strip()]
+        else:
+            raw_gen_segs = gen_result.get('segments')
+            if isinstance(raw_gen_segs, (list, tuple)):
+                gen_segs = [str(s).strip() for s in raw_gen_segs if str(s or '').strip()]
+                if sent_reply_text is None or str(sent_reply_text).strip() == ' '.join(gen_segs):
+                    actual_segments = gen_segs
         actual_text = str(
             sent_reply_text if sent_reply_text is not None else (gen_result.get('text') or '')
         ).strip()
+        if not actual_text and actual_segments:
+            actual_text = ' '.join(actual_segments)
         question = str(eff.get('question') or '').strip()
         snapshot = eff.get('snapshot') if isinstance(eff.get('snapshot'), dict) else {}
         dialogue = eff.get('dialogue') if isinstance(eff.get('dialogue'), list) else []
@@ -633,11 +670,12 @@ class Cloud:
                 company_id=company_id,
                 topic_category=eff.get('topic_category') or 'general',
             )
-        if eff.get('ingest_chat', True) and (actual_text or question):
+        if eff.get('ingest_chat', True) and (actual_segments or actual_text or question):
             self._dispatch_chat_ingest(
                 snapshot=snapshot,
                 question=question,
                 reply_text=actual_text,
+                reply_segments=actual_segments or None,
                 reply_source=str(eff.get('reply_source') or 'auto_rag'),
                 job_id=job_id,
                 company_id=company_id,
@@ -728,7 +766,7 @@ class Cloud:
         if dialogue[-1]['role'] != 'candidate' and not forced:
             raise ValueError('latest_message_is_not_candidate')
 
-        if request.get('_focus_text') and dialogue[-1]['role'] == 'candidate':
+        if request.get('_focus_text') and (dialogue[-1]['role'] == 'candidate' or forced):
             question = str(request['_focus_text']).strip()
         elif dialogue[-1]['role'] == 'candidate':
             boundary = len(dialogue) - 1
@@ -893,6 +931,7 @@ class Cloud:
                         snapshot=snapshot,
                         question=question,
                         reply_text=fallback_result.get('text', '') if fallback_result.get('action') == 'reply' else '',
+                        reply_segments=fallback_result.get('segments') if fallback_result.get('action') == 'reply' else None,
                         reply_source='fallback',
                         job_id=norm_job_id,
                         company_id=norm_company_id,
@@ -975,6 +1014,7 @@ class Cloud:
                     snapshot=snapshot,
                     question=question,
                     reply_text=result.get('text', ''),
+                    reply_segments=result.get('segments'),
                     reply_source='auto_rag',
                     job_id=norm_job_id,
                     company_id=norm_company_id,
@@ -1594,9 +1634,19 @@ def _platform_intro(text):
 
 
 def is_contact_card(text):
-    return bool(re.search(r'复制(?:微信号|手机号|电话号码)', text or '') or re.fullmatch(
-        r'\s*(?:我的?)?(?:微信号?|wx|vx|手机号|手机|电话)\s*(?:是|为)?'
-        r'[:：\s]*[A-Za-z0-9_-]{6,20}\s*', text or '', re.I))
+    raw = str(text or '')
+    return bool(
+        re.search(r'复制(?:微信号|手机号|电话号码)|\[交换(?:微信|电话|手机号|简历)\]|(?:的微信号|的手机号|的手机号码)\s*[:：]?', raw)
+        or re.search(
+            r'我想要和您交换(?:微信|电话|手机号|简历|联系方式).*?(?:您是否同意|是否同意)|'
+            r'(?:对方|候选人|我)?(?:想要|想|希望)?(?:和您|与您|跟您)?(?:请求|申请)?交换(?:微信|电话|手机号|简历|联系方式).*?(?:您是否同意|是否同意)',
+            raw,
+            re.S | re.I,
+        )
+        or re.fullmatch(
+            r'\s*(?:我的?)?(?:微信号?|wx|vx|手机号|手机|电话)\s*(?:是|为)?'
+            r'[:：\s]*[A-Za-z0-9_-]{6,20}\s*', raw, re.I)
+    )
 
 
 def is_contact_receipt(message):
@@ -1710,12 +1760,24 @@ def candidate_closing_reply(snapshot, burst):
 
 def can_invite_contact(request, dialogue):
     rounds = request.get('recent_reply_rounds') or []
-    return (request.get('wechat_already_requested') is False
-            and bool(rounds) and not rounds[0].get('wechat_guided')
-            and not contact_already_available(dialogue)
-            and not any(re.search(r'不(?:加微信|用加|想加|方便加)|平台聊|在这(?:里|边)聊',
-                                  message.get('text', ''))
-                        for message in dialogue if message.get('role') == 'candidate'))
+    if request.get('wechat_already_requested') is not False:
+        return False
+    if contact_already_available(dialogue):
+        return False
+    if any(re.search(r'不(?:加微信|用加|想加|方便加)|平台聊|在这(?:里|边)聊',
+                     message.get('text', ''))
+           for message in dialogue if message.get('role') == 'candidate'):
+        return False
+    if rounds:
+        return not rounds[0].get('wechat_guided')
+    if request.get('allow_opportunistic_wechat_guidance'):
+        # Look for a natural opening during normal conversation (e.g., substantive inquiry
+        # after initial exchange or multi-turn engagement) without forcing on bare smalltalk.
+        cand_turns = [m.get('text', '') for m in dialogue if m.get('role') == 'candidate' and not _smalltalk(m.get('text', ''))]
+        rec_turns = [m.get('text', '') for m in dialogue if m.get('role') == 'recruiter']
+        if len(cand_turns) >= 2 or (cand_turns and rec_turns):
+            return True
+    return False
 
 
 def add_reply_guidance(request, result):

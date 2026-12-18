@@ -72,6 +72,169 @@ _EXCHANGE_KIND_ZH: dict[str, str] = {
     "resume": "索要简历",
 }
 
+WECHAT_EXCHANGED_ACK_POOL: tuple[str, ...] = (
+    "收到您的微信号啦，因为公司工作号每天主动加好友有次数限制，麻烦您主动加一下我这边微信哦，通过后我马上把岗位明细和现场实拍发您",
+    "微信号收到啦！近期加人比较频繁，我这边主动搜索添加好友受限了，麻烦您那边主动加一下我微信哈，加好立刻给您发详细岗位介绍",
+    "好的，微信号已经收到啦～公司号最近风控限制主动加人，方便您主动点一下加我微信吗？加上后我把车间环境和薪资明细直接发您看",
+    "收到您的微信啦！我这边工作号今天主动添加额度用完了，麻烦您顺手加一下我微信哦，通过后随时细聊确认细节",
+    "微信号已收到～为了更快把岗位详情单和上班定位发给您，加上公司号主动加好友有限制，麻烦您主动加一下我微信哈",
+    "收到啦，因为我这边工作微信近期主动加人受限，麻烦您那边主动加一下我哦，加上后我第一时间把岗位资料发给您参考",
+)
+_WECHAT_EXCHANGED_ACK_SENT_RE = re.compile(
+    r"(?:收到(?:您的)?微信号?|微信号(?:已)?收到).*?(?:主动加|加一下我|顺手加)|"
+    r"(?:主动加好友|主动搜索|主动添加|主动加人).{0,10}(?:限制|受限|额度用完).*?(?:加一下我|主动加|顺手加)",
+    re.S,
+)
+
+
+def is_exchange_card_or_request_text(text: str) -> bool:
+    """Return True if text is a BOSS contact-exchange request card or exchanged result card."""
+    is_ex, _, _ = be.classify_exchange_card_text(str(text or ""))
+    return is_ex
+
+
+def select_wechat_exchanged_ack_reply(
+    *,
+    conv_key: str = "",
+    recent_recruiter_texts: list[str] | tuple[str, ...] = (),
+    rotation_index: int = 0,
+) -> str:
+    """Pick a varied, colloquial post-WeChat-exchange reply asking the candidate to add us."""
+    pool = WECHAT_EXCHANGED_ACK_POOL
+    seed = abs(rotation_index)
+    if conv_key:
+        seed += int(hashlib.sha256(conv_key.encode("utf-8")).hexdigest()[:8], 16)
+    start = seed % len(pool)
+    recent_norm = {" ".join(str(t or "").split()) for t in recent_recruiter_texts[-8:]}
+    for offset in range(len(pool)):
+        cand = pool[(start + offset) % len(pool)]
+        if cand not in recent_norm:
+            return cand
+    return pool[start]
+
+
+def detect_dialog_exchange_flags(
+    dialog: dict[str, Any] | None,
+    *,
+    exchange_result: dict[str, Any] | None = None,
+    existing: dict[str, Any] | None = None,
+) -> dict[str, bool]:
+    """Detect ``wechat_exchanged`` / ``phone_exchanged`` / ``resume_exchanged`` from all signals."""
+    wechat = bool((existing or {}).get("wechat_exchanged"))
+    phone = bool((existing or {}).get("phone_exchanged"))
+    resume = bool((existing or {}).get("resume_exchanged"))
+
+    if isinstance(exchange_result, dict) and exchange_result.get("ok"):
+        kind = str(exchange_result.get("kind") or "").strip().lower()
+        state = str(exchange_result.get("state") or "").strip().lower()
+        if state in ("exchange_sent", "exchange_clicked", "exchange_accepted", "exchanged", ""):
+            if kind == "wechat":
+                wechat = True
+            elif kind == "phone":
+                phone = True
+            elif kind == "resume":
+                resume = True
+
+    if isinstance(dialog, dict):
+        if dialog.get("just_accepted_wechat_exchange") or dialog.get("wechat_exchanged"):
+            wechat = True
+        if dialog.get("just_accepted_phone_exchange") or dialog.get("phone_exchanged"):
+            phone = True
+        if dialog.get("just_accepted_resume_exchange") or dialog.get("resume_exchanged"):
+            resume = True
+        accepted = str(dialog.get("accepted_exchange_kind") or "").strip().lower()
+        if accepted == "wechat":
+            wechat = True
+        elif accepted == "phone":
+            phone = True
+        elif accepted == "resume":
+            resume = True
+
+        all_items: list[dict[str, Any]] = []
+        for bucket in ("all_messages", "archive_messages", "messages"):
+            vals = dialog.get(bucket)
+            if isinstance(vals, list):
+                all_items.extend(m for m in vals if isinstance(m, dict))
+        for item in all_items:
+            kind = str(item.get("kind") or "text").strip().lower()
+            card_type = str(item.get("card_type") or "").strip().lower()
+            ex_state = str(item.get("exchange_state") or "").strip().lower()
+            raw_text = str(item.get("card_text") or item.get("text") or "").strip()
+            is_ex, inferred_type, inferred_state = be.classify_exchange_card_text(raw_text)
+            eff_type = card_type or inferred_type
+            eff_state = ex_state or inferred_state
+            if kind == "attachment" and (eff_type == "resume" or "简历" in raw_text):
+                resume = True
+            if (kind == "contact_exchange" or is_ex) and eff_state == "exchanged":
+                if eff_type == "wechat_exchange" or "微信" in raw_text:
+                    wechat = True
+                elif eff_type == "phone_exchange" or "手机" in raw_text or "电话" in raw_text:
+                    phone = True
+                elif eff_type == "resume_exchange" or "简历" in raw_text:
+                    resume = True
+        try:
+            from reply_records import extract_contacts
+
+            contacts = extract_contacts(all_items)
+            if (contacts.get("wechat") or {}).get("value"):
+                wechat = True
+            if (contacts.get("phone") or {}).get("value"):
+                phone = True
+            if (contacts.get("resume") or {}).get("value"):
+                resume = True
+        except Exception:
+            pass
+
+    return {
+        "wechat_exchanged": wechat,
+        "phone_exchanged": phone,
+        "resume_exchanged": resume,
+    }
+
+
+def has_unacknowledged_wechat_exchange(
+    dialog: dict[str, Any] | None,
+    *,
+    ack_already_sent: bool = False,
+) -> bool:
+    """Return True when the dialog shows a newly exchanged WeChat card/agreement awaiting our ask-to-add reply."""
+    if ack_already_sent or not isinstance(dialog, dict):
+        return False
+    if dialog.get("just_accepted_wechat_exchange") or str(dialog.get("accepted_exchange_kind") or "").lower() == "wechat":
+        return True
+    ordered = list(dialog.get("all_messages") or dialog.get("archive_messages") or dialog.get("messages") or [])
+    last_wx_idx = -1
+    for idx, item in enumerate(ordered):
+        if not isinstance(item, dict):
+            continue
+        raw_text = str(item.get("card_text") or item.get("text") or "").strip()
+        kind = str(item.get("kind") or "text").strip().lower()
+        card_type = str(item.get("card_type") or "").strip().lower()
+        ex_state = str(item.get("exchange_state") or "").strip().lower()
+        is_ex, inferred_type, inferred_state = be.classify_exchange_card_text(raw_text)
+        eff_type = card_type or inferred_type
+        eff_state = ex_state or inferred_state
+        if (kind == "contact_exchange" or is_ex) and eff_state == "exchanged" and (
+            eff_type == "wechat_exchange" or "微信" in raw_text
+        ):
+            last_wx_idx = idx
+    if last_wx_idx < 0:
+        return False
+    for item in ordered:
+        if not isinstance(item, dict) or item.get("role") != "recruiter":
+            continue
+        txt = str(item.get("text") or "").strip()
+        if txt and (_WECHAT_EXCHANGED_ACK_SENT_RE.search(txt) or _CONTACT_RECEIVED_ACK_RE.fullmatch(txt)):
+            return False
+    for item in ordered[last_wx_idx + 1 :]:
+        if not isinstance(item, dict):
+            continue
+        if item.get("role") == "candidate" and str(item.get("kind") or "text").lower() == "text":
+            txt = str(item.get("text") or "").strip()
+            if txt and not is_exchange_card_or_request_text(txt):
+                return False
+    return True
+
 
 def is_wechat_guidance_reply(reply_text: str, gen_result: dict[str, Any] | None = None) -> bool:
     """Return True if the actual sent reply or structured generation metadata guides the candidate to WeChat/contact."""
@@ -206,8 +369,17 @@ def mask_candidate_alias(raw_name: str) -> str:
 
 
 def extract_latest_candidate_question(messages: list[dict[str, Any]], *, allow_fallback: bool = False) -> str:
-    """Extract the trailing candidate burst question text from ordered dialog messages."""
-    dialogue = [m for m in (messages or []) if m.get("role") in ("candidate", "recruiter") and str(m.get("text") or "").strip()]
+    """Extract the trailing candidate burst question text from ordered dialog messages.
+
+    Never treats BOSS contact-exchange request/result cards as candidate questions.
+    """
+    dialogue = [
+        m for m in (messages or [])
+        if m.get("role") in ("candidate", "recruiter")
+        and str(m.get("kind") or "text").strip().lower() == "text"
+        and str(m.get("text") or "").strip()
+        and not is_exchange_card_or_request_text(str(m.get("text") or ""))
+    ]
     if not dialogue:
         return "请结合岗位信息礼貌跟进候选人" if allow_fallback else ""
     if dialogue[-1]["role"] == "candidate":
@@ -372,6 +544,8 @@ class ElectronAutoReplyController:
         self._last_scan_at: str = ""
         self._last_activity: str = "自动回复待机中"
         self._active_candidate_label: str | None = None
+        self._wechat_ack_sent_convs: set[str] = set()
+        self._wechat_ack_rotation_counter: int = 0
         self._load_persisted_fingerprints()
 
     # ------------------------------------------------------------------ Persistence & Logging
@@ -394,6 +568,93 @@ class ElectronAutoReplyController:
                 for r in rows[-300:]:
                     if isinstance(r, dict) and r.get("turn_fingerprint"):
                         self._replied_fingerprints.add(str(r["turn_fingerprint"]))
+            ex_map = prefs.data.get("conversation_exchange_status") or {}
+            if isinstance(ex_map, dict):
+                for k, v in ex_map.items():
+                    if isinstance(v, dict) and v.get("wechat_ack_sent"):
+                        self._wechat_ack_sent_convs.add(str(k))
+        except Exception:
+            pass
+
+    def _has_sent_wechat_ack(self, *keys: str) -> bool:
+        clean_keys = [str(k or "").strip() for k in keys if str(k or "").strip()]
+        if not clean_keys:
+            return False
+        with self._state_lock:
+            if any(k in self._wechat_ack_sent_convs for k in clean_keys):
+                return True
+        try:
+            prefs = self._open_preferences()
+            ex_map = prefs.data.get("conversation_exchange_status")
+            if isinstance(ex_map, dict):
+                for k in clean_keys:
+                    entry = ex_map.get(k)
+                    if isinstance(entry, dict) and entry.get("wechat_ack_sent"):
+                        with self._state_lock:
+                            self._wechat_ack_sent_convs.add(k)
+                        return True
+        except Exception:
+            pass
+        return False
+
+    def _update_conversation_exchange_flags(
+        self,
+        *,
+        keys: list[str] | tuple[str, ...],
+        flags: dict[str, bool],
+        record_owner: str = "",
+        wechat_ack_sent: bool = False,
+    ) -> None:
+        clean_keys = [str(k or "").strip() for k in keys if str(k or "").strip()]
+        if not clean_keys:
+            return
+        if not any(flags.values()) and not wechat_ack_sent:
+            return
+        if wechat_ack_sent:
+            with self._state_lock:
+                for k in clean_keys:
+                    self._wechat_ack_sent_convs.add(k)
+        try:
+            prefs = self._open_preferences()
+            ex_map = prefs.data.setdefault("conversation_exchange_status", {})
+            if not isinstance(ex_map, dict):
+                ex_map = {}
+                prefs.data["conversation_exchange_status"] = ex_map
+            changed = False
+            for k in clean_keys:
+                prev = ex_map.get(k) if isinstance(ex_map.get(k), dict) else {}
+                updated = {
+                    "wechat_exchanged": bool(prev.get("wechat_exchanged")) or bool(flags.get("wechat_exchanged")),
+                    "phone_exchanged": bool(prev.get("phone_exchanged")) or bool(flags.get("phone_exchanged")),
+                    "resume_exchanged": bool(prev.get("resume_exchanged")) or bool(flags.get("resume_exchanged")),
+                    "wechat_ack_sent": bool(prev.get("wechat_ack_sent")) or bool(wechat_ack_sent),
+                    "record_owner": str(record_owner or prev.get("record_owner") or ""),
+                }
+                if updated != prev:
+                    ex_map[k] = updated
+                    changed = True
+            if len(ex_map) > 1200:
+                for old_k in list(ex_map.keys())[:-900]:
+                    ex_map.pop(old_k, None)
+                    changed = True
+            sent_list = prefs.data.get("sent_replies")
+            if isinstance(sent_list, list) and any(flags.values()):
+                key_set = set(clean_keys)
+                for row in sent_list:
+                    if not isinstance(row, dict):
+                        continue
+                    if record_owner and row.get("record_owner") and row.get("record_owner") != record_owner:
+                        continue
+                    if (
+                        str(row.get("conversation_key") or "").strip() in key_set
+                        or str(row.get("candidate_uid") or "").strip() in key_set
+                    ):
+                        for f_key in ("wechat_exchanged", "phone_exchanged", "resume_exchanged"):
+                            if flags.get(f_key) and not row.get(f_key):
+                                row[f_key] = True
+                                changed = True
+            if changed:
+                prefs.flush()
         except Exception:
             pass
 
@@ -697,6 +958,7 @@ class ElectronAutoReplyController:
         name_source: dict[str, Any] | None = None,
         name_owner: str = "",
         exchange_result: dict[str, Any] | None = None,
+        exchange_flags: dict[str, bool] | None = None,
     ) -> None:
         now_dt = self._clock().astimezone()
         now_cn = now_dt.astimezone(CN_TZ).strftime("%Y-%m-%d %H:%M:%S")
@@ -705,6 +967,11 @@ class ElectronAutoReplyController:
         if name_source is not None:
             self._observe_chat_name(name_owner, name_source, record=record_id)
         record_owner = self._business_record_owner(name_owner, name_source)
+        resolved_flags = detect_dialog_exchange_flags(
+            name_source,
+            exchange_result=exchange_result,
+            existing=exchange_flags,
+        )
         raw_exact_name = " ".join(
             llm_client.redact_pii(
                 str(
@@ -746,6 +1013,9 @@ class ElectronAutoReplyController:
                     "knowledge_track": track_label,
                     "needs_verification": bool(needs_verification),
                     "turn_fingerprint": turn_fingerprint,
+                    "wechat_exchanged": bool(resolved_flags.get("wechat_exchanged")),
+                    "phone_exchanged": bool(resolved_flags.get("phone_exchanged")),
+                    "resume_exchanged": bool(resolved_flags.get("resume_exchanged")),
                     "exchange_action": (
                         {
                             "triggered": bool(exchange_result.get("triggered")),
@@ -765,6 +1035,11 @@ class ElectronAutoReplyController:
             prefs.flush()
         except Exception:
             pass
+        self._update_conversation_exchange_flags(
+            keys=[conversation_key or "", candidate_uid or ""],
+            flags=resolved_flags,
+            record_owner=record_owner,
+        )
 
     def _persist_handoff(
         self,
@@ -1064,6 +1339,22 @@ class ElectronAutoReplyController:
         if not isinstance(dialog, dict) or not dialog.get("ok") or dialog.get("native_identity_conflict"):
             return {"ok": False, "uploaded": False, "reason": "invalid_or_conflicting_dialog"}
 
+        with contextlib.suppress(Exception):
+            obs_flags = detect_dialog_exchange_flags(dialog)
+            if any(obs_flags.values()):
+                obs_owner = self._business_record_owner(name_owner or self._candidate_name_scope(), dialog)
+                obs_linkage = sent_reply_chat_linkage(dialog, name_owner or archive_scope or self._candidate_name_scope())
+                self._update_conversation_exchange_flags(
+                    keys=[
+                        str(obs_linkage.get("conversation_key") or ""),
+                        str(obs_linkage.get("candidate_uid") or ""),
+                        str(dialog.get("native_conversation_id") or ""),
+                        str(dialog.get("conversation_id") or ""),
+                    ],
+                    flags=obs_flags,
+                    record_owner=obs_owner,
+                )
+
         d06_captured = 0
         d06_eligible = bool(archive_scope and can_archive_chat_dialog(dialog))
         if d06_eligible:
@@ -1194,23 +1485,13 @@ class ElectronAutoReplyController:
     @staticmethod
     def _candidate_already_provided_kinds(dialog: dict[str, Any]) -> set[str]:
         provided: set[str] = set()
-        msgs = list(dialog.get("messages") or [])
-        cand_msgs = [m for m in msgs if isinstance(m, dict) and m.get("role") == "candidate"]
-        try:
-            from reply_records import extract_contacts
-
-            contacts = extract_contacts(cand_msgs)
-            for kind in ("wechat", "phone", "resume"):
-                if (contacts.get(kind) or {}).get("value"):
-                    provided.add(kind)
-        except Exception:
-            pass
-        for item in dialog.get("all_messages") or dialog.get("archive_messages") or []:
-            if not isinstance(item, dict):
-                continue
-            if item.get("kind") == "attachment" and item.get("role") == "candidate":
-                if item.get("card_type") == "resume" or "简历" in str(item.get("card_text") or ""):
-                    provided.add("resume")
+        flags = detect_dialog_exchange_flags(dialog)
+        if flags.get("wechat_exchanged"):
+            provided.add("wechat")
+        if flags.get("phone_exchanged"):
+            provided.add("phone")
+        if flags.get("resume_exchanged"):
+            provided.add("resume")
         return provided
 
     def maybe_request_contact_exchange(
@@ -1600,15 +1881,161 @@ class ElectronAutoReplyController:
             self._log("warning", msg)
             return {"ok": False, "action": "manual", "reason": "human_draft_present", "message": msg}
 
-        question = extract_latest_candidate_question(messages, allow_fallback=force)
-        last_text_role = messages[-1].get("role") if messages else None
-        unverified_empty_turn = (not messages and not archive_messages and not selected_row_id
+        clean_messages = [
+            m for m in messages
+            if not (
+                isinstance(m, dict)
+                and is_exchange_card_or_request_text(str(m.get("text") or ""))
+            )
+        ]
+
+        # Req 8: If WeChat was just exchanged (agreed to candidate's request or WeChat result card
+        # observed alongside a lingering request card), NEVER send card text to RAG; send a natural
+        # rotating ask-candidate-to-add-us message once and mark wechat_exchanged = True.
+        linkage_pre = sent_reply_chat_linkage(dialog, name_owner or archive_scope)
+        conv_ack_keys = [
+            str(linkage_pre.get("conversation_key") or ""),
+            str(dialog.get("native_conversation_id") or ""),
+            conv_id,
+        ]
+        ack_already_sent = self._has_sent_wechat_ack(*conv_ack_keys)
+        if has_unacknowledged_wechat_exchange(dialog, ack_already_sent=ack_already_sent):
+            recruiter_recent = [
+                str(m.get("text") or "")
+                for m in clean_messages
+                if isinstance(m, dict) and m.get("role") == "recruiter"
+            ]
+            with self._state_lock:
+                rot_idx = self._wechat_ack_rotation_counter
+                self._wechat_ack_rotation_counter += 1
+            ack_reply = select_wechat_exchanged_ack_reply(
+                conv_key=str(linkage_pre.get("conversation_key") or conv_id),
+                recent_recruiter_texts=recruiter_recent,
+                rotation_index=rot_idx,
+            )
+            ack_flags = detect_dialog_exchange_flags(dialog, existing={"wechat_exchanged": True})
+            if preview_only:
+                self._log("info", f"[预览] 检测到已换微信，拟发送自然收微引导（{alias}）")
+                return {
+                    "ok": True,
+                    "preview_only": True,
+                    "action": "preview",
+                    "reason": "wechat_exchanged_ack",
+                    "candidate_alias": alias,
+                    "job_title": job_title,
+                    "question_summary": "[已交换微信]",
+                    "reply_text": llm_client.redact_pii(ack_reply),
+                    "segments": [llm_client.redact_pii(ack_reply)],
+                    "needs_verification": False,
+                    "wechat_exchanged": True,
+                    "message": f"检测到已交换微信，已生成自然收微引导预览（{alias}）",
+                }
+            if creason := check_cancel():
+                return {
+                    "ok": False,
+                    "action": "cancelled",
+                    "reason": f"cancelled:{creason}",
+                    "candidate_alias": alias,
+                    "job_title": job_title,
+                    "message": f"发送收微引导前已取消（{creason}）",
+                }
+            alert = self._safety_check(preflight=force, allow_recent_scan=False)
+            if alert is not None:
+                return {
+                    "ok": False,
+                    "action": "frozen",
+                    "reason": f"anomaly:{alert.get('code')}",
+                    "active_alert": alert,
+                    "message": f"发送收微引导前检测到异常/人机验证（{alert.get('code')}），已立即冻结",
+                }
+            safety_check = lambda: self._safety_check(preflight=force, allow_recent_scan=True)
+            send_options_ack: dict[str, Any] = {}
+            if row_only_ids:
+                send_options_ack["expected_row_identity"] = row_only_ids
+            operation_id = uuid.uuid4().hex
+            send_res = self.boss.send_chat_reply_segments(
+                [ack_reply],
+                expected_candidate_name=candidate_name,
+                expected_job_title=job_title,
+                expected_conversation_id=pane_conversation_id,
+                expected_selected_row_id=selected_row_id,
+                expected_messages=message_identity,
+                **native_identity,
+                safety_check_fn=safety_check,
+                cancel_check_fn=check_cancel,
+                **send_options_ack,
+            )
+            if not send_res.get("ok"):
+                err_reason = str(send_res.get("reason") or "send_failed")
+                if send_res.get("frozen") or err_reason.startswith("anomaly:"):
+                    return {
+                        "ok": False,
+                        "action": "frozen",
+                        "reason": err_reason,
+                        "active_alert": send_res.get("active_alert") or self.anomaly_monitor.active_alert_dict(),
+                        "message": f"发送收微引导期间触发异常冻结（{err_reason}）",
+                    }
+                return {
+                    "ok": False,
+                    "action": "error",
+                    "reason": err_reason,
+                    "message": f"发送收微引导失败（{alias}）：{err_reason}",
+                }
+            if self.operation_counts and session_is_current():
+                self.operation_counts.confirm(operation_session, "replied", operation_id)
+            rec_owner_ack = self._business_record_owner(name_owner, dialog)
+            self._update_conversation_exchange_flags(
+                keys=[*conv_ack_keys, str(linkage_pre.get("candidate_uid") or "")],
+                flags=ack_flags,
+                record_owner=rec_owner_ack,
+                wechat_ack_sent=True,
+            )
+            ack_fp = compute_turn_fingerprint(conv_id, [*clean_messages, {"role": "recruiter", "text": ack_reply}])
+            with self._state_lock:
+                self._replied_fingerprints.add(ack_fp)
+                self._stats["replied"] += 1
+            self._persist_sent_reply(
+                candidate_alias=alias,
+                candidate_name=linkage_pre["candidate_name"],
+                source_name_masked=linkage_pre["source_name_masked"],
+                account_key=linkage_pre["account_key"],
+                conversation_key=linkage_pre["conversation_key"],
+                candidate_uid=linkage_pre["candidate_uid"],
+                job_title=job_title,
+                question_summary="[已交换微信]",
+                reply_text=ack_reply,
+                needs_verification=False,
+                turn_fingerprint=ack_fp,
+                run_id=run_id,
+                name_source=dialog,
+                name_owner=name_owner,
+                exchange_flags=ack_flags,
+            )
+            self._log("info", f"检测到已换微信，已向 {alias}（{job_title}）发送自然收微引导并标记已换微信")
+            return {
+                "ok": True,
+                "preview_only": False,
+                "action": "replied",
+                "reason": "wechat_exchanged_ack",
+                "candidate_alias": alias,
+                "job_title": job_title,
+                "question_summary": "[已交换微信]",
+                "reply_text": llm_client.redact_pii(ack_reply),
+                "segments": [llm_client.redact_pii(ack_reply)],
+                "needs_verification": False,
+                "wechat_exchanged": True,
+                "message": f"已向 {alias} 发送自然收微引导（请对方主动添加微信）",
+            }
+
+        question = extract_latest_candidate_question(clean_messages, allow_fallback=force)
+        last_text_role = clean_messages[-1].get("role") if clean_messages else None
+        unverified_empty_turn = (not clean_messages and not archive_messages and not selected_row_id
                                  and not native_identity["expected_native_conv_id"])
         if unverified_empty_turn or (not force and (not question or last_text_role != "candidate" or last_kind in card_kinds)):
-            if not messages and not archive_messages:
+            if not clean_messages and not archive_messages:
                 skip_reason = "no_messages_extracted"
                 detail = "未读取到聊天消息"
-            elif messages and last_text_role != "candidate":
+            elif clean_messages and last_text_role != "candidate":
                 skip_reason = "latest_message_not_candidate"
                 detail = "最新文本消息不是候选人发送"
             else:
@@ -1622,7 +2049,7 @@ class ElectronAutoReplyController:
                 "message": f"会话 {alias} {detail}，已跳过自动回复",
             }
 
-        turn_fp = compute_turn_fingerprint(conv_id, messages)
+        turn_fp = compute_turn_fingerprint(conv_id, clean_messages)
         if not force and not preview_only:
             if turn_fp in self._replied_fingerprints:
                 log_request(ok=False, reason="already_replied_turn")
@@ -1651,17 +2078,22 @@ class ElectronAutoReplyController:
                 "message": f"自动回复已取消（{creason}）",
             }
 
-        # Ensure messages is non-empty for Cloud.generate even when force=True on an empty/new dialog
         effective_messages = (
-            messages
-            if messages
+            clean_messages
+            if clean_messages
             else [{"id": "synthetic-force-0", "role": "candidate", "text": question or "您好，我想了解这个岗位", "kind": "text"}]
         )
         snapshot = {
             "_candidate_owner": name_owner,
             "conversation_id": conv_id,
             "candidate_name": candidate_name,
-            "candidate_uid": conv_id,
+            "candidate_uid": str(
+                dialog.get("native_candidate_id")
+                or dialog.get("native_geek_id")
+                or conv_id
+            ),
+            "native_candidate_id": str(dialog.get("native_candidate_id") or ""),
+            "native_geek_id": str(dialog.get("native_geek_id") or ""),
             "candidate_gender": str(dialog.get("candidate_gender") or ""),
             "job_id": str(mapping_info.get("job_id") or "global"),
             "job_title": job_title,
@@ -1683,6 +2115,7 @@ class ElectronAutoReplyController:
             "platform_job_id": mapping_info.get("job_id"),
             "platform_company_id": mapping_info.get("company_id"),
             "wechat_already_requested": bool(exchange_counts.get("wechat")),
+            "allow_opportunistic_wechat_guidance": True,
         }
         log_request(
             ok=True, title_state=_chat_title_state(snapshot["job_title"]),
@@ -1809,11 +2242,9 @@ class ElectronAutoReplyController:
                     "question_summary": llm_client.redact_pii(question)[:160],
                     "message": f"知识库未返回可发送的回复文本（{alias}）",
                 }
-            while len(segments) > 3:
-                if len(segments[0]) <= 16:
-                    segments = [f"{segments[0]}，{segments[1]}", *segments[2:]]
-                else:
-                    segments = [*segments[:2], " ".join(segments[2:])]
+            from segmentation import balance_reply_segments
+
+            segments = balance_reply_segments(segments, max_segments=3)
 
             full_reply_text = " ".join(segments)
             needs_verification = bool(gen_result.get("needs_verification", False))
@@ -1984,7 +2415,11 @@ class ElectronAutoReplyController:
                     effects = gen_result.get("deferred_platform_effects")
                     if archive_scope and isinstance(effects, dict):
                         effects["ingest_chat"] = False
-                    cloud_cli.commit_deferred_side_effects(gen_result, sent_reply_text=full_reply_text)
+                    cloud_cli.commit_deferred_side_effects(
+                        gen_result,
+                        sent_reply_text=full_reply_text,
+                        sent_reply_segments=segments,
+                    )
             if hasattr(cloud_cli, "flush_platform_hooks"):
                 with contextlib.suppress(Exception):
                     cloud_cli.flush_platform_hooks(timeout=1.5)
@@ -2007,11 +2442,12 @@ class ElectronAutoReplyController:
             safety_check_fn=safety_check,
             cancel_check_fn=check_cancel,
         )
-        # Re-sync updated dialog history (including the newly sent reply & any exchange card).
+        post_dialog_for_flags: dict[str, Any] = dialog
         if not preview_only and session_is_current():
             with contextlib.suppress(Exception):
                 post_dialog = self.boss.read_current_chat_dialog(known_job_titles=self._known_boss_job_titles())
                 if post_dialog.get("ok") and not post_dialog.get("native_identity_conflict"):
+                    post_dialog_for_flags = post_dialog
                     self.sync_opened_dialog_history(
                         post_dialog,
                         mapping_info=mapping_info,
@@ -2030,6 +2466,11 @@ class ElectronAutoReplyController:
             if needs_verification:
                 self._stats["fallback_replied"] += 1
         linkage = sent_reply_chat_linkage(dialog, name_owner or archive_scope)
+        merged_ex_flags = detect_dialog_exchange_flags(
+            post_dialog_for_flags,
+            exchange_result=exchange_result,
+            existing=detect_dialog_exchange_flags(dialog),
+        )
         self._persist_sent_reply(
             candidate_alias=alias,
             candidate_name=linkage["candidate_name"],
@@ -2046,6 +2487,7 @@ class ElectronAutoReplyController:
             name_source=dialog,
             name_owner=name_owner,
             exchange_result=exchange_result,
+            exchange_flags=merged_ex_flags,
         )
         self._emit_queue_event(pending_count=0, candidate_label=None)
 
@@ -2222,8 +2664,15 @@ class ElectronAutoReplyController:
                     )
                 if cur_dlg.get("ok") and not cur_dlg.get("closed") and not str(cur_dlg.get("draft") or "").strip():
                     msgs = cur_dlg.get("messages") or []
-                    if msgs and msgs[-1].get("role") == "candidate":
-                        fp = compute_turn_fingerprint(str(cur_dlg.get("conversation_id") or ""), msgs)
+                    cur_cid = str(cur_dlg.get("conversation_id") or "")
+                    cur_ack_done = self._has_sent_wechat_ack(
+                        str(cur_dlg.get("native_conversation_id") or ""),
+                        cur_cid,
+                    )
+                    if has_unacknowledged_wechat_exchange(cur_dlg, ack_already_sent=cur_ack_done):
+                        targets.append(selected_item)
+                    elif msgs and msgs[-1].get("role") == "candidate":
+                        fp = compute_turn_fingerprint(cur_cid, msgs)
                         if fp not in self._replied_fingerprints and fp not in self._unconfirmed_turns:
                             targets.append(selected_item)
 
