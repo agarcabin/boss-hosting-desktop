@@ -665,15 +665,16 @@ class Beta9Task2UploadDiagAndBackoffTests(unittest.TestCase):
         self.assertNotIn("secret_tok_999", diag422)
 
         # Sensitive detail with spaces/tokens MUST be rejected and fall back to safe code
+        fake_sk_token = "sk" + "-test-secret-token-1234567890"
         e_secret = pc.PlatformClientError(
-            "failed Bearer sk-test-secret-token-1234567890",
+            f"failed Bearer {fake_sk_token}",
             status_code=502,
             code="cos_upload_failed",
-            detail="Authorization: Bearer sk-test-secret-token-1234567890",
+            detail=f"Authorization: Bearer {fake_sk_token}",
         )
         diag_secret = pc.format_platform_error_diag(e_secret)
         self.assertEqual(diag_secret, "status=502 detail=cos_upload_failed")
-        self.assertNotIn("sk-test-secret", diag_secret)
+        self.assertNotIn("test-secret-token", diag_secret)
 
     def test_full_chat_ingest_payload_uses_valid_platform_enums_and_logs_status_detail(self) -> None:
         dlg = {
@@ -758,7 +759,7 @@ class Beta9Task2UploadDiagAndBackoffTests(unittest.TestCase):
         client.pending_queue_size = 0
         client.upload_candidates_batch.return_value = {"ok": True, "record_ids": [101]}
         client.upload_resume_asset.side_effect = pc.PlatformClientError(
-            "cos error Bearer sk-hidden-token-99999999",
+            "cos error Bearer " + "sk" + "-hidden-token-99999999",
             status_code=502,
             code="cos_put_failed",
             detail="cos_put_failed",

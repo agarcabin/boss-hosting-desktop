@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v0.3.1-beta.9`（`beta`，纪元 2）。
+- **本机快测版**：`v0.3.1-beta.10`（`beta`，纪元 2）。
 - **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
@@ -22,7 +22,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.9）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.10）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -72,9 +72,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.9）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.9）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.9）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.10）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.10）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.10）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── dock_manager.rs         # BOSS 窗口外部伴生磁吸、独立登录窗与 `hud_bar` 主屏顶部定位
@@ -86,7 +86,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.1-beta.9、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.3.1-beta.10、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -131,7 +131,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.9`，Windows 清单为 `0.3.1.9`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.10`，Windows 清单为 `0.3.1.10`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -144,7 +144,7 @@ boss-hosting-desktop/
 
 - 已发布 beta.22 的内置升级入口遇到引擎锁可能拆散旧目录。固定路径安装使用独立恢复工具和官方发行包。恢复工具使用 Windows 扩展路径读取旧包、保存快照并原子归档事务，支持含中文和空格的深目录。修复版脚本使用同卷原子重命名和旧组件摘要清单，成功后保留完整旧配对备份。操作说明见[便携版升级与恢复](BETA22-PORTABLE-RECOVERY.md)。
 - **Beta 更新开关**：设置页新增「检测 Beta 版本更新」（`check_beta_updates`），默认不勾选（`false`），持久化保存在 `settings.json`。
-- **后台非阻塞自动更新检查与准备**：`system.self_check` 在 8 项快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.9`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
+- **后台非阻塞自动更新检查与准备**：`system.self_check` 在 8 项快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.10`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
 - **关键防回退保护**：明确拦截历史预重置归档 `v0.1.0`（结合已知旧包 SHA-256、纪元截止时间 `2026-12-11T04:00:00Z` 与 `epoch >= 2` 校验），确保 `v0.0.1+` 绝不会误判旧 `v0.1.0` 为新版触发回退。
 - **安全下载与热更新**。便携 Beta.21 及后续版本从官方发布校验文件取得 ZIP 的 SHA-256。脚本在隔离暂存目录检查文件清单和摘要，再运行暂存宿主的只读配对预检。预检通过后才获取安装锁并成对替换宿主与引擎，保留 `runtime/` 和引擎目录外的配置。替换或启动调用失败时恢复上一对文件。恢复受阻时保留备份及恢复说明，释放锁后可用同一脚本重试。安装版启动已校验的 NSIS 升级包。
 - **Windows PowerShell 摘要兼容性**。应用脚本使用 .NET 流式计算 SHA-256，避免 Windows PowerShell 5.1 从 `pwsh` 继承模块路径时无法解析 `Get-FileHash`。暂存全量文件和安装卷上的宿主及引擎副本均须通过原有摘要比对。
@@ -207,6 +207,8 @@ boss-hosting-desktop/
 ---
 
 ## 三、当前待办与端云联调注意事项
+
+**0.3.1-beta.10 本机快测**。全面核查并修复桌面端截图简历弹窗「关键词标注」红绿框坐标缩放缺陷（后端 `engine/resume_ocr.py` 输出归一化 `[0.0, 1.0]` 坐标，实测 `%LOCALAPPDATA%\BossHostingDesktop\ledger.sqlite3` 确认全部 `resume_highlights` 为归一化浮点坐标，而原 `ResumeScreenshotModal.tsx` `getPositionedHighlights()` 误除以 `image_width`/`image_height` 导致所有红绿框被缩聚挤在左上角 `(0.02%, 0.02%)`；现改为自动识别归一化 `[0, 1]` 并直接乘 `100%` 定位、同时向后兼容像素坐标，保持「关键词标注」默认开启并在打开/切换候选人时自动重置为 `true`，补充 `.resume-hl-layer` `z-index` 与贴顶角标防裁切样式）；全仓升至 `0.3.1-beta.10`（`app.manifest` `0.3.1.10`）并完成本机快编成对覆盖安装与三项实机复验。完整 Windows 制品仍走双分支打包流程。
 
 **0.3.1-beta.9 本机快测**。根治休息后切岗 UIA 句柄失效（COM `-2147220992`）导致的 `recommend_job_mapping_mismatch` 自暂停（`select_recommend_job()` 改为直读活树头部、遇 `-2147220992`/`uia3_action_dispatch_failed` 丢弃陈旧句柄并重新绑定窗口/文档与枚举下拉控件、降级经最新校验 `BoundingRectangle` 坐标点击，并在多轮重试间刷新推荐页；`electron_greeting_loop` 在切岗失败时严禁落入旧岗继续扫描/处理候选人，打招呼前偶发错岗优先关闭旧岗简历自动触发切岗纠偏核验，仅多轮耗尽后才安全暂停并展示清晰中文提示）；修复全量聊天记录上传 `_build_full_ingest_messages()` 与 `ingest_chat()` 中 `source`/`sent_status="observed"` 导致的 HTTP 422 枚举不匹配；全链路补全脱敏 `PlatformClientError` 诊断（明确输出 `status=<HTTP状态码> detail=<简短服务端错误码>`，覆盖聊天记录与简历截图上传）；为 `boss_history_cache_flush` 持久化 `403` 增加指数退避（120s 起步封顶 3600s）与重复 WARN 降噪，并在平台恢复或重新登录后自动解除退避冲刷；全仓版本号统一升至 `0.3.1-beta.9`（`app.manifest` `0.3.1.9`）并完成本机快编成对覆盖安装与三项实机复验。完整 Windows 制品仍走双分支打包流程。
 
@@ -295,6 +297,19 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.3.1-beta.10` — `2026-12-18`（修复截图简历「关键词标注」归一化坐标缩放缺陷并确保默认勾选开启与层级清晰）
+
+- **前后端链路与本机实测核查（`%LOCALAPPDATA%\BossHostingDesktop\ledger.sqlite3`）**：
+  - 只读核查本机台账 `assessments` 表实跑记录，确认 `engine/resume_ocr.py` `build_resume_highlights()` 产出的 `resume_highlights`（`version: 1`、`image_width`、`image_height`、`items`）中 `x/y/w/h` 为 `[0.0, 1.0]` 归一化比例坐标，且 `run.greeting_records`、`run.status.recent_outcomes` 与 `run.resume_image` 返回字段与 `apps/desktop/src/types/ipc.ts` 100% 一致；
+  - 排查 `apps/desktop/src/components/ResumeScreenshotModal.tsx`、`GreetingTab.tsx`、`HostingTab.tsx` 确认无 `localStorage` 关闭偏好残留，`showHighlights` 初始值为 `true` 且在打开弹窗/切换候选人时于 `useEffect` 重置为 `true`；
+  - **定位渲染根因**：`ResumeScreenshotModal.tsx` `getPositionedHighlights()` 对所有坐标一律执行 `(x / imgW) * 100` 与 `(y / imgH) * 100`，导致真实归一化坐标（如 `x=0.2866, y=0.3356`、`image_width=1140, image_height=1460`）被二次除缩成 `0.025% × 0.023%` 并挤在左上角 `(0%, 0%)`，用户视觉上无法看到正确位置的红绿框。
+- **前端渲染与样式修复**：
+  - `apps/desktop/src/components/ResumeScreenshotModal.tsx`：新增 `isNormalizedHighlightPayload()`，对归一化 `[0.0, 1.0]` 坐标直接按 `val * 100%` 定位（兼容缺失宽高场景），同时保留大于 `1.0` 的像素坐标 `/ imgW * 100%` 向后兼容；近顶边高亮（`topPct < 3%`）角标自动内收（`resume-hl-corner--inside`）防被滚动容器上缘裁切；
+  - `apps/desktop/src/styles/app.css`：为 `.resume-hl-layer` 显式设置 `z-index: 2`、激活/悬停高亮框设置 `z-index: 3`、`.resume-hl-corner` 增加 `pointer-events: none` 与 `.resume-stage-scroll` 增加 `padding-top: 14px`（严守零 `transition: all`）；
+  - `apps/desktop/tests/wave2a_ui_features.test.ts`：补充基于真实 `ledger.sqlite3` 归一化坐标契约、`aria-pressed="true"` 默认开启、`resume-highlight-layer` 渲染位置、像素坐标兼容及 CSS 层级检查的单测。
+- **全仓版本升至 `0.3.1-beta.10`、本机快编覆盖安装与复验**：
+  - 全仓 8 处版本号/锁文件/清单与前端回退常量统一升至 `0.3.1-beta.10`（`app.manifest` `0.3.1.10`），提交至 `agarcabin/fix-030-desktop-integration` 并快进本地 `beta` 分支（`main` 零改动），完成本机 GNU 快编成对覆盖安装与三项安装后核验。
 
 ### `v0.3.1-beta.9` — `2026-12-18`（根治休息后切岗 UIA 失效自暂停、修复全量聊天上传 422 枚举并补全脱敏错误日志与 403 指数退避）
 

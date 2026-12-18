@@ -74,15 +74,34 @@ export function formatHighlightBadge(item: ResumeHighlightItem): string {
   return item.kind === 'negative' ? '减分' : '命中';
 }
 
+export function isNormalizedHighlightPayload(highlights: ResumeHighlights): boolean {
+  if (!Array.isArray(highlights.items) || highlights.items.length === 0) {
+    return true;
+  }
+  return !highlights.items.some((item) => {
+    const x = Number(item.x);
+    const y = Number(item.y);
+    const w = Number(item.w);
+    const h = Number(item.h);
+    return (
+      (Number.isFinite(x) && x > 1.001) ||
+      (Number.isFinite(y) && y > 1.001) ||
+      (Number.isFinite(w) && w > 1.001) ||
+      (Number.isFinite(h) && h > 1.001)
+    );
+  });
+}
+
 export function getPositionedHighlights(
   highlights?: ResumeHighlights | null,
 ): PositionedResumeHighlight[] {
   if (!highlights || !Array.isArray(highlights.items) || highlights.items.length === 0) {
     return [];
   }
+  const normalized = isNormalizedHighlightPayload(highlights);
   const imgW = Number(highlights.image_width || 0);
   const imgH = Number(highlights.image_height || 0);
-  if (imgW <= 0 || imgH <= 0) {
+  if (!normalized && (imgW <= 0 || imgH <= 0)) {
     return [];
   }
 
@@ -97,10 +116,16 @@ export function getPositionedHighlights(
       return;
     }
     if (w <= 0 || h <= 0) return;
-    const leftPct = clampPct((x / imgW) * 100);
-    const topPct = clampPct((y / imgH) * 100);
-    const widthPct = Math.max(1.5, Math.min(100 - leftPct, (w / imgW) * 100));
-    const heightPct = Math.max(1.2, Math.min(100 - topPct, (h / imgH) * 100));
+    const rawLeftPct = normalized ? x * 100 : (x / imgW) * 100;
+    const rawTopPct = normalized ? y * 100 : (y / imgH) * 100;
+    const rawWidthPct = normalized ? w * 100 : (w / imgW) * 100;
+    const rawHeightPct = normalized ? h * 100 : (h / imgH) * 100;
+    const roundPct = (val: number) => Math.round(val * 10000) / 10000;
+    const leftPct = roundPct(clampPct(rawLeftPct));
+    const topPct = roundPct(clampPct(rawTopPct));
+    const widthPct = roundPct(Math.min(100 - leftPct, Math.max(1.5, rawWidthPct)));
+    const heightPct = roundPct(Math.min(100 - topPct, Math.max(1.2, rawHeightPct)));
+    if (widthPct <= 0 || heightPct <= 0) return;
     out.push({
       item,
       index,
@@ -440,7 +465,11 @@ export function ResumeScreenshotModal({
                             setSelectedHighlightIdx((cur) => (cur === hl.index ? null : hl.index))
                           }
                         >
-                          <span className={`resume-hl-corner resume-hl-corner--${hl.item.kind}`}>
+                          <span
+                            className={`resume-hl-corner resume-hl-corner--${hl.item.kind} ${
+                              hl.topPct < 3 ? 'resume-hl-corner--inside' : ''
+                            }`.trim()}
+                          >
                             {hl.badgeText}
                           </span>
                         </button>

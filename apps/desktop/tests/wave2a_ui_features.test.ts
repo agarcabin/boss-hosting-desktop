@@ -15,7 +15,11 @@ import {
   ORDERED_SELF_CHECK_STEP_IDS,
   SELF_CHECK_STEP_ANIMATION_MS,
 } from '../src/lib/selfCheckQueue.ts';
-import type { ResumeScreenshotModal } from '../src/components/ResumeScreenshotModal.tsx';
+import type {
+  getPositionedHighlights,
+  PositionedResumeHighlight,
+  ResumeScreenshotModal,
+} from '../src/components/ResumeScreenshotModal.tsx';
 import type {
   BossJobMappingPanel,
   isValidFollowupTime as ValidTimeFn,
@@ -125,13 +129,14 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
     try {
       const mod = (await vite.ssrLoadModule('/src/components/ResumeScreenshotModal.tsx')) as {
         ResumeScreenshotModal: typeof ResumeScreenshotModal;
+        getPositionedHighlights: typeof getPositionedHighlights;
         resolveResumeImageSource: (
           rec: Pick<GreetingRecordItem, 'resume_image_url'>,
           localDataUrl: string | null,
           imageLoadFailed?: boolean,
         ) => { src: string | null; source: 'local' | 'cloud' | 'none' };
       };
-      const { ResumeScreenshotModal: Modal, resolveResumeImageSource } = mod;
+      const { ResumeScreenshotModal: Modal, getPositionedHighlights: positionHighlights, resolveResumeImageSource } = mod;
 
       // Priority: local WebP > cloud COS > none
       assert.deepEqual(
@@ -247,6 +252,73 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
       );
       assert.match(noImgHtml, /data-testid="resume-fallback-panel"/);
       assert.match(noImgHtml, /5年机械加工经验/);
+
+      // 4) Normalized [0.0, 1.0] coordinates from real engine/resume_ocr.py output must map to exact percentages (not / image_width!)
+      const normalizedRecord: GreetingRecordItem = {
+        ...baseRecord,
+        id: 'rec-normalized',
+        resume_highlights: {
+          version: 1,
+          image_width: 1140,
+          image_height: 1460,
+          items: [
+            {
+              keyword: '普工',
+              kind: 'positive',
+              score_delta: 60,
+              label: '+60',
+              source_text: '抚州丨普工/操作工丨行业不限丨5-8K',
+              x: 0.2866,
+              y: 0.3356,
+              w: 0.0548,
+              h: 0.0199,
+            },
+            {
+              keyword: '兼职',
+              kind: 'negative',
+              score_delta: -10,
+              label: '-10',
+              source_text: '在此期间兼职开叉车多',
+              x: 0.7768,
+              y: 0.012,
+              w: 0.0504,
+              h: 0.0212,
+            },
+          ],
+        },
+      };
+      const normPositioned: PositionedResumeHighlight[] = positionHighlights(normalizedRecord.resume_highlights);
+      assert.equal(normPositioned.length, 2);
+      assert.ok(Math.abs(normPositioned[0].leftPct - 28.66) < 0.01);
+      assert.ok(Math.abs(normPositioned[0].topPct - 33.56) < 0.01);
+      assert.ok(Math.abs(normPositioned[0].widthPct - 5.48) < 0.01);
+      assert.ok(Math.abs(normPositioned[0].heightPct - 1.99) < 0.01);
+
+      // Backward-compatible pixel coordinates (> 1.0) still scale via image_width / image_height
+      const pixelPositioned = positionHighlights(baseRecord.resume_highlights);
+      assert.equal(pixelPositioned.length, 2);
+      assert.ok(Math.abs(pixelPositioned[0].leftPct - 10) < 0.01);
+      assert.ok(Math.abs(pixelPositioned[0].topPct - 12) < 0.01);
+      assert.ok(Math.abs(pixelPositioned[0].widthPct - 27.5) < 0.01);
+      assert.ok(Math.abs(pixelPositioned[0].heightPct - 3.6) < 0.01);
+
+      const htmlNormalized = renderToStaticMarkup(
+        createElement(Modal, {
+          record: normalizedRecord,
+          initialLocalDataUrl: 'data:image/webp;base64,AAAA',
+          onClose: () => {},
+        }),
+      );
+      assert.match(htmlNormalized, /aria-pressed="true"[^>]*data-testid="resume-highlight-toggle"/);
+      assert.match(htmlNormalized, /data-testid="resume-highlight-layer"/);
+      assert.match(htmlNormalized, /left:28\.66%/);
+      assert.match(htmlNormalized, /top:33\.56%/);
+      assert.match(htmlNormalized, /resume-hl-corner--inside/);
+
+      // Ensure CSS highlight layer stacking & zero transition: all
+      const cssAfter = readFileSync(resolve(DESKTOP_ROOT, 'src/styles/app.css'), 'utf-8');
+      assert.doesNotMatch(cssAfter, /transition\s*:\s*all\b/i);
+      assert.match(cssAfter, /\.resume-hl-layer\s*\{[^}]*z-index:\s*2/i);
     } finally {
       await vite.close();
     }

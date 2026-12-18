@@ -5333,6 +5333,7 @@ body.is-hud-window #root {
   overflow: auto;
   display: flex;
   justify-content: center;
+  padding-top: 14px;
 }
 
 .resume-stage-frame {
@@ -5354,6 +5355,7 @@ body.is-hud-window #root {
 .resume-hl-layer {
   position: absolute;
   inset: 0;
+  z-index: 2;
   pointer-events: none;
 }
 
@@ -5373,6 +5375,7 @@ body.is-hud-window #root {
 
 .resume-hl-box--positive.is-active,
 .resume-hl-box--positive:hover {
+  z-index: 3;
   background: rgba(22, 163, 74, 0.24);
   box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.35);
 }
@@ -5384,6 +5387,7 @@ body.is-hud-window #root {
 
 .resume-hl-box--negative.is-active,
 .resume-hl-box--negative:hover {
+  z-index: 3;
   background: rgba(220, 38, 38, 0.26);
   box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.35);
 }
@@ -5399,7 +5403,13 @@ body.is-hud-window #root {
   border-radius: 3px;
   color: #ffffff;
   white-space: nowrap;
+  pointer-events: none;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);
+}
+
+.resume-hl-corner--inside {
+  top: 1px;
+  right: 1px;
 }
 
 .resume-hl-corner--positive {
