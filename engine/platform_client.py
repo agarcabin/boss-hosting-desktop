@@ -3125,6 +3125,28 @@ class PlatformClient:
             raise ValueError("error_report_title_required")
         return self._request_json("POST", "/error-reports", body=payload, auth_required=True)
 
+    def ingest_boss_history(self, kind: str, body: dict[str, Any], *, expected_person) -> dict[str, Any]:
+        """Submit a verified BOSS history batch and recognize older platform deployments."""
+        if kind not in ("open-jobs", "monthly"):
+            raise ValueError("invalid BOSS history kind")
+        owner = self._performance_owner()
+        if self.offline_mode or self.is_guest or not owner:
+            return {"ok": False, "code": "local_only"}
+        if expected_person != self.operation_person_stamp():
+            return {"ok": False, "code": "performance_owner_changed"}
+        try:
+            result = self._request_json(
+                "POST", f"/performance/boss/{kind}/ingest", body=body,
+                telemetry_owner=owner, operation_person=expected_person, timeout_seconds=5,
+            )
+        except PlatformClientError as exc:
+            code = "endpoint_unavailable" if exc.status_code in (404, 405) else "upload_failed"
+            return {"ok": False, "code": code, "status_code": exc.status_code}
+        count = result.get("saved_count") if isinstance(result, dict) else None
+        if type(count) is not int or count != len(body["items"]):
+            return {"ok": False, "code": "receipt_unverified"}
+        return {"ok": True, "saved_count": count}
+
     def ingest_daily_performance(
         self,
         *,

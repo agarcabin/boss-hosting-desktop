@@ -46,6 +46,7 @@ if _REPLY_BACKEND not in sys.path:
 
 from adapters.boss_electron import (  # noqa: E402
     BossElectronAdapter,
+    MONTHLY_METRIC_COLUMNS,
     NativeLoginRequired,
     is_closed_job_title,
     match_recommend_job_title as BossElectronAdapter_match_job,
@@ -155,6 +156,7 @@ class SidecarServer:
         self._record_identity_timeout_seconds = 3.0
         self._boss_ui_lock = threading.RLock()
         self._performance_sync_lock = threading.Lock()
+        self._boss_history_lock = threading.Lock()
         self._logs: deque[dict[str, Any]] = deque(maxlen=max(50, int(max_log_entries)))
         self._log_seq = 0
         self._connections: set[protocol.RpcConnection] = set()
@@ -1313,6 +1315,7 @@ class SidecarServer:
         allow_navigation: bool = True,
         request=None,
         require_idle: bool = False,
+        backfill_monthly: bool = False,
     ) -> dict[str, Any]:
         sequence, origin, interruptions = request if request is not None else self._begin_performance_request()
 
@@ -1326,7 +1329,7 @@ class SidecarServer:
                 return self._performance_unavailable()
             return self._collect_and_sync_performance(
                 force=force, stat_date=stat_date, collect_per_job=collect_per_job, allow_navigation=allow_navigation,
-                origin=origin, current=current, require_idle=require_idle,
+                origin=origin, current=current, require_idle=require_idle, backfill_monthly=backfill_monthly,
             )
 
     def _clear_performance_snapshot(self):
@@ -1345,7 +1348,7 @@ class SidecarServer:
 
     def _collect_and_sync_performance(
         self, *, force: bool, stat_date: str | None, collect_per_job: bool, allow_navigation: bool,
-        origin, current, require_idle: bool = False,
+        origin, current, require_idle: bool = False, backfill_monthly: bool = False,
     ) -> dict[str, Any]:
         requested_date = str(stat_date or "").strip()
         today_iso = platform_mod._china_today_iso()
@@ -1402,6 +1405,9 @@ class SidecarServer:
         captured_date: str | None = None
         day_changed = False
         verified = False
+        monthly = {}
+        monthly_yesterday = {}
+        monthly_fn = getattr(self.boss, "collect_monthly_performance", None)
         for attempt in range(2):
             if attempt:
                 # A verification failure or a midnight rollover changes what "yesterday" means:
@@ -1414,7 +1420,21 @@ class SidecarServer:
                     return {**self._performance_unavailable(), **self._boss_ui_hosting_busy()}
                 if not collection_current():
                     return self._performance_unavailable()
-                collected = dict(
+                if (attempt == 0 and backfill_monthly and require_idle and allow_navigation
+                        and target_date == yesterday and callable(monthly_fn)):
+                    with self._lock:
+                        jobs = list(self._published_jobs) if self._published_jobs_date == today_iso else []
+                        meta = dict(self._published_jobs_meta)
+                    try:
+                        has_job_list = collect_per_job and "job_management" in meta.get("sources", [])
+                        monthly = monthly_fn(
+                            jobs if has_job_list else [], today=today_iso, allow_navigation=allow_navigation,
+                            job_account=(meta.get("boss_account_id") or "", meta.get("observed_account_label") or ""),
+                        )
+                    except Exception as exc:
+                        self.log("warn", "boss_electron", f"boss_monthly_collect_failed type={type(exc).__name__}")
+                from_monthly = self._monthly_legacy_snapshot(monthly, target_date)
+                collected = from_monthly if from_monthly else dict(
                     collect_fn(
                         stat_date=target_date,
                         collect_per_job=collect_per_job,
@@ -1423,6 +1443,15 @@ class SidecarServer:
                 )
             if not collection_current():
                 return self._performance_unavailable()
+            if monthly and platform_mod._china_today_iso() == today_iso:
+                monthly_yesterday = next(
+                    ({key: row[key] for key in MONTHLY_METRIC_COLUMNS.values()}
+                     for scope in monthly.get("scopes", []) if not scope.get("boss_job_title")
+                     for row in scope["items"] if row["stat_date"] == target_date),
+                    {},
+                )
+                self._save_monthly_backfill(monthly, origin.person, today_iso)
+                monthly = {}
             captured_date = collected.get("captured_stat_date")
             day_changed = platform_mod._china_today_iso() != today_iso
             verified = (
@@ -1529,6 +1558,7 @@ class SidecarServer:
             "records_count": sum(item.get("collection_status") != "failed" for item in records),
             "per_job_count": int(collected.get("per_job_count") or 0),
             "all_jobs_metrics": metrics,
+            "monthly_yesterday_metrics": monthly_yesterday,
             "dashboard_uploaded": dashboard_result == "applied",
             "dashboard_result": dashboard_result,
             "owner": origin.person[0],
@@ -1586,7 +1616,82 @@ class SidecarServer:
             stat_date=str(params.get("stat_date") or "").strip() or None,
             collect_per_job=bool(params.get("collect_per_job", True)),
             allow_navigation=bool(params.get("allow_navigation", True)),
+            require_idle=True,
         )
+
+    @staticmethod
+    def _monthly_legacy_snapshot(monthly, target_date):
+        records = []
+        for scope in monthly.get("scopes", []):
+            row = next((row for row in scope["items"] if row["stat_date"] == target_date), {})
+            metrics = {key: row[key] for key in platform_mod._PERFORMANCE_COUNTS if key in row}
+            if len(metrics) != len(platform_mod._PERFORMANCE_COUNTS):
+                continue
+            title = scope.get("boss_job_title")
+            record = {"scope_type": "per_job" if title else "all_jobs", **metrics}
+            if title:
+                record["boss_job_title"] = title
+            if scope.get("boss_job_id"):
+                record["boss_job_id"] = scope["boss_job_id"]
+            records.append(record)
+        if not any(record["scope_type"] == "all_jobs" for record in records):
+            return {}
+        return {"ok": True, "date_selected": True, "captured_stat_date": target_date,
+                "boss_account_label": monthly.get("boss_account_label"),
+                "boss_account_id": monthly.get("boss_account_id"), "records": records,
+                "per_job_count": sum(record["scope_type"] == "per_job" for record in records)}
+
+    def _save_boss_history(self, kind, body, person, period):
+        if not body["items"] or person != self.platform_client.operation_person_stamp():
+            return
+        account = body.get("boss_account_id") or body.get("boss_account_label")
+        if not account:
+            self.log("warn", "boss_electron", "boss_history_account_unverified")
+            return
+        identity = (person[0], kind, bool(body.get("boss_account_id")), account, period,
+                    body.get("boss_job_id") or body.get("boss_job_title") or "")
+        key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        path = state_paths.state_dir() / "boss_history" / f"{key}.json"
+        with self._boss_history_lock:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                items = {}
+                try:
+                    previous = json.loads(path.read_text(encoding="utf-8"))
+                    items = {self._boss_history_item_key(kind, row): row for row in previous["items"]}
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+                items.update((self._boss_history_item_key(kind, row), row) for row in body["items"])
+                temp = path.with_suffix(".tmp")
+                temp.write_text(json.dumps({**body, "items": list(items.values())}, ensure_ascii=False), encoding="utf-8")
+                temp.replace(path)
+            except OSError as exc:
+                self.log("warn", "boss_electron", f"boss_history_cache_failed type={type(exc).__name__}")
+                return
+            upload = self.platform_client.ingest_boss_history(kind, body, expected_person=person)
+        if not upload.get("ok"):
+            self.log("warn", "platform", f"boss_history_{kind} cached code={upload.get('code')}")
+
+    @staticmethod
+    def _boss_history_item_key(kind, row):
+        if kind == "monthly":
+            return row["stat_date"]
+        return bool(row.get("boss_job_id")), row.get("boss_job_id") or row["boss_job_title"]
+
+    def _save_monthly_backfill(self, monthly, person, today):
+        if monthly.get("skipped_count"):
+            self.log("warn", "boss_electron", f"boss_monthly_jobs_skipped count={monthly['skipped_count']}")
+        label = monthly.get("boss_account_label") or ""
+        account = monthly.get("boss_account_id")
+        for scope in monthly.get("scopes", []):
+            body = {**scope, "boss_account_label": label or ("当前BOSS账号" if account else "")}
+            if account:
+                body["boss_account_id"] = account
+            body["items"] = [
+                {key: row[key] for key in ("stat_date", *MONTHLY_METRIC_COLUMNS.values())}
+                for row in scope["items"]
+            ]
+            self._save_boss_history("monthly", body, person, today[:7])
 
     def _rpc_boss_fetch_published_jobs(self, params: dict[str, Any]) -> dict[str, Any]:
         if self.has_active_loop():
@@ -1599,6 +1704,7 @@ class SidecarServer:
             with self._boss_ui_lock:
                 if self.has_active_loop():
                     return {**self._boss_ui_hosting_busy(), "jobs": [], "total_count": 0}
+                person = self.platform_client.operation_person_stamp()
                 result = dict(fetch_fn(allow_navigation=allow_nav, include_closed=include_closed))
         else:
             result = {
@@ -1641,6 +1747,16 @@ class SidecarServer:
             self._published_jobs_meta = {k: v for k, v in result.items() if k != "jobs"}
             self._published_jobs_date = platform_mod._china_today_iso() if result.get("ok") else None
         if result.get("ok") and published_jobs:
+            if "job_management" in result.get("sources", []):
+                items = self._open_job_history_items(filtered_jobs)
+                label = result.get("observed_account_label") or ""
+                account = result.get("boss_account_id")
+                for start in range(0, len(items), 100):
+                    body = {"boss_account_label": label or ("当前BOSS账号" if account else ""),
+                            "items": items[start:start + 100]}
+                    if account:
+                        body["boss_account_id"] = account
+                    self._save_boss_history("open-jobs", body, person, "")
             batch_res = self._sync_mapped_job_metrics_batch(
                 published_jobs,
                 account_label=str(result.get("account_label") or ""),
@@ -1653,6 +1769,7 @@ class SidecarServer:
                 force=bool(params.get("force_performance", False)),
                 allow_navigation=allow_nav,
                 require_idle=True,
+                backfill_monthly=True,
             )
         self.log(
             "info" if result.get("ok") else "warn",
@@ -1674,6 +1791,30 @@ class SidecarServer:
                 context_json={"code": result.get("code"), "source": result.get("source")},
             )
         return result
+
+    @staticmethod
+    def _open_job_history_items(jobs):
+        keys = ("viewed_me_count", "chatted_count", "interested_count")
+        title_counts = {}
+        for job in jobs:
+            title = job.get("title")
+            title_counts[title] = title_counts.get(title, 0) + 1
+        items = []
+        for job in jobs:
+            title = job.get("title")
+            job_id = job.get("boss_job_id")
+            if (not title or job.get("source") != "job_management"
+                    or (not job_id and title_counts[title] != 1)
+                    or not job.get("metrics_complete")
+                    or not all(type(job.get(key)) is int and 0 <= job[key] <= 2147483647 for key in keys)):
+                continue
+            item = {"boss_job_title": title, "company_name": job.get("company") or "",
+                    "city": job.get("city") or "", "salary": job.get("salary") or "", "status": "open",
+                    **{key: job[key] for key in keys}}
+            if job_id:
+                item["boss_job_id"] = job_id
+            items.append(item)
+        return items
 
     def _rpc_display_install_virtual_display(self, params: dict[str, Any]) -> dict[str, Any]:
         """Install the Parsec VDD driver without activating a virtual monitor."""
@@ -1806,13 +1947,15 @@ class SidecarServer:
 
         perf_sync = report.get("performance_sync")
         if isinstance(perf_sync, dict) and perf_sync.get("stat_date"):
-            perf_ok = bool(perf_sync.get("synced") or perf_sync.get("ok"))
+            monthly_ok = bool(perf_sync.get("monthly_yesterday_metrics"))
+            perf_ok = bool(perf_sync.get("synced") or perf_sync.get("ok") or monthly_ok)
             items.append(
                 {
                     "key": "yesterday_performance",
                     "label": f"昨日业绩采集（{perf_sync.get('stat_date')}）",
                     "status": "pass" if perf_ok else "warn",
-                    "detail": str(perf_sync.get("message") or "昨日业绩待同步"),
+                    "detail": ("已读取昨日月报八项指标" if monthly_ok
+                               else str(perf_sync.get("message") or "昨日业绩待同步")),
                 }
             )
 
@@ -1997,6 +2140,7 @@ class SidecarServer:
                 force=bool(params.get("force_performance", False)),
                 allow_navigation=bool(params.get("allow_job_navigation", True)),
                 require_idle=True,
+                backfill_monthly=True,
             )
             if report["performance_sync"].get("code") == "hosting_run_active":
                 return self._self_check_hosting_busy()

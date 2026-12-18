@@ -177,7 +177,7 @@ BOSS_DATA_RECRUIT_URL_RE = re.compile(
     re.I,
 )
 _BOSS_SALARY_RE = re.compile(
-    r"(?:\d+(?:\.\d+)?\s*[-~—至]\s*\d+(?:\.\d+)?\s*(?:[Kk万千]|元(?:/月|/天|/小时)?)|面议)"
+    r"(?:\d+(?:\.\d+)?\s*[Kk万千]?\s*[-~—至]\s*\d+(?:\.\d+)?\s*(?:[Kk万千]|元(?:/月|/天|/小时)?)|面议)"
 )
 _BOSS_EXPERIENCE_RE = re.compile(
     r"(?:经验不限|在校/应届|\d+-\d+年|\d+年以上|1年以内|学历不限|初中及以下|高中|中专/中技|大专|本科|硕士|博士)"
@@ -2939,7 +2939,7 @@ def _parse_boss_metric_int(raw: str) -> int | None:
     return None
 
 
-def _extract_job_card_metrics(values: list[str]) -> tuple[dict[str, int], bool, set[int]]:
+def _extract_job_card_metrics(values: list[str]) -> tuple[dict[str, int], bool, set[int], bool]:
     """Extract ``看过我`` / ``沟通过`` / ``感兴趣`` integer metrics and consumed token indices."""
     metrics: dict[str, int] = {
         "viewed_me_count": 0,
@@ -2948,6 +2948,7 @@ def _extract_job_card_metrics(values: list[str]) -> tuple[dict[str, int], bool, 
     }
     consumed: set[int] = set()
     found_any = False
+    observed: set[str] = set()
 
     for idx, tok in enumerate(values):
         # Pattern A: inline token like "看过我 41", "41 看过我", "沟通过：13", "感兴趣:0"
@@ -2958,6 +2959,8 @@ def _extract_job_card_metrics(values: list[str]) -> tuple[dict[str, int], bool, 
                 parsed = _parse_boss_metric_int(rest)
                 if parsed is not None:
                     metrics[field_name] = parsed
+                    if rest not in ("-", "--", "—", "暂无"):
+                        observed.add(field_name)
                     consumed.add(idx)
                     found_any = True
                     inline_matched = True
@@ -2985,12 +2988,16 @@ def _extract_job_card_metrics(values: list[str]) -> tuple[dict[str, int], bool, 
         # unless next number exists and prev does not.
         if prev_val is not None:
             metrics[field_name] = prev_val
+            if values[idx - 1] not in ("-", "--", "—", "暂无"):
+                observed.add(field_name)
             consumed.add(idx - 1)
         elif next_val is not None:
             metrics[field_name] = next_val
+            if values[idx + 1] not in ("-", "--", "—", "暂无"):
+                observed.add(field_name)
             consumed.add(idx + 1)
 
-    return metrics, found_any, consumed
+    return metrics, found_any, consumed, len(observed) == len(metrics)
 
 
 def recover_boss_job_title(
@@ -3058,7 +3065,7 @@ def parse_boss_published_job_card(
     if status_hits >= 2 or viewed_hits >= 2:
         return None
 
-    metrics, metrics_available, metric_indices = _extract_job_card_metrics(values)
+    metrics, metrics_available, metric_indices, metrics_complete = _extract_job_card_metrics(values)
 
     status = "unknown"
     status_label = "在招"
@@ -3199,6 +3206,7 @@ def parse_boss_published_job_card(
         "chatted_count": int(metrics["chatted_count"]),
         "interested_count": int(metrics["interested_count"]),
         "metrics_available": bool(metrics_available),
+        "metrics_complete": metrics_complete,
         "summary": _build_published_job_summary(
             city=city,
             salary=salary,
@@ -3414,11 +3422,13 @@ def merge_boss_published_jobs(
         for field_name in ("company", "city", "salary", "experience"):
             if not existing.get(field_name) and cand.get(field_name):
                 existing[field_name] = cand[field_name]
-        if not existing.get("metrics_available") and cand.get("metrics_available"):
+        if ((not existing.get("metrics_available") and cand.get("metrics_available"))
+                or (not existing.get("metrics_complete") and cand.get("metrics_complete"))):
             existing["viewed_me_count"] = int(cand.get("viewed_me_count") or 0)
             existing["chatted_count"] = int(cand.get("chatted_count") or 0)
             existing["interested_count"] = int(cand.get("interested_count") or 0)
             existing["metrics_available"] = True
+            existing["metrics_complete"] = bool(cand.get("metrics_complete"))
         if existing.get("status") == "unknown" and cand.get("status") in ("active", "pending", "inactive"):
             existing["status"] = cand["status"]
             existing["status_label"] = cand.get("status_label") or existing.get("status_label") or "开放中"
@@ -3733,6 +3743,146 @@ def parse_boss_performance_metrics(tokens: list[str]) -> dict[str, Any]:
 
 _OVERVIEW_DATE_RE = re.compile(r"(?:回查\s*)?(\d{4}-\d{2}-\d{2})(?:\s*数据)?")
 _OVERVIEW_RELATIVE_DATES = ("今日", "今日数据", "昨日", "昨日数据", "昨天", "近7天", "近30天")
+
+MONTHLY_METRIC_COLUMNS = {
+    "我看过": "viewed_by_me",
+    "看过我": "viewed_me",
+    "我沟通": "chatted_by_me",
+    "我打招呼": "greeted_by_me",
+    "牛人新招呼": "candidate_new_greetings",
+    "获得简历联系方式": "resumes_received",
+    "交换电话": "exchanged_phone",
+    "交换微信": "exchanged_wechat",
+}
+_MONTHLY_OPTIONAL_COLUMNS = {"交换电话微信": "exchanged_contact", "接受面试": "interview_accepted"}
+_MONTHLY_MONTH = re.compile(r"(\d{4})(?:[-./]|年)(0?[1-9]|1[0-2])月?")
+_MONTHLY_DAY = re.compile(r"(\d{1,2})[.\-/](\d{1,2})")
+
+
+def parse_monthly_performance_rows(
+    headers: list[str], rows: list[list[str]], *, month: str, today: str,
+) -> list[dict[str, Any]]:
+    """Parse complete rows in the verified month using the table's column labels."""
+    columns = [MONTHLY_METRIC_COLUMNS.get(label, _MONTHLY_OPTIONAL_COLUMNS.get(label)) for label in headers]
+    if (not headers or headers[0] not in ("日期", "时间", "统计日期")
+            or any(columns.count(key) != 1 for key in MONTHLY_METRIC_COLUMNS.values())):
+        return []
+    result = []
+    for cells in rows:
+        if len(cells) != len(columns) or not (match := _MONTHLY_DAY.fullmatch(cells[0])):
+            continue
+        if int(match[1]) != int(month[5:7]):
+            continue
+        try:
+            day = datetime(int(month[:4]), int(match[1]), int(match[2])).date().isoformat()
+        except ValueError:
+            continue
+        if day >= today:
+            continue
+        metrics = {}
+        for key, cell in zip(columns, cells):
+            if key and re.fullmatch(r"(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)", cell):
+                value = int(cell.replace(",", ""))
+                if value <= 2147483647:
+                    metrics[key] = value
+        if all(key in metrics for key in MONTHLY_METRIC_COLUMNS.values()):
+            result.append({"stat_date": day, **metrics})
+    return result
+
+
+def _monthly_visible_table(doc: Any, walker: Any) -> tuple[Any, list[str], list[list[str]]]:
+    nodes = [doc, *iter_raw_descendants(doc, walker=walker, max_nodes=2200)]
+    for table in nodes:
+        classes = _element_class_name(table).split()
+        if (not _is_live_element(table) or _element_is_offscreen(table)
+                or (_element_control_type(table) not in (50028, 50036)
+                    and not set(classes).intersection({"table", "ui-table", "detail-table"}))):
+            continue
+        headers = []
+        rows = []
+        descendants = iter_raw_descendants(table, walker=walker, max_nodes=1800)
+        for node in descendants:
+            if _element_is_offscreen(node):
+                continue
+            cells = iter_raw_children(node, walker)
+            if len(cells) < 9:
+                continue
+            labels = []
+            for cell in cells:
+                label = _element_name(cell).strip()
+                if not label:
+                    label = " ".join(
+                        _element_name(child).strip()
+                        for child in iter_raw_descendants(cell, walker=walker, max_nodes=12)
+                        if _element_control_type(child) == CT_TEXT and _element_name(child).strip()
+                    )
+                labels.append("".join(label.split()))
+            if all(label in labels for label in MONTHLY_METRIC_COLUMNS):
+                headers = labels
+            elif _MONTHLY_DAY.fullmatch(labels[0]):
+                rows.append(labels)
+        if headers:
+            return table, headers, rows
+    return None, [], []
+
+
+def _vertical_scroll_pattern(node: Any) -> Any:
+    try:
+        pattern = node.GetCurrentPattern(PAT_SCROLL)
+        if not hasattr(pattern, "SetScrollPercent"):
+            import comtypes.gen.UIAutomationClient as U
+            pattern = pattern.QueryInterface(U.IUIAutomationScrollPattern)
+        return pattern if pattern.CurrentVerticallyScrollable else None
+    except Exception:
+        return None
+
+
+def _performance_scroller(root, content, walker):
+    for node in (content, root):
+        pattern = _vertical_scroll_pattern(node)
+        if pattern is not None:
+            return pattern
+    candidates = []
+    for node in iter_raw_descendants(root, walker=walker, max_nodes=500):
+        if not _element_is_offscreen(node) and _element_control_type(node) in (CT_GROUP, CT_LIST):
+            pattern = _vertical_scroll_pattern(node)
+            if pattern is not None:
+                candidates.append(pattern)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _merge_monthly_rows(pages: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    rows: dict[str, dict[str, Any]] = {}
+    conflicting_dates: set[str] = set()
+    for page in pages:
+        for row in page:
+            day = row["stat_date"]
+            if rows.setdefault(day, row) != row:
+                conflicting_dates.add(day)
+    return [rows[day] for day in sorted(rows.keys() - conflicting_dates)]
+
+
+def _monthly_job_match(job: dict[str, Any], option: dict[str, Any]) -> bool:
+    job_id, option_id = job.get("boss_job_id"), option.get("boss_job_id")
+    if job_id and option_id:
+        return job_id == option_id
+    return job.get("title") == option.get("title")
+
+
+def _monthly_table_identity(page):
+    try:
+        return tuple(page[1].GetRuntimeId() or ()) if page is not None else ()
+    except Exception:
+        return ()
+
+
+def _changed_monthly_page(page, previous, old_table):
+    identity = _monthly_table_identity(page)
+    if page is not None and (bool(identity and old_table and identity != old_table) or any(
+        row["stat_date"] in previous and previous[row["stat_date"]] != row for row in page[2]
+    )):
+        return page
+    return None
 
 
 def _overview_filters(doc: Any, walker: Any) -> tuple[Any, Any]:
@@ -6841,6 +6991,10 @@ class BossElectronAdapter:
         """
         state_info = self.detect_state(ax_timeout_s=0.35)
         state_name = str(state_info.get("state") or "not_running")
+        abort = _detect_state_chat_abort_reason(state_info)
+        if ((abort and abort.startswith("anomaly:"))
+                or (getattr(self, "backend", None) is not None and self.detect_boss_app_error_window())):
+            return {"ok": False, "code": "boss_operation_blocked", "jobs": [], "total_count": 0}
         if state_name == "not_running":
             return {
                 "ok": False,
@@ -6914,6 +7068,39 @@ class BossElectronAdapter:
         data_dropdown_items: list[dict[str, Any]] = []
         sources_used: list[str] = []
 
+        def unsafe(current_docs):
+            return (self.detect_boss_app_error_window()
+                    or _detect_state_chat_abort_reason({"documents": current_docs})
+                    or any(LOGIN_ROUTE_RE.search(d.url or "") for d in current_docs))
+
+        def read_cards(doc):
+            def observe(current):
+                with uia_observation(self):
+                    return extract_published_jobs_from_document(current.element, walker=walker, doc_url=current.url)
+
+            cards = observe(doc)
+            if not cards or not allow_navigation:
+                return cards
+            pattern = _performance_scroller(doc.element, doc.element, walker)
+            if pattern is None:
+                return cards
+            try:
+                initial_percent = float(pattern.CurrentVerticalScrollPercent)
+                for step in range(21):
+                    latest = self.discover_documents(win.hwnd, timeout_s=0.25)
+                    if unsafe(latest):
+                        return []
+                    current = self._find_doc_matching(latest, lambda d: d.url == doc.url and not d.is_offscreen)
+                    if current is None:
+                        return []
+                    pattern.SetScrollPercent(-1.0, step * 5.0)
+                    self._sleep(0.125)
+                    cards = merge_boss_published_jobs(cards, observe(current))
+                pattern.SetScrollPercent(-1.0, initial_percent)
+            except Exception:
+                pass
+            return cards
+
         try:
             # 1) Position B: Read an already-open Job Management document, or navigate to「职位」
             open_job_doc = self._find_doc_matching(
@@ -6923,9 +7110,7 @@ class BossElectronAdapter:
             if open_job_doc is not None:
                 if not include_closed:
                     self._try_select_open_jobs_filter(open_job_doc.element, walker=walker)
-                found = extract_published_jobs_from_document(
-                    open_job_doc.element, walker=walker, doc_url=open_job_doc.url
-                )
+                found = read_cards(open_job_doc)
                 if found:
                     job_list_items = found
                     sources_used.append("job_management")
@@ -6940,6 +7125,8 @@ class BossElectronAdapter:
                         while self._monotonic() < deadline:
                             self._sleep(0.25)
                             nav_docs = self.discover_documents(win.hwnd, timeout_s=0.25)
+                            if unsafe(nav_docs):
+                                return {"ok": False, "code": "boss_operation_blocked", "jobs": []}
                             jdoc = self._find_doc_matching(
                                 nav_docs,
                                 lambda d: bool(
@@ -6949,9 +7136,7 @@ class BossElectronAdapter:
                             if jdoc is not None:
                                 if not include_closed:
                                     self._try_select_open_jobs_filter(jdoc.element, walker=walker)
-                                found = extract_published_jobs_from_document(
-                                    jdoc.element, walker=walker, doc_url=jdoc.url
-                                )
+                                found = read_cards(jdoc)
                                 if found:
                                     job_list_items = found
                                     sources_used.append("job_management")
@@ -6961,6 +7146,8 @@ class BossElectronAdapter:
 
             # 2) Position A: Read「数据」page top-right「全部职位」dropdown to complement & dedup
             if include_data_dropdown:
+                if win is not None and backend is not None and unsafe(self.discover_documents(win.hwnd, timeout_s=0.25)):
+                    return {"ok": False, "code": "boss_operation_blocked", "jobs": []}
                 open_data_doc = self._find_doc_matching(
                     docs,
                     lambda d: bool(
@@ -6984,6 +7171,8 @@ class BossElectronAdapter:
                             while self._monotonic() < deadline:
                                 self._sleep(0.25)
                                 nav_docs = self.discover_documents(win.hwnd, timeout_s=0.25)
+                                if unsafe(nav_docs):
+                                    return {"ok": False, "code": "boss_operation_blocked", "jobs": []}
                                 ddoc = self._find_doc_matching(
                                     nav_docs,
                                     lambda d: bool(
@@ -7002,7 +7191,7 @@ class BossElectronAdapter:
                         except Exception:
                             pass
         finally:
-            if navigated:
+            if navigated and not unsafe(self.discover_documents(win.hwnd, timeout_s=0.25)):
                 restore_map = {
                     "recommend": left_nav.get("nav_recommend"),
                     "chat": left_nav.get("nav_chat"),
@@ -7062,12 +7251,239 @@ class BossElectronAdapter:
             "source": source_used,
             "sources": sources_used,
             "account_label": account_label or "当前BOSS账号",
+            "observed_account_label": account_label,
+            "boss_account_id": _extract_boss_account_id(docs, walker) or None,
             "jobs": returned_jobs,
             "total_count": len(returned_jobs),
             "active_count": len(active_jobs),
             "closed_count": len(closed_jobs),
             "fetched_at": time.strftime("%H:%M:%S"),
         }
+
+    def collect_monthly_performance(
+        self, jobs: list[dict[str, Any]], *, today: str, allow_navigation: bool = True,
+        job_account: tuple[str, str] = ("", ""),
+    ) -> dict[str, Any]:
+        """Read the current month's detail table in each verifiable open-job scope."""
+        if getattr(self, "backend", None) is None:
+            return {}
+        state = self.detect_state(ax_timeout_s=0.35)
+        win = getattr(self, "bound_window", None)
+        if not win or _detect_state_chat_abort_reason(state):
+            return {}
+        walker = self._resolve_walker()
+        initial = self.discover_documents(win.hwnd, timeout_s=0.35)
+        left = self.classify_document_layers(initial).client_host
+        nav = self.extract_left_nav(left, walker=walker) if left else {}
+        label = next((name for doc in initial if doc.element is not None
+                      and (name := extract_boss_account_name(doc.element, walker=walker))), "")
+        account = _extract_boss_account_id(initial, walker)
+        if job_account != (account, label):
+            jobs = []
+        blocked = False
+        moved = False
+
+        def read():
+            nonlocal blocked
+            if blocked:
+                return None
+            docs = self.discover_documents(win.hwnd, timeout_s=0.25)
+            observed_label = next((name for doc in docs if doc.element is not None
+                                   and (name := extract_boss_account_name(doc.element, walker=walker))), "")
+            blocked = bool(
+                not docs or self.detect_boss_app_error_window()
+                or _detect_state_chat_abort_reason({"documents": docs})
+                or any(LOGIN_ROUTE_RE.search(doc.url or "") for doc in docs)
+                or _extract_boss_account_id(docs, walker) != account
+                or (label and not account and observed_label != label)
+            )
+            if blocked:
+                return None
+            matches = [doc.element for doc in docs if doc.element is not None and not doc.is_offscreen
+                       and BOSS_DATA_RECRUIT_URL_RE.match(doc.url)]
+            return matches[0] if len(matches) == 1 else None
+
+        def wait_for(observe, timeout=3.0):
+            deadline = self._monotonic() + timeout
+            while not blocked:
+                value = observe()
+                if value or self._monotonic() >= deadline:
+                    return value
+                self._sleep(0.125)
+            return None
+
+        def click(node):
+            if blocked or not _is_live_element(node):
+                return False
+            try:
+                self.dispatch_action_once(node)
+                return True
+            except Exception:
+                return False
+
+        def named(doc, label):
+            return _find_clickable_node_matching(
+                doc, lambda name, _: name == label, walker=walker,
+                control_types=(CT_BUTTON, CT_HYPERLINK, CT_GROUP, CT_TEXT, 50019),
+            )
+
+        def header():
+            doc = read()
+            with uia_observation(self):
+                return _overview_filter(doc, walker, date_filter=False)
+
+        month = today[:7]
+
+        def page(scope):
+            doc = read()
+            if doc is None:
+                return None
+            with uia_observation(self):
+                current = _overview_filter(doc, walker, date_filter=False)
+                if _overview_filter_label(current, walker) != scope:
+                    return None
+                months = {
+                    f"{int(match[1]):04d}-{int(match[2]):02d}"
+                    for node in iter_raw_descendants(doc, walker=walker, max_nodes=1800)
+                    if not _element_is_offscreen(node)
+                    and (match := _MONTHLY_MONTH.fullmatch(_element_name(node).strip()))
+                }
+                table, headers, rows = _monthly_visible_table(doc, walker)
+                if table is None or months != {month}:
+                    return None
+                return doc, table, parse_monthly_performance_rows(headers, rows, month=month, today=today)
+
+        def collect(scope, first):
+            doc, table, rows = first
+            pattern = _performance_scroller(doc, table, walker)
+            if pattern is None:
+                return _merge_monthly_rows([rows])
+            expected_days = int(today[-2:]) - 1
+            initial_rows = _merge_monthly_rows([rows])
+            if len(initial_rows) == expected_days:
+                return initial_rows
+            pages = []
+            try:
+                for step in range(32):
+                    if read() is None:
+                        return []
+                    pattern.SetScrollPercent(-1.0, step * 100.0 / 31)
+                    self._sleep(0.125)
+                    visible = wait_for(lambda: page(scope))
+                    if visible is None:
+                        return []
+                    pages.append(visible[2])
+                    merged = _merge_monthly_rows(pages)
+                    if len(merged) == expected_days:
+                        return merged
+                return _merge_monthly_rows(pages)
+            finally:
+                if read() is not None:
+                    try:
+                        pattern.SetScrollPercent(-1.0, 0.0)
+                    except Exception:
+                        pass
+
+        def choose(scope, job=None):
+            trigger = header()
+            if not click(trigger):
+                return False
+            self._sleep(0.125)
+            def find_option(doc):
+                with uia_observation(self):
+                    if job is None:
+                        return _find_clickable_node_matching(
+                            doc, lambda name, _: name == scope, walker=walker, control_types=(CT_LIST_ITEM,),
+                        )
+                    pairs = _extract_data_recruit_dropdown_elements(doc, walker=walker)
+                    options = [node for item, node in pairs if _monthly_job_match(job, item)]
+                    return options[0] if len(options) == 1 else None
+
+            doc = read()
+            if click(find_option(doc)):
+                return True
+            try:
+                menus = [node for node in iter_raw_descendants(doc, walker=walker, max_nodes=1200)
+                         if not _element_is_offscreen(node)
+                         and "ui-select-dropdown" in _element_class_name(node).split()]
+                if len(menus) == 1 and (pattern := _vertical_scroll_pattern(menus[0])) is not None:
+                    for step in range(21):
+                        if read() is None:
+                            return False
+                        pattern.SetScrollPercent(-1.0, step * 5.0)
+                        self._sleep(0.125)
+                        if click(find_option(read())):
+                            return True
+            except Exception:
+                pass
+            click(header())
+            return False
+
+        result: dict[str, Any] = {"boss_account_label": label, "boss_account_id": account or None,
+                                  "scopes": [], "skipped_count": 0}
+        try:
+            doc = read()
+            if doc is None and allow_navigation and not blocked:
+                moved = click(nav.get("nav_data"))
+                doc = wait_for(read) if moved else None
+            if doc is None or not allow_navigation:
+                return result
+            monthly = named(doc, "月报")
+            if not _is_element_selected(monthly, walker) and not click(monthly):
+                return result
+            details = wait_for(lambda: named(read(), "明细数据"))
+            if not _is_element_selected(details, walker) and not click(details):
+                return result
+            trigger = wait_for(header)
+            initial_scope = _overview_filter_label(trigger, walker)
+            if initial_scope != "全部职位":
+                baseline = page(initial_scope)
+                if baseline is None or not choose("全部职位"):
+                    return result
+                old = {row["stat_date"]: row for row in baseline[2]}
+                first = wait_for(lambda: _changed_monthly_page(
+                    page("全部职位"), old, _monthly_table_identity(baseline),
+                ))
+            else:
+                first = wait_for(lambda: page("全部职位"))
+            if first is None:
+                return result
+            all_rows = collect("全部职位", first)
+            if all_rows:
+                result["scopes"].append({"items": all_rows})
+            for job in jobs:
+                if blocked:
+                    break
+                title = job.get("title", "")
+                # Without a unique visible selected label, scope cannot be verified.
+                if not title or sum(other.get("title") == title for other in jobs) != 1:
+                    result["skipped_count"] += 1
+                    continue
+                try:
+                    current_scope = _overview_filter_label(header(), walker)
+                    baseline = page(current_scope)
+                    old_rows = {row["stat_date"]: row for row in baseline[2]} if baseline else {}
+                    if choose(title, job):
+                        first = wait_for(lambda: _changed_monthly_page(
+                            page(title), old_rows, _monthly_table_identity(baseline),
+                        ))
+                        rows = collect(title, first) if first is not None else []
+                        if rows:
+                            scope = {"boss_job_title": title, "items": rows}
+                            if job.get("boss_job_id"):
+                                scope["boss_job_id"] = job["boss_job_id"]
+                            result["scopes"].append(scope)
+                            continue
+                except Exception:
+                    pass
+                result["skipped_count"] += 1
+            if not blocked and _overview_filter_label(header(), walker) not in ("", "全部职位"):
+                choose("全部职位")
+            return {} if blocked else result
+        finally:
+            if moved and read() is not None:
+                previous_nav = {"recommend": "nav_recommend", "chat": "nav_chat", "jobs": "nav_jobs"}
+                click(nav.get(previous_nav.get(state.get("active_module"), "nav_recommend")))
 
     def collect_daily_performance(
         self,
@@ -7094,6 +7510,8 @@ class BossElectronAdapter:
         state_info = self.detect_state(ax_timeout_s=0.35)
         state_name = str(state_info.get("state") or "not_running")
         abort_reason = _detect_state_chat_abort_reason(state_info)
+        if not abort_reason and getattr(self, "backend", None) is not None and self.detect_boss_app_error_window():
+            abort_reason = "anomaly:boss_app_error"
         if abort_reason:
             return {
                 "ok": False,
@@ -7212,6 +7630,18 @@ class BossElectronAdapter:
                     and BOSS_DATA_RECRUIT_URL_RE.match(doc.url)
                 ]
                 return matches[0] if len(matches) == 1 else None
+
+            if allow_navigation:
+                visible = read_document()
+                overview = _find_clickable_node_matching(
+                    visible, lambda label, _: label == "数据概览", walker=walker,
+                    control_types=(CT_BUTTON, CT_HYPERLINK, CT_GROUP, CT_TEXT, 50019),
+                )
+                if _is_live_element(overview) and not _is_element_selected(overview, walker):
+                    try:
+                        self.dispatch_action_once(overview)
+                    except BossElectronError:
+                        pass
 
             def snapshot(doc: Any) -> tuple[str, str, dict[str, Any]]:
                 date_control, scope_control = _overview_filters(doc, walker)
