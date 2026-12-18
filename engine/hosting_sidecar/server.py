@@ -1644,10 +1644,9 @@ class SidecarServer:
     def _save_boss_history(self, kind, body, person, period):
         if not body["items"] or person != self.platform_client.operation_person_stamp():
             return
-        account = body.get("boss_account_id") or body.get("boss_account_label")
-        if not account:
-            self.log("warn", "boss_electron", "boss_history_account_unverified")
-            return
+        label = str(body.get("boss_account_label") or "").strip() or "当前BOSS账号"
+        body = {**body, "boss_account_label": label}
+        account = body.get("boss_account_id") or label
         identity = (person[0], kind, bool(body.get("boss_account_id")), account, period,
                     body.get("boss_job_id") or body.get("boss_job_title") or "")
         key = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
@@ -1684,7 +1683,7 @@ class SidecarServer:
         label = monthly.get("boss_account_label") or ""
         account = monthly.get("boss_account_id")
         for scope in monthly.get("scopes", []):
-            body = {**scope, "boss_account_label": label or ("当前BOSS账号" if account else "")}
+            body = {**scope, "boss_account_label": label or "当前BOSS账号"}
             if account:
                 body["boss_account_id"] = account
             body["items"] = [
@@ -1752,7 +1751,7 @@ class SidecarServer:
                 label = result.get("observed_account_label") or ""
                 account = result.get("boss_account_id")
                 for start in range(0, len(items), 100):
-                    body = {"boss_account_label": label or ("当前BOSS账号" if account else ""),
+                    body = {"boss_account_label": label or "当前BOSS账号",
                             "items": items[start:start + 100]}
                     if account:
                         body["boss_account_id"] = account
@@ -3507,37 +3506,40 @@ class SidecarServer:
             raise unavailable
         return account
 
+    @staticmethod
+    def _platform_record_owner_key(owner: str) -> str:
+        return chat_archive_keys(owner, "", "")[0] if owner else ""
+
     def _business_record_access(self, *, strict=False, require_native=False):
         store, owner = self._candidate_name_access()
-        if require_native and not owner:
+        if (strict or require_native) and not owner:
             raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "records_platform_unavailable")
-        try:
-            account = self._read_record_identity(wait_for_probe=strict) if owner else ""
-        except protocol.ProtocolError:
-            if strict:
-                raise
-            account = ""
-        if not account:
-            if require_native:
-                raise protocol.ProtocolError(protocol.INTERNAL_ERROR, "records_identity_unavailable")
+        if not owner:
             return store, "", ""
         if owner != self._candidate_name_access()[1]:
-            if require_native:
+            if strict or require_native:
                 raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
             return store, "", ""
-        return store, owner, chat_archive_keys(owner, account, "")[0]
+        return store, owner, self._platform_record_owner_key(owner)
 
     def _record_account_is_current(self, owner, account_key, *, strict=False):
         return (owner, account_key) == self._business_record_access(strict=strict, require_native=strict)[1:]
 
     def _rpc_records_account(self, _params):
-        return self._business_record_access(strict=True)[2]
+        return self._business_record_access()[2]
 
     def _observe_greeting_name(self, owner, run_id, candidate_id, name, account, geek_id):
         store, current_owner = self._candidate_name_access()
-        if store and owner and account and owner == current_owner:
+        if store and owner and owner == current_owner:
             digest = hashlib.sha256(f"{run_id}\x00{candidate_id}".encode()).hexdigest()
-            store.observe(owner, f"{run_id}:{digest[:12]}", name, account=account, geek_id=geek_id)
+            store.observe(
+                owner,
+                f"{run_id}:{digest[:12]}",
+                name,
+                account=account,
+                geek_id=geek_id,
+                account_key="" if account else self._platform_record_owner_key(owner),
+            )
 
     def _rpc_run_status(self, params: dict[str, Any]) -> dict[str, Any]:
         run_id = params.get("run_id") or self._active_run_id
@@ -3917,8 +3919,11 @@ class SidecarServer:
                         created,
                     )
                 run_id = created["run_id"]
-                name_account = self._native_record_account() if name_owner == self._candidate_name_access()[1] and name_owner else ""
-                record_owner = chat_archive_keys(name_owner, name_account, "")[0] if name_account else ""
+                record_owner = (
+                    self._platform_record_owner_key(name_owner)
+                    if name_owner and name_owner == self._candidate_name_access()[1]
+                    else ""
+                )
                 if record_owner:
                     db.execute("INSERT INTO greeting_record_owners VALUES (?, '', ?)", (run_id, record_owner))
                 with self._lock:
@@ -3956,16 +3961,10 @@ class SidecarServer:
                         "auto_reply_worker_still_stopping",
                         {"message": "独立自动回复线程正在安全退出中，请稍候再启动自动打招呼"},
                     )
-                def greeting_record_owner(account):
-                    nonlocal name_account
-                    if not account or not name_owner or name_owner != self._candidate_name_access()[1]:
+                def greeting_record_owner(_account=""):
+                    if not name_owner or name_owner != self._candidate_name_access()[1]:
                         return ""
-                    if not name_account:
-                        name_account = account
-                    observed = chat_archive_keys(name_owner, account, "")[0]
-                    if account != name_account or (record_owner and observed != record_owner):
-                        return ""
-                    return observed
+                    return record_owner
 
                 loop_config = electron_greeting_loop.LoopConfig(
                     profile_path=Path(job["profile"]),
@@ -4513,9 +4512,11 @@ class SidecarServer:
 
     @staticmethod
     def _reply_record_matches_account(row, account_key):
-        legacy_key = row.get("account_key")
-        return bool(account_key and row.get("record_owner", legacy_key) == account_key
-                    and legacy_key in (None, "", account_key))
+        if not account_key:
+            return False
+        if "record_owner" in row:
+            return row.get("record_owner") == account_key
+        return row.get("account_key") == account_key
 
     def _rpc_reply_records_list(self, params: dict[str, Any]) -> dict[str, Any]:
         """Return sent auto-reply records + quiet queue + handoff takeovers for the Reply Records view."""

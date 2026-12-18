@@ -280,7 +280,7 @@ class NativeIdentityTests(unittest.TestCase):
                     })
                     with patch.object(controller, "_build_cloud_engine", return_value=(cloud, lambda: None)):
                         result = controller.force_reply_current_dialog(preview_only=True)
-                        boss.read_bound_native_account_id = lambda: "other-boss-fixture"
+                        platform.candidate_name_scope = lambda: ""
                         other_account = controller.force_reply_current_dialog(preview_only=True)
                     self.assertTrue(result["ok"], result)
                     self.assertEqual(result["candidate_name"], name)

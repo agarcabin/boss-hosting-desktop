@@ -336,7 +336,7 @@ class TestBeta3Fixes(unittest.TestCase):
 
             from chat_archive import chat_archive_keys
             boss.read_bound_native_account_id = lambda: "fixture-boss"
-            record_owner = chat_archive_keys("fixture-owner", "fixture-boss", "")[0]
+            record_owner = chat_archive_keys("fixture-owner", "", "")[0]
             loop = egl.ElectronGreetingLoop(
                 egl.LoopConfig(
                     profile_path=profile,

@@ -48,7 +48,7 @@ class CandidateNames:
             raise
         return db
 
-    def observe(self, owner, record, name, *, account="", geek_id=""):
+    def observe(self, owner, record, name, *, account="", geek_id="", account_key=""):
         if not owner or not record:
             return
         name = full_name(name)
@@ -65,7 +65,7 @@ class CandidateNames:
                 previous_account = db.execute(
                     "SELECT account FROM name_accounts WHERE owner=? AND record=?", (owner, record),
                 ).fetchone()
-                account_key = archive_id("boss-account", owner, account) if account else ""
+                account_key = account_key or (archive_id("boss-account", owner, account) if account else "")
                 if old and ((previous_account and previous_account[0] != account_key)
                             or (not previous_account and account_key and (not identity or old[0] != identity))):
                     # An earlier observation for this record cannot establish ownership.
@@ -120,8 +120,14 @@ class _CandidateNameReader:
         self.cipher = cipher
         self.owner = owner
         self.account_key = account_key
+        self._platform_wide = bool(owner and account_key == archive_id("boss-account", owner, ""))
 
     def _observation(self, record):
+        if self._platform_wide:
+            return self.db.execute("""SELECT record, identity, conflict, name
+                FROM names JOIN name_accounts USING (owner, record)
+                WHERE owner=? AND record=?""",
+                (self.owner, record)).fetchone()
         return self.db.execute("""SELECT record, identity, conflict, name
             FROM names JOIN name_accounts USING (owner, record)
             WHERE owner=? AND record=? AND account=?""",
@@ -142,9 +148,14 @@ class _CandidateNameReader:
                 return "", ""
             evidence = (observation,)
             if identity:
-                evidence = self.db.execute("""SELECT record, identity, conflict, name
-                    FROM names JOIN name_accounts USING (owner, record)
-                    WHERE owner=? AND account=? AND identity=?""", (self.owner, self.account_key, identity))
+                if self._platform_wide:
+                    evidence = self.db.execute("""SELECT record, identity, conflict, name
+                        FROM names JOIN name_accounts USING (owner, record)
+                        WHERE owner=? AND identity=?""", (self.owner, identity))
+                else:
+                    evidence = self.db.execute("""SELECT record, identity, conflict, name
+                        FROM names JOIN name_accounts USING (owner, record)
+                        WHERE owner=? AND account=? AND identity=?""", (self.owner, self.account_key, identity))
             name = ""
             chats = set()
             for key, _, conflict, encrypted in evidence:

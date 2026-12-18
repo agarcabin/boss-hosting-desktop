@@ -116,8 +116,10 @@ class PersonnelStatisticsTests(unittest.TestCase):
         self.assertEqual(self.srv.dispatch("statistics.operations", {"person_id": 2}),
                          {"owner": first.person[0], "greeted": 1, "replied": 1})
         for method in ("run.greeting_records", "reply.records.list"):
-            with self.assertRaisesRegex(protocol.ProtocolError, "records_identity_unavailable"):
+            with self.assertRaisesRegex(protocol.ProtocolError, "records_identity_changed"):
                 self.srv.dispatch(method, {"scope": "all", "records_account": first.person[0]})
+            res = self.srv.dispatch(method, {"scope": "all"})
+            self.assertTrue(res["ok"])
         self.client._user["id"] = 2
         self.assertEqual(self.client.user["display_name"], "合成同名")
         other = self.srv.dispatch("statistics.operations", {"owner": first.person[0]})
@@ -172,8 +174,8 @@ class PersonnelStatisticsTests(unittest.TestCase):
         self.assertTrue(self.collect({"viewed_me": 0})["dashboard_uploaded"])
         self.assertEqual(self.endpoint.metrics, expected)
         self.assertEqual(self.srv.dispatch("boss.performance_sync_status")["all_jobs_metrics"], expected)
-        with self.assertRaisesRegex(protocol.ProtocolError, "records_identity_unavailable"):
-            self.srv.dispatch("reply.records.list", {"scope": "all"})
+        res = self.srv.dispatch("reply.records.list", {"scope": "all"})
+        self.assertTrue(res["ok"])
 
     def test_text_continuity_loss_with_reused_control_requires_fresh_collection(self):
         first = self.counts.observe()

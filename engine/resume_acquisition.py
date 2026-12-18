@@ -14,15 +14,18 @@ FIELDS = (
     "age", "work_years", "education", "expected_position", "expected_city",
     "expected_salary", "personal_advantage", "work_experiences", "education_experiences",
 )
-_FOOTER = re.compile(r"^(?:牛人分析器(?:\s+.*)?|为妥善保护.{0,24}隐私.*|隐私声明)$")
+_FOOTER = re.compile(r"^(?:牛人分析器(?:\s*.*)?|为妥善保护.{0,48}隐私.*|为妥善保护牛人在.*|隐私声明)$")
 _EMPTY = re.compile(r"^(?:暂无.*|无|未填写|未提供|未知|--+)$")
+_CJK_SPACE_RE = re.compile(r"(?<=[\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])")
+
+
+def _compact_cjk(value: str) -> str:
+    return _CJK_SPACE_RE.sub("", unicodedata.normalize("NFKC", value)).strip()
 
 
 def body_lines(text: str) -> tuple[list[str], bool]:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    end = next((i for i, line in enumerate(lines) if _FOOTER.fullmatch(
-        unicodedata.normalize("NFKC", line)
-    )), None)
+    end = next((i for i, line in enumerate(lines) if _FOOTER.fullmatch(_compact_cjk(line))), None)
     return lines[:end], end is not None
 
 
@@ -61,8 +64,12 @@ def inspect_text(text: str, source: str, *, covered: bool, candidate_name: str) 
     body_fields = set(fields).intersection((
         "expected_position", "personal_advantage", "work_experiences", "education_experiences",
     ))
-    has_header = bool(candidate_name and any(
-        line == candidate_name or resume_parser._name(line) == candidate_name for line in sections["top"][:5]
+    compact_candidate = re.sub(r"\s+", "", candidate_name or "")
+    has_header = bool(compact_candidate and any(
+        line == candidate_name
+        or resume_parser._name(line) == candidate_name
+        or _compact_cjk(line).startswith(compact_candidate)
+        for line in sections["top"][:5]
     ))
     declared = {match[1] for line in normalized if (match := resume_parser._SECTION.match(line))}
     empty_declared = any(

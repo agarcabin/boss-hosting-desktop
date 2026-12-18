@@ -32,16 +32,11 @@ def record_server_fixture():
 
 class AccountScopeTests(unittest.TestCase):
     def test_both_record_pages_check_live_account_for_populated_and_empty_scopes(self):
-        def account_document(account):
-            button = SimpleNamespace(CurrentClassName="ui-dropmenu-label", CurrentIsOffscreen=False,
-                                     CurrentAutomationId=f"boss-account-id:{account}")
-            return [DocumentInfo((1,), "https://www.zhipin.com/web/client/", 1,
-                                 element=SimpleNamespace(children=[button]))]
-
         server = record_server_fixture()
+        discover = Mock()
         server.boss = BossElectronAdapter(backend=SimpleNamespace(list_boss_processes=lambda: []))
         server.boss.find_main_windows = Mock(return_value=[SimpleNamespace(hwnd=1)])
-        discover = server.boss.discover_documents = Mock()
+        server.boss.discover_documents = discover
         server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "owner")
         server._active_run_id = "run"
         server._records_today = lambda: "2026-01-01"
@@ -53,64 +48,49 @@ class AccountScopeTests(unittest.TestCase):
             server.reply_prefs_root = Path(root) / "reply-config"
             self._ledger_fixture(server)
             prefs = server._open_reply_preferences()
+            owner_key = chat_archive_keys("owner", "", "")[0]
             prefs.data["sent_replies"] = [{
-                "record_owner": chat_archive_keys("owner", "boss-a", "")[0], "id": "fixture",
+                "record_owner": owner_key, "id": "fixture",
                 "run_id": "run", "sent_at": "2026-01-01T12:00:00+08:00",
             }]
             prefs.flush()
-            owner, other = account_document("boss-a"), account_document("boss-b")
-            owner_key = chat_archive_keys("owner", "boss-a", "")[0]
             for read, field, counts in ((server._rpc_run_greeting_records, "items", (1, 2, 3)),
                                         (server._rpc_reply_records_list, "sent_records", (1, 1, 1))):
                 for scope, count in zip(("recent", "today", "all"), counts):
                     with self.subTest(page=field, scope=scope):
-                        for docs, expected in ((owner, count), (other, 0), (owner, count)):
+                        for platform_owner, expected in (("owner", count), ("other-owner", 0), ("owner", count)):
                             discover.reset_mock()
-                            discover.side_effect = (docs, docs)
+                            server.platform_client.candidate_name_scope = lambda p=platform_owner: p
                             result = read({"scope": scope})
                             self.assertTrue(result["ok"])
                             self.assertEqual(len(result[field]), expected)
-                            self.assertEqual(discover.call_count, 2)
-                        for observations, params in (
-                            ((owner, other), {"scope": scope}),
-                            ((other,), {"scope": scope, "records_account": owner_key}),
-                        ):
-                            discover.side_effect = observations
+                            # BOSS UIA is never probed for record pages.
+                            discover.assert_not_called()
+                        # Stale records_account from another platform user is rejected.
+                        server.platform_client.candidate_name_scope = lambda: "other-owner"
+                        with self.assertRaises(ProtocolError) as caught:
+                            read({"scope": scope, "records_account": owner_key})
+                        self.assertEqual((caught.exception.code, caught.exception.message),
+                                         (-32010, "records_identity_changed"))
+                        # Mid-request platform account switch is rejected.
+                        with patch.object(server.platform_client, "candidate_name_scope",
+                                          side_effect=["owner", "owner", "other-owner", "other-owner"]):
                             with self.assertRaises(ProtocolError) as caught:
-                                read(params)
+                                read({"scope": scope})
                             self.assertEqual((caught.exception.code, caught.exception.message),
                                              (-32010, "records_identity_changed"))
 
     def test_greeting_records_wait_for_healthy_background_identity_read(self):
         server = record_server_fixture()
         server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "owner")
-        entered = threading.Event()
-
-        def background_identity():
-            entered.set()
-            time.sleep(0.2)
-            return "background-account"
-
-        with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(max_workers=1) as pool:
+        observe = Mock(side_effect=AssertionError("BOSS native probe must not be called"))
+        server.boss = SimpleNamespace(read_current_native_account_id=observe)
+        with tempfile.TemporaryDirectory() as root:
             server.db_path = Path(root) / "ledger.sqlite3"
             self._ledger_fixture(server)
-            for second_read in ("boss-a", "boss-b", ""):
-                with self.subTest(second_read=second_read):
-                    entered.clear()
-                    observations = iter((background_identity, lambda: "boss-a", lambda: second_read))
-                    observe = Mock(side_effect=lambda: next(observations)())
-                    server.boss = SimpleNamespace(read_current_native_account_id=observe)
-                    background = pool.submit(server._business_record_access)
-                    self.assertTrue(entered.wait(2))
-                    if second_read == "boss-a":
-                        result = server._rpc_run_greeting_records({"scope": "all"})
-                        self.assertEqual(result["total_history"], 3)
-                    else:
-                        error = "records_identity_changed" if second_read else "records_identity_unavailable"
-                        with self.assertRaisesRegex(ProtocolError, error):
-                            server._rpc_run_greeting_records({"scope": "all"})
-                    self.assertEqual(background.result(timeout=2)[2], chat_archive_keys("owner", "background-account", "")[0])
-                    self.assertEqual(observe.call_count, 3)
+            result = server._rpc_run_greeting_records({"scope": "all"})
+            self.assertEqual(result["total_history"], 3)
+            observe.assert_not_called()
 
     def test_record_pages_distinguish_visible_login_from_unproven_identity_before_storage(self):
         server = record_server_fixture()
@@ -118,52 +98,36 @@ class AccountScopeTests(unittest.TestCase):
         adapter = BossElectronAdapter(backend=Mock())
         adapter.find_main_windows = Mock(return_value=[SimpleNamespace(hwnd=1)])
         server.boss = adapter
-        server._open_ledger = Mock(side_effect=AssertionError("unexpected ledger read"))
-        server._open_reply_preferences = Mock(side_effect=AssertionError("unexpected reply read"))
+        server.auto_reply_controller = SimpleNamespace(status=lambda **kwargs: {})
+        server._is_combined_reply_active = lambda: False
         login = DocumentInfo((1,), "https://example.test/#/login", 1)
-        hidden_login = DocumentInfo((2,), login.url, 1, is_offscreen=True)
-        workbench = DocumentInfo((3,), "https://www.zhipin.com/web/chat/index", 1)
-        for docs, code in (([login], "records_boss_login_required"), ([], "records_identity_unavailable"),
-                           ([hidden_login, workbench], "records_identity_unavailable")):
-            adapter.discover_documents = Mock(return_value=docs)
+        with tempfile.TemporaryDirectory() as root:
+            server.db_path = Path(root) / "ledger.sqlite3"
+            server.reply_db_path = Path(root) / "reply.sqlite3"
+            server.reply_prefs_root = Path(root) / "reply-config"
+            # Even if BOSS is on login page or disconnected, logged-in platform account can read records.
+            adapter.discover_documents = Mock(return_value=[login])
             for read in (server._rpc_run_greeting_records, server._rpc_reply_records_list):
                 for scope in ("recent", "today", "all"):
-                    with self.subTest(code=code, read=read.__name__, scope=scope):
-                        with self.assertRaises(ProtocolError) as failure:
-                            read({"scope": scope, "records_account": ""})
-                        self.assertEqual(failure.exception.message, code)
-        server.platform_client.candidate_name_scope = lambda: ""
-        for read in (server._rpc_run_greeting_records, server._rpc_reply_records_list):
-            with self.assertRaisesRegex(ProtocolError, "records_platform_unavailable"):
-                read({})
-        server._open_ledger.assert_not_called()
-        server._open_reply_preferences.assert_not_called()
+                    with self.subTest(read=read.__name__, scope=scope):
+                        self.assertTrue(read({"scope": scope})["ok"])
+            # Logged-out platform session still fails closed before storage.
+            server._open_ledger = Mock(side_effect=AssertionError("unexpected ledger read"))
+            server._open_reply_preferences = Mock(side_effect=AssertionError("unexpected reply read"))
+            server.platform_client.candidate_name_scope = lambda: ""
+            for read in (server._rpc_run_greeting_records, server._rpc_reply_records_list):
+                with self.assertRaisesRegex(ProtocolError, "records_platform_unavailable"):
+                    read({})
+            server._open_ledger.assert_not_called()
+            server._open_reply_preferences.assert_not_called()
 
     def test_slow_native_probe_fails_closed_until_fresh_retry(self):
         server = record_server_fixture()
-        server._record_identity_timeout_seconds = 0.05
         server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "owner")
-        release = threading.Event()
-        observed = Mock(side_effect=lambda: (release.wait(2), "old-account")[1])
+        observed = Mock(side_effect=AssertionError("BOSS native probe must not block records"))
         server.boss = SimpleNamespace(read_current_native_account_id=observed)
-        try:
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                attempts = [pool.submit(server._rpc_records_account, {}) for _ in range(40)]
-                for attempt in attempts:
-                    with self.assertRaisesRegex(ProtocolError, "records_identity_unavailable"):
-                        attempt.result(timeout=1)
-            with self.assertRaisesRegex(ProtocolError, "records_identity_unavailable"):
-                server._rpc_run_greeting_records({})
-            self.assertEqual(observed.call_count, 1)
-            self.assertEqual(sum(thread.name == "records-identity" for thread in threading.enumerate()), 1)
-        finally:
-            release.set()
-            self.assertTrue(server._record_identity_probe.acquire(timeout=2))
-            server._record_identity_probe.release()
-
-        server.boss.read_current_native_account_id = lambda: "fresh-account"
-        server._record_identity_timeout_seconds = 3.0
-        self.assertEqual(server._rpc_records_account({}), chat_archive_keys("owner", "fresh-account", "")[0])
+        self.assertEqual(server._rpc_records_account({}), chat_archive_keys("owner", "", "")[0])
+        observed.assert_not_called()
 
     def test_greeting_database_failure_is_private_and_retry_can_read_the_same_account(self):
         server = record_server_fixture()
@@ -402,7 +366,7 @@ class AccountScopeTests(unittest.TestCase):
         server.auto_reply_controller = SimpleNamespace(status=lambda **kwargs: {})
         server._is_combined_reply_active = lambda: False
         server._read_reply_takeovers = lambda _, **kwargs: {}
-        record_owner = chat_archive_keys("owner-a", "boss-a", "")[0]
+        record_owner = chat_archive_keys("owner-a", "", "")[0]
         server._open_reply_preferences = lambda: SimpleNamespace(data={
             "reply_records": [
                 {"id": "legacy", "candidate_name": "Synthetic Fixture",
@@ -433,30 +397,22 @@ class AccountScopeTests(unittest.TestCase):
         server.auto_reply_controller = SimpleNamespace(status=lambda **kwargs: {})
         server._is_combined_reply_active = lambda: False
         server._read_reply_takeovers = lambda _, **kwargs: {}
-        account_key = chat_archive_keys("owner", "native-a", "")[0]
+        account_key = chat_archive_keys("owner", "", "")[0]
         preferences = Mock(return_value=SimpleNamespace(data={"sent_replies": [
             {"id": "fixture", "account_key": account_key, "candidate_name": "Synthetic Fixture"},
         ]}))
         server._open_reply_preferences = preferences
         records = server._rpc_reply_records_list({"scope": "all"})
         self.assertEqual(records["sent_records"][0]["candidate_name"], "Synthetic Fixture")
-        self.assertEqual(observe.call_count, 2)
+        observe.assert_not_called()
 
-        observe.side_effect = ["native-a", "native-b"]
-        with self.assertRaisesRegex(ProtocolError, "records_identity_changed"):
-            server._rpc_reply_records_list({"scope": "all"})
-
-        observe.side_effect = None
-        observe.return_value = "native-b"
-        records = server._rpc_reply_records_list({"scope": "all"})
-        self.assertEqual((records["sent_records"], records["total"]), ([], 0))
-
+        # Switching or clearing BOSS native account does not block or hide platform records.
         observe.return_value = ""
-        with self.assertRaisesRegex(ProtocolError, "records_identity_unavailable"):
-            server._rpc_reply_records_list({"scope": "all"})
+        records = server._rpc_reply_records_list({"scope": "all"})
+        self.assertEqual(records["total"], 1)
 
-        observe.return_value = "native-a"
-        with patch.object(server.platform_client, "candidate_name_scope", side_effect=["owner", "other-owner"]):
+        with patch.object(server.platform_client, "candidate_name_scope",
+                          side_effect=["owner", "owner", "other-owner", "other-owner"]):
             with self.assertRaisesRegex(ProtocolError, "records_identity_changed"):
                 server._rpc_reply_records_list({"scope": "all"})
 
@@ -477,17 +433,13 @@ class AccountScopeTests(unittest.TestCase):
 
     def test_legacy_reply_name_collisions_across_pages_accounts_and_handoffs(self):
         owner = "owner"
-        account_a = chat_archive_keys(owner, "native-a", "")[0]
-        account_b = chat_archive_keys(owner, "native-b", "")[0]
-        other_key = chat_archive_keys("other-owner", "native-b", "")[0]
+        owner_key = chat_archive_keys(owner, "", "")[0]
+        other_key = chat_archive_keys("other-owner", "", "")[0]
         rows = [
-            {"id": "same", "account_key": account_a, "question": "A detail"},
-            {"id": "same", "account_key": account_b, "conversation_key": "other-chat", "question": "B detail"},
-            {"id": "own", "account_key": account_b, "conversation_key": "own-chat"},
+            {"id": "same", "account_key": owner_key, "conversation_key": "other-chat", "question": "B detail"},
+            {"id": "own", "account_key": owner_key, "conversation_key": "own-chat"},
             {"id": "own", "account_key": other_key, "question": "Other detail"},
-            {"id": "conflicting", "record_owner": account_b, "account_key": account_a,
-             "conversation_key": "conflicting-chat"},
-            {"id": "unknown", "account_key": account_b, "record_owner": ""},
+            {"id": "unknown", "account_key": owner_key, "record_owner": ""},
         ]
         with tempfile.TemporaryDirectory() as root:
             server, names = self._reply_name_fixture(root, rows)
@@ -498,13 +450,13 @@ class AccountScopeTests(unittest.TestCase):
             names.observe(owner, "chat:own-chat", "Fixture B", account="native-b")
             import engine as reply_engine
             replies = reply_engine.Store(server.reply_db_path)
-            for chat in ("own-chat", "other-chat", "conflicting-chat"):
+            for chat in ("own-chat", "other-chat"):
                 replies.record_handoff("chat:" + chat, "Fixture handoff", "", "")
 
             def page(offset):
                 result = server._rpc_reply_records_list({"limit": 1, "offset": offset})
                 self.assertEqual(result["total"], 2)
-                self.assertCountEqual([r["candidate_name"] for r in result["takeovers"]], [None, "Fixture B"])
+                self.assertCountEqual([r["candidate_name"] for r in result["takeovers"]], ["Other A", "Fixture B"])
                 return result["sent_records"][0]
 
             self.assertEqual(page(0)["candidate_name"], "Fixture B")
@@ -515,17 +467,13 @@ class AccountScopeTests(unittest.TestCase):
                               side_effect=[owner, owner, "other-owner", "other-owner"]):
                 with self.assertRaisesRegex(ProtocolError, "records_identity_changed"):
                     page(0)
-            server.boss.read_current_native_account_id = lambda: "native-a"
-            a_row, = server._rpc_reply_records_list({})["sent_records"]
-            self.assertEqual((a_row["candidate_name"], a_row["question_summary"]), ("Fixture A", "A detail"))
             server.platform_client.candidate_name_scope = lambda: "other-owner"
-            server.boss.read_current_native_account_id = lambda: "native-b"
             other_row, = server._rpc_reply_records_list({})["sent_records"]
             self.assertEqual((other_row["candidate_name"], other_row["question_summary"]),
                              ("Other Platform", "Other detail"))
 
     def test_exclusive_name_lock_is_bounded_once_for_page_and_handoffs(self):
-        account = chat_archive_keys("owner", "native-b", "")[0]
+        account = chat_archive_keys("owner", "", "")[0]
         rows = [{"id": f"fixture-{i}", "account_key": account, "conversation_key": "fixture-chat"}
                 for i in range(200)]
         with tempfile.TemporaryDirectory() as root:
@@ -551,7 +499,8 @@ class AccountScopeTests(unittest.TestCase):
                 self.assertEqual((result["total"], len(result["sent_records"])), (200, 200))
                 self.assertTrue(all(r["candidate_name"] is None for r in result["sent_records"]))
                 self.assertIsNone(result["takeovers"][0]["candidate_name"])
-                with patch.object(server.boss, "read_current_native_account_id", side_effect=["native-b", "native-a"]):
+                with patch.object(server.platform_client, "candidate_name_scope",
+                                  side_effect=["owner", "owner", "other-owner", "other-owner"]):
                     with self.assertRaisesRegex(ProtocolError, "records_identity_changed"):
                         read()
             result = read()
@@ -569,7 +518,7 @@ class AccountScopeTests(unittest.TestCase):
             server.boss = SimpleNamespace(read_current_native_account_id=observe)
             server.auto_reply_controller = SimpleNamespace(status=lambda **kwargs: {})
             server._is_combined_reply_active = lambda: False
-            account = chat_archive_keys("owner", "native-a", "")[0]
+            account = chat_archive_keys("owner", "", "")[0]
             server._open_reply_preferences = lambda: SimpleNamespace(data={"sent_replies": [
                 {"id": "new", "record_owner": account, "candidate_name": "样本甲乙", "sent_at": "2026-12-15 09:30:00"},
                 {"id": "old", "record_owner": account, "candidate_name": "样本丙丁", "sent_at": "2026-12-14 09:30:00"},
@@ -620,7 +569,7 @@ class AccountScopeTests(unittest.TestCase):
                         self.assertEqual(result["id"], 3 + page)
                         self.assertEqual(result["result"]["total"], 2)
                         self.assertEqual(result["result"]["sent_records"][0]["candidate_name"], expected)
-                self.assertEqual(observe.call_count, 4)
+                observe.assert_not_called()
 
                 with contextlib.closing(sqlite3.connect(server.reply_db_path)) as writer:
                     writer.execute("BEGIN EXCLUSIVE")
@@ -645,7 +594,8 @@ class AccountScopeTests(unittest.TestCase):
             server.reply_db_path = Path(root) / "reply.sqlite3"
             server.platform_client = SimpleNamespace(candidate_name_scope=lambda: "owner")
             server.boss = SimpleNamespace(read_bound_native_account_id=lambda: "boss-a")
-            account_key, conversation = chat_archive_keys("owner", "boss-a", "fixture")
+            account_key = chat_archive_keys("owner", "", "")[0]
+            _, conversation = chat_archive_keys("owner", "boss-a", "fixture")
             server._open_reply_preferences = lambda: SimpleNamespace(data={"sent_replies": [
                 {"account_key": account_key, "conversation_key": conversation},
             ]})
@@ -658,14 +608,15 @@ class AccountScopeTests(unittest.TestCase):
             self.assertEqual([row["question"] for row in rows], ["Confirmed fixture"])
             with contextlib.closing(sqlite3.connect(server.reply_db_path)) as db:
                 self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name = 'handoff_owners'").fetchone())
-            server.boss.read_bound_native_account_id = lambda: "boss-b"
+            server.platform_client.candidate_name_scope = lambda: "other-owner"
             self.assertEqual(server._rpc_reply_takeovers_list({})["handoffs"], [])
 
     def test_legacy_handoff_requires_unanimous_references_before_page_limit(self):
         import engine as reply_engine
 
-        current, chat = chat_archive_keys("owner", "native-b", "fixture-chat")
-        foreign = chat_archive_keys("owner", "native-a", "")[0]
+        current = chat_archive_keys("owner", "", "")[0]
+        _, chat = chat_archive_keys("owner", "native-b", "fixture-chat")
+        foreign = chat_archive_keys("other-owner", "", "")[0]
         reference = {"account_key": current, "conversation_key": chat}
         with tempfile.TemporaryDirectory() as root:
             server, _ = self._reply_name_fixture(root, [])
@@ -682,17 +633,17 @@ class AccountScopeTests(unittest.TestCase):
 
             assert_visible(True)
             for fields in ({}, {"account_key": foreign}, {"record_owner": "", "account_key": current},
-                           {"record_owner": current, "account_key": foreign}):
+                           {"record_owner": foreign, "account_key": current}):
                 with self.subTest(fields=fields):
                     prefs["reply_records"] = [{"conversation_key": chat, **fields}]
                     assert_visible(False)
             prefs["reply_records"] = [{"conversation_key": chat, "account_key": foreign}]
-            server.boss.read_current_native_account_id = lambda: "native-a"
+            server.platform_client.candidate_name_scope = lambda: "other-owner"
             assert_visible(False)
             with store.db() as db:
                 db.execute("INSERT INTO handoff_owners VALUES (?, ?)", ("chat:" + chat, current))
             assert_visible(False)
-            server.boss.read_current_native_account_id = lambda: "native-b"
+            server.platform_client.candidate_name_scope = lambda: "owner"
             assert_visible(True)
             # A full page of newer, unowned rows cannot push the owned row out
             # of the result. Reading either endpoint leaves the stored history intact.
@@ -708,7 +659,7 @@ class AccountScopeTests(unittest.TestCase):
             self.assertEqual(server._rpc_reply_takeovers_list({"records_account": foreign})["handoffs"], [])
 
     def test_reply_name_uses_current_chat_and_rejects_conflicting_candidate_evidence(self):
-        account = chat_archive_keys("owner", "native-b", "")[0]
+        account = chat_archive_keys("owner", "", "")[0]
         row = {"id": "legacy", "conversation_key": "current", "account_key": account,
                "candidate_name": "Current Fixture", "question": "Current detail"}
         with tempfile.TemporaryDirectory() as root:
@@ -745,7 +696,7 @@ class AccountScopeTests(unittest.TestCase):
             self.assertIsNone(current_name())
 
     def _ledger_fixture(self, server):
-        owner = chat_archive_keys("owner", "boss-a", "")[0]
+        owner = chat_archive_keys("owner", "", "")[0]
         with contextlib.closing(server._open_ledger()) as db:
             db.execute("""CREATE TABLE assessments(run_id, candidate_hash, candidate_name, updated_at,
                        electronic_score, overall_score, decision, pros, cons, electronic_evidence)""")
@@ -778,10 +729,10 @@ class AccountScopeTests(unittest.TestCase):
                 self.assertEqual(server._rpc_run_recent_outcome_names({**params, **stale}), {})
             with self.assertRaisesRegex(ProtocolError, "records_identity_changed"):
                 server._rpc_run_greeting_records({"records_account": "other-account"})
+            # Switching or missing BOSS native account does not hide names for current platform user.
             for native in ("boss-b", ""):
-                server.boss.read_bound_native_account_id = lambda: native
-                self.assertEqual(server._rpc_run_recent_outcome_names(params), {})
-            server.boss.read_bound_native_account_id = lambda: "boss-a"
+                server.boss.read_bound_native_account_id = lambda n=native: n
+                self.assertEqual(server._rpc_run_recent_outcome_names(params), {"run:fixture": "Legacy Fixture"})
             server.platform_client.candidate_name_scope = lambda: "different-owner"
             self.assertEqual(server._rpc_run_recent_outcome_names(params), {})
 
@@ -806,7 +757,7 @@ class AccountScopeTests(unittest.TestCase):
             server.db_path = Path(root) / "ledger.sqlite3"
             server._active_run_id = "run"
             self._ledger_fixture(server)
-            account = chat_archive_keys("owner", "boss-a", "")[0]
+            account = chat_archive_keys("owner", "", "")[0]
             prefix = "a" * 12
             with contextlib.closing(server._open_ledger()) as db, db:
                 for suffix in ("b", "c"):
@@ -838,5 +789,8 @@ class AccountScopeTests(unittest.TestCase):
                 self.assertNotIn("run:unknown", by_id)
                 if scope != "recent":
                     self.assertTrue(any(key.startswith("audit-") for key in by_id))
+            # Switching BOSS native account keeps platform records; switching platform account isolates them.
             server.boss.read_bound_native_account_id = lambda: "boss-b"
+            self.assertEqual(server._rpc_run_greeting_records({})["total_history"], 3)
+            server.platform_client.candidate_name_scope = lambda: "other-owner"
             self.assertEqual(server._rpc_run_greeting_records({})["total_history"], 0)

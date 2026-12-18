@@ -462,7 +462,7 @@ class TestBeta4LogCopyExportAndGreetingScope(unittest.TestCase):
             from chat_archive import chat_archive_keys
             server.platform_client.candidate_name_scope = lambda: "fixture-owner"
             server._observe_native_record_account = lambda: "fixture-boss"
-            account_key = chat_archive_keys("fixture-owner", "fixture-boss", "")[0]
+            account_key = chat_archive_keys("fixture-owner", "", "")[0]
             now_cn = datetime.now(timezone(timedelta(hours=8)))
             today_iso = now_cn.astimezone(timezone.utc).isoformat()
             old_iso = (now_cn - timedelta(days=3)).astimezone(timezone.utc).isoformat()
@@ -533,7 +533,7 @@ class TestBeta4LogCopyExportAndGreetingScope(unittest.TestCase):
                     electronic_score, overall_score, decision, pros, cons, electronic_evidence)""")
                 db.execute("INSERT INTO assessments VALUES ('run-a', ?, '', '', 1, 1, 'sent', '', '', '')", (digest,))
                 db.execute("INSERT INTO greeting_record_owners VALUES ('run-a', ?, ?)",
-                           (digest, chat_archive_keys("synthetic-account", "boss-a", "")[0]))
+                           (digest, chat_archive_keys("synthetic-account", "", "")[0]))
             server._observe_greeting_name("synthetic-account", "run-b", "synthetic-candidate", "合成甲", "boss-a", "geek-fixture-1")
             self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {})
             server._observe_greeting_name("synthetic-account", "run-a", "synthetic-candidate", "", "boss-a", "geek-fixture-1")
@@ -541,8 +541,9 @@ class TestBeta4LogCopyExportAndGreetingScope(unittest.TestCase):
             server.platform_client.candidate_name_scope = lambda: "other-account"
             self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {})
             server.platform_client.candidate_name_scope = lambda: "synthetic-account"
+            # Switching BOSS native account does not hide platform-owned greeting names.
             server._observe_native_record_account = lambda: "boss-b"
-            self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {})
+            self.assertEqual(server._rpc_run_recent_outcome_names({"ids": [item]}), {item: "合成甲"})
 
     def test_unified_emerald_cloud_icon_assets_contract(self):
         icons_dir = REPO_ROOT / "apps" / "desktop" / "src-tauri" / "icons"

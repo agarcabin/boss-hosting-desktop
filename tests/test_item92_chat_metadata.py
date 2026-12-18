@@ -578,12 +578,17 @@ class ReplyRecordMetadataTests(unittest.TestCase):
             )
             self.assertIsNone(summary[0]["candidate_name"])
             self.assertIsNone(controller._open_preferences().data["sent_replies"][-1]["candidate_name"])
-            for scope, account in (("different-owner", "synthetic-boss"), ("synthetic-owner", "other-boss")):
-                platform.candidate_name_scope = lambda: scope
-                boss.read_bound_native_account_id = lambda: account
-                result = server._rpc_reply_records_list({})
-                self.assertEqual(result["sent_records"], [])
-                self.assertEqual(result["takeovers"], [])
+            # Switching platform account isolates records; switching BOSS account does not block.
+            platform.candidate_name_scope = lambda: "different-owner"
+            boss.read_bound_native_account_id = lambda: "synthetic-boss"
+            result = server._rpc_reply_records_list({})
+            self.assertEqual(result["sent_records"], [])
+            self.assertEqual(result["takeovers"], [])
+            platform.candidate_name_scope = lambda: "synthetic-owner"
+            boss.read_bound_native_account_id = lambda: "other-boss"
+            result = server._rpc_reply_records_list({})
+            self.assertEqual(len(result["sent_records"]), 1)
+            self.assertEqual(len(result["takeovers"]), 1)
 
     def test_sent_reply_record_fields_and_legacy_rpc_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -655,9 +660,10 @@ class ReplyRecordMetadataTests(unittest.TestCase):
                 stored["timestamp"],
                 fixed_now.astimezone(CN).strftime("%Y-%m-%d %H:%M:%S"),
             )
+            platform_owner_key = chat_archive_keys("owner", "", "")[0]
             legacy = {
                 "id": "legacy-reply-1",
-                "account_key": account_key,
+                "account_key": platform_owner_key,
                 "timestamp": "2026-12-14 09:30:00",
                 "candidate_alias": "历**",
                 "job_title": "合成岗位",
@@ -695,13 +701,13 @@ class ReplyRecordMetadataTests(unittest.TestCase):
             with unittest.mock.patch.object(srv, "_records_today", return_value="2026-12-15"):
                 prefs = srv._open_reply_preferences()
                 prefs.data["sent_replies"].extend([
-                    {"id": "before", "account_key": account_key, "run_id": "latest", "sent_at": "2026-12-14T15:59:59Z"},
-                    {"id": "after", "account_key": account_key, "run_id": "latest", "sent_at": "2026-12-14T16:00:00Z"},
-                    {"id": "other-run", "account_key": account_key, "run_id": "earlier", "sent_at": "2026-12-14T16:00:01Z"},
+                    {"id": "before", "account_key": platform_owner_key, "run_id": "latest", "sent_at": "2026-12-14T15:59:59Z"},
+                    {"id": "after", "account_key": platform_owner_key, "run_id": "latest", "sent_at": "2026-12-14T16:00:00Z"},
+                    {"id": "other-run", "account_key": platform_owner_key, "run_id": "earlier", "sent_at": "2026-12-14T16:00:01Z"},
                 ])
                 prefs.data["reply_records"] = [
-                    {"id": "imported", "account_key": account_key, "timestamp": "2026-12-15 08:00:00"},
-                    {"id": "after", "account_key": account_key, "timestamp": "2026-12-15 09:00:00"},
+                    {"id": "imported", "account_key": platform_owner_key, "timestamp": "2026-12-15 08:00:00"},
+                    {"id": "after", "account_key": platform_owner_key, "timestamp": "2026-12-15 09:00:00"},
                 ]
                 prefs.flush()
                 self.assertEqual(srv._rpc_reply_records_list({"scope": "recent"})["sent_records"], [])
@@ -782,7 +788,7 @@ class ReplyRecordMetadataTests(unittest.TestCase):
             )
             srv.platform_client.candidate_name_scope = lambda: "fixture-owner"
             srv._observe_native_record_account = lambda: "fixture-boss"
-            owner = chat_archive_keys("fixture-owner", "fixture-boss", "")[0]
+            owner = chat_archive_keys("fixture-owner", "", "")[0]
             with closing(srv._open_ledger()) as db:
                 db.execute("INSERT INTO greeting_record_owners SELECT run_id, candidate_hash, ? FROM assessments", (owner,))
             res = srv._rpc_run_greeting_records({"decision": "all", "scope": "all", "limit": 20})
@@ -862,15 +868,18 @@ class ReplyRecordMetadataTests(unittest.TestCase):
             self.assertEqual(reply["candidate_uid"], candidate_uid)
             self.assertNotEqual(reply["sent_at"], message["observed_at"])
 
-            for platform_owner, native_account in (
-                ("different-owner", "fixture-boss"), ("fixture-owner", "different-boss"),
-            ):
-                with self.subTest(platform_owner=platform_owner, native_account=native_account):
-                    srv.platform_client.candidate_name_scope = lambda: platform_owner
-                    srv._observe_native_record_account = lambda: native_account
-                    srv.boss.read_bound_native_account_id = lambda: native_account
-                    self.assertEqual(srv._rpc_run_greeting_records({})["items"], [])
-                    self.assertEqual(srv._rpc_reply_records_list({})["sent_records"], [])
+            # Switching platform account isolates records; switching BOSS account does not block.
+            srv.platform_client.candidate_name_scope = lambda: "different-owner"
+            srv._observe_native_record_account = lambda: "fixture-boss"
+            srv.boss.read_bound_native_account_id = lambda: "fixture-boss"
+            self.assertEqual(srv._rpc_run_greeting_records({})["items"], [])
+            self.assertEqual(srv._rpc_reply_records_list({})["sent_records"], [])
+
+            srv.platform_client.candidate_name_scope = lambda: "fixture-owner"
+            srv._observe_native_record_account = lambda: "different-boss"
+            srv.boss.read_bound_native_account_id = lambda: "different-boss"
+            self.assertEqual(len(srv._rpc_run_greeting_records({})["items"]), 3)
+            self.assertEqual(len(srv._rpc_reply_records_list({})["sent_records"]), 1)
 
 
 if __name__ == "__main__":

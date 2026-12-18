@@ -736,12 +736,15 @@ class ElectronAutoReplyController:
         return ""
 
     def _business_record_owner(self, owner, dialog) -> str:
-        account = str((dialog or {}).get("native_account_id") or "")
-        if not (owner and account and dialog.get("ok", True)
-                and not (dialog.get("identity_ambiguous") or dialog.get("native_identity_conflict"))
-                and account == self._read_name_account() and owner == self._candidate_name_scope()):
+        if not (owner and owner == self._candidate_name_scope()):
             return ""
-        return chat_archive_keys(owner, account, "")[0]
+        if dialog is not None and (
+            not dialog.get("ok", True)
+            or dialog.get("identity_ambiguous")
+            or dialog.get("native_identity_conflict")
+        ):
+            return ""
+        return chat_archive_keys(owner, "", "")[0]
 
     def _dialog_display_name(self, owner, dialog):
         account_key = self._business_record_owner(owner, dialog)
@@ -753,14 +756,16 @@ class ElectronAutoReplyController:
         store = getattr(self.platform_client, "candidate_names", None)
         if store and linkage["conversation_key"]:
             name = store.lookup(owner, f"chat:{linkage['conversation_key']}", account_key=account_key,
-                                source_name=linkage["candidate_name"] or "", account=dialog["native_account_id"],
-                                geek_id=dialog.get("native_geek_id", ""))
+                                source_name=linkage["candidate_name"] or "",
+                                account=str((dialog or {}).get("native_account_id") or ""),
+                                geek_id=str((dialog or {}).get("native_geek_id") or ""))
             return name if name and self._business_record_owner(owner, dialog) == account_key else ""
         return ""
 
     def _observe_chat_name(self, owner, dialog, *, record=""):
         store = getattr(self.platform_client, "candidate_names", None)
-        if not store or not self._business_record_owner(owner, dialog):
+        account_key = self._business_record_owner(owner, dialog)
+        if not store or not account_key:
             return ""
         account = str(dialog.get("native_account_id") or "")
         geek_id = str(dialog.get("native_geek_id") or "")
@@ -770,7 +775,14 @@ class ElectronAutoReplyController:
         for key in (record, f"chat:{conversation_key}" if conversation_key else ""):
             if not key:
                 continue
-            store.observe(owner, key, name, account=account, geek_id=geek_id)
+            store.observe(
+                owner,
+                key,
+                name,
+                account=account,
+                geek_id=geek_id,
+                account_key="" if account else account_key,
+            )
         return conversation_key or ""
 
     def _capture_chat_archive(self, scope, dialog, *, cancel_check_fn=None, automatic_ids=()) -> None:

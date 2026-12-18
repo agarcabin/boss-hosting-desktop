@@ -908,10 +908,8 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         with self._isolated_named_pipe(probe="records") as call:
             for request_id, method in enumerate(("run.greeting_records", "reply.records.list"), start=2):
                 res, _ = call(method, req_id=request_id)
-                self.assertEqual(res["error"], {"code": -32603, "message": "records_identity_unavailable"})
-                self.assertNotIn("result", res)
-            observations = (self.state / "record-probe-entered").read_text(encoding="ascii").splitlines()
-            self.assertEqual(observations, ["entered"])
+                self.assertTrue(res["result"]["ok"])
+            self.assertFalse((self.state / "record-probe-entered").exists())
             res, _ = call("system.health", req_id=4)
             self.assertEqual(res["result"]["boss_state"], "not_running")
 

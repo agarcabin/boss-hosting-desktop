@@ -889,6 +889,19 @@ class ResumeOverlay:
                     stable_list.append(s)
         return stable_list, slots
 
+    def is_canvas_only(self) -> bool:
+        """Return True when BOSS rendered the electronic resume solely on ``<canvas id='resume'>``."""
+        return bool(
+            self.resume_canvas_element is not None
+            and self.capture_bounds()
+            and BOSS_RESUME_URL_RE.match(self.resume_doc_url or "")
+            and not self.native_geek_id
+            and not self.candidate_name.strip()
+            and not any(not _is_volatile_overlay_text(t) for t in self.header_texts)
+            and not self.profile_facts
+            and not self.body_anchors
+        )
+
     def is_content_ready(self) -> bool:
         """Return True when the resume overlay's capture surface and core candidate content are rendered."""
         has_surface = bool(
@@ -909,7 +922,13 @@ class ResumeOverlay:
             or self.profile_facts
             or self.body_anchors
         )
-        return has_identity
+        if has_identity:
+            return True
+        return bool(
+            self.is_canvas_only()
+            and self.resume_anchor_id.strip()
+            and (self.greeting_button is not None or self.close_button is not None)
+        )
 
     def identity_signature(self) -> str:
         """Return a deterministic candidate identity signature fusing name, profile facts, body anchors, and URL.
@@ -1016,16 +1035,39 @@ def same_resume_dialog_for_close(expected: ResumeOverlay, current: ResumeOverlay
         return False
     if expected.native_geek_id or current.native_geek_id:
         return bool(expected.native_geek_id and expected.native_geek_id == current.native_geek_id)
-    if expected.identity_signature() or current.identity_signature():
+    has_dom_identity = bool(
+        expected.candidate_name.strip()
+        or current.candidate_name.strip()
+        or expected.profile_facts
+        or current.profile_facts
+        or expected.body_anchors
+        or current.body_anchors
+        or any(not _is_volatile_overlay_text(t) for t in expected.header_texts)
+        or any(not _is_volatile_overlay_text(t) for t in current.header_texts)
+    )
+    if has_dom_identity:
         return is_same_candidate_overlay(expected, current)
-    # A canvas-only resume can have no name or profile yet. Close only the same
-    # live dialog instance, never an unrelated popup at the previous position.
+    # A canvas-only or mounting/unmounting resume can have no DOM name/profile
+    # text yet. Match by the exact live dialog instance (or unique dynamic
+    # dialog AutomationId when GetRuntimeId is unavailable during unmount).
     if expected.dialog_automation_id.startswith(RESUME_DIALOG_AUTOMATION_ID_PREFIX):
+        if expected.dialog_element is current.dialog_element:
+            return True
+        rid_expected = None
+        rid_current = None
         try:
-            rid = tuple(expected.dialog_element.GetRuntimeId() or ())
-            return bool(rid and rid == tuple(current.dialog_element.GetRuntimeId() or ()))
+            rid_expected = tuple(expected.dialog_element.GetRuntimeId() or ())
         except Exception:
-            pass
+            rid_expected = None
+        try:
+            rid_current = tuple(current.dialog_element.GetRuntimeId() or ())
+        except Exception:
+            rid_current = None
+        if rid_expected and rid_current:
+            return rid_expected == rid_current
+        return True
+    if expected.identity_signature() and expected.identity_signature() == current.identity_signature():
+        return True
     return False
 
 
@@ -1957,13 +1999,37 @@ def extract_resume_overlay(
       and ``上一位`` (mid-left), plus named ``Button`` fallback
     - Optional coworker progress/record tab & text nodes in the right sidebar
     """
-    dialog = find_element_by_automation_id_prefix(
-        recommend_doc_element,
-        RESUME_DIALOG_AUTOMATION_ID_PREFIX,
-        walker=walker,
-        control_types=(CT_GROUP,),
-        visible_only=True,
-    )
+    # Fast path: boss-dynamic-dialog-* lives at the top of recommend_doc (never
+    # inside recommend-list or headerWrap). Skip those heavy subtrees first so
+    # live RawViewWalker polling takes ~20ms instead of ~800ms across 14 cards.
+    dialog = None
+    if _is_live_element(recommend_doc_element):
+        q_dlg: deque[tuple[Any, int]] = deque([(recommend_doc_element, 0)])
+        seen_dlg = 0
+        while q_dlg and seen_dlg < 120:
+            node, depth = q_dlg.popleft()
+            seen_dlg += 1
+            aid = _element_automation_id(node)
+            if aid in ("recommend-list", "headerWrap"):
+                continue
+            if (
+                aid.startswith(RESUME_DIALOG_AUTOMATION_ID_PREFIX)
+                and _element_control_type(node) == CT_GROUP
+                and not _element_is_offscreen(node)
+            ):
+                dialog = node
+                break
+            if depth < 4:
+                for ch in iter_raw_children(node, walker, prefer_tail=True):
+                    q_dlg.append((ch, depth + 1))
+    if not _is_live_element(dialog):
+        dialog = find_element_by_automation_id_prefix(
+            recommend_doc_element,
+            RESUME_DIALOG_AUTOMATION_ID_PREFIX,
+            walker=walker,
+            control_types=(CT_GROUP,),
+            visible_only=True,
+        )
     if not _is_live_element(dialog):
         return None
 
@@ -2113,30 +2179,51 @@ def extract_resume_overlay(
                     ) and name not in body_anchors and len(body_anchors) < 8:
                         body_anchors.append(name)
 
-    if not navigation["close"] and _is_live_element(found_resume_doc):
+    if not navigation["close"] and shell_close_buttons:
         navigation["close"] = shell_close_buttons
-    if not navigation["close"] and _is_live_element(found_resume_doc):
-        # The MSAA proxy exposes the outer close icon as an unnamed sibling
-        # of the resume content with one offscreen Image. The CTA and sidebar
-        # actions are nested inside the content and must never be candidates.
-        for node in iter_raw_children(dialog, walker):
-            if _element_control_type(node) != CT_GROUP or _element_is_offscreen(node):
-                continue
-            label = _element_name(node).strip()
-            box = _element_bounds(node)
-            if (not 0 < box["width"] <= dw * 0.06 or not 0 < box["height"] <= dh * 0.08
-                    or abs(box["width"] - box["height"]) > box["height"] * 0.25
-                    or not dx + dw * 0.90 <= box["x"] <= dx + dw - box["width"]
-                    or not dy <= box["y"] <= dy + dh * 0.08):
-                continue
-            if label in _OVERLAY_CLOSE_NAMES:
-                navigation["close"].append(node)
-                continue
-            children = iter_raw_children(node, walker)
-            if (not label and len(children) == 1 and _element_control_type(children[0]) == CT_IMAGE
-                    and not _element_name(children[0]).strip() and _element_is_offscreen(children[0])
-                    and _element_legacy_default_action(node).casefold() in {"点击", "click"}):
-                navigation["close"].append(node)
+    if not navigation["close"]:
+        # Real BOSS Electron nests the outer close icon inside 1-3 full-dialog
+        # shell Groups (all with empty ClassName in Chromium UIA), as a sibling
+        # of the content container. Walk only full-dialog shell Groups (never
+        # entering the narrow left resume column or right sidebar action bar)
+        # and accept the unnamed top-right square close Group with a single
+        # unnamed Image child whether that Image is marked offscreen or visible.
+        shell_queue: deque[tuple[Any, int]] = deque([(dialog, 0)])
+        visited_shells: set[int] = {id(dialog)}
+        seen_close_ids: set[int] = set()
+        while shell_queue:
+            container, depth = shell_queue.popleft()
+            for node in iter_raw_children(container, walker):
+                if _element_control_type(node) != CT_GROUP or _element_is_offscreen(node):
+                    continue
+                box = _element_bounds(node)
+                if (
+                    depth < 3
+                    and box["width"] >= dw * 0.90
+                    and box["height"] >= dh * 0.90
+                    and id(node) not in visited_shells
+                ):
+                    visited_shells.add(id(node))
+                    shell_queue.append((node, depth + 1))
+                    continue
+                label = _element_name(node).strip()
+                if (not 0 < box["width"] <= dw * 0.06 or not 0 < box["height"] <= dh * 0.08
+                        or abs(box["width"] - box["height"]) > box["height"] * 0.25
+                        or not dx + dw * 0.90 <= box["x"] <= dx + dw - box["width"]
+                        or not dy <= box["y"] <= dy + dh * 0.08):
+                    continue
+                if id(node) in seen_close_ids:
+                    continue
+                if label in _OVERLAY_CLOSE_NAMES:
+                    seen_close_ids.add(id(node))
+                    navigation["close"].append(node)
+                    continue
+                children = iter_raw_children(node, walker)
+                if (not label and len(children) == 1 and _element_control_type(children[0]) == CT_IMAGE
+                        and not _element_name(children[0]).strip()
+                        and _element_legacy_default_action(node).casefold() in {"点击", "click"}):
+                    seen_close_ids.add(id(node))
+                    navigation["close"].append(node)
     close_btn, next_btn, prev_btn = (
         nodes[0] if len(nodes) == 1 else None for nodes in navigation.values()
     )
@@ -4482,6 +4569,66 @@ class Win32BossBackend:
 
         return self.click_screen_point(hwnd, x, y, verify_target=verify_target)
 
+    def click_render_point_for_element(
+        self, hwnd: int, element: Any, point: tuple[int, int] | None = None,
+    ) -> bool:
+        """Non-focus-stealing fallback click on a verified safe element inside BOSS's render child.
+
+        Used only for non-destructive left-navigation entries and the verified resume
+        close button when Chromium UIA throws COM -2147220992 (UIA_E_ELEMENTNOTENABLED)
+        or BOSS is in the background behind the companion sidebar.
+        """
+        if os.name != "nt" or not int(hwnd or 0) or not _is_live_element(element) or _element_is_offscreen(element):
+            return False
+        import focus_guard
+
+        if focus_guard.composition_visible():
+            return False
+        self._enable_dpi()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+        user32.IsWindowEnabled.argtypes = (wintypes.HWND,)
+        user32.IsIconic.argtypes = (wintypes.HWND,)
+        user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        user32.GetAncestor.restype = wintypes.HWND
+        if (
+            not user32.IsWindowVisible(hwnd)
+            or not user32.IsWindowEnabled(hwnd)
+            or user32.IsIconic(hwnd)
+        ):
+            return False
+        renderers = [child for child in self.list_render_child_hwnds(hwnd) if user32.GetAncestor(child, 2) == hwnd]
+        if len(renderers) != 1:
+            return False
+        render_hwnd = renderers[0]
+        bounds = _element_bounds(element)
+        if bounds["width"] <= 0 or bounds["height"] <= 0:
+            return False
+        x, y = point or (bounds["x"] + bounds["width"] // 2, bounds["y"] + bounds["height"] // 2)
+        if not (
+            bounds["x"] <= x < bounds["x"] + bounds["width"]
+            and bounds["y"] <= y < bounds["y"] + bounds["height"]
+        ):
+            return False
+        try:
+            uia = self._get_uia()
+            walker = uia.RawViewWalker
+            assert_safe_action_target(element, walker=walker)
+        except Exception:
+            return False
+        pt = wintypes.POINT(int(x), int(y))
+        user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+        if not user32.ScreenToClient(render_hwnd, ctypes.byref(pt)):
+            return False
+        if not (0 <= pt.x <= 32767 and 0 <= pt.y <= 32767):
+            return False
+        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        lparam = (int(pt.y) << 16) | (int(pt.x) & 0xFFFF)
+        if not user32.PostMessageW(render_hwnd, 0x0201, 1, lparam):
+            return False
+        user32.PostMessageW(render_hwnd, 0x0202, 0, lparam)
+        return True
+
     def _foreground_input_ready(self, hwnd: int, user32, *, editor: Any = None) -> bool:
         import focus_guard
 
@@ -4887,6 +5034,35 @@ class Win32BossBackend:
         queued = user32.PostMessageW(targets[0], WM_KEYDOWN, VK_ESCAPE, 0x00010001)
         if queued:
             user32.PostMessageW(targets[0], WM_KEYUP, VK_ESCAPE, 0xC0010001)
+        return bool(queued)
+
+    def send_escape_key_to_renderer(self, hwnd: int) -> bool:
+        """Post VK_ESCAPE to BOSS's sole render child without stealing focus (guarded against IME)."""
+        if os.name != "nt" or not int(hwnd or 0):
+            return False
+        import focus_guard
+
+        if focus_guard.composition_visible():
+            return False
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+        user32.IsWindowEnabled.argtypes = (wintypes.HWND,)
+        user32.IsIconic.argtypes = (wintypes.HWND,)
+        user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        user32.GetAncestor.restype = wintypes.HWND
+        if (
+            not user32.IsWindowVisible(hwnd)
+            or not user32.IsWindowEnabled(hwnd)
+            or user32.IsIconic(hwnd)
+        ):
+            return False
+        targets = [child for child in self.list_render_child_hwnds(hwnd) if user32.GetAncestor(child, 2) == hwnd]
+        if len(targets) != 1:
+            return False
+        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        queued = user32.PostMessageW(targets[0], 0x0100, 0x1B, 0x00010001)
+        if queued:
+            user32.PostMessageW(targets[0], 0x0101, 0x1B, 0xC0010001)
         return bool(queued)
 
     def recall_window_to_primary(self, hwnd: int) -> dict[str, Any]:
@@ -5994,10 +6170,14 @@ class BossElectronAdapter:
         )
         names = tuple(sel.get("names") or GREETING_BUTTON_NAMES)
         account = self.read_bound_native_account_id()
-        overlay = self._read_uia(extract_resume_overlay,
+        # Use direct live RawViewWalker (not BuildUpdatedCache) because overlay
+        # controls (close/greet/next) are small (~30 nodes) and cached elements
+        # on Chromium Electron intermittently fail DoDefaultAction/Invoke with
+        # COM -2147220992 (UIA_E_ELEMENTNOTENABLED).
+        overlay = extract_resume_overlay(
             rec_root,
             res_root,
-            walker=walker,
+            walker=self._resolve_walker(walker),
             resume_doc_url=res_url,
             greeting_names=names,
         )
@@ -6128,6 +6308,7 @@ class BossElectronAdapter:
         recommend_doc: DocumentInfo | Any | None = None,
         *,
         walker: Any = None,
+        use_cache: bool = True,
     ) -> list[RecommendCard]:
         """Extract candidate cards from Layer 2 recommend frame via RawViewWalker."""
         target = recommend_doc
@@ -6141,7 +6322,10 @@ class BossElectronAdapter:
         sel = (getattr(self, "selectors", None) or ELECTRON_SELECTORS).get("controls", {}).get("recommendation_card", {})
         names = tuple(sel.get("required_button_names") or GREETING_BUTTON_NAMES)
         account = self.read_bound_native_account_id()
-        cards = self._read_uia(extract_recommend_cards, root, walker=walker, greeting_names=names)
+        if use_cache:
+            cards = self._read_uia(extract_recommend_cards, root, walker=walker, greeting_names=names)
+        else:
+            cards = extract_recommend_cards(root, walker=self._resolve_walker(walker), greeting_names=names)
         if cards and self.read_bound_native_account_id() != account:
             return []
         for card in cards:
@@ -6178,7 +6362,7 @@ class BossElectronAdapter:
         *,
         walker: Any = None,
     ) -> dict[str, Any]:
-        """Extract Layer 1 left navigation hyperlinks via semantic/AutomationId locators."""
+        """Extract Layer 1 left navigation hyperlinks via live RawViewWalker."""
         target = client_host_doc
         if target is None:
             layers = getattr(self, "bound_layers", None)
@@ -6193,7 +6377,70 @@ class BossElectronAdapter:
                 "nav_jobs": None,
                 "nav_data": None,
             }
-        return self._read_uia(extract_left_nav, root, walker=walker)
+        # Left nav is small and always clicked; returning live elements directly
+        # avoids Chromium cached-tree COM -2147220992 on DoDefaultAction/Invoke.
+        return extract_left_nav(root, walker=self._resolve_walker(walker))
+
+    def _dispatch_left_nav_click(
+        self,
+        nav_key: str,
+        *,
+        initial_element: Any = None,
+        walker: Any = None,
+    ) -> dict[str, Any]:
+        """Click a left-nav entry with live re-locate and coordinate fallback on UIA COM errors."""
+        resolved_walker = self._resolve_walker(walker)
+        target = initial_element
+        last_exc: Exception | None = None
+
+        if _is_live_element(target):
+            try:
+                return self.dispatch_action(target)
+            except BossElectronError as exc:
+                if not str(exc).startswith(("uia3_action_dispatch_failed", "uia3_no_supported_action_pattern")):
+                    raise
+                last_exc = exc
+
+        # Re-detect fresh client_host and re-locate nav item via live RawViewWalker
+        with contextlib.suppress(Exception):
+            self.detect_state(ax_timeout_s=0.35)
+        layers = getattr(self, "bound_layers", None)
+        fresh_nav = self.extract_left_nav(layers.client_host if layers else None, walker=resolved_walker)
+        fresh_target = fresh_nav.get(nav_key)
+        if _is_live_element(fresh_target):
+            target = fresh_target
+            try:
+                return self.dispatch_action(fresh_target)
+            except BossElectronError as exc:
+                if not str(exc).startswith(("uia3_action_dispatch_failed", "uia3_no_supported_action_pattern")):
+                    raise
+                last_exc = exc
+
+        # Coordinate click fallback on the verified live nav hyperlink
+        win = getattr(self, "bound_window", None)
+        backend = getattr(self, "backend", None)
+        if win is not None and backend is not None and _is_live_element(target):
+            click_el = getattr(backend, "click_element_point", None)
+            if callable(click_el):
+                try:
+                    if click_el(win.hwnd, target):
+                        return {"ok": True, "pattern": "click_element_point"}
+                except BossElectronError as exc:
+                    if str(exc) != "foreground_input_deferred":
+                        last_exc = exc
+                except Exception:
+                    pass
+            click_render = getattr(backend, "click_render_point_for_element", None)
+            if callable(click_render):
+                try:
+                    if click_render(win.hwnd, target):
+                        return {"ok": True, "pattern": "click_render_point_for_element"}
+                except Exception:
+                    pass
+
+        if last_exc is not None:
+            raise last_exc
+        raise BossElectronError(f"{nav_key}_not_found")
 
     def read_current_recommend_job_title(self) -> str:
         """Read-only snapshot of the currently selected job title in BOSS Recommend top dropdown."""
@@ -6339,7 +6586,7 @@ class BossElectronAdapter:
                     "elapsed_s": round(monotonic_fn() - started, 3),
                 }
             try:
-                self.dispatch_action(nav_recommend)
+                self._dispatch_left_nav_click("nav_recommend", initial_element=nav_recommend, walker=walker)
                 navigated = True
             except Exception as exc:
                 diag = self.diagnose_recommend_page()
@@ -6651,7 +6898,7 @@ class BossElectronAdapter:
                    if doc is not None and not doc.is_offscreen and _is_live_element(doc.element))
 
     def dismiss_resume_overlay_fallback(self, overlay: ResumeOverlay | None = None) -> bool:
-        """Try Escape for the same live resume and renderer, with no pointer fallback."""
+        """Close the same live resume via fresh UIA close, render-child close click, or Escape."""
         previous = self.bound_window
         if overlay is None or previous is None:
             return False
@@ -6670,10 +6917,30 @@ class BossElectronAdapter:
                         and (not overlay.native_account_id or self.read_bound_native_account_id() == overlay.native_account_id))
         if not same_resume_dialog_for_close(overlay, current):
             return False
+        if current.close_button is not None and _is_live_element(current.close_button):
+            try:
+                if self.dispatch_action(current.close_button).get("ok"):
+                    return True
+            except BossElectronError:
+                pass
+            click_render = getattr(self.backend, "click_render_point_for_element", None)
+            if callable(click_render):
+                try:
+                    if click_render(win.hwnd, current.close_button):
+                        return True
+                except Exception:
+                    pass
         esc_fn = getattr(self.backend, "send_escape_key_message", None)
         if callable(esc_fn):
             try:
-                return bool(esc_fn(win.hwnd))
+                if esc_fn(win.hwnd):
+                    return True
+            except Exception:
+                pass
+        bg_esc = getattr(self.backend, "send_escape_key_to_renderer", None)
+        if callable(bg_esc):
+            try:
+                return bool(bg_esc(win.hwnd))
             except Exception:
                 return False
         return False
@@ -7119,7 +7386,7 @@ class BossElectronAdapter:
                 nav_jobs = left_nav.get("nav_jobs")
                 if _is_live_element(nav_jobs):
                     try:
-                        self.dispatch_action(nav_jobs)
+                        self._dispatch_left_nav_click("nav_jobs", initial_element=nav_jobs, walker=walker)
                         navigated = True
                         deadline = self._monotonic() + max(0.3, float(wait_seconds))
                         while self._monotonic() < deadline:
@@ -7165,7 +7432,7 @@ class BossElectronAdapter:
                     nav_data = left_nav.get("nav_data")
                     if _is_live_element(nav_data):
                         try:
-                            self.dispatch_action(nav_data)
+                            self._dispatch_left_nav_click("nav_data", initial_element=nav_data, walker=walker)
                             navigated = True
                             deadline = self._monotonic() + max(0.3, float(wait_seconds))
                             while self._monotonic() < deadline:
@@ -7193,15 +7460,15 @@ class BossElectronAdapter:
         finally:
             if navigated and not unsafe(self.discover_documents(win.hwnd, timeout_s=0.25)):
                 restore_map = {
-                    "recommend": left_nav.get("nav_recommend"),
-                    "chat": left_nav.get("nav_chat"),
-                    "jobs": left_nav.get("nav_jobs"),
-                    "data": left_nav.get("nav_data"),
+                    "recommend": ("nav_recommend", left_nav.get("nav_recommend")),
+                    "chat": ("nav_chat", left_nav.get("nav_chat")),
+                    "jobs": ("nav_jobs", left_nav.get("nav_jobs")),
+                    "data": ("nav_data", left_nav.get("nav_data")),
                 }
-                restore_target = restore_map.get(prev_module)
-                if _is_live_element(restore_target):
+                restore_entry = restore_map.get(prev_module)
+                if restore_entry and _is_live_element(restore_entry[1]):
                     try:
-                        self.dispatch_action(restore_target)
+                        self._dispatch_left_nav_click(restore_entry[0], initial_element=restore_entry[1], walker=walker)
                     except Exception:
                         pass
 
@@ -7278,7 +7545,10 @@ class BossElectronAdapter:
         label = next((name for doc in initial if doc.element is not None
                       and (name := extract_boss_account_name(doc.element, walker=walker))), "")
         account = _extract_boss_account_id(initial, walker)
-        if job_account != (account, label):
+        expected_account, expected_label = job_account
+        if (expected_account and account and expected_account != account) or (
+            expected_label and label and not account and expected_label != label
+        ):
             jobs = []
         blocked = False
         moved = False
@@ -7288,14 +7558,15 @@ class BossElectronAdapter:
             if blocked:
                 return None
             docs = self.discover_documents(win.hwnd, timeout_s=0.25)
+            observed_account = _extract_boss_account_id(docs, walker)
             observed_label = next((name for doc in docs if doc.element is not None
                                    and (name := extract_boss_account_name(doc.element, walker=walker))), "")
             blocked = bool(
                 not docs or self.detect_boss_app_error_window()
                 or _detect_state_chat_abort_reason({"documents": docs})
                 or any(LOGIN_ROUTE_RE.search(doc.url or "") for doc in docs)
-                or _extract_boss_account_id(docs, walker) != account
-                or (label and not account and observed_label != label)
+                or (account and observed_account and observed_account != account)
+                or (label and not account and observed_label and observed_label != label)
             )
             if blocked:
                 return None
@@ -7424,7 +7695,11 @@ class BossElectronAdapter:
         try:
             doc = read()
             if doc is None and allow_navigation and not blocked:
-                moved = click(nav.get("nav_data"))
+                try:
+                    self._dispatch_left_nav_click("nav_data", initial_element=nav.get("nav_data"), walker=walker)
+                    moved = True
+                except Exception:
+                    moved = False
                 doc = wait_for(read) if moved else None
             if doc is None or not allow_navigation:
                 return result
@@ -7483,7 +7758,9 @@ class BossElectronAdapter:
         finally:
             if moved and read() is not None:
                 previous_nav = {"recommend": "nav_recommend", "chat": "nav_chat", "jobs": "nav_jobs"}
-                click(nav.get(previous_nav.get(state.get("active_module"), "nav_recommend")))
+                nav_key = previous_nav.get(state.get("active_module"), "nav_recommend")
+                with contextlib.suppress(Exception):
+                    self._dispatch_left_nav_click(nav_key, initial_element=nav.get(nav_key), walker=walker)
 
     def collect_daily_performance(
         self,
@@ -7571,13 +7848,13 @@ class BossElectronAdapter:
                     try:
                         invoke = _resolve_invoke_action(nav_data)
                         if invoke is None:
-                            self.dispatch_action(nav_data)
+                            self._dispatch_left_nav_click("nav_data", initial_element=nav_data, walker=walker)
                         else:
                             assert_safe_action_target(nav_data, walker=walker)
                             try:
                                 invoke()
                             except Exception:
-                                pass  # Check for the data document before treating dispatch as failed.
+                                self._dispatch_left_nav_click("nav_data", initial_element=nav_data, walker=walker)
                         navigated = True
                         deadline = self._monotonic() + max(0.3, float(wait_seconds))
                         while self._monotonic() < deadline:
@@ -8263,7 +8540,7 @@ class BossElectronAdapter:
                     "active_module": previous_module,
                 }
             try:
-                self.dispatch_action(nav_chat)
+                self._dispatch_left_nav_click("nav_chat", initial_element=nav_chat, walker=walker)
                 navigated = True
             except Exception as exc:
                 return {
