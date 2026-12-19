@@ -5939,6 +5939,196 @@ body.is-hud-window #root {
   font-weight: 600;
 }
 
+/* Multi-Slot Scheduled Running Panel */
+.schedule-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+
+.schedule-panel__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.schedule-switch-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.schedule-switch-label input[type='checkbox'] {
+  accent-color: var(--brand);
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.schedule-panel__title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.schedule-status-line {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--brand);
+  background: var(--brand-soft);
+  border-radius: 5px;
+  padding: 5px 8px;
+  font-weight: 600;
+  word-break: break-word;
+}
+
+.schedule-error-line {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--err);
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 5px;
+  padding: 5px 8px;
+  font-weight: 600;
+}
+
+.schedule-empty-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.schedule-slot-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.schedule-slot-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-surface);
+}
+
+.schedule-slot-row__top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.schedule-time-range {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.schedule-time-input {
+  width: 96px;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  background: #ffffff;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.schedule-time-sep {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.schedule-delete-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color var(--transition-fast), border-color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.schedule-delete-btn:hover:not(:disabled) {
+  color: var(--err);
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+
+.schedule-slot-row__checks {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.schedule-check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.schedule-check-label input[type='checkbox'] {
+  accent-color: var(--brand);
+  width: 13px;
+  height: 13px;
+  margin: 0;
+  cursor: pointer;
+}
+
+/* Manual Reminder Clear Bar */
+.manual-reminder-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 7px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg-subtle);
+}
+
+.manual-reminder-bar__text {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  min-width: 0;
+  flex: 1;
+}
+
+.manual-reminder-bar__text.is-warn {
+  color: #b45309;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .selfcheck-all-passed-banner {
     animation: none;

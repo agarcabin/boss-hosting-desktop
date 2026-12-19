@@ -15,6 +15,7 @@ import type {
   BossPublishedJob,
   BossPublishedJobsResult,
   BossWindowEvent,
+  ClearManualReminderScope,
   DailyMappingResult,
   DockMode,
   HealthLevel,
@@ -809,6 +810,51 @@ export function App(): React.JSX.Element {
     }));
   }, []);
 
+  const handleClearManualReminders = useCallback(
+    async (scope: ClearManualReminderScope = 'all') => {
+      try {
+        const res = await ipc.remindersClearManual(
+          scope,
+          recordAccess?.account || undefined,
+        );
+        if (res.run_status) {
+          setRunStatus((prev) =>
+            normalizeRunStatus(
+              res.run_status as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+              prev,
+            ),
+          );
+        } else {
+          setRunStatus((prev) => {
+            const nextStats = { ...prev.stats };
+            if (scope === 'all' || scope === 'greeting') {
+              nextStats.review = 0;
+              nextStats.review_unread = 0;
+              nextStats.takeover = 0;
+            }
+            if (scope === 'all' || scope === 'reply') {
+              nextStats.pending_takeover = 0;
+            }
+            return { ...prev, stats: nextStats };
+          });
+        }
+        if (scope === 'all' || scope === 'reply') {
+          setRecordAccess((prev) => (prev ? { ...prev, takeoverCount: 0 } : prev));
+        }
+        const label =
+          scope === 'greeting'
+            ? '已清空招呼转人工提醒'
+            : scope === 'reply'
+              ? '已清空回复待接管提醒'
+              : '已清空全部转人工提醒';
+        notify(label, 'info');
+      } catch (err) {
+        notify(err instanceof Error ? err.message : String(err), 'error');
+      }
+    },
+    [notify, recordAccess?.account],
+  );
+
   const handleRefreshPlatformPermissions = useCallback(async () => {
     const next = await ipc.platformStatus({ refresh: true });
     const stillGuest = Boolean(next.is_guest || next.user?.role === 'guest');
@@ -909,7 +955,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.15';
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.16';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
@@ -1133,9 +1179,9 @@ export function App(): React.JSX.Element {
         >
           <Hand size={13} />
           <span>招呼</span>
-          {(runStatus.stats.review ?? runStatus.stats.takeover) > 0 && (
-            <span className="tab-badge">
-              {runStatus.stats.review ?? runStatus.stats.takeover}
+          {(runStatus.stats.review_unread ?? runStatus.stats.review ?? runStatus.stats.takeover) > 0 && (
+            <span className="tab-badge" data-testid="greeting-tab-badge">
+              {runStatus.stats.review_unread ?? runStatus.stats.review ?? runStatus.stats.takeover}
             </span>
           )}
         </button>
@@ -1147,7 +1193,7 @@ export function App(): React.JSX.Element {
           <MessageSquareText size={13} />
           <span>回复</span>
           {(replyQueue.pending_count > 0 || takeoverCount > 0) && (
-            <span className="tab-badge">
+            <span className="tab-badge" data-testid="reply-tab-badge">
               {replyQueue.pending_count + takeoverCount}
             </span>
           )}
@@ -1182,6 +1228,7 @@ export function App(): React.JSX.Element {
             publishedJobsMeta={publishedJobsMeta}
             hudVisible={hudVisible}
             takeoverCount={takeoverCount}
+            onClearManualReminders={handleClearManualReminders}
             onToggleHudBar={handleToggleHudBar}
             onOpenGreetingRecords={handleOpenGreetingRecords}
             onPublishedJobsChange={handlePublishedJobsChange}
@@ -1214,6 +1261,7 @@ export function App(): React.JSX.Element {
             onRefreshEffectiveWordbook={handleRefreshEffectiveWordbook}
             onMappingConfirmed={handleMappingConfirmed}
             onOpenAuthGate={() => setShowAuthGateOverride(true)}
+            onClearManualReminders={handleClearManualReminders}
             onNotify={notify}
           />
         )}
@@ -1229,6 +1277,7 @@ export function App(): React.JSX.Element {
                 (platformStatus.is_guest || platformStatus.user?.role === 'guest'),
             )}
             onClearStaleAlert={() => setActiveAlert(null)}
+            onClearManualReminders={handleClearManualReminders}
             onNotify={notify}
           />
         )}

@@ -61,8 +61,10 @@ import electron_auto_reply  # noqa: E402
 import electron_greeting_loop  # noqa: E402
 import error_reporter as error_reporter_mod  # noqa: E402
 import followup_reply  # noqa: E402
+import hosting_schedule  # noqa: E402
 from hosting_sidecar import protocol  # noqa: E402
 import ledger  # noqa: E402
+import manual_reminders  # noqa: E402
 from greeting_quotas import GreetingQuotas, account_key  # noqa: E402
 from operation_counts import OperationCounts
 from current_performance import CurrentPerformancePublisher
@@ -239,6 +241,19 @@ class SidecarServer:
         self._followup_sched_interval_seconds: float = 10.0
         self._followup_sched_stop = threading.Event()
         self._followup_sched_thread: threading.Thread | None = None
+        self._hosting_sched_interval_seconds: float = 12.0
+        self._hosting_sched_stop = threading.Event()
+        self._hosting_sched_thread: threading.Thread | None = None
+        self._hosting_sched_lock = threading.Lock()
+        self._schedule_managed_run: bool = False
+        self._schedule_managed_mode: str | None = None
+        self._active_loop_review_cleared_baseline: tuple[str, int] | None = None
+        self.schedule_store = hosting_schedule.HostingScheduleStore(
+            self.db_path.with_name("hosting_schedule.json")
+        )
+        self.reminder_store = manual_reminders.ManualReminderStore(
+            self.db_path.with_name("manual_reminders_state.json")
+        )
         self._bg_perf_stop = threading.Event()
         self._bg_perf_thread: threading.Thread | None = None
         self._bg_perf_last_attempt_at: float = 0.0
@@ -384,6 +399,9 @@ class SidecarServer:
             "followup.start": self._rpc_followup_start,
             "followup.stop": self._rpc_followup_stop,
             "followup.status": self._rpc_followup_status,
+            "schedule.config.get": self._rpc_schedule_config_get,
+            "schedule.config.save": self._rpc_schedule_config_save,
+            "reminders.clear_manual": self._rpc_reminders_clear_manual,
             "logs.recent": self._rpc_logs_recent,
             "logs.copy_text": self._rpc_logs_copy_text,
             "logs.export": self._rpc_logs_export,
@@ -463,27 +481,49 @@ class SidecarServer:
                     daemon=True,
                 )
                 self._followup_sched_thread.start()
+            if self._hosting_sched_thread is None or not self._hosting_sched_thread.is_alive():
+                self._hosting_sched_stop.clear()
+                self._hosting_sched_thread = threading.Thread(
+                    target=self._hosting_scheduler_loop,
+                    name="hosting-schedule-poller",
+                    daemon=True,
+                )
+                self._hosting_sched_thread.start()
 
     def _followup_scheduler_loop(self) -> None:
         while not self._followup_sched_stop.wait(self._followup_sched_interval_seconds):
             with contextlib.suppress(Exception):
                 self.followup_controller.check_scheduled_trigger()
 
+    def _hosting_scheduler_loop(self) -> None:
+        while not self._hosting_sched_stop.wait(self._hosting_sched_interval_seconds):
+            with contextlib.suppress(Exception):
+                self.check_hosting_schedule_tick()
+
     def stop_retry_flush_worker(self, timeout_seconds: float = 1.0) -> None:
         self._presence_stop.set()
         self._presence_wake.set()
         self._retry_flush_stop.set()
         self._followup_sched_stop.set()
+        self._hosting_sched_stop.set()
         self._bg_perf_stop.set()
         with self._lock:
             thread = self._retry_flush_thread
             self._retry_flush_thread = None
             sched_thread = self._followup_sched_thread
             self._followup_sched_thread = None
+            hosting_sched_thread = self._hosting_sched_thread
+            self._hosting_sched_thread = None
         if thread is not None and thread.is_alive() and thread is not threading.current_thread():
             thread.join(timeout=max(0.1, float(timeout_seconds)))
         if sched_thread is not None and sched_thread.is_alive() and sched_thread is not threading.current_thread():
             sched_thread.join(timeout=max(0.1, float(timeout_seconds)))
+        if (
+            hosting_sched_thread is not None
+            and hosting_sched_thread.is_alive()
+            and hosting_sched_thread is not threading.current_thread()
+        ):
+            hosting_sched_thread.join(timeout=max(0.1, float(timeout_seconds)))
 
     def _flush_platform_retry_queue_safe(
         self,
@@ -3896,13 +3936,25 @@ class SidecarServer:
         skipped = int(
             db.execute("SELECT count(*) FROM candidates WHERE run_id=? AND status='skipped'", (run_id,)).fetchone()[0]
         )
-        review = int(
-            db.execute("SELECT count(*) FROM candidates WHERE run_id=? AND status='review'", (run_id,)).fetchone()[0]
-        )
+        review_cleared_at = self._greeting_review_cleared_at(record_owner)
+        review_rows = db.execute(
+            "SELECT updated_at FROM candidates WHERE run_id=? AND status='review'",
+            (run_id,),
+        ).fetchall()
+        review_total = len(review_rows)
+        if review_cleared_at > 0.0:
+            review = 0
+            for (r_upd,) in review_rows:
+                dt_r = self._record_timestamp(str(r_upd or ""))
+                if dt_r is not None and dt_r.timestamp() > review_cleared_at:
+                    review += 1
+        else:
+            review = review_total
         with self._lock:
             cached_stats = dict(self._active_loop_stats) if (self._active_run_id == run_id and self._active_loop_stats) else None
             cached_step = self._active_step if self._active_run_id == run_id else None
             loop = self._active_loop if self._loop_run_id == run_id else None
+            rev_baseline = self._active_loop_review_cleared_baseline
         effective_override = stats_override or cached_stats
         run_started_dt = self._record_timestamp(str(row["started_at"] or ""))
         run_started_ts = run_started_dt.timestamp() if run_started_dt is not None else float(getattr(self, "_started_at", 0.0))
@@ -3926,9 +3978,17 @@ class SidecarServer:
             if override_viewed is not None:
                 viewed = max(viewed, int(override_viewed or 0))
             skipped = max(skipped, int(effective_override.get("skipped") or 0))
-            review = max(review, int(effective_override.get("review") or effective_override.get("takeover") or 0))
+            raw_ov_rev = int(effective_override.get("review") or effective_override.get("takeover") or 0)
+            review_total = max(review_total, raw_ov_rev)
+            if rev_baseline is not None and rev_baseline[0] == run_id:
+                eff_ov_rev = max(0, raw_ov_rev - int(rev_baseline[1]))
+            elif review_cleared_at > 0.0:
+                eff_ov_rev = 0
+            else:
+                eff_ov_rev = raw_ov_rev
+            review = max(review, eff_ov_rev)
             replied = max(replied, int(effective_override.get("replied") or 0))
-        judged = max(judged, viewed, sent + skipped + review)
+        judged = max(judged, viewed, sent + skipped + review_total)
 
         target_val = int(row["target"])
         profile_path = row["profile_path"]
@@ -3987,6 +4047,8 @@ class SidecarServer:
                 "sent": sent,
                 "skipped": skipped,
                 "review": review,
+                "review_unread": review,
+                "review_total": review_total,
                 "pending_takeover": metrics_by_scope["session"]["pending_takeover"],
             },
             "metrics_by_scope": metrics_by_scope,
@@ -4483,10 +4545,11 @@ class SidecarServer:
                 "viewed": 0,
                 "greeted": 0,
                 "replied": metrics_by_scope["session"]["replied"],
-                "takeover": 0,
+                "takeover": metrics_by_scope["session"]["review"],
                 "sent": 0,
                 "skipped": 0,
-                "review": 0,
+                "review": metrics_by_scope["session"]["review"],
+                "review_unread": metrics_by_scope["session"]["review"],
                 "pending_takeover": metrics_by_scope["session"]["pending_takeover"],
             }
             eff_target = job_configs_view["total_greet_target"] or 25
@@ -4636,6 +4699,7 @@ class SidecarServer:
             session_runs.add(str(current_run_id))
         session_start = float(getattr(self, "_started_at", 0.0) or 0.0)
         tk_sess, tk_today, tk_total = self._count_pending_takeovers(record_owner)
+        review_cleared_at = self._greeting_review_cleared_at(record_owner)
 
         scopes: dict[str, dict[str, int]] = {
             "session": {**self._empty_scope_metrics(), "pending_takeover": tk_sess},
@@ -4706,7 +4770,12 @@ class SidecarServer:
                     scopes[sc_name]["judged"] += 1
                     if is_resume_opened:
                         scopes[sc_name]["viewed"] += 1
-                    if bucket:
+                    if bucket == "review":
+                        if review_cleared_at <= 0.0 or (
+                            dt_obj is not None and dt_obj.timestamp() > review_cleared_at
+                        ):
+                            scopes[sc_name]["review"] += 1
+                    elif bucket:
                         scopes[sc_name][bucket] += 1
         elif "candidates" in tables and current_run_id:
             progress_total = 0
@@ -4720,17 +4789,22 @@ class SidecarServer:
                     progress_total = int(prog_row[0] or 0)
                     progress_opened = int(prog_row[1] or 0)
             cand_total = 0
-            for r_status, r_cnt in db.execute(
-                "SELECT status, COUNT(*) FROM candidates WHERE run_id=? GROUP BY status", (current_run_id,),
+            for r_status, r_upd in db.execute(
+                "SELECT status, updated_at FROM candidates WHERE run_id=?", (current_run_id,),
             ):
                 st_s = str(r_status or "")
-                cnt_i = int(r_cnt or 0)
-                cand_total += cnt_i
+                cand_total += 1
                 bucket = "greeted" if st_s == "sent" else ("skipped" if st_s == "skipped" else ("review" if st_s == "review" else ""))
+                dt_c = self._record_timestamp(str(r_upd or ""))
                 for sc_name in ("session", "today", "total"):
-                    scopes[sc_name]["judged"] += cnt_i
-                    if bucket:
-                        scopes[sc_name][bucket] += cnt_i
+                    scopes[sc_name]["judged"] += 1
+                    if bucket == "review":
+                        if review_cleared_at <= 0.0 or (
+                            dt_c is not None and dt_c.timestamp() > review_cleared_at
+                        ):
+                            scopes[sc_name]["review"] += 1
+                    elif bucket:
+                        scopes[sc_name][bucket] += 1
             for sc_name in ("session", "today", "total"):
                 scopes[sc_name]["judged"] = max(scopes[sc_name]["judged"], progress_total)
                 scopes[sc_name]["viewed"] = progress_opened if progress_total > 0 else cand_total
@@ -5135,8 +5209,13 @@ class SidecarServer:
                 it for it in cfg_snap["items"]
                 if it.get("auto_reply") and it.get("cloud_job_id") is not None
             ]
+            explicit_auto_reply = (
+                bool(params["auto_reply_enabled"])
+                if "auto_reply_enabled" in params and params.get("auto_reply_enabled") is not None
+                else None
+            )
             if not greet_candidates:
-                if reply_candidates:
+                if reply_candidates and explicit_auto_reply is not False:
                     self.auto_reply_controller.start_standalone()
                     with self._lock:
                         self._reply_only_hosting_active = True
@@ -5155,7 +5234,7 @@ class SidecarServer:
                 **params,
                 "job_id": f"cloud:{first_greet['cloud_job_id']}",
                 "boss_published_title": str(first_greet["boss_published_title"]),
-                "auto_reply_enabled": bool(reply_candidates),
+                "auto_reply_enabled": explicit_auto_reply if explicit_auto_reply is not None else bool(reply_candidates),
             }
 
         ref = params.get("job_id") or params.get("profile")
@@ -5460,6 +5539,10 @@ class SidecarServer:
                     db.execute("INSERT INTO greeting_record_owners VALUES (?, '', ?)", (run_id, record_owner))
                 with self._lock:
                     self._reply_only_hosting_active = False
+                    self._active_loop_review_cleared_baseline = None
+                    if not bool(params.get("_from_scheduler")):
+                        self._schedule_managed_run = False
+                        self._schedule_managed_mode = None
                     self._session_run_ids.add(run_id)
                     self._active_run_id = run_id
                     self._active_job_id = str(job.get("project_id") or ref)
@@ -5613,6 +5696,8 @@ class SidecarServer:
         return summary
 
     def _rpc_run_pause(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not bool((params or {}).get("_from_scheduler")):
+            self._mark_schedule_manual_stop()
         return self._control_run(params, "pause")
 
     def _rpc_run_resume(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -5643,6 +5728,8 @@ class SidecarServer:
         return self._control_run(params, "resume")
 
     def _rpc_run_stop(self, params: dict[str, Any]) -> dict[str, Any]:
+        if not bool((params or {}).get("_from_scheduler")):
+            self._mark_schedule_manual_stop()
         return self._control_run(params, "stop")
 
     @staticmethod
@@ -6100,6 +6187,8 @@ class SidecarServer:
             raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         counts = {"all": 0, "sent": 0, "skipped": 0, "review": 0, "unknown": 0}
         ambiguous_ids = set()
+        review_cleared_at = self._greeting_review_cleared_at(account_key)
+        review_reminder_count = 0
         with contextlib.closing(self._open_ledger()) as db:
             db.create_function("record_business_date", 1, self._timestamp_to_cn_date)
             db.execute("BEGIN")
@@ -6128,6 +6217,16 @@ class SidecarServer:
                     counts["all"] += count
                     if key in counts and key != "all":
                         counts[key] = count
+            for (r_at,) in db.execute(
+                f"SELECT assessed_at FROM ({source}) WHERE decision = 'review' AND record_owner = ? AND record_owner <> ''",
+                (account_key,),
+            ):
+                if review_cleared_at <= 0.0:
+                    review_reminder_count += 1
+                else:
+                    dt_r = self._record_timestamp(str(r_at or ""))
+                    if dt_r is not None and dt_r.timestamp() > review_cleared_at:
+                        review_reminder_count += 1
             items = self._query_greeting_records(
                 db, run_id=run_id, decision=decision, limit=limit, offset=offset, day=day,
                 empty=empty, source=source, business_names=True, record_owner=account_key, ambiguous_ids=ambiguous_ids,
@@ -6205,10 +6304,11 @@ class SidecarServer:
         if not self._record_account_is_current(owner, account_key, strict=True):
             raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         return {
-            "ok": True, "items": items, "counts": counts, "filter": decision,
+            "ok": True, "items": items, "counts": {**counts, "review_unread": review_reminder_count}, "filter": decision,
             "scope": scope, "effective_scope": effective_scope,
             "scope_label": {"run": "指定运行", "recent": "本次", "today": "今日", "all": "累计"}[effective_scope],
             "latest_run_id": latest_run_id, "total_history": total_history,
+            "review_reminder_count": review_reminder_count,
         }
 
     @staticmethod
@@ -6441,6 +6541,8 @@ class SidecarServer:
         return self.auto_reply_controller.start_standalone()
 
     def _rpc_reply_pause(self, _params: dict[str, Any]) -> dict[str, Any]:
+        if getattr(self, "_reply_only_hosting_active", False):
+            self._mark_schedule_manual_stop()
         return self.auto_reply_controller.pause_standalone()
 
     def _rpc_reply_resume(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -6473,7 +6575,441 @@ class SidecarServer:
         return self.auto_reply_controller.resume_standalone()
 
     def _rpc_reply_stop(self, _params: dict[str, Any]) -> dict[str, Any]:
+        if getattr(self, "_reply_only_hosting_active", False):
+            self._mark_schedule_manual_stop()
+            with self._lock:
+                self._reply_only_hosting_active = False
         return self.auto_reply_controller.stop_standalone()
+
+    # ------------------------------------------------------------------ Multi-Slot Hosting Schedule & Manual Reminders
+
+    def _schedule_account_key(self) -> str:
+        client = self.platform_client
+        if getattr(client, "offline_mode", False):
+            return "offline"
+        if getattr(client, "is_authenticated", False):
+            user = getattr(client, "user", None)
+            uid = ""
+            if isinstance(user, dict):
+                uid = str(user.get("id") or user.get("username") or "").strip()
+            base = str(getattr(client, "base_url", "") or "").strip().rstrip("/")
+            if base or uid:
+                return f"{base}|{uid}"
+        return hosting_schedule.DEFAULT_ACCOUNT_KEY
+
+    def _reminder_account_key(self, record_owner: str | None = None) -> str:
+        text = str(record_owner or "").strip()
+        if text:
+            return text
+        with contextlib.suppress(Exception):
+            _, _, acc = self._business_record_access()
+            if acc:
+                return str(acc).strip()
+        return self._schedule_account_key()
+
+    def _greeting_review_cleared_at(self, record_owner: str | None = None) -> float:
+        store = getattr(self, "reminder_store", None)
+        if store is None:
+            return 0.0
+        vals = []
+        if record_owner:
+            vals.append(float(store.get_watermarks(record_owner).get("greeting_review_cleared_at") or 0.0))
+        sched_key = self._schedule_account_key()
+        if sched_key and sched_key != record_owner:
+            vals.append(float(store.get_watermarks(sched_key).get("greeting_review_cleared_at") or 0.0))
+        return max(vals) if vals else 0.0
+
+    def _reply_takeover_cleared_at(self, record_owner: str | None = None) -> float:
+        store = getattr(self, "reminder_store", None)
+        if store is None:
+            return 0.0
+        vals = []
+        if record_owner:
+            vals.append(float(store.get_watermarks(record_owner).get("reply_takeover_cleared_at") or 0.0))
+        sched_key = self._schedule_account_key()
+        if sched_key and sched_key != record_owner:
+            vals.append(float(store.get_watermarks(sched_key).get("reply_takeover_cleared_at") or 0.0))
+        return max(vals) if vals else 0.0
+
+    def _has_blocking_anomaly_for_schedule(self) -> bool:
+        mon = getattr(self, "anomaly_monitor", None)
+        if mon is None:
+            return False
+        alert = mon.active_alert_dict()
+        if not isinstance(alert, dict):
+            return False
+        if bool(alert.get("requires_manual_resume")):
+            return True
+        sev = str(alert.get("severity") or "").strip().lower()
+        if sev in ("critical", "error"):
+            return True
+        code = str(alert.get("code") or "").strip().lower()
+        if code in (
+            "human_verification_required",
+            "login_expired",
+            "window_lost",
+            "boss_app_error",
+            "rate_limited",
+            "capture_black_frame",
+        ):
+            return True
+        return False
+
+    def _current_hosting_runtime_state(self) -> tuple[str, str | None]:
+        """Return ``(phase, mode)`` where phase in ``idle|running|paused`` and mode in ``combined|greeting_only|reply_only|None``."""
+        with self._lock:
+            run_id = self._active_run_id
+            cfg = self._active_loop_config
+            thread = self._loop_thread
+            reply_only_active = bool(getattr(self, "_reply_only_hosting_active", False))
+        if run_id:
+            phase = "running" if (thread is not None and thread.is_alive()) else "idle"
+            with contextlib.suppress(Exception):
+                with contextlib.closing(self._open_ledger()) as db:
+                    row = db.execute("SELECT state FROM run_control WHERE run_id=?", (run_id,)).fetchone()
+                    if row and row[0]:
+                        st = str(row[0]).strip().lower()
+                        if st in ("running", "paused"):
+                            phase = st
+                        elif st in ("stopped", "completed", "error"):
+                            phase = "idle"
+            if phase in ("running", "paused"):
+                auto_rep = bool(cfg.auto_reply_enabled) if cfg is not None else False
+                return phase, ("combined" if auto_rep else "greeting_only")
+        reply_st = self.auto_reply_controller.status(combined_active=False)
+        standalone = str(reply_st.get("standalone_state") or "idle").strip().lower()
+        if (reply_only_active or standalone in ("running", "paused")) and standalone in ("running", "paused"):
+            return standalone, "reply_only"
+        return "idle", None
+
+    def _mark_schedule_manual_stop(self, *, now: datetime | None = None) -> None:
+        acct = self._schedule_account_key()
+        with self._lock:
+            self._schedule_managed_run = False
+            self._schedule_managed_mode = None
+        with contextlib.suppress(Exception):
+            marked = self.schedule_store.mark_manual_stop(acct, now=now)
+            if marked:
+                self.log("info", "schedule", "已记录当前定时时段手动停止，本时段内不再自动重启")
+
+    def _schedule_can_operate_account(self) -> bool:
+        client = self.platform_client
+        if getattr(client, "offline_mode", False):
+            return True
+        if not getattr(client, "is_authenticated", False):
+            return False
+        if getattr(client, "is_guest", False):
+            return False
+        return True
+
+    def _schedule_stop_current_hosting(self, *, reason: str) -> None:
+        with self._lock:
+            run_id = self._active_run_id
+            reply_only_active = bool(getattr(self, "_reply_only_hosting_active", False))
+        if run_id:
+            self._stop_active_loop(str(run_id), reason=reason)
+        if reply_only_active or self.auto_reply_controller.is_standalone_active_or_stopping():
+            with self._lock:
+                self._reply_only_hosting_active = False
+            self.auto_reply_controller.stop_standalone(join_timeout=2.0)
+            summary = self._idle_run_status()
+            self.emit_event("event.run_state", summary)
+
+    def _schedule_start_mode(self, mode: str, *, window_label: str, mode_label: str) -> bool:
+        if mode == "reply_only":
+            self.auto_reply_controller.start_standalone()
+            with self._lock:
+                self._reply_only_hosting_active = True
+                self._schedule_managed_run = True
+                self._schedule_managed_mode = "reply_only"
+            status_payload = self._idle_run_status()
+            status_payload["detail"] = "schedule_reply_only_started"
+            self.emit_event("event.run_state", status_payload)
+            self.log("info", "schedule", f"定时运行已自动启动：{window_label}（{mode_label}）")
+            return True
+
+        want_reply = mode == "combined"
+        start_params: dict[str, Any] = {
+            "multi_job": True,
+            "auto_reply_enabled": want_reply,
+            "_from_scheduler": True,
+        }
+        if getattr(self.platform_client, "offline_mode", False):
+            catalog = self.provider.list_jobs()
+            local_jobs = list((catalog or {}).get("jobs") or []) if isinstance(catalog, dict) else list(catalog or [])
+            if local_jobs:
+                first_job = local_jobs[0]
+                start_params = {
+                    "job_id": str(first_job.get("project_id") or first_job.get("id") or ""),
+                    "auto_reply_enabled": want_reply,
+                    "_from_scheduler": True,
+                }
+        self._rpc_run_start(start_params)
+        with self._lock:
+            self._schedule_managed_run = True
+            self._schedule_managed_mode = mode
+        self.log("info", "schedule", f"定时运行已自动启动：{window_label}（{mode_label}）")
+        return True
+
+    def check_hosting_schedule_tick(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Evaluate multi-slot hosting schedule and apply safe start/mode-switch/stop transitions."""
+        if not self._hosting_sched_lock.acquire(blocking=False):
+            return {"ok": True, "action": "busy_skipped"}
+        try:
+            acct = self._schedule_account_key()
+            can_operate = self._schedule_can_operate_account()
+            blocked = self._has_blocking_anomaly_for_schedule()
+            phase, current_mode = self._current_hosting_runtime_state()
+            with self._lock:
+                managed_running = bool(self._schedule_managed_run)
+
+            eval_state = self.schedule_store.evaluate(
+                acct,
+                now=now,
+                managed_running=managed_running,
+                actual_running=(phase == "running"),
+                blocked_by_anomaly=blocked,
+            )
+
+            if not eval_state["enabled"]:
+                return {"ok": True, "action": "disabled", "status": eval_state}
+            if not can_operate:
+                return {"ok": True, "action": "not_authenticated", "status": eval_state}
+
+            # Case 1: Active unaborted slot window
+            if eval_state["active"]:
+                if blocked:
+                    return {"ok": True, "action": "blocked_by_anomaly", "status": eval_state}
+                desired_mode = str(eval_state.get("mode") or "")
+                window_label = str(eval_state.get("window_label") or "")
+                mode_label = str(eval_state.get("mode_label") or "")
+                if not desired_mode:
+                    return {"ok": True, "action": "noop", "status": eval_state}
+                if phase == "paused":
+                    # Never fight a manually paused or anomaly-paused run
+                    return {"ok": True, "action": "respect_paused", "status": eval_state}
+                if phase == "idle":
+                    try:
+                        self._schedule_start_mode(desired_mode, window_label=window_label, mode_label=mode_label)
+                        return {"ok": True, "action": "started", "mode": desired_mode, "status": eval_state}
+                    except Exception as exc:
+                        self.log("warning", "schedule", f"定时运行自动启动未就绪：{type(exc).__name__}")
+                        return {"ok": False, "action": "start_failed", "reason": type(exc).__name__, "status": eval_state}
+                if phase == "running" and current_mode != desired_mode:
+                    # Smooth mode transition
+                    old_label = hosting_schedule.format_mode_label(
+                        current_mode in ("combined", "greeting_only"),
+                        current_mode in ("combined", "reply_only"),
+                    )
+                    if current_mode in ("combined", "greeting_only") and desired_mode in ("combined", "greeting_only"):
+                        want_reply = desired_mode == "combined"
+                        with self._lock:
+                            if self._active_loop_config is not None:
+                                self._active_loop_config.auto_reply_enabled = want_reply
+                            if self._active_loop is not None and getattr(self._active_loop, "config", None) is not None:
+                                self._active_loop.config.auto_reply_enabled = want_reply
+                            self._schedule_managed_mode = desired_mode
+                            run_id = self._active_run_id
+                        if run_id:
+                            with contextlib.closing(self._open_ledger()) as db:
+                                summary = self._run_summary(db, str(run_id))
+                            self.emit_event("event.run_state", summary)
+                        self.log("info", "schedule", f"定时运行已平滑切换模式：{old_label} → {mode_label}")
+                        return {"ok": True, "action": "switched_mode", "mode": desired_mode, "status": eval_state}
+                    try:
+                        self._schedule_stop_current_hosting(reason="schedule_mode_switch")
+                        self._schedule_start_mode(desired_mode, window_label=window_label, mode_label=mode_label)
+                        self.log("info", "schedule", f"定时运行已平滑切换模式：{old_label} → {mode_label}")
+                        return {"ok": True, "action": "switched_mode", "mode": desired_mode, "status": eval_state}
+                    except Exception as exc:
+                        self.log("warning", "schedule", f"定时运行切换模式未就绪：{type(exc).__name__}")
+                        return {"ok": False, "action": "switch_failed", "reason": type(exc).__name__, "status": eval_state}
+                return {"ok": True, "action": "already_running", "mode": current_mode, "status": eval_state}
+
+            # Case 2: Outside all active windows (or manually stopped)
+            if not eval_state["in_window"] and managed_running:
+                if phase in ("running", "paused"):
+                    self._schedule_stop_current_hosting(reason="schedule_window_ended")
+                    self.log("info", "schedule", "当前已离开定时运行时段，已自动安全停止托管")
+                    action = "stopped_window_ended"
+                else:
+                    action = "cleared_managed_flag"
+                with self._lock:
+                    self._schedule_managed_run = False
+                    self._schedule_managed_mode = None
+                return {"ok": True, "action": action, "status": eval_state}
+
+            return {"ok": True, "action": "idle", "status": eval_state}
+        finally:
+            self._hosting_sched_lock.release()
+
+    def _schedule_status_payload(self, *, now: datetime | None = None) -> dict[str, Any]:
+        acct = self._schedule_account_key()
+        cfg = self.schedule_store.get_config(acct)
+        phase, _ = self._current_hosting_runtime_state()
+        with self._lock:
+            managed = bool(self._schedule_managed_run)
+        status = self.schedule_store.evaluate(
+            acct,
+            now=now,
+            managed_running=managed,
+            actual_running=(phase == "running"),
+            blocked_by_anomaly=self._has_blocking_anomaly_for_schedule(),
+        )
+        return {
+            "ok": True,
+            "enabled": cfg["enabled"],
+            "slots": cfg["slots"],
+            "updated_at": cfg.get("updated_at"),
+            "status": status,
+        }
+
+    def _rpc_schedule_config_get(self, _params: dict[str, Any]) -> dict[str, Any]:
+        return self._schedule_status_payload()
+
+    def _rpc_schedule_config_save(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_guest_for_reply()
+        p = params if isinstance(params, dict) else {}
+        acct = self._schedule_account_key()
+        current = self.schedule_store.get_config(acct)
+        enabled = bool(p["enabled"]) if "enabled" in p and p.get("enabled") is not None else bool(current["enabled"])
+        slots = p["slots"] if "slots" in p else current["slots"]
+        saved, err = self.schedule_store.save_config(acct, enabled=enabled, slots=slots)
+        if err is not None or saved is None:
+            raise protocol.ProtocolError(
+                protocol.INVALID_PARAMS,
+                "invalid_schedule_config",
+                {"message": err or "定时运行配置无效"},
+            )
+        if not enabled:
+            with self._lock:
+                self._schedule_managed_run = False
+                self._schedule_managed_mode = None
+        if enabled:
+            # Evaluate asynchronously-safe immediately if inside a window (non-throwing)
+            with contextlib.suppress(Exception):
+                self.check_hosting_schedule_tick()
+        return self._schedule_status_payload()
+
+    def _clear_reply_handoffs_in_db(self, account_key: str, *, cleared_at_ts: float) -> int:
+        """Mark active reply handoffs as cleared without deleting any chat archive or reply history."""
+        if not self.reply_db_path.is_file():
+            return 0
+        verified_chats: set[str] = set()
+        uncertain_chats: set[str] = set()
+        if account_key:
+            preferences: dict[str, Any] = {}
+            with contextlib.suppress(Exception):
+                preferences = self._open_reply_preferences().data
+            for storage_key in ("sent_replies", "reply_records"):
+                history = preferences.get(storage_key)
+                if not isinstance(history, list):
+                    continue
+                for row in history:
+                    if isinstance(row, dict) and isinstance(chat := row.get("conversation_key"), str) and chat.strip():
+                        target = verified_chats if self._reply_record_matches_account(row, account_key) else uncertain_chats
+                        target.add("chat:" + chat)
+            verified_chats.difference_update(uncertain_chats)
+
+        updated_count = 0
+        with contextlib.closing(sqlite3.connect(str(self.reply_db_path), timeout=3)) as db:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()}
+            if "handoffs" not in tables:
+                return 0
+            cols = {row[1] for row in db.execute("PRAGMA table_info(handoffs)").fetchall()}
+            if "cleared_at" not in cols:
+                db.execute("ALTER TABLE handoffs ADD COLUMN cleared_at REAL")
+            has_owners = "handoff_owners" in tables
+            if account_key and has_owners:
+                cur = db.execute(
+                    """UPDATE handoffs
+                       SET cleared_at = ?
+                       WHERE (cleared_at IS NULL OR updated > cleared_at)
+                         AND (
+                             conversation IN (SELECT conversation FROM handoff_owners WHERE owner = ?)
+                             OR (
+                                 conversation NOT IN (SELECT conversation FROM handoff_owners)
+                                 AND conversation IN (SELECT value FROM json_each(?))
+                             )
+                         )""",
+                    (cleared_at_ts, account_key, json.dumps(sorted(verified_chats))),
+                )
+            elif account_key:
+                cur = db.execute(
+                    """UPDATE handoffs
+                       SET cleared_at = ?
+                       WHERE (cleared_at IS NULL OR updated > cleared_at)
+                         AND conversation IN (SELECT value FROM json_each(?))""",
+                    (cleared_at_ts, json.dumps(sorted(verified_chats))),
+                )
+            else:
+                cur = db.execute(
+                    "UPDATE handoffs SET cleared_at = ? WHERE (cleared_at IS NULL OR updated > cleared_at)",
+                    (cleared_at_ts,),
+                )
+            updated_count = int(cur.rowcount or 0)
+            db.commit()
+        return updated_count
+
+    def _rpc_reminders_clear_manual(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Persistently clear manual-review and/or reply-takeover reminders without deleting history."""
+        self._assert_not_guest_for_reply()
+        p = params if isinstance(params, dict) else {}
+        scope = str(p.get("scope") or "all").strip().lower()
+        if scope not in ("all", "greeting", "reply"):
+            raise protocol.ProtocolError(
+                protocol.INVALID_PARAMS,
+                "invalid_reminder_scope",
+                {"message": "不支持的提醒清空范围"},
+            )
+        explicit_account = str(p.get("records_account") or "").strip()
+        _, _, biz_account = self._business_record_access()
+        record_owner = explicit_account or biz_account or ""
+        sched_acct = self._schedule_account_key()
+        now_ts = time.time()
+
+        # Persist watermarks on both record_owner (if known) and platform schedule account key so
+        # reminders stay cleared even if native BOSS window identity reconnects later.
+        watermarks: dict[str, Any] = {}
+        if record_owner:
+            watermarks = self.reminder_store.record_clear(record_owner, scope=scope, cleared_at_ts=now_ts)
+        if sched_acct and sched_acct != record_owner:
+            wm2 = self.reminder_store.record_clear(sched_acct, scope=scope, cleared_at_ts=now_ts)
+            if not watermarks:
+                watermarks = wm2
+
+        cleared_reply_count = 0
+        if scope in ("all", "reply"):
+            with contextlib.suppress(Exception):
+                cleared_reply_count = self._clear_reply_handoffs_in_db(record_owner, cleared_at_ts=now_ts)
+
+        if scope in ("all", "greeting"):
+            with self._lock:
+                if self._active_run_id and isinstance(self._active_loop_stats, dict):
+                    raw_rev = int(
+                        self._active_loop_stats.get("review") or self._active_loop_stats.get("takeover") or 0
+                    )
+                    self._active_loop_review_cleared_baseline = (str(self._active_run_id), raw_rev)
+
+        run_status = self._rpc_run_status({})
+        self.emit_event("event.run_state", run_status)
+        scope_zh = {"all": "全部转人工", "greeting": "招呼转人工", "reply": "回复待接管"}[scope]
+        self.log("info", "reminders", f"已清空{scope_zh}提醒")
+        total_metrics = (run_status.get("metrics_by_scope") or {}).get("total") or {}
+        return {
+            "ok": True,
+            "scope": scope,
+            "cleared_at": now_ts,
+            "cleared_reply_count": cleared_reply_count,
+            "watermarks": watermarks,
+            "remaining_greeting_reminders": int(
+                total_metrics.get("review", (run_status.get("stats") or {}).get("review") or 0)
+            ),
+            "remaining_reply_takeovers": int(
+                total_metrics.get("pending_takeover", (run_status.get("stats") or {}).get("pending_takeover") or 0)
+            ),
+            "run_status": run_status,
+        }
 
     # ------------------------------------------------------------------ Follow-Up Reply IPC (Tasks 3 & 4)
 
@@ -6800,20 +7336,33 @@ class SidecarServer:
                 has_owners = "handoff_owners" in tables
                 handoff_cols = {row[1] for row in db.execute("PRAGMA table_info(handoffs)").fetchall()}
                 cand_col = ", h.candidate_name" if "candidate_name" in handoff_cols else ""
+                cleared_filter = (
+                    " AND (h.cleared_at IS NULL OR h.updated > h.cleared_at)"
+                    if "cleared_at" in handoff_cols
+                    else ""
+                )
+                reply_cleared_watermark = self._reply_takeover_cleared_at(account_key)
                 # Legacy stores without an owners table still require a verified chat.
                 owners = "handoff_owners" if has_owners else "(SELECT NULL AS conversation, NULL AS owner WHERE 0)"
-                handoff_rows = [
+                raw_rows = [
                     dict(r)
                     for r in db.execute(
                         f"""SELECT h.conversation, h.question, h.reason, h.source, h.created, h.updated{cand_col}
                            FROM handoffs h LEFT JOIN {owners} o USING (conversation)
                            WHERE ? <> '' AND (o.owner = ? OR (
                                o.conversation IS NULL AND h.conversation IN (SELECT value FROM json_each(?))
-                           ))
+                           )){cleared_filter}
                            ORDER BY h.updated DESC LIMIT 100""",
                         (account_key, account_key, json.dumps(sorted(verified_chats))),
                     )
                 ]
+                if reply_cleared_watermark > 0.0:
+                    handoff_rows = [
+                        r for r in raw_rows
+                        if float(r.get("updated") or r.get("created") or 0.0) > reply_cleared_watermark
+                    ]
+                else:
+                    handoff_rows = raw_rows
             else:
                 handoff_rows = []
             control = (

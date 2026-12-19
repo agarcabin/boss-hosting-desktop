@@ -2,6 +2,7 @@ import { RECORD_SCOPES, RECORDS_PAGE_SIZE, RecordPagination, RecordScopeTabs, ty
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useRecordPage } from '../lib/useRecordPage';
 import {
+  BellOff,
   BookOpen,
   Check,
   CheckCircle2,
@@ -17,6 +18,7 @@ import {
   SkipForward,
 } from 'lucide-react';
 import type {
+  ClearManualReminderScope,
   DailyMappingResult,
   GreetingRecordItem,
   JobSummary,
@@ -53,6 +55,7 @@ interface GreetingTabProps {
   onRefreshEffectiveWordbook?: () => Promise<void>;
   onMappingConfirmed: (mapping: DailyMappingResult) => void;
   onOpenAuthGate: () => void;
+  onClearManualReminders?: (scope: ClearManualReminderScope) => Promise<void>;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
@@ -96,6 +99,7 @@ export function GreetingTab({
   onRefreshEffectiveWordbook,
   onMappingConfirmed,
   onOpenAuthGate,
+  onClearManualReminders,
   onNotify,
 }: GreetingTabProps): React.JSX.Element {
   const [subTab, setSubTab] = useState<GreetingSubTab>(initialSubTab);
@@ -104,6 +108,8 @@ export function GreetingTab({
   const [page, setPage] = useState(0);
   const [summaryCopied, setSummaryCopied] = useState<boolean>(false);
   const [refreshingWb, setRefreshingWb] = useState<boolean>(false);
+  const [clearingReminders, setClearingReminders] = useState<boolean>(false);
+  const [clearedLocally, setClearedLocally] = useState<boolean>(false);
   const [selectedResumeRecord, setSelectedResumeRecord] = useState<GreetingRecordItem | null>(null);
   const [offlineSectionOpen, setOfflineSectionOpen] = useState<boolean>(
     Boolean(platformStatus.offline_mode),
@@ -180,6 +186,38 @@ export function GreetingTab({
     review: runStatus.stats.review ?? runStatus.stats.takeover,
     unknown: 0,
   };
+  const rawReviewReminders =
+    recordsData?.review_reminder_count ??
+    recordsData?.counts?.review_unread ??
+    runStatus.stats.review_unread ??
+    runStatus.stats.review ??
+    runStatus.stats.takeover ??
+    0;
+  const reviewReminderCount = clearedLocally && recordsData?.review_reminder_count === undefined ? 0 : rawReviewReminders;
+
+  useEffect(() => {
+    if (recordsData && (recordsData.review_reminder_count ?? 0) > 0) {
+      setClearedLocally(false);
+    }
+  }, [recordsData]);
+
+  const handleClearGreetingReminders = async () => {
+    setClearingReminders(true);
+    try {
+      if (onClearManualReminders) {
+        await onClearManualReminders('greeting');
+      } else {
+        await ipc.remindersClearManual('greeting', recordsAccount || undefined);
+        onNotify('已清空招呼转人工提醒', 'info');
+      }
+      setClearedLocally(true);
+      await loadRecords();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setClearingReminders(false);
+    }
+  };
 
   const items: GreetingRecordItem[] = useMemo(
     () => recordsData?.items ?? initialItems ?? [],
@@ -199,9 +237,9 @@ export function GreetingTab({
         >
           <BookOpen size={12} />
           <span>招呼记录</span>
-          {counts.review > 0 && (
-            <span className="subtab-badge subtab-badge--warn" title="转人工记录数">
-              {counts.review}
+          {reviewReminderCount > 0 && (
+            <span className="subtab-badge subtab-badge--warn" title="待处理转人工提醒数" data-testid="greeting-subtab-review-badge">
+              {reviewReminderCount}
             </span>
           )}
         </button>
@@ -388,6 +426,24 @@ export function GreetingTab({
                 {recordsData && <span className="filter-pill__num">{opt.count}</span>}
               </button>
             ))}
+          </div>
+
+          <div className="manual-reminder-bar" data-testid="greeting-manual-reminder-bar">
+            <span className={`manual-reminder-bar__text ${reviewReminderCount > 0 ? 'is-warn' : ''}`}>
+              {reviewReminderCount > 0
+                ? `待处理转人工提醒：${reviewReminderCount} 条`
+                : '暂无待处理提醒'}
+            </span>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              data-testid="greeting-clear-reminders-btn"
+              disabled={reviewReminderCount === 0 || clearingReminders}
+              onClick={() => void handleClearGreetingReminders()}
+            >
+              <BellOff size={11} />
+              {clearingReminders ? '清空中...' : '清空提醒'}
+            </button>
           </div>
 
           {recordsError && <div className="empty-hint" role="status">{recordsError}</div>}

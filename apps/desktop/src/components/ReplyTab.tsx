@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  BellOff,
   Clock,
   Eye,
   FolderOpen,
@@ -16,6 +17,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  ClearManualReminderScope,
   FollowupConfig,
   FollowupDateRange,
   FollowupStatusResult,
@@ -150,6 +152,7 @@ interface ReplyTabProps {
   initialSentRecords?: SentReplyRecordItem[];
   isGuestOnline?: boolean;
   onClearStaleAlert?: () => void;
+  onClearManualReminders?: (scope: ClearManualReminderScope) => Promise<void>;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
@@ -160,6 +163,7 @@ export function ReplyTab({
   initialSentRecords,
   isGuestOnline = false,
   onClearStaleAlert,
+  onClearManualReminders,
   onNotify,
 }: ReplyTabProps): React.JSX.Element {
   const [subTab, setSubTab] = useState<ReplySubTab>(initialSubTab);
@@ -400,6 +404,23 @@ export function ReplyTab({
       await ipc.openDesktopDir('03 回复记录');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  const handleClearReplyReminders = async () => {
+    setBusyAction('clear_reminders');
+    try {
+      if (onClearManualReminders) {
+        await onClearManualReminders('reply');
+      } else {
+        await ipc.remindersClearManual('reply', recordsAccount || undefined);
+        onNotify('已清空回复待接管提醒', 'info');
+      }
+      await loadReplyRecords();
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -950,6 +971,16 @@ export function ReplyTab({
                   {records ? `${effectiveTakeovers.length} 条` : '读取中'}
                 </span>
                 <div className="btn-inline">
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    data-testid="reply-clear-reminders-btn"
+                    disabled={effectiveTakeovers.length === 0 || busyAction === 'clear_reminders'}
+                    onClick={() => void handleClearReplyReminders()}
+                  >
+                    <BellOff size={11} />
+                    {busyAction === 'clear_reminders' ? '清空中...' : '清空提醒'}
+                  </button>
                   {filter === 'handoff' && (
                     <button
                       type="button"
@@ -974,7 +1005,7 @@ export function ReplyTab({
               {records && effectiveTakeovers.length === 0 ? (
                 <div className="empty-hint empty-hint--ok">
                   <UserCheck size={14} />
-                  <span>暂无待人工接管会话</span>
+                  <span>暂无待处理提醒（当前无待人工接管会话）</span>
                 </div>
               ) : (
                 <div className="takeover-list">

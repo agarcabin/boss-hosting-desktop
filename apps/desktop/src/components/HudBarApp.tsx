@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  BellOff,
   Monitor,
   Pause,
   Play,
@@ -277,6 +278,32 @@ export function HudBarApp({
     }
   };
 
+  const handleClearHudReminders = async () => {
+    setBusy('clear_reminders');
+    try {
+      const res = await ipc.remindersClearManual('all');
+      if (res.run_status) {
+        setRunStatus((prev) =>
+          normalizeRunStatus(
+            res.run_status as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+            prev,
+          ),
+        );
+      } else {
+        setRunStatus((prev) => ({
+          ...prev,
+          stats: { ...prev.stats, review: 0, review_unread: 0, takeover: 0, pending_takeover: 0 },
+        }));
+      }
+    } catch {
+      // Errors surface via main sidebar
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const reviewUnreadCount = runStatus.stats.review_unread ?? runStatus.stats.review ?? runStatus.stats.takeover;
+  const totalManualReminders = reviewUnreadCount + (runStatus.stats.pending_takeover ?? 0);
   const jobLabel = runStatus.active_job_title || '未选定岗位';
   const tickerText = isCriticalAlert
     ? activeAlert?.title || '请召回主屏处理异常'
@@ -344,7 +371,7 @@ export function HudBarApp({
         </span>
         <span className="hud-metric hud-metric--review">
           <span className="hud-metric__k">人</span>
-          <strong>{runStatus.stats.review ?? runStatus.stats.takeover}</strong>
+          <strong>{reviewUnreadCount}</strong>
         </span>
       </div>
 
@@ -354,6 +381,19 @@ export function HudBarApp({
       </div>
 
       <div className="hud-capsule__actions">
+        {totalManualReminders > 0 && !isCriticalAlert && (
+          <button
+            type="button"
+            className="hud-btn hud-btn--ghost"
+            data-testid="hud-clear-reminders-btn"
+            disabled={busy !== null}
+            onClick={() => void handleClearHudReminders()}
+            title="清空全部转人工与待接管提醒"
+          >
+            <BellOff size={11} />
+            <span>清空提醒</span>
+          </button>
+        )}
         {(isRunning || isPaused) && !isCriticalAlert && (
           <button
             type="button"

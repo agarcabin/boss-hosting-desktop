@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v0.3.1-beta.15`（`beta`，纪元 2）。
+- **本机快测版**：`v0.3.1-beta.16`（`beta`，纪元 2）。
 - **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
@@ -22,7 +22,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.15）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.16）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -55,7 +55,8 @@ boss-hosting-desktop/
 │       │   │   ├── dockSync.ts             # 外挂侧栏首次接入 BOSS 固定态三层同源同步（单向镜像 host -> React/localStorage，杜绝旧 pinned=false 回写覆盖）
 │       │   │   ├── authLinks.ts            # 外部网页端注册链接构造（`/?tab=register`）与登录窗标题常量
 │       │   │   ├── wordbookNotice.ts       # 词库版本升级提醒判定与安全网页端词库链接构造
-│       │   │   ├── ipc.ts                  # Tauri invoke / Sidecar RPC 桥接 + 浏览器预览 Mock（含日志复制/导出与记录范围筛选）
+│       │   │   ├── hostingSchedule.ts      # 定时运行多时段校验、默认时段构造与纯中文状态摘要
+│       │   │   ├── ipc.ts                  # Tauri invoke / Sidecar RPC 桥接 + 浏览器预览 Mock（含定时运行、清空转人工提醒、日志复制/导出与记录范围筛选）
 │       │   │   ├── logTools.ts             # 前端运行日志/招呼明细脱敏格式化与剪贴板工具
 │       │   │   ├── selfCheckQueue.ts       # 一键自检动画为先、实际为辅步进队列与 9 项有序状态机
 │       │   │   ├── recordPolling.ts / useRecordPage.ts # 招呼与回复记录共用轮询、失效保护与手动重试
@@ -71,6 +72,7 @@ boss-hosting-desktop/
 │       │   ├── beta13_hud_and_reply_ui.test.ts # 0.3.1-beta.13 顶部缩边悬浮条三色状态、托管/人工回复改名与已交换信息契约单测
 │       │   ├── beta14_first_launch_dock_sync.test.ts # 0.3.1-beta.14 首次启动 BOSS 全屏固定三层同步与登录窗隔离前端单测
 │       │   ├── beta15_ui_polish_and_metrics.test.ts  # 0.3.1-beta.15 去技术标注、窗口失联提醒、顶栏状态点、极简折叠卡与看板统计口径前端单测
+│       │   ├── beta16_schedule_and_clear_reminders.test.ts # 0.3.1-beta.16 多时段定时运行、全站转人工清空提醒按钮与无技术标注回归单测
 │       │   ├── log_tools.test.ts           # 日志脱敏复制/导出格式化、明细摘要与全端图标统一单测
 │       │   ├── beta5_force_and_reply.test.ts # 双「强制从当前开始」入口、自动回复控制中心与 RPC 超时契约单测
 │       │   ├── beta6_codex_15_findings.test.ts # 0.0.1-beta.6 告警清除防误抹、强制起步岗位对齐与退出超时前端单测
@@ -78,9 +80,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.15）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.15）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.15）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.16）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.16）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.16）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── hud_bar.rs              # 顶部悬浮条自动缩边状态机、Win32 光标命中轮询与红警临时弹开控制
@@ -93,7 +95,9 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.1-beta.15、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.3.1-beta.16、通道 beta、纪元 epoch=2
+│   ├── hosting_schedule.py             # 多时段定时运行持久化配置、时间窗评估、跨时段模式切换与手动停止防反手重启状态机
+│   ├── manual_reminders.py             # 按账号持久化转人工/待接管提醒清空水位线（不删除历史归档与云端记录）
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -138,7 +142,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.15`，Windows 清单为 `0.3.1.15`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.16`，Windows 清单为 `0.3.1.16`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -151,7 +155,7 @@ boss-hosting-desktop/
 
 - 已发布 beta.22 的内置升级入口遇到引擎锁可能拆散旧目录。固定路径安装使用独立恢复工具和官方发行包。恢复工具使用 Windows 扩展路径读取旧包、保存快照并原子归档事务，支持含中文和空格的深目录。修复版脚本使用同卷原子重命名和旧组件摘要清单，成功后保留完整旧配对备份。操作说明见[便携版升级与恢复](BETA22-PORTABLE-RECOVERY.md)。
 - **Beta 更新开关**：设置页新增「检测 Beta 版本更新」（`check_beta_updates`），默认不勾选（`false`），持久化保存在 `settings.json`。
-- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.15`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
+- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.16`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
 - **关键防回退保护**：明确拦截历史预重置归档 `v0.1.0`（结合已知旧包 SHA-256、纪元截止时间 `2026-12-11T04:00:00Z` 与 `epoch >= 2` 校验），确保 `v0.0.1+` 绝不会误判旧 `v0.1.0` 为新版触发回退。
 - **安全下载与热更新**。便携 Beta.21 及后续版本从官方发布校验文件取得 ZIP 的 SHA-256。脚本在隔离暂存目录检查文件清单和摘要，再运行暂存宿主的只读配对预检。预检通过后才获取安装锁并成对替换宿主与引擎，保留 `runtime/` 和引擎目录外的配置。替换或启动调用失败时恢复上一对文件。恢复受阻时保留备份及恢复说明，释放锁后可用同一脚本重试。安装版启动已校验的 NSIS 升级包。
 - **Windows PowerShell 摘要兼容性**。应用脚本使用 .NET 流式计算 SHA-256，避免 Windows PowerShell 5.1 从 `pwsh` 继承模块路径时无法解析 `Get-FileHash`。暂存全量文件和安装卷上的宿主及引擎副本均须通过原有摘要比对。
@@ -214,6 +218,8 @@ boss-hosting-desktop/
 ---
 
 ## 三、当前待办与端云联调注意事项
+
+**0.3.1-beta.16 本机快测**。完成三项核心能力交付与线上根因修复并合入 `beta`：① **多时段定时运行**：新增 `engine/hosting_schedule.py`、`schedule.config.get` / `schedule.config.save` 与 Sidecar 后台 12 秒轻轮询调度器，在 `托管操作` 卡片启动/继续按钮正上方新增「定时运行」板块（总开关、`+ 添加时段`、多时段 `HH:MM–HH:MM`、`打招呼`/`回复` 复选框、非法校验与纯中文实时状态提示）；进入时段自动按配置模式启动、重叠时段逻辑或合并、跨时段平滑切换模式、离时段安全停止并记中文日志、尊重当日同段手动停止/暂停绝不反手重启、存在人机验证/窗口失联等冻结告警时绝不强启；② **全站转人工提醒一键「清空提醒」**：新增 `engine/manual_reminders.py` 与 `reminders.clear_manual(scope="all"|"greeting"|"reply")`，回复待接管通过 `handoffs.cleared_at` + 账号水位线持久化清空（不删聊天历史归档、后续新事件重置 `cleared_at=NULL` 正常再计数），招呼转人工通过账号清空水位线归零待处理提醒与顶部 `招呼` Tab 徽章（不删 `assessments` 历史与云端数据、重启保持已清空、新转人工事件自动再计入）；在 `HostingTab`（运行看板 + 摘要）、`GreetingTab`、`ReplyTab` 与 `HudBarApp` 统一提供「清空提醒」按钮（全放卡片内容区，严格遵守折叠卡标题栏极简规范）；③ **根治聊天页在线简历自动补录 `NameError` 与浮层无法自动关闭**：精确定位 `engine/adapters/boss_electron.py:6940`（`extract_chat_resume_overlay`）与 `:7080`（`open_chat_online_resume`）误调局部嵌套函数 `_bounds_available`（原仅定义于 `:14117` `_extract_chat_dialog_from_document` 内部）导致打开简历浮层后立即抛出 `NameError`，叠加 `finally` 二次调用 `extract_chat_resume_overlay` 再次抛错被静默吞掉、且 `close_chat_online_resume` 误调不存在的 `self.send_escape_key_to_renderer()`（应为 `self.backend.send_escape_key_to_renderer(hwnd)`）与 `open_chat_online_resume` 误调 `self.click_render_point_for_element` 的连环根因；提升 `_bounds_available` 为模块级函数，改造 `maybe_backfill_electronic_resume_on_exchange` 记录完整脱敏 `{type(exc).__name__}: {exc}` 并在 `finally` 无条件触发关闭，升级 `close_chat_online_resume()` 为三策略递增关闭（显式/右上角几何关闭按钮 UIA + 后台渲染点击 → 向全部渲染器含 OOP iframe 与顶层窗发后台 `VK_ESCAPE` → 重扫关闭按钮 + 安全空白遮罩点击）+ 每步关闭实效校验，并在 `open_chat_conversation()` 增加切换前置与失败重试期滞留简历浮层探测自救。全仓升至 `0.3.1-beta.16`（`app.manifest` `0.3.1.16`）。
 
 **0.3.1-beta.15 本机快测**。完成五项界面体验、系统提醒与数据口径核心改进并合入 `beta`：① **全面去技术标注**：登录页 `DPAPI 已加密记住` → `已加密记住`、`本机加密保护 · 无明文落盘`；吸附栏去除 `（DPI xxx%）`；一键自检及各页面全面替换 `Win32 UIA3` / `PrintWindow` / `RAG` / `Parsec VDD` / `WebP` / `COS` / `DPAPI` / `RPC` / `OCR` / `JSON` 为招聘专员易懂的自然中文，并在前后端新增阶段/暂停原因翻译器（`lib/phaseLabel.ts` + `server.py::_phase_label`），杜绝界面暴露 `已暂停 (window_lost)` 等蛇形英文状态码（保留版本号、产品名及展开的诊断日志/导出日志/研发上报载荷）；② **窗口失联 Windows 系统提醒与单次去重闭环**：修复 `AnomalyMonitor` 先冻结运行再回调 `emit_health_alert` 导致 `is_hosting_active()` 误判清空 `send_toast` 的根因；在 Rust `alerts.rs` 新增 `AlertNotificationDeduper` 跨事件/IPC 单次去重与恢复重置机制，并加固 `Shell_NotifyIconW` 两段式 `NIM_ADD` + `NIM_MODIFY(NIIF_WARNING)`（移除静默吞错的 `NIIF_RESPECT_QUIET_TIME` 与 `HWND_MESSAGE` 隐患），新增 `notify_system_alert` / `clear_system_alert_state` Tauri 命令与前端 `WindowLostNotificationTracker` 联动，确保每次进入 `window_lost` 告警时必然触发一次 Windows 系统提醒、不随轮询刷屏、恢复后再次失联可再提醒；同步适配 `AnomalyAlertBanner` 窗口失联文案与「继续托管」按钮（保留人机验证零绕过红线文案）；③ **主侧边栏顶栏极简状态点**：移除主侧边栏顶栏左侧云朵 App 图标，仅保留清晰的 10px 红/黄/绿状态圆点 + `招呼托管`（登录窗/托盘/exe 图标保持不变）；④ **全站可折叠卡片标题栏极简化**：改造 `CollapsibleCard` 及托管/岗位映射/招呼/回复/设置/词库全部卡片，标题栏严格只保留 `[步骤徽章(如有)] + [icon] + [完整不截断大标题] + [右侧折叠箭头]`，将按钮、分段切换器与状态药丸全部迁入卡片内容区顶部工具条（`.card-body-toolbar`）；⑤ **消除运行看板统计歧义与后端口径修准**：运行看板顶部改为两列宽卡清晰展示「列表判断 x 次」与「消耗查看次数 x 次」，下方整齐排布「已招呼 / 已跳过 / 转人工 / 已回复 / 待接管」；修复 `server.py`（`_run_summary` / `_on_loop_progress` / `_compute_metrics_by_scope` / `_greeting_record_source`）与 `electron_greeting_loop.py` 中 `viewed` 与 `judged` 混算缺陷，确保 `本次 / 今日 / 累计` 三个维度下「列表判断」统计列表卡片评估总次数、「消耗查看次数」严格只统计实际点开电子简历浮层的次数（列表否决/年龄薪资筛选/已打招呼跳过绝不计入查看消耗）。全仓升至 `0.3.1-beta.15`（`app.manifest` `0.3.1.15`），完成全量定向门禁、`--features custom-protocol` 本机快编覆盖安装、配对/RapidOCR/隔离 Sidecar 与非破坏性实机核验。完整 Windows 制品仍走双分支打包流程。
 
@@ -314,6 +320,20 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.3.1-beta.16` — `2026-12-19`（多时段定时运行、全站转人工清空提醒按钮与聊天页在线简历 `NameError`/无法关闭根治）
+
+- **需求 1：托管按钮上方新增「定时运行」多时段板块与后台调度**：
+  - `engine/hosting_schedule.py`、`engine/state_paths.py`、`engine/hosting_sidecar/server.py`：新增按账号持久化存储（`hosting_schedule.json`）、`schedule.config.get` / `schedule.config.save` RPC 与 12 秒后台轮询调度器；支持多时段（含跨零点与重叠时段逻辑或合并）、纯招呼 / 纯回复 / 招呼+回复模式自动启动与跨时段平滑切换、出时段安全自动停止并记中文日志、尊重同日同段手动停止/暂停不与用户打架、异常冻结告警下绝不强行自动启动；
+  - `apps/desktop/src/components/HostingTab.tsx`、`lib/hostingSchedule.ts`、`types/ipc.ts`、`lib/ipc.ts`、`styles/app.css`：在 `托管操作` 卡片内容区启停按钮正上方新增「定时运行」板块（总开关、`+ 添加时段`、多行 `HH:MM–HH:MM`、`打招呼`/`回复` 复选框、防双不勾与同起止校验、开启态纯中文状态提示），遵守窄侧栏与折叠卡标题栏极简规范。
+- **需求 2：全站所有转人工/待接管提示新增持久化「清空提醒」按钮**：
+  - `engine/manual_reminders.py`、`engine/electron_auto_reply.py`、`engine/hosting_sidecar/server.py`：新增 `reminders.clear_manual`（`scope: "all" | "greeting" | "reply"`）；回复待接管通过 `handoffs.cleared_at` 列与账号水位线持久化清空（不删历史归档，新待接管自动置 `cleared_at=NULL` 重新计入）；招呼转人工持久化记录 `greeting_review_cleared_at` 水位线（不删 `assessments` 历史与云端数据，重启保持已清空，新转人工正常重新计数并恢复徽章）；
+  - `apps/desktop/src/App.tsx`、`HostingTab.tsx`、`GreetingTab.tsx`、`ReplyTab.tsx`、`HudBarApp.tsx`：在运行看板、候选人判断摘要、招呼记录转人工提醒栏、回复页当前待人工卡片内容区工具栏及悬浮看板条统一提供「清空提醒」按钮并实时清零顶部 `招呼`/`回复` Tab 角标。
+- **需求 3：根治聊天页打开在线简历后 `NameError` 与浮层无法自动关闭**：
+  - **精确根因**：`engine/adapters/boss_electron.py:6940`（`extract_chat_resume_overlay`）与 `:7080`（`open_chat_online_resume`）调用了未在模块级定义的 `_bounds_available(...)`（仅在 `:14117` `_extract_chat_dialog_from_document` 内作为局部嵌套函数定义），导致打开聊天页在线简历后即抛 `NameError`；连带导致 `maybe_backfill_electronic_resume_on_exchange` 中 `opened_overlay` 为 `None` 且 `finally` 调 `extract_chat_resume_overlay()` 再次抛同一 `NameError` 被 `contextlib.suppress` 静默吞掉；同时修补 `open_chat_online_resume`（`:7066` 误调 `self.click_render_point_for_element`）与 `close_chat_online_resume`（`:7106`/`:7113` 误调不存在的 `self.send_escape_key_to_renderer()`）缺失 `self.backend` 前缀问题；
+  - `engine/adapters/boss_electron.py`、`engine/electron_auto_reply.py`：将 `_bounds_available` 提升为模块级工具函数；改进补录异常日志输出脱敏后的 `{type(exc).__name__}: {exc}`，并在 `try...finally` 中以 `open_attempted` 追踪确保任一步异常必触发关闭；升级 `close_chat_online_resume()` 为三策略递增关闭（显式/右上角几何关闭按钮 UIA + 后台混合 DPI 渲染点击 → 向全部直接渲染器含 OOP iframe 与顶层窗发 `VK_ESCAPE` → 重扫关闭按钮 + 避开左导航的安全空白遮罩点击）并每步实效验证浮层消失；在 `open_chat_conversation()` 增加切换前及失败重试期的滞留简历浮层探测与自动关闭自救。
+- **测试、升版与本机快测覆盖安装**：
+  - 新增 Python 单测（`tests/test_beta16_schedule_reminders_resume.py`）与前端单测（`apps/desktop/tests/beta16_schedule_and_clear_reminders.test.ts`）；全仓版本与双锁文件统一升至 `0.3.1-beta.16`（`app.manifest` `0.3.1.16`），快进本地 `beta` 分支（`main` 零改动），完成 `--features custom-protocol` 本机快编覆盖安装（保留 `runtime/`）、安装后校验与非破坏性实机核验。
 
 ### `v0.3.1-beta.15` — `2026-12-19`（去技术标注、窗口失联系统提醒、顶栏仅留状态点、卡片标题极简化与看板统计口径澄清）
 

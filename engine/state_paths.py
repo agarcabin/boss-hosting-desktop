@@ -106,6 +106,14 @@ def followup_state_path() -> Path:
     return state_dir() / "followup_state.json"
 
 
+def hosting_schedule_path() -> Path:
+    return state_dir() / "hosting_schedule.json"
+
+
+def manual_reminders_state_path() -> Path:
+    return state_dir() / "manual_reminders_state.json"
+
+
 def workflow_root() -> Path:
     return state_dir() / "workflow"
 

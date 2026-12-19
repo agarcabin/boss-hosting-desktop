@@ -1905,6 +1905,10 @@ def _element_bounds(element: Any) -> dict[str, int]:
     return {"x": left, "y": top, "width": max(0, right - left), "height": max(0, bottom - top)}
 
 
+def _bounds_available(box: dict[str, int] | None) -> bool:
+    return bool(box and int(box.get("width", 0)) > 0 and int(box.get("height", 0)) > 0)
+
+
 def _element_legacy_default_action(element: Any) -> str:
     try:
         pat = element.GetCurrentPattern(PAT_LEGACY)
@@ -4994,6 +4998,48 @@ class Win32BossBackend:
             user32.PostMessageW(render_hwnd, 0x0202, 0, lparam)
         return True
 
+    def click_render_point(
+        self,
+        hwnd: int,
+        uia_x: int,
+        uia_y: int,
+        *,
+        ignore_composition: bool = False,
+    ) -> bool:
+        """Non-focus-stealing render click at a verified UIA coordinate (used for safe modal backdrop dismiss)."""
+        if os.name != "nt" or not int(hwnd or 0):
+            return False
+        import focus_guard
+
+        if not ignore_composition and focus_guard.composition_visible():
+            return False
+        self._enable_dpi()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+        user32.IsWindowEnabled.argtypes = (wintypes.HWND,)
+        user32.IsIconic.argtypes = (wintypes.HWND,)
+        if (
+            not user32.IsWindowVisible(hwnd)
+            or not user32.IsWindowEnabled(hwnd)
+            or user32.IsIconic(hwnd)
+        ):
+            return False
+        phys_x, phys_y = self.map_uia_point_to_physical_screen(int(hwnd), int(uia_x), int(uia_y))
+        render_hwnd = self._select_render_target_hwnd(user32, int(hwnd), phys_point=(phys_x, phys_y))
+        pt = wintypes.POINT(int(phys_x), int(phys_y))
+        user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+        if not user32.ScreenToClient(render_hwnd, ctypes.byref(pt)):
+            return False
+        if not (0 <= pt.x <= 32767 and 0 <= pt.y <= 32767):
+            return False
+        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        lparam = (int(pt.y) << 16) | (int(pt.x) & 0xFFFF)
+        with focus_guard.self_input_scope():
+            if not user32.PostMessageW(render_hwnd, 0x0201, 1, lparam):
+                return False
+            user32.PostMessageW(render_hwnd, 0x0202, 0, lparam)
+        return True
+
     def click_chat_point_direct(
         self, hwnd: int, element: Any, point: tuple[int, int] | None = None,
     ) -> bool:
@@ -5676,7 +5722,7 @@ class Win32BossBackend:
             user32.PostMessageW(targets[0], WM_KEYUP, VK_ESCAPE, 0xC0010001)
         return bool(queued)
 
-    def send_escape_key_to_renderer(self, hwnd: int) -> bool:
+    def send_escape_key_to_renderer(self, hwnd: int, *, all_renderers: bool = False) -> bool:
         """Post VK_ESCAPE to BOSS's render child / top-level Aura window without stealing focus (guarded against IME)."""
         if os.name != "nt" or not int(hwnd or 0):
             return False
@@ -5698,18 +5744,23 @@ class Win32BossBackend:
             or user32.IsIconic(hwnd)
         ):
             return False
-        all_renderers = self.list_render_child_hwnds(hwnd)
-        direct_renderers = [child for child in all_renderers if user32.GetAncestor(child, 2) == hwnd]
+        all_found_renderers = self.list_render_child_hwnds(hwnd)
+        direct_renderers = [child for child in all_found_renderers if user32.GetAncestor(child, 2) == hwnd]
         is_foreground = int(user32.GetForegroundWindow() or 0) == int(hwnd)
 
         # Build ordered background VK_ESCAPE targets:
-        # - Primary active renderer child (even when >=2 OOP iframe renderers exist)
-        # - Top-level Chrome_WidgetWin hwnd when BOSS is unfocused/secondary or renderers are parked
+        # - Primary active renderer child (and all direct renderers when all_renderers=True for OOP iframes)
+        # - Top-level Chrome_WidgetWin hwnd when BOSS is unfocused/secondary, all_renderers=True, or renderers parked
         dispatch_targets: list[int] = []
         if direct_renderers:
-            primary_render = self._select_render_target_hwnd(user32, int(hwnd))
-            dispatch_targets.append(int(primary_render))
-        if not direct_renderers or not is_foreground:
+            primary_render = int(self._select_render_target_hwnd(user32, int(hwnd)))
+            dispatch_targets.append(primary_render)
+            if all_renderers:
+                for child in direct_renderers:
+                    ch_i = int(child)
+                    if ch_i not in dispatch_targets:
+                        dispatch_targets.append(ch_i)
+        if all_renderers or not direct_renderers or not is_foreground:
             if int(hwnd) not in dispatch_targets:
                 dispatch_targets.append(int(hwnd))
         if not dispatch_targets:
@@ -6864,10 +6915,95 @@ class BossElectronAdapter:
             overlay.native_account_id = account
         return overlay
 
-    def extract_chat_resume_overlay(self, *, walker: Any = None) -> ResumeOverlay | None:
+    def _find_chat_overlay_close_button(self, container: Any, *, walker: Any) -> Any | None:
+        """Locate explicit or unnamed top-right square close button inside a chat online resume dialog/drawer."""
+        if not _is_live_element(container):
+            return None
+        close_cls_tokens = frozenset({
+            "close-btn",
+            "boss-popup__close",
+            "boss-dialog__close",
+            "dialog-close",
+            "resume-close",
+            "icon-close",
+            "close-icon",
+        })
+        dlg_b = _element_bounds(container)
+        has_dlg_b = _bounds_available(dlg_b)
+        dx, dy = int(dlg_b.get("x", 0)), int(dlg_b.get("y", 0))
+        dw, dh = max(1, int(dlg_b.get("width", 0))), max(1, int(dlg_b.get("height", 0)))
+        explicit_cands: list[Any] = []
+        geom_cands: list[Any] = []
+        for desc in iter_raw_descendants(container, walker=walker, max_nodes=450):
+            if _element_is_offscreen(desc):
+                continue
+            ct = _element_control_type(desc)
+            nm = _element_name(desc).strip()
+            cls_low = _element_class_name(desc).lower()
+            cls_tokens = set(cls_low.split())
+            aid_low = _element_automation_id(desc).lower()
+            if ct in (CT_BUTTON, CT_GROUP, CT_HYPERLINK, CT_IMAGE):
+                if (
+                    nm in _OVERLAY_CLOSE_NAMES
+                    or bool(cls_tokens & close_cls_tokens)
+                    or "close" in aid_low
+                ):
+                    explicit_cands.append(desc)
+                    continue
+                if has_dlg_b and ct in (CT_GROUP, CT_BUTTON) and not nm:
+                    b = _element_bounds(desc)
+                    max_cw = max(64.0, dw * 0.10)
+                    max_ch = max(64.0, dh * 0.12)
+                    if (
+                        0 < b["width"] <= max_cw
+                        and 0 < b["height"] <= max_ch
+                        and abs(b["width"] - b["height"]) <= max(14.0, b["height"] * 0.5)
+                        and (dx + dw * 0.84) <= b["x"] <= (dx + dw - b["width"] + max(16, b["width"] // 2))
+                        and (dy - max(16, b["height"] // 2)) <= b["y"] <= (dy + dh * 0.16)
+                    ):
+                        children = iter_raw_children(desc, walker)
+                        has_click_action = (
+                            ct == CT_BUTTON
+                            or _element_legacy_default_action(desc).casefold() in {"点击", "click", "按", "press"}
+                            or _supports_invoke(desc)
+                        )
+                        if has_click_action or (
+                            len(children) == 1
+                            and _element_control_type(children[0]) == CT_IMAGE
+                            and not _element_name(children[0]).strip()
+                        ):
+                            geom_cands.append(desc)
+        if explicit_cands:
+            def _rank_explicit(el: Any) -> tuple[int, int, int]:
+                nm = _element_name(el).strip()
+                b = _element_bounds(el)
+                area = max(1, b["width"] * b["height"]) if _bounds_available(b) else 10**8
+                return (
+                    1 if nm in _OVERLAY_CLOSE_NAMES else 0,
+                    1 if (_supports_invoke(el) or _element_legacy_default_action(el)) else 0,
+                    -area,
+                )
+            return max(explicit_cands, key=_rank_explicit)
+        if geom_cands:
+            return min(
+                geom_cands,
+                key=lambda el: (
+                    _element_bounds(el)["y"],
+                    -_element_bounds(el)["x"],
+                ),
+            )
+        return None
+
+    def extract_chat_resume_overlay(
+        self,
+        *,
+        walker: Any = None,
+        refresh_state: bool = True,
+    ) -> ResumeOverlay | None:
         """Extract an opened electronic/online resume overlay or drawer on the BOSS Chat page."""
-        with contextlib.suppress(Exception):
-            self.detect_state(ax_timeout_s=0.25)
+        if refresh_state:
+            with contextlib.suppress(Exception):
+                self.detect_state(ax_timeout_s=0.25)
         w = self._resolve_walker(walker)
         layers = getattr(self, "bound_layers", None)
         chat_doc = self._find_chat_document()
@@ -6883,6 +7019,9 @@ class BossElectronAdapter:
                 resume_doc_url=res_url,
             )
             if overlay is not None:
+                if overlay.close_button is None and _is_live_element(overlay.dialog_element):
+                    overlay.close_button = self._find_chat_overlay_close_button(overlay.dialog_element, walker=w)
+                overlay.resume_anchor_id = "chat-online-resume"
                 overlay.native_account_id = self.read_bound_native_account_id()
                 return overlay
 
@@ -6896,6 +7035,15 @@ class BossElectronAdapter:
             "boss-popup__wrapper",
             "boss-dialog__wrapper",
             "resume-detail-dialog",
+        })
+        close_classes = frozenset({
+            "close-btn",
+            "boss-popup__close",
+            "boss-dialog__close",
+            "dialog-close",
+            "resume-close",
+            "icon-close",
+            "close-icon",
         })
         dialog_el = None
         canvas_el = None
@@ -6922,8 +7070,8 @@ class BossElectronAdapter:
                         if val and not res_url:
                             res_url = val
                 if dialog_el is not None and close_btn is None:
-                    if (ct in (CT_BUTTON, CT_GROUP, CT_HYPERLINK)) and (
-                        nm in _OVERLAY_CLOSE_NAMES or "close-btn" in cls_tokens or "boss-popup__close" in cls_tokens
+                    if (ct in (CT_BUTTON, CT_GROUP, CT_HYPERLINK, CT_IMAGE)) and (
+                        nm in _OVERLAY_CLOSE_NAMES or bool(cls_tokens & close_classes)
                     ):
                         close_btn = desc
         if canvas_el is None and _is_live_element(found_res_doc):
@@ -6934,6 +7082,8 @@ class BossElectronAdapter:
         if canvas_el is None and found_res_doc is None:
             return None
         eff_dialog = dialog_el or found_res_doc or canvas_el
+        if close_btn is None and _is_live_element(eff_dialog):
+            close_btn = self._find_chat_overlay_close_button(eff_dialog, walker=w)
         dlg_b = _element_bounds(eff_dialog)
         doc_b = _element_bounds(found_res_doc) if _is_live_element(found_res_doc) else {}
         can_b = _element_bounds(canvas_el) if _is_live_element(canvas_el) else {}
@@ -7063,9 +7213,13 @@ class BossElectronAdapter:
                 except Exception:
                     clicked = False
             if not clicked:
-                if self.click_render_point_for_element(target_el):
-                    clicked = True
-                    route = f"render_click:{label}"
+                win = getattr(self, "bound_window", None)
+                click_render = getattr(getattr(self, "backend", None), "click_render_point_for_element", None)
+                if win is not None and callable(click_render):
+                    with contextlib.suppress(Exception):
+                        if click_render(win.hwnd, target_el):
+                            clicked = True
+                            route = f"render_click:{label}"
             if not clicked:
                 continue
             last_route = route
@@ -7082,7 +7236,95 @@ class BossElectronAdapter:
         ov_final = self.extract_chat_resume_overlay(walker=w)
         if ov_final is not None:
             return {"ok": True, "overlay": ov_final, "route": last_route or "late_overlay"}
-        return {"ok": False, "reason": "online_resume_open_timeout", "route": last_route}
+        return {
+            "ok": False,
+            "reason": "online_resume_open_timeout",
+            "route": last_route,
+            "dispatched": bool(last_route),
+        }
+
+    def _safe_chat_overlay_backdrop_point(self, overlay: ResumeOverlay | None) -> tuple[int, int] | None:
+        """Compute a safe empty backdrop coordinate outside the chat resume modal/drawer (avoiding left nav & header)."""
+        if overlay is None:
+            return None
+        dlg_b = getattr(overlay, "dialog_bounds", None) or {}
+        if not _bounds_available(dlg_b):
+            return None
+        chat_doc = self._find_chat_document()
+        chat_root = chat_doc.element if isinstance(chat_doc, DocumentInfo) else chat_doc
+        doc_b = _element_bounds(chat_root) if _is_live_element(chat_root) else {}
+        if not _bounds_available(doc_b):
+            win = getattr(self, "bound_window", None)
+            if win is not None and isinstance(getattr(win, "rect", None), (list, tuple)) and len(win.rect) == 4:
+                l, t, r, b = (int(v) for v in win.rect)
+                doc_b = {"x": l, "y": t, "width": max(0, r - l), "height": max(0, b - t)}
+        if not _bounds_available(doc_b):
+            return None
+        doc_l = int(doc_b["x"])
+        doc_t = int(doc_b["y"])
+        doc_r = doc_l + int(doc_b["width"])
+        doc_bot = doc_t + int(doc_b["height"])
+        safe_min_x = doc_l + max(150, int(doc_b["width"] * 0.24))
+        safe_min_y = doc_t + max(96, int(doc_b["height"] * 0.16))
+        safe_max_y = doc_bot - max(48, int(doc_b["height"] * 0.08))
+        if safe_max_y <= safe_min_y:
+            return None
+        mid_y = (safe_min_y + safe_max_y) // 2
+        dlg_l = int(dlg_b["x"])
+        dlg_r = dlg_l + int(dlg_b["width"])
+        # Prefer right backdrop strip outside modal (safest, away from left nav & contact list)
+        if doc_r - dlg_r >= 32:
+            cand_x = min(doc_r - 16, dlg_r + max(18, (doc_r - dlg_r) // 2))
+            if cand_x >= safe_min_x:
+                return (cand_x, mid_y)
+        # Fallback: left backdrop strip strictly to the right of left navigation bar
+        if dlg_l - safe_min_x >= 32:
+            cand_x = max(safe_min_x + 12, dlg_l - max(18, (dlg_l - safe_min_x) // 2))
+            return (cand_x, mid_y)
+        return None
+
+    def _send_chat_overlay_escape(self) -> bool:
+        """Send background VK_ESCAPE to all direct renderers and top-level BOSS window without stealing focus."""
+        win = getattr(self, "bound_window", None)
+        if win is None or not getattr(win, "hwnd", 0):
+            return False
+        backend = getattr(self, "backend", None)
+        if backend is None:
+            return False
+        sent = False
+        bg_esc = getattr(backend, "send_escape_key_to_renderer", None)
+        if callable(bg_esc):
+            with contextlib.suppress(Exception):
+                try:
+                    sent = bool(bg_esc(win.hwnd, all_renderers=True))
+                except TypeError:
+                    sent = bool(bg_esc(win.hwnd))
+        esc_msg = getattr(backend, "send_escape_key_message", None)
+        if not sent and callable(esc_msg):
+            with contextlib.suppress(Exception):
+                sent = bool(esc_msg(win.hwnd))
+        return sent
+
+    def _try_click_chat_overlay_close_button(self, overlay: ResumeOverlay | None) -> bool:
+        """Attempt UIA dispatch then background mixed-DPI render click on the overlay's close button."""
+        if overlay is None:
+            return False
+        btn = getattr(overlay, "close_button", None)
+        if btn is None or not _is_live_element(btn):
+            return False
+        try:
+            res = self.dispatch_action(btn)
+            if isinstance(res, dict) and res.get("ok"):
+                return True
+        except Exception:
+            pass
+        win = getattr(self, "bound_window", None)
+        click_render = getattr(getattr(self, "backend", None), "click_render_point_for_element", None)
+        if win is not None and callable(click_render):
+            with contextlib.suppress(Exception):
+                if click_render(win.hwnd, btn):
+                    return True
+        return False
 
     def close_chat_online_resume(
         self,
@@ -7091,26 +7333,74 @@ class BossElectronAdapter:
         timeout_s: float = 3.5,
         poll_interval_s: float = 0.15,
     ) -> bool:
-        """Safely close an opened chat online resume overlay/drawer without stealing foreground focus."""
-        cur = overlay or self.extract_chat_resume_overlay()
-        if cur is None:
+        """Escalating, verified multi-strategy close for an opened chat online resume overlay/drawer.
+
+        Strategies (verified after every step):
+          1. Explicit / top-right geometric close button (UIA dispatch -> mixed-DPI background render click)
+          2. Background VK_ESCAPE to all renderers (incl. OOP resume iframe) + top-level Chrome_WidgetWin
+          3. Fresh UIA rescan close button retry + safe outside backdrop mask click (avoiding left nav/header)
+        Never silently claims success while the overlay is still present.
+        """
+        cur = self.extract_chat_resume_overlay()
+        if cur is None and overlay is None:
             return True
+        if cur is None:
+            # Passed overlay is already closed upon live re-verification
+            return True
+
         deadline = time.monotonic() + max(0.4, float(timeout_s))
-        attempt = 0
-        while time.monotonic() < deadline:
-            attempt += 1
-            with contextlib.suppress(Exception):
-                if cur is not None:
-                    self.dismiss_resume_overlay_fallback(cur)
-                elif attempt > 1:
-                    self.send_escape_key_to_renderer()
-            self._sleep(max(0.05, float(poll_interval_s)))
-            cur = self.extract_chat_resume_overlay()
+        wait_step = max(0.05, float(poll_interval_s))
+
+        def _verify_closed() -> ResumeOverlay | None:
+            self._sleep(min(wait_step, max(0.02, deadline - time.monotonic())))
+            return self.extract_chat_resume_overlay()
+
+        # Strategy 1: explicit / geometric close button on live overlay (or passed overlay fallback)
+        if self._try_click_chat_overlay_close_button(cur):
+            cur = _verify_closed()
             if cur is None:
                 return True
-            if attempt >= 2:
+        if cur is not None and overlay is not None and overlay is not cur:
+            if self._try_click_chat_overlay_close_button(overlay):
+                cur = _verify_closed()
+                if cur is None:
+                    return True
+
+        # Strategy 2: background VK_ESCAPE to all renderers + top-level window
+        if cur is not None and time.monotonic() < deadline:
+            if self._send_chat_overlay_escape():
+                cur = _verify_closed()
+                if cur is None:
+                    return True
+
+        # Strategy 3: fresh rescan close button + safe outside backdrop click + final Escape retries
+        attempt = 0
+        while cur is not None and time.monotonic() < deadline:
+            attempt += 1
+            if attempt == 1:
+                # Re-try close button on freshly rescanned overlay
+                if self._try_click_chat_overlay_close_button(cur):
+                    cur = _verify_closed()
+                    if cur is None:
+                        return True
+                # Try safe backdrop click outside the modal/drawer
+                pt = self._safe_chat_overlay_backdrop_point(cur)
+                win = getattr(self, "bound_window", None)
+                click_pt = getattr(getattr(self, "backend", None), "click_render_point", None)
+                if pt is not None and win is not None and callable(click_pt):
+                    with contextlib.suppress(Exception):
+                        if click_pt(win.hwnd, pt[0], pt[1]):
+                            cur = _verify_closed()
+                            if cur is None:
+                                return True
+            else:
                 with contextlib.suppress(Exception):
-                    self.send_escape_key_to_renderer()
+                    self.dismiss_resume_overlay_fallback(cur)
+                self._send_chat_overlay_escape()
+                cur = _verify_closed()
+                if cur is None:
+                    return True
+
         return self.extract_chat_resume_overlay() is None
 
     def read_resume_accessibility(self, overlay: ResumeOverlay) -> list[tuple[str, str, bool]]:
@@ -10547,6 +10837,37 @@ class BossElectronAdapter:
                 return False
             return True
 
+        def _maybe_clear_lingering_resume_overlay(*, force_scan: bool = False) -> bool:
+            layers = getattr(self, "bound_layers", None)
+            has_resume_frame = bool(layers is not None and getattr(layers, "resume_frame", None) is not None)
+            if not force_scan and not has_resume_frame:
+                return False
+            extract_fn = getattr(self, "extract_chat_resume_overlay", None)
+            close_fn = getattr(self, "close_chat_online_resume", None)
+            if not callable(extract_fn) or not callable(close_fn):
+                return False
+            with contextlib.suppress(Exception):
+                try:
+                    ov = extract_fn(refresh_state=False)
+                except TypeError:
+                    ov = extract_fn()
+                if ov is not None:
+                    return bool(close_fn(ov, timeout_s=2.5))
+            return False
+
+        def _dialog_shows_overlay_obstruction(dialog: dict[str, Any]) -> bool:
+            if not isinstance(dialog, dict):
+                return False
+            diag = dialog.get("chat_diagnostics") or {}
+            msg_cnt = int(diag.get("message_row_count") or 0)
+            list_cnt = int(diag.get("transcript_list_count") or 0)
+            if msg_cnt == 0 and list_cnt >= 3:
+                return True
+            if not dialog.get("ok") and msg_cnt == 0 and diag.get("has_header_name"):
+                return True
+            return False
+
+        overlay_rescue_done = False
         input_deadline = self._monotonic() + switch_timeout
         while attempt < 2:
             cancel = cancel_check_fn() if cancel_check_fn is not None else None
@@ -10560,6 +10881,8 @@ class BossElectronAdapter:
             abort = _detect_state_chat_abort_reason(state)
             if abort is not None:
                 return {"ok": False, "reason": abort}
+            if not attempt and _maybe_clear_lingering_resume_overlay(force_scan=False):
+                overlay_rescue_done = True
             retry_coordinate = bool(attempt and clicked and not click_points and pane_unchanged
                                     and not was_selected)
             if retry_coordinate or (not clicked and not was_selected):
@@ -10569,6 +10892,10 @@ class BossElectronAdapter:
                 try:
                     if not attempt:
                         initial = self.read_current_chat_dialog(known_job_titles=known_job_titles)
+                        if not overlay_rescue_done and _dialog_shows_overlay_obstruction(initial):
+                            if _maybe_clear_lingering_resume_overlay(force_scan=True):
+                                overlay_rescue_done = True
+                                initial = self.read_current_chat_dialog(known_job_titles=known_job_titles)
                         baseline = pane_identity(initial)
                         prefer_coordinate = (
                             initial.get("ok") and baseline is not None
@@ -10649,6 +10976,17 @@ class BossElectronAdapter:
                     break
                 self._sleep(min(max(0.05, float(poll_interval_s)), remaining))
             if not can_retry:
+                if (
+                    not attempt
+                    and not overlay_rescue_done
+                    and (_dialog_shows_overlay_obstruction(last_dialog) or pane_unchanged)
+                    and _maybe_clear_lingering_resume_overlay(force_scan=True)
+                ):
+                    overlay_rescue_done = True
+                    clicked = False
+                    was_selected = False
+                    attempt += 1
+                    continue
                 break
             attempt += 1
 

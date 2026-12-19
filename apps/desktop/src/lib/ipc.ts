@@ -12,6 +12,8 @@ import type {
   BossPublishedJobsResult,
   BossWindowEvent,
   CachedPublishedJobsResult,
+  ClearManualReminderScope,
+  ClearManualRemindersResult,
   ConnectivityTestResult,
   DailyMappingPayload,
   DailyMappingResult,
@@ -34,6 +36,8 @@ import type {
   GreetingRecordsResult,
   HealthAlertEvent,
   HostInfo,
+  HostingScheduleConfigResult,
+  HostingScheduleSlot,
   HudStateEvent,
   JobConfigItem,
   JobConfigsSnapshot,
@@ -281,6 +285,14 @@ export function normalizeRunStatus(
         : typeof rawStats.takeover === 'number'
           ? rawStats.takeover
           : (sessionScope?.review ?? fallback.stats.review ?? fallback.stats.takeover),
+    review_unread:
+      typeof rawStats.review_unread === 'number'
+        ? rawStats.review_unread
+        : typeof rawStats.review === 'number'
+          ? rawStats.review
+          : typeof rawStats.takeover === 'number'
+            ? rawStats.takeover
+            : (sessionScope?.review ?? fallback.stats.review_unread ?? fallback.stats.review ?? fallback.stats.takeover),
     pending_takeover:
       typeof rawStats.pending_takeover === 'number'
         ? rawStats.pending_takeover
@@ -367,6 +379,7 @@ const previewState: {
   previewHasSecondaryDisplay: boolean;
   previewSwitchVerified: boolean;
   takeovers: TakeoverItem[];
+  hostingSchedule: { enabled: boolean; slots: HostingScheduleSlot[] };
   logs: LogEntry[];
   platformStatus: PlatformStatusResult;
   selectorCatalog: SelectorCatalogResult;
@@ -595,6 +608,7 @@ const previewState: {
     published_jobs: [],
   },
   takeovers: [],
+  hostingSchedule: { enabled: false, slots: [] },
   logs: [
     {
       id: 'preview-1',
@@ -801,9 +815,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '0.3.1-beta.15',
+        app_version: '0.3.1-beta.16',
         release_channel: 'beta',
-        sidecar_version: '0.3.1-beta.15',
+        sidecar_version: '0.3.1-beta.16',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -1981,7 +1995,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '0.3.1-beta.15',
+        current_version: '0.3.1-beta.16',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -2005,18 +2019,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '0.3.1-beta.15',
+        current_version: '0.3.1-beta.16',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '0.3.1-beta.15',
+        latest_version: '0.3.1-beta.16',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v0.3.1-beta.15（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v0.3.1-beta.16（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -2024,12 +2038,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '0.3.1-beta.15',
+        current_version: '0.3.1-beta.16',
         current_channel: 'beta',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '0.3.1-beta.15',
+        latest_version: '0.3.1-beta.16',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -2039,7 +2053,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '0.3.1-beta.15',
+        version: '0.3.1-beta.16',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -2057,7 +2071,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '0.3.1-beta.15',
+        app_version: '0.3.1-beta.16',
         release_channel: 'beta',
         pending_count: 0,
         online_ready: true,
@@ -2160,6 +2174,65 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         byte_size: svg.length,
         path: p,
       } satisfies ResumeImageResult as T;
+    }
+
+    case 'schedule.config.get': {
+      return {
+        ok: true,
+        enabled: previewState.hostingSchedule.enabled,
+        slots: structuredClone(previewState.hostingSchedule.slots),
+      } satisfies HostingScheduleConfigResult as T;
+    }
+
+    case 'schedule.config.save': {
+      const enabled =
+        typeof params.enabled === 'boolean' ? params.enabled : previewState.hostingSchedule.enabled;
+      const slots = Array.isArray(params.slots)
+        ? (params.slots as HostingScheduleSlot[])
+        : previewState.hostingSchedule.slots;
+      previewState.hostingSchedule = {
+        enabled,
+        slots: structuredClone(slots),
+      };
+      return {
+        ok: true,
+        enabled: previewState.hostingSchedule.enabled,
+        slots: structuredClone(previewState.hostingSchedule.slots),
+      } satisfies HostingScheduleConfigResult as T;
+    }
+
+    case 'reminders.clear_manual': {
+      const scope = (typeof params.scope === 'string' ? params.scope : 'all') as ClearManualReminderScope;
+      const clearedReplyCount = scope === 'all' || scope === 'reply' ? previewState.takeovers.length : 0;
+      if (scope === 'all' || scope === 'reply') {
+        previewState.takeovers = [];
+        previewState.runStatus.stats.pending_takeover = 0;
+        if (previewState.runStatus.metrics_by_scope) {
+          previewState.runStatus.metrics_by_scope.session.pending_takeover = 0;
+          previewState.runStatus.metrics_by_scope.today.pending_takeover = 0;
+          previewState.runStatus.metrics_by_scope.total.pending_takeover = 0;
+        }
+      }
+      if (scope === 'all' || scope === 'greeting') {
+        previewState.runStatus.stats.review = 0;
+        previewState.runStatus.stats.review_unread = 0;
+        previewState.runStatus.stats.takeover = 0;
+        if (previewState.runStatus.metrics_by_scope) {
+          previewState.runStatus.metrics_by_scope.session.review = 0;
+          previewState.runStatus.metrics_by_scope.today.review = 0;
+          previewState.runStatus.metrics_by_scope.total.review = 0;
+        }
+      }
+      emitPreviewEvent('onRunState', structuredClone(previewState.runStatus));
+      return {
+        ok: true,
+        scope,
+        cleared_at: Date.now() / 1000,
+        cleared_reply_count: clearedReplyCount,
+        remaining_greeting_reminders: previewState.runStatus.stats.review ?? 0,
+        remaining_reply_takeovers: previewState.takeovers.length,
+        run_status: structuredClone(previewState.runStatus),
+      } satisfies ClearManualRemindersResult as T;
     }
 
     case 'followup.config.get': {
@@ -2491,6 +2564,16 @@ export const ipc = {
   }) => rpcCall<GreetingRecordsResult>('run.greeting_records', options ?? {}),
   runResumeImage: (path: string) =>
     rpcCall<ResumeImageResult>('run.resume_image', { path }),
+
+  // --- Multi-slot scheduled hosting & manual reminder clearing ---
+  scheduleConfigGet: () => rpcCall<HostingScheduleConfigResult>('schedule.config.get'),
+  scheduleConfigSave: (payload: { enabled?: boolean; slots?: HostingScheduleSlot[] }) =>
+    rpcCall<HostingScheduleConfigResult>('schedule.config.save', payload as Record<string, unknown>),
+  remindersClearManual: (scope: ClearManualReminderScope = 'all', recordsAccount?: string) =>
+    rpcCall<ClearManualRemindersResult>('reminders.clear_manual', {
+      scope,
+      ...(recordsAccount ? { records_account: recordsAccount } : {}),
+    }),
 
   // --- Followup reply & scheduling ---
   followupConfigGet: () => rpcCall<FollowupConfigResult>('followup.config.get'),
@@ -2958,7 +3041,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '0.3.1-beta.15',
+      app_version: '0.3.1-beta.16',
       release_channel: 'beta',
       sidecar_connected: true,
       legacy_conflicts: [],

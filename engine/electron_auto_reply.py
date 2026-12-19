@@ -1726,7 +1726,32 @@ class ElectronAutoReplyController:
                     with contextlib.suppress(Exception):
                         db.execute("ALTER TABLE handoffs ADD COLUMN candidate_name TEXT")
                         handoff_cols.add("candidate_name")
-                if "candidate_name" in handoff_cols:
+                if "cleared_at" not in handoff_cols:
+                    with contextlib.suppress(Exception):
+                        db.execute("ALTER TABLE handoffs ADD COLUMN cleared_at REAL")
+                        handoff_cols.add("cleared_at")
+                if "candidate_name" in handoff_cols and "cleared_at" in handoff_cols:
+                    db.execute(
+                        """INSERT INTO handoffs(conversation, question, reason, source, request, created, updated, candidate_name, cleared_at)
+                           VALUES (?, ?, ?, ?, '', ?, ?, ?, NULL)
+                           ON CONFLICT(conversation) DO UPDATE SET
+                               question = excluded.question,
+                               reason = excluded.reason,
+                               source = excluded.source,
+                               updated = excluded.updated,
+                               candidate_name = COALESCE(NULLIF(excluded.candidate_name, ''), handoffs.candidate_name),
+                               cleared_at = NULL""",
+                        (
+                            key,
+                            llm_client.redact_pii(question_summary)[:240],
+                            llm_client.redact_pii(reason)[:240],
+                            str(job_title or "待确认岗位"),
+                            now_ts,
+                            now_ts,
+                            exact_handoff_name,
+                        ),
+                    )
+                elif "candidate_name" in handoff_cols:
                     db.execute(
                         """INSERT INTO handoffs(conversation, question, reason, source, request, created, updated, candidate_name)
                            VALUES (?, ?, ?, ?, '', ?, ?, ?)
@@ -2323,6 +2348,7 @@ class ElectronAutoReplyController:
         Never raises and always closes any opened electronic resume overlay/drawer in ``finally``.
         """
         opened_overlay: Any = None
+        open_attempted = False
         dedup_key = ""
         alias = "候选人"
         try:
@@ -2484,6 +2510,7 @@ class ElectronAutoReplyController:
                 self._log("info", f"检测到已交换信息且云端尚无电子简历，开始自动打开并补录：{alias}（{job_title}）")
 
             # 3) Open online/electronic resume in current BOSS chat dialog -> scroll capture stitch + RapidOCR + highlights + upload
+            open_attempted = True
             opened = dict(open_fn(expected_candidate_name=exact_name) or {})
             opened_overlay = opened.get("overlay")
             if not opened.get("ok") or opened_overlay is None:
@@ -2742,19 +2769,29 @@ class ElectronAutoReplyController:
             if dedup_key:
                 with self._state_lock:
                     self._resume_backfill_fail_cooldowns[dedup_key] = self._monotonic() + self._resume_backfill_fail_cooldown_s
-            self._log("warning", f"自动补录电子简历异常已安全忽略（{alias}）：{type(exc).__name__}")
-            return {"ok": False, "backfilled": False, "reason": f"exception:{type(exc).__name__}"}
+            err_msg = llm_client.redact_pii(str(exc)).strip().replace("\r", " ").replace("\n", " ")[:240]
+            err_summary = f"{type(exc).__name__}: {err_msg}" if err_msg else type(exc).__name__
+            self._log("warning", f"自动补录电子简历异常已安全忽略（{alias}）：{err_summary}")
+            return {
+                "ok": False,
+                "backfilled": False,
+                "reason": f"exception:{type(exc).__name__}",
+                "error_detail": err_summary,
+            }
         finally:
-            close_fn = getattr(self.boss, "close_chat_online_resume", None)
-            if callable(close_fn):
-                with contextlib.suppress(Exception):
-                    if opened_overlay is not None:
-                        close_fn(opened_overlay)
-                    else:
-                        # Defensive cleanup in case open timed out right as modal appeared
-                        chk_fn = getattr(self.boss, "extract_chat_resume_overlay", None)
-                        if callable(chk_fn) and chk_fn() is not None:
-                            close_fn(None)
+            if opened_overlay is not None or open_attempted:
+                close_fn = getattr(self.boss, "close_chat_online_resume", None)
+                if callable(close_fn):
+                    try:
+                        closed_ok = bool(close_fn(opened_overlay))
+                        if not closed_ok:
+                            self._log("warning", f"自动补录电子简历后未能确认关闭在线简历浮层（{alias}）")
+                    except Exception as close_exc:
+                        close_err = llm_client.redact_pii(str(close_exc)).strip().replace("\r", " ").replace("\n", " ")[:200]
+                        self._log(
+                            "warning",
+                            f"自动补录电子简历关闭浮层异常（{alias}）：{type(close_exc).__name__}: {close_err}",
+                        )
 
     # ------------------------------------------------------------------ Auto Contact Exchange (WeChat -> Phone -> Resume)
 

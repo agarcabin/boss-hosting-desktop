@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowUpCircle,
   BarChart3,
+  BellOff,
   CheckCircle2,
   ChevronRight,
   ClipboardCheck,
@@ -16,9 +17,11 @@ import {
   PanelTop,
   Pause,
   Play,
+  Plus,
   RefreshCw,
   Sliders,
   Square,
+  Trash2,
   UserCheck,
   Zap,
 } from 'lucide-react';
@@ -26,9 +29,13 @@ import type {
   BossPublishedJob,
   BossPublishedJobsResult,
   BossWindowEvent,
+  ClearManualReminderScope,
   DailyMappingResult,
   DashboardScope,
   GreetingRecordItem,
+  HostingScheduleConfigResult,
+  HostingScheduleSlot,
+  HostingScheduleStatus,
   JobConfigItem,
   JobSummary,
   PlatformStatusResult,
@@ -41,6 +48,11 @@ import type {
   SelfCheckResult,
 } from '../types/ipc';
 import { ipc, normalizeRunStatus } from '../lib/ipc';
+import {
+  computeLocalScheduleSummary,
+  createDefaultScheduleSlot,
+  validateScheduleSlots,
+} from '../lib/hostingSchedule';
 import { resolveExactCandidateName } from '../lib/recordMeta';
 import { formatAlertCodeLabel, formatPhaseStep } from '../lib/phaseLabel';
 import { formatRecordReason } from '../lib/recordReasons';
@@ -56,6 +68,7 @@ import {
 import { resolveWordbookVersionText } from '../lib/wordbookNotice';
 import { BossJobMappingPanel } from './BossJobMappingPanel';
 import { CollapsibleCard } from './CollapsibleCard';
+import { FocusSafeInput } from './FocusSafeField';
 import { GreetingQuotaField } from './GreetingQuotaField';
 import { ResumeScreenshotModal } from './ResumeScreenshotModal';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
@@ -79,8 +92,10 @@ export interface HostingTabProps {
   initialSelfCheckProgress?: SelfCheckProgressEvent | null;
   initialJobConfigs?: JobConfigItem[];
   initialDashboardScope?: DashboardScope;
+  initialScheduleConfig?: HostingScheduleConfigResult | null;
   hudVisible?: boolean;
   takeoverCount?: number;
+  onClearManualReminders?: (scope: ClearManualReminderScope) => Promise<void>;
   onToggleHudBar?: (visible: boolean) => Promise<void>;
   onOpenGreetingRecords?: () => void;
   onPublishedJobsChange: (
@@ -172,8 +187,10 @@ export function HostingTab({
   initialSelfCheckProgress = null,
   initialJobConfigs,
   initialDashboardScope = 'session',
+  initialScheduleConfig = null,
   hudVisible = false,
   takeoverCount = 0,
+  onClearManualReminders,
   onToggleHudBar,
   onOpenGreetingRecords,
   onPublishedJobsChange,
@@ -220,6 +237,20 @@ export function HostingTab({
   // Requirement 4: Dashboard 3-scope switch (本次 / 今日 / 累计)
   const [dashboardScope, setDashboardScope] = useState<DashboardScope>(initialDashboardScope);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
+
+  // Multi-slot scheduled hosting state
+  const [scheduleEnabled, setScheduleEnabled] = useState<boolean>(
+    Boolean(initialScheduleConfig?.enabled),
+  );
+  const [scheduleSlots, setScheduleSlots] = useState<HostingScheduleSlot[]>(
+    () => initialScheduleConfig?.slots ?? [],
+  );
+  const [scheduleStatus, setScheduleStatus] = useState<HostingScheduleStatus | null>(
+    () => initialScheduleConfig?.status ?? null,
+  );
+  const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const [scheduleSaving, setScheduleSaving] = useState<boolean>(false);
+  const [clearingReminders, setClearingReminders] = useState<boolean>(false);
 
   const autoTransitionedKeyRef = useRef<string>(
     initialAllGreen
@@ -1189,7 +1220,139 @@ export function HostingTab({
     );
   };
 
+  useEffect(() => {
+    let active = true;
+    const loadSchedule = async () => {
+      try {
+        const res = await ipc.scheduleConfigGet();
+        if (!active || !res?.ok) return;
+        setScheduleEnabled(Boolean(res.enabled));
+        setScheduleSlots(Array.isArray(res.slots) ? res.slots : []);
+        setScheduleStatus(res.status ?? null);
+        setScheduleError(null);
+      } catch {
+        // Ignore transient startup failure
+      }
+    };
+    if (!initialScheduleConfig) {
+      void loadSchedule();
+    }
+    const timer = window.setInterval(() => {
+      void ipc
+        .scheduleConfigGet()
+        .then((res) => {
+          if (!active || !res?.ok) return;
+          if (res.status) setScheduleStatus(res.status);
+        })
+        .catch(() => {});
+    }, 15000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [outcomeAccount, initialScheduleConfig]);
+
+  const persistSchedule = useCallback(
+    async (nextEnabled: boolean, nextSlots: HostingScheduleSlot[]) => {
+      const validationError = validateScheduleSlots(nextSlots);
+      if (validationError) {
+        setScheduleError(validationError);
+        return;
+      }
+      setScheduleError(null);
+      setScheduleSaving(true);
+      try {
+        const res = await ipc.scheduleConfigSave({
+          enabled: nextEnabled,
+          slots: nextSlots,
+        });
+        if (res?.ok) {
+          setScheduleEnabled(Boolean(res.enabled));
+          setScheduleSlots(Array.isArray(res.slots) ? res.slots : nextSlots);
+          setScheduleStatus(res.status ?? null);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setScheduleError(msg);
+        onNotify(msg, 'error');
+      } finally {
+        setScheduleSaving(false);
+      }
+    },
+    [onNotify],
+  );
+
+  const handleToggleScheduleEnabled = (checked: boolean) => {
+    const nextSlots =
+      checked && scheduleSlots.length === 0 ? [createDefaultScheduleSlot([])] : scheduleSlots;
+    setScheduleEnabled(checked);
+    setScheduleSlots(nextSlots);
+    setScheduleStatus(null);
+    void persistSchedule(checked, nextSlots);
+  };
+
+  const handleAddScheduleSlot = () => {
+    const nextSlots = [...scheduleSlots, createDefaultScheduleSlot(scheduleSlots)];
+    setScheduleSlots(nextSlots);
+    setScheduleStatus(null);
+    void persistSchedule(scheduleEnabled, nextSlots);
+  };
+
+  const handleUpdateScheduleSlot = (
+    slotId: string,
+    patch: Partial<HostingScheduleSlot>,
+  ) => {
+    const current = scheduleSlots.find((s) => s.id === slotId);
+    if (!current) return;
+    const candidate: HostingScheduleSlot = { ...current, ...patch };
+    if (!candidate.greet_enabled && !candidate.reply_enabled) {
+      onNotify('每个时段请至少勾选「打招呼」或「回复」中的一项', 'warn');
+      return;
+    }
+    const nextSlots = scheduleSlots.map((s) => (s.id === slotId ? candidate : s));
+    setScheduleSlots(nextSlots);
+    setScheduleStatus(null);
+    void persistSchedule(scheduleEnabled, nextSlots);
+  };
+
+  const handleRemoveScheduleSlot = (slotId: string) => {
+    const nextSlots = scheduleSlots.filter((s) => s.id !== slotId);
+    setScheduleSlots(nextSlots);
+    setScheduleStatus(null);
+    void persistSchedule(scheduleEnabled, nextSlots);
+  };
+
+  const handleClearHostingReminders = async (scope: ClearManualReminderScope = 'all') => {
+    setClearingReminders(true);
+    try {
+      if (onClearManualReminders) {
+        await onClearManualReminders(scope);
+      } else {
+        const res = await ipc.remindersClearManual(scope, recordsAccount || undefined);
+        if (res.run_status) {
+          onRunStatusChange(
+            normalizeRunStatus(
+              res.run_status as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+              runStatus,
+            ),
+          );
+        }
+        onNotify(scope === 'greeting' ? '已清空招呼转人工提醒' : '已清空全部转人工提醒', 'info');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setClearingReminders(false);
+    }
+  };
+
   const dashMetrics = resolveDashboardMetrics(runStatus, dashboardScope, takeoverCount);
+  const totalPendingManualReminders = dashMetrics.review + dashMetrics.pendingTakeover;
+  const scheduleSummaryLine = computeLocalScheduleSummary(
+    scheduleEnabled,
+    scheduleSlots,
+    scheduleStatus,
+  );
   const formattedCurrentStep = formatPhaseStep(runStatus.current_step, runStatus.pause_reason);
 
   return (
@@ -1514,6 +1677,28 @@ export function HostingTab({
             </div>
           </div>
         </div>
+
+        <div className="manual-reminder-bar" data-testid="hosting-manual-reminder-bar">
+          <span
+            className={`manual-reminder-bar__text ${
+              totalPendingManualReminders > 0 ? 'is-warn' : ''
+            }`}
+          >
+            {totalPendingManualReminders > 0
+              ? `待处理提醒：转人工 ${dashMetrics.review} · 待接管 ${dashMetrics.pendingTakeover}`
+              : '暂无待处理提醒'}
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            data-testid="hosting-clear-reminders-btn"
+            disabled={totalPendingManualReminders === 0 || clearingReminders}
+            onClick={() => void handleClearHostingReminders('all')}
+          >
+            <BellOff size={11} />
+            {clearingReminders ? '清空中...' : '清空提醒'}
+          </button>
+        </div>
       </CollapsibleCard>
 
       {/* Workbench Card 2 (Middle): Run Controls */}
@@ -1547,6 +1732,122 @@ export function HostingTab({
             自动切换 BOSS 推荐页岗位多轮重试未成功，已暂停以防串岗。请确认 BOSS「推荐」页顶部岗位下拉可正常展开后，再点「继续托管」。
           </p>
         )}
+
+        {/* Multi-Slot Scheduled Running Section (directly above start/continue hosting buttons) */}
+        <section className="schedule-panel" aria-label="定时运行设置" data-testid="hosting-schedule-panel">
+          <div className="schedule-panel__head">
+            <label className="schedule-switch-label">
+              <input
+                type="checkbox"
+                data-testid="schedule-enabled-toggle"
+                checked={scheduleEnabled}
+                disabled={isGuestOnline || scheduleSaving}
+                onChange={(e) => handleToggleScheduleEnabled(e.target.checked)}
+              />
+              <Clock size={13} className="text-brand" />
+              <span className="schedule-panel__title">定时运行</span>
+            </label>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              data-testid="schedule-add-slot-btn"
+              disabled={isGuestOnline || scheduleSlots.length >= 24}
+              onClick={handleAddScheduleSlot}
+            >
+              <Plus size={11} />
+              添加时段
+            </button>
+          </div>
+
+          {scheduleEnabled && (
+            <div className="schedule-status-line" role="status" data-testid="schedule-status-line">
+              {scheduleSummaryLine}
+            </div>
+          )}
+
+          {scheduleError && (
+            <div className="schedule-error-line" role="alert" data-testid="schedule-error-line">
+              {scheduleError}
+            </div>
+          )}
+
+          {scheduleSlots.length > 0 ? (
+            <div className="schedule-slot-list" data-testid="schedule-slot-list">
+              {scheduleSlots.map((slot, index) => (
+                <div key={slot.id} className="schedule-slot-row" data-testid={`schedule-slot-row-${index}`}>
+                  <div className="schedule-slot-row__top">
+                    <div className="schedule-time-range">
+                      <FocusSafeInput
+                        type="time"
+                        className="schedule-time-input"
+                        aria-label={`第 ${index + 1} 个时段开始时间`}
+                        data-testid={`schedule-slot-start-${index}`}
+                        value={slot.start_time}
+                        disabled={isGuestOnline}
+                        onChange={(e) =>
+                          handleUpdateScheduleSlot(slot.id, { start_time: e.target.value })
+                        }
+                      />
+                      <span className="schedule-time-sep">–</span>
+                      <FocusSafeInput
+                        type="time"
+                        className="schedule-time-input"
+                        aria-label={`第 ${index + 1} 个时段结束时间`}
+                        data-testid={`schedule-slot-end-${index}`}
+                        value={slot.end_time}
+                        disabled={isGuestOnline}
+                        onChange={(e) =>
+                          handleUpdateScheduleSlot(slot.id, { end_time: e.target.value })
+                        }
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="schedule-delete-btn"
+                      aria-label={`删除第 ${index + 1} 个时段`}
+                      data-testid={`schedule-slot-delete-${index}`}
+                      disabled={isGuestOnline}
+                      title="删除时段"
+                      onClick={() => handleRemoveScheduleSlot(slot.id)}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                  <div className="schedule-slot-row__checks">
+                    <label className="schedule-check-label">
+                      <input
+                        type="checkbox"
+                        data-testid={`schedule-slot-greet-${index}`}
+                        checked={slot.greet_enabled}
+                        disabled={isGuestOnline}
+                        onChange={(e) =>
+                          handleUpdateScheduleSlot(slot.id, { greet_enabled: e.target.checked })
+                        }
+                      />
+                      <span>打招呼</span>
+                    </label>
+                    <label className="schedule-check-label">
+                      <input
+                        type="checkbox"
+                        data-testid={`schedule-slot-reply-${index}`}
+                        checked={slot.reply_enabled}
+                        disabled={isGuestOnline}
+                        onChange={(e) =>
+                          handleUpdateScheduleSlot(slot.id, { reply_enabled: e.target.checked })
+                        }
+                      />
+                      <span>回复</span>
+                    </label>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="schedule-empty-hint">
+              点击「添加时段」配置每日自动启停与打招呼/回复模式。
+            </div>
+          )}
+        </section>
 
         <div className="control-grid">
           {!isRunning && !isPaused ? (
@@ -1661,16 +1962,30 @@ export function HostingTab({
               ? `最近 ${Math.min(3, recentOutcomes.length)} 条`
               : '暂无'}
           </span>
-          {onOpenGreetingRecords && (
-            <button
-              type="button"
-              className="link-btn-xs"
-              onClick={onOpenGreetingRecords}
-            >
-              全部招呼记录
-              <ChevronRight size={11} />
-            </button>
-          )}
+          <div className="btn-inline">
+            {dashMetrics.review > 0 && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                data-testid="hosting-outcomes-clear-reminders-btn"
+                disabled={clearingReminders}
+                onClick={() => void handleClearHostingReminders('greeting')}
+              >
+                <BellOff size={11} />
+                清空提醒
+              </button>
+            )}
+            {onOpenGreetingRecords && (
+              <button
+                type="button"
+                className="link-btn-xs"
+                onClick={onOpenGreetingRecords}
+              >
+                全部招呼记录
+                <ChevronRight size={11} />
+              </button>
+            )}
+          </div>
         </div>
         {recentOutcomes && recentOutcomes.length > 0 ? (
           <div className="recent-outcomes-list">

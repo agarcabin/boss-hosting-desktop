@@ -431,6 +431,8 @@ export interface TodayStats {
   skipped?: number;
   sent?: number;
   review?: number;
+  review_unread?: number;
+  review_total?: number;
   pending_takeover?: number;
 }
 
@@ -580,8 +582,10 @@ export interface GreetingRecordsResult {
     sent: number;
     skipped: number;
     review: number;
+    review_unread?: number;
     unknown: number;
   };
+  review_reminder_count?: number;
   filter: string;
   scope?: 'recent' | 'today' | 'all';
   effective_scope?: string;
@@ -1242,4 +1246,62 @@ export interface ErrorReportFlushResult {
   dropped: number;
   remaining: number;
   message: string;
+}
+
+export interface HostingScheduleSlot {
+  id: string;
+  enabled: boolean;
+  start_time: string;
+  end_time: string;
+  greet_enabled: boolean;
+  reply_enabled: boolean;
+}
+
+export interface HostingScheduleNextSlot {
+  id: string;
+  start_time: string;
+  end_time: string;
+  greet_enabled: boolean;
+  reply_enabled: boolean;
+  mode: 'combined' | 'greeting_only' | 'reply_only' | null;
+  mode_label: string;
+  is_tomorrow: boolean;
+  starts_in_minutes: number;
+}
+
+export interface HostingScheduleStatus {
+  enabled: boolean;
+  active: boolean;
+  in_window: boolean;
+  manual_stopped_current: boolean;
+  blocked_by_anomaly: boolean;
+  managed_running: boolean;
+  greet_enabled: boolean;
+  reply_enabled: boolean;
+  mode: 'combined' | 'greeting_only' | 'reply_only' | null;
+  mode_label: string;
+  window_label: string;
+  active_slots: HostingScheduleSlot[];
+  next_slot: HostingScheduleNextSlot | null;
+  summary_text: string;
+}
+
+export interface HostingScheduleConfigResult {
+  ok: boolean;
+  enabled: boolean;
+  slots: HostingScheduleSlot[];
+  updated_at?: string | null;
+  status?: HostingScheduleStatus;
+}
+
+export type ClearManualReminderScope = 'all' | 'greeting' | 'reply';
+
+export interface ClearManualRemindersResult {
+  ok: boolean;
+  scope: ClearManualReminderScope;
+  cleared_at: number;
+  cleared_reply_count: number;
+  remaining_greeting_reminders: number;
+  remaining_reply_takeovers: number;
+  run_status?: RunStatusResult;
 }

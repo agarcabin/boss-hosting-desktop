@@ -1,0 +1,635 @@
+"""0.3.1-beta.16 unit tests:
+1. Multi-slot hosting scheduler (same-day, overnight, overlapping OR-merge, greet/reply/combined,
+   cross-slot mode switch, out-of-window auto-stop, manual stop same-day same-slot respect,
+   anomaly freeze never auto-starts, restart persistence).
+2. Persistent manual reminder clearing (greeting, reply, all; preserves assessments & reply history;
+   persists across restart; new events after clear resume counting).
+3. Chat online resume backfill NameError root-cause fix (_bounds_available module-level, sanitized
+   exception logging, unconditional finally close, multi-strategy escalating close_chat_online_resume,
+   and open_chat_conversation pre-switch & retry overlay rescue).
+"""
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import json
+import sqlite3
+import sys
+import tempfile
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+ROOT = Path(__file__).resolve().parents[1]
+ENGINE = ROOT / "engine"
+if str(ENGINE) not in sys.path:
+    sys.path.insert(0, str(ENGINE))
+
+import anomaly_monitor as am  # noqa: E402
+import config_provider as cp  # noqa: E402
+import electron_auto_reply as ear  # noqa: E402
+import hosting_schedule as hs  # noqa: E402
+import ledger  # noqa: E402
+import manual_reminders as mr  # noqa: E402
+import run_admission  # noqa: E402
+import secrets_dpapi  # noqa: E402
+from adapters import boss_electron as be  # noqa: E402
+from hosting_sidecar.server import SidecarServer  # noqa: E402
+
+CN_TZ = timezone(timedelta(hours=8))
+
+
+def _make_server(tmp_dir: Path) -> SidecarServer:
+    db_path = tmp_dir / "ledger.sqlite3"
+    reply_db_path = tmp_dir / "reply.sqlite3"
+    provider = cp.LocalDesktopConfigProvider(
+        configs_root=tmp_dir / "configs",
+        settings_file=tmp_dir / "settings.json",
+        secrets_store=secrets_dpapi.SecretsStore(tmp_dir / "secrets.dpapi", in_memory=True),
+    )
+    server = SidecarServer(
+        bearer_token="a" * 64,
+        db_path=db_path,
+        reply_db_path=reply_db_path,
+        reply_prefs_root=tmp_dir / "reply_prefs",
+        provider=provider,
+        auto_start_monitor=False,
+    )
+    server.platform_client._offline_mode = False
+    server.platform_client._access_token = "tok-test"
+    server.platform_client._user = {"id": 42, "username": "hr_demo", "role": "recruiter"}
+    server.platform_client._base_url = "https://example.test/platform"
+    return server
+
+
+def _seed_assessment(
+    db: sqlite3.Connection,
+    *,
+    run_id: str,
+    owner: str,
+    cand_id: str,
+    decision: str,
+    stamp: str,
+) -> None:
+    digest = hashlib.sha256(f"{run_id}\x00{cand_id}".encode("utf-8")).hexdigest()
+    db.execute(
+        """INSERT OR REPLACE INTO candidate_progress(
+               run_id, candidate_hash, ordinal, started_at, electronic_opened_at, finished_at
+           ) VALUES (?, ?, 1, ?, ?, ?)""",
+        (run_id, digest, stamp, stamp, stamp),
+    )
+    db.execute(
+        """INSERT OR REPLACE INTO candidates(
+               candidate_hash, project, run_id, status, token, created_at, sent_at, updated_at
+           ) VALUES (?, 'proj', ?, ?, NULL, ?, ?, ?)""",
+        (digest, run_id, decision, stamp, stamp if decision == "sent" else None, stamp),
+    )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS assessments (
+               run_id TEXT NOT NULL,
+               candidate_hash TEXT NOT NULL,
+               candidate_name TEXT NOT NULL,
+               started_at TEXT NOT NULL,
+               ended_at TEXT NOT NULL,
+               electronic_score INTEGER,
+               electronic_evidence TEXT NOT NULL DEFAULT '',
+               overall_score INTEGER NOT NULL DEFAULT 0,
+               hard_requirements TEXT NOT NULL DEFAULT '',
+               decision TEXT NOT NULL,
+               pros TEXT NOT NULL DEFAULT '',
+               cons TEXT NOT NULL DEFAULT '',
+               electronic_enabled INTEGER NOT NULL DEFAULT 1,
+               send_status TEXT NOT NULL,
+               resume_image_path TEXT,
+               updated_at TEXT NOT NULL,
+               assessed_at TEXT,
+               PRIMARY KEY(run_id, candidate_hash)
+           )"""
+    )
+    db.execute(
+        """INSERT OR REPLACE INTO assessments(
+               run_id, candidate_hash, candidate_name, started_at, ended_at,
+               electronic_score, electronic_evidence, overall_score, hard_requirements,
+               decision, pros, cons, electronic_enabled, send_status, resume_image_path,
+               updated_at, assessed_at
+           ) VALUES (?, ?, ?, ?, ?, 60, '{}', 60, '', ?, '', '', 1, ?, NULL, ?, ?)""",
+        (run_id, digest, cand_id, stamp, stamp, decision, decision, stamp, stamp),
+    )
+    db.execute("INSERT OR REPLACE INTO greeting_record_owners VALUES (?, ?, ?)", (run_id, digest, owner))
+
+
+class FakeElement:
+    def __init__(
+        self,
+        *,
+        ct: int = be.CT_GROUP,
+        name: str = "",
+        cls: str = "",
+        aid: str = "",
+        bounds: dict[str, int] | None = None,
+        children: list["FakeElement"] | None = None,
+        value: str = "",
+        offscreen: bool = False,
+        default_action: str = "",
+    ) -> None:
+        self.CurrentControlType = ct
+        self.CurrentName = name
+        self.CurrentClassName = cls
+        self.CurrentAutomationId = aid
+        self.CurrentBoundingRectangle = bounds or {"x": 0, "y": 0, "width": 0, "height": 0}
+        self.CurrentIsOffscreen = offscreen
+        self._children = list(children or [])
+        self._value = value
+        self._default_action = default_action
+
+    def GetCurrentPattern(self, pat_id: int):
+        if pat_id == be.PAT_VALUE and self._value:
+            return SimpleNamespace(CurrentValue=self._value)
+        if pat_id == be.PAT_LEGACY and self._default_action:
+            return SimpleNamespace(CurrentDefaultAction=self._default_action, DoDefaultAction=lambda: None)
+        return None
+
+
+class FakeWalker:
+    def __init__(self) -> None:
+        self._parent: dict[int, FakeElement] = {}
+
+    def register(self, root: FakeElement) -> None:
+        for ch in root._children:
+            self._parent[id(ch)] = root
+            self.register(ch)
+
+    def GetFirstChildElement(self, el: FakeElement):
+        return el._children[0] if getattr(el, "_children", None) else None
+
+    def GetNextSiblingElement(self, el: FakeElement):
+        p = self._parent.get(id(el))
+        if p is None:
+            return None
+        idx = p._children.index(el)
+        return p._children[idx + 1] if idx + 1 < len(p._children) else None
+
+    def GetParentElement(self, el: FakeElement):
+        return self._parent.get(id(el))
+
+
+class TestHostingScheduleEngine(unittest.TestCase):
+    def test_validation_persistence_and_overlapping_mode_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "hosting_schedule.json"
+            store = hs.HostingScheduleStore(path)
+
+            # Invalid: equal start and end
+            saved, err = store.save_config(
+                "acct-1",
+                enabled=True,
+                slots=[{"start_time": "09:00", "end_time": "09:00", "greet_enabled": True, "reply_enabled": True}],
+            )
+            self.assertIsNone(saved)
+            self.assertIn("不能相同", err or "")
+
+            # Invalid: neither greet nor reply checked
+            saved, err = store.save_config(
+                "acct-1",
+                enabled=True,
+                slots=[{"start_time": "09:00", "end_time": "12:00", "greet_enabled": False, "reply_enabled": False}],
+            )
+            self.assertIsNone(saved)
+            self.assertIn("至少勾选", err or "")
+
+            # Valid overlapping slots: slot1 (09:00-12:00 greet only) + slot2 (10:00-11:00 reply only)
+            saved, err = store.save_config(
+                "acct-1",
+                enabled=True,
+                slots=[
+                    {"id": "s1", "enabled": True, "start_time": "09:00", "end_time": "12:00", "greet_enabled": True, "reply_enabled": False},
+                    {"id": "s2", "enabled": True, "start_time": "10:00", "end_time": "11:00", "greet_enabled": False, "reply_enabled": True},
+                    {"id": "s3", "enabled": True, "start_time": "14:00", "end_time": "18:00", "greet_enabled": False, "reply_enabled": True},
+                ],
+            )
+            self.assertIsNone(err)
+            self.assertIsNotNone(saved)
+
+            # Reload from disk simulates desktop restart
+            reloaded = hs.HostingScheduleStore(path)
+            cfg = reloaded.get_config("acct-1")
+            self.assertTrue(cfg["enabled"])
+            self.assertEqual(len(cfg["slots"]), 3)
+
+            # 09:30 -> greeting_only
+            st_0930 = reloaded.evaluate("acct-1", now=datetime(2026, 12, 19, 9, 30, tzinfo=CN_TZ), actual_running=True)
+            self.assertTrue(st_0930["active"])
+            self.assertEqual(st_0930["mode"], "greeting_only")
+            self.assertIn("仅打招呼", st_0930["summary_text"])
+
+            # 10:30 -> overlapping OR merge => combined
+            st_1030 = reloaded.evaluate("acct-1", now=datetime(2026, 12, 19, 10, 30, tzinfo=CN_TZ), actual_running=True)
+            self.assertTrue(st_1030["active"])
+            self.assertEqual(st_1030["mode"], "combined")
+            self.assertIn("打招呼 + 回复", st_1030["summary_text"])
+
+            # 12:30 -> waiting for 14:00 (only reply)
+            st_1230 = reloaded.evaluate("acct-1", now=datetime(2026, 12, 19, 12, 30, tzinfo=CN_TZ))
+            self.assertFalse(st_1230["active"])
+            self.assertIn("等待下个时段：14:00 开始（仅回复）", st_1230["summary_text"])
+
+    def test_scheduler_transitions_manual_stop_and_anomaly_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            server = _make_server(Path(td))
+            started_modes: list[str] = []
+            stopped_reasons: list[str] = []
+            runtime = {"phase": "idle", "mode": None}
+
+            def fake_state():
+                return runtime["phase"], runtime["mode"]
+
+            def fake_start(mode: str, *, window_label: str, mode_label: str) -> bool:
+                started_modes.append(mode)
+                runtime["phase"] = "running"
+                runtime["mode"] = mode
+                server._schedule_managed_run = True
+                server._schedule_managed_mode = mode
+                return True
+
+            def fake_stop(*, reason: str) -> None:
+                stopped_reasons.append(reason)
+                runtime["phase"] = "idle"
+                runtime["mode"] = None
+
+            server._current_hosting_runtime_state = fake_state  # type: ignore[method-assign]
+            server._schedule_start_mode = fake_start  # type: ignore[method-assign]
+            server._schedule_stop_current_hosting = fake_stop  # type: ignore[method-assign]
+
+            res = server._rpc_schedule_config_save(
+                {
+                    "enabled": True,
+                    "slots": [
+                        {"id": "am", "enabled": True, "start_time": "09:00", "end_time": "11:00", "greet_enabled": True, "reply_enabled": True},
+                        {"id": "pm", "enabled": True, "start_time": "11:00", "end_time": "12:00", "greet_enabled": False, "reply_enabled": True},
+                    ],
+                }
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["enabled"])
+
+            # 1) Anomaly freeze blocks auto-start
+            server.anomaly_monitor.active_alert_dict = lambda: {  # type: ignore[method-assign]
+                "code": "human_verification_required",
+                "severity": "critical",
+                "requires_manual_resume": True,
+            }
+            t_am = datetime(2026, 12, 19, 9, 15, tzinfo=CN_TZ)
+            r_blocked = server.check_hosting_schedule_tick(now=t_am)
+            self.assertEqual(r_blocked["action"], "blocked_by_anomaly")
+            self.assertEqual(started_modes, [])
+
+            # 2) Clear anomaly -> enters 09:00-11:00 combined slot -> auto starts
+            server.anomaly_monitor.active_alert_dict = lambda: None  # type: ignore[method-assign]
+            r_start = server.check_hosting_schedule_tick(now=t_am)
+            self.assertEqual(r_start["action"], "started")
+            self.assertEqual(r_start["mode"], "combined")
+            self.assertEqual(started_modes, ["combined"])
+
+            # 3) User manually stops during 09:00-11:00 -> must NOT restart 10s later!
+            runtime["phase"] = "idle"
+            runtime["mode"] = None
+            server._mark_schedule_manual_stop(now=datetime(2026, 12, 19, 9, 20, tzinfo=CN_TZ))
+            r_after_manual = server.check_hosting_schedule_tick(now=datetime(2026, 12, 19, 9, 21, tzinfo=CN_TZ))
+            self.assertEqual(r_after_manual["action"], "idle")
+            self.assertEqual(started_modes, ["combined"])
+
+            # 4) Next slot 11:00-12:00 (reply_only) resumes auto-triggering
+            r_pm = server.check_hosting_schedule_tick(now=datetime(2026, 12, 19, 11, 5, tzinfo=CN_TZ))
+            self.assertEqual(r_pm["action"], "started")
+            self.assertEqual(r_pm["mode"], "reply_only")
+            self.assertEqual(started_modes, ["combined", "reply_only"])
+
+            # 5) Leaving all windows at 12:05 -> auto stops managed run
+            r_end = server.check_hosting_schedule_tick(now=datetime(2026, 12, 19, 12, 5, tzinfo=CN_TZ))
+            self.assertEqual(r_end["action"], "stopped_window_ended")
+            self.assertEqual(stopped_reasons, ["schedule_window_ended"])
+            self.assertFalse(server._schedule_managed_run)
+
+            # 6) Next day 09:15 -> previously aborted AM slot triggers again!
+            r_next_day = server.check_hosting_schedule_tick(now=datetime(2026, 12, 20, 9, 15, tzinfo=CN_TZ))
+            self.assertEqual(r_next_day["action"], "started")
+            self.assertEqual(r_next_day["mode"], "combined")
+
+
+class TestManualReminderClearing(unittest.TestCase):
+    def test_clear_greeting_and_reply_reminders_persist_without_deleting_history(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            server = _make_server(tmp)
+            owner = "owner-acct-beta16"
+            server._business_record_access = lambda **kw: (None, "plat-owner", owner)  # type: ignore[method-assign]
+            server._record_account_is_current = lambda *a, **kw: True  # type: ignore[method-assign]
+
+            now_ts = time.time() - 120.0
+            old_iso = datetime.fromtimestamp(now_ts, tz=CN_TZ).replace(microsecond=0).isoformat()
+
+            # Seed ledger with 2 greeting reviews and 1 sent
+            with contextlib.closing(server._open_ledger()) as db:
+                with run_admission.start(db):
+                    db.execute(
+                        "INSERT INTO runs(run_id, started_at, deadline_at, target, profile_path, profile_hash, min_score, admission_build_id) VALUES (?, ?, '', 20, 'p.md', 'h', 70, ?)",
+                        ("run-b16", old_iso, run_admission.BUILD_ID),
+                    )
+                    db.execute("INSERT INTO run_control(run_id, state, updated_at) VALUES ('run-b16', 'stopped', ?)", (old_iso,))
+                    db.execute("INSERT OR REPLACE INTO greeting_record_owners VALUES ('run-b16', '', ?)", (owner,))
+                _seed_assessment(db, run_id="run-b16", owner=owner, cand_id="cand-r1", decision="review", stamp=old_iso)
+                _seed_assessment(db, run_id="run-b16", owner=owner, cand_id="cand-r2", decision="review", stamp=old_iso)
+                _seed_assessment(db, run_id="run-b16", owner=owner, cand_id="cand-s1", decision="sent", stamp=old_iso)
+                db.commit()
+
+            # Seed reply.sqlite3 with 2 handoffs
+            with contextlib.closing(sqlite3.connect(str(server.reply_db_path))) as rdb:
+                rdb.execute(
+                    "CREATE TABLE handoffs(conversation TEXT PRIMARY KEY, question TEXT, reason TEXT, source TEXT, request TEXT, created REAL, updated REAL, candidate_name TEXT)"
+                )
+                rdb.execute("CREATE TABLE handoff_owners(conversation TEXT PRIMARY KEY, owner TEXT)")
+                rdb.execute(
+                    "INSERT INTO handoffs VALUES ('chat:c1', '薪资怎么算', '需人工核实', '装配工', '', ?, ?, '王小明')",
+                    (now_ts, now_ts),
+                )
+                rdb.execute(
+                    "INSERT INTO handoffs VALUES ('chat:c2', '五险一金', '需人工核实', '装配工', '', ?, ?, '李小红')",
+                    (now_ts, now_ts),
+                )
+                rdb.execute("INSERT INTO handoff_owners VALUES ('chat:c1', ?)", (owner,))
+                rdb.execute("INSERT INTO handoff_owners VALUES ('chat:c2', ?)", (owner,))
+                rdb.commit()
+
+            # Before clear: 2 greeting reviews, 2 reply takeovers
+            before_metrics = server._safe_compute_metrics_by_scope(record_owner=owner)
+            self.assertEqual(before_metrics["total"]["review"], 2)
+            self.assertEqual(before_metrics["total"]["pending_takeover"], 2)
+            before_tk = server._read_reply_takeovers(owner)["handoffs"]
+            self.assertEqual(len(before_tk), 2)
+
+            # Clear ONLY greeting reminders
+            res_g = server._rpc_reminders_clear_manual({"scope": "greeting", "records_account": owner})
+            self.assertTrue(res_g["ok"])
+            self.assertEqual(res_g["remaining_greeting_reminders"], 0)
+            self.assertEqual(res_g["remaining_reply_takeovers"], 2)
+
+            # Verify assessments history is NOT deleted and run.greeting_records still returns all 2 historical reviews
+            rec_g = server._rpc_run_greeting_records({"scope": "all", "records_account": owner})
+            self.assertEqual(rec_g["counts"]["review"], 2)
+            self.assertEqual(rec_g["review_reminder_count"], 0)
+            self.assertEqual(len(rec_g["items"]), 3)
+
+            # Clear reply reminders
+            res_r = server._rpc_reminders_clear_manual({"scope": "reply", "records_account": owner})
+            self.assertTrue(res_r["ok"])
+            self.assertEqual(res_r["remaining_reply_takeovers"], 0)
+            self.assertEqual(len(server._read_reply_takeovers(owner)["handoffs"]), 0)
+            # Handoff rows still exist in DB (marked cleared_at, not physically purged)
+            with contextlib.closing(sqlite3.connect(str(server.reply_db_path))) as rdb:
+                total_rows = rdb.execute("SELECT COUNT(*) FROM handoffs").fetchone()[0]
+                self.assertEqual(total_rows, 2)
+
+            # Simulate restart (fresh SidecarServer instance on same state dir) -> stays cleared!
+            restarted = _make_server(tmp)
+            restarted._business_record_access = lambda **kw: (None, "plat-owner", owner)  # type: ignore[method-assign]
+            restarted._record_account_is_current = lambda *a, **kw: True  # type: ignore[method-assign]
+            after_restart_metrics = restarted._safe_compute_metrics_by_scope(record_owner=owner)
+            self.assertEqual(after_restart_metrics["total"]["review"], 0)
+            self.assertEqual(after_restart_metrics["total"]["pending_takeover"], 0)
+
+            # Add NEW review & NEW handoff AFTER clear -> counts resume to 1 and 1!
+            future_ts = time.time() + 10.0
+            future_iso = datetime.fromtimestamp(future_ts, tz=CN_TZ).replace(microsecond=0).isoformat()
+            with contextlib.closing(restarted._open_ledger()) as db:
+                _seed_assessment(db, run_id="run-b16", owner=owner, cand_id="cand-r3-new", decision="review", stamp=future_iso)
+                db.commit()
+            with contextlib.closing(sqlite3.connect(str(restarted.reply_db_path))) as rdb:
+                rdb.execute(
+                    "UPDATE handoffs SET updated = ?, cleared_at = NULL WHERE conversation = 'chat:c1'",
+                    (future_ts,),
+                )
+                rdb.commit()
+
+            new_metrics = restarted._safe_compute_metrics_by_scope(record_owner=owner)
+            self.assertEqual(new_metrics["total"]["review"], 1)
+            self.assertEqual(new_metrics["total"]["pending_takeover"], 1)
+            self.assertEqual(len(restarted._read_reply_takeovers(owner)["handoffs"]), 1)
+
+
+class TestChatResumeNameErrorAndClose(unittest.TestCase):
+    def test_module_level_bounds_available_and_extract_chat_resume_no_nameerror(self) -> None:
+        self.assertTrue(callable(getattr(be, "_bounds_available", None)))
+        self.assertTrue(be._bounds_available({"x": 10, "y": 20, "width": 300, "height": 500}))
+        self.assertFalse(be._bounds_available({"x": 10, "y": 20, "width": 0, "height": 500}))
+        self.assertFalse(be._bounds_available(None))
+
+        # Build a chat page with a fallback online resume drawer (no boss-dynamic-dialog-* id)
+        close_btn = FakeElement(
+            ct=be.CT_BUTTON,
+            name="关闭",
+            cls="boss-dialog__close",
+            bounds={"x": 860, "y": 110, "width": 28, "height": 28},
+            default_action="click",
+        )
+        canvas = FakeElement(
+            ct=be.CT_IMAGE,
+            aid="resume",
+            bounds={"x": 320, "y": 150, "width": 540, "height": 680},
+        )
+        drawer = FakeElement(
+            ct=be.CT_GROUP,
+            cls="online-resume-dialog",
+            bounds={"x": 300, "y": 100, "width": 600, "height": 760},
+            children=[close_btn, canvas],
+        )
+        chat_root = FakeElement(
+            ct=be.CT_DOCUMENT,
+            bounds={"x": 0, "y": 0, "width": 1200, "height": 900},
+            children=[drawer],
+        )
+        walker = FakeWalker()
+        walker.register(chat_root)
+
+        adapter = be.BossElectronAdapter(backend=MagicMock())
+        adapter._resolve_walker = lambda w=None: walker  # type: ignore[method-assign]
+        adapter._find_chat_document = lambda: be.DocumentInfo(  # type: ignore[method-assign]
+            element=chat_root,
+            url="https://www.zhipin.com/web/chat/index",
+            name="chat",
+            runtime_id=(1, 2),
+            source_hwnd=12345,
+            is_offscreen=False,
+        )
+        adapter.read_bound_native_account_id = lambda: "boss-acct-1"  # type: ignore[method-assign]
+
+        # Must NOT raise NameError!
+        overlay = adapter.extract_chat_resume_overlay(refresh_state=False)
+        self.assertIsNotNone(overlay)
+        assert overlay is not None
+        self.assertIs(overlay.close_button, close_btn)
+        self.assertEqual(overlay.resume_anchor_id, "chat-online-resume")
+
+    def test_backfill_exception_logs_detail_and_finally_always_closes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            boss = MagicMock()
+            boss.open_chat_online_resume.side_effect = RuntimeError("synthetic_ocr_boom")
+            boss.close_chat_online_resume.return_value = True
+            boss.capture_region_frame.return_value = {"ok": False}
+
+            pc = MagicMock()
+            pc.offline_mode = False
+            pc.is_guest = False
+            pc.is_authenticated = True
+            pc.base_url = "https://example.test/platform"
+            pc.user = {"id": 42, "username": "hr_demo"}
+            pc.candidate_name_scope.return_value = "plat-scope-1"
+            pc.get_candidate_resume_status.return_value = {"ok": True, "has_electronic_resume": False}
+
+            logs: list[tuple[str, str]] = []
+            ctrl = ear.ElectronAutoReplyController(
+                boss_adapter=boss,
+                anomaly_monitor=MagicMock(active_alert_dict=MagicMock(return_value=None)),
+                platform_client=pc,
+                config_provider=MagicMock(),
+                reply_db_path=tmp / "reply.sqlite3",
+                reply_prefs_root=tmp / "prefs",
+                on_log=lambda lvl, msg: logs.append((lvl, msg)),
+            )
+            ctrl._safety_check = lambda **kw: None  # type: ignore[method-assign]
+
+            res = ctrl.maybe_backfill_electronic_resume_on_exchange(
+                dialog={
+                    "ok": True,
+                    "candidate_name": "测试候选人",
+                    "job_title": "装配普工",
+                    "conversation_id": "conv-1",
+                    "native_conversation_id": "conv-1",
+                    "messages": [{"role": "candidate", "text": "已交换微信：demo_wx_01"}],
+                },
+                exchange_details={"wechat_exchanged": True, "phone_exchanged": False, "resume_exchanged": False},
+            )
+            self.assertFalse(res["ok"])
+            self.assertIn("RuntimeError: synthetic_ocr_boom", res.get("error_detail", ""))
+            # Must log full sanitized exception detail, never bare "RuntimeError"
+            self.assertTrue(any("RuntimeError: synthetic_ocr_boom" in m for _, m in logs))
+            # Even though open_chat_online_resume raised BEFORE returning overlay, finally MUST still call close!
+            boss.close_chat_online_resume.assert_called_once_with(None)
+
+    def test_close_chat_online_resume_escalating_strategies_and_verification(self) -> None:
+        close_btn = FakeElement(
+            ct=be.CT_BUTTON,
+            name="关闭",
+            bounds={"x": 860, "y": 110, "width": 28, "height": 28},
+        )
+        overlay = be.ResumeOverlay(
+            dialog_element=FakeElement(bounds={"x": 300, "y": 100, "width": 600, "height": 760}),
+            dialog_automation_id="chat-online-resume",
+            dialog_bounds={"x": 300, "y": 100, "width": 600, "height": 760},
+            close_button=close_btn,
+            resume_anchor_id="chat-online-resume",
+        )
+        state = {"open": True, "steps": []}
+
+        backend = MagicMock()
+        backend.click_render_point_for_element.side_effect = lambda hwnd, el: (state["steps"].append("render_close") or True)
+
+        def fake_esc(hwnd, all_renderers=False):
+            state["steps"].append(f"escape_all={all_renderers}")
+            return True
+
+        def fake_backdrop(hwnd, x, y):
+            state["steps"].append(("backdrop", x, y))
+            state["open"] = False
+            return True
+
+        backend.send_escape_key_to_renderer.side_effect = fake_esc
+        backend.click_render_point.side_effect = fake_backdrop
+
+        adapter = be.BossElectronAdapter(backend=backend, sleep_fn=lambda _: None)
+        adapter.bound_window = SimpleNamespace(hwnd=12345, rect=(0, 0, 1200, 900))
+        adapter._find_chat_document = lambda: be.DocumentInfo(  # type: ignore[method-assign]
+            element=FakeElement(ct=be.CT_DOCUMENT, bounds={"x": 0, "y": 0, "width": 1200, "height": 900}),
+            url="https://www.zhipin.com/web/chat/index",
+            name="chat",
+            runtime_id=(1, 2),
+            source_hwnd=12345,
+            is_offscreen=False,
+        )
+        adapter.dispatch_action = lambda el: (state["steps"].append("uia_close") or {"ok": False})  # type: ignore[method-assign]
+        adapter.extract_chat_resume_overlay = lambda **kw: overlay if state["open"] else None  # type: ignore[method-assign]
+
+        ok = adapter.close_chat_online_resume(overlay, timeout_s=1.0, poll_interval_s=0.05)
+        self.assertTrue(ok)
+        self.assertIn("uia_close", state["steps"])
+        self.assertIn("render_close", state["steps"])
+        self.assertIn("escape_all=True", state["steps"])
+        backdrop_calls = [s for s in state["steps"] if isinstance(s, tuple) and s[0] == "backdrop"]
+        self.assertEqual(len(backdrop_calls), 1)
+        # Safe backdrop x must avoid left nav bar (>= 24% of 1200) and lie outside dialog [300..900]
+        self.assertGreater(backdrop_calls[0][1], 900)
+
+        # If overlay refuses to close, must return False (never silently claim True!)
+        state["open"] = True
+        backend.click_render_point.side_effect = lambda hwnd, x, y: True
+        self.assertFalse(adapter.close_chat_online_resume(overlay, timeout_s=0.2, poll_interval_s=0.05))
+
+    def test_open_chat_conversation_rescues_lingering_resume_overlay(self) -> None:
+        overlay = be.ResumeOverlay(
+            dialog_element=FakeElement(bounds={"x": 300, "y": 100, "width": 600, "height": 760}),
+            dialog_automation_id="chat-online-resume",
+            dialog_bounds={"x": 300, "y": 100, "width": 600, "height": 760},
+            resume_anchor_id="chat-online-resume",
+        )
+        overlay_state = {"open": True, "closed_calls": 0}
+        adapter = be.BossElectronAdapter(backend=MagicMock(), sleep_fn=lambda _: None)
+        adapter.detect_state = lambda **kw: {"active_module": "chat"}  # type: ignore[method-assign]
+        adapter.detect_boss_app_error_window = lambda: None  # type: ignore[method-assign]
+        adapter.extract_chat_resume_overlay = lambda **kw: overlay if overlay_state["open"] else None  # type: ignore[method-assign]
+
+        def fake_close(ov=None, **kw):
+            overlay_state["closed_calls"] += 1
+            overlay_state["open"] = False
+            return True
+
+        adapter.close_chat_online_resume = fake_close  # type: ignore[method-assign]
+        adapter._click_chat_row = lambda *a, **kw: (True, (200, 300))  # type: ignore[method-assign]
+
+        def fake_read_dialog(**kw):
+            if overlay_state["open"]:
+                return {
+                    "ok": False,
+                    "reason": "no_messages",
+                    "chat_diagnostics": {
+                        "has_header_name": True,
+                        "transcript_list_count": 3,
+                        "message_row_count": 0,
+                    },
+                }
+            return {
+                "ok": True,
+                "candidate_name": "罗仔龙",
+                "job_title": "装配普工",
+                "conversation_id": "conv-2",
+                "selected_row_id": "conv-2",
+                "messages": [{"role": "candidate", "text": "您好"}],
+                "chat_diagnostics": {"transcript_list_count": 2, "message_row_count": 1},
+            }
+
+        adapter.read_current_chat_dialog = fake_read_dialog  # type: ignore[method-assign]
+
+        res = adapter.open_chat_conversation(
+            {"candidate_name": "罗仔龙", "job_title": "装配普工", "conversation_id": "conv-2"},
+            timeout_s=1.0,
+            poll_interval_s=0.05,
+        )
+        self.assertTrue(res.get("ok"))
+        self.assertEqual(res.get("candidate_name"), "罗仔龙")
+        self.assertEqual(overlay_state["closed_calls"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
