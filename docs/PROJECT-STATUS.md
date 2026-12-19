@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v0.3.1-beta.13`（`beta`，纪元 2）。
+- **本机快测版**：`v0.3.1-beta.14`（`beta`，纪元 2）。
 - **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
@@ -22,7 +22,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.13）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.14）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -50,6 +50,7 @@ boss-hosting-desktop/
 │       │   │   └── OnboardingBanner.tsx    # 未配置引导横幅
 │       │   ├── lib/
 │       │   │   ├── alertProtocol.ts        # 前后端统一告警清除匹配协议（兼容 cleared_code / cleared_codes，杜绝空码误抹真 CAPTCHA）
+│       │   │   ├── dockSync.ts             # 外挂侧栏首次接入 BOSS 固定态三层同源同步（单向镜像 host -> React/localStorage，杜绝旧 pinned=false 回写覆盖）
 │       │   │   ├── authLinks.ts            # 外部网页端注册链接构造（`/?tab=register`）与登录窗标题常量
 │       │   │   ├── wordbookNotice.ts       # 词库版本升级提醒判定与安全网页端词库链接构造
 │       │   │   ├── ipc.ts                  # Tauri invoke / Sidecar RPC 桥接 + 浏览器预览 Mock（含日志复制/导出与记录范围筛选）
@@ -66,6 +67,7 @@ boss-hosting-desktop/
 │       │   ├── wordbook_notice.test.ts     # 云端词库版本变更提醒与安全链接前端单元测试
 │       │   ├── tabs_and_hud.test.ts        # 4 页签顺序、分段记录视图与顶部悬浮看板条配置单测
 │       │   ├── beta13_hud_and_reply_ui.test.ts # 0.3.1-beta.13 顶部缩边悬浮条三色状态、托管/人工回复改名与已交换信息契约单测
+│       │   ├── beta14_first_launch_dock_sync.test.ts # 0.3.1-beta.14 首次启动 BOSS 全屏固定三层同步与登录窗隔离前端单测
 │       │   ├── log_tools.test.ts           # 日志脱敏复制/导出格式化、明细摘要与全端图标统一单测
 │       │   ├── beta5_force_and_reply.test.ts # 双「强制从当前开始」入口、自动回复控制中心与 RPC 超时契约单测
 │       │   ├── beta6_codex_15_findings.test.ts # 0.0.1-beta.6 告警清除防误抹、强制起步岗位对齐与退出超时前端单测
@@ -73,9 +75,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.13）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.13）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.13）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.14）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.14）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.14）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── hud_bar.rs              # 顶部悬浮条自动缩边状态机、Win32 光标命中轮询与红警临时弹开控制
@@ -88,7 +90,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.1-beta.13、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.3.1-beta.14、通道 beta、纪元 epoch=2
 │   ├── hosting_sidecar/
 │   │   ├── server.py                   # JSON-RPC 2.0 服务端、自检、更新、错误上报、自动回复与强制当前起点调度
 │   │   └── protocol.py                 # NDJSON 协议编解码与 Windows Named Pipe 安全封装
@@ -133,7 +135,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.13`，Windows 清单为 `0.3.1.13`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.14`，Windows 清单为 `0.3.1.14`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -146,7 +148,7 @@ boss-hosting-desktop/
 
 - 已发布 beta.22 的内置升级入口遇到引擎锁可能拆散旧目录。固定路径安装使用独立恢复工具和官方发行包。恢复工具使用 Windows 扩展路径读取旧包、保存快照并原子归档事务，支持含中文和空格的深目录。修复版脚本使用同卷原子重命名和旧组件摘要清单，成功后保留完整旧配对备份。操作说明见[便携版升级与恢复](BETA22-PORTABLE-RECOVERY.md)。
 - **Beta 更新开关**：设置页新增「检测 Beta 版本更新」（`check_beta_updates`），默认不勾选（`false`），持久化保存在 `settings.json`。
-- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.13`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
+- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.14`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
 - **关键防回退保护**：明确拦截历史预重置归档 `v0.1.0`（结合已知旧包 SHA-256、纪元截止时间 `2026-12-11T04:00:00Z` 与 `epoch >= 2` 校验），确保 `v0.0.1+` 绝不会误判旧 `v0.1.0` 为新版触发回退。
 - **安全下载与热更新**。便携 Beta.21 及后续版本从官方发布校验文件取得 ZIP 的 SHA-256。脚本在隔离暂存目录检查文件清单和摘要，再运行暂存宿主的只读配对预检。预检通过后才获取安装锁并成对替换宿主与引擎，保留 `runtime/` 和引擎目录外的配置。替换或启动调用失败时恢复上一对文件。恢复受阻时保留备份及恢复说明，释放锁后可用同一脚本重试。安装版启动已校验的 NSIS 升级包。
 - **Windows PowerShell 摘要兼容性**。应用脚本使用 .NET 流式计算 SHA-256，避免 Windows PowerShell 5.1 从 `pwsh` 继承模块路径时无法解析 `Get-FileHash`。暂存全量文件和安装卷上的宿主及引擎副本均须通过原有摘要比对。
@@ -209,6 +211,8 @@ boss-hosting-desktop/
 ---
 
 ## 三、当前待办与端云联调注意事项
+
+**0.3.1-beta.14 本机快测**。完成两项核心体验升级并合入 `beta`：① **首次启动 BOSS 必全屏且外挂平台默认固定**：在 Rust `dock_geometry.rs` / `dock_manager.rs` 新增有界首次启动守卫 `BossFirstLaunchGuard`（`3.2s` 稳定观测窗、上限 4 次重试与 `250ms` 冷却防 Electron 冷启动回弹、遇用户交互手势或手动取消固定/收起立刻让权），覆盖桌面端主动唤起、冷启动/登录后首次接入及 BOSS 重启新 PID 全路径（最小化态先 `SW_RESTORE` 再于当前所在显示器执行 `SW_MAXIMIZE`，过滤无标题/工具窗，严禁强拉主屏），强制将侧边栏置为全屏内嵌固定展开（`pinned=true`、`collapsed=false`），并通过前端 `lib/dockSync.ts` + `App.tsx` 单向同源同步防止旧 `pinned=false` 覆盖 Rust，完整保留未登录居中独立登录窗（763×590）与顶部 7px 悬浮条/副屏不变量；② **仅同步虚拟副屏分辨率与 DPI 缩放为主屏一致，实体副屏零干涉**：在 `engine/virtual_display.py` 与 `engine/hosting_sidecar/server.py` 实现严格虚拟显示器识别（仅命中桌面端自管虚拟会话或 `Parsec Virtual Display` / `IddSampleDriver` / `Virtual Display Driver` / `MttVDD` / `SudoMaker` 等虚拟驱动且绝非主屏 `DISPLAY_DEVICE_PRIMARY_DEVICE` 才允许调参；所有实体/物理副屏与未知设备 100% 只读零干涉），在创建/启用/自检/切虚拟副屏时幂等对齐物理分辨率（缺精确项选最接近工作尺寸兜底）与 Windows DisplayConfig DPI 缩放（`GET_DPI_SCALE` / `SET_DPI_SCALE` 相对档位严格钳制 `[min, max]`），支持管理 `vdd_settings.xml` / `option.txt` 并保留兜底分辨率，API 异常安全降级并输出结构化状态日志与清晰区分文案。全仓升至 `0.3.1-beta.14`（`app.manifest` `0.3.1.14`），完成全量定向门禁、`--features custom-protocol` 本机快编覆盖安装、安装后配对/RapidOCR/隔离 Sidecar 与非破坏性实机核验。完整 Windows 制品仍走双分支打包流程。
 
 **0.3.1-beta.13 本机快测**。完成八项需求改进及根因修复并合入 `beta`：① **根治双加微引导重复**：`WECHAT_INTENT_RE` 补全口语变体（`加个微`/`加微`/`加下微`/`加v`/`企微`/`v信`）并在分段/云端/跟进全链路执行幂等气泡内与跨气泡去重；② **口语化 HR 精简回复与顾虑追问去重**：收敛为 1–2 短气泡（上限 3、约 10–28 字）并去除连续重复顾虑追问；③ **回复来源精准区分与文案统一**：新增本地 SQLite `auto_sent_ledger` 持久记录托管已发分段，回填历史时自动归类 `auto_rag`/`auto_followup` 为「托管回复」、真实人工回复归类 `manual`/`manual_takeover` 为「人工回复」（候选人消息绝不误标 `manual_takeover`，保留「待人工」流程），前端统一渲染「托管回复 / 人工回复」；④ **已交换真实联系/简历信息提取与展示**：从聊天卡片/气泡提取并持久化 `exchanged_wechat`/`exchanged_phone`/`exchanged_resume`（SQLite `conversation_exchanges` + `ingest_chat` + RPC 透传），前端展示真实微信号/手机号/简历文件名，旧记录自动降级为布尔状态或「暂无」；⑤ **交换联系后电子简历云端查重与多页拼接回填**：触发微信/电话/简历交换时查询 `GET /api/v1/desktop/candidate-resume-status`（兼容 404 降级），缺失则自动打开在线简历执行多页拼接截屏、RapidOCR + 词库红绿高亮与 WebP 入库，并在 `finally` 中可靠关闭；⑥ **词库 `list_filters` 双阶段自动筛选**：阶段 1 在推荐页先清空旧筛选再勾选配置项（跳过年龄滑块、安全避让 VIP 弹窗/锁图标），阶段 2 在点开简历浮层前基于卡片年龄/期望薪资/VIP 性别做前置过滤；⑦ **顶部悬浮看板条贴顶 7px 自动缩边 + 左侧三色状态指示**：Rust `hud_bar.rs` + `dock_geometry.rs` 实现非悬停时原生窗口贴顶缩为 7px 细线（零遮挡浏览器/Orca 标签栏）、鼠标移入平滑展开且支持异常红警短暂弹开，左侧以绿（`running`）/黄（`paused`/`idle`）/红（`error`/`frozen`/`captcha` 或严重告警）实时映射状态；⑧ **根治副屏 30s 简历浮层卡顿（`overlay_stuck_same_candidate`）**：修复 175%/100% 混合 DPI 及负虚拟桌面 X/Y 坐标映射、多渲染器/停靠 HWND 后台点击与 `VK_ESCAPE` 关闭、`dismiss_resume_overlay_fallback` 窗口矩形容错、负 Y 坐标浮层提取及延迟 iframe `is_canvas_only` 判定。全仓升至 `0.3.1-beta.13`（`app.manifest` `0.3.1.13`），完成跨层契约联调、定向门禁与 `--features custom-protocol` 本机快编覆盖安装、配对校验与隔离 Sidecar 探针核验。完整 Windows 制品仍走双分支打包流程。
 
@@ -305,6 +309,17 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.3.1-beta.14` — `2026-12-19`（首次启动 BOSS 必全屏且外挂默认固定 + 仅同步虚拟副屏分辨率与 DPI 缩放、实体副屏零干涉）
+
+- **核心功能 1：首次启动 BOSS 必全屏（当前显示器最大化）且外挂平台默认固定展开**：
+  - `apps/desktop/src-tauri/src/dock_geometry.rs`、`dock_manager.rs`：新增 `is_ready_boss_main_window`、`BossFirstLaunchGuard`（`3200ms` 观测窗 / 最多 4 次重试 / `250ms` 冷却防 Electron 冷启动回弹）及 `DockStateMachine::force_pin_expanded_for_first_launch()`；支持识别并先 `SW_RESTORE` 再 `SW_MAXIMIZE` 最小化态 BOSS（保持于当前显示器，严禁拉回主屏），过滤无标题与 `WS_EX_TOOLWINDOW` 窗体；覆盖登录后首次接入、主动唤起（优先复用已有窗口避免双实例弹窗）及 BOSS 重启新 PID 全路径；稳态后或检测到拖拽/手动取消固定/收起立刻让权不抢夺窗口；
+  - `apps/desktop/src/lib/dockSync.ts`、`App.tsx`、`lib/ipc.ts`、`engine/adapters/boss_electron.py`：建立 Rust → React / 顶部固定按钮（`aria-pressed` / `data-dock-pinned`）/ `localStorage` 单向同源同步，防止初始化发旧 `pinned=false` 覆盖宿主状态；Python `wake_from_tray()` 补全无标题闪屏跳过与当前显示器最大化；保留未登录独立居中登录窗、顶部 7px 悬浮条与副屏托管不变量。
+- **核心功能 2：仅同步虚拟副屏分辨率与缩放为主屏一致，实体副屏零干涉**：
+  - `engine/virtual_display.py`：新增 `display_device_metadata()`、`classify_display_device()`、`is_confirmed_virtual_display()`、`select_best_display_mode()`、`compute_dpi_scale_plan()`、`ensure_vdd_config_resolution()` 与 `sync_virtual_display_to_primary()`，通过 Windows `QueryDisplayConfig` + `DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE`/`SET_DPI_SCALE`（严格钳制 `[min_rel, max_rel]`）实现仅针对已确认虚拟副屏的幂等分辨率与 DPI 对齐；主屏（`DISPLAY_DEVICE_PRIMARY_DEVICE`）与全部实体/未知副屏严格 100% 只读零干涉；支持安全降级与结构化状态码（`virtual_display_aligned` / `virtual_display_already_aligned` / `physical_monitor_untouched` / `virtual_display_align_fallback`）；
+  - `engine/hosting_sidecar/server.py`：在一键自检「副屏 / 虚拟副屏检测」与虚拟副屏切换链路接入幂等对齐，并在文案中清晰区分「实体副屏不干涉」与「虚拟副屏已对齐主屏」。
+- **测试、升版与本机快测覆盖安装**：
+  - 新增 Rust 单测（`dock_geometry.rs` 4 项、`dock_manager.rs` 1 项）、前端单测（`apps/desktop/tests/beta14_first_launch_dock_sync.test.ts` 4 项）与 Python 单测（`tests/test_beta14_boss_launch_and_vdd_sync.py` 9 项）；全仓版本与双锁文件统一升至 `0.3.1-beta.14`（`app.manifest` `0.3.1.14`），快进本地 `beta` 分支（`main` 零改动），完成 `--features custom-protocol` 本机快编覆盖安装（保留 `runtime/`）、安装后校验与非破坏性实机复核。
 
 ### `v0.3.1-beta.13` — `2026-12-19`（八项综合改版与根因修复：双加微去重、口语精简、托管/人工回复溯源与改名、已交换真实联系/简历信息、交换后简历查重回填、推荐双阶段筛选、顶部 7px 自动缩边三色悬浮条与副屏浮层卡顿根治）
 

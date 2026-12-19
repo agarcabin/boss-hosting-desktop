@@ -2612,17 +2612,36 @@ class SidecarServer:
                 monitors = []
         secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
         physical_secondary = self._physical_secondary_monitors(monitors)
+        vdd_alignment = report.get("virtual_display_alignment") if isinstance(report.get("virtual_display_alignment"), dict) else {}
+        align_status = str(vdd_alignment.get("status") or "")
         display_action = ""
         if len(monitors) >= 2 and secondary_monitors:
             sec = (physical_secondary or secondary_monitors)[0]
             sec_w = int(sec.get("width") or 0)
             sec_h = int(sec.get("height") or 0)
             res_part = f"分辨率 {sec_w}x{sec_h}" if sec_w > 0 and sec_h > 0 else "已就绪"
-            kind_part = "物理副屏" if physical_secondary else "虚拟副屏"
             display_status = "pass"
-            display_detail = (
-                f"已检测到 {len(monitors)} 块显示器，{kind_part}已就绪（{res_part}），可随时手动切副屏"
-            )
+            if physical_secondary:
+                display_detail = (
+                    f"已检测到 {len(monitors)} 块显示器，实体副屏已就绪（{res_part}，实体副屏不干涉），可随时手动切副屏"
+                )
+            elif align_status in ("virtual_display_aligned", "virtual_display_already_aligned"):
+                first_t = (vdd_alignment.get("virtual_targets") or [{}])[0]
+                dpi_txt = f" @ {first_t.get('dpi_percent')}%" if first_t.get("dpi_percent") else ""
+                aligned_w = int(first_t.get("width") or sec_w)
+                aligned_h = int(first_t.get("height") or sec_h)
+                aligned_res = f"{aligned_w}x{aligned_h}{dpi_txt}" if aligned_w > 0 and aligned_h > 0 else res_part
+                display_detail = (
+                    f"已检测到 {len(monitors)} 块显示器，虚拟副屏已对齐主屏（{aligned_res}），可随时手动切副屏"
+                )
+            elif align_status == "virtual_display_align_fallback":
+                display_detail = (
+                    f"已检测到 {len(monitors)} 块显示器，虚拟副屏已就绪（{res_part}，已兼容降级），可随时手动切副屏"
+                )
+            else:
+                display_detail = (
+                    f"已检测到 {len(monitors)} 块显示器，虚拟副屏已就绪（{res_part}），可随时手动切副屏"
+                )
         elif report.get("vdd_driver_installed"):
             display_status = "pass"
             display_detail = "虚拟副屏驱动已安装，需要切副屏时自动启用"
@@ -2990,6 +3009,33 @@ class SidecarServer:
                 report["monitors"] = monitors
             secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
             secondary_available = len(monitors) >= 2 and len(secondary_monitors) > 0
+            vdd_alignment: dict[str, Any] = {}
+            if secondary_available and os.name == "nt":
+                try:
+                    import virtual_display as vdd_mod
+                    vdd_alignment = dict(
+                        vdd_mod.sync_virtual_display_to_primary(
+                            monitors=monitors,
+                            logger=self.log,
+                        )
+                    )
+                    if vdd_alignment.get("changed"):
+                        try:
+                            monitors = list(self.boss.list_display_monitors())
+                            report["monitors"] = monitors
+                            secondary_monitors = [m for m in monitors if not bool(m.get("is_primary"))]
+                            secondary_available = len(monitors) >= 2 and len(secondary_monitors) > 0
+                        except Exception:
+                            pass
+                except Exception as exc:
+                    vdd_alignment = {
+                        "ok": False,
+                        "status": "virtual_display_align_fallback",
+                        "changed": False,
+                        "physical_monitors_untouched": True,
+                        "message": f"虚拟副屏对齐异常已安全降级：{exc}",
+                    }
+                    self.log("warn", "virtual_display", f"virtual_display_align_fallback error={exc}")
             mon_sig = self._monitors_signature(monitors)
             vdd_status = self._vdd_driver_status_safe()
 
@@ -3013,16 +3059,28 @@ class SidecarServer:
             report["secondary_switch_error"] = switch_error
             report["vdd_driver_installed"] = bool(vdd_status.get("installed"))
             report["virtual_display_active"] = bool(vdd_status.get("virtual_active"))
+            report["virtual_display_alignment"] = vdd_alignment
             report["display_target"] = self._display_side
             report["on_secondary_display"] = self._display_side == "secondary"
+            phys_sec_now = self._physical_secondary_monitors(monitors)
+            align_st = str(vdd_alignment.get("status") or "")
+            if secondary_available:
+                if phys_sec_now:
+                    sec_step_detail = f"已检测到 {len(monitors)} 块显示器，实体副屏已就绪（实体副屏不干涉）"
+                elif align_st in ("virtual_display_aligned", "virtual_display_already_aligned"):
+                    sec_step_detail = f"已检测到 {len(monitors)} 块显示器，{vdd_alignment.get('message') or '虚拟副屏已对齐主屏'}"
+                elif align_st == "virtual_display_align_fallback":
+                    sec_step_detail = f"已检测到 {len(monitors)} 块显示器，虚拟副屏已就绪（已兼容降级）"
+                else:
+                    sec_step_detail = f"已检测到 {len(monitors)} 块显示器，副屏已就绪"
+            elif report["vdd_driver_installed"]:
+                sec_step_detail = "虚拟副屏驱动已安装，需要切副屏时自动启用"
+            else:
+                sec_step_detail = "虚拟副屏未安装（可选，不影响主屏托管）"
             self._update_self_check_step(
                 "secondary_display",
                 status="passed",
-                detail=(
-                    f"已检测到 {len(monitors)} 块显示器，副屏已就绪"
-                    if secondary_available
-                    else ("虚拟副屏驱动已安装，需要切副屏时自动启用" if report["vdd_driver_installed"] else "虚拟副屏未安装（可选，不影响主屏托管）")
-                ),
+                detail=sec_step_detail,
                 duration_ms=int((time.monotonic() - t_disp) * 1000),
                 boss_window=boss_win_rect,
             )
@@ -5499,6 +5557,14 @@ class SidecarServer:
                 self.boss.detect_state(ax_timeout_s=0.2)
                 return {**result, "secondary_display_available": True, "message": "BOSS 已切换至物理副屏"}
             return {"ok": False, "code": "switch_failed", "message": "BOSS 未能切换至物理副屏"}
+
+        if not physical and first_secondary is not None and os.name == "nt":
+            with contextlib.suppress(Exception):
+                vdd_mod.sync_virtual_display_to_primary(
+                    monitors=monitors,
+                    target_device=str(first_secondary.get("device") or "") or None,
+                    logger=self.log,
+                )
 
         result = dict(self.boss.switch_display(target="secondary"))
         if physical or result.get("ok") or result.get("code") != "no_secondary_display":

@@ -35,6 +35,12 @@ import {
   normalizeRunStatus,
 } from './lib/ipc';
 import { resolveAlertAfterClearEvent } from './lib/alertProtocol';
+import {
+  isDockPinnedState,
+  normalizeBossWindowEvent,
+  shouldAutoCollapseOnPointerLeave,
+  syncDockPinnedStorage,
+} from './lib/dockSync';
 import { EdgeStrip } from './components/EdgeStrip';
 import { AnomalyAlertBanner, type AlertBusyAction } from './components/AnomalyAlertBanner';
 import { OnboardingBanner } from './components/OnboardingBanner';
@@ -187,6 +193,20 @@ export function App(): React.JSX.Element {
 
   useEffect(() => clearLeaveCollapseTimer, [clearLeaveCollapseTimer]);
 
+  const applyBossWindowEvent = useCallback(
+    (rawEv: BossWindowEvent) => {
+      const normalized = normalizeBossWindowEvent(rawEv);
+      if (isDockPinnedState(normalized) || normalized.mode !== 'docked_drawer') {
+        clearLeaveCollapseTimer();
+      }
+      if (typeof window !== 'undefined') {
+        syncDockPinnedStorage(window.localStorage, normalized);
+      }
+      setBossWindow(normalized);
+    },
+    [clearLeaveCollapseTimer],
+  );
+
   const notify = useCallback((text: string, level: 'info' | 'warn' | 'error' = 'info') => {
     const id = Date.now();
     setToast({ id, level, text });
@@ -252,7 +272,7 @@ export function App(): React.JSX.Element {
       ]);
       if (!active) return;
       if (dockRes.status === 'fulfilled') {
-        setBossWindow(dockRes.value);
+        applyBossWindowEvent(dockRes.value);
       }
       if (hudRes.status === 'fulfilled') {
         setHudVisible(Boolean(hudRes.value));
@@ -399,7 +419,7 @@ export function App(): React.JSX.Element {
             typeof ev.attached === 'boolean' &&
             typeof ev.mode === 'string'
           ) {
-            setBossWindow(ev);
+            applyBossWindowEvent(ev);
             if (ev.attached && ev.boss_visible && activeAlertCodeRef.current === 'window_lost') {
               void ipc
                 .getAnomalyStatus({ inspect: true, clear_if_resolved: true })
@@ -499,12 +519,12 @@ export function App(): React.JSX.Element {
       clearLeaveCollapseTimer();
       try {
         const next = await ipc.setDockMode(mode);
-        setBossWindow(next);
+        applyBossWindowEvent(next);
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [clearLeaveCollapseTimer, notify],
+    [applyBossWindowEvent, clearLeaveCollapseTimer, notify],
   );
 
   const toggleDockPinned = useCallback(
@@ -512,12 +532,12 @@ export function App(): React.JSX.Element {
       clearLeaveCollapseTimer();
       try {
         const next = await ipc.setDockPinned(nextPinned);
-        setBossWindow(next);
+        applyBossWindowEvent(next);
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
     },
-    [clearLeaveCollapseTimer, notify],
+    [applyBossWindowEvent, clearLeaveCollapseTimer, notify],
   );
 
   const handleStripExpand = useCallback(async () => {
@@ -525,26 +545,19 @@ export function App(): React.JSX.Element {
     try {
       const next = await ipc.dockPointerEnter();
       if (next) {
-        setBossWindow(next);
+        applyBossWindowEvent(next);
       } else {
         const fallback = await ipc.setDockMode('docked_drawer');
-        setBossWindow(fallback);
+        applyBossWindowEvent(fallback);
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), 'error');
     }
-  }, [clearLeaveCollapseTimer, notify]);
+  }, [applyBossWindowEvent, clearLeaveCollapseTimer, notify]);
 
   const scheduleDrawerLeaveCollapse = useCallback(() => {
     clearLeaveCollapseTimer();
-    const currentlyPinned = Boolean(
-      bossWindow.is_pinned || bossWindow.mode === 'pinned_split',
-    );
-    if (
-      currentlyPinned ||
-      bossWindow.focus_input_mode ||
-      bossWindow.mode !== 'docked_drawer'
-    ) {
+    if (!shouldAutoCollapseOnPointerLeave(bossWindow)) {
       return;
     }
     leaveCollapseTimerRef.current = window.setTimeout(() => {
@@ -553,7 +566,7 @@ export function App(): React.JSX.Element {
         .dockPointerLeave()
         .then((next) => {
           if (next) {
-            setBossWindow(next);
+            applyBossWindowEvent(next);
           }
         })
         .catch(() => {
@@ -561,9 +574,8 @@ export function App(): React.JSX.Element {
         });
     }, AUTO_COLLAPSE_LEAVE_DELAY_MS);
   }, [
-    bossWindow.focus_input_mode,
-    bossWindow.is_pinned,
-    bossWindow.mode,
+    applyBossWindowEvent,
+    bossWindow,
     clearLeaveCollapseTimer,
   ]);
 
@@ -696,7 +708,7 @@ export function App(): React.JSX.Element {
         const shouldLaunchBoss =
           options?.autoLaunchBoss ?? next.login_prefs?.auto_launch_boss ?? true;
         const dock = await waitForBossWindow(ipc, shouldLaunchBoss);
-        setBossWindow(dock);
+        applyBossWindowEvent(dock);
       }
       setPlatformStatus(next);
       setShowAuthGateOverride(false);
@@ -826,11 +838,11 @@ export function App(): React.JSX.Element {
     lastStandaloneSyncRef.current = shouldShowAuthGate;
     void ipc
       .setStandaloneAuthMode(shouldShowAuthGate)
-      .then((ev) => setBossWindow(ev))
+      .then((ev) => applyBossWindowEvent(ev))
       .catch(() => {
         // Ignore transient host errors in browser preview.
       });
-  }, [platformHydrated, shouldShowAuthGate]);
+  }, [applyBossWindowEvent, platformHydrated, shouldShowAuthGate]);
 
   const handleToggleHudBar = useCallback(
     async (visible: boolean) => {
@@ -880,8 +892,8 @@ export function App(): React.JSX.Element {
   }, [activeAlert, effectiveConfigured, runStatus.phase, bossWindow.attached]);
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
-  const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.13';
+  const isPinned = isDockPinnedState(bossWindow);
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.14';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
@@ -1027,6 +1039,8 @@ export function App(): React.JSX.Element {
           <button
             type="button"
             className={`icon-btn ${isPinned ? 'is-pinned' : ''}`}
+            aria-pressed={isPinned}
+            data-dock-pinned={isPinned ? 'true' : 'false'}
             title={
               bossWindow.is_fullscreen_embedded
                 ? isPinned

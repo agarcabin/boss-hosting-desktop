@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Runtime};
 
 use crate::dock_geometry::{
-    BossWindowSnapshot, DockMode, DockPlacement, DockSide, DockStateMachine, SavedBossRestore,
-    STANDALONE_AUTH_LOGICAL_HEIGHT, STANDALONE_AUTH_MAX_LOGICAL_HEIGHT,
+    BossFirstLaunchGuard, BossWindowSnapshot, DockMode, DockPlacement, DockSide, DockStateMachine,
+    SavedBossRestore, STANDALONE_AUTH_LOGICAL_HEIGHT, STANDALONE_AUTH_MAX_LOGICAL_HEIGHT,
     STANDALONE_AUTH_MIN_LOGICAL_HEIGHT,
 };
 
@@ -59,6 +59,7 @@ impl Default for BossWindowEvent {
 
 struct DockInner {
     sm: DockStateMachine,
+    first_launch: BossFirstLaunchGuard,
     sidebar_hwnd: isize,
     last_snapshot: Option<BossWindowSnapshot>,
     #[cfg(windows)]
@@ -89,6 +90,7 @@ impl DockInner {
     fn new() -> Self {
         Self {
             sm: DockStateMachine::new(),
+            first_launch: BossFirstLaunchGuard::new(),
             sidebar_hwnd: 0,
             last_snapshot: None,
             #[cfg(windows)]
@@ -321,6 +323,7 @@ impl DockManager {
             g.standalone_positioned = true;
             g.floating_visible = false;
             g.focus_input_mode = true;
+            g.first_launch.reset();
             let restore_opt = g.sm.unpin();
             g.last_event.attached = false;
             g.last_event.mode = DockMode::DetachedHidden;
@@ -352,7 +355,43 @@ impl DockManager {
         g.last_event.standalone_auth = false;
         g.last_event.focus_input_mode = false;
 
+        let mut boss_snap = boss_snap;
+        let boss_present = boss_snap.is_some();
+        let directive = g.first_launch.evaluate(
+            true,
+            boss_present,
+            boss_snap.as_ref(),
+            std::time::Instant::now(),
+            false,
+        );
+        if directive.force_pin_expanded {
+            g.user_hidden = false;
+            g.sm.force_pin_expanded_for_first_launch();
+        }
+        #[cfg(windows)]
+        if directive.maximize_boss {
+            if let Some(ref snap) = boss_snap {
+                if win_imp::maximize_boss_window_on_current_monitor(
+                    snap.hwnd,
+                    directive.restore_first,
+                ) {
+                    let (_, refreshed) = win_imp::find_boss_main_window();
+                    if refreshed.is_some() {
+                        boss_snap = refreshed;
+                        g.last_snapshot = boss_snap.clone();
+                    }
+                }
+            }
+        }
+
         let placement = g.sm.reconcile(boss_snap.as_ref());
+        if let Some(ref snap) = boss_snap {
+            g.last_event.hwnd = snap.hwnd;
+            g.last_event.pid = snap.pid;
+            g.last_event.is_zoomed = snap.is_zoomed;
+            g.last_event.boss_running = true;
+            g.last_event.boss_visible = snap.is_visible && !snap.is_iconic;
+        }
         if placement.visible {
             g.floating_visible = false;
             g.last_event.attached = true;
@@ -498,9 +537,12 @@ impl DockManager {
 
         if matches!(mode, DockMode::DockedDrawer | DockMode::PinnedSplit) {
             g.user_hidden = false;
+        } else if mode == DockMode::DockedStrip {
+            g.first_launch.mark_user_override();
         } else if mode == DockMode::DetachedHidden {
             g.user_hidden = true;
             g.floating_visible = false;
+            g.first_launch.mark_user_override();
         }
 
         if mode == DockMode::DockedDrawer && !placement.visible {
@@ -563,6 +605,9 @@ impl DockManager {
             .map_err(|_| "dock manager lock poisoned".to_string())?;
         if g.standalone_auth {
             return Ok(g.last_event.clone());
+        }
+        if !pinned {
+            g.first_launch.mark_user_override();
         }
         let boss_snap = g.last_snapshot.clone();
         let sidebar_hwnd = g.sidebar_hwnd;
@@ -695,10 +740,11 @@ impl DockManager {
     }
 
     /// Wake or launch the BOSS official desktop client using Electron single-instance protocol.
+    /// Reuses an existing visible/iconic BOSS window when present to avoid duplicate-instance dialogs.
     pub fn wake_boss_client(&self) -> Result<String, String> {
         #[cfg(windows)]
         {
-            win_imp::launch_boss_client()
+            win_imp::launch_or_wake_boss_client()
         }
         #[cfg(not(windows))]
         {
@@ -1062,13 +1108,14 @@ mod win_imp {
             })
             .ok();
 
-        // Thread 2: Reconciler woken immediately by hook signals OR by 1Hz health patrol fallback.
+        // Thread 2: Reconciler woken immediately by hook signals OR by health patrol fallback
+        // (250ms cadence during bounded first-launch anti-rebound watch, 1000ms steady-state).
         std::thread::Builder::new()
             .name("boss-dock-reconciler".to_string())
             .spawn(move || {
                 while running.load(Ordering::SeqCst) {
-                    reconcile_once(&app, &inner);
-                    let _ = rx.recv_timeout(Duration::from_millis(1000));
+                    let patrol_ms = reconcile_once(&app, &inner);
+                    let _ = rx.recv_timeout(Duration::from_millis(patrol_ms));
                     // Small coalescing pause on rapid move bursts.
                     while rx.try_recv().is_ok() {}
                 }
@@ -1092,7 +1139,7 @@ mod win_imp {
         }
     }
 
-    fn reconcile_once<R: Runtime>(app: &AppHandle<R>, inner: &Arc<Mutex<DockInner>>) {
+    fn reconcile_once<R: Runtime>(app: &AppHandle<R>, inner: &Arc<Mutex<DockInner>>) -> u64 {
         // Consume before taking the snapshot. A gesture arriving during the Win32
         // reads must still invalidate the write and be observed on the next pass.
         let gesture = MOVE_SIZE.lock().ok().and_then(|mut events| events.take());
@@ -1121,6 +1168,50 @@ mod win_imp {
             }
         }
 
+        // First-launch onboarding check: when logged in and a new BOSS process attaches (or within
+        // its bounded anti-rebound window), enforce Win32 maximize on BOSS's current monitor before
+        // reconciling dock geometry so the companion sidebar attaches directly in pinned fullscreen.
+        let now = std::time::Instant::now();
+        let pre_arranged = snapshot
+            .as_ref()
+            .and_then(|snap| window_arranged(HWND(snap.hwnd as *mut c_void)));
+        let pre_hook_gesture = gesture.and_then(|(id, event)| {
+            snapshot
+                .as_ref()
+                .filter(|s| (s.hwnd, s.pid) == id)
+                .map(|_| event)
+        });
+        let user_interactive = snapshot.as_ref().is_some_and(|snap| {
+            snap.is_moving_or_sizing
+                || pre_hook_gesture.is_some()
+                || pre_arranged == Some(true)
+        });
+        let first_launch_directive = {
+            let Ok(mut g) = inner.lock() else {
+                return 1000;
+            };
+            let logged_in = !g.standalone_auth && !g.bootstrap_hold;
+            g.first_launch.evaluate(
+                logged_in,
+                boss_running,
+                snapshot.as_ref(),
+                now,
+                user_interactive,
+            )
+        };
+        if first_launch_directive.maximize_boss {
+            if let Some(ref snap) = snapshot {
+                if maximize_boss_window_on_current_monitor(
+                    snap.hwnd,
+                    first_launch_directive.restore_first,
+                ) {
+                    let refreshed = find_boss_main_window();
+                    boss_running = refreshed.0;
+                    snapshot = refreshed.1;
+                }
+            }
+        }
+
         enum ReconcileAction {
             None,
             EnsureStandaloneOnScreen {
@@ -1139,7 +1230,7 @@ mod win_imp {
 
         let (sidebar_hwnd, action, event_to_emit) = {
             let Ok(mut g) = inner.lock() else {
-                return;
+                return 1000;
             };
             if let Ok(mut events) = MOVE_SIZE.lock() {
                 events.track(snapshot.as_ref().map(|s| (s.hwnd, s.pid)));
@@ -1187,6 +1278,10 @@ mod win_imp {
                 };
                 (g.sidebar_hwnd, act, if changed { Some(next_event) } else { None })
             } else {
+                if first_launch_directive.force_pin_expanded {
+                    g.user_hidden = false;
+                    g.sm.force_pin_expanded_for_first_launch();
+                }
                 let (normal, arranged) = snapshot.as_ref().map_or((None, None), |snap| {
                     let hwnd = HWND(snap.hwnd as *mut c_void);
                     (normal_position(hwnd), window_arranged(hwnd))
@@ -1338,6 +1433,11 @@ mod win_imp {
 
         if let Some(ev) = event_to_emit {
             let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
+        }
+        if first_launch_directive.keep_watching {
+            250
+        } else {
+            1000
         }
     }
 
@@ -1522,6 +1622,30 @@ mod win_imp {
                     }
                 }
             }
+        }
+    }
+
+    /// Maximize BOSS on its current monitor (SW_RESTORE first if iconic, then SW_MAXIMIZE).
+    /// Never moves BOSS to another monitor (preserves secondary-display placement).
+    pub fn maximize_boss_window_on_current_monitor(
+        boss_hwnd_raw: isize,
+        restore_first: bool,
+    ) -> bool {
+        if boss_hwnd_raw == 0 {
+            return false;
+        }
+        let hwnd = HWND(boss_hwnd_raw as *mut c_void);
+        unsafe {
+            if !IsWindow(hwnd).as_bool() {
+                return false;
+            }
+            if restore_first || IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            if !IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            true
         }
     }
 
@@ -2274,6 +2398,10 @@ mod win_imp {
         if !visible {
             return TRUE;
         }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if (ex_style & (WS_EX_TOOLWINDOW.0 as i32)) != 0 {
+            return TRUE;
+        }
 
         let mut class_buf = [0u16; 128];
         let class_len = GetClassNameW(hwnd, &mut class_buf);
@@ -2283,8 +2411,17 @@ mod win_imp {
             String::new()
         };
 
-        let Some((frame_rect, dwm_insets)) = read_window_frame_and_insets(hwnd) else {
-            return TRUE;
+        let is_iconic = IsIconic(hwnd).as_bool();
+        let (frame_rect, dwm_insets) = if is_iconic {
+            let Some(normal_rect) = normal_position(hwnd) else {
+                return TRUE;
+            };
+            (normal_rect, FrameInsets::default())
+        } else {
+            let Some(pair) = read_window_frame_and_insets(hwnd) else {
+                return TRUE;
+            };
+            pair
         };
         if !is_eligible_boss_window(&class_name, visible, frame_rect) {
             return TRUE;
@@ -2307,9 +2444,9 @@ mod win_imp {
             frame_rect,
             dwm_insets,
             is_visible: visible,
-            is_iconic: IsIconic(hwnd).as_bool(),
-            is_zoomed: IsZoomed(hwnd).as_bool(),
-            is_moving_or_sizing: is_moving_or_sizing(hwnd),
+            is_iconic,
+            is_zoomed: !is_iconic && IsZoomed(hwnd).as_bool(),
+            is_moving_or_sizing: !is_iconic && is_moving_or_sizing(hwnd),
             is_foreground: ctx.foreground_hwnd == hwnd,
             monitor,
         });
@@ -2332,21 +2469,37 @@ mod win_imp {
             );
         }
 
-        // Prefer genuine BOSS main workbench windows (title contains "BOSS直聘", non-empty title)
-        // over auxiliary Chromium helper windows, then foreground and largest area.
+        // Prefer non-iconic genuine BOSS main workbench windows (title contains "BOSS直聘",
+        // non-empty title) over minimized or auxiliary Chromium helper windows.
         ctx.candidates.sort_by(|a, b| {
+            let a_active = !a.is_iconic;
+            let b_active = !b.is_iconic;
             let a_boss = a.title.contains("BOSS直聘");
             let b_boss = b.title.contains("BOSS直聘");
             let a_titled = !a.title.trim().is_empty();
             let b_titled = !b.title.trim().is_empty();
-            b_boss
-                .cmp(&a_boss)
+            b_active
+                .cmp(&a_active)
+                .then_with(|| b_boss.cmp(&a_boss))
                 .then_with(|| b_titled.cmp(&a_titled))
                 .then_with(|| b.is_foreground.cmp(&a.is_foreground))
                 .then_with(|| b.frame_rect.area().cmp(&a.frame_rect.area()))
         });
 
         (ctx.boss_running, ctx.candidates.into_iter().next())
+    }
+
+    pub fn launch_or_wake_boss_client() -> Result<String, String> {
+        let (_, existing) = find_boss_main_window();
+        if let Some(snap) = existing {
+            if snap.is_iconic {
+                let _ = maximize_boss_window_on_current_monitor(snap.hwnd, true);
+            }
+            bring_window_to_foreground_raw(snap.hwnd);
+            signal_reconcile_now();
+            return Ok(format!("reused_existing_boss_hwnd:{}", snap.hwnd));
+        }
+        launch_boss_client()
     }
 
     pub fn launch_boss_client() -> Result<String, String> {
@@ -2415,10 +2568,10 @@ mod win_imp {
             .map_err(|e| format!("failed to launch {}: {e}", path.display()))?;
 
         // Wake the dock reconciler immediately and during Electron warm-up so docking attaches
-        // promptly as soon as BOSS creates its main window.
+        // and enforces first-launch maximize+pin promptly as soon as BOSS creates its main window.
         signal_reconcile_now();
         std::thread::spawn(|| {
-            for delay_ms in [400u64, 600, 1000, 1500, 1500] {
+            for delay_ms in [200u64, 250, 300, 400, 500, 600, 800, 1000, 1000] {
                 std::thread::sleep(Duration::from_millis(delay_ms));
                 signal_reconcile_now();
             }
@@ -2863,5 +3016,44 @@ mod tests {
         let (auth_ev, auth_taskbar) = dock.show_and_focus_main_window().unwrap();
         assert!(auth_taskbar);
         assert!(auth_ev.standalone_auth);
+    }
+
+    #[test]
+    fn test_dock_manager_first_launch_forces_pin_on_login_exit_and_respects_manual_unpin_until_relogin() {
+        let dock = DockManager::new();
+        let snap = sample_boss_snapshot();
+        {
+            let mut g = dock.inner.lock().unwrap();
+            g.last_snapshot = Some(snap.clone());
+        }
+
+        // Start in standalone auth (unauthenticated login window)
+        let auth_ev = dock.set_standalone_auth_mode(true).unwrap();
+        assert!(auth_ev.standalone_auth);
+        assert!(!auth_ev.attached);
+        assert!(!auth_ev.is_pinned);
+
+        // Login succeeds -> exits standalone auth -> first-launch onboarding forces pinned & expanded
+        let docked_ev = dock.set_standalone_auth_mode(false).unwrap();
+        assert!(!docked_ev.standalone_auth);
+        assert!(docked_ev.attached);
+        assert!(docked_ev.is_pinned);
+        assert_eq!(docked_ev.mode, DockMode::DockedDrawer);
+
+        // Explicit user unpin immediately marks first-launch settled for this PID and stays unpinned
+        let unpinned = dock.set_pinned(false).unwrap();
+        assert!(!unpinned.is_pinned);
+        {
+            let g = dock.inner.lock().unwrap();
+            assert_eq!(
+                g.first_launch.phase(),
+                crate::dock_geometry::FirstLaunchPhase::Settled { pid: snap.pid }
+            );
+        }
+
+        // Re-entering standalone auth (logout) resets first-launch guard so next login re-pins
+        let _ = dock.set_standalone_auth_mode(true).unwrap();
+        let re_docked = dock.set_standalone_auth_mode(false).unwrap();
+        assert!(re_docked.is_pinned);
     }
 }

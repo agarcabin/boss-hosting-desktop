@@ -33,6 +33,16 @@ pub const MIN_PINNED_BOSS_LOGICAL_WIDTH: u32 = 640;
 /// Minimum physical dimensions for an eligible BOSS top-level window (Gate 0 contract).
 pub const MIN_BOSS_WINDOW_WIDTH: i32 = 400;
 pub const MIN_BOSS_WINDOW_HEIGHT: i32 = 300;
+/// Bounded anti-rebound window after first-launch maximize to counter Electron window-state restore.
+pub const FIRST_LAUNCH_STABILIZE_WINDOW: Duration = Duration::from_millis(3200);
+/// Minimum observation time before consecutive stable maximized frames can settle early.
+pub const FIRST_LAUNCH_MIN_STABLE_DURATION: Duration = Duration::from_millis(1600);
+/// Consecutive maximized observations required after MIN_STABLE_DURATION to settle early.
+pub const FIRST_LAUNCH_STABLE_FRAMES_REQUIRED: u8 = 3;
+/// Hard upper bound on SW_MAXIMIZE attempts per BOSS onboarding episode (initial + bounce retries).
+pub const FIRST_LAUNCH_MAX_ATTEMPTS: u8 = 4;
+/// Minimum interval between consecutive maximize retries so WinEvent bursts don't exhaust budget.
+pub const FIRST_LAUNCH_RETRY_COOLDOWN: Duration = Duration::from_millis(250);
 /// Minimum logical height for the companion sidebar.
 pub const MIN_SIDEBAR_LOGICAL_HEIGHT: u32 = 320;
 /// Pixel tolerance when checking whether BOSS fills the monitor work area (fullscreen/borderless).
@@ -811,6 +821,240 @@ pub fn is_eligible_boss_window(class_name: &str, is_visible: bool, frame_rect: R
         return false;
     }
     frame_rect.width() >= MIN_BOSS_WINDOW_WIDTH && frame_rect.height() >= MIN_BOSS_WINDOW_HEIGHT
+}
+
+/// Strict check for a genuine BOSS main window ready for first-launch maximize & pin onboarding.
+/// Filters out untitled Electron helper/splash windows and undersized popups/tool windows, while
+/// still recognizing minimized (`is_iconic`) main windows whose normal bounds meet the threshold.
+pub fn is_ready_boss_main_window(boss: &BossWindowSnapshot) -> bool {
+    if boss.pid == 0 || boss.hwnd == 0 {
+        return false;
+    }
+    if boss.title.trim().is_empty() {
+        return false;
+    }
+    is_eligible_boss_window(&boss.class_name, boss.is_visible, boss.frame_rect)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FirstLaunchPhase {
+    /// No BOSS process has been onboarded yet in this logged-in session (or BOSS exited).
+    #[default]
+    Idle,
+    /// Actively enforcing first-launch maximize + pinned-expanded dock for `pid` with a
+    /// bounded anti-rebound window against Electron cold-start window-state restoration.
+    Stabilizing {
+        pid: u32,
+        hwnd: isize,
+        started_at: Instant,
+        last_attempt_at: Option<Instant>,
+        attempts: u8,
+        stable_zoomed_frames: u8,
+        pinned_enforced: bool,
+    },
+    /// Onboarding completed for `pid` (stabilized, bounded retries reached, or user took control).
+    Settled {
+        pid: u32,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FirstLaunchDirective {
+    /// Host should call Win32 SW_MAXIMIZE (on BOSS's current monitor, never pulling to primary).
+    pub maximize_boss: bool,
+    /// BOSS is currently minimized (`IsIconic`), so host must call SW_RESTORE before SW_MAXIMIZE.
+    pub restore_first: bool,
+    /// Dock state machine must be forced into pinned & expanded state (overriding any stale unpinned/collapsed state).
+    pub force_pin_expanded: bool,
+    /// Reconciler should use a short patrol cadence while within the bounded anti-rebound window.
+    pub keep_watching: bool,
+}
+
+/// Per-session bounded state machine enforcing "first-launch BOSS must be maximized and companion
+/// sidebar pinned & expanded", with anti-rebound protection that yields immediately to user control.
+#[derive(Debug, Clone, Default)]
+pub struct BossFirstLaunchGuard {
+    phase: FirstLaunchPhase,
+}
+
+impl BossFirstLaunchGuard {
+    pub fn new() -> Self {
+        Self {
+            phase: FirstLaunchPhase::Idle,
+        }
+    }
+
+    pub fn phase(&self) -> FirstLaunchPhase {
+        self.phase
+    }
+
+    /// Reset onboarding memory (e.g. when returning to standalone login screen).
+    pub fn reset(&mut self) {
+        self.phase = FirstLaunchPhase::Idle;
+    }
+
+    /// Immediately yield control for the active PID when the user explicitly unpins, collapses,
+    /// or hides the sidebar so we never fight manual user operations.
+    pub fn mark_user_override(&mut self) {
+        if let FirstLaunchPhase::Stabilizing { pid, .. } = self.phase {
+            self.phase = FirstLaunchPhase::Settled { pid };
+        }
+    }
+
+    pub fn evaluate(
+        &mut self,
+        logged_in: bool,
+        boss_running: bool,
+        boss: Option<&BossWindowSnapshot>,
+        now: Instant,
+        user_interactive_gesture: bool,
+    ) -> FirstLaunchDirective {
+        if !boss_running {
+            self.phase = FirstLaunchPhase::Idle;
+            return FirstLaunchDirective::default();
+        }
+        if !logged_in {
+            // Never trigger docking/maximize while on standalone login window or bootstrap hold.
+            return FirstLaunchDirective::default();
+        }
+
+        let Some(snap) = boss.filter(|s| is_ready_boss_main_window(s)) else {
+            let keep_watching = match self.phase {
+                FirstLaunchPhase::Stabilizing { started_at, pid, .. } => {
+                    if now.saturating_duration_since(started_at) >= FIRST_LAUNCH_STABILIZE_WINDOW {
+                        self.phase = FirstLaunchPhase::Settled { pid };
+                        false
+                    } else {
+                        true
+                    }
+                }
+                _ => false,
+            };
+            return FirstLaunchDirective {
+                keep_watching,
+                ..Default::default()
+            };
+        };
+
+        let is_new_pid = match self.phase {
+            FirstLaunchPhase::Idle => true,
+            FirstLaunchPhase::Settled { pid } => pid != snap.pid,
+            FirstLaunchPhase::Stabilizing { pid, .. } => pid != snap.pid,
+        };
+
+        if is_new_pid {
+            let needs_max = snap.is_iconic || !snap.is_zoomed;
+            self.phase = FirstLaunchPhase::Stabilizing {
+                pid: snap.pid,
+                hwnd: snap.hwnd,
+                started_at: now,
+                last_attempt_at: if needs_max { Some(now) } else { None },
+                attempts: if needs_max { 1 } else { 0 },
+                stable_zoomed_frames: if needs_max { 0 } else { 1 },
+                pinned_enforced: true,
+            };
+            return FirstLaunchDirective {
+                maximize_boss: needs_max,
+                restore_first: snap.is_iconic,
+                force_pin_expanded: true,
+                keep_watching: true,
+            };
+        }
+
+        let FirstLaunchPhase::Stabilizing {
+            pid,
+            hwnd,
+            started_at,
+            last_attempt_at,
+            attempts,
+            stable_zoomed_frames,
+            pinned_enforced,
+        } = self.phase
+        else {
+            // Settled for the same BOSS PID -> never re-maximize or re-pin.
+            return FirstLaunchDirective::default();
+        };
+
+        if user_interactive_gesture {
+            self.phase = FirstLaunchPhase::Settled { pid };
+            return FirstLaunchDirective::default();
+        }
+
+        let elapsed = now.saturating_duration_since(started_at);
+        if snap.is_zoomed && !snap.is_iconic {
+            let next_stable = stable_zoomed_frames.saturating_add(1);
+            let force_pin = !pinned_enforced;
+            let reached_stable = elapsed >= FIRST_LAUNCH_STABILIZE_WINDOW
+                || (elapsed >= FIRST_LAUNCH_MIN_STABLE_DURATION
+                    && next_stable >= FIRST_LAUNCH_STABLE_FRAMES_REQUIRED);
+            if reached_stable {
+                self.phase = FirstLaunchPhase::Settled { pid };
+                return FirstLaunchDirective {
+                    force_pin_expanded: force_pin,
+                    ..Default::default()
+                };
+            }
+            self.phase = FirstLaunchPhase::Stabilizing {
+                pid,
+                hwnd: snap.hwnd,
+                started_at,
+                last_attempt_at,
+                attempts,
+                stable_zoomed_frames: next_stable,
+                pinned_enforced: true,
+            };
+            return FirstLaunchDirective {
+                force_pin_expanded: force_pin,
+                keep_watching: true,
+                ..Default::default()
+            };
+        }
+
+        // Non-maximized or iconic while stabilizing: either initial SW_MAXIMIZE is still painting
+        // or Electron's window-state plugin bounced the window back to a smaller size.
+        if elapsed >= FIRST_LAUNCH_STABILIZE_WINDOW || attempts >= FIRST_LAUNCH_MAX_ATTEMPTS {
+            self.phase = FirstLaunchPhase::Settled { pid };
+            return FirstLaunchDirective::default();
+        }
+
+        let hwnd_changed = hwnd != snap.hwnd;
+        let cooldown_ok = hwnd_changed
+            || last_attempt_at
+                .is_none_or(|last| now.saturating_duration_since(last) >= FIRST_LAUNCH_RETRY_COOLDOWN);
+
+        if cooldown_ok {
+            let next_attempts = attempts.saturating_add(1);
+            self.phase = FirstLaunchPhase::Stabilizing {
+                pid,
+                hwnd: snap.hwnd,
+                started_at,
+                last_attempt_at: Some(now),
+                attempts: next_attempts,
+                stable_zoomed_frames: 0,
+                pinned_enforced: true,
+            };
+            FirstLaunchDirective {
+                maximize_boss: true,
+                restore_first: snap.is_iconic,
+                force_pin_expanded: true,
+                keep_watching: true,
+            }
+        } else {
+            self.phase = FirstLaunchPhase::Stabilizing {
+                pid,
+                hwnd: snap.hwnd,
+                started_at,
+                last_attempt_at,
+                attempts,
+                stable_zoomed_frames: 0,
+                pinned_enforced,
+            };
+            FirstLaunchDirective {
+                keep_watching: true,
+                ..Default::default()
+            }
+        }
+    }
 }
 
 /// Vertical span for windowed mode: strictly matches BOSS visible top and height (never shifted).
@@ -1602,6 +1846,21 @@ impl DockStateMachine {
             self.desired_attached_mode = Some(DockMode::DockedDrawer);
         }
         self.saved_restore.take()
+    }
+
+    /// Force the companion sidebar into pinned & expanded state when a new BOSS process
+    /// attaches for the first time in the current logged-in session, overriding any stale
+    /// unpinned or collapsed-strip state.
+    pub fn force_pin_expanded_for_first_launch(&mut self) {
+        self.windowed_pinned = true;
+        self.desired_attached_mode = Some(DockMode::DockedDrawer);
+        self.pseudo_fullscreen_collapsed = false;
+        self.fullscreen_user_unpinned = false;
+        if self.pseudo_fullscreen_active {
+            self.mode = DockMode::PinnedSplit;
+        } else if matches!(self.mode, DockMode::DockedStrip | DockMode::DetachedHidden) {
+            self.mode = DockMode::DockedDrawer;
+        }
     }
 
     /// Take saved restore record on graceful shutdown without changing anything else.
@@ -3141,5 +3400,198 @@ mod tests {
         assert_eq!(recovered_strip.right, mon.work_rect.right);
         assert!(recovered_strip.width() >= 8);
         assert!(is_rect_visibly_on_monitor(recovered_strip, mon, 8, 40));
+    }
+
+    #[test]
+    fn test_first_launch_guard_maximizes_and_forces_pin_overriding_stale_unpinned_strip() {
+        let mut guard = BossFirstLaunchGuard::new();
+        let mut sm = DockStateMachine::new();
+        let mon = gate0_175_monitor();
+        let mut boss = BossWindowSnapshot {
+            hwnd: 0x3102a,
+            pid: 7001,
+            class_name: "Chrome_WidgetWin_0".to_string(),
+            title: "BOSS直聘".to_string(),
+            frame_rect: Rect::new(120, 80, 1400, 960),
+            dwm_insets: FrameInsets::default(),
+            is_visible: true,
+            is_iconic: false,
+            is_zoomed: false,
+            is_moving_or_sizing: false,
+            is_foreground: true,
+            monitor: mon,
+        };
+
+        // Simulate stale unpinned + collapsed strip state prior to first launch
+        let _ = sm.reconcile(Some(&boss));
+        let (collapsed, _) = sm.collapse_to_strip(Some(&boss));
+        assert_eq!(collapsed.mode, DockMode::DockedStrip);
+        assert!(!collapsed.is_pinned);
+
+        let t0 = Instant::now();
+        let d1 = guard.evaluate(true, true, Some(&boss), t0, false);
+        assert!(d1.maximize_boss);
+        assert!(!d1.restore_first);
+        assert!(d1.force_pin_expanded);
+        assert!(d1.keep_watching);
+
+        // Apply forced pin + simulated SW_MAXIMIZE result
+        sm.force_pin_expanded_for_first_launch();
+        boss.is_zoomed = true;
+        boss.frame_rect = mon.work_rect;
+        let placement = sm.reconcile(Some(&boss));
+        assert_eq!(placement.mode, DockMode::PinnedSplit);
+        assert!(placement.is_pinned);
+        assert!(placement.is_fullscreen_embedded);
+        assert_eq!(placement.dock_side, DockSide::RightEmbedded);
+
+        // Also verify iconic (minimized) first launch requests SW_RESTORE before SW_MAXIMIZE
+        let mut guard_iconic = BossFirstLaunchGuard::new();
+        let mut iconic_boss = boss.clone();
+        iconic_boss.pid = 7002;
+        iconic_boss.is_iconic = true;
+        iconic_boss.is_zoomed = false;
+        iconic_boss.frame_rect = Rect::new(2600, 40, 3800, 900); // secondary monitor normal rect
+        let d_iconic = guard_iconic.evaluate(true, true, Some(&iconic_boss), t0, false);
+        assert!(d_iconic.maximize_boss);
+        assert!(d_iconic.restore_first);
+        assert!(d_iconic.force_pin_expanded);
+    }
+
+    #[test]
+    fn test_first_launch_guard_does_not_reforce_same_pid_after_settled_and_retriggers_on_new_pid() {
+        let mut guard = BossFirstLaunchGuard::new();
+        let mon = gate0_175_monitor();
+        let t0 = Instant::now();
+        let mut boss = BossWindowSnapshot {
+            hwnd: 0x3102a,
+            pid: 8001,
+            class_name: "Chrome_WidgetWin_0".to_string(),
+            title: "BOSS直聘".to_string(),
+            frame_rect: Rect::new(100, 80, 1280, 900),
+            dwm_insets: FrameInsets::default(),
+            is_visible: true,
+            is_iconic: false,
+            is_zoomed: false,
+            is_moving_or_sizing: false,
+            is_foreground: true,
+            monitor: mon,
+        };
+
+        let d0 = guard.evaluate(true, true, Some(&boss), t0, false);
+        assert!(d0.maximize_boss);
+        assert!(d0.force_pin_expanded);
+
+        // BOSS maximizes and remains stable across stabilization window -> settles
+        boss.is_zoomed = true;
+        boss.frame_rect = mon.work_rect;
+        let _ = guard.evaluate(true, true, Some(&boss), t0 + Duration::from_millis(800), false);
+        let _ = guard.evaluate(true, true, Some(&boss), t0 + Duration::from_millis(1400), false);
+        let d_settle = guard.evaluate(
+            true,
+            true,
+            Some(&boss),
+            t0 + FIRST_LAUNCH_MIN_STABLE_DURATION + Duration::from_millis(100),
+            false,
+        );
+        assert!(!d_settle.maximize_boss);
+        assert!(!d_settle.keep_watching);
+        assert_eq!(guard.phase(), FirstLaunchPhase::Settled { pid: 8001 });
+
+        // User manually unmaximizes same PID after settle -> must NOT re-maximize or re-pin
+        boss.is_zoomed = false;
+        boss.frame_rect = Rect::new(150, 90, 1350, 920);
+        let d_manual = guard.evaluate(true, true, Some(&boss), t0 + Duration::from_secs(5), false);
+        assert!(!d_manual.maximize_boss);
+        assert!(!d_manual.force_pin_expanded);
+        assert!(!d_manual.keep_watching);
+
+        // BOSS restarted with new PID -> triggers first-launch maximize + pin again
+        boss.pid = 8002;
+        let d_restart = guard.evaluate(true, true, Some(&boss), t0 + Duration::from_secs(6), false);
+        assert!(d_restart.maximize_boss);
+        assert!(d_restart.force_pin_expanded);
+        assert!(d_restart.keep_watching);
+    }
+
+    #[test]
+    fn test_first_launch_guard_anti_rebound_is_bounded_and_yields_to_user_gesture() {
+        let mut guard = BossFirstLaunchGuard::new();
+        let t0 = Instant::now();
+        let boss = BossWindowSnapshot {
+            hwnd: 0x3102a,
+            pid: 9001,
+            class_name: "Chrome_WidgetWin_0".to_string(),
+            title: "BOSS直聘".to_string(),
+            frame_rect: Rect::new(100, 80, 1280, 900),
+            dwm_insets: FrameInsets::default(),
+            is_visible: true,
+            is_iconic: false,
+            is_zoomed: false,
+            is_moving_or_sizing: false,
+            is_foreground: true,
+            monitor: gate0_175_monitor(),
+        };
+
+        // Simulate Electron repeatedly bouncing back to windowed mode; total attempts must be bounded
+        let mut maximize_calls = 0u32;
+        for step in 0..20u64 {
+            let now = t0 + Duration::from_millis(step * 300);
+            let d = guard.evaluate(true, true, Some(&boss), now, false);
+            if d.maximize_boss {
+                maximize_calls += 1;
+            }
+        }
+        assert_eq!(maximize_calls, FIRST_LAUNCH_MAX_ATTEMPTS as u32);
+        assert_eq!(guard.phase(), FirstLaunchPhase::Settled { pid: 9001 });
+
+        // User drag gesture during stabilizing immediately yields control
+        let mut guard2 = BossFirstLaunchGuard::new();
+        let d_init = guard2.evaluate(true, true, Some(&boss), t0, false);
+        assert!(d_init.maximize_boss);
+        let d_drag = guard2.evaluate(true, true, Some(&boss), t0 + Duration::from_millis(500), true);
+        assert!(!d_drag.maximize_boss);
+        assert!(!d_drag.keep_watching);
+        assert_eq!(guard2.phase(), FirstLaunchPhase::Settled { pid: 9001 });
+    }
+
+    #[test]
+    fn test_first_launch_guard_ignores_unauthenticated_and_untitled_splash_windows() {
+        let mut guard = BossFirstLaunchGuard::new();
+        let t0 = Instant::now();
+        let mut boss = BossWindowSnapshot {
+            hwnd: 0x3102a,
+            pid: 9101,
+            class_name: "Chrome_WidgetWin_0".to_string(),
+            title: "BOSS直聘".to_string(),
+            frame_rect: Rect::new(100, 80, 1280, 900),
+            dwm_insets: FrameInsets::default(),
+            is_visible: true,
+            is_iconic: false,
+            is_zoomed: false,
+            is_moving_or_sizing: false,
+            is_foreground: true,
+            monitor: gate0_175_monitor(),
+        };
+
+        // While unauthenticated (standalone login page), must NOT trigger maximize/pin or settle PID
+        let d_unauth = guard.evaluate(false, true, Some(&boss), t0, false);
+        assert!(!d_unauth.maximize_boss);
+        assert!(!d_unauth.force_pin_expanded);
+        assert_eq!(guard.phase(), FirstLaunchPhase::Idle);
+
+        // Untitled Electron splash/helper window must be ignored even when logged in
+        boss.title = "   ".to_string();
+        assert!(!is_ready_boss_main_window(&boss));
+        let d_splash = guard.evaluate(true, true, Some(&boss), t0 + Duration::from_millis(200), false);
+        assert!(!d_splash.maximize_boss);
+        assert_eq!(guard.phase(), FirstLaunchPhase::Idle);
+
+        // Once logged in and genuine titled main window appears, onboarding fires immediately
+        boss.title = "BOSS直聘".to_string();
+        assert!(is_ready_boss_main_window(&boss));
+        let d_ready = guard.evaluate(true, true, Some(&boss), t0 + Duration::from_millis(400), false);
+        assert!(d_ready.maximize_boss);
+        assert!(d_ready.force_pin_expanded);
     }
 }

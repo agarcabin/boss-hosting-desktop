@@ -5305,6 +5305,24 @@ class Win32BossBackend:
         user32.BringWindowToTop(target)
         return bool(user32.SetForegroundWindow(target))
 
+    def maximize_window(self, hwnd: int) -> bool:
+        """Maximize a top-level BOSS window on its current monitor (SW_RESTORE first if iconic)."""
+        if os.name != "nt" or not int(hwnd or 0):
+            return False
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        target = int(hwnd)
+        user32.IsWindow.argtypes = (wintypes.HWND,)
+        user32.IsIconic.argtypes = (wintypes.HWND,)
+        user32.IsZoomed.argtypes = (wintypes.HWND,)
+        user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+        if not user32.IsWindow(target):
+            return False
+        if user32.IsIconic(target):
+            user32.ShowWindow(target, SW_RESTORE)
+        if not user32.IsZoomed(target):
+            user32.ShowWindow(target, 3)  # SW_MAXIMIZE
+        return True
+
     @staticmethod
     def _enum_direct_render_children(user32: Any, hwnd: int) -> list[int]:
         cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
@@ -6303,7 +6321,17 @@ class BossElectronAdapter:
         deadline = started + max(0.0, timeout_s)
         while True:
             eligible = self.find_main_windows()
-            if eligible:
+            ready_titled = [w for w in eligible if (w.title or "").strip()]
+            remaining = deadline - self._monotonic()
+            chosen_list = ready_titled or (eligible if remaining <= 0 else [])
+            if chosen_list:
+                chosen = chosen_list[0]
+                maximized = False
+                if (not reused_existing or woke_existing) and not bool(chosen.is_zoomed):
+                    max_fn = getattr(self.backend, "maximize_window", None)
+                    if callable(max_fn):
+                        with contextlib.suppress(Exception):
+                            maximized = bool(max_fn(chosen.hwnd))
                 detected = self.detect_state()
                 return dict(
                     detected,
@@ -6311,10 +6339,10 @@ class BossElectronAdapter:
                     elapsed_ms=round((self._monotonic() - started) * 1000.0, 1),
                     launched=not reused_existing,
                     reused_existing=reused_existing,
+                    maximized=maximized,
                     existing_main_process_count=len(main_procs),
                     woke_existing_window=woke_existing,
                 )
-            remaining = deadline - self._monotonic()
             if remaining <= 0:
                 return {
                     "state": "tray_hidden" if self.backend.list_boss_processes() else "not_running",
