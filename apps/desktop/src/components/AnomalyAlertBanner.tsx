@@ -1,10 +1,10 @@
 import React from 'react';
 import {
   AlertTriangle,
-  Bug,
   CheckCircle2,
   Clock,
   Info,
+  MessageSquareWarning,
   Monitor,
   Play,
   ShieldAlert,
@@ -119,8 +119,8 @@ export function AnomalyAlertBanner({
                 disabled={busyAction !== null}
                 onClick={() => onReportIssue(alert)}
               >
-                <Bug size={11} />
-                上报
+                <MessageSquareWarning size={11} />
+                反馈
               </button>
             )}
             <button
@@ -217,8 +217,8 @@ export function AnomalyAlertBanner({
             disabled={busyAction !== null}
             onClick={() => onReportIssue(alert)}
           >
-            <Bug size={13} />
-            上报异常给平台研发
+            <MessageSquareWarning size={13} />
+            提交问题反馈
           </button>
         )}
       </div>

@@ -519,6 +519,28 @@ def _right_of_primary(primary, monitor):
     return abs(top - ptop) <= 2 and left >= pright - 4 and left > pleft
 
 
+def _usable_secondary_monitor(primary, monitor):
+    """Accept any non-overlapping secondary monitor with usable dimensions.
+
+    On 16:10 high-DPI laptops (e.g. 2560x1600), Windows sometimes extends a new
+    virtual display with a vertical offset or on the left edge. Rejecting those
+    would trigger a slow 6s rollback and fail display switching unnecessarily.
+    """
+    left, top, right, bottom = monitor["bounds"]
+    pleft, ptop, pright, pbottom = primary["bounds"]
+    width = int(right) - int(left)
+    height = int(bottom) - int(top)
+    if width < 800 or height < 600:
+        return False
+    non_overlapping = (
+        left >= pright - 4
+        or right <= pleft + 4
+        or top >= pbottom - 4
+        or bottom <= ptop + 4
+    )
+    return bool(non_overlapping)
+
+
 def _devmode(device, index):
     value = DEVMODEW()
     value.dmSize = ctypes.sizeof(value)
@@ -1246,7 +1268,7 @@ class _Session:
             raise VirtualDisplayError(
                 "virtual_display_primary_changed:" +
                 json.dumps(dict(before=primary, after=after_primary), ensure_ascii=False))
-        if not _right_of_primary(primary, monitor):
+        if not (_right_of_primary(primary, monitor) or _usable_secondary_monitor(primary, monitor)):
             self.release()
             raise VirtualDisplayError("virtual_display_not_right_of_primary")
         self.device = monitor["device"]
@@ -1403,23 +1425,23 @@ def describe_error(code: str) -> str:
     raw = str(code or "").strip()
     base = raw.split(":", 1)[0]
     mapping = {
-        "virtual_display_driver_missing": "尚未安装 Parsec VDD 虚拟副屏驱动，请点击安装并允许 UAC 管理员授权",
-        "virtual_display_driver_unavailable": "虚拟副屏驱动已安装但设备暂未就绪，请稍候重试或重启电脑后复检",
-        "virtual_display_driver_inaccessible": "无法打开虚拟副屏驱动句柄，请检查驱动状态或重新安装",
-        "virtual_display_driver_download_failed": "虚拟副屏驱动安装包下载失败，请检查网络连接或手动放入离线安装包",
-        "virtual_display_driver_checksum_mismatch": "虚拟副屏安装包 SHA-256 校验失败，已拒绝安装以保障安全",
-        "virtual_display_driver_signature_invalid": "虚拟副屏安装包数字签名无效（非 Parsec Cloud 签名），已拒绝安装",
-        "virtual_display_driver_signature_check_failed": "无法完成虚拟副屏安装包数字签名校验，请检查 PowerShell 环境",
-        "virtual_display_driver_install_cancelled": "已取消 UAC 管理员授权，未完成虚拟副屏驱动安装，请重新点击并允许安装",
-        "virtual_display_driver_not_ready": "驱动安装已执行但设备仍未就绪，请等待数秒后再次点击复检",
-        "virtual_display_monitor_not_detected": "已请求添加虚拟副屏但 Windows 未点亮扩展屏，请检查显示设置是否为「扩展」模式",
-        "virtual_display_primary_changed": "创建虚拟副屏后主屏发生变更，已自动回滚保护桌面布局",
-        "virtual_display_not_right_of_primary": "虚拟副屏未扩展在主屏右侧，已自动回滚，请在系统显示设置中设为扩展屏",
-        "virtual_display_ioctl_failed": "虚拟副屏驱动 IOCTL 通信失败，请尝试重新安装驱动",
-        "virtual_display_primary_not_unique": "无法确定唯一主显示器，请检查 Windows 显示设置",
-        "virtual_display_windows_only": "虚拟副屏仅支持 Windows 系统",
+        "virtual_display_driver_missing": "尚未安装虚拟副屏组件，请点击安装并允许系统管理员授权",
+        "virtual_display_driver_unavailable": "虚拟副屏已安装但暂未就绪，请稍候重试或重启电脑后再试",
+        "virtual_display_driver_inaccessible": "无法连接虚拟副屏，请检查安装状态或重新安装",
+        "virtual_display_driver_download_failed": "虚拟副屏安装包下载失败，请检查网络连接后重试",
+        "virtual_display_driver_checksum_mismatch": "虚拟副屏安装包完整性校验（SHA-256）未通过，已拒绝安装以保障安全",
+        "virtual_display_driver_signature_invalid": "虚拟副屏安装包安全签名无效，已拒绝安装",
+        "virtual_display_driver_signature_check_failed": "无法完成虚拟副屏安装包安全签名校验，请检查系统环境",
+        "virtual_display_driver_install_cancelled": "已取消系统管理员授权（UAC），未完成虚拟副屏安装，请重新点击并允许安装",
+        "virtual_display_driver_not_ready": "虚拟副屏安装已执行但暂未就绪，请等待数秒后再次点击复检",
+        "virtual_display_monitor_not_detected": "已请求开启虚拟副屏，但系统未点亮扩展屏，请检查系统显示设置是否为「扩展」模式",
+        "virtual_display_primary_changed": "开启虚拟副屏后主屏位置发生变化，已自动恢复保护原桌面布局",
+        "virtual_display_not_right_of_primary": "虚拟副屏未能作为独立扩展屏显示，已自动恢复，请在系统显示设置中设为「扩展」",
+        "virtual_display_ioctl_failed": "虚拟副屏连接通信失败，请尝试重新安装虚拟副屏",
+        "virtual_display_primary_not_unique": "无法确定唯一主显示器，请检查系统显示设置",
+        "virtual_display_windows_only": "虚拟副屏仅支持 Windows 电脑",
     }
-    return mapping.get(base, f"虚拟副屏安装或启用失败（{raw or 'unknown_error'}）")
+    return mapping.get(base, "虚拟副屏安装或开启未成功，请稍后重试")
 
 
 def is_virtual_active() -> bool:

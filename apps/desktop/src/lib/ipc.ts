@@ -90,6 +90,7 @@ const LONG_RUNNING_RPC_METHODS = new Set<string>([
   'boss.sync_yesterday_performance',
   'display.install_virtual_display',
   'display.verify_switch',
+  'run.switch_display',
   'run.start',
   'run.force_start_from_current_resume',
   'reply.force_current_dialog',
@@ -815,9 +816,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '0.3.1-beta.16',
+        app_version: '0.3.1-beta.17',
         release_channel: 'beta',
-        sidecar_version: '0.3.1-beta.16',
+        sidecar_version: '0.3.1-beta.17',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -1335,7 +1336,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
             : 'none',
         message:
           previewState.config.rag.base_url && previewState.config.rag.api_key_set
-            ? '预览模式：云端知识库凭据格式校验通过'
+            ? '预览模式：云端知识库连接信息校验通过'
             : '请先登录云端平台，或在「高级设置」中填写云端知识库地址与密钥',
       } satisfies ConnectivityTestResult as T;
     }
@@ -1995,7 +1996,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '0.3.1-beta.16',
+        current_version: '0.3.1-beta.17',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -2019,18 +2020,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '0.3.1-beta.16',
+        current_version: '0.3.1-beta.17',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '0.3.1-beta.16',
+        latest_version: '0.3.1-beta.17',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v0.3.1-beta.16（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v0.3.1-beta.17（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -2038,12 +2039,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '0.3.1-beta.16',
+        current_version: '0.3.1-beta.17',
         current_channel: 'beta',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '0.3.1-beta.16',
+        latest_version: '0.3.1-beta.17',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -2053,7 +2054,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '0.3.1-beta.16',
+        version: '0.3.1-beta.17',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -2071,7 +2072,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '0.3.1-beta.16',
+        app_version: '0.3.1-beta.17',
         release_channel: 'beta',
         pending_count: 0,
         online_ready: true,
@@ -2166,7 +2167,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       if (!p) {
         return { ok: false, code: 'missing_path', message: '未提供本地简历截图路径' } satisfies ResumeImageResult as T;
       }
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000"><rect width="800" height="1000" fill="#ffffff"/><text x="48" y="80" font-size="28" fill="#0f172a">简历预览（本地缓存演示）</text></svg>`;
+      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="1000"><rect width="800" height="1000" fill="#ffffff"/><text x="48" y="80" font-size="28" fill="#0f172a">简历预览（本地截图演示）</text></svg>`;
       return {
         ok: true,
         data_url: `data:image/svg+xml;utf8,${encodeURIComponent(svg)}`,
@@ -3041,7 +3042,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '0.3.1-beta.16',
+      app_version: '0.3.1-beta.17',
       release_channel: 'beta',
       sidecar_connected: true,
       legacy_conflicts: [],

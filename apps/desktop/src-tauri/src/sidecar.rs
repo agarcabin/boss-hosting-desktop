@@ -35,6 +35,7 @@ pub fn rpc_timeout_for_method(method: &str) -> Duration {
         | "boss.sync_yesterday_performance"
         | "display.install_virtual_display"
         | "display.verify_switch"
+        | "run.switch_display"
         | "run.start"
         | "run.force_start_from_current_resume"
         | "reply.force_current_dialog"
@@ -970,6 +971,7 @@ mod tests {
             "boss.sync_yesterday_performance",
             "display.install_virtual_display",
             "display.verify_switch",
+            "run.switch_display",
             "run.start",
             "run.force_start_from_current_resume",
             "reply.force_current_dialog",

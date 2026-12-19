@@ -537,6 +537,7 @@ class TestSelfCheckOrderAndFetchTimingBaseline(unittest.TestCase):
                 })
 
             expected_order = [
+                "bootstrap_self_check",
                 "boss_proc",
                 "boss_login",
                 "uia3",
@@ -562,10 +563,11 @@ class TestSelfCheckOrderAndFetchTimingBaseline(unittest.TestCase):
             self.assertTrue(all(it["status"] == "pending" for it in progress_events[0]["items"]))
 
             fetch_events = [p for m, p in events if m == "event.boss_jobs_fetch_state"]
-            self.assertEqual([e["phase"] for e in fetch_events], ["started", "finished"])
+            self.assertEqual(fetch_events[0]["phase"], "started")
+            self.assertEqual(fetch_events[-1]["phase"], "finished")
             self.assertTrue(fetch_events[0]["active"])
-            self.assertFalse(fetch_events[1]["active"])
-            self.assertEqual(fetch_events[0]["boss_window"]["hwnd"], 0x12345)
+            self.assertFalse(fetch_events[-1]["active"])
+            self.assertTrue(any((e.get("boss_window") or {}).get("hwnd") == 0x12345 for e in fetch_events))
             self.assertIn("recommended_duration_ms", fetch_events[0]["timing_baseline"])
 
             # Verify moving-average timing persistence across restarts

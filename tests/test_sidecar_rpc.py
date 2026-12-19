@@ -1472,7 +1472,7 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         with patch.object(srv_single, "_vdd_driver_status_safe", return_value={"installed": False}), \
              patch("virtual_display.activate_virtual_display") as activate:
             explicit, _ = _rpc_call(c1, "run.switch_display", {"target": "secondary"}, req_id=4)
-        self.assertIn("请先安装虚拟副屏驱动", explicit["result"]["message"])
+        self.assertIn("安装虚拟副屏", explicit["result"]["message"])
         activate.assert_not_called()
         c1.close()
         t1.join(timeout=2)

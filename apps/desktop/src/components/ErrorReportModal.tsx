@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Bug, Send, ShieldCheck, X } from 'lucide-react';
+import { MessageSquareWarning, Send, ShieldCheck, X } from 'lucide-react';
 import type {
   AlertSeverity,
   ErrorReportSubmitResult,
@@ -137,12 +137,12 @@ export function ErrorReportModal({
       >
         <header className="modal-card__head">
           <div className="modal-card__title-wrap">
-            <Bug size={15} className="text-brand" />
+            <MessageSquareWarning size={15} className="text-brand" />
             <h2 id="error-report-modal-title" className="modal-card__title">
-              提交错误报告
+              问题反馈
             </h2>
             <span className="ver-pill">
-              v{appVersion} · {releaseChannel}
+              v{appVersion} · {releaseChannel === 'beta' ? '测试版' : '正式版'}
             </span>
           </div>
           <button

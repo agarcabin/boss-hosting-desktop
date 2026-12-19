@@ -19,7 +19,6 @@ import {
   Play,
   Plus,
   RefreshCw,
-  Sliders,
   Square,
   Trash2,
   UserCheck,
@@ -230,7 +229,6 @@ export function HostingTab({
   const [step1Open, setStep1Open] = useState<boolean>(!isActiveRun && !initialAllGreen);
   const [step2Open, setStep2Open] = useState<boolean>(!isActiveRun && initialAllGreen);
   const [dashboardOpen, setDashboardOpen] = useState<boolean>(true);
-  const [controlsOpen, setControlsOpen] = useState<boolean>(true);
   const [outcomesOpen, setOutcomesOpen] = useState<boolean>(true);
   const [offlineFallbackOpen, setOfflineFallbackOpen] = useState<boolean>(false);
 
@@ -314,7 +312,6 @@ export function HostingTab({
       setStep1Open(false);
       setStep2Open(false);
       setDashboardOpen(true);
-      setControlsOpen(true);
       setOutcomesOpen(true);
     }
   }, [runStatus.phase]);
@@ -380,7 +377,7 @@ export function HostingTab({
           onPublishedJobsChange(cachedRes.cached_open_jobs, {
             ok: true,
             code: 'ok',
-            message: `已复用缓存的 ${cachedRes.total_count} 个在招岗位`,
+            message: `已读取 ${cachedRes.total_count} 个在招岗位`,
             source: 'cache',
             account_label: cachedRes.account_label || '当前BOSS账号',
             total_count: cachedRes.total_count,
@@ -587,10 +584,10 @@ export function HostingTab({
     !isOnSecondaryDisplay && secondaryDisplayAvailable === false && !selfCheck?.vdd_driver_installed;
 
   const dockSideLabel = bossWindow.is_fullscreen_embedded
-    ? '全屏内嵌固定'
+    ? '已固定'
     : bossWindow.dock_side === 'left_external'
-      ? '外挂左侧'
-      : '外挂右侧';
+      ? '跟随左侧'
+      : '跟随右侧';
 
   const offlineJobOptions: SearchableSelectOption[] = useMemo(
     () =>
@@ -723,7 +720,7 @@ export function HostingTab({
       } else {
         onNotify(
           allPassed
-            ? '一键自检全部通过，即将自动展开第二步「岗位映射填写」'
+            ? '一键自检全部通过，即将自动展开「岗位映射填写」'
             : '自检发现待处理项，请按下方红色异常提示处理',
           allPassed ? 'info' : 'warn',
         );
@@ -793,14 +790,14 @@ export function HostingTab({
 
   const handleInstallVirtualDisplay = async () => {
     setBusyAction('vdd_install');
-    onNotify('正在安装虚拟副屏驱动（若弹出系统授权提示，请点击允许）...', 'info');
+    onNotify('正在安装虚拟副屏（若弹出系统授权提示，请点击允许）...', 'info');
     try {
       const installRes = await ipc.displayInstallVirtualDisplay({ verify_after: false });
       if (!installRes.ok) {
-        onNotify(installRes.message || '虚拟副屏驱动安装失败', 'error');
+        onNotify(installRes.message || '虚拟副屏安装未成功', 'error');
       } else {
         onNotify(
-          installRes.message || '虚拟副屏驱动已安装，切到副屏时自动启用',
+          installRes.message || '虚拟副屏已安装，切到副屏时将自动开启',
           'info',
         );
       }
@@ -846,11 +843,25 @@ export function HostingTab({
       onNotify('当前账号无法启动托管，请在设置中查看账号权限', 'warn');
       return;
     }
+    if (scheduleEnabled) {
+      if (scheduleSlots.length === 0) {
+        const msg = '已勾选「定时运行」，请至少添加一个运行时段';
+        setScheduleError(msg);
+        onNotify(msg, 'warn');
+        return;
+      }
+      const validationError = validateScheduleSlots(scheduleSlots);
+      if (validationError) {
+        setScheduleError(validationError);
+        onNotify(validationError, 'warn');
+        return;
+      }
+    }
     setBusyAction('start');
     try {
       const conflicts = await ipc.checkLegacyConflicts();
       if (conflicts.length > 0) {
-        onNotify(`检测到旧版进程冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
+        onNotify(`检测到旧版程序冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
         return;
       }
       const savedSnap = await ipc.platformJobConfigsSave({
@@ -860,6 +871,57 @@ export function HostingTab({
       if (savedSnap?.ok && Array.isArray(savedSnap.items)) {
         setJobConfigs(savedSnap.items);
       }
+
+      if (scheduleEnabled) {
+        const schedRes = await ipc.scheduleConfigSave({
+          enabled: true,
+          slots: scheduleSlots,
+        });
+        if (schedRes?.ok) {
+          setScheduleEnabled(Boolean(schedRes.enabled));
+          setScheduleSlots(Array.isArray(schedRes.slots) ? schedRes.slots : scheduleSlots);
+          setScheduleStatus(schedRes.status ?? null);
+          setScheduleError(null);
+        }
+        const activeNow = Boolean(schedRes?.status?.active);
+        if (!activeNow) {
+          setStep1Open(false);
+          setStep2Open(false);
+          setDashboardOpen(true);
+          setOutcomesOpen(true);
+          const summaryMsg =
+            schedRes?.status?.summary_text || '将在设定时段到达时自动开始托管';
+          onNotify(`定时运行计划已开启：${summaryMsg}`, 'info');
+          return;
+        }
+        const slotMode = schedRes?.status?.mode;
+        const startOpts: Record<string, unknown> = {
+          start_mode: 'normal',
+          job_configs: configs,
+          boss_account_label: accountLabel,
+        };
+        if (slotMode === 'greeting_only') {
+          startOpts.auto_reply_enabled = false;
+        } else if (slotMode === 'combined' || slotMode === 'reply_only') {
+          startOpts.auto_reply_enabled = true;
+        }
+        const next = await ipc.runStart(undefined, undefined, startOpts);
+        const normalized = normalizeRunStatus(
+          next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+          runStatus,
+        );
+        onRunStatusChange(normalized);
+        if (Array.isArray(normalized.job_configs) && normalized.job_configs.length > 0) {
+          setJobConfigs(normalized.job_configs);
+        }
+        setStep1Open(false);
+        setStep2Open(false);
+        setDashboardOpen(true);
+        setOutcomesOpen(true);
+        onNotify('定时运行计划已开启，当前处于设定时段内，已立即开始托管', 'info');
+        return;
+      }
+
       const next = await ipc.runStart(undefined, undefined, {
         start_mode: 'normal',
         job_configs: configs,
@@ -873,18 +935,17 @@ export function HostingTab({
       if (Array.isArray(normalized.job_configs) && normalized.job_configs.length > 0) {
         setJobConfigs(normalized.job_configs);
       }
-      // Auto-collapse Step 1 & Step 2 and expand Step 3 workbench
+      // Auto-collapse self-check & job mapping and expand workbench
       setStep1Open(false);
       setStep2Open(false);
       setDashboardOpen(true);
-      setControlsOpen(true);
       setOutcomesOpen(true);
 
       const isReplyOnly = normalized.hosting_mode === 'reply_only';
       onNotify(
         isReplyOnly
           ? '纯自动回复挂机已启动（仅监听未读消息，不切推荐页打招呼）'
-          : '托管任务已启动，已自动切换至操作台视图',
+          : '托管任务已启动，已自动切换至运行看板',
         'info',
       );
     } catch (err) {
@@ -911,7 +972,7 @@ export function HostingTab({
       if (allowActiveFallback && runStatus.active_job_id) {
         return runStatus.active_job_id;
       }
-      onNotify('请先在第二步「岗位映射填写」中为在招岗位绑定云端岗位', 'warn');
+      onNotify('请先在「岗位映射填写」中为在招岗位绑定云端岗位', 'warn');
       setStep2Open(true);
       return null;
     }
@@ -941,8 +1002,43 @@ export function HostingTab({
     try {
       const conflicts = await ipc.checkLegacyConflicts();
       if (conflicts.length > 0) {
-        onNotify(`检测到旧版进程冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
+        onNotify(`检测到旧版程序冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
         return;
+      }
+      if (scheduleEnabled) {
+        if (scheduleSlots.length === 0) {
+          const msg = '已勾选「定时运行」，请至少添加一个运行时段';
+          setScheduleError(msg);
+          onNotify(msg, 'warn');
+          return;
+        }
+        const validationError = validateScheduleSlots(scheduleSlots);
+        if (validationError) {
+          setScheduleError(validationError);
+          onNotify(validationError, 'warn');
+          return;
+        }
+        const schedRes = await ipc.scheduleConfigSave({
+          enabled: true,
+          slots: scheduleSlots,
+        });
+        if (schedRes?.ok) {
+          setScheduleEnabled(Boolean(schedRes.enabled));
+          setScheduleSlots(Array.isArray(schedRes.slots) ? schedRes.slots : scheduleSlots);
+          setScheduleStatus(schedRes.status ?? null);
+          setScheduleError(null);
+        }
+        if (!schedRes?.status?.active) {
+          setStep1Open(false);
+          setStep2Open(false);
+          setDashboardOpen(true);
+          setOutcomesOpen(true);
+          onNotify(
+            `定时运行计划已开启：${schedRes?.status?.summary_text || '将在设定时段到达时自动开始托管'}`,
+            'info',
+          );
+          return;
+        }
       }
       const next = await ipc.runStart(jobId, undefined, {
         boss_published_title: quotaJobTitle || undefined,
@@ -956,7 +1052,6 @@ export function HostingTab({
       setStep1Open(false);
       setStep2Open(false);
       setDashboardOpen(true);
-      setControlsOpen(true);
       setOutcomesOpen(true);
       onNotify(
         next.phase === 'idle' && next.target_count === 0
@@ -979,7 +1074,7 @@ export function HostingTab({
     try {
       const conflicts = await ipc.checkLegacyConflicts();
       if (conflicts.length > 0) {
-        onNotify(`检测到旧版进程冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
+        onNotify(`检测到旧版程序冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
         return;
       }
       const anyAutoReply =
@@ -1085,7 +1180,7 @@ export function HostingTab({
           setSelfCheck({ ...selfCheck, secondary_display_available: false });
         }
         onNotify(
-          rawNext.message || '切换显示器失败，请确认副屏连接或虚拟副屏驱动安装状态',
+          rawNext.message || '切换副屏暂未完成，请确认外接副屏已连接或虚拟副屏已安装',
           'warn',
         );
       } else {
@@ -1118,7 +1213,7 @@ export function HostingTab({
           onClick={() => void handleInstallVirtualDisplay()}
         >
           <MonitorUp size={11} className={busyAction === 'vdd_install' ? 'spin' : ''} />
-          {busyAction === 'vdd_install' ? '正在安装驱动...' : '安装虚拟副屏驱动'}
+          {busyAction === 'vdd_install' ? '正在安装虚拟副屏...' : '安装虚拟副屏'}
         </button>
       );
     }
@@ -1355,16 +1450,132 @@ export function HostingTab({
   );
   const formattedCurrentStep = formatPhaseStep(runStatus.current_step, runStatus.pause_reason);
 
+  const schedulePanelNode = (
+    <section className="schedule-panel" aria-label="定时运行设置" data-testid="hosting-schedule-panel">
+      <div className="schedule-panel__head">
+        <label className="schedule-switch-label">
+          <input
+            type="checkbox"
+            data-testid="schedule-enabled-toggle"
+            checked={scheduleEnabled}
+            disabled={isGuestOnline || scheduleSaving}
+            onChange={(e) => handleToggleScheduleEnabled(e.target.checked)}
+          />
+          <Clock size={13} className="text-brand" />
+          <span className="schedule-panel__title">定时运行</span>
+        </label>
+        <button
+          type="button"
+          className="btn btn-secondary btn-xs"
+          data-testid="schedule-add-slot-btn"
+          disabled={isGuestOnline || scheduleSlots.length >= 24}
+          onClick={handleAddScheduleSlot}
+        >
+          <Plus size={11} />
+          添加时段
+        </button>
+      </div>
+
+      {scheduleEnabled && (
+        <div className="schedule-status-line" role="status" data-testid="schedule-status-line">
+          {scheduleSummaryLine}
+        </div>
+      )}
+
+      {scheduleError && (
+        <div className="schedule-error-line" role="alert" data-testid="schedule-error-line">
+          {scheduleError}
+        </div>
+      )}
+
+      {scheduleSlots.length > 0 ? (
+        <div className="schedule-slot-list" data-testid="schedule-slot-list">
+          {scheduleSlots.map((slot, index) => (
+            <div key={slot.id} className="schedule-slot-row" data-testid={`schedule-slot-row-${index}`}>
+              <div className="schedule-slot-row__top">
+                <div className="schedule-time-range">
+                  <FocusSafeInput
+                    type="time"
+                    className="schedule-time-input"
+                    aria-label={`第 ${index + 1} 个时段开始时间`}
+                    data-testid={`schedule-slot-start-${index}`}
+                    value={slot.start_time}
+                    disabled={isGuestOnline}
+                    onChange={(e) =>
+                      handleUpdateScheduleSlot(slot.id, { start_time: e.target.value })
+                    }
+                  />
+                  <span className="schedule-time-sep">–</span>
+                  <FocusSafeInput
+                    type="time"
+                    className="schedule-time-input"
+                    aria-label={`第 ${index + 1} 个时段结束时间`}
+                    data-testid={`schedule-slot-end-${index}`}
+                    value={slot.end_time}
+                    disabled={isGuestOnline}
+                    onChange={(e) =>
+                      handleUpdateScheduleSlot(slot.id, { end_time: e.target.value })
+                    }
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="schedule-delete-btn"
+                  aria-label={`删除第 ${index + 1} 个时段`}
+                  data-testid={`schedule-slot-delete-${index}`}
+                  disabled={isGuestOnline}
+                  title="删除时段"
+                  onClick={() => handleRemoveScheduleSlot(slot.id)}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </div>
+              <div className="schedule-slot-row__checks">
+                <label className="schedule-check-label">
+                  <input
+                    type="checkbox"
+                    data-testid={`schedule-slot-greet-${index}`}
+                    checked={slot.greet_enabled}
+                    disabled={isGuestOnline}
+                    onChange={(e) =>
+                      handleUpdateScheduleSlot(slot.id, { greet_enabled: e.target.checked })
+                    }
+                  />
+                  <span>打招呼</span>
+                </label>
+                <label className="schedule-check-label">
+                  <input
+                    type="checkbox"
+                    data-testid={`schedule-slot-reply-${index}`}
+                    checked={slot.reply_enabled}
+                    disabled={isGuestOnline}
+                    onChange={(e) =>
+                      handleUpdateScheduleSlot(slot.id, { reply_enabled: e.target.checked })
+                    }
+                  />
+                  <span>回复</span>
+                </label>
+              </div>
+            </div>
+          ))}
+        </div>
+      ) : (
+        <div className="schedule-empty-hint">
+          勾选「定时运行」后可设置每日自动启停时段；不勾选时点击「开始托管」将立即开始。
+        </div>
+      )}
+    </section>
+  );
+
   return (
     <div className="tab-stack hosting-flow-stack">
-      {/* Step 1: One-Click Self-Check Card */}
+      {/* One-Click Self-Check Card */}
       <CollapsibleCard
         title="一键自检"
-        stepBadge="第一步"
         icon={<ClipboardCheck size={15} className="text-brand" />}
         open={step1Open}
         onToggle={setStep1Open}
-        ariaLabel="第一步：一键自检"
+        ariaLabel="一键自检"
         testId="step1-self-check-card"
       >
         <div className="card-body-toolbar">
@@ -1380,7 +1591,7 @@ export function HostingTab({
             />
             <span className="boss-status-text">
               {bossWindow.attached
-                ? `已吸附 · ${dockSideLabel}`
+                ? `跟随 BOSS 窗口 · ${dockSideLabel}`
                 : bossWindow.boss_running
                   ? '后台托盘隐藏中'
                   : '未检测到运行中的客户端'}
@@ -1431,9 +1642,9 @@ export function HostingTab({
             <RefreshCw size={12} className="spin" />
             <span>
               {busyAction === 'check'
-                ? '正在逐项自检并缓存 BOSS 在招岗位，完成后将自动展开第二步...'
+                ? '正在逐项自检并读取 BOSS 在招岗位，完成后将自动展开岗位映射...'
                 : busyAction === 'fetch_jobs'
-                  ? '正在拉取 BOSS 开放中岗位（最多 2 分钟）...'
+                  ? '正在读取 BOSS 开放中岗位（最多 2 分钟）...'
                   : '正在安装并检测虚拟副屏（最多 2 分钟）...'}
             </span>
           </div>
@@ -1486,22 +1697,22 @@ export function HostingTab({
               >
                 <div className="selfcheck-all-passed-banner__title">
                   <CheckCircle2 size={15} />
-                  <span>✅ 自检全部通过</span>
+                  <span>全部自检项已通过</span>
                 </div>
                 <div className="selfcheck-all-passed-banner__sub">
-                  {lightItems.length} 项环境检查与岗位缓存全部就绪
+                  {lightItems.length} 项环境检查与在招岗位全部就绪
                 </div>
               </div>
             )}
           </div>
         ) : (
           <div className="empty-hint">
-            点击「一键自检」逐项检查 BOSS 客户端、登录状态、页面控件读取、画面捕获与在招岗位；全部通过后自动进入第二步。
+            点击「一键自检」逐项检查 BOSS 客户端、账号登录、页面读取与在招岗位；全部通过后自动展开岗位映射。
           </div>
         )}
       </CollapsibleCard>
 
-      {/* Step 2: Open Job Mapping & Multi-Job Hosting Configuration */}
+      {/* Open Job Mapping & Multi-Job Hosting Configuration (with Scheduled Running directly above Start button) */}
       {isPlatformOnline && !isGuestOnline && (
         <BossJobMappingPanel
           platformStatus={platformStatus}
@@ -1514,6 +1725,7 @@ export function HostingTab({
           isHostingRunning={isRunning}
           startingHosting={busyAction === 'start'}
           open={step2Open}
+          scheduleSection={schedulePanelNode}
           onToggleOpen={setStep2Open}
           onFetchPublishedJobs={handleFetchPublishedJobs}
           onWakeBoss={handleWakeBoss}
@@ -1527,7 +1739,6 @@ export function HostingTab({
       {isOfflineMode && (
         <CollapsibleCard
           title="本机离线岗位目录（兜底）"
-          stepBadge="第二步"
           icon={<FolderOpen size={15} className="text-brand" />}
           open={offlineFallbackOpen}
           onToggle={setOfflineFallbackOpen}
@@ -1566,6 +1777,7 @@ export function HostingTab({
             jobTitle={quotaJobTitle}
             onNotify={onNotify}
           />
+          {schedulePanelNode}
           <button
             type="button"
             className="btn btn-primary full-width"
@@ -1578,12 +1790,7 @@ export function HostingTab({
         </CollapsibleCard>
       )}
 
-      {/* Step 3 Workbench — Strict Top-to-Bottom Order:
-          1. 运行看板 (Dashboard)
-          2. 托管操作 (Controls)
-          3. 候选人判断摘要 (Candidate Outcomes) */}
-
-      {/* Workbench Card 1 (Top): Run Dashboard with 本次 / 今日 / 累计 switch */}
+      {/* Unified Run Dashboard (Dashboard + Run Controls merged into one card) */}
       <CollapsibleCard
         title="运行看板"
         icon={<BarChart3 size={15} className="text-brand" />}
@@ -1592,6 +1799,17 @@ export function HostingTab({
         ariaLabel="运行看板"
         testId="workbench-dashboard-card"
       >
+        {/* Top Layer: Running Status + Scope Switcher + Current Job / Wordbook Summary */}
+        <div className="dashboard-top-status">
+          <div className="phase-pill" title={formattedCurrentStep} data-testid="dashboard-phase-pill">
+            <Activity size={12} />
+            <span>{formattedCurrentStep}</span>
+          </div>
+          {runStatus.hosting_mode === 'reply_only' && isActiveRun && (
+            <span className="cloud-pill cloud-pill--brand">纯自动回复挂机</span>
+          )}
+        </div>
+
         <div className="card-body-toolbar dashboard-toolbar">
           <div className="dashboard-scope-switch" role="group" aria-label="运行看板统计范围">
             {DASHBOARD_SCOPES.map((item) => (
@@ -1633,6 +1851,7 @@ export function HostingTab({
           </span>
         </div>
 
+        {/* Middle Layer: Metrics + Pause Hints + Manual Reminder Bar */}
         <div className="stats-dashboard" data-scope={dashboardScope}>
           <div className="stats-grid stats-grid--primary">
             <div className="stat-tile stat-tile--wide" aria-label={`列表判断 ${dashMetrics.judged} 次`}>
@@ -1678,6 +1897,16 @@ export function HostingTab({
           </div>
         </div>
 
+        {isPaused && runStatus.pause_reason === 'overlay_stuck_same_candidate' && (
+          <p role="status">上一张简历还未关闭。请返回 BOSS 推荐列表，再点「继续托管」。</p>
+        )}
+
+        {isPaused && runStatus.pause_reason === 'recommend_job_mapping_mismatch' && (
+          <p role="status">
+            自动切换 BOSS 推荐页岗位多轮重试未成功，已暂停以防串岗。请确认 BOSS「推荐」页顶部岗位下拉可正常展开后，再点「继续托管」。
+          </p>
+        )}
+
         <div className="manual-reminder-bar" data-testid="hosting-manual-reminder-bar">
           <span
             className={`manual-reminder-bar__text ${
@@ -1699,252 +1928,110 @@ export function HostingTab({
             {clearingReminders ? '清空中...' : '清空提醒'}
           </button>
         </div>
-      </CollapsibleCard>
 
-      {/* Workbench Card 2 (Middle): Run Controls */}
-      <CollapsibleCard
-        title="托管操作"
-        icon={<Sliders size={15} className="text-brand" />}
-        open={controlsOpen}
-        onToggle={setControlsOpen}
-        ariaLabel="托管操作"
-        testId="workbench-controls-card"
-      >
-        <div className="field-row">
-          <div className="field-group flex-1">
-            <div className="field-label">当前阶段</div>
-            <div className="phase-pill" title={formattedCurrentStep}>
-              <Activity size={12} />
-              <span>{formattedCurrentStep}</span>
-            </div>
-          </div>
-          {runStatus.hosting_mode === 'reply_only' && isActiveRun && (
-            <span className="cloud-pill cloud-pill--brand">纯自动回复挂机</span>
-          )}
-        </div>
+        {/* Bottom Layer: Run Control Buttons */}
+        <div className="dashboard-controls-section" data-testid="dashboard-controls-section">
+          <div className="control-grid">
+            {!isRunning && !isPaused ? (
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busyAction !== null || isGuestOnline}
+                onClick={() => {
+                  if (isPlatformOnline) {
+                    setStep2Open(true);
+                  } else {
+                    void handleOfflineStart();
+                  }
+                }}
+              >
+                <Play size={14} />
+                {isPlatformOnline ? '去选岗位启动' : '开始托管'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-warning"
+                disabled={busyAction !== null}
+                onClick={() => void handlePauseOrResume()}
+              >
+                {isPaused ? <Play size={14} /> : <Pause size={14} />}
+                {isPaused ? '继续托管' : '暂停托管'}
+              </button>
+            )}
 
-        {isPaused && runStatus.pause_reason === 'overlay_stuck_same_candidate' && (
-          <p role="status">上一张简历还未关闭。请返回 BOSS 推荐列表，再点「继续托管」。</p>
-        )}
-
-        {isPaused && runStatus.pause_reason === 'recommend_job_mapping_mismatch' && (
-          <p role="status">
-            自动切换 BOSS 推荐页岗位多轮重试未成功，已暂停以防串岗。请确认 BOSS「推荐」页顶部岗位下拉可正常展开后，再点「继续托管」。
-          </p>
-        )}
-
-        {/* Multi-Slot Scheduled Running Section (directly above start/continue hosting buttons) */}
-        <section className="schedule-panel" aria-label="定时运行设置" data-testid="hosting-schedule-panel">
-          <div className="schedule-panel__head">
-            <label className="schedule-switch-label">
-              <input
-                type="checkbox"
-                data-testid="schedule-enabled-toggle"
-                checked={scheduleEnabled}
-                disabled={isGuestOnline || scheduleSaving}
-                onChange={(e) => handleToggleScheduleEnabled(e.target.checked)}
-              />
-              <Clock size={13} className="text-brand" />
-              <span className="schedule-panel__title">定时运行</span>
-            </label>
             <button
               type="button"
-              className="btn btn-secondary btn-xs"
-              data-testid="schedule-add-slot-btn"
-              disabled={isGuestOnline || scheduleSlots.length >= 24}
-              onClick={handleAddScheduleSlot}
+              className="btn btn-danger"
+              disabled={(!isRunning && !isPaused) || busyAction !== null}
+              onClick={() => void handleStop()}
             >
-              <Plus size={11} />
-              添加时段
+              <Square size={13} />
+              终止
             </button>
-          </div>
 
-          {scheduleEnabled && (
-            <div className="schedule-status-line" role="status" data-testid="schedule-status-line">
-              {scheduleSummaryLine}
-            </div>
-          )}
-
-          {scheduleError && (
-            <div className="schedule-error-line" role="alert" data-testid="schedule-error-line">
-              {scheduleError}
-            </div>
-          )}
-
-          {scheduleSlots.length > 0 ? (
-            <div className="schedule-slot-list" data-testid="schedule-slot-list">
-              {scheduleSlots.map((slot, index) => (
-                <div key={slot.id} className="schedule-slot-row" data-testid={`schedule-slot-row-${index}`}>
-                  <div className="schedule-slot-row__top">
-                    <div className="schedule-time-range">
-                      <FocusSafeInput
-                        type="time"
-                        className="schedule-time-input"
-                        aria-label={`第 ${index + 1} 个时段开始时间`}
-                        data-testid={`schedule-slot-start-${index}`}
-                        value={slot.start_time}
-                        disabled={isGuestOnline}
-                        onChange={(e) =>
-                          handleUpdateScheduleSlot(slot.id, { start_time: e.target.value })
-                        }
-                      />
-                      <span className="schedule-time-sep">–</span>
-                      <FocusSafeInput
-                        type="time"
-                        className="schedule-time-input"
-                        aria-label={`第 ${index + 1} 个时段结束时间`}
-                        data-testid={`schedule-slot-end-${index}`}
-                        value={slot.end_time}
-                        disabled={isGuestOnline}
-                        onChange={(e) =>
-                          handleUpdateScheduleSlot(slot.id, { end_time: e.target.value })
-                        }
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      className="schedule-delete-btn"
-                      aria-label={`删除第 ${index + 1} 个时段`}
-                      data-testid={`schedule-slot-delete-${index}`}
-                      disabled={isGuestOnline}
-                      title="删除时段"
-                      onClick={() => handleRemoveScheduleSlot(slot.id)}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                  <div className="schedule-slot-row__checks">
-                    <label className="schedule-check-label">
-                      <input
-                        type="checkbox"
-                        data-testid={`schedule-slot-greet-${index}`}
-                        checked={slot.greet_enabled}
-                        disabled={isGuestOnline}
-                        onChange={(e) =>
-                          handleUpdateScheduleSlot(slot.id, { greet_enabled: e.target.checked })
-                        }
-                      />
-                      <span>打招呼</span>
-                    </label>
-                    <label className="schedule-check-label">
-                      <input
-                        type="checkbox"
-                        data-testid={`schedule-slot-reply-${index}`}
-                        checked={slot.reply_enabled}
-                        disabled={isGuestOnline}
-                        onChange={(e) =>
-                          handleUpdateScheduleSlot(slot.id, { reply_enabled: e.target.checked })
-                        }
-                      />
-                      <span>回复</span>
-                    </label>
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div className="schedule-empty-hint">
-              点击「添加时段」配置每日自动启停与打招呼/回复模式。
-            </div>
-          )}
-        </section>
-
-        <div className="control-grid">
-          {!isRunning && !isPaused ? (
             <button
               type="button"
-              className="btn btn-primary"
-              disabled={busyAction !== null || isGuestOnline}
-              onClick={() => {
-                if (isPlatformOnline) {
-                  setStep2Open(true);
-                } else {
-                  void handleOfflineStart();
-                }
-              }}
-            >
-              <Play size={14} />
-              {isPlatformOnline ? '配置并启动' : '开始托管'}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-warning"
+              className="btn btn-secondary"
               disabled={busyAction !== null}
-              onClick={() => void handlePauseOrResume()}
+              onClick={() => void handleSwitchDisplay()}
+              title={
+                isOnSecondaryDisplay
+                  ? '将 BOSS 窗口召回主屏并收起悬浮看板'
+                  : '优先切到外接副屏，需要时自动开启虚拟副屏'
+              }
             >
-              {isPaused ? <Play size={14} /> : <Pause size={14} />}
-              {isPaused ? '继续托管' : '暂停'}
+              <Monitor size={13} />
+              {busyAction === 'display'
+                ? '切换中...'
+                : isOnSecondaryDisplay
+                  ? '召回主屏'
+                  : '切换到副屏'}
+            </button>
+          </div>
+
+          <div className="force-action-row">
+            <button
+              type="button"
+              className="btn btn-sm full-width btn-force-outline"
+              disabled={isRunning || busyAction !== null || isGuestOnline}
+              title="清理已解决的提醒，不重置回推荐页顶部，直接从当前已打开的候选人简历开始评估打招呼"
+              onClick={() => void handleForceStartFromCurrentResume()}
+            >
+              <Zap size={13} />
+              {busyAction === 'force_start' ? '正在定位当前简历...' : '强制从当前开始打招呼'}
+            </button>
+          </div>
+
+          {onToggleHudBar && (
+            <button
+              type="button"
+              className={`btn btn-sm full-width hud-toggle-btn ${hudVisible ? 'btn-primary' : 'btn-secondary'}`}
+              disabled={busyAction !== null}
+              onClick={() => void onToggleHudBar(!hudVisible)}
+            >
+              <PanelTop size={13} />
+              {hudVisible ? '关闭悬浮看板' : '打开悬浮看板'}
             </button>
           )}
 
-          <button
-            type="button"
-            className="btn btn-danger"
-            disabled={(!isRunning && !isPaused) || busyAction !== null}
-            onClick={() => void handleStop()}
-          >
-            <Square size={13} />
-            终止
-          </button>
-
-          <button
-            type="button"
-            className="btn btn-secondary"
-            disabled={busyAction !== null}
-            onClick={() => void handleSwitchDisplay()}
-            title={
-              isOnSecondaryDisplay
-                ? '将 BOSS 窗口拉回主屏并收起悬浮条'
-                : '优先切到物理副屏，需要时自动启用已安装的虚拟副屏'
-            }
-          >
-            <Monitor size={13} />
-            {isOnSecondaryDisplay ? '拉回主屏' : '切换到副屏'}
-          </button>
+          {showVirtualDisplayInstall && (
+            <div className="display-single-bar">
+              <span className="display-single-hint">
+                当前仅 1 块主屏，安装虚拟副屏后即可一键切副屏后台运行。
+              </span>
+              <button
+                type="button"
+                className="btn btn-secondary btn-xs"
+                disabled={busyAction !== null}
+                onClick={() => void handleInstallVirtualDisplay()}
+              >
+                <MonitorUp size={11} />
+                安装虚拟副屏
+              </button>
+            </div>
+          )}
         </div>
-
-        <div className="force-action-row">
-          <button
-            type="button"
-            className="btn btn-sm full-width btn-force-outline"
-            disabled={isRunning || busyAction !== null || isGuestOnline}
-            title="清理残留异常告警，不重置回推荐页顶部第 1 张，直接从当前已打开的候选人简历（或当前浏览位置）开始评估打招呼并顺着往下一位推进"
-            onClick={() => void handleForceStartFromCurrentResume()}
-          >
-            <Zap size={13} />
-            {busyAction === 'force_start' ? '正在定位当前简历...' : '强制从当前开始打招呼'}
-          </button>
-        </div>
-
-        {onToggleHudBar && (
-          <button
-            type="button"
-            className={`btn btn-sm full-width hud-toggle-btn ${hudVisible ? 'btn-primary' : 'btn-secondary'}`}
-            disabled={busyAction !== null}
-            onClick={() => void onToggleHudBar(!hudVisible)}
-          >
-            <PanelTop size={13} />
-            {hudVisible ? '关闭主屏顶部悬浮看板条' : '切换到主屏顶部悬浮看板条'}
-          </button>
-        )}
-
-        {showVirtualDisplayInstall && (
-          <div className="display-single-bar">
-            <span className="display-single-hint">
-              当前仅 1 块主屏，安装虚拟副屏后即可一键切副屏托管。
-            </span>
-            <button
-              type="button"
-              className="btn btn-secondary btn-xs"
-              disabled={busyAction !== null}
-              onClick={() => void handleInstallVirtualDisplay()}
-            >
-              <MonitorUp size={11} />
-              安装虚拟副屏
-            </button>
-          </div>
-        )}
       </CollapsibleCard>
 
       {/* Workbench Card 3 (Bottom): Recent Candidate Decision Summaries */}

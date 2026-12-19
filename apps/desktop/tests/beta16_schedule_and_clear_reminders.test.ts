@@ -137,7 +137,17 @@ describe('0.3.1-beta.16 multi-slot schedule, clear manual reminders, and UI guar
           active_wordbook: null,
         } as ComponentProps<typeof HostingTab>['platformStatus'],
         selectorCatalog: null,
-        publishedJobs: [],
+        publishedJobs: [
+          {
+            key: 'boss-id:job-1',
+            title: '测试岗位A',
+            company: '测试企业A',
+            city: '上海',
+            salary: '10-15K',
+            status: 'active',
+            status_label: '开放中',
+          },
+        ],
         publishedJobsMeta: null,
         takeoverCount: 1,
         initialScheduleConfig: {
@@ -173,10 +183,10 @@ describe('0.3.1-beta.16 multi-slot schedule, clear manual reminders, and UI guar
       };
 
       const hostingHtml = renderToStaticMarkup(createElement(Hosting, hostingProps));
-      // Schedule panel appears directly above the start/continue control-grid inside 托管操作 body
+      // Schedule panel appears inside 岗位映射 directly above 开始托管 button (beta.17 Req 3)
       const schedIdx = hostingHtml.indexOf('data-testid="hosting-schedule-panel"');
-      const ctrlIdx = hostingHtml.indexOf('class="control-grid"');
-      assert.ok(schedIdx > 0 && ctrlIdx > schedIdx, 'schedule panel must render above control-grid');
+      const startBtnIdx = hostingHtml.indexOf('step2-start-btn');
+      assert.ok(schedIdx > 0 && startBtnIdx > schedIdx, 'schedule panel must render above step2-start-btn');
       assert.match(hostingHtml, /定时运行/);
       assert.match(hostingHtml, /添加时段/);
       assert.match(hostingHtml, /当前定时运行中：09:00–12:00（打招呼 \+ 回复）/);

@@ -49,6 +49,7 @@ export interface BossJobMappingPanelProps {
   isHostingRunning?: boolean;
   startingHosting?: boolean;
   open?: boolean;
+  scheduleSection?: React.ReactNode;
   onToggleOpen?: (nextOpen: boolean) => void;
   onFetchPublishedJobs: () => Promise<void>;
   onWakeBoss: () => Promise<void>;
@@ -186,6 +187,7 @@ export function BossJobMappingPanel({
   isHostingRunning = false,
   startingHosting = false,
   open,
+  scheduleSection,
   onToggleOpen,
   onFetchPublishedJobs,
   onWakeBoss,
@@ -586,12 +588,11 @@ export function BossJobMappingPanel({
   return (
     <CollapsibleCard
       title="岗位映射填写"
-      stepBadge="第二步"
       icon={<Briefcase size={15} className="text-brand" />}
       open={open}
       onToggle={onToggleOpen}
       className="boss-mapping-card"
-      ariaLabel="第二步：岗位映射填写"
+      ariaLabel="岗位映射填写"
       testId="step2-job-mapping-card"
     >
       <div className="card-body-toolbar">
@@ -631,7 +632,7 @@ export function BossJobMappingPanel({
         <span>
           {isHostingRunning
             ? '托管运行中：暂停后可调整各岗位映射或剩余招呼目标数量'
-            : '直接复用自检缓存的在招岗位；支持多岗独立勾选自动回复、自动招呼与目标数量'}
+            : '直接复用已读取的在招岗位；支持多岗独立勾选自动回复、自动招呼与目标数量'}
         </span>
       </div>
 
@@ -647,7 +648,7 @@ export function BossJobMappingPanel({
             {publishedJobsLoading
               ? '正在读取 BOSS 岗位…'
               : publishedJobsMeta?.message ||
-                '请先完成第一步「一键自检」（或点击「拉取岗位」）获取当前 BOSS 已上架在招岗位。'}
+                '请先完成「一键自检」（或点击「拉取岗位」）获取当前 BOSS 已上架在招岗位。'}
           </div>
           <div className="btn-inline">
             {(publishedJobsMeta?.action_hint === 'wake_boss' ||
@@ -924,6 +925,7 @@ export function BossJobMappingPanel({
               {' · '}
               自动回复 <strong>{autoReplyCount}</strong> 岗
             </div>
+            {scheduleSection}
             <button
               type="button"
               className="btn btn-primary full-width step2-start-btn"

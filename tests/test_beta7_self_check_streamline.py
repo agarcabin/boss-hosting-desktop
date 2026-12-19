@@ -28,6 +28,7 @@ import updater as updater_mod  # noqa: E402
 
 
 EXPECTED_9_SELF_CHECK_IDS = [
+    "bootstrap_self_check",
     "boss_proc",
     "boss_login",
     "uia3",

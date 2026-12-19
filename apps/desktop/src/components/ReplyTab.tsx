@@ -168,7 +168,7 @@ export function ReplyTab({
 }: ReplyTabProps): React.JSX.Element {
   const [subTab, setSubTab] = useState<ReplySubTab>(initialSubTab);
   const [filter, setFilter] = useState<ReplyFilter>('all');
-  const [scope, setScope] = useState<RecordScope>('recent');
+  const [scope, setScope] = useState<RecordScope>('today');
   const [page, setPage] = useState(0);
   const [replyStatus, setReplyStatus] = useState<ReplyHostingStatus | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -190,7 +190,7 @@ export function ReplyTab({
   const readRecords = useCallback(
     () =>
       ipc.replyRecordsList({
-        records_account: recordsAccount,
+        ...(recordsAccount ? { records_account: recordsAccount } : {}),
         scope,
         limit: RECORDS_PAGE_SIZE,
         offset: page * RECORDS_PAGE_SIZE,
@@ -810,7 +810,7 @@ export function ReplyTab({
               </div>
               <div className="kv-row">
                 <span className="kv-label">自动回复岗位开关</span>
-                <span className="kv-val">请在「托管」页第二步按在招岗位独立勾选</span>
+                <span className="kv-val">请在「托管」页「岗位映射填写」按在招岗位独立勾选</span>
               </div>
             </div>
           </CollapsibleCard>

@@ -1,12 +1,12 @@
 {
   "name": "boss-hosting-desktop",
   "private": true,
-  "version": "0.3.1-beta.16",
+  "version": "0.3.1-beta.17",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/pinyin.test.ts tests/auth_gate.test.ts tests/wordbook_notice.test.ts tests/tabs_and_hud.test.ts tests/log_tools.test.ts tests/beta5_force_and_reply.test.ts tests/beta6_codex_15_findings.test.ts tests/greeting_quota_contract.test.ts tests/item92_record_metadata.test.ts tests/records_first.test.ts tests/beta6_stage2_ui.test.ts tests/wave2a_ui_features.test.ts tests/beta13_hud_and_reply_ui.test.ts tests/beta14_first_launch_dock_sync.test.ts tests/beta15_ui_polish_and_metrics.test.ts tests/beta16_schedule_and_clear_reminders.test.ts",
+    "test": "node --test tests/pinyin.test.ts tests/auth_gate.test.ts tests/wordbook_notice.test.ts tests/tabs_and_hud.test.ts tests/log_tools.test.ts tests/beta5_force_and_reply.test.ts tests/beta6_codex_15_findings.test.ts tests/greeting_quota_contract.test.ts tests/item92_record_metadata.test.ts tests/records_first.test.ts tests/beta6_stage2_ui.test.ts tests/wave2a_ui_features.test.ts tests/beta13_hud_and_reply_ui.test.ts tests/beta14_first_launch_dock_sync.test.ts tests/beta15_ui_polish_and_metrics.test.ts tests/beta16_schedule_and_clear_reminders.test.ts tests/beta17_ui_and_selfcheck.test.ts",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri"

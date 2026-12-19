@@ -7,10 +7,15 @@
 //!   so mouse clicks pass through, foreground focus is never stolen, the overlay never
 //!   appears in Alt+Tab/taskbar, and Sidecar UIA / `PrintWindow` are completely unaffected.
 //! - Uses premultiplied 32-bit BGRA DIB + `UpdateLayeredWindow` with DPI scaling.
-//! - Front-fast, back-slow adaptive progress bar driven by `recommended_duration_ms`
-//!   (default 4500ms): reaches ~75% in the first 40% of estimated duration, decelerates
-//!   smoothly toward 94% ceiling while waiting, then sprints to 100% and fades out over ~280ms
-//!   on `phase: "finished"`.
+//! - Three-phase S-shaped adaptive progress bar (`slow -> accelerate -> slow`) driven by
+//!   `recommended_duration_ms` (default 4500ms):
+//!   - Startup (`0 .. min(1000ms, 25% of est)`): gentle low-speed rise `0% -> 13%` matching the
+//!     1.0s "启动自检程序" step.
+//!   - Middle acceleration (`startup_end .. 78% of est`): smooth S-curve surge `13% -> 81%` matching
+//!     the rapid sequential self-check steps.
+//!   - Tail crawl (`78% of est .. ∞`): smooth deceleration `81% -> 91%` at `est`, then gentle
+//!     asymptotic crawl toward `95.5%` while waiting for real completion, before sprinting to
+//!     `100%` and fading out over ~280ms on `phase: "finished"`.
 //! - Guaranteed cleanup on `finished`, 30s safety timeout, Sidecar disconnect, or app exit.
 
 use std::sync::{Arc, Mutex};
@@ -139,10 +144,14 @@ fn parse_window_rect(win: &Value) -> Option<PhysicalRect> {
     None
 }
 
-/// Front-fast, back-slow adaptive progress curve in `[0.0, 0.94]`:
-/// - `0% .. 40%` of `recommended_ms`: quadratic ease-out from `0.00` to `0.75`.
-/// - `40% .. 100%` of `recommended_ms`: smooth deceleration from `0.75` to `0.90`.
-/// - `> 100%` of `recommended_ms`: slow asymptotic crawl approaching `0.94` ceiling.
+/// Three-phase S-shaped adaptive progress curve (`slow -> accelerate -> slow`) in `[0.0, 0.955]`:
+/// - Phase 1 (Slow startup, `0 .. start_end`, where `start_end = min(1000ms, est * 0.25)`):
+///   low-speed smooth rise from `0.00` to `0.13` (matches the 1.0s "启动自检程序" step).
+/// - Phase 2 (Accelerated middle, `start_end .. est * 0.78`):
+///   smooth accelerated surge from `0.13` to `0.81` (matches rapid sequential check steps).
+/// - Phase 3 (Slow tail, `est * 0.78 .. est` then `> est`):
+///   gentle deceleration from `0.81` to `0.91`, then soft asymptotic crawl toward `0.955`
+///   without ever stalling backwards or reaching `1.0` before real completion.
 pub fn compute_adaptive_progress(elapsed_ms: f64, recommended_ms: f64) -> f64 {
     if elapsed_ms <= 0.0 {
         return 0.0;
@@ -151,17 +160,35 @@ pub fn compute_adaptive_progress(elapsed_ms: f64, recommended_ms: f64) -> f64 {
         MIN_RECOMMENDED_DURATION_MS as f64,
         MAX_RECOMMENDED_DURATION_MS as f64,
     );
-    let fast_end = est * 0.40;
-    if elapsed_ms <= fast_end {
-        let u = (elapsed_ms / fast_end).clamp(0.0, 1.0);
-        return 0.75 * (1.0 - (1.0 - u) * (1.0 - u));
+    let start_end = (est * 0.22).max(260.0);
+    let mid_end = (est * 0.78).max(start_end + 300.0);
+
+    // Phase 1: Slow startup (0.00 -> 0.13)
+    if elapsed_ms <= start_end {
+        let u = (elapsed_ms / start_end).clamp(0.0, 1.0);
+        // Smooth ease-in blend: visibly moves from frame 1 while staying slow.
+        let eased = 0.40 * u + 0.60 * u * u;
+        return 0.13 * eased;
     }
+
+    // Phase 2: Accelerated middle (0.13 -> 0.81)
+    if elapsed_ms <= mid_end {
+        let u = ((elapsed_ms - start_end) / (mid_end - start_end)).clamp(0.0, 1.0);
+        let smoothstep = u * u * (3.0 - 2.0 * u);
+        let eased = 0.20 * u + 0.80 * smoothstep;
+        return 0.13 + 0.68 * eased;
+    }
+
+    // Phase 3a: Tail deceleration (0.81 -> 0.91)
     if elapsed_ms <= est {
-        let u = ((elapsed_ms - fast_end) / (est - fast_end)).clamp(0.0, 1.0);
-        return 0.75 + 0.15 * (1.0 - (1.0 - u) * (1.0 - u));
+        let u = ((elapsed_ms - mid_end) / (est - mid_end)).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - u) * (1.0 - u);
+        return 0.81 + 0.10 * eased;
     }
+
+    // Phase 3b: Overtime asymptotic crawl (0.91 -> 0.955 ceiling)
     let over = (elapsed_ms - est) / est;
-    (0.90 + 0.04 * (1.0 - (-over * 1.2).exp())).clamp(0.90, 0.94)
+    (0.91 + 0.045 * (1.0 - (-over * 0.85).exp())).clamp(0.91, 0.955)
 }
 
 /// Completion sprint & fade-out curve over `FINISH_ANIMATION_MS` (~280ms).
@@ -1016,21 +1043,53 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn test_adaptive_progress_is_front_fast_back_slow_and_capped_at_94_percent() {
-        let est = 4500.0;
-        let p0 = compute_adaptive_progress(0.0, est);
-        let p20 = compute_adaptive_progress(est * 0.20, est);
-        let p40 = compute_adaptive_progress(est * 0.40, est);
-        let p100 = compute_adaptive_progress(est, est);
-        let p300 = compute_adaptive_progress(est * 3.0, est);
-        let p_long = compute_adaptive_progress(est * 20.0, est);
+    fn test_adaptive_progress_is_slow_accelerate_slow_monotonic_and_capped() {
+        for est in [1200.0_f64, 4500.0, 10000.0, 30000.0] {
+            let start_end = (est * 0.22).max(260.0);
+            let mid_end = (est * 0.78).max(start_end + 300.0);
 
-        assert_eq!(p0, 0.0);
-        assert!(p20 > 0.50 && p20 < 0.70, "p20={p20}");
-        assert!((p40 - 0.75).abs() < 1e-6, "p40={p40}");
-        assert!((p100 - 0.90).abs() < 1e-6, "p100={p100}");
-        assert!(p300 > 0.90 && p300 <= 0.94, "p300={p300}");
-        assert!(p_long <= 0.94, "must never exceed 94% before finish: {p_long}");
+            let p0 = compute_adaptive_progress(0.0, est);
+            let p_start = compute_adaptive_progress(start_end, est);
+            let p_mid = compute_adaptive_progress(mid_end, est);
+            let p_est = compute_adaptive_progress(est, est);
+            let p_over = compute_adaptive_progress(est * 3.0, est);
+            let p_long = compute_adaptive_progress(est * 20.0, est);
+
+            assert_eq!(p0, 0.0);
+            assert!((p_start - 0.13).abs() < 1e-6, "est={est} p_start={p_start}");
+            assert!((p_mid - 0.81).abs() < 1e-6, "est={est} p_mid={p_mid}");
+            assert!((p_est - 0.91).abs() < 1e-6, "est={est} p_est={p_est}");
+            assert!(p_over > 0.91 && p_over <= 0.955, "est={est} p_over={p_over}");
+            assert!(
+                p_long <= 0.955,
+                "must never exceed 95.5% before finish: est={est} p_long={p_long}"
+            );
+
+            // Verify 3-segment velocity profile: Phase 1 (slow) < Phase 2 (fast) > Phase 3 (slow)
+            let v_phase1 = (p_start - p0) / start_end;
+            let v_phase2 = (p_mid - p_start) / (mid_end - start_end);
+            let v_phase3 = (p_est - p_mid) / (est - mid_end);
+            assert!(
+                v_phase1 < v_phase2,
+                "Phase 1 must be slower than Phase 2: est={est} v1={v_phase1} v2={v_phase2}"
+            );
+            assert!(
+                v_phase3 < v_phase2,
+                "Phase 3 must be slower than Phase 2: est={est} v3={v_phase3} v2={v_phase2}"
+            );
+
+            // Verify strict monotonic non-decreasing across dense samples (0 .. 2.5 * est)
+            let mut prev = 0.0;
+            for step in 1..=250 {
+                let t = est * 2.5 * (step as f64) / 250.0;
+                let val = compute_adaptive_progress(t, est);
+                assert!(
+                    val >= prev,
+                    "progress regressed at est={est} t={t}: {val} < {prev}"
+                );
+                prev = val;
+            }
+        }
     }
 
     #[test]

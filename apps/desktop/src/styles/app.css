@@ -6129,6 +6129,24 @@ body.is-hud-window #root {
   color: #b45309;
 }
 
+/* Unified Run Dashboard: top phase bar & bottom run controls section */
+.dashboard-top-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dashboard-controls-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .selfcheck-all-passed-banner {
     animation: none;

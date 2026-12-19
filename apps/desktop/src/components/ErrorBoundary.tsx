@@ -1,5 +1,5 @@
 import React from 'react';
-import { AlertTriangle, Bug, RotateCw } from 'lucide-react';
+import { AlertTriangle, MessageSquareWarning, RotateCw } from 'lucide-react';
 import { ipc } from '../lib/ipc';
 
 interface ErrorBoundaryProps {
@@ -93,7 +93,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
             <h2 className="error-boundary-card__title">界面遇到意外异常</h2>
           </div>
           <p className="error-boundary-card__desc">
-            托管内核未受影响，系统已尝试自动脱敏上报该异常，您可以重新加载界面或手动补充上报。
+            托管服务未受影响，系统已尝试自动脱敏反馈该异常，您可以重新加载界面或手动补充反馈。
           </p>
           {this.state.errorMessage && (
             <div className="error-boundary-card__detail">{this.state.errorMessage}</div>
@@ -108,8 +108,8 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
               disabled={this.state.submitting}
               onClick={() => void this.handleManualSubmit()}
             >
-              <Bug size={13} />
-              {this.state.submitting ? '正在上报...' : '重新上报'}
+              <MessageSquareWarning size={13} />
+              {this.state.submitting ? '正在提交...' : '重新提交反馈'}
             </button>
             <button
               type="button"

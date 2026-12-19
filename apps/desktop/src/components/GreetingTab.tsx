@@ -104,7 +104,7 @@ export function GreetingTab({
 }: GreetingTabProps): React.JSX.Element {
   const [subTab, setSubTab] = useState<GreetingSubTab>(initialSubTab);
   const [filter, setFilter] = useState<DecisionFilter>('all');
-  const [scope, setScope] = useState<RecordScope>('recent');
+  const [scope, setScope] = useState<RecordScope>('today');
   const [page, setPage] = useState(0);
   const [summaryCopied, setSummaryCopied] = useState<boolean>(false);
   const [refreshingWb, setRefreshingWb] = useState<boolean>(false);
@@ -127,7 +127,7 @@ export function GreetingTab({
     null;
 
   const readRecords = useCallback(() => ipc.runGreetingRecords({
-    records_account: recordsAccount,
+    ...(recordsAccount ? { records_account: recordsAccount } : {}),
     decision: filter,
     scope,
     limit: RECORDS_PAGE_SIZE,
@@ -551,7 +551,7 @@ export function GreetingTab({
           {items.length > 0 && (
             <div className="record-footer-hint">
               <UserCheck size={11} />
-              <span>已保留 BOSS 候选人原名与判定原因便于复盘调优（凭据与联系方式自动过滤）。</span>
+              <span>已保留 BOSS 候选人原名与判定原因便于复盘调优（敏感信息与联系方式已自动隐藏）。</span>
             </div>
           )}
         </CollapsibleCard>

@@ -197,11 +197,11 @@ export function ResumeScreenshotModal({
         if (res.ok && res.data_url) {
           setLocalDataUrl(res.data_url);
         } else {
-          setLocalLoadNote(res.message || '本地缓存截图不可用');
+          setLocalLoadNote(res.message || '本地简历截图暂不可用');
         }
       })
       .catch(() => {
-        if (active) setLocalLoadNote('读取本地缓存截图失败');
+        if (active) setLocalLoadNote('读取本地简历截图失败');
       })
       .finally(() => {
         if (active) setLoadingLocal(false);
@@ -416,7 +416,7 @@ export function ResumeScreenshotModal({
         <div className="resume-modal-viewport">
           {loadingLocal ? (
             <div className="resume-fallback-box" role="status">
-              <span>正在加载本地简历截图缓存...</span>
+              <span>正在加载本地简历截图...</span>
             </div>
           ) : resolvedImage.src ? (
             <div className="resume-stage-scroll">

@@ -1,9 +1,12 @@
 import type { SelfCheckProgressItem } from '../types/ipc';
 
+export const SELF_CHECK_BOOTSTRAP_STEP_ID = 'bootstrap_self_check';
+export const SELF_CHECK_BOOTSTRAP_STEP_MS = 1000;
 export const SELF_CHECK_STEP_ANIMATION_MS = 460;
 export const SELF_CHECK_ALL_PASSED_DWELL_MS = 700;
 
 export const ORDERED_SELF_CHECK_STEP_IDS = [
+  'bootstrap_self_check',
   'boss_proc',
   'boss_login',
   'uia3',
@@ -15,13 +18,54 @@ export const ORDERED_SELF_CHECK_STEP_IDS = [
   'boss_published_jobs',
 ] as const;
 
+export function isBootstrapSelfCheckStep(item: Pick<SelfCheckProgressItem, 'id' | 'key'> | undefined): boolean {
+  if (!item) return false;
+  return item.id === SELF_CHECK_BOOTSTRAP_STEP_ID || item.key === SELF_CHECK_BOOTSTRAP_STEP_ID;
+}
+
+export function stepAnimationDurationMs(
+  item: Pick<SelfCheckProgressItem, 'id' | 'key'> | undefined,
+  defaultStepMs = SELF_CHECK_STEP_ANIMATION_MS,
+): number {
+  return isBootstrapSelfCheckStep(item) ? SELF_CHECK_BOOTSTRAP_STEP_MS : defaultStepMs;
+}
+
+export function createBootstrapSelfCheckStep(
+  status: SelfCheckProgressItem['status'] = 'pending',
+): SelfCheckProgressItem {
+  return {
+    id: SELF_CHECK_BOOTSTRAP_STEP_ID,
+    key: SELF_CHECK_BOOTSTRAP_STEP_ID,
+    title: '启动自检程序',
+    label: '启动自检程序',
+    status,
+    detail:
+      status === 'passed'
+        ? '自检程序已就绪'
+        : status === 'running'
+          ? '正在启动自检程序...'
+          : '等待检查',
+    will_navigate: false,
+  };
+}
+
+export function normalizeSelfCheckItems(items: SelfCheckProgressItem[]): SelfCheckProgressItem[] {
+  if (items.length === 0) return [];
+  const hasBootstrap = items.some((it) => isBootstrapSelfCheckStep(it));
+  if (hasBootstrap) {
+    return items.map((it) => ({ ...it }));
+  }
+  return [createBootstrapSelfCheckStep('passed'), ...items.map((it) => ({ ...it }))];
+}
+
 export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
   return [
+    createBootstrapSelfCheckStep('running'),
     {
       id: 'boss_proc',
       key: 'boss_proc',
-      title: 'BOSS 客户端运行状态',
-      label: 'BOSS 客户端运行状态',
+      title: 'BOSS 客户端状态',
+      label: 'BOSS 客户端状态',
       status: 'pending',
       detail: '等待检查',
       will_navigate: false,
@@ -29,8 +73,8 @@ export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
     {
       id: 'boss_login',
       key: 'boss_login',
-      title: 'BOSS 工作台登录状态',
-      label: 'BOSS 工作台登录状态',
+      title: 'BOSS 账号登录状态',
+      label: 'BOSS 账号登录状态',
       status: 'pending',
       detail: '等待检查',
       will_navigate: false,
@@ -38,8 +82,8 @@ export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
     {
       id: 'uia3',
       key: 'uia3',
-      title: '页面控件读取',
-      label: '页面控件读取',
+      title: '页面内容读取',
+      label: '页面内容读取',
       status: 'pending',
       detail: '等待检查',
       will_navigate: false,
@@ -47,8 +91,8 @@ export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
     {
       id: 'screenshot',
       key: 'screenshot',
-      title: '页面画面捕获',
-      label: '页面画面捕获',
+      title: '简历画面读取',
+      label: '简历画面读取',
       status: 'pending',
       detail: '等待检查',
       will_navigate: false,
@@ -56,8 +100,8 @@ export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
     {
       id: 'anomaly',
       key: 'anomaly',
-      title: '页面异常 / 人机验证',
-      label: '页面异常 / 人机验证',
+      title: '页面状态检查',
+      label: '页面状态检查',
       status: 'pending',
       detail: '等待检查',
       will_navigate: false,
@@ -65,8 +109,8 @@ export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
     {
       id: 'secondary_display',
       key: 'secondary_display',
-      title: '副屏 / 虚拟副屏检测',
-      label: '副屏 / 虚拟副屏检测',
+      title: '副屏环境检查',
+      label: '副屏环境检查',
       status: 'pending',
       detail: '等待检查',
       will_navigate: false,
@@ -74,8 +118,8 @@ export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
     {
       id: 'config',
       key: 'config',
-      title: '智能分析与云端服务',
-      label: '智能分析与云端服务',
+      title: '云端服务状态',
+      label: '云端服务状态',
       status: 'pending',
       detail: '等待检查',
       will_navigate: false,
@@ -83,8 +127,8 @@ export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
     {
       id: 'cloud_jobs',
       key: 'cloud_jobs',
-      title: '拉取云端岗位',
-      label: '拉取云端岗位',
+      title: '同步云端岗位',
+      label: '同步云端岗位',
       status: 'pending',
       detail: '等待检查',
       will_navigate: false,
@@ -92,8 +136,8 @@ export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
     {
       id: 'boss_published_jobs',
       key: 'boss_published_jobs',
-      title: '拉取 BOSS 岗位',
-      label: '拉取 BOSS 岗位',
+      title: '读取 BOSS 在招岗位',
+      label: '读取 BOSS 在招岗位',
       status: 'pending',
       detail: '等待检查',
       will_navigate: true,
@@ -143,7 +187,7 @@ export function createActiveVisualQueue(
 ): SelfCheckVisualQueueState {
   const items =
     initialItems && initialItems.length > 0
-      ? initialItems.map((it) => ({ ...it }))
+      ? normalizeSelfCheckItems(initialItems)
       : createDefaultSelfCheckSteps();
   return {
     animating: true,
@@ -160,7 +204,8 @@ export function createActiveVisualQueue(
 /**
  * Advance the visual stepping queue strictly gated by both:
  * 1) Real backend truth (never turns green before backend reports `passed`);
- * 2) Pacing budget (`stepDurationMs`, default 460ms) so fast back-to-back passes
+ * 2) Pacing budget (`1000ms` for the leading `bootstrap_self_check` step,
+ *    `stepDurationMs` default 460ms for subsequent steps) so fast back-to-back passes
  *    animate smoothly one-by-one rather than flashing all green simultaneously.
  * Any failed item halts stepping immediately on that item in red.
  */
@@ -172,7 +217,7 @@ export function advanceVisualQueue(
 ): SelfCheckVisualQueueState {
   const items =
     backendItems && backendItems.length > 0
-      ? backendItems
+      ? normalizeSelfCheckItems(backendItems)
       : prev.backendItems;
 
   if (items.length === 0) {
@@ -215,17 +260,26 @@ export function advanceVisualQueue(
 
   const currentTruth = items[cursor];
   const elapsed = nowMs - prev.stepEnteredAt;
+  const requiredMs = stepAnimationDurationMs(currentTruth, stepDurationMs);
+  const bootstrapReady = isBootstrapSelfCheckStep(currentTruth) && currentTruth.status !== 'failed';
 
-  // Only advance when backend actually passed this item AND the minimum animation step dwell has elapsed.
-  if (currentTruth.status === 'passed' && elapsed >= stepDurationMs) {
+  // Only advance when backend actually passed this item (or bootstrap 1s dwell finished) AND dwell elapsed.
+  if ((currentTruth.status === 'passed' || bootstrapReady) && elapsed >= requiredMs) {
+    const updatedItems = bootstrapReady && currentTruth.status !== 'passed'
+      ? items.map((it, idx) =>
+          idx === cursor
+            ? { ...it, status: 'passed' as const, detail: '自检程序已就绪' }
+            : it,
+        )
+      : items;
     const nextCursor = cursor + 1;
     // Check if the newly entered item has already failed on the backend.
-    if (nextCursor < items.length && items[nextCursor].status === 'failed') {
+    if (nextCursor < updatedItems.length && updatedItems[nextCursor].status === 'failed') {
       return {
         ...prev,
         animating: false,
         settled: false,
-        backendItems: items,
+        backendItems: updatedItems,
         cursor: nextCursor,
         stepEnteredAt: nowMs,
         failedIndex: nextCursor,
@@ -233,13 +287,13 @@ export function advanceVisualQueue(
         allPassedAt: null,
       };
     }
-    if (nextCursor >= items.length) {
+    if (nextCursor >= updatedItems.length) {
       return {
         ...prev,
         animating: false,
         settled: false,
-        backendItems: items,
-        cursor: items.length,
+        backendItems: updatedItems,
+        cursor: updatedItems.length,
         stepEnteredAt: nowMs,
         failedIndex: null,
         visualAllPassed: true,
@@ -250,7 +304,7 @@ export function advanceVisualQueue(
       ...prev,
       animating: true,
       settled: false,
-      backendItems: items,
+      backendItems: updatedItems,
       cursor: nextCursor,
       stepEnteredAt: nowMs,
       failedIndex: null,

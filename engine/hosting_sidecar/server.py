@@ -92,6 +92,33 @@ PUSH_EVENT_METHODS = frozenset({
     "event.boss_jobs_fetch_state",
 })
 
+# Slow UIA / display / network RPC methods executed on worker threads inside
+# `serve_connection` so lightweight RPCs (`schedule.config.save/get`,
+# `run.greeting_records`, `reply.records.list`, `records.account`,
+# `system.health`, `reminders.clear_manual`, `run.status`) are NEVER starved
+# or timed out by head-of-line blocking on the single Named Pipe connection.
+ASYNC_RPC_METHODS = frozenset(
+    {
+        "run.switch_display",
+        "display.install_virtual_display",
+        "display.verify_switch",
+        "system.self_check",
+        "boss.fetch_published_jobs",
+        "boss.fetch_daily_performance",
+        "boss.sync_yesterday_performance",
+        "run.start",
+        "run.force_start_from_current_resume",
+        "reply.force_current_dialog",
+        "followup.start",
+        "followup.stop",
+        "updater.check",
+        "updater.download",
+        "updater.apply",
+        "system.wake_boss",
+        "boss.recall_to_primary",
+    }
+)
+
 _DEFAULT_BOSS_JOBS_FETCH_DURATION_MS = 4500
 _MAX_BOSS_JOBS_FETCH_TIMING_SAMPLES = 20
 
@@ -243,8 +270,10 @@ class SidecarServer:
         self._followup_sched_thread: threading.Thread | None = None
         self._hosting_sched_interval_seconds: float = 12.0
         self._hosting_sched_stop = threading.Event()
+        self._hosting_sched_wake = threading.Event()
         self._hosting_sched_thread: threading.Thread | None = None
         self._hosting_sched_lock = threading.Lock()
+        self._rpc_async_sem = threading.BoundedSemaphore(8)
         self._schedule_managed_run: bool = False
         self._schedule_managed_mode: str | None = None
         self._active_loop_review_cleared_baseline: tuple[str, int] | None = None
@@ -496,7 +525,12 @@ class SidecarServer:
                 self.followup_controller.check_scheduled_trigger()
 
     def _hosting_scheduler_loop(self) -> None:
-        while not self._hosting_sched_stop.wait(self._hosting_sched_interval_seconds):
+        while not self._hosting_sched_stop.is_set():
+            woke = self._hosting_sched_wake.wait(self._hosting_sched_interval_seconds)
+            if self._hosting_sched_stop.is_set():
+                break
+            if woke:
+                self._hosting_sched_wake.clear()
             with contextlib.suppress(Exception):
                 self.check_hosting_schedule_tick()
 
@@ -506,6 +540,7 @@ class SidecarServer:
         self._retry_flush_stop.set()
         self._followup_sched_stop.set()
         self._hosting_sched_stop.set()
+        self._hosting_sched_wake.set()
         self._bg_perf_stop.set()
         with self._lock:
             thread = self._retry_flush_thread
@@ -1130,10 +1165,68 @@ class SidecarServer:
 
     # ------------------------------------------------------------------ Connection Loop & Auth Gate
 
+    def _execute_and_write_rpc(
+        self,
+        conn: protocol.RpcConnection,
+        req_id: Any,
+        method: str,
+        params: dict[str, Any],
+        *,
+        desktop_wire: bool,
+    ) -> None:
+        try:
+            result = self._dispatch_for_client(method, params, desktop_wire=desktop_wire)
+            if req_id is not None:
+                conn.write_line(protocol.encode_message(protocol.make_response(req_id, result)))
+        except protocol.ProtocolError as exc:
+            with contextlib.suppress(OSError, BrokenPipeError):
+                conn.write_line(
+                    protocol.encode_message(protocol.make_error(req_id, exc.code, exc.message, exc.data))
+                )
+        except FileNotFoundError as exc:
+            with contextlib.suppress(OSError, BrokenPipeError):
+                conn.write_line(
+                    protocol.encode_message(protocol.make_error(req_id, protocol.NOT_FOUND, str(exc)))
+                )
+        except platform_mod.PlatformClientError as exc:
+            err_code = protocol.AUTH_REQUIRED if exc.status_code == 401 else protocol.INTERNAL_ERROR
+            with contextlib.suppress(OSError, BrokenPipeError):
+                conn.write_line(
+                    protocol.encode_message(
+                        protocol.make_error(req_id, err_code, str(exc), exc.to_dict())
+                    )
+                )
+        except ValueError as exc:
+            with contextlib.suppress(OSError, BrokenPipeError):
+                conn.write_line(
+                    protocol.encode_message(protocol.make_error(req_id, protocol.INVALID_PARAMS, str(exc)))
+                )
+        except Exception as exc:
+            self._safe_auto_report(
+                trigger_stage=error_reporter_mod.infer_stage_from_rpc_method(
+                    method if isinstance(method, str) else ""
+                ),
+                error_type="rpc_error",
+                severity="error",
+                title=f"RPC 执行异常（{method}）：{type(exc).__name__}",
+                message=str(exc),
+                context_json={"rpc_method": str(method or "")},
+            )
+            with contextlib.suppress(OSError, BrokenPipeError):
+                conn.write_line(
+                    protocol.encode_message(protocol.make_error(req_id, protocol.INTERNAL_ERROR, str(exc)))
+                )
+
     def serve_connection(self, conn: protocol.RpcConnection) -> None:
-        """Serve one NDJSON JSON-RPC 2.0 connection with strict first-frame auth.hello."""
+        """Serve one NDJSON JSON-RPC 2.0 connection with strict first-frame auth.hello.
+
+        Slow UIA / display / network RPCs (``ASYNC_RPC_METHODS``) run in background
+        worker threads so lightweight RPCs (schedule save, record queries, health,
+        reminders) are never starved on the single Named Pipe connection.
+        """
         authenticated = False
         desktop_wire = False
+        async_sem = getattr(self, "_rpc_async_sem", None) or threading.BoundedSemaphore(8)
         try:
             while True:
                 raw = conn.read_line()
@@ -1207,41 +1300,40 @@ class SidecarServer:
                         )
                         continue
 
-                    result = self._dispatch_for_client(method, params, desktop_wire=desktop_wire)
-                    if req_id is not None:
-                        conn.write_line(protocol.encode_message(protocol.make_response(req_id, result)))
+                    if method in ASYNC_RPC_METHODS:
+                        def _run_async(
+                            _req_id: Any = req_id,
+                            _method: str = method,
+                            _params: dict[str, Any] = params,
+                            _desktop_wire: bool = desktop_wire,
+                        ) -> None:
+                            async_sem.acquire()
+                            try:
+                                self._execute_and_write_rpc(
+                                    conn,
+                                    _req_id,
+                                    _method,
+                                    _params,
+                                    desktop_wire=_desktop_wire,
+                                )
+                            finally:
+                                async_sem.release()
+
+                        threading.Thread(
+                            target=_run_async,
+                            name=f"rpc-async-{method}",
+                            daemon=True,
+                        ).start()
+                        continue
+
+                    self._execute_and_write_rpc(conn, req_id, method, params, desktop_wire=desktop_wire)
                 except protocol.ProtocolError as exc:
                     conn.write_line(
                         protocol.encode_message(protocol.make_error(req_id, exc.code, exc.message, exc.data))
                     )
                     if not authenticated:
                         break
-                except FileNotFoundError as exc:
-                    conn.write_line(
-                        protocol.encode_message(protocol.make_error(req_id, protocol.NOT_FOUND, str(exc)))
-                    )
-                except platform_mod.PlatformClientError as exc:
-                    err_code = protocol.AUTH_REQUIRED if exc.status_code == 401 else protocol.INTERNAL_ERROR
-                    conn.write_line(
-                        protocol.encode_message(
-                            protocol.make_error(req_id, err_code, str(exc), exc.to_dict())
-                        )
-                    )
-                except ValueError as exc:
-                    conn.write_line(
-                        protocol.encode_message(protocol.make_error(req_id, protocol.INVALID_PARAMS, str(exc)))
-                    )
                 except Exception as exc:
-                    self._safe_auto_report(
-                        trigger_stage=error_reporter_mod.infer_stage_from_rpc_method(
-                            method if isinstance(method, str) else ""
-                        ),
-                        error_type="rpc_error",
-                        severity="error",
-                        title=f"RPC 执行异常（{method}）：{type(exc).__name__}",
-                        message=str(exc),
-                        context_json={"rpc_method": str(method or "")},
-                    )
                     conn.write_line(
                         protocol.encode_message(protocol.make_error(req_id, protocol.INTERNAL_ERROR, str(exc)))
                     )
@@ -2598,32 +2690,37 @@ class SidecarServer:
 
     def _build_self_check_items(self, report: dict[str, Any]) -> list[dict[str, Any]]:
         state_name = str(report.get("state") or "not_running")
-        main_procs = int(report.get("main_process_count") or 0)
         doc_count = int(report.get("document_count") or 0)
         items: list[dict[str, Any]] = [
             {
+                "key": "bootstrap_self_check",
+                "label": "启动自检程序",
+                "status": "pass",
+                "detail": "自检程序已就绪",
+            },
+            {
                 "key": "boss_proc",
-                "label": "BOSS 客户端运行状态",
+                "label": "BOSS 客户端状态",
                 "status": "pass" if state_name != "not_running" else "fail",
                 "detail": (
-                    f"BOSS 客户端运行正常（{self._boss_state_summary(state_name)}）"
+                    f"BOSS 客户端已启动（{self._boss_state_summary(state_name)}）"
                     if state_name != "not_running"
-                    else "未运行，请点击「唤起 BOSS」"
+                    else "未检测到运行中的客户端，请点击「唤起 BOSS」"
                 ),
                 **({"action": "wake_boss"} if state_name == "not_running" else {}),
             },
             {
                 "key": "boss_login",
-                "label": "BOSS 工作台登录状态",
+                "label": "BOSS 账号登录状态",
                 "status": "pass" if state_name == "workbench_ready" else ("warn" if state_name in ("login_page", "tray_hidden") else "fail"),
-                "detail": self._boss_state_summary(state_name),
+                "detail": "BOSS 账号已登录" if state_name == "workbench_ready" else self._boss_state_summary(state_name),
             },
             {
                 "key": "uia3",
-                "label": "页面控件读取",
+                "label": "页面内容读取",
                 "status": "pass" if doc_count > 0 else "warn",
                 "detail": (
-                    f"已连接 {doc_count} 个工作台页面"
+                    "页面内容读取正常"
                     if doc_count > 0
                     else "暂未读取到工作台页面（进入推荐或消息页后自动就绪）"
                 ),
@@ -2634,9 +2731,9 @@ class SidecarServer:
             items.append(
                 {
                     "key": "screenshot",
-                    "label": "页面画面捕获",
+                    "label": "简历画面读取",
                     "status": "pass" if shot.get("ok") else "warn",
-                    "detail": "页面画面捕获正常" if shot.get("ok") else "页面画面捕获异常，请确认 BOSS 窗口未被遮挡或最小化",
+                    "detail": "简历画面读取正常" if shot.get("ok") else "简历画面读取异常，请确认 BOSS 窗口未被遮挡或最小化",
                 }
             )
         active_alert = report.get("active_alert")
@@ -2644,7 +2741,7 @@ class SidecarServer:
             items.append(
                 {
                     "key": "anomaly",
-                    "label": "页面异常 / 人机验证",
+                    "label": "页面状态检查",
                     "status": "fail",
                     "detail": str(active_alert.get("title") or active_alert.get("code") or "存在未解除异常"),
                 }
@@ -2668,7 +2765,7 @@ class SidecarServer:
             display_status = "pass"
             if physical_secondary:
                 display_detail = (
-                    f"已检测到 {len(monitors)} 块显示器，实体副屏已就绪（{res_part}，实体副屏不干涉），可随时手动切副屏"
+                    f"副屏环境正常（{len(monitors)} 块显示器，{res_part}，实体副屏不干涉），可随时切副屏"
                 )
             elif align_status in ("virtual_display_aligned", "virtual_display_already_aligned"):
                 first_t = (vdd_alignment.get("virtual_targets") or [{}])[0]
@@ -2677,26 +2774,26 @@ class SidecarServer:
                 aligned_h = int(first_t.get("height") or sec_h)
                 aligned_res = f"{aligned_w}x{aligned_h}{dpi_txt}" if aligned_w > 0 and aligned_h > 0 else res_part
                 display_detail = (
-                    f"已检测到 {len(monitors)} 块显示器，虚拟副屏已对齐主屏（{aligned_res}），可随时手动切副屏"
+                    f"副屏环境正常（虚拟副屏已对齐主屏 {aligned_res}），可随时切副屏"
                 )
             elif align_status == "virtual_display_align_fallback":
                 display_detail = (
-                    f"已检测到 {len(monitors)} 块显示器，虚拟副屏已就绪（{res_part}，已兼容降级），可随时手动切副屏"
+                    f"副屏环境正常（虚拟副屏已就绪 {res_part}），可随时切副屏"
                 )
             else:
                 display_detail = (
-                    f"已检测到 {len(monitors)} 块显示器，虚拟副屏已就绪（{res_part}），可随时手动切副屏"
+                    f"副屏环境正常（{len(monitors)} 块显示器，{res_part}），可随时切副屏"
                 )
         elif report.get("vdd_driver_installed"):
             display_status = "pass"
-            display_detail = "虚拟副屏驱动已安装，需要切副屏时自动启用"
+            display_detail = "副屏环境正常，切换副屏时将自动开启虚拟副屏"
         else:
             display_status = "warn"
-            display_detail = "虚拟副屏未安装（可选），安装驱动后即可切到副屏"
+            display_detail = "虚拟副屏未安装（可选），安装后即可切换至副屏后台运行"
             display_action = "install_virtual_display"
         disp_item: dict[str, Any] = {
             "key": "secondary_display",
-            "label": "副屏 / 虚拟副屏检测",
+            "label": "副屏环境检查",
             "status": display_status,
             "detail": display_detail,
         }
@@ -2711,23 +2808,23 @@ class SidecarServer:
         cloud_rag_ready = self.platform_client.can_use_cloud_rag()
         ai_ok = bool(cfg_view["configured"] or cloud_ai_ready or cloud_rag_ready)
         if cloud_ai_ready and cloud_rag_ready:
-            config_detail = "已登录云端平台，云端知识库与智能分析服务已就绪"
+            config_detail = "云端服务已就绪"
         elif cloud_ai_ready:
-            config_detail = "已登录云端平台，智能分析服务已就绪"
+            config_detail = "智能分析服务已就绪"
         elif cloud_rag_ready:
             config_detail = (
-                "已登录云端平台，云端知识库与本机智能分析已就绪"
+                "云端知识库与智能分析已就绪"
                 if cfg_view["llm"]["api_key_set"]
-                else "已登录云端平台，云端知识库已就绪（智能分析待开通）"
+                else "云端知识库已就绪（智能分析待开通）"
             )
         elif cfg_view["configured"]:
-            config_detail = "已完成本机加密配置"
+            config_detail = "本机服务配置已就绪"
         else:
-            config_detail = "尚未配置服务凭据，请登录云端平台或在「设置 → 高级设置」填写"
+            config_detail = "尚未登录云端账号或完成服务配置，请登录后重试"
         items.append(
             {
                 "key": "config",
-                "label": "智能分析与云端服务",
+                "label": "云端服务状态",
                 "status": "pass" if ai_ok else "warn",
                 "detail": config_detail,
             }
@@ -2737,7 +2834,7 @@ class SidecarServer:
             items.append(
                 {
                     "key": "cloud_jobs",
-                    "label": "拉取云端岗位",
+                    "label": "同步云端岗位",
                     "status": "pass" if cloud_meta.get("ok", True) else "fail",
                     "detail": str(cloud_meta.get("detail") or "云端岗位检查完成"),
                 }
@@ -2749,19 +2846,19 @@ class SidecarServer:
             pub_count = len(pub_jobs) if isinstance(pub_jobs, list) else int(pub_meta.get("total_count") or 0)
             if pub_meta.get("ok") and pub_count > 0:
                 pub_status = "pass"
-                pub_detail = f"已拉取 {pub_count} 个已发布在招岗位（账号：{pub_meta.get('account_label') or '当前BOSS账号'}）"
+                pub_detail = f"BOSS 在招岗位已读取（{pub_count} 个）"
                 pub_action = ""
             elif state_name != "workbench_ready":
                 pub_status = "warn"
-                pub_detail = str(pub_meta.get("message") or "BOSS 登录后将自动拉取已发布岗位")
+                pub_detail = str(pub_meta.get("message") or "BOSS 登录后将自动读取在招岗位")
                 pub_action = str(pub_meta.get("action_hint") or "")
             else:
                 pub_status = "warn"
-                pub_detail = str(pub_meta.get("message") or "未读取到在招岗位，请进入「职位管理」后点击重试")
+                pub_detail = str(pub_meta.get("message") or "暂未读取到在招岗位，请进入「职位管理」后点击重试")
                 pub_action = "fetch_published_jobs"
             item_pub: dict[str, Any] = {
                 "key": "boss_published_jobs",
-                "label": "拉取 BOSS 岗位",
+                "label": "读取 BOSS 在招岗位",
                 "status": pub_status,
                 "detail": pub_detail,
             }
@@ -2848,18 +2945,19 @@ class SidecarServer:
         allow_navigation: bool,
     ) -> list[dict[str, Any]]:
         steps: list[dict[str, Any]] = [
-            {"id": "boss_proc", "key": "boss_proc", "title": "BOSS 客户端运行状态", "label": "BOSS 客户端运行状态", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
-            {"id": "boss_login", "key": "boss_login", "title": "BOSS 工作台登录状态", "label": "BOSS 工作台登录状态", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
-            {"id": "uia3", "key": "uia3", "title": "页面控件读取", "label": "页面控件读取", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
+            {"id": "bootstrap_self_check", "key": "bootstrap_self_check", "title": "启动自检程序", "label": "启动自检程序", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
+            {"id": "boss_proc", "key": "boss_proc", "title": "BOSS 客户端状态", "label": "BOSS 客户端状态", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
+            {"id": "boss_login", "key": "boss_login", "title": "BOSS 账号登录状态", "label": "BOSS 账号登录状态", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
+            {"id": "uia3", "key": "uia3", "title": "页面内容读取", "label": "页面内容读取", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
         ]
         if include_screenshot:
-            steps.append({"id": "screenshot", "key": "screenshot", "title": "页面画面捕获", "label": "页面画面捕获", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
-        steps.append({"id": "anomaly", "key": "anomaly", "title": "页面异常 / 人机验证", "label": "页面异常 / 人机验证", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
-        steps.append({"id": "secondary_display", "key": "secondary_display", "title": "副屏 / 虚拟副屏检测", "label": "副屏 / 虚拟副屏检测", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
-        steps.append({"id": "config", "key": "config", "title": "智能分析与云端服务", "label": "智能分析与云端服务", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
-        steps.append({"id": "cloud_jobs", "key": "cloud_jobs", "title": "拉取云端岗位", "label": "拉取云端岗位", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
+            steps.append({"id": "screenshot", "key": "screenshot", "title": "简历画面读取", "label": "简历画面读取", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
+        steps.append({"id": "anomaly", "key": "anomaly", "title": "页面状态检查", "label": "页面状态检查", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
+        steps.append({"id": "secondary_display", "key": "secondary_display", "title": "副屏环境检查", "label": "副屏环境检查", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
+        steps.append({"id": "config", "key": "config", "title": "云端服务状态", "label": "云端服务状态", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
+        steps.append({"id": "cloud_jobs", "key": "cloud_jobs", "title": "同步云端岗位", "label": "同步云端岗位", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
         if fetch_jobs_flag:
-            steps.append({"id": "boss_published_jobs", "key": "boss_published_jobs", "title": "拉取 BOSS 岗位", "label": "拉取 BOSS 岗位", "status": "pending", "detail": "等待检查", "will_navigate": bool(allow_navigation), "duration_ms": None})
+            steps.append({"id": "boss_published_jobs", "key": "boss_published_jobs", "title": "读取 BOSS 在招岗位", "label": "读取 BOSS 在招岗位", "status": "pending", "detail": "等待检查", "will_navigate": bool(allow_navigation), "duration_ms": None})
         with self._lock:
             self._self_check_state = {
                 "running": True,
@@ -2937,12 +3035,25 @@ class SidecarServer:
             t0 = time.monotonic()
             self_check_boss_window = self._resolve_boss_window_rect(None)
             self._update_self_check_step(
-                "boss_proc",
+                "bootstrap_self_check",
                 status="running",
-                detail="正在检测 BOSS 客户端进程...",
+                detail="正在启动自检程序...",
                 boss_window=self_check_boss_window,
             )
-            # Start BOSS native fetch overlay immediately when Step 1 (boss_proc) lights up
+            self._update_self_check_step(
+                "bootstrap_self_check",
+                status="passed",
+                detail="自检程序已就绪",
+                duration_ms=0,
+                boss_window=self_check_boss_window,
+            )
+            self._update_self_check_step(
+                "boss_proc",
+                status="running",
+                detail="正在检测 BOSS 客户端状态...",
+                boss_window=self_check_boss_window,
+            )
+            # Start BOSS native fetch overlay immediately when self-check begins
             # and keep it covering BOSS seamlessly until self-check finishes/fails/cancels.
             self.emit_event(
                 "event.boss_jobs_fetch_state",
@@ -2977,47 +3088,46 @@ class SidecarServer:
                         },
                     )
                 state_name_now = str(report.get("state") or "not_running")
-                main_procs_now = int(report.get("main_process_count") or 0)
                 doc_count_now = int(report.get("document_count") or 0)
                 self._update_self_check_step(
                     "boss_proc",
                     status="passed" if state_name_now != "not_running" else "failed",
                     detail=(
-                        f"BOSS 客户端运行正常（{self._boss_state_summary(state_name_now)}）"
+                        "BOSS 客户端已启动"
                         if state_name_now != "not_running"
-                        else "未运行，请点击「唤起 BOSS」"
+                        else "未检测到运行中的客户端，请点击「唤起 BOSS」"
                     ),
                     duration_ms=dt_base_ms,
                     boss_window=boss_win_rect,
                 )
-                self._update_self_check_step("boss_login", status="running", detail="正在检测 BOSS 登录状态...", boss_window=boss_win_rect)
+                self._update_self_check_step("boss_login", status="running", detail="正在检查 BOSS 账号登录状态...", boss_window=boss_win_rect)
                 self._update_self_check_step(
                     "boss_login",
                     status="passed" if state_name_now == "workbench_ready" else "failed",
-                    detail=self._boss_state_summary(state_name_now),
+                    detail="BOSS 账号已登录" if state_name_now == "workbench_ready" else self._boss_state_summary(state_name_now),
                     duration_ms=dt_base_ms,
                     boss_window=boss_win_rect,
                 )
-                self._update_self_check_step("uia3", status="running", detail="正在检测页面控件读取...", boss_window=boss_win_rect)
+                self._update_self_check_step("uia3", status="running", detail="正在检查页面内容读取...", boss_window=boss_win_rect)
                 self._update_self_check_step(
                     "uia3",
                     status="passed" if doc_count_now > 0 else "failed",
-                    detail=f"已连接 {doc_count_now} 个工作台页面" if doc_count_now > 0 else "暂未读取到工作台页面",
+                    detail="页面内容读取正常" if doc_count_now > 0 else "暂未读取到工作台页面",
                     duration_ms=dt_base_ms,
                     boss_window=boss_win_rect,
                 )
                 if include_screenshot:
-                    self._update_self_check_step("screenshot", status="running", detail="正在检测页面画面捕获...", boss_window=boss_win_rect)
+                    self._update_self_check_step("screenshot", status="running", detail="正在检查简历画面读取...", boss_window=boss_win_rect)
                     shot_now = report.get("screenshot_check") or {}
                     self._update_self_check_step(
                         "screenshot",
                         status="passed" if shot_now.get("ok") else "failed",
-                        detail="页面画面捕获正常" if shot_now.get("ok") else "页面画面捕获异常，请确认 BOSS 窗口未被遮挡或最小化",
+                        detail="简历画面读取正常" if shot_now.get("ok") else "简历画面读取异常，请确认 BOSS 窗口未被遮挡或最小化",
                         duration_ms=dt_base_ms,
                         boss_window=boss_win_rect,
                     )
                 t_anom = time.monotonic()
-                self._update_self_check_step("anomaly", status="running", detail="正在检查安全验证与异常弹窗...", boss_window=boss_win_rect)
+                self._update_self_check_step("anomaly", status="running", detail="正在检查页面状态与安全验证...", boss_window=boss_win_rect)
                 anomaly_check = self.anomaly_monitor.clear_if_resolved(
                     run_id=self._active_run_id,
                     check_screenshot=False,
@@ -3029,7 +3139,7 @@ class SidecarServer:
                 detail=(
                     str(active_alert.get("title") or active_alert.get("code") or "存在未解除异常")
                     if isinstance(active_alert, dict)
-                    else "未检测到滑块/人机验证或页面异常"
+                    else "页面状态正常"
                 ),
                 duration_ms=int((time.monotonic() - t_anom) * 1000),
                 boss_window=boss_win_rect,
@@ -3044,7 +3154,7 @@ class SidecarServer:
 
             # 1) Monitor topology & virtual display readiness check ONLY (never auto-moves BOSS to secondary)
             t_disp = time.monotonic()
-            self._update_self_check_step("secondary_display", status="running", detail="正在检测副屏与虚拟副屏驱动...", boss_window=boss_win_rect)
+            self._update_self_check_step("secondary_display", status="running", detail="正在检查副屏环境...", boss_window=boss_win_rect)
             monitors = report.get("monitors")
             if not isinstance(monitors, list):
                 try:
@@ -3111,17 +3221,17 @@ class SidecarServer:
             align_st = str(vdd_alignment.get("status") or "")
             if secondary_available:
                 if phys_sec_now:
-                    sec_step_detail = f"已检测到 {len(monitors)} 块显示器，实体副屏已就绪（实体副屏不干涉）"
+                    sec_step_detail = f"副屏环境正常（已检测到 {len(monitors)} 块屏幕，实体副屏不干涉）"
                 elif align_st in ("virtual_display_aligned", "virtual_display_already_aligned"):
-                    sec_step_detail = f"已检测到 {len(monitors)} 块显示器，{vdd_alignment.get('message') or '虚拟副屏已对齐主屏'}"
+                    sec_step_detail = f"副屏环境正常（{vdd_alignment.get('message') or '虚拟副屏已对齐主屏'}）"
                 elif align_st == "virtual_display_align_fallback":
-                    sec_step_detail = f"已检测到 {len(monitors)} 块显示器，虚拟副屏已就绪（已兼容降级）"
+                    sec_step_detail = f"副屏环境正常（虚拟副屏已就绪）"
                 else:
-                    sec_step_detail = f"已检测到 {len(monitors)} 块显示器，副屏已就绪"
+                    sec_step_detail = f"副屏环境正常（已检测到 {len(monitors)} 块屏幕）"
             elif report["vdd_driver_installed"]:
-                sec_step_detail = "虚拟副屏驱动已安装，需要切副屏时自动启用"
+                sec_step_detail = "副屏环境正常，切换副屏时将自动开启虚拟副屏"
             else:
-                sec_step_detail = "虚拟副屏未安装（可选，不影响主屏托管）"
+                sec_step_detail = "暂未安装虚拟副屏（可选，不影响主屏托管）"
             self._update_self_check_step(
                 "secondary_display",
                 status="passed",
@@ -3132,26 +3242,26 @@ class SidecarServer:
 
             # 2) AI & cloud knowledge base credentials check
             t_cfg = time.monotonic()
-            self._update_self_check_step("config", status="running", detail="正在检查智能分析与云端服务...", boss_window=boss_win_rect)
+            self._update_self_check_step("config", status="running", detail="正在检查云端服务状态...", boss_window=boss_win_rect)
             cfg_view_now = self._format_config_response(self.provider.get_settings(), platform_client=self.platform_client)
             ai_ok_now = bool(cfg_view_now["configured"] or self.platform_client.can_use_cloud_ai() or self.platform_client.can_use_cloud_rag())
             self._update_self_check_step(
                 "config",
                 status="passed" if ai_ok_now else "failed",
-                detail="云端知识库与智能分析服务已就绪" if ai_ok_now else "尚未配置云端登录或本机服务凭据",
+                detail="云端服务已就绪" if ai_ok_now else "尚未登录云端账号或完成服务配置",
                 duration_ms=int((time.monotonic() - t_cfg) * 1000),
                 boss_window=boss_win_rect,
             )
 
-            # 3) Second-to-last fixed step: cloud_jobs (拉取云端岗位)
+            # 3) Second-to-last fixed step: cloud_jobs (同步云端岗位)
             t_cloud = time.monotonic()
-            self._update_self_check_step("cloud_jobs", status="running", detail="正在拉取云端企业与岗位目录...", boss_window=boss_win_rect)
+            self._update_self_check_step("cloud_jobs", status="running", detail="正在同步云端岗位...", boss_window=boss_win_rect)
             cloud_ok = True
             cloud_company_count = 0
             cloud_job_count = 0
             cloud_detail = ""
             if self.platform_client.offline_mode:
-                cloud_detail = "本机离线模式，跳过云端岗位拉取"
+                cloud_detail = "本机离线模式，跳过云端岗位同步"
             elif not self.platform_client.is_authenticated:
                 cloud_detail = "未登录云端平台，登录后自动同步云端岗位"
             else:
@@ -3159,10 +3269,10 @@ class SidecarServer:
                     cat = self.platform_client.get_selector_catalog(active_only=True)
                     cloud_company_count = int(cat.get("company_count") or len(cat.get("items") or []))
                     cloud_job_count = int(cat.get("job_count") or 0)
-                    cloud_detail = f"已拉取 {cloud_company_count} 家企业、{cloud_job_count} 个云端岗位"
+                    cloud_detail = f"云端岗位已同步（{cloud_job_count} 个）"
                 except Exception as exc:
                     cloud_ok = False
-                    cloud_detail = f"云端岗位拉取失败：{type(exc).__name__}"
+                    cloud_detail = "云端岗位同步暂未成功，请稍后重试"
             dt_cloud_ms = int((time.monotonic() - t_cloud) * 1000)
             report["cloud_jobs_count"] = cloud_job_count
             report["cloud_jobs_meta"] = {
@@ -3214,9 +3324,9 @@ class SidecarServer:
                     "boss_published_jobs",
                     status="passed" if (pub_cnt > 0 or not hasattr(self.boss, "fetch_published_jobs")) else ("passed" if pub_ok else "failed"),
                     detail=(
-                        f"已读取 {pub_cnt} 个已上架在招岗位"
+                        f"BOSS 在招岗位已读取（{pub_cnt} 个）"
                         if pub_cnt > 0
-                        else str((report.get("published_jobs_meta") or {}).get("message") or "当前未读取到在招岗位")
+                        else str((report.get("published_jobs_meta") or {}).get("message") or "当前暂未读取到在招岗位")
                     ),
                     duration_ms=int((time.monotonic() - t_jobs) * 1000),
                     boss_window=boss_win_rect,
@@ -5744,43 +5854,66 @@ class SidecarServer:
     def _switch_to_secondary_display(self) -> dict[str, Any]:
         import virtual_display as vdd_mod
 
-        list_monitors = getattr(self.boss, "list_display_monitors", None)
-        monitors = list(list_monitors()) if callable(list_monitors) else []
-        first_secondary = next((m for m in monitors if not m.get("is_primary")), None)
-        physical = self._physical_secondary_monitors(monitors)
-        if physical and physical[0] != first_secondary:
-            # The adapter otherwise chooses the first secondary, which may be virtual.
-            state = self.boss.detect_state(ax_timeout_s=0.2)
-            hwnd = int((state.get("window") or {}).get("hwnd") or 0)
-            if not hwnd:
-                return {"ok": False, "code": "boss_window_not_found", "message": "请先唤起 BOSS 主窗口"}
-            result = dict(self.boss.backend.move_window_to_monitor(hwnd, physical[0]))
-            if result.get("ok") and result.get("device") == physical[0].get("device"):
-                self.boss.detect_state(ax_timeout_s=0.2)
-                return {**result, "secondary_display_available": True, "message": "BOSS 已切换至物理副屏"}
-            return {"ok": False, "code": "switch_failed", "message": "BOSS 未能切换至物理副屏"}
+        def _bounded_switch_display(target: str) -> dict[str, Any]:
+            acquired = self._boss_ui_lock.acquire(timeout=2.0)
+            try:
+                return dict(self.boss.switch_display(target=target))
+            finally:
+                if acquired:
+                    self._boss_ui_lock.release()
 
-        if not physical and first_secondary is not None and os.name == "nt":
-            with contextlib.suppress(Exception):
-                vdd_mod.sync_virtual_display_to_primary(
-                    monitors=monitors,
-                    target_device=str(first_secondary.get("device") or "") or None,
-                    logger=self.log,
-                )
-
-        result = dict(self.boss.switch_display(target="secondary"))
-        if physical or result.get("ok") or result.get("code") != "no_secondary_display":
-            return result
-        if not self._vdd_driver_status_safe().get("installed"):
-            return {**result, "message": "未检测到物理副屏，请先安装虚拟副屏驱动"}
-
-        hwnd = int(getattr(getattr(self.boss, "bound_window", None), "hwnd", 0) or 0)
         try:
-            vdd_mod.activate_virtual_display(hwnd=hwnd)
-        except vdd_mod.VirtualDisplayError as exc:
-            code = str(exc)
-            return {**result, "code": code.split(":", 1)[0], "message": vdd_mod.describe_error(code)}
-        return dict(self.boss.switch_display(target="secondary"))
+            list_monitors = getattr(self.boss, "list_display_monitors", None)
+            monitors = list(list_monitors()) if callable(list_monitors) else []
+            first_secondary = next((m for m in monitors if not m.get("is_primary")), None)
+            physical = self._physical_secondary_monitors(monitors)
+            if physical and physical[0] != first_secondary:
+                # The adapter otherwise chooses the first secondary, which may be virtual.
+                acquired = self._boss_ui_lock.acquire(timeout=2.0)
+                try:
+                    state = self.boss.detect_state(ax_timeout_s=0.2)
+                    hwnd = int((state.get("window") or {}).get("hwnd") or 0)
+                    if not hwnd:
+                        return {"ok": False, "code": "boss_window_not_found", "message": "请先唤起 BOSS 客户端窗口"}
+                    result = dict(self.boss.backend.move_window_to_monitor(hwnd, physical[0]))
+                    if result.get("ok") and result.get("device") == physical[0].get("device"):
+                        self.boss.detect_state(ax_timeout_s=0.2)
+                        return {**result, "secondary_display_available": True, "message": "BOSS 已切换至外接副屏"}
+                    return {"ok": False, "code": "switch_failed", "message": "BOSS 未能切换至外接副屏"}
+                finally:
+                    if acquired:
+                        self._boss_ui_lock.release()
+
+            # Virtual display alignment & activation do NOT touch BOSS UIA and must never
+            # hold `_boss_ui_lock` (preventing contention with active hosting loops).
+            if not physical and first_secondary is not None and os.name == "nt":
+                with contextlib.suppress(Exception):
+                    vdd_mod.sync_virtual_display_to_primary(
+                        monitors=monitors,
+                        target_device=str(first_secondary.get("device") or "") or None,
+                        logger=self.log,
+                    )
+
+            result = _bounded_switch_display("secondary")
+            if physical or result.get("ok") or result.get("code") != "no_secondary_display":
+                return result
+            if not self._vdd_driver_status_safe().get("installed"):
+                return {**result, "message": "未检测到外接副屏，请先在「一键自检」或「设置」中安装虚拟副屏"}
+
+            hwnd = int(getattr(getattr(self.boss, "bound_window", None), "hwnd", 0) or 0)
+            try:
+                vdd_mod.activate_virtual_display(hwnd=hwnd)
+            except vdd_mod.VirtualDisplayError as exc:
+                code = str(exc)
+                return {**result, "code": code.split(":", 1)[0], "message": vdd_mod.describe_error(code)}
+            return _bounded_switch_display("secondary")
+        except Exception as exc:
+            self.log("warn", "boss_electron", f"switch_to_secondary_display_error={type(exc).__name__}:{exc}")
+            return {
+                "ok": False,
+                "code": "switch_failed",
+                "message": "切换副屏暂未成功，请确认副屏已就绪后重试",
+            }
 
     def _rpc_run_switch_display(self, params: dict[str, Any]) -> dict[str, Any]:
         run_id = params.get("run_id") or self._active_run_id
@@ -5813,10 +5946,14 @@ class SidecarServer:
         # Standby & active runs both switch directly via BOSS Electron HWND + Win32 monitor enumeration.
         target_arg = str(params.get("target") or "").strip().lower() or None
         if target_arg == "secondary":
-            with self._boss_ui_lock:
-                result = self._switch_to_secondary_display()
+            result = self._switch_to_secondary_display()
         else:
-            result = dict(self.boss.switch_display(target=target_arg))
+            acquired = self._boss_ui_lock.acquire(timeout=2.0)
+            try:
+                result = dict(self.boss.switch_display(target=target_arg))
+            finally:
+                if acquired:
+                    self._boss_ui_lock.release()
         # Defensive guard: target=='primary' must never fail with no_secondary_display on single-monitor hosts.
         if target_arg == "primary" and not result.get("ok") and str(result.get("code") or "") == "no_secondary_display":
             recall_fn = getattr(self.boss, "recall_to_primary", None)
@@ -6183,7 +6320,8 @@ class SidecarServer:
         limit = max(1, min(300, int(params.get("limit") or 100)))
         offset = max(0, int(params.get("offset") or 0))
         name_store, owner, account_key = self._business_record_access(strict=True, require_native=True)
-        if params.get("records_account", account_key) != account_key:
+        requested_account = str(params.get("records_account") or "").strip()
+        if requested_account and requested_account != account_key:
             raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         counts = {"all": 0, "sent": 0, "skipped": 0, "review": 0, "unknown": 0}
         ambiguous_ids = set()
@@ -6192,20 +6330,32 @@ class SidecarServer:
         with contextlib.closing(self._open_ledger()) as db:
             db.create_function("record_business_date", 1, self._timestamp_to_cn_date)
             db.execute("BEGIN")
-            recent = db.execute("""SELECT runs.run_id FROM runs
+            source = self._greeting_record_source(db)
+            recent_nonempty = db.execute(
+                f"""SELECT run_id FROM ({source})
+                    WHERE record_owner = ? AND record_owner <> '' AND run_id IS NOT NULL AND run_id <> ''
+                    GROUP BY run_id
+                    ORDER BY MAX(COALESCE(JULIANDAY(assessed_at), 0)) DESC, MAX(ordinal) DESC
+                    LIMIT 1""",
+                (account_key,),
+            ).fetchone()
+            recent = recent_nonempty or db.execute("""SELECT runs.run_id FROM runs
                 WHERE EXISTS (SELECT 1 FROM greeting_record_owners ownership
                               WHERE ownership.run_id = runs.run_id AND ownership.owner = ? AND ownership.owner <> '')
                 ORDER BY started_at DESC, rowid DESC LIMIT 1""", (account_key,)).fetchone()
             active_run = getattr(self, "_active_run_id", None)
-            active_owned = account_key and active_run and db.execute(
-                "SELECT 1 FROM greeting_record_owners WHERE run_id = ? AND owner = ? LIMIT 1",
-                (active_run, account_key),
-            ).fetchone()
-            latest_run_id = active_run if active_owned else (recent[0] if recent else None)
+            active_has_records = bool(
+                account_key
+                and active_run
+                and db.execute(
+                    f"SELECT 1 FROM ({source}) WHERE run_id = ? AND record_owner = ? AND record_owner <> '' LIMIT 1",
+                    (active_run, account_key),
+                ).fetchone()
+            )
+            latest_run_id = active_run if active_has_records else (recent[0] if recent else None)
             run_id = requested_run or (latest_run_id if scope == "recent" else None)
             day = self._records_today() if scope == "today" and not requested_run else None
             empty = scope == "recent" and not run_id
-            source = self._greeting_record_source(db)
             where, args = self._greeting_scope_filter(run_id, day)
             where += " AND record_owner = ? AND record_owner <> ''"
             args.append(account_key)
@@ -6326,7 +6476,8 @@ class SidecarServer:
         offset = max(0, int(params.get("offset") or 0))
         today = self._records_today()
         name_store, owner, account_key = self._business_record_access(strict=True, require_native=True)
-        if params.get("records_account", account_key) != account_key:
+        requested_account = str(params.get("records_account") or "").strip()
+        if requested_account and requested_account != account_key:
             raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         status = self.auto_reply_controller.status(combined_active=self._is_combined_reply_active())
         recent_run_id = getattr(self, "_active_run_id", None) if status.get("combined_active") else status.get("latest_run_id")
@@ -6353,7 +6504,7 @@ class SidecarServer:
                 with contextlib.suppress(Exception):
                     ex_status_map.update(self.auto_reply_controller.load_conversation_exchange_map(record_owner=account_key))
             takeovers_data = self._read_reply_takeovers(account_key, preferences=prefs.data)
-            rows = []
+            all_owned_rows: list[tuple[float, str, dict[str, Any], datetime | None]] = []
             seen = set()
             for storage_key in ("sent_replies", "reply_records"):
                 history = prefs.data.get(storage_key)
@@ -6374,12 +6525,28 @@ class SidecarServer:
                         continue
                     seen.add(record_id)
                     dt = self._record_timestamp(row.get("sent_at") or row.get("timestamp") or "")
-                    if scope == "recent" and (not recent_run_id or row.get("run_id") != recent_run_id):
+                    all_owned_rows.append((dt.timestamp() if dt is not None else float("-inf"), record_id, row, dt))
+            all_owned_rows.sort(key=lambda entry: entry[0], reverse=True)
+            effective_recent_run_id = recent_run_id
+            if scope == "recent" and not effective_recent_run_id:
+                for _, _, r_row, _ in all_owned_rows:
+                    rid_cand = str(r_row.get("run_id") or "").strip()
+                    if rid_cand:
+                        effective_recent_run_id = rid_cand
+                        break
+            rows = []
+            for ts_val, record_id, row, dt in all_owned_rows:
+                if scope == "recent":
+                    if effective_recent_run_id:
+                        if row.get("run_id") != effective_recent_run_id:
+                            continue
+                    elif dt is None or dt.date().isoformat() != today:
                         continue
-                    if scope == "today" and (dt is None or dt.date().isoformat() != today):
-                        continue
-                    rows.append((dt.timestamp() if dt is not None else float("-inf"), record_id, row))
-            rows.sort(key=lambda entry: entry[0], reverse=True)
+                elif scope == "today" and (dt is None or dt.date().isoformat() != today):
+                    continue
+                rows.append((ts_val, record_id, row))
+            if scope == "recent" and not rows and not effective_recent_run_id and all_owned_rows:
+                rows = [(ts_val, record_id, row) for ts_val, record_id, row, _ in all_owned_rows]
             total = len(rows)
             for _, record_id, row in rows[offset:offset + limit]:
                 name = full_name(row.get("candidate_name")) if row.get("source_name_masked") is not True else ""
@@ -6886,9 +7053,12 @@ class SidecarServer:
                 self._schedule_managed_run = False
                 self._schedule_managed_mode = None
         if enabled:
-            # Evaluate asynchronously-safe immediately if inside a window (non-throwing)
-            with contextlib.suppress(Exception):
-                self.check_hosting_schedule_tick()
+            # Wake background scheduler thread without blocking the RPC response
+            # (running `check_hosting_schedule_tick()` synchronously here can invoke
+            # `_rpc_run_start()` -> `_boss_ui_lock` and stall or time out `schedule.config.save`).
+            wake = getattr(self, "_hosting_sched_wake", None)
+            if wake is not None:
+                wake.set()
         return self._schedule_status_payload()
 
     def _clear_reply_handoffs_in_db(self, account_key: str, *, cleared_at_ts: float) -> int:

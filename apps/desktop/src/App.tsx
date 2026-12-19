@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
-  Bug,
   ChevronLeft,
   Hand,
   MessageSquareText,
@@ -52,6 +51,7 @@ import { GreetingTab, type GreetingSubTab } from './components/GreetingTab';
 import { ReplyTab } from './components/ReplyTab';
 import { SettingsTab } from './components/SettingsTab';
 import { ErrorReportModal, type ErrorReportPrefill } from './components/ErrorReportModal';
+import { formatFriendlyError } from './lib/friendlyError';
 import { WindowLostNotificationTracker } from './lib/windowLostNotify';
 
 type TabKey = 'hosting' | 'greeting' | 'reply' | 'settings';
@@ -60,6 +60,7 @@ interface ToastMessage {
   id: number;
   level: 'info' | 'warn' | 'error';
   text: string;
+  rawDetail: string;
 }
 
 const DEFAULT_BOSS_WINDOW: BossWindowEvent = {
@@ -217,9 +218,10 @@ export function App(): React.JSX.Element {
     [clearLeaveCollapseTimer],
   );
 
-  const notify = useCallback((text: string, level: 'info' | 'warn' | 'error' = 'info') => {
+  const notify = useCallback((rawText: string, level: 'info' | 'warn' | 'error' = 'info') => {
     const id = Date.now();
-    setToast({ id, level, text });
+    const displayText = level === 'info' ? rawText : formatFriendlyError(rawText);
+    setToast({ id, level, text: displayText, rawDetail: rawText });
     window.setTimeout(() => {
       setToast((prev) => (prev && prev.id === id ? null : prev));
     }, level === 'error' ? 6000 : 4200);
@@ -955,7 +957,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.16';
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.17';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
@@ -1012,7 +1014,7 @@ export function App(): React.JSX.Element {
         <div className="auth-splash" role="status" aria-live="polite">
           <div className="auth-splash__spinner" />
           <div className="auth-splash__title">正在读取登录设置...</div>
-          <div className="auth-splash__sub">正在校验加密凭据并同步云端服务</div>
+          <div className="auth-splash__sub">正在核对登录状态并同步云端服务</div>
         </div>
       </div>
     );
@@ -1082,31 +1084,15 @@ export function App(): React.JSX.Element {
           <h1 className="brand-title">招呼托管</h1>
           <span
             className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}
-            title={`当前版本 v${appVersion}（${releaseChannel === 'beta' ? '测试版 beta' : '正式版 stable'}）`}
+            title={`当前版本 v${appVersion}（${releaseChannel === 'beta' ? '测试版' : '正式版'}）`}
           >
             {releaseChannel === 'beta' && !appVersion.includes('-beta')
               ? `v${appVersion}-beta`
               : `v${appVersion}`}
           </span>
-          <span
-            className={`conn-capsule ${
-              bossWindow.attached ? 'conn-capsule--ok' : 'conn-capsule--off'
-            }`}
-          >
-            {bossWindow.attached ? '已吸附' : '待唤起'}
-          </span>
         </div>
 
         <div className="header-actions">
-          <button
-            type="button"
-            className="icon-btn"
-            title="提交错误报告 / 反馈问题"
-            aria-label="提交错误报告"
-            onClick={() => openErrorReport()}
-          >
-            <Bug size={14} />
-          </button>
           <button
             type="button"
             className={`icon-btn ${isPinned ? 'is-pinned' : ''}`}
@@ -1115,11 +1101,11 @@ export function App(): React.JSX.Element {
             title={
               bossWindow.is_fullscreen_embedded
                 ? isPinned
-                  ? 'BOSS 联合全屏中：已固定并列（点击取消固定后移开鼠标可收起为右边缘细条）'
-                  : '重新固定在联合全屏右侧并列位置'
+                  ? '已固定在 BOSS 右侧（点击取消固定后移开鼠标可自动收起）'
+                  : '固定显示在 BOSS 右侧'
                 : isPinned
-                  ? '取消固定（恢复鼠标移出自动缩回外缘条）'
-                  : '固定展开（贴在 BOSS 窗口外侧，不自动缩回）'
+                  ? '取消固定（移开鼠标后自动收起）'
+                  : '固定展开（贴在 BOSS 窗口旁，不自动收起）'
             }
             aria-label={isPinned ? '取消固定' : '固定展开'}
             onClick={() => void toggleDockPinned(!isPinned)}
@@ -1129,7 +1115,7 @@ export function App(): React.JSX.Element {
           <button
             type="button"
             className="icon-btn"
-            title="收起为 10px 贴边状态条"
+            title="收起侧边栏"
             aria-label="收起侧边栏"
             onClick={() => void switchDockMode('docked_strip')}
           >
@@ -1353,14 +1339,14 @@ export function App(): React.JSX.Element {
               onClick={() =>
                 openErrorReport({
                   title: toast.text.slice(0, 120),
-                  message: toast.text,
+                  message: toast.rawDetail || toast.text,
                   trigger_stage: 'manual_feedback',
                   error_type: 'manual_report',
                   severity: 'error',
                 })
               }
             >
-              上报
+              反馈
             </button>
           )}
         </div>

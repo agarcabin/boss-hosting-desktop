@@ -341,15 +341,12 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
       assert.match(allGreenHtml, /已通过/);
       assert.match(allGreenHtml, /data-testid="step2-job-mapping-card"[^>]*data-open="true"/);
 
-      // 3) Strict workbench 3-card top-to-bottom order: 运行看板 -> 托管操作 -> 候选人判断摘要
+      // 3) Unified workbench 2-card top-to-bottom order (beta.17 Req 2): 运行看板 (merged controls) -> 候选人判断摘要
       const idxDashboard = allGreenHtml.indexOf('data-testid="workbench-dashboard-card"');
-      const idxControls = allGreenHtml.indexOf('data-testid="workbench-controls-card"');
+      const idxControlsSection = allGreenHtml.indexOf('data-testid="dashboard-controls-section"');
       const idxOutcomes = allGreenHtml.indexOf('data-testid="workbench-outcomes-card"');
-      assert.ok(idxDashboard > 0 && idxControls > 0 && idxOutcomes > 0);
-      assert.ok(
-        idxDashboard < idxControls && idxControls < idxOutcomes,
-        'Workbench cards must be ordered: 运行看板 -> 托管操作 -> 候选人判断摘要',
-      );
+      assert.equal(allGreenHtml.indexOf('data-testid="workbench-controls-card"'), -1);
+      assert.ok(idxDashboard > 0 && idxControlsSection > idxDashboard && idxOutcomes > idxControlsSection);
 
       // 4) Zero 8-metric yesterday performance card; exact candidate names shown; no 来源已脱敏
       assert.doesNotMatch(allGreenHtml, /当前 BOSS 会话 · 昨日业绩/);

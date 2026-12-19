@@ -59,7 +59,7 @@ export function PlatformAuthGate({
   status,
   standalone = false,
   connectionPending = false,
-  appVersion = '0.3.1-beta.16',
+  appVersion = '0.3.1-beta.17',
   releaseChannel = appVersion.includes('-beta') ? 'beta' : 'stable',
   onAuthenticated,
   onEnterOffline,
@@ -642,7 +642,7 @@ export function PlatformAuthGate({
                   <div className="auth-advanced-options" role="group" aria-label="高级启动选项">
                     <label
                       className="auth-checkbox"
-                      title="登录成功后自动启动 BOSS 官方客户端并平滑磁吸"
+                      title="登录成功后自动启动 BOSS 官方客户端并自动跟随窗口"
                     >
                       <input
                         type="checkbox"

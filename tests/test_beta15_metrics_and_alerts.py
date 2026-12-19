@@ -135,7 +135,8 @@ class Beta15MetricsAndAlertsTests(unittest.TestCase):
         srv = self._make_server()
         _, _, owner = srv._business_record_access()
 
-        now = _cn_now()
+        now = _cn_now().replace(hour=12, minute=0, second=0, microsecond=0)
+        srv._records_today = lambda: now.date().isoformat()
         today_stamp = now.isoformat()
         yesterday_stamp = (now - timedelta(days=1)).isoformat()
 
@@ -295,9 +296,10 @@ class Beta15MetricsAndAlertsTests(unittest.TestCase):
             }
         )
         by_key = {it["key"]: it for it in items}
-        self.assertEqual(by_key["uia3"]["label"], "页面控件读取")
-        self.assertEqual(by_key["screenshot"]["label"], "页面画面捕获")
-        self.assertEqual(by_key["config"]["label"], "智能分析与云端服务")
+        self.assertEqual(by_key["bootstrap_self_check"]["label"], "启动自检程序")
+        self.assertEqual(by_key["uia3"]["label"], "页面内容读取")
+        self.assertEqual(by_key["screenshot"]["label"], "简历画面读取")
+        self.assertEqual(by_key["config"]["label"], "云端服务状态")
         all_text = "\n".join(f"{it['label']} {it['detail']}" for it in items)
         for forbidden in ("Win32", "UIA3", "PrintWindow", "RAG", "DPAPI", "API Key"):
             self.assertNotIn(forbidden, all_text)

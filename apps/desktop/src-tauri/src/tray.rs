@@ -207,7 +207,7 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
                                 );
                             }
                         }
-                        Err(err) => {
+                        Err(_err) => {
                             if target == "primary" {
                                 let st = app_handle.state::<AppState>();
                                 if st.dock.move_boss_to_primary_fallback().is_ok() {
@@ -222,7 +222,11 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
                             let friendly = format_tray_switch_failure(
                                 target,
                                 "sidecar_unavailable",
-                                &format!("切屏请求未送达：{err}"),
+                                if target == "secondary" {
+                                    "切到副屏暂未完成，请稍后重试"
+                                } else {
+                                    "切到主屏暂未完成，请稍后重试"
+                                },
                             );
                             crate::alerts::spawn_windows_toast(title, &friendly);
                             let _ = app_handle.emit(
@@ -247,13 +251,13 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
             let app_handle = app.clone();
             std::thread::spawn(move || {
                 let res = sidecar.call_rpc("run.pause", serde_json::json!({}));
-                if let Err(err) = res {
+                if res.is_err() {
                     let _ = app_handle.emit(
                         crate::TAURI_EVENT_HEALTH_ALERT,
                         serde_json::json!({
                             "level": "warning",
                             "code": "tray_pause_failed",
-                            "message": format!("暂停托管请求未送达：{err}")
+                            "message": "暂停托管暂未完成，请稍后重试"
                         }),
                     );
                 }

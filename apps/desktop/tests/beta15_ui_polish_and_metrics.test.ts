@@ -55,9 +55,10 @@ describe('0.3.1-beta.15 UI polish, window_lost notifications, minimalist headers
     // Self-check default step labels have no technical jargon
     const steps = createDefaultSelfCheckSteps();
     const joinedLabels = steps.map((s) => `${s.title} ${s.label} ${s.detail}`).join('\n');
-    assert.match(joinedLabels, /页面控件读取/);
-    assert.match(joinedLabels, /页面画面捕获/);
-    assert.match(joinedLabels, /智能分析与云端服务/);
+    assert.match(joinedLabels, /启动自检程序/);
+    assert.match(joinedLabels, /页面内容读取/);
+    assert.match(joinedLabels, /简历画面读取/);
+    assert.match(joinedLabels, /云端服务状态/);
     assert.doesNotMatch(joinedLabels, /Win32|UIA3|PrintWindow|RAG|DPAPI|Parsec/i);
 
     const vite = await createServer({
@@ -166,7 +167,7 @@ describe('0.3.1-beta.15 UI polish, window_lost notifications, minimalist headers
       );
       assert.match(lostHtml, /一键召回 BOSS 到主屏/);
       assert.match(lostHtml, />继续托管</);
-      assert.match(lostHtml, /上报异常给平台研发/);
+      assert.match(lostHtml, /提交问题反馈/);
       assert.doesNotMatch(lostHtml, /绝不自动绕过验证/);
       assert.doesNotMatch(lostHtml, /我已完成验证/);
 
@@ -374,7 +375,7 @@ describe('0.3.1-beta.15 UI polish, window_lost notifications, minimalist headers
       );
 
       // Dock status omits DPI annotation; current_step renders clean Chinese without window_lost
-      assert.match(hostingHtml, /已吸附 · 全屏内嵌固定/);
+      assert.match(hostingHtml, /跟随 BOSS 窗口 · 已固定/);
       assert.doesNotMatch(hostingHtml, /DPI\s*175%/i);
       assert.match(hostingHtml, /已暂停 · 窗口失联/);
       assert.doesNotMatch(hostingHtml, /已暂停\s*\(window_lost\)/);

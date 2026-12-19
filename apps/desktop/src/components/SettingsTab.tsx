@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpCircle,
-  Bug,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -9,8 +8,10 @@ import {
   Copy,
   Database,
   Download,
+  FileText,
   FileUp,
   ExternalLink,
+  MessageSquareWarning,
   MonitorUp,
   RefreshCw,
   RotateCcw,
@@ -104,7 +105,7 @@ export function SettingsTab({
   const [busy, setBusy] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.16';
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.17';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -1073,11 +1074,44 @@ export function SettingsTab({
         </button>
       </CollapsibleCard>
 
+      <CollapsibleCard
+        title="问题反馈"
+        icon={<MessageSquareWarning size={15} className="text-brand" />}
+        defaultOpen
+        ariaLabel="问题反馈"
+        testId="settings-feedback-card"
+      >
+        <div className="field-hint">
+          遇到操作异常、界面显示问题或使用建议时，可在此收集脱敏诊断信息并一键反馈给支持团队。
+        </div>
+        <button
+          type="button"
+          className="btn btn-primary"
+          data-testid="settings-feedback-btn"
+          disabled={busy !== null}
+          onClick={onOpenErrorReport}
+        >
+          <MessageSquareWarning size={13} />
+          提交异常反馈
+        </button>
+        {errorReportsPending > 0 && (
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={busy !== null}
+            onClick={() => void handleFlushErrorQueue()}
+          >
+            <Send size={13} />
+            补传待发送反馈 ({errorReportsPending})
+          </button>
+        )}
+      </CollapsibleCard>
+
       <details className="card settings-diagnostics">
         <summary className="settings-diagnostics__summary">
           <span className="collapsible-card__title-group">
-            <Bug size={15} className="text-brand" aria-hidden="true" />
-            <span className="collapsible-card__title">诊断与错误报告</span>
+            <FileText size={15} className="text-brand" aria-hidden="true" />
+            <span className="collapsible-card__title">运行日志与诊断导出</span>
           </span>
           <ChevronDown size={16} className="settings-diagnostics__chevron" aria-hidden="true" />
         </summary>
@@ -1101,8 +1135,8 @@ export function SettingsTab({
             disabled={busy !== null}
             onClick={onOpenErrorReport}
           >
-            <Bug size={13} />
-            提交错误报告
+            <MessageSquareWarning size={13} />
+            问题反馈
           </button>
 
           <div className="btn-split">
@@ -1150,13 +1184,13 @@ export function SettingsTab({
                 onClick={() => void handleFlushErrorQueue()}
               >
                 <Send size={13} />
-                补传离线报告 ({errorReportsPending})
+                补传待发送反馈 ({errorReportsPending})
               </button>
             )}
           </div>
 
           <div className="version-meta">
-            v{appVersion} ({releaseChannel}) · 本机隔离安全通道 · 安装包完整性校验
+            v{appVersion} ({releaseChannel === 'beta' ? '测试版' : '正式版'}) · 本机安全隔离 · 安装包完整性校验
           </div>
         </div>
       </details>

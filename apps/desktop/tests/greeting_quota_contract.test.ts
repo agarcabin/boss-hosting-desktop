@@ -124,7 +124,7 @@ describe('per-job daily greeting quota contracts', () => {
         onRefreshCatalog: action, onStartHosting: async () => {}, onNotify: () => {},
       };
       const render = (patch: Partial<typeof props>) => renderToStaticMarkup(createElement(Panel, { ...props, ...patch }));
-      assert.match(render({}), /请先完成第一步「一键自检」/);
+      assert.match(render({}), /请先完成「一键自检」/);
       const loading = render({ publishedJobsLoading: true });
       assert.match(loading, /正在读取 BOSS 岗位/);
 

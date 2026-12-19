@@ -31,23 +31,24 @@ import type { GreetingRecordItem, SelfCheckProgressItem } from '../src/types/ipc
 const DESKTOP_ROOT = process.cwd();
 
 describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, followup UI', () => {
-  it('Self-check visual stepping queue paces at ~460ms/step, never fakes green, halts on failure, and enforces 9-step order', () => {
+  it('Self-check visual stepping queue paces bootstrap at 1000ms and remaining steps at ~460ms/step, never fakes green, halts on failure', () => {
     const defaults = createDefaultSelfCheckSteps();
     assert.deepEqual(
       defaults.map((it) => it.id),
       [...ORDERED_SELF_CHECK_STEP_IDS],
     );
-    assert.equal(defaults.length, 9);
-    assert.equal(defaults[7].id, 'cloud_jobs');
-    assert.equal(defaults[8].id, 'boss_published_jobs');
+    assert.equal(defaults.length, 10);
+    assert.equal(defaults[0].id, 'bootstrap_self_check');
+    assert.equal(defaults[8].id, 'cloud_jobs');
+    assert.equal(defaults[9].id, 'boss_published_jobs');
 
-    // 1) Start active queue at t=0 -> item 0 running, items 1..8 pending
+    // 1) Start active queue at t=0 -> item 0 running, items 1..9 pending
     let q = createActiveVisualQueue(0, defaults);
     let view = deriveVisualSelfCheckItems(q);
     assert.equal(view[0].status, 'running');
     assert.ok(view.slice(1).every((it) => it.status === 'pending'));
 
-    // 2) Even if backend passes ALL 9 items instantaneously at t=100ms, UI must NOT jump to all green
+    // 2) Even if backend passes ALL 10 items instantaneously at t=100ms, UI must NOT jump to all green
     const allPassedBackend: SelfCheckProgressItem[] = defaults.map((it) => ({
       ...it,
       status: 'passed',
@@ -58,9 +59,14 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
     assert.equal(q.visualAllPassed, false);
     assert.equal(deriveVisualSelfCheckItems(q)[0].status, 'running');
 
-    // 3) Advance one step per 460ms tick cleanly
-    let t = 0;
-    for (let step = 0; step < 8; step += 1) {
+    // 3) Bootstrap step takes 1000ms, then remaining steps advance one per 460ms tick cleanly
+    let t = 1000;
+    q = advanceVisualQueue(q, allPassedBackend, t, SELF_CHECK_STEP_ANIMATION_MS);
+    assert.equal(q.cursor, 1);
+    assert.equal(deriveVisualSelfCheckItems(q)[0].status, 'passed');
+    assert.equal(deriveVisualSelfCheckItems(q)[1].status, 'running');
+
+    for (let step = 1; step < 9; step += 1) {
       t += SELF_CHECK_STEP_ANIMATION_MS;
       q = advanceVisualQueue(q, allPassedBackend, t, SELF_CHECK_STEP_ANIMATION_MS);
       assert.equal(q.cursor, step + 1);
@@ -75,16 +81,17 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
     assert.equal(q.animating, false);
     assert.ok(deriveVisualSelfCheckItems(q).every((it) => it.status === 'passed'));
 
-    // 4) Reality-backed wait: if backend item 0 is still running at t=5000ms, never turn green!
+    // 4) Reality-backed wait: if backend item 1 (boss_proc) is still running at t=5000ms, never turn green!
     let waitingQ = createActiveVisualQueue(0, defaults);
     const slowBackend: SelfCheckProgressItem[] = defaults.map((it, idx) => ({
       ...it,
-      status: idx === 0 ? 'running' : 'pending',
+      status: idx === 0 ? 'passed' : idx === 1 ? 'running' : 'pending',
     }));
+    waitingQ = advanceVisualQueue(waitingQ, slowBackend, 1000, SELF_CHECK_STEP_ANIMATION_MS);
     waitingQ = advanceVisualQueue(waitingQ, slowBackend, 5000, SELF_CHECK_STEP_ANIMATION_MS);
-    assert.equal(waitingQ.cursor, 0);
+    assert.equal(waitingQ.cursor, 1);
     assert.equal(waitingQ.visualAllPassed, false);
-    assert.equal(deriveVisualSelfCheckItems(waitingQ)[0].status, 'running');
+    assert.equal(deriveVisualSelfCheckItems(waitingQ)[1].status, 'running');
 
     // 5) Failure halts immediately on the failing step in red
     let failQ = createActiveVisualQueue(0, defaults);
@@ -93,7 +100,7 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
       status: idx === 0 ? 'passed' : idx === 1 ? 'failed' : 'pending',
       detail: idx === 1 ? 'BOSS 未登录' : it.detail,
     }));
-    failQ = advanceVisualQueue(failQ, failedBackend, SELF_CHECK_STEP_ANIMATION_MS, SELF_CHECK_STEP_ANIMATION_MS);
+    failQ = advanceVisualQueue(failQ, failedBackend, 1000, SELF_CHECK_STEP_ANIMATION_MS);
     assert.equal(failQ.animating, false);
     assert.equal(failQ.failedIndex, 1);
     assert.equal(failQ.visualAllPassed, false);
@@ -577,7 +584,7 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
         }),
       );
       assert.match(hostingHtml, /data-testid="selfcheck-all-passed-banner"/);
-      assert.match(hostingHtml, /自检全部通过/);
+      assert.match(hostingHtml, /全部自检项已通过/);
     } finally {
       await vite.close();
     }
