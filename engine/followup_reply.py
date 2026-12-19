@@ -2,11 +2,13 @@
 
 Implements:
 - Three-state BOSS chat sidebar parsing (``[已读]`` -> ``peer_read_unreplied``,
-  ``[送达]`` -> ``sent_unread`` read-only backfill, no prefix -> ``we_unreplied``).
-- Date/time boundary traversal for ``today`` / ``recent_3d`` / ``all``.
+  ``[送达]`` -> ``sent_unread`` direct zero-click skip, no prefix -> ``we_unreplied``).
+- Automatic left-chat-list pagination (scroll back to top, multi-page downward scroll
+  with cross-page dedup, pinned-row exclusion, date-boundary stop, and bottom detection).
 - Unconditional full chat history scraping & cloud sync on every opened dialog.
 - Gentle re-engagement / WeChat-nudge follow-up generation for ``peer_read_unreplied``
-  with anti-repeat guardrails (same-day dedup, consecutive follow-up guard, decline guard).
+  with anti-repeat guardrails (same-day dedup, consecutive follow-up guard, decline guard,
+  polite farewell closing guard, and in-dialog delivered secondary guard).
 - Standard RAG reply for ``we_unreplied``.
 - Automatic Task 1 WeChat -> Phone -> Resume exchange trigger + post-reply chat re-sync.
 - Safe daily scheduled trigger (``HH:MM`` with ``YYYY-MM-DD`` dedup and busy queuing)
@@ -171,6 +173,107 @@ def _extract_peer_read_context_supplement(
     return "薪资班次和吃住都能跟您细对。"
 
 
+_DELIVERED_STATUS_VALUES: frozenset[str] = frozenset({
+    "delivered",
+    "sent_unread",
+    "送达",
+    "已送达",
+    "[送达]",
+    "【送达】",
+    "［送达］",
+    "[已送达]",
+    "【已送达】",
+    "［已送达］",
+})
+_READ_STATUS_VALUES: frozenset[str] = frozenset({"read", "已读", "[已读]", "【已读】", "［已读］"})
+
+
+def is_dialog_last_recruiter_message_delivered(dialog: dict[str, Any] | None) -> bool:
+    """Secondary in-dialog guard: return True when our latest bubble is still marked as delivered (送达)."""
+    if not isinstance(dialog, dict):
+        return False
+    source_msgs = list(dialog.get("messages") or [])
+    if not source_msgs:
+        source_msgs = list(dialog.get("all_messages") or [])
+    dialogue = [
+        m
+        for m in source_msgs
+        if isinstance(m, dict)
+        and m.get("role") in ("candidate", "recruiter")
+        and (str(m.get("text") or "").strip() or str(m.get("card_text") or "").strip())
+    ]
+    if not dialogue or dialogue[-1].get("role") != "recruiter":
+        return False
+    last_status = str(dialogue[-1].get("delivery_status") or "").strip().lower()
+    if last_status in _DELIVERED_STATUS_VALUES:
+        return True
+    if last_status in _READ_STATUS_VALUES:
+        return False
+    dlg_status = str(dialog.get("last_recruiter_delivery_status") or "").strip().lower()
+    if dlg_status in _DELIVERED_STATUS_VALUES:
+        return True
+    if dlg_status in _READ_STATUS_VALUES:
+        return False
+    if str(dialog.get("selected_row_followup_state") or "").strip() == "sent_unread":
+        return True
+    return False
+
+
+def _date_range_label_zh(date_range: str) -> str:
+    norm = str(date_range or "today").strip().lower()
+    labels = {
+        "today": "今日",
+        "yesterday": "昨日",
+        "recent_3d": "近三日",
+        "recent_7d": "近七日",
+        "all": "全部",
+    }
+    if norm in labels:
+        return labels[norm]
+    if ".." in norm:
+        parts = [p.strip() for p in norm.split("..", 1)]
+        if len(parts) == 2 and parts[0] and parts[1]:
+            return f"{parts[0]} 至 {parts[1]}"
+    return norm or "今日"
+
+
+def _stable_conversation_key(row: dict[str, Any]) -> str:
+    native_cid = str(row.get("native_conversation_id") or "").strip()
+    if native_cid:
+        return native_cid
+    cid = str(row.get("conversation_id") or "").strip()
+    if cid:
+        return cid
+    name = " ".join(str(row.get("candidate_name") or "").split()).strip()
+    job = " ".join(str(row.get("job_title") or "").split()).strip()
+    date_s = " ".join(str(row.get("date") or "").split()).strip()
+    preview = " ".join(str(row.get("preview") or "").split()).strip()
+    return f"row-{name}|{job}|{date_s}|{preview}"
+
+
+def _page_signature(rows: list[dict[str, Any]]) -> tuple[str, ...]:
+    return tuple(_stable_conversation_key(r) for r in (rows or []) if isinstance(r, dict))
+
+
+def _invoke_scroll_down(
+    scroll_fn: Callable[..., Any],
+    *,
+    boost: bool = False,
+    rows: list[dict[str, Any]] | None = None,
+    known_titles: tuple[str, ...] = (),
+) -> Any:
+    try:
+        return scroll_fn(
+            direction="down",
+            step_ratio=0.72,
+            boost=boost,
+            rows=rows,
+            known_job_titles=known_titles,
+        )
+    except TypeError:
+        return scroll_fn(direction="down")
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".followup-", suffix=".tmp", dir=path.parent)
@@ -194,8 +297,10 @@ def read_followup_config(provider: cfg_mod.ConfigProvider) -> dict[str, Any]:
     except Exception:
         raw_settings = {}
 
-    date_range = str(raw_settings.get("followup_date_range") or DEFAULT_FOLLOWUP_CONFIG["date_range"]).strip().lower()
-    if date_range not in cfg_mod.FOLLOWUP_DATE_RANGES:
+    date_range_raw = str(raw_settings.get("followup_date_range") or DEFAULT_FOLLOWUP_CONFIG["date_range"]).strip().lower()
+    try:
+        date_range = cfg_mod.validate_followup_date_range(date_range_raw)
+    except ValueError:
         date_range = DEFAULT_FOLLOWUP_CONFIG["date_range"]
 
     at_time = str(raw_settings.get("followup_at_time") or DEFAULT_FOLLOWUP_CONFIG["followup_at_time"]).strip()
@@ -479,12 +584,14 @@ class FollowUpController:
     @staticmethod
     def _empty_stats() -> dict[str, int]:
         return {
+            "pages_scanned": 0,
             "scanned": 0,
             "in_range": 0,
             "opened": 0,
             "history_synced": 0,
             "replied_we_unreplied": 0,
             "replied_peer_read": 0,
+            "skipped_sent_unread": 0,
             "backfilled_sent_unread": 0,
             "backfill_skipped_dedup": 0,
             "exchange_triggered": 0,
@@ -716,7 +823,7 @@ class FollowUpController:
             self._current_candidate = ""
             self._current_job_title = ""
             self._current_stage = "scanning"
-            self._message = f"正在启动跟进回复（范围={effective_cfg['date_range']}）"
+            self._message = f"正在启动跟进回复（范围：{_date_range_label_zh(effective_cfg['date_range'])}）"
             self._stop_reason = ""
             self._active_alert = None
             self._stats = self._empty_stats()
@@ -941,6 +1048,16 @@ class FollowUpController:
             return {"ok": False, "action": "skipped", "reason": "conversation_closed"}
         if str(dialog.get("draft") or "").strip():
             return {"ok": False, "action": "manual", "reason": "human_draft_present"}
+        if is_dialog_last_recruiter_message_delivered(dialog):
+            cand_alias = ear.mask_candidate_alias(
+                " ".join(str(dialog.get("candidate_name") or "").split()).strip()
+            )
+            dlg_job_title = " ".join(str(dialog.get("job_title") or "").split()).strip()
+            self._log(
+                "info",
+                f"跳过跟进：对方尚未查看（对话内最新消息仍为送达）（{cand_alias} · {dlg_job_title or '未知岗位'}）",
+            )
+            return {"ok": True, "action": "skipped", "reason": "dialog_last_message_delivered"}
 
         conv_id = (
             str(dialog.get("selected_row_id") or "").strip()
@@ -1149,6 +1266,7 @@ class FollowUpController:
                 return "followup_stopped"
             return None
 
+        range_label_zh = _date_range_label_zh(date_range)
         with self._state_lock:
             self._run_id = eff_run_id
             self._trigger = str(trigger or "manual")
@@ -1162,17 +1280,21 @@ class FollowUpController:
             stage="scanning",
             candidate="",
             job_title="",
-            message=f"开始执行跟进回复（范围={date_range}，对方已读未回={'开' if reply_peer_read else '关'}，我方未回={'开' if reply_we_unreplied else '关'}）",
+            message=(
+                f"正在回到会话列表顶部，准备扫描{range_label_zh}对话"
+                f"（已读未回{'开启' if reply_peer_read else '关闭'}，待回复{'开启' if reply_we_unreplied else '关闭'}）"
+            ),
         )
-        self._log("info", f"跟进回复启动 run_id={eff_run_id} trigger={trigger} date_range={date_range}")
+        self._log("info", f"跟进回复已启动：范围={range_label_zh}，触发方式={trigger}")
 
         outcomes: list[dict[str, Any]] = []
         final_state = "completed"
         stop_reason = "completed"
+        boundary_note = ""
         active_alert_out: dict[str, Any] | None = None
 
         try:
-            # Step 1: Safety & navigate to BOSS chat page under _boss_ui_lock
+            # Step 1: Safety & navigate to BOSS chat page under _boss_ui_lock, then reset list to top
             with self.ui_lock:
                 if check_cancel():
                     final_state, stop_reason = "stopped", "manual_stop"
@@ -1199,15 +1321,18 @@ class FollowUpController:
                     stop_reason=stop_reason,
                     active_alert=active_alert_out,
                     outcomes=outcomes,
+                    boundary_note=boundary_note,
                 )
 
             seen_conv_ids: set[str] = set()
             saw_in_range = False
             out_of_range_streak = 0
             empty_scroll_pages = 0
+            prev_page_sig: tuple[str, ...] | None = None
             reached_date_boundary = False
 
-            for _page in range(self.max_scroll_pages):
+            for page_idx in range(self.max_scroll_pages):
+                page_no = page_idx + 1
                 if check_cancel():
                     final_state, stop_reason = "stopped", "manual_stop"
                     break
@@ -1235,18 +1360,32 @@ class FollowUpController:
                         for r in rows:
                             r.setdefault("native_account_id", name_account)
 
+                with self._state_lock:
+                    if rows or page_no == 1:
+                        self._stats["pages_scanned"] = page_no
+                    skipped_delivered_now = self._stats["skipped_sent_unread"]
+                self._emit_progress(
+                    stage="scanning",
+                    candidate="",
+                    job_title="",
+                    message=(
+                        f"正在扫描第 {page_no} 页会话"
+                        + (f"（已跳过送达未读 {skipped_delivered_now} 条）" if skipped_delivered_now else "")
+                    ),
+                )
+
+                page_sig = _page_signature(rows)
                 unseen_in_page = 0
                 for row in rows:
                     if check_cancel():
                         final_state, stop_reason = "stopped", "manual_stop"
                         break
 
-                    cid = str(row.get("conversation_id") or "").strip()
-                    if not cid:
-                        cid = f"row-{row.get('candidate_name', '')}-{row.get('job_title', '')}-{row.get('date', '')}"
-                    if cid in seen_conv_ids:
+                    dedup_key = _stable_conversation_key(row)
+                    if dedup_key in seen_conv_ids:
                         continue
-                    seen_conv_ids.add(cid)
+                    seen_conv_ids.add(dedup_key)
+                    cid = str(row.get("conversation_id") or dedup_key).strip()
                     unseen_in_page += 1
                     with self._state_lock:
                         self._stats["scanned"] += 1
@@ -1260,11 +1399,17 @@ class FollowUpController:
                     if not in_range:
                         if row.get("is_pinned"):
                             continue
-                        out_of_range_streak += 1
-                        if (saw_in_range and out_of_range_streak >= 1) or out_of_range_streak >= 3:
-                            reached_date_boundary = True
-                            self._log("info", f"已到达日期边界（date_range={date_range}，行日期={date_str or '未知'}），停止继续向下滚动")
-                            break
+                        # Only trigger date-boundary early stop when row date is strictly older than range start
+                        if parsed_date.get("before_range_start"):
+                            out_of_range_streak += 1
+                            if (saw_in_range and out_of_range_streak >= 2) or out_of_range_streak >= 3:
+                                reached_date_boundary = True
+                                boundary_note = "已到达设定日期范围之前"
+                                self._log(
+                                    "info",
+                                    f"已到达设定日期范围之前（范围={range_label_zh}，当前行日期={date_str or '未知'}），停止继续向下翻页",
+                                )
+                                break
                         continue
 
                     saw_in_range = True
@@ -1274,9 +1419,12 @@ class FollowUpController:
                         in_range_total = self._stats["in_range"]
                     if in_range_total > self.max_conversations:
                         reached_date_boundary = True
+                        boundary_note = f"已达到单轮最多处理会话上限（{self.max_conversations} 条）"
+                        self._log("info", f"{boundary_note}，结束本轮扫描")
                         break
 
                     cand_name = " ".join(str(row.get("candidate_name") or "").split()).strip()
+                    alias = ear.mask_candidate_alias(cand_name)
                     row_job = " ".join(str(row.get("job_title") or "").split()).strip()
                     preview = str(row.get("preview") or "").strip()
                     followup_state = str(row.get("followup_state") or "").strip()
@@ -1285,99 +1433,59 @@ class FollowUpController:
                             preview,
                             unread_count=int(row.get("unread_count") or 0),
                             is_unread=bool(row.get("is_unread")),
+                            delivery_tag=str(row.get("delivery_prefix") or ""),
                         )
 
-                    self._emit_progress(
-                        stage="opening",
-                        candidate=cand_name,
-                        job_title=row_job,
-                        message=f"处理会话 {cand_name}（{row_job or '待识别岗位'} · {followup_state} · {date_str}）",
-                    )
+                    # Branch A: [送达] -> ZERO-CLICK direct skip (never open, never backfill, never reply, never exchange)
+                    if followup_state == "sent_unread":
+                        with self._state_lock:
+                            self._stats["skipped"] += 1
+                            self._stats["skipped_sent_unread"] += 1
+                            skipped_delivered_total = self._stats["skipped_sent_unread"]
+                        self._log(
+                            "info",
+                            f"跳过跟进：对方尚未查看（送达）（{alias} · {row_job or '未知岗位'}）",
+                        )
+                        self._emit_progress(
+                            stage="scanning",
+                            candidate=cand_name,
+                            job_title=row_job,
+                            message=f"第 {page_no} 页：跳过送达未读对话（累计已跳过 {skipped_delivered_total} 条）",
+                        )
+                        outcomes.append({
+                            "ok": True,
+                            "action": "skipped",
+                            "reason": "sent_unread_delivered",
+                            "followup_state": "sent_unread",
+                            "candidate_name": cand_name,
+                            "date": date_str,
+                        })
+                        continue
 
-                    # Branch A: [送达] -> NEVER reply, only read-only backfill (deduped by summary+date)
                     should_reply = (
                         (followup_state == "we_unreplied" and reply_we_unreplied)
                         or (followup_state == "peer_read_unreplied" and reply_peer_read)
                     )
-                    if followup_state == "sent_unread" or not should_reply:
-                        conv_key = str(row.get("native_conversation_id") or cid).strip()
-                        digest = compute_backfill_digest(conv_key, date_str, preview)
-                        if self.state_store.is_backfilled(conv_key, digest):
-                            with self._state_lock:
-                                self._stats["backfill_skipped_dedup"] += 1
-                            outcomes.append({
-                                "ok": True,
-                                "action": "backfill_skipped_dedup",
-                                "followup_state": followup_state,
-                                "candidate_name": cand_name,
-                                "date": date_str,
-                            })
-                            continue
-
-                        with self.ui_lock:
-                            alert = self.auto_reply._safety_check()
-                            if alert is not None:
-                                final_state = "frozen"
-                                stop_reason = f"anomaly:{alert.get('code') or 'anomaly_active'}"
-                                active_alert_out = alert
-                                break
-                            dialog = self._open_and_read_full_dialog(
-                                row=row,
-                                known_titles=known_titles,
-                                cancel_check_fn=check_cancel,
-                            )
-                            if not dialog.get("ok"):
-                                open_reason = str(dialog.get("reason") or "open_failed")
-                                if open_reason.startswith("cancelled:"):
-                                    final_state, stop_reason = "stopped", "manual_stop"
-                                    break
-                                if open_reason == "boss_app_error" or open_reason.startswith("anomaly:"):
-                                    final_state, stop_reason, active_alert_out = self._handle_open_anomaly(dialog, open_reason)
-                                    break
-                                with self._state_lock:
-                                    self._stats["skipped"] += 1
-                                outcomes.append({
-                                    "ok": False,
-                                    "action": "skipped",
-                                    "followup_state": followup_state,
-                                    "candidate_name": cand_name,
-                                    "reason": open_reason,
-                                })
-                                continue
-
-                            self._emit_progress(
-                                stage="syncing_history",
-                                candidate=cand_name,
-                                job_title=str(dialog.get("job_title") or row_job),
-                                message=f"只读补抓并上传全量聊天记录：{cand_name}",
-                            )
-                            sync_res = self.auto_reply.sync_opened_dialog_history(
-                                dialog,
-                                archive_scope=archive_scope,
-                                name_owner=name_owner,
-                                cancel_check_fn=check_cancel,
-                                trigger=f"followup_readonly_{followup_state}",
-                            )
-                            self.auto_reply._observe_chat_name(name_owner, dialog)
-                            if sync_res.get("ok"):
-                                self.state_store.mark_backfilled(conv_key, digest, now_iso=now_iso)
-                            with self._state_lock:
-                                self._stats["opened"] += 1
-                                if sync_res.get("uploaded"):
-                                    self._stats["history_synced"] += 1
-                                if followup_state == "sent_unread":
-                                    self._stats["backfilled_sent_unread"] += 1
-                                else:
-                                    self._stats["skipped"] += 1
-                            outcomes.append({
-                                "ok": True,
-                                "action": "backfilled" if followup_state == "sent_unread" else "readonly_synced",
-                                "followup_state": followup_state,
-                                "candidate_name": cand_name,
-                                "uploaded": bool(sync_res.get("uploaded")),
-                                "date": date_str,
-                            })
+                    if not should_reply:
+                        with self._state_lock:
+                            self._stats["skipped"] += 1
+                        outcomes.append({
+                            "ok": True,
+                            "action": "skipped",
+                            "reason": "category_disabled",
+                            "followup_state": followup_state,
+                            "candidate_name": cand_name,
+                            "date": date_str,
+                        })
                         continue
+
+                    state_zh = "对方已读未回" if followup_state == "peer_read_unreplied" else "待回复"
+                    self._emit_progress(
+                        stage="opening",
+                        candidate=cand_name,
+                        job_title=row_job,
+                        message=f"第 {page_no} 页：正在查看 {cand_name}（{row_job or '待识别岗位'} · {state_zh}）",
+                    )
 
                     # Branch B/C: we_unreplied or peer_read_unreplied enabled for reply
                     with self.ui_lock:
@@ -1416,6 +1524,27 @@ class FollowUpController:
                             self._stats["opened"] += 1
 
                         dlg_job = " ".join(str(dialog.get("job_title") or row_job).split()).strip()
+
+                        # Secondary in-dialog guard: if the opened dialog reveals our latest bubble is still "送达"
+                        # (e.g., list preview was truncated), immediately skip with zero send & zero exchange!
+                        if is_dialog_last_recruiter_message_delivered(dialog):
+                            with self._state_lock:
+                                self._stats["skipped"] += 1
+                                self._stats["skipped_sent_unread"] += 1
+                            self._log(
+                                "info",
+                                f"跳过跟进：对方尚未查看（对话内最新消息仍为送达）（{alias} · {dlg_job or '未知岗位'}）",
+                            )
+                            outcomes.append({
+                                "ok": True,
+                                "action": "skipped",
+                                "reason": "dialog_last_message_delivered",
+                                "followup_state": followup_state,
+                                "candidate_name": cand_name,
+                                "date": date_str,
+                            })
+                            continue
+
                         mapping_info = self.auto_reply._resolve_job_mapping(
                             dlg_job,
                             allow_active_fallback=False,
@@ -1426,7 +1555,7 @@ class FollowUpController:
                             stage="syncing_history",
                             candidate=cand_name,
                             job_title=dlg_job,
-                            message=f"正在上传全量聊天记录：{cand_name}（{dlg_job}）",
+                            message=f"正在同步聊天记录：{cand_name}（{dlg_job or '待识别岗位'}）",
                         )
                         sync_res = self.auto_reply.sync_opened_dialog_history(
                             dialog,
@@ -1500,7 +1629,7 @@ class FollowUpController:
                             stage="replying",
                             candidate=cand_name,
                             job_title=dlg_job,
-                            message=f"正在跟进回复 {cand_name}（{dlg_job} · {'我方未回' if effective_mode == 'we_unreplied' else '对方已读未回'}）",
+                            message=f"正在跟进回复 {cand_name}（{dlg_job} · {'待回复' if effective_mode == 'we_unreplied' else '对方已读未回'}）",
                         )
                         if effective_mode == "we_unreplied":
                             res = self.auto_reply._execute_dialog_reply(
@@ -1563,21 +1692,70 @@ class FollowUpController:
                 if final_state != "completed" or reached_date_boundary:
                     break
 
-                if unseen_in_page == 0:
+                if page_no >= self.max_scroll_pages:
+                    boundary_note = f"已达到最大翻页上限（{self.max_scroll_pages} 页）"
+                    self._log("info", f"{boundary_note}，结束本轮扫描")
+                    break
+
+                same_as_prev = bool(prev_page_sig is not None and page_sig == prev_page_sig)
+                if unseen_in_page == 0 or same_as_prev:
                     empty_scroll_pages += 1
                     if empty_scroll_pages >= 2:
+                        boundary_note = "已翻页至列表底部"
+                        self._log("info", "已翻页至列表底部，结束本轮扫描")
                         break
                 else:
                     empty_scroll_pages = 0
+                prev_page_sig = page_sig
+
+                if check_cancel():
+                    final_state, stop_reason = "stopped", "manual_stop"
+                    break
 
                 scroll_fn = getattr(self.boss, "scroll_chat_conversation_list", None)
                 if not callable(scroll_fn):
                     break
+
+                with self._state_lock:
+                    skipped_delivered_now = self._stats["skipped_sent_unread"]
+                self._emit_progress(
+                    stage="scrolling",
+                    candidate="",
+                    job_title="",
+                    message=(
+                        f"正在向下翻页扫描第 {page_no + 1} 页会话"
+                        + (f"（已跳过送达未读 {skipped_delivered_now} 条）" if skipped_delivered_now else "")
+                    ),
+                )
+
                 with self.ui_lock:
-                    scroll_res = scroll_fn(direction="down")
-                if not isinstance(scroll_res, dict) or not scroll_res.get("moved") or scroll_res.get("at_end"):
+                    alert = self.auto_reply._safety_check()
+                    if alert is not None:
+                        final_state = "frozen"
+                        stop_reason = f"anomaly:{alert.get('code') or 'anomaly_active'}"
+                        active_alert_out = alert
+                        break
+                    scroll_res = _invoke_scroll_down(
+                        scroll_fn,
+                        boost=(empty_scroll_pages >= 1),
+                        rows=rows,
+                        known_titles=known_titles,
+                    )
+                    if isinstance(scroll_res, dict) and not scroll_res.get("moved") and not scroll_res.get("at_end"):
+                        # One boosted retry before concluding list cannot scroll further
+                        scroll_res = _invoke_scroll_down(
+                            scroll_fn,
+                            boost=True,
+                            rows=rows,
+                            known_titles=known_titles,
+                        )
+
+                if not isinstance(scroll_res, dict) or not scroll_res.get("moved"):
+                    boundary_note = "已翻页至列表底部"
+                    self._log("info", "已翻页至列表底部，结束本轮扫描")
                     break
-                self._sleep(0.18)
+                # Wait briefly for virtualized list DOM to stabilize before scanning the newly revealed rows
+                self._sleep(0.26)
 
         except Exception as exc:
             final_state = "error"
@@ -1589,6 +1767,7 @@ class FollowUpController:
             stop_reason=stop_reason,
             active_alert=active_alert_out,
             outcomes=outcomes,
+            boundary_note=boundary_note,
         )
 
     def _open_and_read_full_dialog(
@@ -1643,6 +1822,7 @@ class FollowUpController:
         stop_reason: str,
         active_alert: dict[str, Any] | None,
         outcomes: list[dict[str, Any]],
+        boundary_note: str = "",
     ) -> dict[str, Any]:
         finished_iso = self._now_local().replace(microsecond=0).isoformat()
         with self._state_lock:
@@ -1653,16 +1833,18 @@ class FollowUpController:
             st_copy = dict(self._stats)
             if self._thread is threading.current_thread():
                 self._thread = None
+        note_suffix = f"（{boundary_note}）" if boundary_note else ""
         summary_msg = {
             "completed": (
-                f"跟进回复已完成：范围会话 {st_copy['in_range']}，我方未回回复 {st_copy['replied_we_unreplied']}，"
-                f"已读未回跟进 {st_copy['replied_peer_read']}，只读补抓 {st_copy['backfilled_sent_unread']}，"
-                f"记录上传 {st_copy['history_synced']}"
+                f"跟进回复已完成{note_suffix}：扫描 {st_copy.get('pages_scanned', 0)} 页，"
+                f"范围内 {st_copy['in_range']} 条，待回复已回 {st_copy['replied_we_unreplied']} 条，"
+                f"已读未回跟进 {st_copy['replied_peer_read']} 条，跳过送达未读 {st_copy.get('skipped_sent_unread', 0)} 条，"
+                f"同步聊天 {st_copy['history_synced']} 条"
             ),
             "stopped": "跟进回复已手动停止",
-            "frozen": f"检测到异常/人机验证（{stop_reason}），跟进回复已立即冻结",
-            "error": f"跟进回复结束（{stop_reason}）",
-        }.get(final_state, f"跟进回复结束（{stop_reason}）")
+            "frozen": "检测到异常或安全验证，跟进回复已立即冻结",
+            "error": "跟进回复执行中断，请稍后重试",
+        }.get(final_state, "跟进回复已结束")
         stage_map = {
             "completed": "finished",
             "stopped": "stopped",

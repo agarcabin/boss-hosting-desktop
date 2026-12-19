@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v0.3.1-beta.21`（`beta`，纪元 2）。
+- **本机快测版**：`v0.3.1-beta.22`（`beta`，纪元 2）。
 - **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
@@ -22,7 +22,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.21）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.22）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -87,9 +87,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.21）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.21）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.21）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.22）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.22）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.22）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── hud_bar.rs              # 顶部悬浮条自动缩边状态机、Win32 光标命中轮询与红警临时弹开控制
@@ -102,7 +102,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.1-beta.21、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.3.1-beta.22、通道 beta、纪元 epoch=2
 │   ├── hosting_schedule.py             # 多时段定时运行持久化配置、时间窗评估、跨时段模式切换与手动停止防反手重启状态机
 │   ├── manual_reminders.py             # 按账号持久化转人工/待接管提醒清空水位线（不删除历史归档与云端记录）
 │   ├── hosting_sidecar/
@@ -120,7 +120,7 @@ boss-hosting-desktop/
 │   ├── virtual_display.py              # Parsec VDD 虚拟副屏自动安装、启用与检测
 │   ├── electron_greeting_loop.py       # 推荐牛人自动筛选与打招呼主循环（支持当前简历强制起步、防卡同一候选人与自动回复穿插）
 │   ├── electron_auto_reply.py          # 原生 BOSS Electron 自动回复控制器（独立高频轮询 + 打招呼联动穿插 + 当前对话框强制回复 + 全量聊天归档 + 三阶梯自动交换）
-│   ├── followup_reply.py               # 跟进回复引擎（今日/近三日/所有、[已读]/[送达]/无标记三态处理、招呼后自动触发与每日定时调度）
+│   ├── followup_reply.py               # 跟进回复引擎（左侧会话列表自动回顶与多页翻页、跨页去重、置顶防误截断、[送达]零点击跳过+对话内二次兜底、[已读]跟进与结束语跳过、招呼后与每日定时调度）
 │   ├── anomaly_monitor.py              # 页面异常、人机验证、登录失效、BOSS 自身错误弹窗、黑屏监控与强制冻结
 │   ├── llm_client.py                   # AI 复盘客户端、PII 脱敏、数据围栏与 401/402/403 熔断
 │   ├── config_provider.py              # 非敏感配置（含 check_beta_updates）与 DPAPI 凭据隔离
@@ -149,7 +149,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.21`，Windows 清单为 `0.3.1.21`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.22`，Windows 清单为 `0.3.1.22`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -162,7 +162,7 @@ boss-hosting-desktop/
 
 - 已发布 beta.22 的内置升级入口遇到引擎锁可能拆散旧目录。固定路径安装使用独立恢复工具和官方发行包。恢复工具使用 Windows 扩展路径读取旧包、保存快照并原子归档事务，支持含中文和空格的深目录。修复版脚本使用同卷原子重命名和旧组件摘要清单，成功后保留完整旧配对备份。操作说明见[便携版升级与恢复](BETA22-PORTABLE-RECOVERY.md)。
 - **Beta 更新开关**：设置页新增「检测 Beta 版本更新」（`check_beta_updates`），默认不勾选（`false`），持久化保存在 `settings.json`。
-- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.21`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
+- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.22`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
 - **关键防回退保护**：明确拦截历史预重置归档 `v0.1.0`（结合已知旧包 SHA-256、纪元截止时间 `2026-12-11T04:00:00Z` 与 `epoch >= 2` 校验），确保 `v0.0.1+` 绝不会误判旧 `v0.1.0` 为新版触发回退。
 - **安全下载与热更新**。便携 Beta.21 及后续版本从官方发布校验文件取得 ZIP 的 SHA-256。脚本在隔离暂存目录检查文件清单和摘要，再运行暂存宿主的只读配对预检。预检通过后才获取安装锁并成对替换宿主与引擎，保留 `runtime/` 和引擎目录外的配置。替换或启动调用失败时恢复上一对文件。恢复受阻时保留备份及恢复说明，释放锁后可用同一脚本重试。安装版启动已校验的 NSIS 升级包。
 - **Windows PowerShell 摘要兼容性**。应用脚本使用 .NET 流式计算 SHA-256，避免 Windows PowerShell 5.1 从 `pwsh` 继承模块路径时无法解析 `Get-FileHash`。暂存全量文件和安装卷上的宿主及引擎副本均须通过原有摘要比对。
@@ -225,6 +225,8 @@ boss-hosting-desktop/
 ---
 
 ## 三、当前待办与端云联调注意事项
+
+**0.3.1-beta.22 本机快测**。完成回复跟进两项核心修复并同步合入 `beta`：① **根治回复跟进左侧会话列表不翻页问题**：锁定三连根因——BOSS Electron 左侧虚拟会话列表默认不暴露 UIA `ScrollPattern`（导致 `_find_chat_conversation_list_scroller()` 返回 `None` 并在第一页后直接退出）、`scroll_chat_conversation_list()` 缺少后台 `WM_MOUSEWHEEL` 兜底且在到达 100% 时提前置 `at_end=True` 导致 `FollowUpController.run_once()` 跳过末页扫描；落地多策略左侧列表滚动闭环（`Win32BossBackend.scroll_render_point_wheel()` 严格限定左侧会话列表视口中心投递后台 `WM_MOUSEMOVE` + `WM_MOUSEWHEEL` 物理屏幕坐标、绝不误滚右侧聊天正文，`reset_chat_conversation_list_top()` 支持启动前回顶，`scroll_chat_conversation_list()` 按视口 65%–80% 步幅并支持无位移加大步长重试与 `ScrollItemPattern` 兜底），并在 `FollowUpController.run_once()` 实现跨页稳定指纹去重、排除顶部置顶会话干扰后的连续超出日期下界截断（支持 `today`/`yesterday`/`recent_3d`/`recent_7d`/`all`/自定义起止）、连续无新项/签名不变触底判定、最大页数与中途暂停/异常冻结检查以及面向 HR 的纯中文翻页进度；② **【送达】对话直接跳过（零点击 + 对话内二次兜底）**：`classify_chat_row_followup_state()` 与 `extract_chat_conversations()` 精确识别 `[送达]`/`【送达】`/独立状态标签（绝不误伤正文含「送达」的候选人消息），列表阶段零点击直接跳过（不点开、不补抓、不回复、不加微）并记入 `skipped`/`skipped_sent_unread` 与中文日志「跳过跟进：对方尚未查看（送达）」；`extract_current_chat_dialog()` 保留气泡 `delivery_status` 与 `last_recruiter_delivery_status`，在列表摘要截断导致点开会话后才发现我方最新气泡仍为「送达」时触发 `is_dialog_last_recruiter_message_delivered()` 二次兜底跳过且零发送；同步更新 `ReplyTab.tsx` 面向 HR 文案与统计芯片，新增 `tests/test_beta22_followup_scroll_and_skip_delivered.py`，全仓升至 `0.3.1-beta.22`（`app.manifest` `0.3.1.22`）。
 
 **0.3.1-beta.21 本机快测**。完成四项核心体验与业务补齐并同步合入 `beta`：① **补齐「打招呼结果待确认」一键解除链路**：`engine/greeting_quotas.py` 新增 `list_pending()` / `resolve_pending()`，`engine/hosting_sidecar/server.py` 在 `system.health`、`run.status`、`event.run_state` 与新增 `run.pending_receipts` 中透传面向 HR 的待确认摘要（含发生时间、岗位名、零 PII），新增 `run.resolve_pending_receipt` RPC（支持 `sent` 记入配额与 `not_sent` 释放占位配额，同步清理挂起暂停态），并在 `run.start`/`run.resume` 冲突错误中附带结构化 `pending_receipts` 载荷；前端新增 `PendingReceiptCard.tsx`，固定置于托管页顶部内容流（绝不被折叠卡藏住、严禁放折叠卡标题栏）提供「已发出，记为已招呼」与「未发出，清除状态并继续」双按钮一键解除；② **修复问题反馈弹窗防原始英文码泄露**：`ErrorReportModal.tsx` 与 `App.tsx` 将报错条「反馈/上报」原始英文错误码（如 `greeting_receipt_pending`）静默收入 `context_json`，保持可见「补充说明（可选）」输入框干净无技术英文码；③ **跟进回复识别明确结束语后自动跳过**：`engine/followup_reply.py` 新增 `is_recruiter_closing_message()` / `is_closing_farewell_dialogue()`，仅当末尾有效消息为我方发出且末尾连续 1–2 条我方消息命中打扰告别类（`打扰您了`/`打扰了`/`不打扰您了` 等）、祝福告别类（`祝您工作顺利`/`祝好` 等）或婉拒收尾类（`暂不合适`/`年龄超出`/`有合适的再联系您` 等）时，在完成只读全量聊天记录归档上传后跳过发送跟进话术与加微请求并记录中文日志「跳过跟进：已礼貌结束沟通」，同时严格守护开场礼貌词（`打扰一下，方便发份简历吗`/`不好意思刚看到`/`抱歉久等了`）与候选人后续追问绝不误伤；④ **设置页默认全收起 + 托管页严格三阶段渐进展开**：`SettingsTab.tsx` 全部 8 张折叠卡片默认全收起（不恢复历史展开态）并统一「高级设置」外框样式；`HostingTab.tsx` 严格执行冷启仅展开第 1 项（`一键自检`）→ 自检全绿后仅展开第 2 项（`岗位映射填写`）→ 点击「开始托管」或接入运行态后展开第 3、4 项（`运行看板` + `候选人判断摘要`），用户随时可自由手点展开/收起。新增 `tests/test_beta21_pending_receipt_resolution.py`、`apps/desktop/tests/beta21_pending_receipt_and_error_modal.test.ts` 并扩展 `tests/test_reply_followup_engine.py`，全仓升至 `0.3.1-beta.21`（`app.manifest` `0.3.1.21`），同时安全备份并清理本机 `beta.19` 遗留的 1 条 `02:33:56` 卡住待确认令牌。
 
@@ -337,6 +339,18 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.3.1-beta.22` — `2026-12-20`（根治回复跟进左侧会话列表不翻页问题与【送达】对话直接跳过）
+
+- **需求 1：回复跟进聊天列表自动翻页闭环（`engine/adapters/boss_electron.py`、`engine/followup_reply.py`、`engine/config_provider.py`）**：
+  - **精确根因**：`_find_chat_conversation_list_scroller()` 仅依赖 UIA `ScrollPattern`（BOSS Electron Chromium 左侧虚拟列表通常不暴露或拒绝响应 `ScrollPattern`）且无后台 `WM_MOUSEWHEEL` 兜底，导致 `scroll_chat_conversation_list()` 首屏结束后立即返回 `scroller_not_found` 退出；同时旧逻辑在滚动到达 100% 时直接返回 `at_end=True` 并被 `run_once()` 立即 `break`，导致末页漏扫。
+  - **多策略左侧列表滚动**：新增 `Win32BossBackend.scroll_render_point_wheel()`（不抢焦、不移动真实光标，先投递客户区 `WM_MOUSEMOVE` 再按物理屏幕坐标向渲染子窗投递 `WM_MOUSEWHEEL`），新增 `_resolve_chat_list_viewport()` 严格锁定左侧 42% 会话列表视口中心（绝不误滚右侧聊天正文）；升级 `reset_chat_conversation_list_top()` 与 `scroll_chat_conversation_list()`（优先响应正常的 UIA `ScrollPattern`，自动无缝回退后台 `WM_MOUSEWHEEL` 按视口高度 65%–80% 步幅翻页，再兜底 `ScrollItemPattern`，并支持无位移时 `boost=True` 加大步长重试）。
+  - **健壮翻页状态机**：`FollowUpController.run_once()` 补齐启动前自动回顶、跨页稳定会话键去重、排除顶部置顶会话干扰后的连续严格早于日期下界截断（`is_chat_list_date_in_range()` 扩展支持 `today`/`yesterday`/`recent_3d`/`recent_7d`/`all`/自定义 `YYYY-MM-DD..YYYY-MM-DD` 并输出 `before_range_start` / `after_range_end`）、连续 2 次无新项或签名不变触底判定（中文日志「已翻页至列表底部」/「已到达设定日期范围之前」）、最大翻页上限与每页/每行/每步取消及异常冻结检查（尊重 `boss_window_lost_check_enabled`），以及面向 HR 零英文黑话的 `event.followup_progress` 翻页进度透出。
+- **需求 2：【送达】对话列表零点击跳过 + 对话框内二次兜底（`engine/adapters/boss_electron.py`、`engine/followup_reply.py`、`apps/desktop/src/components/ReplyTab.tsx`）**：
+  - **列表阶段零点击跳过**：`classify_chat_row_followup_state()`、`parse_chat_contact_row_texts()` 与 `extract_chat_conversations()` 精确识别 `[送达]`/`【送达】`/`［送达］` 前缀及独立「送达/已送达」状态标签，严防把候选人正文含「送达」（如「快递什么时候送达」「送达地址在哪里」）误判为状态标签；识别为 `sent_unread` 后在列表阶段直接跳过，零点击、不补抓、不回复、不发起加微，计入 `skipped` / `skipped_sent_unread` 并记录中文日志「跳过跟进：对方尚未查看（送达）」。
+  - **对话框内二次兜底**：`extract_current_chat_dialog()` 与 `merge_chat_dialog_snapshots()` 保留每条我方气泡的 `delivery_status`（`delivered`/`read`/`unread`/`sending`）与 `last_recruiter_delivery_status`；`FollowUpController` 在点开对话后通过 `is_dialog_last_recruiter_message_delivered()` 二次复核，若因列表摘要截断才发现我方最新消息仍标「送达」，同样立即跳过且零发送、零加微。
+  - **前端文案同步**：`ReplyTab.tsx`、`types/ipc.ts`、`lib/ipc.ts` 移除过时的「只读补抓手机聊天记录」描述，统一为「自动跳过【送达】未读对话，并自动向下翻页扫描设定日期范围内的【已读】未回（询问顾虑并引导加微）与待回复对话」，并在进度条展示「已翻页」「跳过送达」芯片（保持极简与零 `transition: all`）。
+- **验证与升版**：新增 `tests/test_beta22_followup_scroll_and_skip_delivered.py` 并更新 `tests/test_reply_followup_engine.py`、`apps/desktop/tests/wave2a_ui_features.test.ts` 与全仓版本对齐单测；全仓升至 `0.3.1-beta.22`（`app.manifest` `0.3.1.22`）。
 
 ### `v0.3.1-beta.21` — `2026-12-20`（补齐「打招呼结果待确认」一键解除、问题反馈防英文码、跟进结束语跳过、设置页全收起与托管页三阶段渐进展开）
 

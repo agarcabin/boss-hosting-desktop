@@ -59,7 +59,7 @@ export function PlatformAuthGate({
   status,
   standalone = false,
   connectionPending = false,
-  appVersion = '0.3.1-beta.21',
+  appVersion = '0.3.1-beta.22',
   releaseChannel = appVersion.includes('-beta') ? 'beta' : 'stable',
   onAuthenticated,
   onEnterOffline,

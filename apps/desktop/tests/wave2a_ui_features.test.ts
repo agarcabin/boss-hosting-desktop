@@ -402,6 +402,9 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
       assert.match(replySettingsHtml, /我方未回/);
       assert.match(replySettingsHtml, /在招呼结束后跟进回复/);
       assert.match(replySettingsHtml, /启动跟进回复/);
+      assert.match(replySettingsHtml, /自动跳过【送达】未读对话/);
+      assert.match(replySettingsHtml, /自动向下翻页扫描/);
+      assert.doesNotMatch(replySettingsHtml, /仅只读补抓手机聊天记录/);
 
       const panelMod = (await vite.ssrLoadModule('/src/components/BossJobMappingPanel.tsx')) as {
         BossJobMappingPanel: typeof BossJobMappingPanel;

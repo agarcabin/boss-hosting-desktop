@@ -113,6 +113,8 @@ function followupStageLabel(stage: string): string {
   switch (stage) {
     case 'scanning':
       return '扫描会话列表';
+    case 'scrolling':
+      return '向下翻页扫描';
     case 'opening':
       return '打开目标会话';
     case 'syncing_history':
@@ -687,7 +689,7 @@ export function ReplyTab({
             </div>
 
             <div className="followup-legend-hint">
-              [已读]=对方已读未回（询问顾虑+结合岗位轻补充+引导并申请换微）、[送达]=仅只读补抓手机聊天记录不回复、无标记=我方未回（正常解答并找契机引导换微）
+              自动跳过【送达】未读对话，并自动向下翻页扫描设定日期范围内的【已读】未回（询问顾虑并引导加微）与待回复对话
             </div>
 
             <div className="followup-action-row">
@@ -734,6 +736,9 @@ export function ReplyTab({
                 )}
                 <div className="followup-stats-grid">
                   <span className="followup-stat-chip">
+                    已翻页 <strong>{followupStats?.pages_scanned ?? 0}</strong>
+                  </span>
+                  <span className="followup-stat-chip">
                     已扫描 <strong>{followupStats?.scanned ?? 0}</strong>
                   </span>
                   <span className="followup-stat-chip">
@@ -743,7 +748,7 @@ export function ReplyTab({
                     已跟进 <strong>{followupRepliedTotal}</strong>
                   </span>
                   <span className="followup-stat-chip">
-                    只读补抓 <strong>{followupStats?.backfilled_sent_unread ?? 0}</strong>
+                    跳过送达 <strong>{followupStats?.skipped_sent_unread ?? 0}</strong>
                   </span>
                   <span className="followup-stat-chip followup-stat-chip--brand">
                     触发加微 <strong>{followupStats?.exchange_triggered ?? 0}</strong>

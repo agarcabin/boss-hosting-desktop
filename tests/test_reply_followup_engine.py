@@ -893,39 +893,41 @@ class Task3FollowUpEngineTests(unittest.TestCase):
             self.assertTrue(res1["ok"])
             self.assertEqual(res1["state"], "completed")
             st1 = res1["stats"]
-            self.assertEqual(st1["in_range"], 3)  # pinned skipped, yesterday stopped boundary!
+            self.assertEqual(st1["in_range"], 3)  # pinned skipped, yesterday excluded from in_range!
             self.assertEqual(st1["replied_we_unreplied"], 1)
             self.assertEqual(st1["replied_peer_read"], 1)
-            self.assertEqual(st1["backfilled_sent_unread"], 1)
+            self.assertEqual(st1["skipped_sent_unread"], 1)
+            self.assertEqual(st1["backfilled_sent_unread"], 0)
             self.assertEqual(st1["exchange_succeeded"], 2)  # both we_unreplied + peer_read triggered WeChat exchange!
-            # [送达] NEVER received a reply!
+            # [送达] NEVER opened and NEVER received a reply!
             sent_cids = [cid for cid, _ in boss.sent_batches]
             self.assertIn("boss-conv-we", sent_cids)
             self.assertIn("boss-conv-read", sent_cids)
             self.assertNotIn("boss-conv-sent", sent_cids)
+            self.assertNotIn("boss-conv-sent", boss.opened_conv_ids)
             self.assertNotIn("boss-conv-old", boss.opened_conv_ids)
-            # [送达] history WAS uploaded to cloud!
+            # Only opened dialogs (甲示例 & 乙示例) uploaded to cloud; [送达] skipped with zero clicks!
             uploaded_names = {rec["candidate_name"] for rec in platform.chat_ingests}
-            self.assertEqual(uploaded_names, {"甲示例", "乙示例", "丙示例"})
+            self.assertEqual(uploaded_names, {"甲示例", "乙示例"})
             # Progress events emitted
             self.assertTrue(any(ev == "event.followup_progress" for ev, _ in events))
 
-            # Run 2 on same day: [送达] unchanged -> skipped via dedup without re-opening; [已读] skipped via same-day guardrail!
+            # Run 2 on same day: [送达] still skipped with zero clicks; [已读] skipped via same-day guardrail!
             opened_before = len(boss.opened_conv_ids)
             sent_before = len(boss.sent_batches)
             res2 = ctrl.run_once(trigger="manual")
-            self.assertEqual(res2["stats"]["backfill_skipped_dedup"], 1)
+            self.assertEqual(res2["stats"]["skipped_sent_unread"], 1)
             self.assertEqual(res2["stats"]["replied_peer_read"], 0)
             self.assertEqual(len(boss.sent_batches), sent_before)
             self.assertNotIn("boss-conv-sent", boss.opened_conv_ids[opened_before:])
 
-            # Now simulate recruiter sending a new message on mobile BOSS App -> preview changes -> [送达] re-opened & backfilled!
+            # Even if [送达] preview changes on mobile BOSS App, [送达] stays zero-click skipped!
             pages[1][0]["preview"] = "[送达] 明天几点方便过来"
             pages[1][0]["date"] = "17:55"
             opened_before2 = len(boss.opened_conv_ids)
             res3 = ctrl.run_once(trigger="manual")
-            self.assertEqual(res3["stats"]["backfilled_sent_unread"], 1)
-            self.assertIn("boss-conv-sent", boss.opened_conv_ids[opened_before2:])
+            self.assertEqual(res3["stats"]["skipped_sent_unread"], 1)
+            self.assertNotIn("boss-conv-sent", boss.opened_conv_ids[opened_before2:])
 
     def test_peer_read_guardrails_decline_and_consecutive_nudge(self):
         # Declined candidate
@@ -1151,8 +1153,8 @@ class Task3FollowUpEngineTests(unittest.TestCase):
                     "candidate_name": "停示例1",
                     "job_title": "装配普工",
                     "date": "17:45",
-                    "preview": "[送达] 你好",
-                    "followup_state": "sent_unread",
+                    "preview": "[已读] 你好",
+                    "followup_state": "peer_read_unreplied",
                     "is_unread": False,
                     "is_selected": False,
                 },
@@ -1162,8 +1164,8 @@ class Task3FollowUpEngineTests(unittest.TestCase):
                     "candidate_name": "停示例2",
                     "job_title": "装配普工",
                     "date": "17:40",
-                    "preview": "[送达] 你好2",
-                    "followup_state": "sent_unread",
+                    "preview": "[已读] 你好2",
+                    "followup_state": "peer_read_unreplied",
                     "is_unread": False,
                     "is_selected": False,
                 },

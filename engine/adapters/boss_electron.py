@@ -5253,6 +5253,68 @@ class Win32BossBackend:
             time.sleep(0.05)
         return self.click_render_point_for_element(hwnd, element, point, ignore_composition=True)
 
+    def scroll_render_point_wheel(
+        self,
+        hwnd: int,
+        uia_x: int,
+        uia_y: int,
+        *,
+        delta: int = -120,
+        notches: int = 5,
+        notch_pause_s: float = 0.02,
+    ) -> dict[str, Any]:
+        """Post background WM_MOUSEWHEEL events to BOSS's Chromium render child at a verified UIA point.
+
+        Does not move the physical cursor or steal foreground focus. Uses screen coordinates
+        in ``WM_MOUSEWHEEL`` ``lParam`` per Win32 specification, preceded by a client-space
+        ``WM_MOUSEMOVE`` so Chromium routes the wheel event strictly to the container under
+        ``(uia_x, uia_y)`` (e.g. the left chat conversation list, never the right transcript).
+        """
+        if os.name != "nt" or not int(hwnd or 0):
+            return {"ok": False, "posted": 0, "reason": "non_windows_or_invalid_hwnd"}
+        import focus_guard
+
+        self._enable_dpi()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+        user32.IsWindowEnabled.argtypes = (wintypes.HWND,)
+        user32.IsIconic.argtypes = (wintypes.HWND,)
+        user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+        user32.GetAncestor.restype = wintypes.HWND
+        if (
+            not user32.IsWindowVisible(hwnd)
+            or not user32.IsWindowEnabled(hwnd)
+            or user32.IsIconic(hwnd)
+        ):
+            return {"ok": False, "posted": 0, "reason": "window_not_ready"}
+
+        phys_x, phys_y = self.map_uia_point_to_physical_screen(int(hwnd), int(uia_x), int(uia_y))
+        render_hwnd = self._select_render_target_hwnd(user32, int(hwnd), phys_point=(phys_x, phys_y))
+        user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
+        user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+        client_pt = wintypes.POINT(int(phys_x), int(phys_y))
+        has_client = bool(user32.ScreenToClient(render_hwnd, ctypes.byref(client_pt)))
+        wheel_lparam = ((int(phys_y) & 0xFFFF) << 16) | (int(phys_x) & 0xFFFF)
+        wheel_wparam = (int(delta) & 0xFFFF) << 16
+        count = max(1, min(20, int(notches or 1)))
+        posted = 0
+        with focus_guard.self_input_scope():
+            if has_client and 0 <= client_pt.x <= 32767 and 0 <= client_pt.y <= 32767:
+                move_lparam = ((int(client_pt.y) & 0xFFFF) << 16) | (int(client_pt.x) & 0xFFFF)
+                user32.PostMessageW(render_hwnd, 0x0200, 0, move_lparam)
+            for idx in range(count):
+                if user32.PostMessageW(render_hwnd, 0x020A, wheel_wparam, wheel_lparam):
+                    posted += 1
+                if notch_pause_s > 0 and idx + 1 < count:
+                    time.sleep(float(notch_pause_s))
+        return {
+            "ok": posted > 0,
+            "posted": posted,
+            "render_hwnd": int(render_hwnd),
+            "phys_point": [int(phys_x), int(phys_y)],
+        }
+
     def write_chat_editor_direct(
         self, hwnd: int, editor: Any, text: str, *, activate_window: bool = False,
     ) -> bool:
@@ -11698,45 +11760,222 @@ class BossElectronAdapter:
 
         return merge_chat_dialog_snapshots(frames)
 
+    def _find_chat_conversation_list_container_and_scroller(
+        self,
+        chat_doc: DocumentInfo | Any | None = None,
+        *,
+        walker: Any = None,
+    ) -> tuple[Any, Any]:
+        """Locate the left-hand chat conversation list container and its ScrollPattern (if exposed)."""
+        doc_obj = chat_doc if chat_doc is not None else self._find_chat_document()
+        root = doc_obj.element if isinstance(doc_obj, DocumentInfo) else doc_obj
+        if not _is_live_element(root):
+            return None, None
+        resolved_walker = self._resolve_walker(walker)
+
+        def _scan() -> tuple[Any, Any]:
+            doc_b = _element_bounds(root)
+            doc_x = doc_b["x"]
+            doc_w = max(1, doc_b["width"])
+            has_doc_bounds = doc_b["width"] > 0 and doc_b["height"] > 0
+            best_pat_score: tuple[int, int, int, int] = (-1, -1, -1, -1)
+            best_pat: Any = None
+            best_pat_node: Any = None
+            best_box_score: tuple[int, int, int] = (-1, -1, -1)
+            best_box_node: Any = None
+            list_classes = {"user-list", "chat-user-list", "geek-list", "scroll-box", "user-list-content", "chat-user"}
+            for desc in iter_raw_descendants(root, walker=resolved_walker, max_nodes=1400):
+                if _element_is_offscreen(desc):
+                    continue
+                b = _element_bounds(desc)
+                if has_doc_bounds and b["width"] > 0:
+                    if b["x"] > doc_x + doc_w * 0.42:
+                        continue
+                    if b["x"] + b["width"] > doc_x + doc_w * 0.52 and b["width"] > doc_w * 0.48:
+                        continue
+                ct = _element_control_type(desc)
+                cls = set(_element_class_name(desc).split())
+                class_hit = 1 if (cls & list_classes) else 0
+                is_list_ct = 1 if ct == CT_LIST else 0
+                if not (ct in (CT_LIST, CT_GROUP, CT_PANE) or class_hit):
+                    continue
+                h = max(0, b["height"])
+                w = max(0, b["width"])
+                if (class_hit or is_list_ct) and (not has_doc_bounds or (w >= 100 and h >= 120)):
+                    box_score = (class_hit * 2 + is_list_ct, h, w)
+                    if box_score > best_box_score:
+                        best_box_score = box_score
+                        best_box_node = desc
+                pat = _vertical_scroll_pattern(desc)
+                if pat is not None:
+                    scrollable_flag = 1
+                    try:
+                        if getattr(pat, "CurrentVerticallyScrollable", None) is False:
+                            scrollable_flag = 0
+                    except Exception:
+                        pass
+                    pat_score = (scrollable_flag, class_hit * 2 + is_list_ct, h, w)
+                    if pat_score > best_pat_score:
+                        best_pat_score = pat_score
+                        best_pat = pat
+                        best_pat_node = desc
+            return (best_pat_node or best_box_node), best_pat
+
+        if hasattr(self, "_read_uia"):
+            try:
+                return self._read_uia(_scan)
+            except Exception:
+                return _scan()
+        return _scan()
+
     def _find_chat_conversation_list_scroller(
         self,
         chat_doc: DocumentInfo | Any | None = None,
         *,
         walker: Any = None,
     ) -> Any:
+        _node, pat = self._find_chat_conversation_list_container_and_scroller(chat_doc=chat_doc, walker=walker)
+        return pat
+
+    def _resolve_chat_list_viewport(
+        self,
+        chat_doc: DocumentInfo | Any | None = None,
+        *,
+        walker: Any = None,
+        rows: list[dict[str, Any]] | None = None,
+        container_node: Any = None,
+    ) -> dict[str, int] | None:
+        """Compute a strictly left-pane viewport box and target point for scrolling the chat list."""
         doc_obj = chat_doc if chat_doc is not None else self._find_chat_document()
         root = doc_obj.element if isinstance(doc_obj, DocumentInfo) else doc_obj
-        if not _is_live_element(root):
-            return None
-        resolved_walker = self._resolve_walker(walker)
-        doc_b = _element_bounds(root)
-        doc_x = doc_b["x"]
-        doc_w = max(1, doc_b["width"])
-        has_doc_bounds = doc_b["width"] > 0 and doc_b["height"] > 0
-        for desc in iter_raw_descendants(root, walker=resolved_walker, max_nodes=800):
-            if _element_is_offscreen(desc):
-                continue
-            b = _element_bounds(desc)
-            if has_doc_bounds and b["width"] > 0 and b["x"] > doc_x + doc_w * 0.42:
-                continue
-            ct = _element_control_type(desc)
-            cls = set(_element_class_name(desc).split())
-            if ct in (CT_LIST, CT_GROUP, CT_PANE) or (cls & {"user-list", "chat-user-list", "geek-list", "scroll-box"}):
-                pat = _vertical_scroll_pattern(desc)
-                if pat is not None:
-                    return pat
-        return None
+        doc_b = _element_bounds(root) if _is_live_element(root) else {"x": 0, "y": 0, "width": 0, "height": 0}
+        has_doc = doc_b["width"] >= 200 and doc_b["height"] >= 160
+        doc_x, doc_y = int(doc_b["x"]), int(doc_b["y"])
+        doc_w, doc_h = int(doc_b["width"]), int(doc_b["height"])
+        max_left_right_edge = (doc_x + int(doc_w * 0.42)) if has_doc else None
 
-    def reset_chat_conversation_list_top(self, *, chat_doc: DocumentInfo | Any | None = None) -> bool:
-        """Scroll the left-hand chat conversation list back to the top."""
-        pat = self._find_chat_conversation_list_scroller(chat_doc=chat_doc)
-        if pat is None:
+        row_boxes: list[dict[str, int]] = []
+        row_heights: list[int] = []
+        for r in rows or []:
+            rb = r.get("bounds") if isinstance(r, dict) else None
+            if not isinstance(rb, dict):
+                continue
+            rw, rh = int(rb.get("width") or 0), int(rb.get("height") or 0)
+            rx, ry = int(rb.get("x") or 0), int(rb.get("y") or 0)
+            if rw < 60 or rh < 24:
+                continue
+            if has_doc and rx > doc_x + doc_w * 0.42:
+                continue
+            row_boxes.append({"x": rx, "y": ry, "width": rw, "height": rh})
+            row_heights.append(rh)
+
+        vp: dict[str, int] | None = None
+        if row_boxes:
+            min_x = min(b["x"] for b in row_boxes)
+            min_y = min(b["y"] for b in row_boxes)
+            max_r = max(b["x"] + b["width"] for b in row_boxes)
+            max_b = max(b["y"] + b["height"] for b in row_boxes)
+            if max_left_right_edge is not None:
+                max_r = min(max_r, max_left_right_edge)
+            if max_r > min_x + 40 and max_b > min_y + 24:
+                vp = {"x": min_x, "y": min_y, "width": max_r - min_x, "height": max_b - min_y}
+
+        if vp is None and _is_live_element(container_node):
+            cb = _element_bounds(container_node)
+            if cb["width"] >= 80 and cb["height"] >= 80:
+                cx0, cy0 = int(cb["x"]), int(cb["y"])
+                cr = cx0 + int(cb["width"])
+                if max_left_right_edge is not None:
+                    cr = min(cr, max_left_right_edge)
+                if cr > cx0 + 40:
+                    vp = {"x": cx0, "y": cy0, "width": cr - cx0, "height": int(cb["height"])}
+
+        if vp is None and has_doc:
+            vp = {
+                "x": doc_x + int(doc_w * 0.04),
+                "y": doc_y + int(doc_h * 0.20),
+                "width": max(80, int(doc_w * 0.24)),
+                "height": max(120, int(doc_h * 0.70)),
+            }
+        if vp is None:
+            return None
+
+        center_x = vp["x"] + vp["width"] // 2
+        if has_doc:
+            strict_max_x = doc_x + int(doc_w * 0.36)
+            center_x = min(center_x, strict_max_x)
+            center_x = max(doc_x + 12, center_x)
+        center_y = vp["y"] + vp["height"] // 2
+        avg_row_h = int(round(sum(row_heights) / len(row_heights))) if row_heights else 68
+        return {
+            **vp,
+            "center_x": int(center_x),
+            "center_y": int(center_y),
+            "avg_row_height": max(32, avg_row_h),
+        }
+
+    def reset_chat_conversation_list_top(
+        self,
+        *,
+        chat_doc: DocumentInfo | Any | None = None,
+        known_job_titles: Any = (),
+        max_bursts: int = 12,
+    ) -> bool:
+        """Scroll the left-hand chat conversation list back to the top (ScrollPattern + WM_MOUSEWHEEL fallback)."""
+        container_node, pat = self._find_chat_conversation_list_container_and_scroller(chat_doc=chat_doc)
+        if pat is not None:
+            try:
+                cur_pct = float(getattr(pat, "CurrentVerticalScrollPercent", -1.0))
+            except Exception:
+                cur_pct = -1.0
+            if 0.0 <= cur_pct <= 0.5:
+                return True
+            try:
+                pat.SetScrollPercent(-1.0, 0.0)
+                after_pct = float(getattr(pat, "CurrentVerticalScrollPercent", 0.0))
+                if after_pct < 0.0 or after_pct <= 1.0:
+                    return True
+            except Exception:
+                pass
+
+        win = getattr(self, "bound_window", None)
+        scroll_wheel = getattr(getattr(self, "backend", None), "scroll_render_point_wheel", None)
+        if win is None or not callable(scroll_wheel):
             return False
-        try:
-            pat.SetScrollPercent(-1.0, 0.0)
-            return True
-        except Exception:
+
+        def _row_sig(scan_rows: list[dict[str, Any]]) -> tuple[str, ...]:
+            return tuple(
+                str(r.get("native_conversation_id") or r.get("conversation_id") or r.get("candidate_name") or "")
+                for r in scan_rows[:6]
+            )
+
+        rows = self.scan_chat_conversations(chat_doc=chat_doc, recover_unread_tab=False, known_job_titles=known_job_titles)
+        vp = self._resolve_chat_list_viewport(chat_doc=chat_doc, rows=rows, container_node=container_node)
+        if vp is None:
             return False
+
+        prev_sig = _row_sig(rows)
+        unchanged = 0
+        moved_any = False
+        sleep_fn = getattr(self, "_sleep", time.sleep)
+        for _ in range(max(1, int(max_bursts))):
+            w_res = scroll_wheel(win.hwnd, vp["center_x"], vp["center_y"], delta=120, notches=8)
+            if not isinstance(w_res, dict) or not w_res.get("ok"):
+                break
+            moved_any = True
+            sleep_fn(0.08)
+            after_rows = self.scan_chat_conversations(
+                chat_doc=chat_doc, recover_unread_tab=False, known_job_titles=known_job_titles,
+            )
+            cur_sig = _row_sig(after_rows)
+            if cur_sig == prev_sig:
+                unchanged += 1
+                if unchanged >= 2 or not prev_sig:
+                    return True
+            else:
+                unchanged = 0
+                prev_sig = cur_sig
+        return moved_any
 
     def scroll_chat_conversation_list(
         self,
@@ -11744,41 +11983,144 @@ class BossElectronAdapter:
         chat_doc: DocumentInfo | Any | None = None,
         direction: str = "down",
         step_percent: float = 18.0,
+        step_ratio: float = 0.72,
+        boost: bool = False,
+        known_job_titles: Any = (),
+        rows: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Scroll the left-hand BOSS chat conversation list down or up by one step."""
-        pat = self._find_chat_conversation_list_scroller(chat_doc=chat_doc)
-        if pat is None:
-            return {"ok": False, "moved": False, "at_end": True, "reason": "scroller_not_found"}
-        try:
-            scrollable = getattr(pat, "CurrentVerticallyScrollable", True)
-            if scrollable is False:
-                return {"ok": True, "moved": False, "at_end": True, "percent": 100.0}
-        except Exception:
-            pass
-        try:
-            cur_pct = float(getattr(pat, "CurrentVerticalScrollPercent", -1.0))
-        except Exception:
-            cur_pct = -1.0
-        delta = abs(float(step_percent)) if direction == "down" else -abs(float(step_percent))
-        if cur_pct >= 0.0:
-            if direction == "down" and cur_pct >= 99.5:
-                return {"ok": True, "moved": False, "at_end": True, "percent": cur_pct}
-            if direction == "up" and cur_pct <= 0.5:
-                return {"ok": True, "moved": False, "at_end": True, "percent": cur_pct}
-            target_pct = max(0.0, min(100.0, cur_pct + delta))
+        """Scroll the left-hand BOSS chat conversation list down or up by ~65%-80% of its viewport.
+
+        Uses UIA ``ScrollPattern`` when exposed and responsive, and automatically falls back to
+        background ``WM_MOUSEWHEEL`` targeted strictly at the left conversation list viewport
+        center (plus ``ScrollItemPattern`` fallback) for Electron virtual lists that hide
+        ``ScrollPattern``.
+        """
+        clamped_ratio = max(0.55, min(0.85, float(step_ratio or 0.72)))
+        boost_scale = 1.45 if boost else 1.0
+        win = getattr(self, "bound_window", None)
+        scroll_wheel = getattr(getattr(self, "backend", None), "scroll_render_point_wheel", None)
+        has_wheel_fallback = bool(win is not None and callable(scroll_wheel))
+
+        container_node, pat = self._find_chat_conversation_list_container_and_scroller(chat_doc=chat_doc)
+        if pat is not None:
+            scrollable = True
             try:
-                pat.SetScrollPercent(-1.0, target_pct)
-                return {"ok": True, "moved": True, "at_end": target_pct >= 99.5 if direction == "down" else target_pct <= 0.5, "percent": target_pct}
+                scrollable = getattr(pat, "CurrentVerticallyScrollable", True)
             except Exception:
-                pass
-        if hasattr(pat, "Scroll"):
-            try:
-                # ScrollAmount_LargeIncrement=4, ScrollAmount_LargeDecrement=0
-                pat.Scroll(2, 4 if direction == "down" else 0)
-                return {"ok": True, "moved": True, "at_end": False, "percent": cur_pct}
-            except Exception as exc:
-                return {"ok": False, "moved": False, "at_end": True, "reason": f"scroll_failed:{exc}"}
-        return {"ok": False, "moved": False, "at_end": True, "reason": "scroll_pattern_unsupported"}
+                scrollable = True
+            if scrollable is False and not has_wheel_fallback:
+                return {"ok": True, "moved": False, "at_end": True, "percent": 100.0, "method": "uia_scroll_pattern"}
+            if scrollable is not False:
+                try:
+                    cur_pct = float(getattr(pat, "CurrentVerticalScrollPercent", -1.0))
+                except Exception:
+                    cur_pct = -1.0
+                try:
+                    view_size = float(getattr(pat, "CurrentVerticalViewSize", -1.0))
+                except Exception:
+                    view_size = -1.0
+                if 0.0 < view_size < 100.0:
+                    eff_step = min(95.0, max(abs(float(step_percent)), view_size * clamped_ratio)) * boost_scale
+                else:
+                    eff_step = abs(float(step_percent)) * boost_scale
+                delta_pct = eff_step if direction == "down" else -eff_step
+                if cur_pct >= 0.0:
+                    if direction == "down" and cur_pct >= 99.5:
+                        if not has_wheel_fallback:
+                            return {"ok": True, "moved": False, "at_end": True, "percent": cur_pct, "method": "uia_scroll_pattern"}
+                    elif direction == "up" and cur_pct <= 0.5:
+                        return {"ok": True, "moved": False, "at_end": True, "percent": cur_pct, "method": "uia_scroll_pattern"}
+                    else:
+                        target_pct = max(0.0, min(100.0, cur_pct + delta_pct))
+                        try:
+                            pat.SetScrollPercent(-1.0, target_pct)
+                            after_pct = float(getattr(pat, "CurrentVerticalScrollPercent", target_pct))
+                            if after_pct < 0.0 or abs(after_pct - cur_pct) >= 0.2:
+                                reached_edge = after_pct >= 99.5 if direction == "down" else after_pct <= 0.5
+                                return {
+                                    "ok": True,
+                                    "moved": True,
+                                    "at_end": False,
+                                    "reached_bottom": reached_edge if direction == "down" else False,
+                                    "percent": after_pct if after_pct >= 0.0 else target_pct,
+                                    "method": "uia_scroll_pattern",
+                                }
+                        except Exception:
+                            pass
+                if hasattr(pat, "Scroll"):
+                    try:
+                        # ScrollAmount_LargeIncrement=4, ScrollAmount_LargeDecrement=0
+                        pat.Scroll(2, 4 if direction == "down" else 0)
+                        after_pct = float(getattr(pat, "CurrentVerticalScrollPercent", -1.0))
+                        if cur_pct < 0.0 or after_pct < 0.0 or abs(after_pct - cur_pct) >= 0.2 or not has_wheel_fallback:
+                            return {
+                                "ok": True,
+                                "moved": True,
+                                "at_end": False,
+                                "percent": after_pct if after_pct >= 0.0 else cur_pct,
+                                "method": "uia_scroll_pattern",
+                            }
+                    except Exception:
+                        if not has_wheel_fallback:
+                            return {"ok": False, "moved": False, "at_end": True, "reason": "scroll_failed"}
+
+        # Strategy 2: Background WM_MOUSEWHEEL targeted strictly at the left conversation list viewport center
+        if has_wheel_fallback:
+            eff_rows = rows
+            if eff_rows is None:
+                with contextlib.suppress(Exception):
+                    eff_rows = self.scan_chat_conversations(
+                        chat_doc=chat_doc, recover_unread_tab=False, known_job_titles=known_job_titles,
+                    )
+            vp = self._resolve_chat_list_viewport(
+                chat_doc=chat_doc, rows=eff_rows, container_node=container_node,
+            )
+            if vp is not None:
+                target_px = float(vp["height"]) * clamped_ratio * boost_scale
+                px_per_notch = max(85.0, min(140.0, float(vp["avg_row_height"]) * 1.45))
+                notches = max(3, min(14, int(round(target_px / px_per_notch))))
+                wheel_delta = -120 if direction == "down" else 120
+                w_res = scroll_wheel(
+                    win.hwnd,
+                    vp["center_x"],
+                    vp["center_y"],
+                    delta=wheel_delta,
+                    notches=notches,
+                )
+                if isinstance(w_res, dict) and w_res.get("ok"):
+                    return {
+                        "ok": True,
+                        "moved": True,
+                        "at_end": False,
+                        "method": "wm_mousewheel",
+                        "notches": notches,
+                        "target_point": [vp["center_x"], vp["center_y"]],
+                        "viewport": {
+                            "x": vp["x"],
+                            "y": vp["y"],
+                            "width": vp["width"],
+                            "height": vp["height"],
+                        },
+                    }
+
+        # Strategy 3: UIA ScrollItemPattern on the edge row if available
+        candidate_rows = rows or []
+        if candidate_rows:
+            edge_row = candidate_rows[-1] if direction == "down" else candidate_rows[0]
+            el = edge_row.get("element") if isinstance(edge_row, dict) else None
+            if _is_live_element(el) and _supports_scroll_item(el):
+                try:
+                    scroll_element_into_view(el)
+                    return {
+                        "ok": True,
+                        "moved": True,
+                        "at_end": False,
+                        "method": "uia_scroll_item",
+                    }
+                except Exception:
+                    pass
+
+        return {"ok": False, "moved": False, "at_end": True, "reason": "scroller_not_found"}
 
     def _click_uia_or_direct(
         self,
@@ -12915,7 +13257,23 @@ _CHAT_TIME_HOURS_AGO_RE = re.compile(r"^(?P<value>\d{1,3})小时前$")
 _CHAT_TIME_DAYS_AGO_RE = re.compile(r"^(?P<value>\d{1,3})天前$")
 _FULLWIDTH_CHAT_TRANSLATION = str.maketrans("０１２３４５６７８９：", "0123456789:")
 _CHAT_PREVIEW_READ_PREFIX_RE = re.compile(r"^(?:\[已读\]|【已读】|［已读］)")
-_CHAT_PREVIEW_SENT_PREFIX_RE = re.compile(r"^(?:\[送达\]|【送达】|［送达］|\[已送达\]|【已送达】)")
+_CHAT_PREVIEW_SENT_PREFIX_RE = re.compile(r"^(?:\[送达\]|【送达】|［送达］|\[已送达\]|【已送达】|［已送达］)")
+_CHAT_STANDALONE_SENT_LABELS = frozenset({"送达", "已送达", "[送达]", "【送达】", "［送达］", "[已送达]", "【已送达】", "［已送达］"})
+_CHAT_STANDALONE_READ_LABELS = frozenset({"已读", "[已读]", "【已读】", "［已读］"})
+_CHAT_DELIVERY_STATUS_CLASSES = frozenset({"status", "read-status", "msg-status", "delivery", "delivery-status", "status-read", "status-unread", "status-delivered"})
+
+
+def _normalize_bubble_delivery_status(raw: str) -> str:
+    clean = " ".join(str(raw or "").split()).strip()
+    if clean in _CHAT_STANDALONE_SENT_LABELS:
+        return "delivered"
+    if clean in _CHAT_STANDALONE_READ_LABELS:
+        return "read"
+    if clean in ("未读", "[未读]", "【未读】", "［未读］"):
+        return "unread"
+    if clean == "发送中":
+        return "sending"
+    return ""
 
 
 def classify_chat_row_followup_state(
@@ -12923,21 +13281,30 @@ def classify_chat_row_followup_state(
     *,
     unread_count: int = 0,
     is_unread: bool = False,
+    delivery_tag: str = "",
 ) -> tuple[str, str]:
     """Classify a BOSS chat list row into one of the three real UI states.
 
-    - ``[已读]`` prefix -> ``("peer_read_unreplied", "[已读]")``
-    - ``[送达]`` prefix -> ``("sent_unread", "[送达]")``
-    - No ``[已读]``/``[送达]`` prefix (or unread badge) -> ``("we_unreplied", "")``
+    - ``[已读]`` / standalone ``已读`` status tag -> ``("peer_read_unreplied", "[已读]")``
+    - ``[送达]`` / ``【送达】`` / standalone ``送达`` status tag -> ``("sent_unread", "[送达]")``
+    - No ``[已读]``/``[送达]`` status tag (or unread badge) -> ``("we_unreplied", "")``
+
+    Plain candidate message text that happens to contain ``送达`` (e.g. ``快递什么时候送达``
+    or ``送达地址在哪``) is NOT misclassified as ``sent_unread``.
     """
     clean = " ".join(str(preview or "").split()).strip()
+    tag_clean = " ".join(str(delivery_tag or "").split()).strip()
     if int(unread_count or 0) > 0:
         return "we_unreplied", ""
+    if tag_clean in _CHAT_STANDALONE_READ_LABELS:
+        return "peer_read_unreplied", "[已读]"
+    if tag_clean in _CHAT_STANDALONE_SENT_LABELS:
+        return "sent_unread", "[送达]"
     m_read = _CHAT_PREVIEW_READ_PREFIX_RE.match(clean)
-    if m_read:
+    if m_read or clean in _CHAT_STANDALONE_READ_LABELS:
         return "peer_read_unreplied", "[已读]"
     m_sent = _CHAT_PREVIEW_SENT_PREFIX_RE.match(clean)
-    if m_sent:
+    if m_sent or clean in _CHAT_STANDALONE_SENT_LABELS:
         return "sent_unread", "[送达]"
     if is_unread:
         return "we_unreplied", ""
@@ -13167,24 +13534,72 @@ def parse_chat_list_date(raw: str, observed_at: datetime | None = None) -> dict[
     return {"recognized": False, "raw": text, "date": None, "days_ago": None}
 
 
+_CUSTOM_DATE_RANGE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s*(?:\.\.|~|,|到|至)\s*(\d{4}-\d{2}-\d{2})$")
+
+
 def is_chat_list_date_in_range(
     raw: str,
     date_range: str,
     *,
     observed_at: datetime | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Return ``(in_range, parsed_date_info)`` for ``date_range in ('today', 'recent_3d', 'all')``."""
+    """Return ``(in_range, parsed_date_info)`` for ``today``/``yesterday``/``recent_3d``/``recent_7d``/``all``
+    or custom ``YYYY-MM-DD..YYYY-MM-DD`` ranges.
+
+    Populates ``parsed_date_info["before_range_start"]`` and ``parsed_date_info["after_range_end"]``
+    so callers only trigger date-boundary early stopping when rows are strictly older than range start.
+    """
     parsed = parse_chat_list_date(raw, observed_at=observed_at)
+    parsed["before_range_start"] = False
+    parsed["after_range_end"] = False
     norm_range = str(date_range or "today").strip().lower()
-    if norm_range == "all":
+    if norm_range == "all" and not start_date and not end_date:
         return True, parsed
     if not parsed.get("recognized") or parsed.get("days_ago") is None:
         return False, parsed
+
     days_ago = int(parsed["days_ago"])
+    row_iso = str(parsed.get("date") or "")
+
+    eff_start = str(start_date or "").strip()
+    eff_end = str(end_date or "").strip()
+    if not eff_start and not eff_end:
+        m_custom = _CUSTOM_DATE_RANGE_RE.fullmatch(norm_range)
+        if m_custom:
+            eff_start, eff_end = m_custom.group(1), m_custom.group(2)
+
+    if eff_start or eff_end:
+        if not row_iso:
+            return False, parsed
+        if eff_start and row_iso < eff_start:
+            parsed["before_range_start"] = True
+            return False, parsed
+        if eff_end and row_iso > eff_end:
+            parsed["after_range_end"] = True
+            return False, parsed
+        return True, parsed
+
     if norm_range == "today":
+        parsed["before_range_start"] = days_ago > 0
+        parsed["after_range_end"] = days_ago < 0
         return days_ago == 0, parsed
+    if norm_range == "yesterday":
+        parsed["before_range_start"] = days_ago > 1
+        parsed["after_range_end"] = days_ago < 1
+        return days_ago == 1, parsed
     if norm_range == "recent_3d":
+        parsed["before_range_start"] = days_ago > 2
+        parsed["after_range_end"] = days_ago < 0
         return 0 <= days_ago <= 2, parsed
+    if norm_range == "recent_7d":
+        parsed["before_range_start"] = days_ago > 6
+        parsed["after_range_end"] = days_ago < 0
+        return 0 <= days_ago <= 6, parsed
+
+    parsed["before_range_start"] = days_ago > 0
+    parsed["after_range_end"] = days_ago < 0
     return days_ago == 0, parsed
 
 
@@ -13415,7 +13830,13 @@ def _looks_like_chat_message_snippet(text: str) -> bool:
     s = " ".join(str(text or "").split()).strip()
     if not s:
         return False
-    if s.startswith(("[送达]", "[已读]", "[未读]", "[新招呼]", "您好", "你好", "请问", "在吗", "嗨", "刚刚看了", "还招人吗")):
+    if s in _CHAT_DELIVERY_META:
+        return True
+    if s.startswith((
+        "[送达]", "【送达】", "［送达］", "[已送达]", "【已送达】", "［已送达］",
+        "[已读]", "【已读】", "［已读］", "[未读]", "[新招呼]",
+        "您好", "你好", "请问", "在吗", "嗨", "刚刚看了", "还招人吗",
+    )):
         return True
     if s.endswith(("?", "？", "。", "！", "!", "~", "～")):
         return True
@@ -13638,6 +14059,7 @@ def parse_chat_contact_row_texts(
     candidate_name = ""
     job_title = ""
     preview = ""
+    preview_tokens: list[str] = []
     job_in_header = False
     title_source = "none"
     layout = "no_timestamp"
@@ -13650,25 +14072,29 @@ def parse_chat_contact_row_texts(
             return None
         candidate_name = rem[1]
         job_title = rem[2] if len(rem) >= 3 else ""
-        preview = " ".join(rem[3:]) if len(rem) >= 4 else ""
+        preview_tokens = rem[3:] if len(rem) >= 4 else []
+        preview = " ".join(preview_tokens)
     elif len(rem) >= 2 and _CHAT_CONTACT_DATE_RE.fullmatch(rem[1]):
         layout = "timestamp_after_name"
         # Alternate row order: [unread], candidate_name, date, job_title, [preview...]
         candidate_name = rem[0]
         date_str = rem[1]
         job_title = rem[2] if len(rem) >= 3 else ""
-        preview = " ".join(rem[3:]) if len(rem) >= 4 else ""
+        preview_tokens = rem[3:] if len(rem) >= 4 else []
+        preview = " ".join(preview_tokens)
     elif len(rem) >= 3 and _CHAT_CONTACT_DATE_RE.fullmatch(rem[2]):
         layout = "timestamp_after_title"
         # Current layout: candidate and job share the first line with the timestamp.
         candidate_name, job_title, date_str = rem[:3]
-        preview = " ".join(rem[3:])
+        preview_tokens = rem[3:]
+        preview = " ".join(preview_tokens)
         job_in_header = True
         title_source = "row_header"
     else:
         candidate_name = rem[0]
         job_title = rem[1] if len(rem) >= 2 else ""
-        preview = " ".join(rem[2:]) if len(rem) >= 3 else ""
+        preview_tokens = rem[2:] if len(rem) >= 3 else []
+        preview = " ".join(preview_tokens)
         if job_title:
             title_source = "row_header"
 
@@ -13681,21 +14107,25 @@ def parse_chat_contact_row_texts(
         split = _split_combined_chat_header(candidate_name, known_titles)
         if split is not None:
             candidate_name, job_title = split
+            preview_tokens = [trailing] if trailing else []
             preview = trailing
             layout = "combined_header"
             title_source = "combined_header"
         elif _chat_title_matches_known(trailing, known_titles):
             job_title = trailing
+            preview_tokens = []
             preview = ""
             layout = "positioned_second_line"
             title_source = "known_job_title"
         elif _looks_like_chat_job_title(trailing):
             job_title = trailing
+            preview_tokens = []
             preview = ""
             layout = "positioned_second_line"
             title_source = "positioned_second_line"
         else:
             job_title = ""
+            preview_tokens = [trailing] if trailing else []
             preview = trailing
             title_source = "none"
 
@@ -13703,15 +14133,26 @@ def parse_chat_contact_row_texts(
         return None
     title_looks_like_preview = bool(job_title and not job_in_header and _looks_like_chat_message_snippet(job_title))
     if title_looks_like_preview:
+        preview_tokens = [job_title, *preview_tokens]
         preview = " ".join(part for part in (job_title, preview) if part)
         job_title = ""
         title_source = "none"
-    outbound_preview = preview.startswith(("[送达]", "[已读]", "[未读]", "【送达】", "【已读】", "［送达］", "［已读］"))
+    leading_delivery_tag = ""
+    if preview_tokens and preview_tokens[0] in (_CHAT_STANDALONE_SENT_LABELS | _CHAT_STANDALONE_READ_LABELS):
+        leading_delivery_tag = preview_tokens[0]
+    outbound_preview = bool(
+        leading_delivery_tag
+        or preview.startswith((
+            "[送达]", "[已读]", "[未读]", "【送达】", "【已读】", "［送达］", "［已读］",
+            "[已送达]", "【已送达】", "［已送达］",
+        ))
+    )
     is_unread = bool(unread_count > 0 or ("[新招呼]" in preview and not outbound_preview))
     followup_state, delivery_prefix = classify_chat_row_followup_state(
         preview,
         unread_count=unread_count,
         is_unread=is_unread,
+        delivery_tag=leading_delivery_tag,
     )
     return {
         "unread_count": unread_count,
@@ -13926,11 +14367,14 @@ def extract_chat_conversations(
         semantic_titles: set[str] = set()
         other_labels: list[tuple[dict[str, int], str]] = []
         has_unread_class = False
+        row_delivery_tag = ""
+        has_pinned_badge = False
         text_source = "descendant_text"
         lower_texts: list[str] = []
         row_nodes = list(_chat_scoped_descendants(row, walker, 40))
         for sub, ct, classes, _, _, _ in row_nodes:
             s_cls = " ".join(classes).lower()
+            s_cls_set = set(s_cls.split())
             if any(k in s_cls for k in ("badge-count", "red-point", "unread-dot", "badge-dot")):
                 has_unread_class = True
             if set(s_cls.split()) & {"position-name", "source-job", "job-title", "job-name"}:
@@ -13940,6 +14384,12 @@ def extract_chat_conversations(
             if ct == CT_TEXT:
                 t = " ".join(_element_name(sub).split()).strip()
                 if t:
+                    if t == "置顶" or t == "已置顶":
+                        has_pinned_badge = True
+                    if not row_delivery_tag and (s_cls_set & _CHAT_DELIVERY_STATUS_CLASSES) and t in (
+                        _CHAT_STANDALONE_SENT_LABELS | _CHAT_STANDALONE_READ_LABELS
+                    ):
+                        row_delivery_tag = t
                     texts.append(t)
                     positioned.append((_element_bounds(sub), t))
             elif ct in (CT_GROUP, CT_HYPERLINK):
@@ -13947,6 +14397,12 @@ def extract_chat_conversations(
                 # a Text descendant. Only use it if its position proves that
                 # it follows the candidate on this row's visual header.
                 label = " ".join(_element_name(sub).split())
+                if label in ("置顶", "已置顶"):
+                    has_pinned_badge = True
+                if not row_delivery_tag and (s_cls_set & _CHAT_DELIVERY_STATUS_CLASSES) and label in (
+                    _CHAT_STANDALONE_SENT_LABELS | _CHAT_STANDALONE_READ_LABELS
+                ):
+                    row_delivery_tag = label
                 if label and not iter_raw_children(sub, walker):
                     other_labels.append((_element_bounds(sub), label))
         if not texts:
@@ -14101,17 +14557,28 @@ def extract_chat_conversations(
         if has_unread_class and not parsed["is_unread"]:
             parsed["is_unread"] = True
             parsed["unread_count"] = max(1, int(parsed["unread_count"] or 0))
+        if not row_delivery_tag and lower_texts:
+            non_job_lower = [t for t in lower_texts if t != parsed.get("job_title")]
+            if non_job_lower and non_job_lower[0] in (_CHAT_STANDALONE_SENT_LABELS | _CHAT_STANDALONE_READ_LABELS):
+                row_delivery_tag = non_job_lower[0]
+        if not row_delivery_tag and parsed.get("delivery_prefix"):
+            row_delivery_tag = str(parsed.get("delivery_prefix") or "")
         followup_state, delivery_prefix = classify_chat_row_followup_state(
             str(parsed.get("preview") or ""),
             unread_count=int(parsed.get("unread_count") or 0),
             is_unread=bool(parsed.get("is_unread")),
+            delivery_tag=row_delivery_tag,
         )
         parsed["followup_state"] = followup_state
         parsed["delivery_prefix"] = delivery_prefix
         row_classes_low = _element_class_name(row).lower()
-        is_pinned = any(tok in row_classes_low for tok in ("top", "pinned", "is-top", "sticky")) or any(
-            "置顶" in " ".join(c).lower() or any(tok in " ".join(c).lower() for tok in ("icon-top", "top-tag", "pinned"))
-            for _, _, c, _, _, _ in row_nodes
+        is_pinned = (
+            has_pinned_badge
+            or any(tok in row_classes_low for tok in ("top", "pinned", "is-top", "sticky"))
+            or any(
+                "置顶" in " ".join(c).lower() or any(tok in " ".join(c).lower() for tok in ("icon-top", "top-tag", "pinned"))
+                for _, _, c, _, _, _ in row_nodes
+            )
         )
         sources = _chat_native_id_sources(row, (entry[0] for entry in row_nodes))
         native_token, native_source = _extract_chat_native_row_identity(row, sources)
@@ -14975,6 +15442,7 @@ def extract_current_chat_dialog(
         archive_texts: list[str] = []
         bubble_time_texts: list[str] = []
         has_delivery_tag = False
+        bubble_delivery_status = ""
         card_classes = set(all_cls)
         text_bounds: list[dict[str, int]] = []
         possible_avatars: list[dict[str, int]] = []
@@ -14991,8 +15459,11 @@ def extract_current_chat_dialog(
                 val = " ".join(raw_text.split())
                 if not val:
                     continue
-                if val in _CHAT_DELIVERY_META:
+                norm_delivery = _normalize_bubble_delivery_status(val)
+                if val in _CHAT_DELIVERY_META or norm_delivery:
                     has_delivery_tag = True
+                    if norm_delivery:
+                        bubble_delivery_status = norm_delivery
                     continue
                 if _is_chat_time_text(val):
                     bubble_time_texts.append(val)
@@ -15157,6 +15628,7 @@ def extract_current_chat_dialog(
             "kind": message_kind,
             "card_type": card_type or ("text" if message_kind == "text" else message_kind),
             "exchange_state": exchange_state if exchange else None,
+            "delivery_status": bubble_delivery_status if role == "recruiter" else "",
             "text": body if message_kind == "text" else "",
             "card_text": body if message_kind != "text" else "",
             "sent_at_text": parsed_internal["sent_at_text"] if parsed_internal else None,
@@ -15179,6 +15651,7 @@ def extract_current_chat_dialog(
                 "role": role,
                 "text": body,
                 "kind": "text",
+                "delivery_status": bubble_delivery_status if role == "recruiter" else "",
                 "sent_at_text": parsed_internal["sent_at_text"] if parsed_internal else None,
                 "sent_at": parsed_internal["sent_at"] if parsed_internal else None,
                 "observed_at": observed_iso,
@@ -15286,6 +15759,14 @@ def extract_current_chat_dialog(
             conv_id = row_id
         else:
             conv_id = row_base_id or _make_chat_conversation_id(candidate_name, job_title)
+    last_recruiter_delivery_status = ""
+    dialogue_tail = [
+        m for m in (messages or all_messages)
+        if m.get("role") in ("candidate", "recruiter")
+        and (str(m.get("text") or "").strip() or str(m.get("card_text") or "").strip())
+    ]
+    if dialogue_tail and dialogue_tail[-1].get("role") == "recruiter":
+        last_recruiter_delivery_status = str(dialogue_tail[-1].get("delivery_status") or "")
     return {
         "ok": True,
         "reason": "ok",
@@ -15304,6 +15785,8 @@ def extract_current_chat_dialog(
         "empty_body_skipped_count": empty_body_skipped_count,
         "selected_row_id": row_id,
         "selected_row_native_candidate_id": selected_candidate_id,
+        "selected_row_followup_state": str((selected_conv or {}).get("followup_state") or ""),
+        "last_recruiter_delivery_status": last_recruiter_delivery_status,
         "chat_diagnostics": diagnostics,
         "candidate_name": candidate_name,
         "source_candidate_name": source_candidate_name,
@@ -15447,7 +15930,7 @@ def _chat_merge_key(item: dict[str, Any], *, include_time: bool = True) -> tuple
 
 def _enrich_merged_message(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     merged = dict(existing)
-    for field in ("sent_at", "sent_at_text", "sent_at_precision", "sent_time_state", "native_id", "source_sequence", "card_text", "card_type"):
+    for field in ("sent_at", "sent_at_text", "sent_at_precision", "sent_time_state", "native_id", "source_sequence", "card_text", "card_type", "delivery_status"):
         if not merged.get(field) and incoming.get(field):
             merged[field] = incoming[field]
     return merged
@@ -15535,6 +16018,17 @@ def merge_chat_dialog_snapshots(snapshots: list[dict[str, Any]]) -> dict[str, An
     latest["messages"] = merged_messages
     latest["archive_messages"] = merged_archive
     latest["all_messages"] = merged_all
+    merged_tail = [
+        m for m in (merged_messages or merged_all)
+        if m.get("role") in ("candidate", "recruiter")
+        and (str(m.get("text") or "").strip() or str(m.get("card_text") or "").strip())
+    ]
+    if merged_tail and merged_tail[-1].get("role") == "recruiter":
+        latest["last_recruiter_delivery_status"] = str(
+            merged_tail[-1].get("delivery_status") or latest.get("last_recruiter_delivery_status") or ""
+        )
+    else:
+        latest["last_recruiter_delivery_status"] = ""
     latest["history_scrolled"] = True
     latest["history_scroll_steps"] = len(valid) - 1
     return latest

@@ -524,12 +524,14 @@ export interface FollowupConfigResult extends FollowupConfig {
 }
 
 export interface FollowupStats {
+  pages_scanned?: number;
   scanned: number;
   in_range: number;
   opened: number;
   history_synced: number;
   replied_we_unreplied: number;
   replied_peer_read: number;
+  skipped_sent_unread?: number;
   backfilled_sent_unread: number;
   backfill_skipped_dedup: number;
   exchange_triggered: number;
@@ -560,6 +562,7 @@ export interface FollowupStatusResult {
   current_stage:
     | 'idle'
     | 'scanning'
+    | 'scrolling'
     | 'opening'
     | 'syncing_history'
     | 'replying'

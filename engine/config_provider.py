@@ -57,15 +57,27 @@ DEFAULT_LLM_PRESETS: dict[str, dict[str, str]] = {
     },
 }
 
-FOLLOWUP_DATE_RANGES: frozenset[str] = frozenset({"today", "recent_3d", "all"})
+FOLLOWUP_DATE_RANGES: frozenset[str] = frozenset({"today", "yesterday", "recent_3d", "recent_7d", "all"})
+_FOLLOWUP_CUSTOM_RANGE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})\s*(?:\.\.|~|,|到|至)\s*(\d{4}-\d{2}-\d{2})$")
 _FOLLOWUP_AT_TIME_RE = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 
 
 def validate_followup_date_range(value: Any) -> str:
     norm = str(value or "").strip().lower()
-    if norm not in FOLLOWUP_DATE_RANGES:
-        raise ValueError("invalid_followup_date_range")
-    return norm
+    if norm in FOLLOWUP_DATE_RANGES:
+        return norm
+    m = _FOLLOWUP_CUSTOM_RANGE_RE.fullmatch(norm)
+    if m:
+        from datetime import date as _date
+
+        try:
+            start_d = _date.fromisoformat(m.group(1))
+            end_d = _date.fromisoformat(m.group(2))
+        except ValueError as exc:
+            raise ValueError("invalid_followup_date_range") from exc
+        if start_d <= end_d:
+            return f"{start_d.isoformat()}..{end_d.isoformat()}"
+    raise ValueError("invalid_followup_date_range")
 
 
 def validate_followup_at_time(value: Any) -> str:
