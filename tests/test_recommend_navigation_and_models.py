@@ -587,7 +587,7 @@ class TestDeepSeekModelsAndBetaVersion(unittest.TestCase):
         self.assertEqual(norm_pro["model"], "deepseek-v4-pro")
 
     def test_beta_version_alignment(self):
-        expected = "0.3.1-beta.14"
+        expected = "0.3.1-beta.15"
         self.assertEqual(updater.APP_VERSION, expected)
         ver_json = json.loads((ENGINE_DIR / "version.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(ver_json["version"], expected)
@@ -610,7 +610,7 @@ class TestDeepSeekModelsAndBetaVersion(unittest.TestCase):
         self.assertTrue(updater.requires_pair_preflight(expected))
         self.assertGreater(updater.compare_versions(expected, "0.0.2-beta.23"), 0)
         app_manifest = (ROOT / "apps" / "desktop" / "src-tauri" / "app.manifest").read_text(encoding="utf-8-sig")
-        self.assertIn('version="0.3.1.14"', app_manifest)
+        self.assertIn('version="0.3.1.15"', app_manifest)
 
 
 if __name__ == "__main__":

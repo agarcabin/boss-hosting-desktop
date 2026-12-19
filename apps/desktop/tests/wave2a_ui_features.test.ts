@@ -113,10 +113,10 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
     assert.match(cssSrc, /\.selfcheck-status-pill--pending\s*\{[^}]*#fef9c3/i);
     assert.match(cssSrc, /\.selfcheck-all-passed-banner\s*\{/);
 
-    // Narrow sidebar anti-clipping rules
-    assert.match(cssSrc, /\.collapsible-card__header\s*\{[^}]*flex-wrap:\s*wrap/i);
+    // Narrow sidebar anti-clipping rules (minimalist single-row header + wrapping body toolbar)
+    assert.match(cssSrc, /\.collapsible-card__header\s*\{[^}]*flex-wrap:\s*nowrap/i);
+    assert.match(cssSrc, /\.card-body-toolbar,\s*\.collapsible-card__toolbar\s*\{[^}]*flex-wrap:\s*wrap/i);
     assert.match(cssSrc, /\.collapsible-card__actions\s*\{[^}]*flex-wrap:\s*wrap/i);
-    assert.match(cssSrc, /\.collapsible-card__title-group\s*\{[^}]*overflow:\s*hidden/i);
     assert.match(cssSrc, /\.btn-inline\s*\{[^}]*flex-wrap:\s*wrap/i);
     assert.match(cssSrc, /\.card-row\s*\{[^}]*flex-wrap:\s*wrap/i);
   });
@@ -212,7 +212,7 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
         }),
       );
       assert.match(htmlWithBoxes, /林测试/);
-      assert.match(htmlWithBoxes, /本地缓存 WebP/);
+      assert.match(htmlWithBoxes, /本地简历截图/);
       assert.match(htmlWithBoxes, /data-testid="resume-highlight-layer"/);
       assert.match(htmlWithBoxes, /resume-hl-box--positive/);
       assert.match(htmlWithBoxes, /resume-hl-box--negative/);
@@ -232,7 +232,7 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
           onClose: () => {},
         }),
       );
-      assert.match(legacyHtml, /云端 COS 预览/);
+      assert.match(legacyHtml, /云端简历截图/);
       assert.match(legacyHtml, /data-testid="resume-legacy-summary"/);
       assert.match(legacyHtml, /\+数控车床/);
       assert.match(legacyHtml, /-兼职/);

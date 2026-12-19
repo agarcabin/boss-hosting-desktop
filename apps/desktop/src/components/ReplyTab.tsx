@@ -470,19 +470,19 @@ export function ReplyTab({
           <CollapsibleCard
             title="跟进回复"
             icon={<Send size={15} className="text-brand" />}
-            summary={
-              followupRunning
-                ? `${followupBadge.label} · 已跟进 ${followupRepliedTotal}`
-                : followupBadge.label
-            }
-            summaryTone={followupBadge.tone}
-            alwaysShowSummary
             open={followupOpen}
             onToggle={setFollowupOpen}
             className="followup-card"
             ariaLabel="跟进回复面板"
             testId="followup-reply-card"
           >
+            <div className="card-body-toolbar">
+              <span className={`collapsible-card__summary collapsible-card__summary--${followupBadge.tone}`}>
+                {followupRunning
+                  ? `${followupBadge.label} · 已跟进 ${followupRepliedTotal}`
+                  : followupBadge.label}
+              </span>
+            </div>
             <div className="followup-range-row">
               <span className="field-label">日期范围</span>
               <div className="dashboard-scope-switch followup-range-switch" role="group" aria-label="跟进回复日期范围">
@@ -650,12 +650,18 @@ export function ReplyTab({
           <CollapsibleCard
             title="自动回复控制中心"
             icon={<Zap size={15} className="text-brand" />}
-            summary={`${phaseBadgeText} · 已回复 ${repliedTotal}`}
-            summaryTone={effectivePhase === 'running' || effectivePhase === 'combined' ? 'ok' : 'neutral'}
-            alwaysShowSummary
             className="reply-control-card"
             ariaLabel="自动回复实操控制区"
           >
+            <div className="card-body-toolbar">
+              <span
+                className={`collapsible-card__summary collapsible-card__summary--${
+                  effectivePhase === 'running' || effectivePhase === 'combined' ? 'ok' : 'neutral'
+                }`}
+              >
+                {phaseBadgeText} · 已回复 {repliedTotal}
+              </span>
+            </div>
             <div className="force-action-row">
               <button
                 type="button"
@@ -763,10 +769,8 @@ export function ReplyTab({
           </CollapsibleCard>
 
           <CollapsibleCard
-            title="云端三轨 RAG 与回复策略"
+            title="云端知识库与回复策略"
             icon={<ShieldCheck size={15} className="text-ok" />}
-            summary="仅使用公开轨"
-            summaryTone="ok"
           >
             <div className="kv-list">
               <div className="kv-row">
@@ -812,11 +816,14 @@ export function ReplyTab({
           )}
           {filter !== 'handoff' && (
             <CollapsibleCard
-              title={`已发送自动回复明细${records ? ` (${records.total})` : ''}`}
+              title="已发送自动回复明细"
               icon={<MessageSquareText size={15} className="text-brand" />}
-              summary={records ? `${records.total} 条` : '读取中'}
               className="card-grow"
-              headerActions={
+            >
+              <div className="card-body-toolbar">
+                <span className="collapsible-card__summary collapsible-card__summary--neutral">
+                  {records ? `${records.total} 条` : '读取中'}
+                </span>
                 <button
                   type="button"
                   className="btn btn-secondary btn-xs"
@@ -826,8 +833,7 @@ export function ReplyTab({
                   <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
                   刷新记录
                 </button>
-              }
-            >
+              </div>
               <RecordScopeTabs
                 value={scope}
                 onChange={(next) => {
@@ -932,11 +938,17 @@ export function ReplyTab({
           )}
           {filter !== 'sent' && (
             <CollapsibleCard
-              title={`当前待人工${records ? ` (${effectiveTakeovers.length})` : ''}`}
+              title="当前待人工"
               icon={<MessageSquareWarning size={15} className="text-warn" />}
-              summary={records ? `${effectiveTakeovers.length} 条` : '读取中'}
-              summaryTone={effectiveTakeovers.length > 0 ? 'warn' : 'ok'}
-              headerActions={
+            >
+              <div className="card-body-toolbar">
+                <span
+                  className={`collapsible-card__summary collapsible-card__summary--${
+                    effectiveTakeovers.length > 0 ? 'warn' : 'ok'
+                  }`}
+                >
+                  {records ? `${effectiveTakeovers.length} 条` : '读取中'}
+                </span>
                 <div className="btn-inline">
                   {filter === 'handoff' && (
                     <button
@@ -958,8 +970,7 @@ export function ReplyTab({
                     打开沟通报告
                   </button>
                 </div>
-              }
-            >
+              </div>
               {records && effectiveTakeovers.length === 0 ? (
                 <div className="empty-hint empty-hint--ok">
                   <UserCheck size={14} />
@@ -997,8 +1008,11 @@ export function ReplyTab({
             <CollapsibleCard
               title="静默等待队列"
               icon={<Clock size={15} className="text-brand" />}
-              summary={`待处理 ${replyQueue.pending_count}`}
-              headerActions={
+            >
+              <div className="card-body-toolbar">
+                <span className="collapsible-card__summary collapsible-card__summary--neutral">
+                  待处理 {replyQueue.pending_count}
+                </span>
                 <button
                   type="button"
                   className="btn btn-secondary btn-xs"
@@ -1008,8 +1022,7 @@ export function ReplyTab({
                   <RefreshCw size={11} className={loadingRecords ? 'spin' : ''} />
                   刷新
                 </button>
-              }
-            >
+              </div>
               <div className="silence-box">
                 <div className="silence-meta">
                   <Clock size={13} />

@@ -35,7 +35,7 @@ const ERROR_TYPE_OPTIONS: { value: ErrorReportType; label: string }[] = [
   { value: 'captcha_freeze', label: '人机验证 / 频控冻结告警' },
   { value: 'network_error', label: '云端同步 / 网络连接异常' },
   { value: 'update_error', label: '自动更新下载 / 校验异常' },
-  { value: 'rpc_error', label: '内核通信 RPC 异常' },
+  { value: 'rpc_error', label: '程序内部通信异常' },
   { value: 'crash', label: '程序崩溃 / 卡顿无响应' },
 ];
 
@@ -239,7 +239,7 @@ export function ErrorReportModal({
           <div className="privacy-assurance-note">
             <ShieldCheck size={13} />
             <span>
-              自动附带经严格脱敏的近期运行日志（已剥离密码、Token、API Key、手机号与简历正文）；离线时将暂存本地队列并于联网登录后自动补传。
+              自动附带经严格脱敏的近期运行日志（已自动过滤密码、密钥、手机号与简历正文）；离线时将暂存本地队列并于联网登录后自动补传。
             </span>
           </div>
 

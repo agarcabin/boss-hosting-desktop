@@ -267,9 +267,9 @@ export function ResumeScreenshotModal({
 
   const sourceLabel =
     resolvedImage.source === 'local'
-      ? '本地缓存 WebP'
+      ? '本地简历截图'
       : resolvedImage.source === 'cloud'
-        ? '云端 COS 预览'
+        ? '云端简历截图'
         : '结构化摘要模式';
 
   return (

@@ -104,7 +104,7 @@ export function SettingsTab({
   const [busy, setBusy] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.14';
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.15';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -180,7 +180,7 @@ export function SettingsTab({
       });
       onPlatformStatusUpdated(next);
       if (needsRebind) {
-        onNotify('自定义平台地址已更新，请重新登录以同步新平台的默认 RAG 与 AI 配置', 'info');
+        onNotify('自定义平台地址已更新，请重新登录以同步新平台的默认知识库与智能服务配置', 'info');
         onOpenAuthGate();
       } else {
         onNotify('自定义平台地址已加密保存', 'info');
@@ -226,8 +226,8 @@ export function SettingsTab({
 
       onNotify(
         isPlatformOnline
-          ? '高级配置已加密保存至本机 DPAPI（在线期间仍优先使用平台默认配置）'
-          : '高级设置已加密保存至本机 Windows DPAPI',
+          ? '高级配置已在本机加密保存（在线期间仍优先使用平台默认配置）'
+          : '高级设置已在本机加密保存',
         'info',
       );
     } catch (err) {
@@ -247,7 +247,7 @@ export function SettingsTab({
       if (next.refresh_error) {
         onNotify(`平台状态刷新告警：${next.refresh_error}`, 'warn');
       } else {
-        onNotify('已同步云端平台默认 RAG 与 DeepSeek 状态', 'info');
+        onNotify('已同步云端知识库与智能分析状态', 'info');
       }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
@@ -262,13 +262,13 @@ export function SettingsTab({
       const [ragRes, llmRes] = await Promise.all([ipc.configTestRag(), ipc.configTestLlm()]);
       if (ragRes.ok && llmRes.ok) {
         onNotify(
-          `平台默认云端 RAG 与 DeepSeek 连通正常（RAG ${ragRes.latency_ms}ms · AI ${llmRes.latency_ms}ms）`,
+          `平台默认云端知识库与智能分析服务连通正常（知识库 ${ragRes.latency_ms}ms · 智能分析 ${llmRes.latency_ms}ms）`,
           'info',
         );
       } else if (ragRes.ok && !llmRes.ok) {
-        onNotify(`云端 RAG 正常，AI 引擎异常：${llmRes.message}`, 'warn');
+        onNotify(`云端知识库正常，智能分析异常：${llmRes.message}`, 'warn');
       } else if (!ragRes.ok && llmRes.ok) {
-        onNotify(`AI 引擎正常，云端 RAG 异常：${ragRes.message}`, 'warn');
+        onNotify(`智能分析正常，云端知识库异常：${ragRes.message}`, 'warn');
       } else {
         onNotify(`连通检测未通过：${ragRes.message}；${llmRes.message}`, 'warn');
       }
@@ -316,7 +316,7 @@ export function SettingsTab({
         const refreshed = await ipc.configGet();
         onConfigUpdated(refreshed);
       }
-      onNotify(res.message || '已导入本地 JSON 配置并加密落盘', 'info');
+      onNotify(res.message || '已导入配置文件并加密保存', 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -494,7 +494,7 @@ export function SettingsTab({
 
   const handleInstallVddFromSettings = async () => {
     setBusy('vdd_install');
-    onNotify('正在检测并启用 Parsec VDD 虚拟副屏（不会自动切屏）...', 'info');
+    onNotify('正在检测并启用虚拟副屏（不会自动切屏）...', 'info');
     try {
       const res = await ipc.displayInstallVirtualDisplay({ verify_after: false });
       onNotify(res.message || (res.ok ? '虚拟副屏已就绪' : '虚拟副屏安装或启用未完成'), res.ok ? 'info' : 'warn');
@@ -518,17 +518,30 @@ export function SettingsTab({
       <CollapsibleCard
         title="平台账号"
         icon={<Cloud size={15} className="text-brand" />}
-        summary={isPlatformOnline ? platformStatus.user?.display_name || '已登录' : platformStatus.offline_mode ? '离线模式' : '未登录'}
-        summaryTone={isPlatformOnline ? 'ok' : 'neutral'}
         className="settings-account"
         ariaLabel="平台账号"
-        headerActions={
-          <button type="button" className="btn btn-secondary btn-xs" onClick={() => void handleOpenPlatform()}>
+      >
+        <div className="card-body-toolbar">
+          <span
+            className={`collapsible-card__summary collapsible-card__summary--${
+              isPlatformOnline ? 'ok' : 'neutral'
+            }`}
+          >
+            {isPlatformOnline
+              ? platformStatus.user?.display_name || '已登录'
+              : platformStatus.offline_mode
+                ? '离线模式'
+                : '未登录'}
+          </span>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            onClick={() => void handleOpenPlatform()}
+          >
             <ExternalLink size={12} />
             打开网页平台
           </button>
-        }
-      >
+        </div>
         <PlatformStatusBar
           status={platformStatus}
           onOpenAuthGate={onOpenAuthGate}
@@ -538,10 +551,8 @@ export function SettingsTab({
       </CollapsibleCard>
 
       <CollapsibleCard
-        title="知识库与 AI 引擎"
+        title="云端知识库与智能分析"
         icon={isPlatformOnline ? <Cloud size={15} className="text-brand" /> : <Database size={15} className="text-brand" />}
-        summary={bothCloudReady ? '全部就绪' : cloudRagReady || config.configured ? '部分就绪' : '待配置'}
-        summaryTone={bothCloudReady ? 'ok' : cloudRagReady || config.configured ? 'brand' : 'neutral'}
         className={`settings-cloud-card ${
           bothCloudReady
             ? 'settings-cloud-card--ready'
@@ -549,13 +560,22 @@ export function SettingsTab({
               ? 'settings-cloud-card--partial'
               : 'settings-cloud-card--pending'
         }`}
-        ariaLabel="云端 RAG 知识库与 AI 引擎默认状态"
+        ariaLabel="云端知识库与智能分析默认状态"
       >
+        <div className="card-body-toolbar">
+          <span
+            className={`collapsible-card__summary collapsible-card__summary--${
+              bothCloudReady ? 'ok' : cloudRagReady || config.configured ? 'brand' : 'neutral'
+            }`}
+          >
+            {bothCloudReady ? '全部就绪' : cloudRagReady || config.configured ? '部分就绪' : '待配置'}
+          </span>
+        </div>
         <div className="settings-status-list">
           <div className="settings-status-row">
             <span className="settings-status-row__label">
               <Database size={12} />
-              云端 RAG 知识库
+              云端知识库
             </span>
             {cloudRagReady ? (
               <span className="cloud-pill cloud-pill--ok">
@@ -572,12 +592,12 @@ export function SettingsTab({
           <div className="settings-status-row">
             <span className="settings-status-row__label">
               <Sparkles size={12} />
-              AI 复盘引擎（DeepSeek）
+              智能分析引擎
             </span>
             {cloudAiReady ? (
               <span
                 className="cloud-pill cloud-pill--ok"
-                title={aiKeyMasked ? `平台已自动匹配：${aiKeyMasked}` : '平台默认 DeepSeek 引擎已就绪'}
+                title={aiKeyMasked ? `平台已自动匹配：${aiKeyMasked}` : '平台默认智能分析服务已就绪'}
               >
                 <CheckCircle2 size={11} />
                 平台默认就绪{aiKeyMasked ? ` (${aiKeyMasked})` : ''}
@@ -622,7 +642,6 @@ export function SettingsTab({
       <CollapsibleCard
         title="操作安全与输入避让"
         icon={<ShieldCheck size={15} className="text-brand" />}
-        summary={humanMouse ? '拟人轨迹已开' : '标准模式'}
       >
         <div className="switch-grid">
           <label className="switch-row switch-row--toggle">
@@ -666,7 +685,6 @@ export function SettingsTab({
       <CollapsibleCard
         title="高级设置（一般无需修改）"
         icon={<SlidersHorizontal size={15} className="text-brand" />}
-        summary="自定义 RAG / AI / 平台"
         open={advancedOpen}
         onToggle={setAdvancedOpen}
         className="advanced-card"
@@ -676,8 +694,7 @@ export function SettingsTab({
               <div className="advanced-priority-note">
                 <ShieldCheck size={13} />
                 <span>
-                  当前已登录云端一体化平台，运行时将自动优先使用平台下发的默认云端 RAG 与
-                  DeepSeek 配置；以下本机参数仅用于离线模式或自定义回退。
+                  当前已登录云端平台，运行时将自动优先使用平台下发的默认云端知识库与智能分析配置；以下本机参数仅用于离线模式或自定义回退。
                 </span>
               </div>
             )}
@@ -735,11 +752,11 @@ export function SettingsTab({
               </div>
             </div>
 
-            {/* Cloud RAG Override & Credential JSON Import */}
+            {/* Cloud Knowledge Base Override & Credential Import */}
             <div className="advanced-section">
               <div className="card-row">
                 <div className="card-header-mini">
-                  云端岗位知识库 RAG
+                  云端岗位知识库
                   {cloudRagReady && (
                     <span className="advanced-inline-tag">平台优先</span>
                   )}
@@ -752,7 +769,7 @@ export function SettingsTab({
                     onClick={() => fileInputRef.current?.click()}
                   >
                     <FileUp size={11} />
-                    导入 JSON
+                    导入配置
                   </button>
                   <button
                     type="button"
@@ -805,7 +822,7 @@ export function SettingsTab({
 
               <div className="field-group">
                 <label className="field-label" htmlFor="rag-key">
-                  访问密钥（DPAPI 加密）
+                  访问密钥（本机加密）
                   {config.rag.api_key_set && (
                     <span className="masked-pill">
                       <CheckCircle2 size={11} />
@@ -821,7 +838,7 @@ export function SettingsTab({
                   placeholder={
                     config.rag.api_key_set
                       ? '留空保持已加密密钥，输入新值可覆盖'
-                      : '请输入云端 RAG 密钥'
+                      : '请输入云端知识库密钥'
                   }
                   value={ragApiKeyInput}
                   onChange={(e) => setRagApiKeyInput(e.target.value)}
@@ -829,11 +846,11 @@ export function SettingsTab({
               </div>
             </div>
 
-            {/* Custom DeepSeek / OpenAI-Compatible Review LLM Config */}
+            {/* Custom Analysis Model Config */}
             <div className="advanced-section">
               <div className="card-row">
                 <div className="card-header-mini">
-                  AI 复盘模型（自定义 DeepSeek）
+                  智能分析模型（自定义）
                   {cloudAiReady && (
                     <span className="advanced-inline-tag">平台优先</span>
                   )}
@@ -845,7 +862,7 @@ export function SettingsTab({
                     onClick={applyDeepSeekPreset}
                   >
                     <Sparkles size={11} />
-                    DeepSeek 预设
+                    默认预设
                   </button>
                   <button
                     type="button"
@@ -861,7 +878,7 @@ export function SettingsTab({
 
               <div className="field-group">
                 <label className="field-label" htmlFor="llm-base-url">
-                  Base URL
+                  服务地址
                 </label>
                 <FocusSafeInput
                   id="llm-base-url"
@@ -881,7 +898,7 @@ export function SettingsTab({
               <div className="field-row">
                 <div className="field-group flex-1">
                   <label className="field-label" htmlFor="llm-model">
-                    Model 名称
+                    模型名称
                   </label>
                   <FocusSafeInput
                     id="llm-model"
@@ -896,7 +913,7 @@ export function SettingsTab({
 
               <div className="field-group">
                 <label className="field-label" htmlFor="llm-api-key">
-                  自定义 API Key（DPAPI 加密）
+                  自定义访问密钥（本机加密）
                   {config.llm.api_key_set && (
                     <span className="masked-pill">
                       <CheckCircle2 size={11} />
@@ -912,7 +929,7 @@ export function SettingsTab({
                   placeholder={
                     config.llm.api_key_set
                       ? '留空保持已加密密钥，输入新值可覆盖'
-                      : '请输入自定义 DeepSeek / OpenAI API Key'
+                      : '请输入自定义访问密钥'
                   }
                   value={llmApiKeyInput}
                   onChange={(e) => setLlmApiKeyInput(e.target.value)}
@@ -936,11 +953,10 @@ export function SettingsTab({
       <CollapsibleCard
         title="虚拟副屏与离线队列"
         icon={<MonitorUp size={15} className="text-brand" />}
-        summary={`积压 ${platformStatus.pending_queue_size ?? 0} 条`}
       >
         <div className="kv-list">
           <div className="kv-row">
-            <span className="kv-label">虚拟副屏（Parsec VDD）</span>
+            <span className="kv-label">虚拟副屏</span>
             <button
               type="button"
               className="btn btn-secondary btn-xs"
@@ -975,10 +991,16 @@ export function SettingsTab({
       <CollapsibleCard
         title="版本更新"
         icon={<ArrowUpCircle size={15} className="text-brand" />}
-        summary={`v${appVersion} · ${releaseChannel === 'beta' ? 'beta' : 'stable'}`}
-        summaryTone={releaseChannel === 'beta' ? 'brand' : 'ok'}
-        alwaysShowSummary
       >
+        <div className="card-body-toolbar">
+          <span
+            className={`collapsible-card__summary collapsible-card__summary--${
+              releaseChannel === 'beta' ? 'brand' : 'ok'
+            }`}
+          >
+            v{appVersion} · {releaseChannel === 'beta' ? '测试版' : '正式版'}
+          </span>
+        </div>
         <label className="switch-row switch-row--toggle">
           <span className="switch-label-group">
             <span className="switch-label">检测 Beta 版本更新</span>
@@ -1034,7 +1056,7 @@ export function SettingsTab({
                 onClick={() => void handleDownloadUpdate()}
               >
                 <Download size={12} />
-                {busy === 'download_update' ? '下载并校验 SHA-256 中...' : `下载 v${updateState.latest_version}`}
+                {busy === 'download_update' ? '下载并校验中...' : `下载 v${updateState.latest_version}`}
               </button>
             ) : null}
           </div>
@@ -1134,7 +1156,7 @@ export function SettingsTab({
           </div>
 
           <div className="version-meta">
-            v{appVersion} ({releaseChannel}) · 仅允许当前用户 Named Pipe 访问 · SHA-256 安全校验
+            v{appVersion} ({releaseChannel}) · 本机隔离安全通道 · 安装包完整性校验
           </div>
         </div>
       </details>

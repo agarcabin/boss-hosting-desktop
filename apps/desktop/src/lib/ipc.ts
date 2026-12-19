@@ -172,9 +172,14 @@ function normalizeScopedMetrics(
 ): ScopedRunMetrics {
   const obj = (raw && typeof raw === 'object' ? raw : {}) as Partial<ScopedRunMetrics>;
   const num = (v: unknown, fb: number) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
+  const viewed = num(obj.resume_views ?? obj.electronic_opened ?? obj.viewed, fallback?.viewed ?? 0);
+  const judged = num(obj.list_judged ?? obj.judged, fallback?.judged ?? 0);
   return {
-    viewed: num(obj.viewed, fallback?.viewed ?? 0),
-    judged: num(obj.judged, fallback?.judged ?? 0),
+    viewed,
+    judged,
+    list_judged: judged,
+    resume_views: viewed,
+    electronic_opened: viewed,
     greeted: num(obj.greeted, fallback?.greeted ?? 0),
     skipped: num(obj.skipped, fallback?.skipped ?? 0),
     review: num(obj.review, fallback?.review ?? 0),
@@ -223,17 +228,27 @@ export function normalizeRunStatus(
     pending_takeover?: number;
   };
   const sessionScope = metricsByScope?.session;
-  const stats = {
-    judged:
-      typeof rawStats.judged === 'number'
-        ? rawStats.judged
+  const resolvedViewed =
+    typeof rawStats.resume_views === 'number'
+      ? rawStats.resume_views
+      : typeof rawStats.electronic_opened === 'number'
+        ? rawStats.electronic_opened
         : typeof rawStats.viewed === 'number'
           ? rawStats.viewed
-          : (sessionScope?.judged ?? fallback.stats.judged),
-    viewed:
-      typeof rawStats.viewed === 'number'
-        ? rawStats.viewed
-        : (sessionScope?.viewed ?? fallback.stats.viewed),
+          : (sessionScope?.viewed ?? fallback.stats.viewed);
+  const resolvedJudged =
+    typeof rawStats.list_judged === 'number'
+      ? rawStats.list_judged
+      : typeof rawStats.judged === 'number'
+        ? rawStats.judged
+        : (sessionScope?.judged ??
+          (typeof rawStats.viewed === 'number' ? rawStats.viewed : fallback.stats.judged));
+  const stats = {
+    judged: resolvedJudged,
+    viewed: resolvedViewed,
+    list_judged: resolvedJudged,
+    resume_views: resolvedViewed,
+    electronic_opened: resolvedViewed,
     greeted:
       typeof rawStats.greeted === 'number'
         ? rawStats.greeted
@@ -786,9 +801,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '0.3.1-beta.14',
+        app_version: '0.3.1-beta.15',
         release_channel: 'beta',
-        sidecar_version: '0.3.1-beta.14',
+        sidecar_version: '0.3.1-beta.15',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -966,7 +981,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         secondary_display_ready: true,
         secondary_switch_verified: true,
         window_moved: false,
-        message: '预览模式：已启用 Parsec VDD 虚拟副屏（系统已识别副屏并就绪，未自动切屏）',
+        message: '预览模式：已启用虚拟副屏（系统已识别副屏并就绪，未自动切屏）',
       } satisfies VirtualDisplayInstallResult as T;
     }
 
@@ -1053,20 +1068,20 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         {
           id: 'uia3',
           key: 'uia3',
-          title: 'Win32 UIA3 文档读取',
-          label: 'Win32 UIA3 文档读取',
+          title: '页面控件读取',
+          label: '页面控件读取',
           status: 'passed',
-          detail: 'LegacyIAccessible 优先',
+          detail: '页面控件读取正常',
           will_navigate: false,
           duration_ms: 35,
         },
         {
           id: 'screenshot',
           key: 'screenshot',
-          title: 'PrintWindow 画面捕获',
-          label: 'PrintWindow 画面捕获',
+          title: '页面画面捕获',
+          label: '页面画面捕获',
           status: 'passed',
-          detail: '窗口渲染帧正常',
+          detail: '页面画面捕获正常',
           will_navigate: false,
           duration_ms: 42,
         },
@@ -1095,13 +1110,13 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         {
           id: 'config',
           key: 'config',
-          title: 'AI 复盘与云端 RAG 凭据',
-          label: 'AI 复盘与云端 RAG 凭据',
+          title: '智能分析与云端服务',
+          label: '智能分析与云端服务',
           status: 'passed',
           detail:
             previewState.platformStatus.cloud_ai_ready &&
             previewState.platformStatus.cloud_rag_ready
-              ? '已登录云端平台，默认云端 RAG 与 DeepSeek 引擎已就绪'
+              ? '已登录云端平台，云端知识库与智能分析服务已就绪'
               : '预览模式配置就绪',
           will_navigate: false,
           duration_ms: 12,
@@ -1164,17 +1179,17 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         },
         check_items: checkItems,
         items: [
-          { key: 'boss_proc', label: 'BOSS 官方客户端进程', status: 'pass', detail: '已就绪（预览）' },
+          { key: 'boss_proc', label: 'BOSS 客户端运行状态', status: 'pass', detail: '已就绪（预览）' },
           {
             key: 'boss_published_jobs',
             label: 'BOSS 已发布岗位拉取',
             status: 'pass',
             detail: `已拉取 ${previewState.publishedJobs.length} 个已发布在招岗位（账号：演示BOSS账号）`,
           },
-          { key: 'uia3', label: 'Win32 UIA3 文档读取', status: 'pass', detail: 'LegacyIAccessible 优先' },
+          { key: 'uia3', label: '页面控件读取', status: 'pass', detail: '页面控件读取正常' },
           {
             key: 'config',
-            label: 'AI 复盘与云端 RAG 凭据',
+            label: '智能分析与云端服务',
             status:
               previewState.config.configured ||
               previewState.platformStatus.cloud_ai_ready ||
@@ -1184,7 +1199,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
             detail:
               previewState.platformStatus.cloud_ai_ready &&
               previewState.platformStatus.cloud_rag_ready
-                ? '已登录云端平台，默认云端 RAG 与 DeepSeek 引擎已就绪'
+                ? '已登录云端平台，云端知识库与智能分析服务已就绪'
                 : previewState.config.configured
                   ? '已完成本机加密配置'
                   : '待登录云端平台或高级设置配置',
@@ -1265,7 +1280,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'config.import_rag_file':
       return {
         ok: true,
-        message: '预览模式：已解析本地 JSON 配置模板',
+        message: '预览模式：已解析本地配置模板',
         config: structuredClone(previewState.config),
       } as T;
 
@@ -1294,7 +1309,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
           ok: true,
           latency_ms: 84,
           engine_source: 'cloud_platform',
-          message: '预览模式：云端 RAG 知识库连通正常（平台默认托管）',
+          message: '预览模式：云端知识库连通正常（平台默认托管）',
         } satisfies ConnectivityTestResult as T;
       }
       return {
@@ -1306,8 +1321,8 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
             : 'none',
         message:
           previewState.config.rag.base_url && previewState.config.rag.api_key_set
-            ? '预览模式：云端 RAG 凭据格式校验通过'
-            : '请先登录云端一体化平台，或在「高级设置」中填写云端 RAG 地址与密钥',
+            ? '预览模式：云端知识库凭据格式校验通过'
+            : '请先登录云端平台，或在「高级设置」中填写云端知识库地址与密钥',
       } satisfies ConnectivityTestResult as T;
     }
 
@@ -1686,7 +1701,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         },
         message: isGuest
           ? '当前为游客身份（仅可浏览），请联系管理员在平台升级为正式角色后点击刷新权限'
-          : '登录成功，已自动就绪云端 RAG 知识库与 DeepSeek 引擎（ds****mock）',
+          : '登录成功，已自动就绪云端知识库与智能分析服务',
       };
       return structuredClone(previewState.platformStatus) as T;
     }
@@ -1773,7 +1788,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         cloud_ai_ready: true,
         rag_profile: ragProfile,
         cloud_rag_ready: true,
-        message: '注册成功，已自动就绪云端 RAG 知识库与专属 DeepSeek 引擎（ds****mock）',
+        message: '注册成功，已自动就绪云端知识库与智能分析服务',
       };
       return structuredClone(previewState.platformStatus) as T;
     }
@@ -1966,7 +1981,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '0.3.1-beta.14',
+        current_version: '0.3.1-beta.15',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -1990,18 +2005,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '0.3.1-beta.14',
+        current_version: '0.3.1-beta.15',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '0.3.1-beta.14',
+        latest_version: '0.3.1-beta.15',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v0.3.1-beta.14（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v0.3.1-beta.15（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -2009,12 +2024,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '0.3.1-beta.14',
+        current_version: '0.3.1-beta.15',
         current_channel: 'beta',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '0.3.1-beta.14',
+        latest_version: '0.3.1-beta.15',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -2024,7 +2039,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '0.3.1-beta.14',
+        version: '0.3.1-beta.15',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -2042,7 +2057,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '0.3.1-beta.14',
+        app_version: '0.3.1-beta.15',
         release_channel: 'beta',
         pending_count: 0,
         online_ready: true,
@@ -2943,12 +2958,35 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '0.3.1-beta.14',
+      app_version: '0.3.1-beta.15',
       release_channel: 'beta',
       sidecar_connected: true,
       legacy_conflicts: [],
       updater_pubkey_configured: false,
     };
+  },
+
+  notifySystemAlert: async (payload: {
+    code: string;
+    title: string;
+    detail: string;
+    event_key?: string;
+  }): Promise<boolean> => {
+    if (isTauriRuntime()) {
+      return invoke<boolean>('notify_system_alert', {
+        code: payload.code,
+        title: payload.title,
+        detail: payload.detail,
+        eventKey: payload.event_key ?? null,
+      });
+    }
+    return false;
+  },
+
+  clearSystemAlertState: async (code: string): Promise<void> => {
+    if (isTauriRuntime()) {
+      await invoke<void>('clear_system_alert_state', { code });
+    }
   },
 
   safeExit: async (): Promise<void> => {

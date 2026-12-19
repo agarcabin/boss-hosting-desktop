@@ -30,9 +30,9 @@ const REASONS = new Map([
   ['resume_overlay_identity_unverified', '简历浮层候选人身份核验未通过，转人工复核'],
   ['resume_coverage_or_fields_insufficient', '电子简历有效字段或内容识别不完整，转人工复核'],
   ['resume_fields_unreadable', '未能从电子简历解析出有效字段，转人工复核'],
-  ['resume_ocr_card_mismatch', '简历画布 OCR 内容与候选人卡片不匹配，转人工复核'],
-  ['resume_ocr_anchor_unconfirmed', '简历 OCR 内容缺少可核验的身份锚点，转人工复核'],
-  ['resume_ocr_failed', '电子简历本地 OCR 识别失败，转人工复核'],
+  ['resume_ocr_card_mismatch', '简历内容与候选人卡片不匹配，转人工复核'],
+  ['resume_ocr_anchor_unconfirmed', '简历内容缺少可核验的身份信息，转人工复核'],
+  ['resume_ocr_failed', '电子简历识别失败，转人工复核'],
   ['foreground_input_deferred', '检测到当前有前台输入操作，暂缓点击并转人工'],
 ]);
 

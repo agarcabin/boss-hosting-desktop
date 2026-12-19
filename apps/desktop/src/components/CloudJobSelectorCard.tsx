@@ -159,14 +159,18 @@ export function CloudJobSelectorCard({
       <CollapsibleCard
         title={title}
         icon={<Cloud size={15} className="text-brand" />}
-        summary={platformStatus.offline_mode ? '离线' : '未登录'}
         className="cloud-selector-card cloud-login-prompt"
         ariaLabel={title}
       >
+        <div className="card-body-toolbar">
+          <span className="collapsible-card__summary collapsible-card__summary--neutral">
+            {platformStatus.offline_mode ? '离线' : '未登录'}
+          </span>
+        </div>
         <div className="cloud-login-prompt__desc">
           {platformStatus.offline_mode
             ? '当前处于本机离线模式，暂未同步云端企业、统一岗位与实时词库。登录后即可一键切换云端托管。'
-            : '登录云端一体化平台后，将自动同步团队已上线的企业、统一岗位、实时词库（个人草稿优先）及云端 RAG 知识库。'}
+            : '登录云端平台后，将自动同步团队已上线的企业、统一岗位、实时词库（个人草稿优先）及云端知识库。'}
         </div>
         {onOpenAuthGate && (
           <button
@@ -286,11 +290,17 @@ export function CloudJobSelectorCard({
     <CollapsibleCard
       title={title}
       icon={<Cloud size={15} className="text-brand" />}
-      summary={isCurrentSynced ? '已生效' : `${companies.length} 企业`}
-      summaryTone={isCurrentSynced ? 'ok' : 'neutral'}
       className="cloud-selector-card"
       ariaLabel={title}
-      headerActions={
+    >
+      <div className="card-body-toolbar">
+        <span
+          className={`collapsible-card__summary collapsible-card__summary--${
+            isCurrentSynced ? 'ok' : 'neutral'
+          }`}
+        >
+          {isCurrentSynced ? '已生效' : `${companies.length} 企业`}
+        </span>
         <div className="btn-inline">
           {showWordbookSync && (
             <button
@@ -313,12 +323,11 @@ export function CloudJobSelectorCard({
             刷新目录
           </button>
         </div>
-      }
-    >
+      </div>
 
       {companies.length === 0 ? (
         <div className="empty-hint">
-          云端暂无启用中的企业/岗位，请点击「刷新目录」或在 Web 管理台导入。
+          云端暂无启用中的企业/岗位，请点击「刷新目录」或在网页管理台导入。
         </div>
       ) : (
         <>
@@ -390,8 +399,8 @@ export function CloudJobSelectorCard({
               >
                 <Layers size={10} />
                 {selectedJob.rag_sync.rag_ready
-                  ? `RAG 就绪 (${selectedJob.rag_sync.active_slices}切片)`
-                  : 'RAG 待切片'}
+                  ? '知识库就绪'
+                  : '知识库待同步'}
               </span>
               {selectedJob.salary_structure && (
                 <span className="cloud-pill cloud-pill--muted" title={selectedJob.salary_structure}>

@@ -223,9 +223,12 @@ export function GreetingTab({
           <CollapsibleCard
             title="云端岗位与实时词库"
             icon={<BookOpen size={15} className="text-brand" />}
-            summary={resolveWordbookVersionText(activeWordbook, '未同步')}
-            headerActions={
-              onRefreshEffectiveWordbook && activeMapping ? (
+          >
+            <div className="card-body-toolbar">
+              <span className="collapsible-card__summary collapsible-card__summary--neutral">
+                {resolveWordbookVersionText(activeWordbook, '未同步')}
+              </span>
+              {onRefreshEffectiveWordbook && activeMapping && (
                 <button
                   type="button"
                   className="btn btn-secondary btn-xs"
@@ -235,9 +238,8 @@ export function GreetingTab({
                   <RefreshCw size={11} className={refreshingWb ? 'spin' : ''} />
                   刷新词库
                 </button>
-              ) : undefined
-            }
-          >
+              )}
+            </div>
             {activeWordbook && (
               <WordbookVersionNotice
                 platformBaseUrl={platformStatus.base_url}
@@ -265,7 +267,7 @@ export function GreetingTab({
                           : baseText;
                       })()
                     : platformStatus.offline_mode
-                      ? '本机离线 Markdown 词库'
+                      ? '本机离线词库'
                       : '登录后按映射岗位自动拉取'}
                 </span>
               </div>
@@ -288,7 +290,6 @@ export function GreetingTab({
           <CollapsibleCard
             title="词库同步与本机离线模式"
             icon={<FolderOpen size={15} className="text-brand" />}
-            summary={platformStatus.offline_mode ? '离线模式' : '云端同步'}
             open={offlineSectionOpen}
             onToggle={setOfflineSectionOpen}
             className="advanced-card"
@@ -324,9 +325,12 @@ export function GreetingTab({
         <CollapsibleCard
           title="自动招呼决策明细"
           icon={<BookOpen size={15} className="text-brand" />}
-          summary={recordsData ? `${counts[filter]} 条` : undefined}
           className="card-grow"
-          headerActions={
+        >
+          <div className="card-body-toolbar">
+            <span className="collapsible-card__summary collapsible-card__summary--neutral">
+              {recordsData ? `${counts[filter]} 条` : '读取中'}
+            </span>
             <div className="log-actions">
               <button
                 type="button"
@@ -348,8 +352,7 @@ export function GreetingTab({
                 刷新
               </button>
             </div>
-          }
-        >
+          </div>
 
           <RecordScopeTabs value={scope} onChange={(next) => {
             if (next === scope) return;

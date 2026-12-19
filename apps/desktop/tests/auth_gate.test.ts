@@ -79,9 +79,11 @@ describe('minimal standalone login gate and external register URL', () => {
       '高级设置',
       '平台服务器地址',
       '登录时打开 BOSS',
-      'DPAPI 加密保护 · 无明文落盘',
+      '本机加密保护 · 无明文落盘',
       '本机离线模式',
     ];
+    assert.ok(!src.includes('DPAPI 已加密记住'));
+    assert.ok(!src.includes('DPAPI 加密保护'));
     let lastIdx = -1;
     for (const marker of markers) {
       const idx = src.indexOf(marker, Math.max(0, lastIdx));

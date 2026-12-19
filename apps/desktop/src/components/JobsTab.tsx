@@ -130,7 +130,7 @@ export function JobsTab({
     try {
       const updated = await ipc.jobsUpdateSwitches(activeId, draft);
       onJobUpdated(updated);
-      onNotify('岗位快捷规则开关已写回桌面 Markdown 配置', 'info');
+      onNotify('岗位快捷规则开关已保存', 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -167,12 +167,16 @@ export function JobsTab({
         <CollapsibleCard
           title="云端融合岗位清单"
           icon={<Cloud size={15} className="text-brand" />}
-          summary={`${selectorCatalog?.company_count ?? cloudCompanies.length} 企业 · ${
-            selectorCatalog?.job_count ??
-            cloudCompanies.reduce((sum, c) => sum + c.jobs.length, 0)
-          } 岗`}
           ariaLabel="云端企业与融合岗位列表"
         >
+          <div className="card-body-toolbar">
+            <span className="collapsible-card__summary collapsible-card__summary--neutral">
+              {selectorCatalog?.company_count ?? cloudCompanies.length} 企业 ·{' '}
+              {selectorCatalog?.job_count ??
+                cloudCompanies.reduce((sum, c) => sum + c.jobs.length, 0)}{' '}
+              岗
+            </span>
+          </div>
 
           {cloudCompanies.length > 0 && (
             <div className="catalog-search-bar">
@@ -200,7 +204,7 @@ export function JobsTab({
 
           {cloudCompanies.length === 0 ? (
             <div className="empty-hint">
-              云端暂无启用中的企业与岗位，请点击上方「刷新目录」同步或在 Web 管理台上线岗位。
+              云端暂无启用中的企业与岗位，请点击上方「刷新目录」同步或在网页管理台上线岗位。
             </div>
           ) : filteredCloudCompanies.length === 0 ? (
             <div className="empty-hint">未找到匹配「{catalogSearch}」的企业或岗位。</div>
@@ -248,8 +252,8 @@ export function JobsTab({
                             >
                               <Layers size={10} />
                               {job.rag_sync.rag_ready
-                                ? `RAG 就绪 (${job.rag_sync.active_slices}切片)`
-                                : 'RAG 待切片'}
+                                ? '知识库就绪'
+                                : '知识库待同步'}
                             </span>
                             {job.salary_structure && (
                               <span
@@ -278,8 +282,11 @@ export function JobsTab({
           <CollapsibleCard
             title="本机离线模式 · 本地公司 / 岗位树"
             icon={<FolderOpen size={15} className="text-brand" />}
-            summary={`${jobs.length} 岗`}
-            headerActions={
+          >
+            <div className="card-body-toolbar">
+              <span className="collapsible-card__summary collapsible-card__summary--neutral">
+                {jobs.length} 岗
+              </span>
               <button
                 type="button"
                 className="btn btn-secondary btn-xs"
@@ -288,8 +295,7 @@ export function JobsTab({
                 <FolderOpen size={12} />
                 打开本地配置目录
               </button>
-            }
-          >
+            </div>
 
             {groupedByCompany.length === 0 ? (
               <div className="empty-hint">
@@ -330,7 +336,11 @@ export function JobsTab({
             <CollapsibleCard
               title={`快捷开关编辑 · ${activeJob.title}`}
               icon={<FileText size={15} className="text-brand" />}
-              headerActions={
+            >
+              <div className="card-body-toolbar">
+                <span className="collapsible-card__summary collapsible-card__summary--neutral">
+                  规则开关
+                </span>
                 <button
                   type="button"
                   className="btn btn-primary btn-xs"
@@ -340,8 +350,7 @@ export function JobsTab({
                   <Save size={12} />
                   {saving ? '保存中...' : '保存规则'}
                 </button>
-              }
-            >
+              </div>
 
               <div className="switch-grid">
                 <div className="switch-row">
@@ -365,7 +374,7 @@ export function JobsTab({
                 </div>
 
                 <label className="switch-row switch-row--toggle">
-                  <span className="switch-label">开启 AI 复盘二次核验</span>
+                  <span className="switch-label">开启智能复盘二次核验</span>
                   <input
                     type="checkbox"
                     checked={draft.ai_review_enabled}

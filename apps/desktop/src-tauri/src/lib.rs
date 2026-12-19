@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Runtime, State, WindowEvent};
 
+use crate::alerts::{
+    dispatch_deduped_alert_toast, spawn_windows_toast, AlertNotificationDeduper,
+};
 use crate::dock_geometry::{
     DockMode, MIN_WINDOW_PHYSICAL_HEIGHT, MIN_WINDOW_PHYSICAL_WIDTH,
 };
@@ -45,6 +48,7 @@ pub struct AppState {
     pub fetch_overlay: BossFetchOverlayManager,
     pub hud_bar: HudBarController,
     pub sidecar: SidecarManager,
+    pub alert_notifier: AlertNotificationDeduper,
     pub legacy_conflicts: Mutex<Vec<String>>,
     pub exit_cleanup_started: AtomicBool,
     pub hud_visible: AtomicBool,
@@ -477,6 +481,29 @@ async fn restore_from_hud(
 }
 
 #[tauri::command]
+fn notify_system_alert(
+    state: State<'_, AppState>,
+    code: String,
+    title: String,
+    detail: String,
+    event_key: Option<String>,
+) -> bool {
+    let _ = event_key;
+    dispatch_deduped_alert_toast(
+        &state.alert_notifier,
+        &code,
+        &title,
+        &detail,
+        |t, d| spawn_windows_toast(t, d),
+    )
+}
+
+#[tauri::command]
+fn clear_system_alert_state(state: State<'_, AppState>, code: String) {
+    let _ = state.alert_notifier.clear_episode(&code);
+}
+
+#[tauri::command]
 fn safe_exit(app: AppHandle) {
     perform_safe_exit(&app);
 }
@@ -633,6 +660,7 @@ fn run_application() {
         fetch_overlay: BossFetchOverlayManager::new(),
         hud_bar: HudBarController::new(),
         sidecar: SidecarManager::new(),
+        alert_notifier: AlertNotificationDeduper::new(),
         legacy_conflicts: Mutex::new(initial_conflicts.clone()),
         exit_cleanup_started: AtomicBool::new(false),
         hud_visible: AtomicBool::new(false),
@@ -681,6 +709,8 @@ fn run_application() {
             hud_bar_pointer_leave,
             hud_bar_alert_peek,
             restore_from_hud,
+            notify_system_alert,
+            clear_system_alert_state,
             safe_exit,
         ])
         .setup(move |app| {

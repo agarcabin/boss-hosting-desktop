@@ -31,7 +31,7 @@ export function CollapsibleCard({
   icon,
   summary,
   summaryTone = 'neutral',
-  alwaysShowSummary = false,
+  alwaysShowSummary: _alwaysShowSummary = false,
   headerActions,
   open,
   defaultOpen = true,
@@ -54,7 +54,9 @@ export function CollapsibleCard({
     onToggle?.(next);
   };
 
-  const showSummary = summary !== undefined && summary !== null && (!isOpen || alwaysShowSummary);
+  const hasBodyToolbar = Boolean(
+    (summary !== undefined && summary !== null) || headerActions,
+  );
 
   return (
     <section
@@ -63,7 +65,7 @@ export function CollapsibleCard({
       data-testid={testId}
       data-open={isOpen ? 'true' : 'false'}
     >
-      <div className={`collapsible-card__header ${headerActions ? 'has-actions' : ''}`.trim()}>
+      <div className="collapsible-card__header">
         <button
           type="button"
           className="collapsible-card__trigger"
@@ -76,13 +78,6 @@ export function CollapsibleCard({
             <span className="collapsible-card__title" title={title}>{title}</span>
           </span>
           <span className="collapsible-card__meta">
-            {showSummary && (
-              <span
-                className={`collapsible-card__summary collapsible-card__summary--${summaryTone}`}
-              >
-                {summary}
-              </span>
-            )}
             <ChevronDown
               size={16}
               className={`collapsible-card__chevron ${isOpen ? 'is-open' : ''}`}
@@ -90,11 +85,6 @@ export function CollapsibleCard({
             />
           </span>
         </button>
-        {headerActions && (
-          <div className="collapsible-card__actions">
-            {headerActions}
-          </div>
-        )}
       </div>
       <div
         className={`collapsible-card__collapse ${isOpen ? 'is-open' : 'is-collapsed'}`}
@@ -103,6 +93,20 @@ export function CollapsibleCard({
       >
         <div className="collapsible-card__collapse-inner">
           <div className={`collapsible-card__body ${bodyClassName}`.trim()}>
+            {hasBodyToolbar && (
+              <div className="collapsible-card__toolbar">
+                {summary !== undefined && summary !== null && (
+                  <span
+                    className={`collapsible-card__summary collapsible-card__summary--${summaryTone}`}
+                  >
+                    {summary}
+                  </span>
+                )}
+                {headerActions && (
+                  <div className="collapsible-card__actions">{headerActions}</div>
+                )}
+              </div>
+            )}
             {children}
           </div>
         </div>

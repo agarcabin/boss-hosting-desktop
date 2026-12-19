@@ -51,7 +51,7 @@ import { GreetingTab, type GreetingSubTab } from './components/GreetingTab';
 import { ReplyTab } from './components/ReplyTab';
 import { SettingsTab } from './components/SettingsTab';
 import { ErrorReportModal, type ErrorReportPrefill } from './components/ErrorReportModal';
-import { BrandCloudIcon } from './components/BrandCloudIcon';
+import { WindowLostNotificationTracker } from './lib/windowLostNotify';
 
 type TabKey = 'hosting' | 'greeting' | 'reply' | 'settings';
 
@@ -179,9 +179,18 @@ export function App(): React.JSX.Element {
   const lastGlobalErrTsRef = useRef<number>(0);
   const activeAlertCodeRef = useRef<string | null>(null);
   const lastNotifiedUpdateVersionRef = useRef<string>('');
+  const windowLostTrackerRef = useRef<WindowLostNotificationTracker>(
+    new WindowLostNotificationTracker(),
+  );
 
   useEffect(() => {
     activeAlertCodeRef.current = activeAlert?.code ?? null;
+    const { notify: winLostPayload, cleared } = windowLostTrackerRef.current.observe(activeAlert);
+    if (winLostPayload) {
+      void ipc.notifySystemAlert(winLostPayload).catch(() => {});
+    } else if (cleared) {
+      void ipc.clearSystemAlertState('window_lost').catch(() => {});
+    }
   }, [activeAlert]);
 
   const clearLeaveCollapseTimer = useCallback(() => {
@@ -637,10 +646,14 @@ export function App(): React.JSX.Element {
         const isCaptcha =
           rawMsg.includes('human_verification_required') ||
           activeAlert?.code === 'human_verification_required';
+        const isWindowLost =
+          rawMsg.includes('window_lost') || activeAlert?.code === 'window_lost';
         setResumeRejectedMessage(
           isCaptcha
             ? '页面仍存在人机验证，请完成验证后再试'
-            : '页面异常仍未解除，请先处理 BOSS 客户端后再试',
+            : isWindowLost
+              ? '仍未检测到可见的 BOSS 窗口，请先唤起或打开 BOSS 客户端后再试'
+              : '页面异常仍未解除，请先处理 BOSS 客户端后再试',
         );
       } else if (rawMsg.includes('no_active_run')) {
         try {
@@ -653,7 +666,9 @@ export function App(): React.JSX.Element {
             setResumeRejectedMessage(
               check.active_alert.code === 'human_verification_required'
                 ? '页面仍存在人机验证，请完成验证后再试'
-                : '页面异常仍未解除，请先处理 BOSS 客户端后再试',
+                : check.active_alert.code === 'window_lost'
+                  ? '仍未检测到可见的 BOSS 窗口，请先唤起或打开 BOSS 客户端后再试'
+                  : '页面异常仍未解除，请先处理 BOSS 客户端后再试',
             );
           } else {
             setActiveAlert(null);
@@ -875,7 +890,8 @@ export function App(): React.JSX.Element {
   const healthLevel: HealthLevel = useMemo(() => {
     if (
       activeAlert?.severity === 'critical' ||
-      activeAlert?.code === 'human_verification_required'
+      activeAlert?.code === 'human_verification_required' ||
+      (activeAlert?.code === 'window_lost' && activeAlert?.requires_manual_resume)
     ) {
       return 'critical';
     }
@@ -893,7 +909,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.14';
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.15';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
@@ -950,7 +966,7 @@ export function App(): React.JSX.Element {
         <div className="auth-splash" role="status" aria-live="polite">
           <div className="auth-splash__spinner" />
           <div className="auth-splash__title">正在读取登录设置...</div>
-          <div className="auth-splash__sub">正在校验 DPAPI 加密凭据并同步云端引擎</div>
+          <div className="auth-splash__sub">正在校验加密凭据并同步云端服务</div>
         </div>
       </div>
     );
@@ -1006,8 +1022,17 @@ export function App(): React.JSX.Element {
       {/* Top Bar */}
       <header className="drawer-header">
         <div className="brand-block">
-          <BrandCloudIcon size={18} />
-          <span className={`brand-dot brand-dot--${healthLevel}`} />
+          <span
+            className={`brand-dot brand-dot--${healthLevel}`}
+            data-testid="drawer-header-status-dot"
+            aria-label={
+              healthLevel === 'critical' || healthLevel === 'error'
+                ? '状态异常'
+                : healthLevel === 'warning'
+                  ? '待机或暂停'
+                  : '运行正常'
+            }
+          />
           <h1 className="brand-title">招呼托管</h1>
           <span
             className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}

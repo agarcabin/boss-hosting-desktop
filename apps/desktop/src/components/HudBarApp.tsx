@@ -9,6 +9,7 @@ import {
 import type { ActiveAlert, RunStatusResult } from '../types/ipc';
 import { ipc, normalizeHealthAlert, normalizeRunStatus } from '../lib/ipc';
 import { resolveAlertAfterClearEvent } from '../lib/alertProtocol';
+import { formatPhaseStep } from '../lib/phaseLabel';
 
 const INITIAL_HUD_RUN: RunStatusResult = {
   phase: 'idle',
@@ -34,6 +35,7 @@ const ALERT_CODES = new Set([
   'login_expired',
   'rate_limited',
   'boss_app_error',
+  'window_lost',
   'captcha',
   'frozen',
 ]);
@@ -277,8 +279,8 @@ export function HudBarApp({
 
   const jobLabel = runStatus.active_job_title || '未选定岗位';
   const tickerText = isCriticalAlert
-    ? activeAlert?.title || '请召回主屏处理验证'
-    : runStatus.current_step || '等待托管指令';
+    ? activeAlert?.title || '请召回主屏处理异常'
+    : formatPhaseStep(runStatus.current_step, runStatus.pause_reason) || '等待托管指令';
 
   if (!expanded) {
     return (
@@ -328,7 +330,7 @@ export function HudBarApp({
       </div>
 
       <div className="hud-capsule__metrics" aria-label="托管实时统计">
-        <span className="hud-metric">
+        <span className="hud-metric" title="消耗查看次数" aria-label={`消耗查看次数 ${runStatus.stats.viewed} 次`}>
           <span className="hud-metric__k">查</span>
           <strong>{runStatus.stats.viewed}</strong>
         </span>

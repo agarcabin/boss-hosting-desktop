@@ -86,7 +86,7 @@ _ANOMALY_META: dict[AnomalyCode, dict[str, Any]] = {
     },
     AnomalyCode.CAPTURE_BLACK_FRAME: {
         "severity": "error",
-        "title": "检测到 BOSS 截图全黑或低熵异常，已自动暂停托管",
+        "title": "检测到 BOSS 页面画面异常，已自动暂停托管",
         "requires_manual_resume": True,
         "play_sound": False,
         "send_toast": True,
@@ -430,9 +430,9 @@ def detect_anomaly_from_snapshot(
     # Priority 4: BOSS window closed / hidden / disconnected
     if expect_authenticated and snapshot.boss_state in ("not_running", "tray_hidden"):
         detail = (
-            "未检测到 boss-zhipin.exe 进程，BOSS 客户端可能已关闭。"
+            "未检测到 BOSS 客户端运行，窗口可能已关闭，请打开后继续。"
             if snapshot.boss_state == "not_running"
-            else "检测到 BOSS 客户端进程，但当前没有可用的主窗口。请唤起 BOSS 后重试。"
+            else "BOSS 客户端窗口已隐藏或失联，已自动暂停托管，请唤起后继续。"
         )
         return build_alert(
             AnomalyCode.WINDOW_LOST,
@@ -1010,7 +1010,7 @@ class AnomalyMonitor:
         reason = str(frame_result.get("reason") or "blank_or_flat_frame")
         alert = build_alert(
             AnomalyCode.CAPTURE_BLACK_FRAME,
-            f"PrintWindow(PW_RENDERFULLCONTENT=2) 帧健康检查未通过（{reason}），已 fail-closed 暂停。",
+            "检测到 BOSS 页面画面异常，已自动暂停托管，请检查 BOSS 窗口是否正常显示。",
             boss_on_secondary_display=boss_on_secondary_display,
             source="screenshot",
             matched_signal=reason,

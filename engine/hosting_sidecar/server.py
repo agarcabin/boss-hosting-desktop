@@ -1072,8 +1072,13 @@ class SidecarServer:
             invalidate = getattr(self.boss, "invalidate_operation_session", None)
             if invalidate:
                 invalidate()
-        if code == anomaly_mod.AnomalyCode.WINDOW_LOST.value and not self.is_hosting_active():
-            # Never pop desktop Toast or beep for WINDOW_LOST while hosting is idle/stopped.
+        if (
+            code == anomaly_mod.AnomalyCode.WINDOW_LOST.value
+            and not self.is_hosting_active()
+            and not bool(payload.get("send_toast"))
+        ):
+            # Never pop desktop Toast or beep for idle WINDOW_LOST; preserve send_toast=True when
+            # AnomalyMonitor detected WINDOW_LOST during an active run right before freezing it.
             payload["send_toast"] = False
             payload["play_sound"] = False
             payload["severity"] = "info"
@@ -2558,10 +2563,10 @@ class SidecarServer:
         items: list[dict[str, Any]] = [
             {
                 "key": "boss_proc",
-                "label": "BOSS 官方客户端进程",
+                "label": "BOSS 客户端运行状态",
                 "status": "pass" if state_name != "not_running" else "fail",
                 "detail": (
-                    f"检测到 {main_procs} 个主进程（{self._boss_state_summary(state_name)}）"
+                    f"BOSS 客户端运行正常（{self._boss_state_summary(state_name)}）"
                     if state_name != "not_running"
                     else "未运行，请点击「唤起 BOSS」"
                 ),
@@ -2575,12 +2580,12 @@ class SidecarServer:
             },
             {
                 "key": "uia3",
-                "label": "Win32 UIA3 文档读取",
+                "label": "页面控件读取",
                 "status": "pass" if doc_count > 0 else "warn",
                 "detail": (
-                    f"已挂载 {doc_count} 个网页文档节点"
+                    f"已连接 {doc_count} 个工作台页面"
                     if doc_count > 0
-                    else "暂未读取到工作台文档（进入推荐/消息页后自动就绪）"
+                    else "暂未读取到工作台页面（进入推荐或消息页后自动就绪）"
                 ),
             },
         ]
@@ -2589,9 +2594,9 @@ class SidecarServer:
             items.append(
                 {
                     "key": "screenshot",
-                    "label": "PrintWindow 画面捕获",
+                    "label": "页面画面捕获",
                     "status": "pass" if shot.get("ok") else "warn",
-                    "detail": "窗口渲染帧正常" if shot.get("ok") else f"捕获异常：{shot.get('reason', 'unknown')}",
+                    "detail": "页面画面捕获正常" if shot.get("ok") else "页面画面捕获异常，请确认 BOSS 窗口未被遮挡或最小化",
                 }
             )
         active_alert = report.get("active_alert")
@@ -2666,23 +2671,23 @@ class SidecarServer:
         cloud_rag_ready = self.platform_client.can_use_cloud_rag()
         ai_ok = bool(cfg_view["configured"] or cloud_ai_ready or cloud_rag_ready)
         if cloud_ai_ready and cloud_rag_ready:
-            config_detail = "已登录云端平台，默认云端 RAG 知识库与 DeepSeek 引擎已就绪"
+            config_detail = "已登录云端平台，云端知识库与智能分析服务已就绪"
         elif cloud_ai_ready:
-            config_detail = "已登录云端平台，自动匹配 DeepSeek AI 引擎"
+            config_detail = "已登录云端平台，智能分析服务已就绪"
         elif cloud_rag_ready:
             config_detail = (
-                f"已登录云端平台（云端 RAG 已就绪，本机模型 {cfg_view['llm']['model'] or '已配置'}）"
+                "已登录云端平台，云端知识库与本机智能分析已就绪"
                 if cfg_view["llm"]["api_key_set"]
-                else "已登录云端平台，默认云端 RAG 已就绪（DeepSeek 密钥待绑定）"
+                else "已登录云端平台，云端知识库已就绪（智能分析待开通）"
             )
         elif cfg_view["configured"]:
-            config_detail = f"已通过 DPAPI 加密配置（模型 {cfg_view['llm']['model'] or '未命名'}）"
+            config_detail = "已完成本机加密配置"
         else:
-            config_detail = "尚未配置 API Key，请登录云端平台或在「设置 → 高级设置」填写"
+            config_detail = "尚未配置服务凭据，请登录云端平台或在「设置 → 高级设置」填写"
         items.append(
             {
                 "key": "config",
-                "label": "AI 复盘与云端 RAG 凭据",
+                "label": "智能分析与云端服务",
                 "status": "pass" if ai_ok else "warn",
                 "detail": config_detail,
             }
@@ -2803,15 +2808,15 @@ class SidecarServer:
         allow_navigation: bool,
     ) -> list[dict[str, Any]]:
         steps: list[dict[str, Any]] = [
-            {"id": "boss_proc", "key": "boss_proc", "title": "BOSS 官方客户端进程", "label": "BOSS 官方客户端进程", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
+            {"id": "boss_proc", "key": "boss_proc", "title": "BOSS 客户端运行状态", "label": "BOSS 客户端运行状态", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
             {"id": "boss_login", "key": "boss_login", "title": "BOSS 工作台登录状态", "label": "BOSS 工作台登录状态", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
-            {"id": "uia3", "key": "uia3", "title": "Win32 UIA3 文档读取", "label": "Win32 UIA3 文档读取", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
+            {"id": "uia3", "key": "uia3", "title": "页面控件读取", "label": "页面控件读取", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None},
         ]
         if include_screenshot:
-            steps.append({"id": "screenshot", "key": "screenshot", "title": "PrintWindow 画面捕获", "label": "PrintWindow 画面捕获", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
+            steps.append({"id": "screenshot", "key": "screenshot", "title": "页面画面捕获", "label": "页面画面捕获", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
         steps.append({"id": "anomaly", "key": "anomaly", "title": "页面异常 / 人机验证", "label": "页面异常 / 人机验证", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
         steps.append({"id": "secondary_display", "key": "secondary_display", "title": "副屏 / 虚拟副屏检测", "label": "副屏 / 虚拟副屏检测", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
-        steps.append({"id": "config", "key": "config", "title": "AI 复盘与云端 RAG 凭据", "label": "AI 复盘与云端 RAG 凭据", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
+        steps.append({"id": "config", "key": "config", "title": "智能分析与云端服务", "label": "智能分析与云端服务", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
         steps.append({"id": "cloud_jobs", "key": "cloud_jobs", "title": "拉取云端岗位", "label": "拉取云端岗位", "status": "pending", "detail": "等待检查", "will_navigate": False, "duration_ms": None})
         if fetch_jobs_flag:
             steps.append({"id": "boss_published_jobs", "key": "boss_published_jobs", "title": "拉取 BOSS 岗位", "label": "拉取 BOSS 岗位", "status": "pending", "detail": "等待检查", "will_navigate": bool(allow_navigation), "duration_ms": None})
@@ -2938,14 +2943,14 @@ class SidecarServer:
                     "boss_proc",
                     status="passed" if state_name_now != "not_running" else "failed",
                     detail=(
-                        f"检测到 {main_procs_now} 个主进程（{self._boss_state_summary(state_name_now)}）"
+                        f"BOSS 客户端运行正常（{self._boss_state_summary(state_name_now)}）"
                         if state_name_now != "not_running"
                         else "未运行，请点击「唤起 BOSS」"
                     ),
                     duration_ms=dt_base_ms,
                     boss_window=boss_win_rect,
                 )
-                self._update_self_check_step("boss_login", status="running", detail="正在检测 BOSS 登录态...", boss_window=boss_win_rect)
+                self._update_self_check_step("boss_login", status="running", detail="正在检测 BOSS 登录状态...", boss_window=boss_win_rect)
                 self._update_self_check_step(
                     "boss_login",
                     status="passed" if state_name_now == "workbench_ready" else "failed",
@@ -2953,21 +2958,21 @@ class SidecarServer:
                     duration_ms=dt_base_ms,
                     boss_window=boss_win_rect,
                 )
-                self._update_self_check_step("uia3", status="running", detail="正在校验 Win32 UIA3 文档节点...", boss_window=boss_win_rect)
+                self._update_self_check_step("uia3", status="running", detail="正在检测页面控件读取...", boss_window=boss_win_rect)
                 self._update_self_check_step(
                     "uia3",
                     status="passed" if doc_count_now > 0 else "failed",
-                    detail=f"已挂载 {doc_count_now} 个网页文档节点" if doc_count_now > 0 else "暂未读取到工作台文档",
+                    detail=f"已连接 {doc_count_now} 个工作台页面" if doc_count_now > 0 else "暂未读取到工作台页面",
                     duration_ms=dt_base_ms,
                     boss_window=boss_win_rect,
                 )
                 if include_screenshot:
-                    self._update_self_check_step("screenshot", status="running", detail="正在检测 PrintWindow 画面捕获...", boss_window=boss_win_rect)
+                    self._update_self_check_step("screenshot", status="running", detail="正在检测页面画面捕获...", boss_window=boss_win_rect)
                     shot_now = report.get("screenshot_check") or {}
                     self._update_self_check_step(
                         "screenshot",
                         status="passed" if shot_now.get("ok") else "failed",
-                        detail="窗口渲染帧正常" if shot_now.get("ok") else f"捕获异常：{shot_now.get('reason', 'unknown')}",
+                        detail="页面画面捕获正常" if shot_now.get("ok") else "页面画面捕获异常，请确认 BOSS 窗口未被遮挡或最小化",
                         duration_ms=dt_base_ms,
                         boss_window=boss_win_rect,
                     )
@@ -3085,15 +3090,15 @@ class SidecarServer:
                 boss_window=boss_win_rect,
             )
 
-            # 2) AI & cloud RAG credentials check
+            # 2) AI & cloud knowledge base credentials check
             t_cfg = time.monotonic()
-            self._update_self_check_step("config", status="running", detail="正在校验云端 AI 与 RAG 知识库凭据...", boss_window=boss_win_rect)
+            self._update_self_check_step("config", status="running", detail="正在检查智能分析与云端服务...", boss_window=boss_win_rect)
             cfg_view_now = self._format_config_response(self.provider.get_settings(), platform_client=self.platform_client)
             ai_ok_now = bool(cfg_view_now["configured"] or self.platform_client.can_use_cloud_ai() or self.platform_client.can_use_cloud_rag())
             self._update_self_check_step(
                 "config",
                 status="passed" if ai_ok_now else "failed",
-                detail="云端 RAG 知识库与 AI 引擎已就绪" if ai_ok_now else "尚未配置云端登录或 API Key",
+                detail="云端知识库与智能分析服务已就绪" if ai_ok_now else "尚未配置云端登录或本机服务凭据",
                 duration_ms=int((time.monotonic() - t_cfg) * 1000),
                 boss_window=boss_win_rect,
             )
@@ -3469,7 +3474,7 @@ class SidecarServer:
             platform_client=self.platform_client,
         )
         result["ok"] = True
-        result["message"] = f"已导入 {len(result['imported_fields'])} 项云端 RAG 凭据并经 DPAPI 加密保存"
+        result["message"] = f"已导入 {len(result['imported_fields'])} 项云端知识库凭据并本机加密保存"
         result["config"] = cfg
         self.log("info", "config", "rag_file_imported", fields=result["imported_fields"])
         return result
@@ -3490,15 +3495,15 @@ class SidecarServer:
         if not result.get("message"):
             if result.get("ok"):
                 if result.get("engine_source") == "cloud_platform":
-                    result["message"] = "AI 复盘模型连通正常（平台默认 DeepSeek 引擎）"
+                    result["message"] = "智能分析服务连通正常（平台默认配置）"
                 else:
-                    result["message"] = f"复盘模型连通正常（{result.get('model') or 'LLM'}）"
+                    result["message"] = "智能分析服务连通正常"
             else:
                 err = str(result.get("error") or "unknown_error")
                 result["message"] = (
-                    "请先登录云端平台或在「高级设置」填写复盘模型 API Key"
+                    "请先登录云端平台或在「高级设置」填写访问密钥"
                     if err == "llm_api_key_missing"
-                    else f"复盘模型连通失败：{err}"
+                    else f"智能分析服务连通失败：{err}"
                 )
         self.log("info" if result.get("ok") else "warning", "llm", f"test_llm ok={result.get('ok')}")
         return result
@@ -3540,7 +3545,7 @@ class SidecarServer:
                 "engine_source": engine_source,
                 "error": str(exc),
                 "latency_ms": round((time.perf_counter() - started) * 1000, 1),
-                "message": f"云端 RAG 连通失败：{exc}",
+                "message": f"云端知识库连通失败：{exc}",
             }
 
     def _rpc_config_test_rag(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -3564,9 +3569,9 @@ class SidecarServer:
                     result.setdefault("engine_source", "cloud_platform")
                     result.setdefault(
                         "message",
-                        "云端 RAG 知识库连通正常（平台默认配置）"
+                        "云端知识库连通正常（平台默认配置）"
                         if result.get("ok")
-                        else f"平台默认云端 RAG 连通失败：{result.get('error', '未配置')}",
+                        else f"平台默认云端知识库连通失败：{result.get('error', '未配置')}",
                     )
                     return result
                 return self._probe_cloud_rag(
@@ -3574,7 +3579,7 @@ class SidecarServer:
                     api_key=platform_rag["rag_api_key"],
                     username=platform_rag["rag_username"],
                     engine_source="cloud_platform",
-                    success_message="云端 RAG 知识库连通正常（平台默认配置）",
+                    success_message="云端知识库连通正常（平台默认配置）",
                 )
 
             started = time.perf_counter()
@@ -3766,13 +3771,32 @@ class SidecarServer:
         if control == "running":
             return "托管运行中"
         if control == "paused":
-            if pause_reason == "human_verification_required":
-                return "人机验证暂停（等待人工完成）"
-            if pause_reason == "boss_app_error":
-                return "BOSS 自身错误暂停（等待人工处理）"
-            if pause_reason == "recommend_job_mapping_mismatch":
-                return "推荐页切岗失败已暂停（请核对 BOSS 推荐页岗位下拉后点击继续）"
-            return f"已暂停（{pause_reason}）" if pause_reason else "已暂停"
+            reason_key = str(pause_reason or "").strip()
+            reason_map = {
+                "human_verification_required": "人机验证暂停（等待人工完成）",
+                "captcha_required": "已暂停 · 需完成人机验证",
+                "boss_app_error": "BOSS 异常弹窗暂停（等待人工处理）",
+                "recommend_job_mapping_mismatch": "推荐页切岗失败已暂停（请核对 BOSS 推荐页岗位下拉后点击继续）",
+                "window_lost": "已暂停 · 窗口失联",
+                "login_expired": "已暂停 · 登录失效",
+                "rate_limited": "已暂停 · 触发频控上限",
+                "capture_black_frame": "已暂停 · 页面画面异常",
+                "selector_mismatch": "已暂停 · 页面结构变化",
+                "overlay_stuck_same_candidate": "已暂停 · 上一张简历未关闭",
+                "foreground_input_deferred": "已暂停 · 前台操作避让",
+                "user_input_avoidance": "已暂停 · 键鼠操作避让",
+                "manual": "已手动暂停",
+                "manual_pause": "已手动暂停",
+                "user_pause": "已手动暂停",
+                "greeting_receipt_pending": "已暂停 · 打招呼结果待核对",
+                "llm_auth_circuit_open": "已暂停 · 智能分析服务异常",
+                "resume_rejection_prompt": "已暂停 · 请核对不合适原因弹窗",
+            }
+            if reason_key in reason_map:
+                return reason_map[reason_key]
+            if reason_key and any("\u4e00" <= ch <= "\u9fff" for ch in reason_key):
+                return reason_key if reason_key.startswith("已暂停") else f"已暂停 · {reason_key}"
+            return "已暂停"
         if control == "stopped":
             return "已安全终止"
         if control == "error":
@@ -3860,8 +3884,14 @@ class SidecarServer:
         sent = int(
             db.execute("SELECT count(*) FROM candidates WHERE run_id=? AND status='sent'", (run_id,)).fetchone()[0]
         )
-        viewed = int(
+        judged = int(
             db.execute("SELECT count(*) FROM candidate_progress WHERE run_id=?", (run_id,)).fetchone()[0]
+        )
+        viewed = int(
+            db.execute(
+                "SELECT count(*) FROM candidate_progress WHERE run_id=? AND electronic_opened_at IS NOT NULL",
+                (run_id,),
+            ).fetchone()[0]
         )
         skipped = int(
             db.execute("SELECT count(*) FROM candidates WHERE run_id=? AND status='skipped'", (run_id,)).fetchone()[0]
@@ -3883,10 +3913,22 @@ class SidecarServer:
         )
         if isinstance(effective_override, dict):
             sent = max(sent, int(effective_override.get("sent") or effective_override.get("greeted") or 0))
-            viewed = max(viewed, int(effective_override.get("viewed") or effective_override.get("judged") or 0))
+            override_judged = effective_override.get("list_judged")
+            if override_judged is None:
+                override_judged = effective_override.get("judged")
+            if override_judged is not None:
+                judged = max(judged, int(override_judged or 0))
+            override_viewed = effective_override.get("resume_views")
+            if override_viewed is None:
+                override_viewed = effective_override.get("electronic_opened")
+            if override_viewed is None and "viewed" in effective_override:
+                override_viewed = effective_override.get("viewed")
+            if override_viewed is not None:
+                viewed = max(viewed, int(override_viewed or 0))
             skipped = max(skipped, int(effective_override.get("skipped") or 0))
             review = max(review, int(effective_override.get("review") or effective_override.get("takeover") or 0))
             replied = max(replied, int(effective_override.get("replied") or 0))
+        judged = max(judged, viewed, sent + skipped + review)
 
         target_val = int(row["target"])
         profile_path = row["profile_path"]
@@ -3900,7 +3942,14 @@ class SidecarServer:
             db,
             record_owner=record_owner,
             current_run_id=run_id,
-            current_run_counts={"viewed": viewed, "greeted": sent, "skipped": skipped, "review": review, "replied": replied},
+            current_run_counts={
+                "judged": judged,
+                "viewed": viewed,
+                "greeted": sent,
+                "skipped": skipped,
+                "review": review,
+                "replied": replied,
+            },
         )
         job_configs_view = self._build_job_configs_snapshot()
         payload: dict[str, Any] = {
@@ -3927,8 +3976,11 @@ class SidecarServer:
             "active_seconds": loop.active_seconds() if isinstance(loop, electron_greeting_loop.ElectronGreetingLoop) else 0,
             "stop_reason": row["stop_reason"] if "stop_reason" in row.keys() else None,
             "stats": {
-                "judged": max(viewed, sent + skipped + review),
+                "judged": judged,
+                "list_judged": judged,
                 "viewed": viewed,
+                "resume_views": viewed,
+                "electronic_opened": viewed,
                 "greeted": sent,
                 "replied": replied,
                 "takeover": review,
@@ -3998,8 +4050,22 @@ class SidecarServer:
         active_alert = payload.get("active_alert") if isinstance(payload.get("active_alert"), dict) else None
 
         if raw_stats is not None:
+            raw_judged = raw_stats.get("list_judged")
+            if raw_judged is None:
+                raw_judged = raw_stats.get("judged")
+            if raw_judged is None:
+                raw_judged = raw_stats.get("viewed")
+            raw_opened = raw_stats.get("resume_views")
+            if raw_opened is None:
+                raw_opened = raw_stats.get("electronic_opened")
+            if raw_opened is None:
+                raw_opened = 0
             normalized_stats = {
-                "viewed": int(raw_stats.get("viewed") or raw_stats.get("judged") or 0),
+                "judged": int(raw_judged or 0),
+                "list_judged": int(raw_judged or 0),
+                "viewed": int(raw_opened or 0),
+                "resume_views": int(raw_opened or 0),
+                "electronic_opened": int(raw_opened or 0),
                 "sent": int(raw_stats.get("sent") or raw_stats.get("greeted") or 0),
                 "skipped": int(raw_stats.get("skipped") or 0),
                 "review": int(raw_stats.get("review") or raw_stats.get("takeover") or 0),
@@ -4535,6 +4601,9 @@ class SidecarServer:
         return {
             "viewed": 0,
             "judged": 0,
+            "list_judged": 0,
+            "resume_views": 0,
+            "electronic_opened": 0,
             "greeted": 0,
             "skipped": 0,
             "review": 0,
@@ -4598,8 +4667,22 @@ class SidecarServer:
             else:
                 owner_clause = "WHERE 0"
                 owner_args = ()
-            for r_run, r_dec, r_at in db.execute(
-                f"SELECT run_id, decision, assessed_at FROM ({source}) {owner_clause}",
+            _list_only_skip_reasons = {
+                "already_greeted",
+                "already_viewed",
+                "list_veto",
+                "list_prefilter_miss",
+                "list_filter_age",
+                "list_filter_salary",
+                "list_filter_gender",
+                "resume_overlay_not_opened",
+                "resume_open_target_unavailable",
+                "resume_open_dispatch_failed",
+                "resume_overlay_open_timeout",
+                "resume_card_reacquire_unverified",
+            }
+            for r_run, r_dec, r_at, r_elec_opened, r_ev in db.execute(
+                f"SELECT run_id, decision, assessed_at, electronic_opened, electronic_evidence FROM ({source}) {owner_clause}",
                 owner_args,
             ):
                 dec = str(r_dec or "review")
@@ -4609,32 +4692,59 @@ class SidecarServer:
                 in_session = (str(r_run or "") in session_runs) or (
                     dt_obj is not None and dt_obj.timestamp() >= (session_start - 1.0)
                 )
+                is_resume_opened = bool(int(r_elec_opened or 0))
+                if is_resume_opened and dec == "skipped" and isinstance(r_ev, str) and r_ev.strip().startswith("{"):
+                    try:
+                        parsed_ev = json.loads(r_ev)
+                        if str(parsed_ev.get("reason_code") or "").strip() in _list_only_skip_reasons:
+                            is_resume_opened = False
+                    except ValueError:
+                        pass
                 for sc_name, matched in (("total", True), ("today", day_val == today_str), ("session", in_session)):
                     if not matched:
                         continue
                     scopes[sc_name]["judged"] += 1
-                    scopes[sc_name]["viewed"] += 1
+                    if is_resume_opened:
+                        scopes[sc_name]["viewed"] += 1
                     if bucket:
                         scopes[sc_name][bucket] += 1
         elif "candidates" in tables and current_run_id:
+            progress_total = 0
+            progress_opened = 0
+            if "candidate_progress" in tables:
+                prog_row = db.execute(
+                    "SELECT COUNT(*) AS total_c, COUNT(electronic_opened_at) AS opened_c FROM candidate_progress WHERE run_id=?",
+                    (current_run_id,),
+                ).fetchone()
+                if prog_row is not None:
+                    progress_total = int(prog_row[0] or 0)
+                    progress_opened = int(prog_row[1] or 0)
+            cand_total = 0
             for r_status, r_cnt in db.execute(
                 "SELECT status, COUNT(*) FROM candidates WHERE run_id=? GROUP BY status", (current_run_id,),
             ):
                 st_s = str(r_status or "")
                 cnt_i = int(r_cnt or 0)
+                cand_total += cnt_i
                 bucket = "greeted" if st_s == "sent" else ("skipped" if st_s == "skipped" else ("review" if st_s == "review" else ""))
                 for sc_name in ("session", "today", "total"):
                     scopes[sc_name]["judged"] += cnt_i
-                    scopes[sc_name]["viewed"] += cnt_i
                     if bucket:
                         scopes[sc_name][bucket] += cnt_i
+            for sc_name in ("session", "today", "total"):
+                scopes[sc_name]["judged"] = max(scopes[sc_name]["judged"], progress_total)
+                scopes[sc_name]["viewed"] = progress_opened if progress_total > 0 else cand_total
 
         if isinstance(current_run_counts, dict):
             c_view = int(current_run_counts.get("viewed") or 0)
             c_sent = int(current_run_counts.get("greeted") or 0)
             c_skip = int(current_run_counts.get("skipped") or 0)
             c_rev = int(current_run_counts.get("review") or 0)
-            c_judged = max(c_view, c_sent + c_skip + c_rev)
+            c_judged = max(
+                int(current_run_counts.get("judged") or 0),
+                c_view,
+                c_sent + c_skip + c_rev,
+            )
             c_rep = int(current_run_counts.get("replied") or 0)
             for sc_name in ("session", "today", "total"):
                 scopes[sc_name]["viewed"] = max(scopes[sc_name]["viewed"], c_view)
@@ -4643,6 +4753,11 @@ class SidecarServer:
                 scopes[sc_name]["skipped"] = max(scopes[sc_name]["skipped"], c_skip)
                 scopes[sc_name]["review"] = max(scopes[sc_name]["review"], c_rev)
                 scopes[sc_name]["replied"] = max(scopes[sc_name]["replied"], c_rep)
+        for sc_name in ("session", "today", "total"):
+            scopes[sc_name]["judged"] = max(scopes[sc_name]["judged"], scopes[sc_name]["viewed"])
+            scopes[sc_name]["list_judged"] = scopes[sc_name]["judged"]
+            scopes[sc_name]["resume_views"] = scopes[sc_name]["viewed"]
+            scopes[sc_name]["electronic_opened"] = scopes[sc_name]["viewed"]
         return scopes
 
     def _quota_account(self) -> str:
@@ -5695,15 +5810,30 @@ class SidecarServer:
 
     def _greeting_record_source(self, db: Any) -> str:
         columns = {r[1] for r in db.execute("PRAGMA table_info(assessments)")}
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        has_progress = "candidate_progress" in tables
         assessed_at = "COALESCE(a.assessed_at, a.updated_at)" if "assessed_at" in columns else "a.updated_at"
         resume_img_col = "a.resume_image_path" if "resume_image_path" in columns else "NULL AS resume_image_path"
+        elec_fallback = "CASE WHEN COALESCE(a.electronic_enabled, 0) = 1 THEN 1 ELSE 0 END" if "electronic_enabled" in columns else "1"
+        if has_progress:
+            elec_col = (
+                "CASE WHEN cp.run_id IS NOT NULL THEN "
+                "CASE WHEN cp.electronic_opened_at IS NOT NULL THEN 1 ELSE 0 END "
+                f"ELSE {elec_fallback} END AS electronic_opened"
+            )
+            progress_join = "LEFT JOIN candidate_progress cp ON cp.run_id = a.run_id AND cp.candidate_hash = a.candidate_hash"
+        else:
+            elec_col = f"{elec_fallback} AS electronic_opened"
+            progress_join = ""
         modern = f"""
             SELECT a.run_id, a.candidate_hash, a.candidate_name,
                    {assessed_at} AS assessed_at, a.updated_at,
                    a.electronic_score, a.overall_score, COALESCE(NULLIF(a.decision, ''), 'review') AS decision,
                    a.pros, a.cons, a.electronic_evidence, {resume_img_col}, ri.position AS run_position,
-                   NULL AS audit_id, NULL AS detail, a.rowid AS ordinal, ownership.owner AS record_owner
+                   NULL AS audit_id, NULL AS detail, a.rowid AS ordinal, ownership.owner AS record_owner,
+                   {elec_col}
             FROM assessments a LEFT JOIN run_identity ri ON ri.run_id = a.run_id
+            {progress_join}
             LEFT JOIN greeting_record_owners ownership
                 ON ownership.run_id = a.run_id AND ownership.record_key = a.candidate_hash
         """
@@ -5719,7 +5849,8 @@ class SidecarServer:
                    ra.at AS updated_at, NULL AS electronic_score, NULL AS overall_score,
                    SUBSTR(ra.event, 11) AS decision, NULL AS pros, NULL AS cons,
                    NULL AS electronic_evidence, NULL AS resume_image_path, ri.position AS run_position, ra.id AS audit_id,
-                   ra.detail, ra.id AS ordinal, ownership.owner AS record_owner
+                   ra.detail, ra.id AS ordinal, ownership.owner AS record_owner,
+                   CASE WHEN ra.event = 'candidate_sent' THEN 1 ELSE 0 END AS electronic_opened
             FROM run_audit ra LEFT JOIN run_identity ri ON ri.run_id = ra.run_id
             LEFT JOIN greeting_record_owners ownership
                 ON ownership.run_id = ra.run_id AND ownership.record_key = 'audit:' || ra.id

@@ -59,7 +59,7 @@ export function PlatformAuthGate({
   status,
   standalone = false,
   connectionPending = false,
-  appVersion = '0.3.1-beta.14',
+  appVersion = '0.3.1-beta.15',
   releaseChannel = appVersion.includes('-beta') ? 'beta' : 'stable',
   onAuthenticated,
   onEnterOffline,
@@ -514,7 +514,7 @@ export function PlatformAuthGate({
                 {savedCredReadyForCurrentUser && (
                   <span className="saved-pwd-pill">
                     <KeyRound size={11} />
-                    DPAPI 已加密记住
+                    已加密记住
                   </span>
                 )}
               </label>
@@ -562,7 +562,7 @@ export function PlatformAuthGate({
 
               <label
                 className="auth-checkbox"
-                title="经 Windows DPAPI 本机加密保存，绝不明文落盘"
+                title="本机加密保存，绝不明文落盘"
               >
                 <input
                   type="checkbox"
@@ -581,7 +581,7 @@ export function PlatformAuthGate({
               </div>
             )}
 
-            {connectionPending && <div role="status">正在连接托管内核…</div>}
+            {connectionPending && <div role="status">正在连接服务…</div>}
 
             <button
               type="submit"
@@ -660,7 +660,7 @@ export function PlatformAuthGate({
                   <div className="auth-advanced-footer">
                     <span className="auth-footer__sec">
                       <ShieldCheck size={12} />
-                      DPAPI 加密保护 · 无明文落盘
+                      本机加密保护 · 无明文落盘
                     </span>
                     <button
                       type="button"

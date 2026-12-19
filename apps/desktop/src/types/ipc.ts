@@ -407,6 +407,9 @@ export type DashboardScope = 'session' | 'today' | 'total';
 export interface ScopedRunMetrics {
   viewed: number;
   judged: number;
+  list_judged?: number;
+  resume_views?: number;
+  electronic_opened?: number;
   greeted: number;
   skipped: number;
   review: number;
@@ -419,6 +422,9 @@ export type MetricsByScope = Record<DashboardScope, ScopedRunMetrics>;
 export interface TodayStats {
   judged: number;
   viewed: number;
+  list_judged?: number;
+  resume_views?: number;
+  electronic_opened?: number;
   greeted: number;
   replied: number;
   takeover: number;

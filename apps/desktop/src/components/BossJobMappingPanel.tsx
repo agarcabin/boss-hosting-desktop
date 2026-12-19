@@ -588,14 +588,21 @@ export function BossJobMappingPanel({
       title="岗位映射填写"
       stepBadge="第二步"
       icon={<Briefcase size={15} className="text-brand" />}
-      summary={summaryText}
-      summaryTone={configuredRows.length > 0 ? 'ok' : 'neutral'}
       open={open}
       onToggle={onToggleOpen}
       className="boss-mapping-card"
       ariaLabel="第二步：岗位映射填写"
       testId="step2-job-mapping-card"
-      headerActions={
+    >
+      <div className="card-body-toolbar">
+        <span
+          className={`collapsible-card__summary collapsible-card__summary--${
+            configuredRows.length > 0 ? 'ok' : 'neutral'
+          }`}
+          data-testid="step2-mapping-summary-pill"
+        >
+          {summaryText}
+        </span>
         <div className="btn-inline">
           <button
             type="button"
@@ -618,8 +625,7 @@ export function BossJobMappingPanel({
             云端库
           </button>
         </div>
-      }
-    >
+      </div>
       <div className="boss-mapping-sub">
         <Zap size={11} />
         <span>
@@ -894,7 +900,7 @@ export function BossJobMappingPanel({
                           >
                             <BookOpen size={10} />
                             {mappingWordbookLabel(selectedCloudJob.wordbook)}
-                            {selectedCloudJob.rag_sync.rag_ready ? ' · RAG 就绪' : ''}
+                            {selectedCloudJob.rag_sync.rag_ready ? ' · 知识库就绪' : ''}
                           </span>
                         )}
                       </div>

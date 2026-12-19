@@ -446,7 +446,10 @@ class LoopSummary:
             "dry_run": self.dry_run,
             "stats": {
                 "viewed": self.viewed,
+                "judged": self.viewed,
+                "list_judged": self.viewed,
                 "electronic_opened": self.electronic_opened,
+                "resume_views": self.electronic_opened,
                 "sent": self.sent,
                 "skipped": self.skipped,
                 "review": self.review,
@@ -1541,6 +1544,7 @@ class ElectronGreetingLoop:
                                decision = excluded.decision,
                                pros = excluded.pros,
                                cons = excluded.cons,
+                               electronic_enabled = MAX(assessments.electronic_enabled, excluded.electronic_enabled),
                                send_status = excluded.send_status,
                                resume_image_path = COALESCE(excluded.resume_image_path, assessments.resume_image_path),
                                updated_at = excluded.updated_at,

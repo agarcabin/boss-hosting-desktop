@@ -165,7 +165,9 @@ export function AnomalyAlertBanner({
       <div className="anomaly-banner__policy">
         {alert.code === 'boss_app_error'
           ? '请手动关闭 BOSS 错误弹窗或重启 BOSS；系统不会自动操作该弹窗'
-          : '系统已冻结所有操作，绝不自动绕过验证，请人工完成后再恢复'}
+          : alert.code === 'window_lost'
+            ? '已自动暂停托管，请唤起或重新打开 BOSS 客户端窗口后再继续'
+            : '系统已冻结所有操作，绝不自动绕过验证，请人工完成后再恢复'}
       </div>
 
       {resumeRejectedMessage && (
@@ -203,7 +205,9 @@ export function AnomalyAlertBanner({
             ? '正在复查页面状态...'
             : alert.code === 'boss_app_error'
               ? '已处理，继续托管'
-              : '我已完成验证，继续托管'}
+              : alert.code === 'window_lost'
+                ? '继续托管'
+                : '我已完成验证，继续托管'}
         </button>
 
         {onReportIssue && (

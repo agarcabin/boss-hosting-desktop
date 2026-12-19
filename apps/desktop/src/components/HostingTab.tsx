@@ -42,6 +42,7 @@ import type {
 } from '../types/ipc';
 import { ipc, normalizeRunStatus } from '../lib/ipc';
 import { resolveExactCandidateName } from '../lib/recordMeta';
+import { formatAlertCodeLabel, formatPhaseStep } from '../lib/phaseLabel';
 import { formatRecordReason } from '../lib/recordReasons';
 import {
   advanceVisualQueue,
@@ -709,7 +710,7 @@ export function HostingTab({
     try {
       const res = await ipc.updaterDownload(selfCheck?.update_check);
       if (res.ok && res.ready_to_restart) {
-        onNotify(res.message || '更新包已下载并通过 SHA-256 校验，请重启应用更新', 'info');
+        onNotify(res.message || '更新包已下载并校验完成，请重启应用更新', 'info');
         setSelfCheck((prev) =>
           prev
             ? {
@@ -761,7 +762,7 @@ export function HostingTab({
 
   const handleInstallVirtualDisplay = async () => {
     setBusyAction('vdd_install');
-    onNotify('正在安装 Parsec VDD 虚拟副屏驱动（若弹出 UAC 请允许管理员授权）...', 'info');
+    onNotify('正在安装虚拟副屏驱动（若弹出系统授权提示，请点击允许）...', 'info');
     try {
       const installRes = await ipc.displayInstallVirtualDisplay({ verify_after: false });
       if (!installRes.ok) {
@@ -966,9 +967,16 @@ export function HostingTab({
       if (!normalized.active_alert && onClearStaleAlert) {
         onClearStaleAlert();
       }
+      const clearedLabels = Array.isArray(next.cleared_anomalies)
+        ? next.cleared_anomalies
+            .map((code) => formatAlertCodeLabel(code))
+            .filter((label) => Boolean(label))
+        : [];
       const clearedHint =
         Array.isArray(next.cleared_anomalies) && next.cleared_anomalies.length > 0
-          ? `（已清理残留异常：${next.cleared_anomalies.join(', ')}）`
+          ? clearedLabels.length > 0
+            ? `（已清理历史异常：${clearedLabels.join('、')}）`
+            : '（已清理历史异常提醒）'
           : '';
       const alignedHint = next.aligned_boss_job
         ? `（已自动对齐 BOSS 当前推荐岗位「${next.aligned_boss_job}」词库）`
@@ -1182,6 +1190,7 @@ export function HostingTab({
   };
 
   const dashMetrics = resolveDashboardMetrics(runStatus, dashboardScope, takeoverCount);
+  const formattedCurrentStep = formatPhaseStep(runStatus.current_step, runStatus.pause_reason);
 
   return (
     <div className="tab-stack hosting-flow-stack">
@@ -1190,14 +1199,12 @@ export function HostingTab({
         title="一键自检"
         stepBadge="第一步"
         icon={<ClipboardCheck size={15} className="text-brand" />}
-        summary={step1Summary}
-        summaryTone={step1SummaryTone}
         open={step1Open}
         onToggle={setStep1Open}
         ariaLabel="第一步：一键自检"
         testId="step1-self-check-card"
       >
-        <div className="card-row">
+        <div className="card-body-toolbar">
           <div className="boss-status-line">
             <span
               className={`dot ${
@@ -1210,13 +1217,22 @@ export function HostingTab({
             />
             <span className="boss-status-text">
               {bossWindow.attached
-                ? `已吸附 · ${dockSideLabel}（DPI ${Math.round(bossWindow.dpi_scale * 100)}%）`
+                ? `已吸附 · ${dockSideLabel}`
                 : bossWindow.boss_running
                   ? '后台托盘隐藏中'
                   : '未检测到运行中的客户端'}
             </span>
           </div>
-          <div className="btn-inline">
+          <span
+            className={`collapsible-card__summary collapsible-card__summary--${step1SummaryTone}`}
+            data-testid="step1-status-pill"
+          >
+            {step1Summary}
+          </span>
+        </div>
+
+        <div className="card-row">
+          <div className="btn-inline full-width-actions">
             <button
               type="button"
               className="btn btn-secondary btn-xs"
@@ -1230,7 +1246,7 @@ export function HostingTab({
               type="button"
               className="btn btn-primary btn-xs"
               disabled={bossNavigationDisabled}
-              title={isRunning ? bossNavigationHint : '执行一键环境自检与开放中岗位缓存同步'}
+              title={isRunning ? bossNavigationHint : '执行一键环境自检与开放中岗位同步'}
               onClick={() => void handleSelfCheck()}
             >
               <RefreshCw size={12} className={isSelfCheckRunning ? 'spin' : ''} />
@@ -1317,7 +1333,7 @@ export function HostingTab({
           </div>
         ) : (
           <div className="empty-hint">
-            点击「一键自检」逐项检测 BOSS 客户端、登录态、UIA3、画面捕获与在招岗位缓存；全部绿灯后自动进入第二步。
+            点击「一键自检」逐项检查 BOSS 客户端、登录状态、页面控件读取、画面捕获与在招岗位；全部通过后自动进入第二步。
           </div>
         )}
       </CollapsibleCard>
@@ -1350,11 +1366,15 @@ export function HostingTab({
           title="本机离线岗位目录（兜底）"
           stepBadge="第二步"
           icon={<FolderOpen size={15} className="text-brand" />}
-          summary={`已发现 ${jobs.length} 个岗位`}
           open={offlineFallbackOpen}
           onToggle={setOfflineFallbackOpen}
           ariaLabel="本机离线岗位目录兜底"
         >
+          <div className="card-body-toolbar">
+            <span className="collapsible-card__summary collapsible-card__summary--neutral">
+              已发现 {jobs.length} 个岗位
+            </span>
+          </div>
           <div className="field-group">
             <label className="field-label" htmlFor="hosting-job-select">
               本机离线岗位
@@ -1404,13 +1424,12 @@ export function HostingTab({
       <CollapsibleCard
         title="运行看板"
         icon={<BarChart3 size={15} className="text-brand" />}
-        summary={`已招呼 ${dashMetrics.greeted} · 已回复 ${dashMetrics.replied}`}
-        summaryTone={isRunning ? 'ok' : 'neutral'}
         open={dashboardOpen}
         onToggle={setDashboardOpen}
         ariaLabel="运行看板"
         testId="workbench-dashboard-card"
-        headerActions={
+      >
+        <div className="card-body-toolbar dashboard-toolbar">
           <div className="dashboard-scope-switch" role="group" aria-label="运行看板统计范围">
             {DASHBOARD_SCOPES.map((item) => (
               <button
@@ -1424,8 +1443,14 @@ export function HostingTab({
               </button>
             ))}
           </div>
-        }
-      >
+          <span
+            className={`collapsible-card__summary collapsible-card__summary--${isRunning ? 'ok' : 'neutral'}`}
+            data-testid="dashboard-summary-pill"
+          >
+            已招呼 {dashMetrics.greeted} · 已回复 {dashMetrics.replied}
+          </span>
+        </div>
+
         <div className="dashboard-meta-strip">
           <span className="dashboard-meta-chip" title={runStatus.active_job_title || '未选定岗位'}>
             岗位：{runStatus.active_job_title || activeMapping?.boss_published_title || '待选定'}
@@ -1445,34 +1470,48 @@ export function HostingTab({
           </span>
         </div>
 
-        <div className="stats-grid stats-grid--rich" data-scope={dashboardScope}>
-          <div className="stat-tile">
-            <span className="stat-val" data-metric="viewed">{dashMetrics.viewed}</span>
-            <span className="stat-lbl">已查看</span>
+        <div className="stats-dashboard" data-scope={dashboardScope}>
+          <div className="stats-grid stats-grid--primary">
+            <div className="stat-tile stat-tile--wide" aria-label={`列表判断 ${dashMetrics.judged} 次`}>
+              <span className="stat-lbl stat-lbl--wide">列表判断</span>
+              <span className="stat-val-line">
+                <span className="stat-val" data-metric="judged">{dashMetrics.judged}</span>
+                <span className="stat-unit">次</span>
+              </span>
+            </div>
+            <div
+              className="stat-tile stat-tile--wide stat-tile--views"
+              aria-label={`消耗查看次数 ${dashMetrics.viewed} 次`}
+            >
+              <span className="stat-lbl stat-lbl--wide">消耗查看次数</span>
+              <span className="stat-val-line">
+                <span className="stat-val" data-metric="viewed">{dashMetrics.viewed}</span>
+                <span className="stat-unit">次</span>
+              </span>
+            </div>
           </div>
-          <div className="stat-tile">
-            <span className="stat-val" data-metric="judged">{dashMetrics.judged}</span>
-            <span className="stat-lbl">已判断</span>
-          </div>
-          <div className="stat-tile stat-tile--accent">
-            <span className="stat-val" data-metric="greeted">{dashMetrics.greeted}</span>
-            <span className="stat-lbl">已招呼</span>
-          </div>
-          <div className="stat-tile">
-            <span className="stat-val" data-metric="skipped">{dashMetrics.skipped}</span>
-            <span className="stat-lbl">已跳过</span>
-          </div>
-          <div className="stat-tile stat-tile--warn">
-            <span className="stat-val" data-metric="review">{dashMetrics.review}</span>
-            <span className="stat-lbl">转人工</span>
-          </div>
-          <div className="stat-tile stat-tile--accent">
-            <span className="stat-val" data-metric="replied">{dashMetrics.replied}</span>
-            <span className="stat-lbl">已回复</span>
-          </div>
-          <div className="stat-tile">
-            <span className="stat-val" data-metric="pending_takeover">{dashMetrics.pendingTakeover}</span>
-            <span className="stat-lbl">待接管</span>
+
+          <div className="stats-grid stats-grid--secondary">
+            <div className="stat-tile stat-tile--accent">
+              <span className="stat-val" data-metric="greeted">{dashMetrics.greeted}</span>
+              <span className="stat-lbl">已招呼</span>
+            </div>
+            <div className="stat-tile">
+              <span className="stat-val" data-metric="skipped">{dashMetrics.skipped}</span>
+              <span className="stat-lbl">已跳过</span>
+            </div>
+            <div className="stat-tile stat-tile--warn">
+              <span className="stat-val" data-metric="review">{dashMetrics.review}</span>
+              <span className="stat-lbl">转人工</span>
+            </div>
+            <div className="stat-tile stat-tile--accent">
+              <span className="stat-val" data-metric="replied">{dashMetrics.replied}</span>
+              <span className="stat-lbl">已回复</span>
+            </div>
+            <div className="stat-tile">
+              <span className="stat-val" data-metric="pending_takeover">{dashMetrics.pendingTakeover}</span>
+              <span className="stat-lbl">待接管</span>
+            </div>
           </div>
         </div>
       </CollapsibleCard>
@@ -1481,8 +1520,6 @@ export function HostingTab({
       <CollapsibleCard
         title="托管操作"
         icon={<Sliders size={15} className="text-brand" />}
-        summary={isRunning ? '运行中' : isPaused ? '已暂停' : '待机'}
-        summaryTone={isRunning ? 'ok' : isPaused ? 'warn' : 'neutral'}
         open={controlsOpen}
         onToggle={setControlsOpen}
         ariaLabel="托管操作"
@@ -1491,9 +1528,9 @@ export function HostingTab({
         <div className="field-row">
           <div className="field-group flex-1">
             <div className="field-label">当前阶段</div>
-            <div className="phase-pill" title={runStatus.current_step}>
+            <div className="phase-pill" title={formattedCurrentStep}>
               <Activity size={12} />
-              <span>{runStatus.current_step || '待机中'}</span>
+              <span>{formattedCurrentStep}</span>
             </div>
           </div>
           {runStatus.hosting_mode === 'reply_only' && isActiveRun && (
@@ -1613,13 +1650,18 @@ export function HostingTab({
       <CollapsibleCard
         title="候选人判断摘要"
         icon={<UserCheck size={15} className="text-brand" />}
-        summary={recentOutcomes && recentOutcomes.length > 0 ? `最近 ${Math.min(3, recentOutcomes.length)} 条` : '暂无'}
         open={outcomesOpen}
         onToggle={setOutcomesOpen}
         ariaLabel="候选人判断摘要"
         testId="workbench-outcomes-card"
-        headerActions={
-          onOpenGreetingRecords ? (
+      >
+        <div className="card-body-toolbar">
+          <span className="collapsible-card__summary collapsible-card__summary--neutral">
+            {recentOutcomes && recentOutcomes.length > 0
+              ? `最近 ${Math.min(3, recentOutcomes.length)} 条`
+              : '暂无'}
+          </span>
+          {onOpenGreetingRecords && (
             <button
               type="button"
               className="link-btn-xs"
@@ -1628,9 +1670,8 @@ export function HostingTab({
               全部招呼记录
               <ChevronRight size={11} />
             </button>
-          ) : undefined
-        }
-      >
+          )}
+        </div>
         {recentOutcomes && recentOutcomes.length > 0 ? (
           <div className="recent-outcomes-list">
             {recentOutcomes.slice(0, 3).map((rec) => {

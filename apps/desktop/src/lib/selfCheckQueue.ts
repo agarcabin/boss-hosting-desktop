@@ -20,8 +20,8 @@ export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
     {
       id: 'boss_proc',
       key: 'boss_proc',
-      title: 'BOSS 官方客户端进程',
-      label: 'BOSS 官方客户端进程',
+      title: 'BOSS 客户端运行状态',
+      label: 'BOSS 客户端运行状态',
       status: 'pending',
       detail: '等待检查',
       will_navigate: false,
@@ -38,8 +38,8 @@ export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
     {
       id: 'uia3',
       key: 'uia3',
-      title: 'Win32 UIA3 文档读取',
-      label: 'Win32 UIA3 文档读取',
+      title: '页面控件读取',
+      label: '页面控件读取',
       status: 'pending',
       detail: '等待检查',
       will_navigate: false,
@@ -47,8 +47,8 @@ export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
     {
       id: 'screenshot',
       key: 'screenshot',
-      title: 'PrintWindow 画面捕获',
-      label: 'PrintWindow 画面捕获',
+      title: '页面画面捕获',
+      label: '页面画面捕获',
       status: 'pending',
       detail: '等待检查',
       will_navigate: false,
@@ -74,8 +74,8 @@ export function createDefaultSelfCheckSteps(): SelfCheckProgressItem[] {
     {
       id: 'config',
       key: 'config',
-      title: 'AI 复盘与云端 RAG 凭据',
-      label: 'AI 复盘与云端 RAG 凭据',
+      title: '智能分析与云端服务',
+      label: '智能分析与云端服务',
       status: 'pending',
       detail: '等待检查',
       will_navigate: false,
