@@ -336,7 +336,7 @@ CLIENT_MODULE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("interview", re.compile(r"^https://www\.zhipin\.com/web/client/report/interview(?:[/?#]|$)", re.I)),
 )
 
-GREETING_BUTTON_NAMES: tuple[str, ...] = ("打招呼", "继续沟通", "继续打招呼", "立即沟通")
+GREETING_BUTTON_NAMES: tuple[str, ...] = ("打招呼", "继续沟通", "继续打招呼", "立即沟通", "已沟通", "已打招呼")
 FORBIDDEN_DESTRUCTIVE_NAMES: frozenset[str] = frozenset(
     {"举报", "不合适", "删除", "拉黑", "屏蔽", "不感兴趣"}
 )
@@ -2153,6 +2153,7 @@ def extract_resume_overlay(
     resume_canvas_group = None
     greeting_btn = None
     greeting_name = ""
+    greeting_candidates: list[tuple[Any, str, dict[str, int]]] = []
     navigation: dict[str, list[Any]] = {"close": [], "next": [], "prev": []}
     shell_close_buttons = []
     coworker_tab = None
@@ -2176,7 +2177,7 @@ def extract_resume_overlay(
     coworker_more_candidates: list[Any] = []
 
     _header_ignore = frozenset({
-        "收藏", "转发", "举报", "不合适", "打招呼", "继续沟通", "继续打招呼", "立即沟通",
+        "收藏", "转发", "举报", "不合适", "打招呼", "继续沟通", "继续打招呼", "立即沟通", "已沟通", "已打招呼",
         "关闭", "×", "✕", "下一位", "上一位", "同事沟通进度", "我的沟通进度", "协作进度",
         "查看你和同事的沟通进度记录",
     })
@@ -2205,9 +2206,8 @@ def extract_resume_overlay(
                 resume_canvas_group = desc
 
         if not off and ct in (CT_BUTTON, CT_HYPERLINK):
-            if ct == CT_BUTTON and name in allowed_greeting and greeting_btn is None:
-                greeting_btn = desc
-                greeting_name = name
+            if ct == CT_BUTTON and name in allowed_greeting:
+                greeting_candidates.append((desc, name, b))
             elif name in _OVERLAY_CLOSE_NAMES:
                 navigation["close"].append(desc)
             elif name in _OVERLAY_NEXT_NAMES:
@@ -2405,6 +2405,19 @@ def extract_resume_overlay(
     close_btn = _pick_close_btn(navigation["close"])
     next_btn = navigation["next"][0] if len(navigation["next"]) == 1 else None
     prev_btn = navigation["prev"][0] if len(navigation["prev"]) == 1 else None
+
+    if greeting_candidates:
+        def _rank_greeting_btn(item: tuple[Any, str, dict[str, int]]) -> tuple[int, int, int, int, int]:
+            el, nm, box = item
+            act = _element_legacy_default_action(el).strip().casefold()
+            not_ancestor = 0 if act in ("点击祖先实体", "click ancestor") else 1
+            explicit_act = 1 if act in ("按", "press", "点击", "click") else 0
+            has_bounds = 1 if (box["width"] > 0 and box["height"] > 0) else 0
+            in_sidebar = 1 if (has_bounds and dw > 1 and (box["x"] - dx) / dw >= 0.45) else 0
+            compact = 1 if (not has_bounds or box["width"] <= max(320, int(dw * 0.45))) else 0
+            return (not_ancestor, explicit_act, has_bounds, in_sidebar, compact)
+
+        greeting_btn, greeting_name, _ = max(greeting_candidates, key=_rank_greeting_btn)
 
     # Structured coworker record extraction from right-sidebar List -> ListItem groups
     # Preserves pairing between "向Ta发起沟通" text and its sibling timestamp Text node (e.g. "2026-12-10 10:58").

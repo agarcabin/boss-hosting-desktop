@@ -62,9 +62,9 @@ pub const STANDALONE_AUTH_MAX_LOGICAL_HEIGHT: u32 = 960;
 /// Logical width (in 96-DPI DIPs) of the primary-display top floating HUD bar.
 pub const HUD_BAR_LOGICAL_WIDTH: u32 = 760;
 /// Minimum logical width of the HUD bar on compact screens.
-pub const HUD_BAR_MIN_LOGICAL_WIDTH: u32 = 520;
+pub const HUD_BAR_MIN_LOGICAL_WIDTH: u32 = 560;
 /// Logical height (in 96-DPI DIPs) of the primary-display top floating HUD bar.
-pub const HUD_BAR_LOGICAL_HEIGHT: u32 = 46;
+pub const HUD_BAR_LOGICAL_HEIGHT: u32 = 44;
 /// Logical top offset below primary monitor work area top edge when expanded.
 pub const HUD_BAR_TOP_MARGIN_LOGICAL: u32 = 8;
 /// Minimum physical width/height configured on the Tauri `hud_bar` window so Windows
@@ -141,7 +141,7 @@ pub fn compute_hud_bar_collapsed_rect(monitor: MonitorWorkArea) -> Rect {
         .clamp(min_w, max_w);
     let h = monitor
         .logical_height_to_physical_ceil(HUD_BAR_COLLAPSED_LOGICAL_HEIGHT)
-        .clamp(6, 16)
+        .clamp(6, 20)
         .min(ref_x.height().max(1));
     let left = ref_x.left + (ref_x.width() - w) / 2;
     let top = monitor_top;

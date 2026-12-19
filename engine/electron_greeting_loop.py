@@ -72,8 +72,8 @@ import run_safety  # noqa: E402
 import state_paths  # noqa: E402
 from windows_process import decode_output, hidden_options  # noqa: E402
 
-GREETED_CONFIRM_NAMES = frozenset({"继续沟通", "继续打招呼", "立即沟通"})
-SUCCESS_RECEIPT_HINTS = ("打招呼成功", "已打招呼", "已发送招呼", "已发送")
+GREETED_CONFIRM_NAMES = frozenset({"继续沟通", "继续打招呼", "立即沟通", "已沟通", "已打招呼"})
+SUCCESS_RECEIPT_HINTS = ("打招呼成功", "已打招呼", "已发送招呼", "已发送", "已沟通", "发送成功")
 
 
 def _parse_reason_meta(raw: str) -> tuple[str, dict[str, str], list[str]]:
@@ -220,10 +220,16 @@ def format_decision_reason_zh(
         "greeting_button_unavailable": "未找到可点击的「打招呼」按钮，转人工",
         "greeting_dispatch_unavailable": "未找到可点击的「打招呼」按钮或发送条件不可用，未打招呼",
         "greeting_dispatch_revoked": "发送前因暂停或停止撤回打招呼，未打招呼",
+        "greeting_receipt_pending": "已尝试打招呼，但暂未收到成功回执，请人工确认是否发出",
+        "greeting_receipt_unconfirmed": "已尝试打招呼，但页面状态未及时刷新，请人工确认是否发出",
+        "greeting_receipt_identity_unconfirmed": "打招呼后页面候选人信息发生变化，请人工确认是否发出",
         "dry_run_eligible": "试运行模式未真实点击打招呼（规则校验通过）",
         "llm_auth_circuit_open": "AI 复盘鉴权熔断，已暂停并转人工",
     }
-    if any("button_flipped_to:" in p or "overlay_button_flipped_to:" in p for p in ([head] + extra_parts)):
+    if any(
+        "button_flipped_to:" in p or "overlay_button_flipped_to:" in p or "card_button_flipped_to:" in p
+        for p in ([head] + extra_parts)
+    ):
         return _enforce_non_sent_invariant(_with_coworker_pass("规则与复盘通过，已确认打招呼成功"))
     if is_non_sent and head in ("hr_job", "hr_job_eligible", "ai_overall_review_suitable"):
         if norm_status == "skipped":
@@ -381,7 +387,7 @@ class LoopConfig:
     run_id: str | None = None
     open_overlay_timeout_s: float = 12.0
     close_overlay_timeout_s: float = 4.0
-    receipt_timeout_s: float = 2.5
+    receipt_timeout_s: float = 5.0
     poll_interval_s: float = 0.25
     focus_quiet_seconds: float = 3.0
     focus_timeout_seconds: float = 15.0
@@ -1175,10 +1181,22 @@ class ElectronGreetingLoop:
     def _prepare_greeting_dispatch(element: Any) -> Callable[[], Any] | None:
         """Resolve a UIA action before reservation. Once invoked, never try a second pattern."""
         be.assert_safe_action_target(element)
-        for pattern_id, method, interface in (
-            (be.PAT_LEGACY, "DoDefaultAction", "IUIAutomationLegacyIAccessiblePattern"),
-            (be.PAT_INVOKE, "Invoke", "IUIAutomationInvokePattern"),
-        ):
+        import focus_guard
+
+        legacy_act = be._element_legacy_default_action(element).strip().casefold()
+        ancestor_only = legacy_act in ("点击祖先实体", "click ancestor")
+        order = (
+            (
+                (be.PAT_INVOKE, "Invoke", "IUIAutomationInvokePattern", "invoke_pattern"),
+                (be.PAT_LEGACY, "DoDefaultAction", "IUIAutomationLegacyIAccessiblePattern", "legacy_default_action"),
+            )
+            if ancestor_only
+            else (
+                (be.PAT_LEGACY, "DoDefaultAction", "IUIAutomationLegacyIAccessiblePattern", "legacy_default_action"),
+                (be.PAT_INVOKE, "Invoke", "IUIAutomationInvokePattern", "invoke_pattern"),
+            )
+        )
+        for pattern_id, method, interface, route_name in order:
             try:
                 pattern = element.GetCurrentPattern(pattern_id)
                 if not pattern:
@@ -1187,7 +1205,15 @@ class ElectronGreetingLoop:
                     from comtypes.gen import UIAutomationClient
 
                     pattern = pattern.QueryInterface(getattr(UIAutomationClient, interface))
-                return getattr(pattern, method)
+                action_fn = getattr(pattern, method)
+
+                def _dispatch(_fn: Callable[[], Any] = action_fn) -> Any:
+                    with focus_guard.self_input_scope():
+                        return _fn()
+
+                setattr(_dispatch, "dispatch_route", route_name)
+                setattr(_dispatch, "legacy_default_action", legacy_act)
+                return _dispatch
             except Exception:
                 continue
         return None
@@ -1644,6 +1670,15 @@ class ElectronGreetingLoop:
             self._sleep(step)
             waited += step
 
+    def _is_window_lost_check_enabled(self) -> bool:
+        fn = getattr(self.anomaly_monitor, "window_lost_check_enabled", None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return True
+        return True
+
     def _pre_action_gate(self, *, check_screenshot: bool = False, allow_recent_scan: bool = False) -> None:
         """Mandatory pre-step safety check executed before EVERY UI action."""
         if self._stop_event.is_set():
@@ -1691,7 +1726,11 @@ class ElectronGreetingLoop:
 
         # Also honor any latched unresolved manual-resume alert
         latched = self.anomaly_monitor.active_alert_dict()
-        if latched is not None and latched.get("requires_manual_resume"):
+        if (
+            latched is not None
+            and latched.get("requires_manual_resume")
+            and not (str(latched.get("code") or "") == "window_lost" and not self._is_window_lost_check_enabled())
+        ):
             self._freeze_run_with_reason(str(latched.get("code") or "anomaly_active"), latched)
             if self.anomaly_monitor._on_alert is None:
                 self._ensure_alert_pushed(latched)
@@ -2336,18 +2375,39 @@ class ElectronGreetingLoop:
             return None
         return next_ov
 
-    def _verify_greeting_receipt(self, overlay: be.ResumeOverlay) -> tuple[str, str]:
+    def _verify_greeting_receipt(
+        self,
+        overlay: be.ResumeOverlay,
+        *,
+        expected_card: be.RecommendCard | None = None,
+        dispatch_route: str = "",
+        dispatch_error: str | None = None,
+    ) -> tuple[str, str]:
         """Verify platform receipt after clicking ``打招呼``.
 
-        Only returns ``('sent', reason)`` when button flips to ``继续沟通``/``继续打招呼``/``立即沟通``
-        or an explicit platform success signal is observed. Otherwise returns ``('unknown', reason)``.
+        Only returns ``('sent', reason)`` when button flips to ``继续沟通``/``继续打招呼``/``立即沟通``/``已沟通``/``已打招呼``,
+        an explicit platform success signal is observed, or (when the overlay closes after click) the uniquely
+        matched candidate card on the recommend list flips to ``greeted=True``.
+        Otherwise returns ``('unknown', reason)``.
         """
-        deadline = self._monotonic() + max(0.1, float(self.config.receipt_timeout_s))
+        started = self._monotonic()
+        deadline = started + max(0.1, float(self.config.receipt_timeout_s))
+        emit_log = getattr(self, "_emit_log", None)
+        def _safe_log(level: str, msg: str) -> None:
+            if callable(emit_log):
+                with contextlib.suppress(Exception):
+                    emit_log(level, msg)
+        last_btn_name = ""
+        last_overlay_open = False
+        polls = 0
         while True:
+            polls += 1
             # Check anomaly monitor first (clicking greet may trigger daily limit / CAPTCHA!)
             self._pre_action_gate()
             # Check original button object first (if live UIA node updated CurrentName in place)
             btn_name = be._element_name(overlay.greeting_button).strip() if overlay.greeting_button is not None else ""
+            if btn_name:
+                last_btn_name = btn_name
             if (getattr(self.config, "quota_store", None) is None and not overlay.native_account_id
                     and not overlay.native_geek_id and btn_name in GREETED_CONFIRM_NAMES):
                 return "sent", f"button_flipped_to:{btn_name}"
@@ -2356,21 +2416,88 @@ class ElectronGreetingLoop:
             self.boss.detect_state(ax_timeout_s=0.25)
             refreshed = self.boss.extract_resume_overlay()
             if refreshed is not None:
+                last_overlay_open = True
                 if not _confirmed_resume_identity(overlay, refreshed):
+                    _safe_log(
+                        "warning",
+                        f"greeting_receipt_identity_unconfirmed route={dispatch_route or 'uia'} "
+                        f"dispatch_err={dispatch_error or 'none'} polls={polls} "
+                        f"elapsed={round(max(0.0, self._monotonic() - started), 2)}s",
+                    )
                     return "unknown", "greeting_receipt_identity_unconfirmed"
                 refreshed_btn = be._element_name(refreshed.greeting_button).strip()
+                if refreshed_btn:
+                    last_btn_name = refreshed_btn
+                elif refreshed.greeting_button_name:
+                    last_btn_name = refreshed.greeting_button_name
                 if refreshed_btn in GREETED_CONFIRM_NAMES:
+                    if dispatch_error:
+                        _safe_log(
+                            "info",
+                            f"greeting_receipt_confirmed_after_dispatch_error route={dispatch_route or 'uia'} "
+                            f"dispatch_err={dispatch_error} flipped_to={refreshed_btn}",
+                        )
                     return "sent", f"button_flipped_to:{refreshed_btn}"
                 if refreshed.greeted or refreshed.greeting_button_name in GREETED_CONFIRM_NAMES:
+                    if dispatch_error:
+                        _safe_log(
+                            "info",
+                            f"greeting_receipt_confirmed_after_dispatch_error route={dispatch_route or 'uia'} "
+                            f"dispatch_err={dispatch_error} flipped_to={refreshed.greeting_button_name}",
+                        )
                     return "sent", f"overlay_button_flipped_to:{refreshed.greeting_button_name}"
-                for txt in refreshed.sidebar_texts:
+                if btn_name in GREETED_CONFIRM_NAMES:
+                    return "sent", f"button_flipped_to:{btn_name}"
+                for txt in (*refreshed.sidebar_texts, *refreshed.header_texts):
                     if any(hint in txt for hint in SUCCESS_RECEIPT_HINTS):
                         return "sent", "overlay_success_hint"
+            else:
+                last_overlay_open = False
+                # If clicking「打招呼」auto-closed the overlay, verify on recommend cards ONLY when
+                # the same candidate card is uniquely identified and explicitly flipped to greeted.
+                if expected_card is not None and callable(getattr(self.boss, "extract_recommend_cards", None)):
+                    try:
+                        cards_now = self.boss.extract_recommend_cards() or []
+                    except Exception:
+                        cards_now = []
+                    expected_geek = str(
+                        getattr(overlay, "native_geek_id", "") or getattr(expected_card, "native_geek_id", "") or ""
+                    ).strip()
+                    expected_key = _card_visit_key(expected_card)
+                    matched_cards: list[be.RecommendCard] = []
+                    for c in cards_now:
+                        c_geek = str(getattr(c, "native_geek_id", "") or "").strip()
+                        if expected_geek:
+                            if c_geek == expected_geek:
+                                matched_cards.append(c)
+                        elif expected_key and _card_visit_key(c) == expected_key:
+                            matched_cards.append(c)
+                    if len(matched_cards) == 1:
+                        mc = matched_cards[0]
+                        mc_btn = str(
+                            getattr(mc, "action_name", "") or getattr(mc, "greeting_button_name", "") or ""
+                        ).strip()
+                        if mc_btn:
+                            last_btn_name = mc_btn
+                        if bool(getattr(mc, "greeted", False)) or mc_btn in GREETED_CONFIRM_NAMES:
+                            _safe_log(
+                                "info",
+                                f"greeting_receipt_confirmed_on_card route={dispatch_route or 'uia'} "
+                                f"dispatch_err={dispatch_error or 'none'} card_btn={mc_btn or 'greeted'}",
+                            )
+                            return "sent", f"card_button_flipped_to:{mc_btn or '继续沟通'}"
 
             remaining = deadline - self._monotonic()
             if remaining <= 0:
+                _safe_log(
+                    "warning",
+                    f"greeting_receipt_unconfirmed route={dispatch_route or 'uia'} "
+                    f"dispatch_err={dispatch_error or 'none'} last_btn={last_btn_name or 'none'} "
+                    f"overlay_open={last_overlay_open} polls={polls} "
+                    f"elapsed={round(max(0.0, self._monotonic() - started), 2)}s",
+                )
                 return "unknown", "greeting_receipt_unconfirmed"
-            self._sleep(min(self.config.poll_interval_s, remaining))
+            self._sleep(min(getattr(self.config, "poll_interval_s", 0.25), remaining))
 
     # ------------------------------------------------------------------ Single-Candidate Evaluation
 
@@ -3348,12 +3475,19 @@ class ElectronGreetingLoop:
         try:
             if self.config.quota_store is None:
                 dispatch_once = getattr(self.boss, "dispatch_action_once", None)
+                non_quota_err: str | None = None
                 try:
                     (dispatch_once or self.boss.dispatch_action)(overlay.greeting_button)
                 except be.BossElectronError as exc:
                     if not str(exc).startswith("uia3_action_dispatch_failed"):
                         raise
-                final_status, receipt_reason = self._verify_greeting_receipt(overlay)
+                    non_quota_err = type(exc).__name__
+                final_status, receipt_reason = self._verify_greeting_receipt(
+                    overlay,
+                    expected_card=card,
+                    dispatch_route="dispatch_action_once",
+                    dispatch_error=non_quota_err,
+                )
             else:
                 store, account, job = self._quota_context()
                 read_title = getattr(self.boss, "read_current_recommend_job_title", None)
@@ -3484,11 +3618,25 @@ class ElectronGreetingLoop:
                 except Exception:
                     store.resolve(account, token, "not-sent")
                     raise
+                dispatch_route = str(getattr(dispatch, "dispatch_route", "uia_action") or "uia_action")
+                dispatch_error: str | None = None
                 try:
                     dispatch()
                 except Exception as exc:
-                    raise _LoopHalt("greeting_receipt_pending") from exc
-                final_status, receipt_reason = self._verify_greeting_receipt(refreshed)
+                    # Chromium/Electron UIA DoDefaultAction/Invoke can raise a COMError mid-DOM-mutation
+                    # even when the click actually triggered the greeting. NEVER blindly retry clicking
+                    # (anti-double-greet red line), and ALWAYS verify the real receipt before pausing!
+                    dispatch_error = type(exc).__name__
+                    self._emit_log(
+                        "warning",
+                        f"greeting_dispatch_exception route={dispatch_route} error={dispatch_error}",
+                    )
+                final_status, receipt_reason = self._verify_greeting_receipt(
+                    refreshed,
+                    expected_card=card,
+                    dispatch_route=dispatch_route,
+                    dispatch_error=dispatch_error,
+                )
                 if token and final_status in ("sent", "not-sent"):
                     store.resolve(account, token, final_status)
         finally:
@@ -4421,46 +4569,61 @@ class ElectronGreetingLoop:
                 failed_sync_res: dict[str, Any] | None = None
                 failed_sync_target = ""
                 failed_sync_pending_switch = False
+                window_lost_bg_wait = False
 
                 with self._ui_lock:
                     self._pre_action_gate_recent()
                     state_info = self.boss.detect_state(ax_timeout_s=0.3)
-                    if state_info.get("state") != "workbench_ready":
-                        reason = f"boss_not_ready:{state_info.get('state')}"
-                        self._freeze_run_with_reason(reason)
-                        raise _LoopHalt(reason, state="paused")
+                    boss_state_now = str(state_info.get("state") or "")
+                    if boss_state_now != "workbench_ready":
+                        if boss_state_now in ("not_running", "tray_hidden") and not self._is_window_lost_check_enabled():
+                            self._emit_log(
+                                "info",
+                                f"BOSS 窗口当前不可见（{boss_state_now}），已按设置跳过窗口丢失暂停并继续后台等待",
+                            )
+                            cards = []
+                            window_lost_bg_wait = True
+                        else:
+                            reason = f"boss_not_ready:{boss_state_now}"
+                            self._freeze_run_with_reason(reason)
+                            raise _LoopHalt(reason, state="paused")
 
-                    # Ensure BOSS is on「推荐」page and synced to the mapped BOSS job before reading cards
-                    with self._config_lock:
-                        pending_switch = self._pending_job_switch
-                        target_boss_job_now = self.boss_job_title
-                        needs_job_sync = bool(target_boss_job_now and not self._recommend_job_synced)
-                    layers = getattr(self.boss, "bound_layers", None)
-                    active_module = self._infer_active_module(state_info)
-                    missing_rec_frame = layers is not None and layers.recommend_frame is None
-                    if pending_switch or needs_job_sync or active_module != "recommend" or missing_rec_frame:
-                        nav_res = self._ensure_recommend_ready(
-                            state_info, force_job_sync=pending_switch or needs_job_sync
-                        )
-                        sw_res = nav_res.get("job_switch") if isinstance(nav_res, dict) else None
-                        if (pending_switch or needs_job_sync) and isinstance(sw_res, dict) and not sw_res.get("ok"):
-                            # NEVER fall through to extract_recommend_cards() on the old job!
-                            self._recommend_job_synced = False
-                            need_job_sync_recovery = True
-                            failed_sync_res = sw_res
-                            failed_sync_target = target_boss_job_now
-                            failed_sync_pending_switch = pending_switch
-                        elif pending_switch:
-                            with self._config_lock:
-                                self._pending_job_switch = False
-                            if self.config.quota_store is None:
-                                seen_candidates.clear()
-                            empty_scroll_rounds = 0
+                    if not window_lost_bg_wait:
+                        # Ensure BOSS is on「推荐」page and synced to the mapped BOSS job before reading cards
+                        with self._config_lock:
+                            pending_switch = self._pending_job_switch
+                            target_boss_job_now = self.boss_job_title
+                            needs_job_sync = bool(target_boss_job_now and not self._recommend_job_synced)
+                        layers = getattr(self.boss, "bound_layers", None)
+                        active_module = self._infer_active_module(state_info)
+                        missing_rec_frame = layers is not None and layers.recommend_frame is None
+                        if pending_switch or needs_job_sync or active_module != "recommend" or missing_rec_frame:
+                            nav_res = self._ensure_recommend_ready(
+                                state_info, force_job_sync=pending_switch or needs_job_sync
+                            )
+                            sw_res = nav_res.get("job_switch") if isinstance(nav_res, dict) else None
+                            if (pending_switch or needs_job_sync) and isinstance(sw_res, dict) and not sw_res.get("ok"):
+                                # NEVER fall through to extract_recommend_cards() on the old job!
+                                self._recommend_job_synced = False
+                                need_job_sync_recovery = True
+                                failed_sync_res = sw_res
+                                failed_sync_target = target_boss_job_now
+                                failed_sync_pending_switch = pending_switch
+                            elif pending_switch:
+                                with self._config_lock:
+                                    self._pending_job_switch = False
+                                if self.config.quota_store is None:
+                                    seen_candidates.clear()
+                                empty_scroll_rounds = 0
 
-                    if not need_job_sync_recovery:
-                        cards = self.boss.extract_recommend_cards()
-                        self._fresh_batch_cards_mono = self._monotonic()
-                        self._fresh_batch_display_stamp = self._current_window_display_stamp()
+                        if not need_job_sync_recovery:
+                            cards = self.boss.extract_recommend_cards()
+                            self._fresh_batch_cards_mono = self._monotonic()
+                            self._fresh_batch_display_stamp = self._current_window_display_stamp()
+
+                if window_lost_bg_wait:
+                    self._interruptible_sleep(max(0.8, float(self.config.poll_interval_s) * 3.0))
+                    continue
 
                 if need_job_sync_recovery:
                     self._emit_log(
@@ -4508,8 +4671,11 @@ class ElectronGreetingLoop:
                         with self._ui_lock:
                             self._pre_action_gate()
                             state_info = self.boss.detect_state(ax_timeout_s=0.4)
-                            if state_info.get("state") != "workbench_ready":
-                                reason = f"boss_not_ready:{state_info.get('state')}"
+                            boss_state_retry = str(state_info.get("state") or "")
+                            if boss_state_retry != "workbench_ready":
+                                if boss_state_retry in ("not_running", "tray_hidden") and not self._is_window_lost_check_enabled():
+                                    break
+                                reason = f"boss_not_ready:{boss_state_retry}"
                                 self._freeze_run_with_reason(reason)
                                 raise _LoopHalt(reason, state="paused")
                             layers_retry = getattr(self.boss, "bound_layers", None)
@@ -4652,7 +4818,12 @@ class ElectronGreetingLoop:
                             stage="paused",
                             detail=summary.pause_reason or halt.reason,
                         )
-                        self._emit_log("info", f"loop_paused reason={summary.pause_reason or halt.reason}")
+                        pause_log_msg = (
+                            "已尝试打招呼，但暂未收到页面成功回执，已自动暂停等待人工确认是否发出"
+                            if (summary.pause_reason or halt.reason) == "greeting_receipt_pending"
+                            else f"loop_paused reason={summary.pause_reason or halt.reason}"
+                        )
+                        self._emit_log("warning" if (summary.pause_reason or halt.reason) == "greeting_receipt_pending" else "info", pause_log_msg)
                         if self._wait_while_paused(summary):
                             self._update_duration("resume")
                             summary.state = "running"

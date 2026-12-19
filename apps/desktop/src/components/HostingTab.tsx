@@ -1907,6 +1907,12 @@ export function HostingTab({
           </p>
         )}
 
+        {isPaused && runStatus.pause_reason === 'greeting_receipt_pending' && (
+          <p role="status">
+            已尝试向候选人打招呼，但暂未收到页面成功回执。请先在 BOSS 聊天/推荐页确认是否发出，再在岗位额度中完成结果核对后继续托管。
+          </p>
+        )}
+
         <div className="manual-reminder-bar" data-testid="hosting-manual-reminder-bar">
           <span
             className={`manual-reminder-bar__text ${

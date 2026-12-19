@@ -4308,6 +4308,8 @@ body.is-hud-window #root {
   width: 100%;
   height: 100%;
   display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
@@ -4319,6 +4321,8 @@ body.is-hud-window #root {
   box-shadow: 0 8px 24px rgba(2, 6, 23, 0.34);
   backdrop-filter: blur(12px);
   box-sizing: border-box;
+  overflow: hidden;
+  white-space: nowrap;
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei UI', sans-serif;
 }
 
@@ -4332,8 +4336,10 @@ body.is-hud-window #root {
   align-items: center;
   gap: 6px;
   min-width: 0;
-  max-width: 220px;
-  flex-shrink: 1;
+  max-width: 240px;
+  flex: 0 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
 }
 
 .hud-led {
@@ -4373,17 +4379,24 @@ body.is-hud-window #root {
 .hud-status-label {
   font-size: 12px;
   font-weight: 700;
+  line-height: 1;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .hud-sep {
   opacity: 0.45;
   font-size: 11px;
+  line-height: 1;
+  flex-shrink: 0;
 }
 
 .hud-job-title {
   font-size: 11.5px;
+  line-height: 1;
   color: #cbd5e1;
+  min-width: 0;
+  flex: 0 1 auto;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4397,6 +4410,7 @@ body.is-hud-window #root {
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.08);
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .hud-metric {
@@ -4404,7 +4418,10 @@ body.is-hud-window #root {
   align-items: baseline;
   gap: 3px;
   font-size: 11.5px;
+  line-height: 1;
   font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .hud-metric__k {
@@ -4424,13 +4441,21 @@ body.is-hud-window #root {
   display: flex;
   align-items: center;
   gap: 4px;
-  flex: 1;
-  min-width: 60px;
+  flex: 1 1 0;
+  min-width: 0;
   font-size: 11px;
+  line-height: 1;
   color: #e2e8f0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.hud-capsule__stage span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .hud-capsule__actions {
@@ -4438,6 +4463,7 @@ body.is-hud-window #root {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .hud-btn {
@@ -4487,6 +4513,27 @@ body.is-hud-window #root {
 
 .hud-btn--alert:hover:not(:disabled) {
   background: #fee2e2;
+}
+
+/* Instant collapsed-strip safety guard: if native HWND shrinks to <= 24px logical height
+   before React state catches up, hide all expanded text/metrics/buttons immediately so
+   zero half-sliced characters can ever appear on the top hairline strip. */
+@media (max-height: 24px) {
+  .hud-capsule {
+    padding: 0;
+    gap: 0;
+    border-radius: 0 0 6px 6px;
+    border-top: none;
+    box-shadow: none;
+  }
+
+  .hud-capsule__left,
+  .hud-capsule__metrics,
+  .hud-capsule__stage,
+  .hud-capsule__actions,
+  .hud-btn {
+    display: none !important;
+  }
 }
 
 /* =========================================================================

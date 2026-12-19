@@ -94,20 +94,43 @@ export interface HudBarAppProps {
   initialExpanded?: boolean;
   initialRunStatus?: RunStatusResult;
   initialAlert?: ActiveAlert | null;
+  initialViewportHeight?: number;
 }
 
 export function HudBarApp({
   initialExpanded = false,
   initialRunStatus,
   initialAlert = null,
+  initialViewportHeight,
 }: HudBarAppProps = {}): React.JSX.Element {
   const [runStatus, setRunStatus] = useState<RunStatusResult>(initialRunStatus ?? INITIAL_HUD_RUN);
   const [activeAlert, setActiveAlert] = useState<ActiveAlert | null>(
     initialAlert ?? initialRunStatus?.active_alert ?? null,
   );
   const [expanded, setExpanded] = useState<boolean>(initialExpanded);
+  const [viewportHeight, setViewportHeight] = useState<number>(() => {
+    if (typeof initialViewportHeight === 'number') return initialViewportHeight;
+    if (typeof window !== 'undefined' && typeof window.innerHeight === 'number' && window.innerHeight > 0) {
+      return window.innerHeight;
+    }
+    return initialExpanded ? 44 : 7;
+  });
   const [busy, setBusy] = useState<string | null>(null);
   const lastPeekedAlertKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncViewport = () => {
+      if (typeof window.innerHeight === 'number' && window.innerHeight > 0) {
+        setViewportHeight(window.innerHeight);
+      }
+    };
+    syncViewport();
+    window.addEventListener('resize', syncViewport);
+    return () => {
+      window.removeEventListener('resize', syncViewport);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -304,12 +327,20 @@ export function HudBarApp({
 
   const reviewUnreadCount = runStatus.stats.review_unread ?? runStatus.stats.review ?? runStatus.stats.takeover;
   const totalManualReminders = reviewUnreadCount + (runStatus.stats.pending_takeover ?? 0);
-  const jobLabel = runStatus.active_job_title || '未选定岗位';
-  const tickerText = isCriticalAlert
+  const jobLabel = (runStatus.active_job_title || '').trim() || '未选定岗位';
+  const rawTickerText = isCriticalAlert
     ? activeAlert?.title || '请召回主屏处理异常'
-    : formatPhaseStep(runStatus.current_step, runStatus.pause_reason) || '等待托管指令';
+    : formatPhaseStep(runStatus.current_step, runStatus.pause_reason);
+  const normalizedStatusLabel = statusText.trim();
+  const normalizedTicker = rawTickerText.trim();
+  const showTicker = Boolean(
+    normalizedTicker &&
+      normalizedTicker !== normalizedStatusLabel &&
+      (isCriticalAlert || normalizedTicker !== '待机中'),
+  );
+  const isCollapsedRender = !expanded || (viewportHeight > 0 && viewportHeight <= 24);
 
-  if (!expanded) {
+  if (isCollapsedRender) {
     return (
       <div
         className={`hud-strip hud-strip--${statusTone}`}
@@ -350,7 +381,7 @@ export function HudBarApp({
           data-testid="hud-expanded-status-indicator"
         />
         <span className="hud-status-label">{statusText}</span>
-        <span className="hud-sep">·</span>
+        <span className="hud-sep" aria-hidden="true">·</span>
         <span className="hud-job-title" title={jobLabel}>
           {jobLabel}
         </span>
@@ -375,10 +406,12 @@ export function HudBarApp({
         </span>
       </div>
 
-      <div className="hud-capsule__stage" title={tickerText}>
-        {isCriticalAlert && <AlertTriangle size={12} />}
-        <span>{tickerText}</span>
-      </div>
+      {showTicker && (
+        <div className="hud-capsule__stage" title={normalizedTicker}>
+          {isCriticalAlert && <AlertTriangle size={12} />}
+          <span>{normalizedTicker}</span>
+        </div>
+      )}
 
       <div className="hud-capsule__actions">
         {totalManualReminders > 0 && !isCriticalAlert && (

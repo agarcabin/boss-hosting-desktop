@@ -71,6 +71,14 @@ export function formatFriendlyError(raw: unknown): string {
     return '当前登录账号已变化，请刷新页面后重试';
   }
 
+  if (
+    text.includes('greeting_receipt_pending') ||
+    text.includes('greeting_receipt_unconfirmed') ||
+    text.includes('greeting_receipt_identity_unconfirmed')
+  ) {
+    return '已尝试打招呼，请人工确认是否发出后再继续托管';
+  }
+
   if (text.includes('records_platform_unavailable')) {
     return '当前未登录云端账号，请先登录后重试';
   }

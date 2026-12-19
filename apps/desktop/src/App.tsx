@@ -112,6 +112,7 @@ const DEFAULT_CONFIG: AppConfigResult = {
   behavior: {
     human_mouse_trajectory: true,
     user_input_avoidance: true,
+    boss_window_lost_check_enabled: true,
     auto_start_tray: false,
     check_beta_updates: false,
   },
@@ -180,10 +181,31 @@ export function App(): React.JSX.Element {
   const lastStandaloneSyncRef = useRef<boolean | null>(null);
   const lastGlobalErrTsRef = useRef<number>(0);
   const activeAlertCodeRef = useRef<string | null>(null);
+  const windowLostCheckEnabledRef = useRef<boolean>(true);
   const lastNotifiedUpdateVersionRef = useRef<string>('');
   const windowLostTrackerRef = useRef<WindowLostNotificationTracker>(
     new WindowLostNotificationTracker(),
   );
+
+  useEffect(() => {
+    windowLostCheckEnabledRef.current = config.behavior.boss_window_lost_check_enabled ?? true;
+  }, [config.behavior.boss_window_lost_check_enabled]);
+
+  const handleConfigUpdated = useCallback((next: AppConfigResult) => {
+    setConfig(next);
+    const enabled = next.behavior.boss_window_lost_check_enabled ?? true;
+    windowLostCheckEnabledRef.current = enabled;
+    if (!enabled) {
+      setActiveAlert((prev) => {
+        if (prev?.code === 'window_lost') {
+          setResumeRejectedMessage(null);
+          return null;
+        }
+        return prev;
+      });
+      void ipc.clearSystemAlertState('window_lost').catch(() => {});
+    }
+  }, []);
 
   useEffect(() => {
     activeAlertCodeRef.current = activeAlert?.code ?? null;
@@ -486,6 +508,9 @@ export function App(): React.JSX.Element {
             return;
           }
           const normalized = normalizeHealthAlert(rawAlert);
+          if (normalized.code === 'window_lost' && !windowLostCheckEnabledRef.current) {
+            return;
+          }
           setActiveAlert(normalized);
           if (normalized.reminder) {
             setResumeRejectedMessage(
@@ -957,7 +982,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.19';
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.20';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
@@ -1276,7 +1301,7 @@ export function App(): React.JSX.Element {
             hostInfo={hostInfo}
             updateState={updateState}
             errorReportsPending={errorReportsPending}
-            onConfigUpdated={setConfig}
+            onConfigUpdated={handleConfigUpdated}
             onPlatformStatusUpdated={handlePlatformStatusUpdated}
             onUpdateStateChange={setUpdateState}
             onErrorPendingChange={setErrorReportsPending}

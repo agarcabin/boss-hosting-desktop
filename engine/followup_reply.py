@@ -535,7 +535,10 @@ class FollowUpController:
         ):
             return {"triggered": False, "queued": False, "reason": "guest_blocked"}
 
-        if self.anomaly_monitor.active_alert_dict() is not None:
+        active_al = self.anomaly_monitor.active_alert_dict()
+        wl_check_fn = getattr(self.anomaly_monitor, "window_lost_check_enabled", None)
+        wl_enabled = bool(wl_check_fn()) if callable(wl_check_fn) else True
+        if active_al is not None and not (str(active_al.get("code") or "") == "window_lost" and not wl_enabled):
             return {"triggered": False, "queued": False, "reason": "anomaly_active"}
 
         local_now = now_dt.astimezone(CN_TZ) if (now_dt is not None and now_dt.tzinfo is not None) else (

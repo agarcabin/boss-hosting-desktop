@@ -14,7 +14,9 @@ const PAUSE_REASON_LABELS: Record<string, string> = {
   manual: '已手动暂停',
   manual_pause: '已手动暂停',
   user_pause: '已手动暂停',
-  greeting_receipt_pending: '已暂停 · 打招呼结果待核对',
+  greeting_receipt_pending: '已暂停 · 打招呼结果待确认',
+  greeting_receipt_unconfirmed: '已暂停 · 打招呼结果待确认',
+  greeting_receipt_identity_unconfirmed: '已暂停 · 打招呼结果待确认',
   llm_auth_circuit_open: '已暂停 · 智能分析服务异常',
   resume_rejection_prompt: '已暂停 · 请核对不合适原因弹窗',
 };
@@ -35,7 +37,9 @@ const EMBEDDED_CODE_LABELS: Record<string, string> = {
   manual: '手动暂停',
   manual_pause: '手动暂停',
   user_pause: '手动暂停',
-  greeting_receipt_pending: '打招呼结果待核对',
+  greeting_receipt_pending: '打招呼结果待确认',
+  greeting_receipt_unconfirmed: '打招呼结果待确认',
+  greeting_receipt_identity_unconfirmed: '打招呼结果待确认',
   llm_auth_circuit_open: '智能分析服务异常',
   resume_rejection_prompt: '请核对不合适原因弹窗',
 };

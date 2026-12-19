@@ -97,6 +97,9 @@ export function SettingsTab({
 
   const [humanMouse, setHumanMouse] = useState(config.behavior.human_mouse_trajectory);
   const [inputAvoid, setInputAvoid] = useState(config.behavior.user_input_avoidance);
+  const [bossWindowLostCheck, setBossWindowLostCheck] = useState(
+    config.behavior.boss_window_lost_check_enabled ?? true,
+  );
   const [autoStartTray, setAutoStartTray] = useState(config.behavior.auto_start_tray);
   const [checkBetaUpdates, setCheckBetaUpdates] = useState(
     Boolean(config.behavior.check_beta_updates),
@@ -105,7 +108,7 @@ export function SettingsTab({
   const [busy, setBusy] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.19';
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.20';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -117,6 +120,7 @@ export function SettingsTab({
     setRagUsername(config.rag.username);
     setHumanMouse(config.behavior.human_mouse_trajectory);
     setInputAvoid(config.behavior.user_input_avoidance);
+    setBossWindowLostCheck(config.behavior.boss_window_lost_check_enabled ?? true);
     setAutoStartTray(config.behavior.auto_start_tray);
     setCheckBetaUpdates(Boolean(config.behavior.check_beta_updates));
   }, [config]);
@@ -153,6 +157,7 @@ export function SettingsTab({
         behavior: {
           human_mouse_trajectory: humanMouse,
           user_input_avoidance: inputAvoid,
+          boss_window_lost_check_enabled: bossWindowLostCheck,
           auto_start_tray: autoStartTray,
           check_beta_updates: checkBetaUpdates,
         },
@@ -160,6 +165,34 @@ export function SettingsTab({
       onConfigUpdated(saved);
       onNotify('常规设置已保存', 'info');
     } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleToggleBossWindowLostCheck = async (checked: boolean) => {
+    setBossWindowLostCheck(checked);
+    setBusy('save_window_lost_toggle');
+    try {
+      const saved = await ipc.configSave({
+        behavior: {
+          human_mouse_trajectory: humanMouse,
+          user_input_avoidance: inputAvoid,
+          boss_window_lost_check_enabled: checked,
+          auto_start_tray: autoStartTray,
+          check_beta_updates: checkBetaUpdates,
+        },
+      });
+      onConfigUpdated(saved);
+      onNotify(
+        checked
+          ? '已开启「BOSS 窗口丢失判断」（窗口关闭或不可见时将自动暂停并提醒）'
+          : '已关闭「BOSS 窗口丢失判断」（不再检测与提醒窗口丢失；人机验证与登录失效保护仍生效）',
+        'info',
+      );
+    } catch (err) {
+      setBossWindowLostCheck(!checked);
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setBusy(null);
@@ -211,6 +244,7 @@ export function SettingsTab({
         behavior: {
           human_mouse_trajectory: humanMouse,
           user_input_avoidance: inputAvoid,
+          boss_window_lost_check_enabled: bossWindowLostCheck,
           auto_start_tray: autoStartTray,
           check_beta_updates: checkBetaUpdates,
         },
@@ -394,6 +428,7 @@ export function SettingsTab({
         behavior: {
           human_mouse_trajectory: humanMouse,
           user_input_avoidance: inputAvoid,
+          boss_window_lost_check_enabled: bossWindowLostCheck,
           auto_start_tray: autoStartTray,
           check_beta_updates: checked,
         },
@@ -659,6 +694,21 @@ export function SettingsTab({
               type="checkbox"
               checked={inputAvoid}
               onChange={(e) => setInputAvoid(e.target.checked)}
+            />
+          </label>
+          <label className="switch-row switch-row--toggle" data-testid="settings-window-lost-check-row">
+            <span className="switch-label-group">
+              <span className="switch-label">BOSS 窗口丢失判断</span>
+              <span className="switch-sub-hint">
+                开启后，检测到 BOSS 窗口关闭或不可见时会自动暂停并提醒；关闭后不再检测与提醒窗口丢失，也不会因此暂停（可用于测试后台运行）
+              </span>
+            </span>
+            <input
+              type="checkbox"
+              data-testid="settings-window-lost-check-input"
+              checked={bossWindowLostCheck}
+              disabled={busy !== null}
+              onChange={(e) => void handleToggleBossWindowLostCheck(e.target.checked)}
             />
           </label>
           <label className="switch-row switch-row--toggle">

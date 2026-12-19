@@ -34,6 +34,11 @@ const REASONS = new Map([
   ['resume_ocr_anchor_unconfirmed', '简历内容缺少可核验的身份信息，转人工复核'],
   ['resume_ocr_failed', '电子简历识别失败，转人工复核'],
   ['foreground_input_deferred', '检测到当前有前台输入操作，暂缓点击并转人工'],
+  ['greeting_receipt_pending', '已尝试打招呼，请人工确认是否发出'],
+  ['greeting_receipt_unconfirmed', '已尝试打招呼，暂未收到页面成功回执，请人工确认是否发出'],
+  ['greeting_receipt_identity_unconfirmed', '打招呼后页面候选人发生变化，请人工确认是否发出'],
+  ['greeting_dispatch_unavailable', '未找到可点击的打招呼按钮，未发出'],
+  ['greeting_dispatch_revoked', '发送前因暂停或停止撤回打招呼'],
 ]);
 
 export function formatRecordReason(reason: string | null | undefined, fallback: string): string {

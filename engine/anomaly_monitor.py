@@ -277,6 +277,7 @@ def detect_anomaly_from_snapshot(
     *,
     detected_at: str | None = None,
     expect_authenticated: bool = True,
+    check_window_lost: bool = True,
 ) -> AnomalyAlert | None:
     """Pure deterministic classifier mapping a read-only snapshot to the highest-priority anomaly."""
     secondary = bool(snapshot.boss_on_secondary_display)
@@ -428,7 +429,9 @@ def detect_anomaly_from_snapshot(
             )
 
     # Priority 4: BOSS window closed / hidden / disconnected
-    if expect_authenticated and snapshot.boss_state in ("not_running", "tray_hidden"):
+    # Respect user setting `boss_window_lost_check_enabled`; CAPTCHA, BOSS app error,
+    # login_expired, and rate_limited above remain 100% enforced regardless of this toggle.
+    if check_window_lost and expect_authenticated and snapshot.boss_state in ("not_running", "tray_hidden"):
         detail = (
             "未检测到 BOSS 客户端运行，窗口可能已关闭，请打开后继续。"
             if snapshot.boss_state == "not_running"
@@ -769,6 +772,7 @@ class AnomalyMonitor:
         db_path: Path | str | None = None,
         get_active_run_id: Callable[[], str | None] | None = None,
         is_hosting_active: Callable[[], bool] | None = None,
+        is_window_lost_check_enabled: Callable[[], bool] | None = None,
         on_alert: Callable[[dict[str, Any]], None] | None = None,
         on_freeze: Callable[[dict[str, Any], str | None], None] | None = None,
         on_clear: Callable[[dict[str, Any]], None] | None = None,
@@ -784,6 +788,7 @@ class AnomalyMonitor:
         self.db_path = Path(db_path) if db_path is not None else None
         self._get_active_run_id = get_active_run_id
         self._is_hosting_active = is_hosting_active
+        self._is_window_lost_check_enabled = is_window_lost_check_enabled
         self._on_alert = on_alert
         self._on_freeze = on_freeze
         self._on_clear = on_clear
@@ -835,6 +840,41 @@ class AnomalyMonitor:
             return bool(self._is_hosting_active())
         except Exception:
             return False
+
+    def window_lost_check_enabled(self) -> bool:
+        fn = getattr(self, "_is_window_lost_check_enabled", None)
+        if fn is None:
+            return True
+        try:
+            return bool(fn())
+        except Exception:
+            return True
+
+    def clear_window_lost_alert(self, *, run_id: str | None = None) -> bool:
+        """Immediately clear an active WINDOW_LOST alert (never clears CAPTCHA/login/rate-limit)."""
+        now_iso = _utc_iso(self._clock())
+        resolved_run_id = self._resolve_run_id(run_id)
+        cleared_payload: dict[str, Any] | None = None
+        with self._lock:
+            if self._active_alert is not None and self._active_alert.code == AnomalyCode.WINDOW_LOST:
+                self._active_alert = None
+                cleared_payload = {
+                    "cleared": True,
+                    "cleared_code": AnomalyCode.WINDOW_LOST.value,
+                    "code": AnomalyCode.WINDOW_LOST.value,
+                    "active_alert": None,
+                    "detected_at": now_iso,
+                }
+        if cleared_payload is None:
+            return False
+        if resolved_run_id and self.db_path is not None:
+            clear_run_alert_in_ledger(self.db_path, resolved_run_id)
+        if self._on_clear is not None:
+            try:
+                self._on_clear(cleared_payload)
+            except Exception:
+                pass
+        return True
 
     @contextlib.contextmanager
     def hosting_transition(self):
@@ -925,8 +965,12 @@ class AnomalyMonitor:
         )
         with self._lock:
             expect_authenticated = self._seen_workbench or active_at_start or preflight
+        check_window_lost = self.window_lost_check_enabled()
         alert = detect_anomaly_from_snapshot(
-            snapshot, detected_at=now_iso, expect_authenticated=expect_authenticated,
+            snapshot,
+            detected_at=now_iso,
+            expect_authenticated=expect_authenticated,
+            check_window_lost=check_window_lost,
         )
         if snapshot.boss_state == "workbench_ready" and alert is None and snapshot.login_route_match() is None:
             with self._lock:
@@ -966,7 +1010,7 @@ class AnomalyMonitor:
                         or (bool(win_dict.get("is_visible", True)) and not bool(win_dict.get("is_iconic", False)))
                     )
                 )
-                if self._active_alert.code == AnomalyCode.WINDOW_LOST and window_is_visible:
+                if self._active_alert.code == AnomalyCode.WINDOW_LOST and (window_is_visible or not check_window_lost):
                     cleared_code = self._active_alert.code.value
                     self._active_alert = None
                     cleared_payload = {

@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v0.3.1-beta.19`（`beta`，纪元 2）。
+- **本机快测版**：`v0.3.1-beta.20`（`beta`，纪元 2）。
 - **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
@@ -22,7 +22,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.19）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.20）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -84,9 +84,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.19）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.19）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.19）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.20）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.20）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.20）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── hud_bar.rs              # 顶部悬浮条自动缩边状态机、Win32 光标命中轮询与红警临时弹开控制
@@ -99,7 +99,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.1-beta.19、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.3.1-beta.20、通道 beta、纪元 epoch=2
 │   ├── hosting_schedule.py             # 多时段定时运行持久化配置、时间窗评估、跨时段模式切换与手动停止防反手重启状态机
 │   ├── manual_reminders.py             # 按账号持久化转人工/待接管提醒清空水位线（不删除历史归档与云端记录）
 │   ├── hosting_sidecar/
@@ -146,7 +146,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.19`，Windows 清单为 `0.3.1.19`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.20`，Windows 清单为 `0.3.1.20`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -159,7 +159,7 @@ boss-hosting-desktop/
 
 - 已发布 beta.22 的内置升级入口遇到引擎锁可能拆散旧目录。固定路径安装使用独立恢复工具和官方发行包。恢复工具使用 Windows 扩展路径读取旧包、保存快照并原子归档事务，支持含中文和空格的深目录。修复版脚本使用同卷原子重命名和旧组件摘要清单，成功后保留完整旧配对备份。操作说明见[便携版升级与恢复](BETA22-PORTABLE-RECOVERY.md)。
 - **Beta 更新开关**：设置页新增「检测 Beta 版本更新」（`check_beta_updates`），默认不勾选（`false`），持久化保存在 `settings.json`。
-- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.19`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
+- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.20`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
 - **关键防回退保护**：明确拦截历史预重置归档 `v0.1.0`（结合已知旧包 SHA-256、纪元截止时间 `2026-12-11T04:00:00Z` 与 `epoch >= 2` 校验），确保 `v0.0.1+` 绝不会误判旧 `v0.1.0` 为新版触发回退。
 - **安全下载与热更新**。便携 Beta.21 及后续版本从官方发布校验文件取得 ZIP 的 SHA-256。脚本在隔离暂存目录检查文件清单和摘要，再运行暂存宿主的只读配对预检。预检通过后才获取安装锁并成对替换宿主与引擎，保留 `runtime/` 和引擎目录外的配置。替换或启动调用失败时恢复上一对文件。恢复受阻时保留备份及恢复说明，释放锁后可用同一脚本重试。安装版启动已校验的 NSIS 升级包。
 - **Windows PowerShell 摘要兼容性**。应用脚本使用 .NET 流式计算 SHA-256，避免 Windows PowerShell 5.1 从 `pwsh` 继承模块路径时无法解析 `Get-FileHash`。暂存全量文件和安装卷上的宿主及引擎副本均须通过原有摘要比对。
@@ -222,6 +222,8 @@ boss-hosting-desktop/
 ---
 
 ## 三、当前待办与端云联调注意事项
+
+**0.3.1-beta.20 本机快测**。完成三项针对性根治与开关能力并同步合入 `beta`：① **根治 `greeting_receipt_pending` 与全链路中文映射**：通过只读核查 `%LOCALAPPDATA%\BossHostingDesktop\ledger.sqlite3` 与 `greeting-quotas.sqlite3` 锁定精确根因——配额托管分支在 `dispatch()`（Chromium UIA `DoDefaultAction`）因按钮点击触发 DOM 变更抛出瞬时 COM 异常时，直接 `raise _LoopHalt("greeting_receipt_pending")` 跳过 `_verify_greeting_receipt()` 与台账记录，叠加旧 `receipt_timeout_s=2.5s` 过短、未识别 `已沟通`/`已打招呼` 及浮层自动关闭后的唯一卡片翻转校验；修复为严格单次派发（绝不重发）+ 异常后仍核验真实回执 + 按钮质量评分避开 `点击祖先实体` + `focus_guard.self_input_scope()` 保护 + 延长回执轮询窗至 `5.0s` + 全链路脱敏诊断日志与前后端纯中文映射（零裸露 `greeting_receipt_pending`）；② **修复顶部悬浮窗（`HudBar`）175% 高 DPI 缩放与收起态渲染错位**：锁定四连根因（`tauri.conf.json` 旧 `minWidth=420/minHeight=40` 与 Win32 `SetWindowPos` 后未同步 Tauri/WebView2 客户区尺寸、无 `<=24px` 视口防穿帮守卫、`.hud-capsule__left` 缺少 `overflow: hidden` 导致 `待机中` 水平溢出覆盖 `查 0 招 0`、左侧状态与右侧 `tickerText` 重复输出 `待机中`）；全面重构 Rust/WebView2 物理像素尺寸同步、`HudBarApp` 视口高度守卫与文案去重、`app.css` `@media (max-height: 24px)` 兜底与零重叠单行 flex 布局（零 `transition: all`）；③ **设置页新增「BOSS 窗口丢失判断」开关（默认勾选）**：持久化 `boss_window_lost_check_enabled`（默认 `True`），关闭后立即清除已有 `window_lost` 告警横幅、跳过 `AnomalyMonitor` 与托管/回复/跟进循环中的 `window_lost`/`tray_hidden` 暂停与系统提醒，同时 100% 保持人机验证（`captcha`）、登录失效（`login_expired`）、频控限流（`rate_limited`）与 BOSS 原生错误弹窗冻结红线不受影响。新增 `tests/test_beta20_receipt_and_window_lost.py`、`apps/desktop/tests/beta20_hud_window_lost_and_receipt.test.ts` 与 `hud_bar.rs` 高 DPI 物理尺寸单测，全仓升至 `0.3.1-beta.20`（`app.manifest` `0.3.1.20`）。
 
 **0.3.1-beta.19 本机快测**。通过运行中 BOSS Electron 实机只读 UIA 探测彻底定位并根治 `0.3.1-beta.18` 推荐页切岗误报 `target_job_not_in_dropdown`（`options=2 open_route=- elapsed=0s`）：① 锁定精确三连根因：`extract_recommend_header()` 按最大宽度且依赖 Chromium 全节点均返回 `True` 的 `_supports_invoke()` 误选中了 1652px 外层 `headerWrap` 容器（`act="点击祖先实体"`）而非内层 830px 真实岗位选择器（`act="点击"`）；叠加 `extract_recommend_job_dropdown_options()` 放开 `CT_GROUP`/`CT_TEXT` 并在展开前扫描到顶部客户关系提醒横幅与「去更新」按钮（恰好 2 项）及嵌套 `c-resume` 简历文档，导致 `dispatch_action()` 作用在外层容器静默空转后立刻把未展开前的 2 个横幅节点当作下拉选项短路跳过 `open_route`；且 `target_job_not_in_dropdown` 早退分支漏传 `open_route`/`option_route`/`elapsed_s`；② 在 `engine/adapters/boss_electron.py` 重构 `extract_recommend_header()` 为语义+显式点击+紧凑宽度评分（彻底排除 `点击祖先实体` 外层容器与横幅/子标签），加固 `extract_recommend_job_dropdown_options()` 跳过嵌套 `CT_DOCUMENT`（`c-resume`）、拒绝 `点击祖先实体`/裸 `CT_TEXT`/横幅提示并严格校验与选择器的水平对齐及宽高比，在 `select_recommend_job()` 新增展开前基线快照（`pre_open_noise_sigs` 绝不短路 `open_route`）、Escape 优先干净关闭与全链路诊断字段（含 `option_labels`），增强 `match_recommend_job_title()` 的全半角标点/空格/省略截断归一化；③ 在 `engine/electron_greeting_loop.py` 补全 `recommend_job_sync` / `recommend_job_sync_recovery` 的 `open_route`/`option_route`/`elapsed`/`option_labels` 日志。新增 `tests/test_beta19_recommend_job_switch.py`，全仓升至 `0.3.1-beta.19`（`app.manifest` `0.3.1.19`），完成 `--features custom-protocol` 本机快编覆盖安装与安装后核验。
 
@@ -330,6 +332,18 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.3.1-beta.20` — `2026-12-20`（根治 `greeting_receipt_pending`、修复悬浮窗高 DPI 渲染错位与新增「BOSS 窗口丢失判断」开关）
+
+- **任务 1：根治 `greeting_receipt_pending` 与面向 HR 纯中文映射**：
+  - **现场精确根因**：只读核查 `ledger.sqlite3` 与 `greeting-quotas.sqlite3` 发现配额打招呼分支在 `dispatch()`（Chromium UIA `DoDefaultAction`）因点击触发按钮即时 DOM 变更抛出异常时直接 `raise _LoopHalt("greeting_receipt_pending")`，彻底跳过 `_verify_greeting_receipt()` 与 `assessments`/`candidates` 写入（仅留 `pending` 令牌与 `resume_attempts`），且未打印派发异常详情；同时旧回执超时仅 `2.5s`、未覆盖 `已沟通`/`已打招呼` 文案及浮层自动关闭后的唯一候选人卡片翻转校验。
+  - **修复落地**：`engine/adapters/boss_electron.py` 扩展 `GREETING_BUTTON_NAMES` 支持 `已沟通`/`已打招呼` 并在 `extract_resume_overlay()` 按显式点击动作/侧边栏区域/紧凑尺寸择优，避开 `点击祖先实体` 包装节点；`engine/electron_greeting_loop.py` 升级 `_prepare_greeting_dispatch()` 自动优先 `InvokePattern`（当 Legacy 为祖先实体）并纳入 `focus_guard.self_input_scope()`，配额分支在 `dispatch()` 异常后严守单次点击不重发红线并继续执行 `_verify_greeting_receipt()`（支持 `5.0s` 超时、原地/刷新浮层/唯一卡片翻转校验与脱敏路由日志）；`phaseLabel.ts`、`friendlyError.ts`、`recordReasons.ts`、`HostingTab.tsx` 与 `server.py` 全面汉化，界面零裸露英文 `greeting_receipt_pending`。
+- **任务 2：修复顶部悬浮窗（`HudBar`）175% DPI 缩放渲染错位与文字截断/重叠**：
+  - **精确根因**：`tauri.conf.json` 旧 `minWidth=420/minHeight=40` 与仅调 Win32 `SetWindowPos` 未同步 Tauri/WebView2 客户区尺寸导致缩条后 WebView2 仍停留在展开态并被拦腰截断；`.hud-capsule__left` 缺 `overflow: hidden` 且 `.hud-status-label` 未固定 `flex-shrink: 0` 导致 `待机中` 与 `查 0 招 0` 水平重叠；待机态左侧状态与右侧阶段栏重复渲染 `待机中`。
+  - **修复落地**：`tauri.conf.json` 放宽 `hud_bar` 最小尺寸至 `64×4`、`dock_geometry.rs`/`hud_bar.rs`/`dock_manager.rs` 按真实 DPI 缩放因子（100%–200%）精准换算物理宽高并同步 `hud_win.set_size`/`set_position` 与折叠前先行推送状态事件；`HudBarApp.tsx` 增加 `viewportHeight <= 24px` 瞬时折叠守卫并消除与左侧状态重复的右侧 `待机中`；`app.css` 新增 `@media (max-height: 24px)` 立即隐藏全部文字/按钮与零重叠单行 flex 布局（零 `transition: all`）。
+- **任务 3：设置页新增「BOSS 窗口丢失判断」开关（默认勾选）**：
+  - **全链路落地**：`config_provider.py` 新增默认 `True` 的 `boss_window_lost_check_enabled` 持久化字段；`anomaly_monitor.py`、`server.py`、`electron_greeting_loop.py`、`electron_auto_reply.py`、`followup_reply.py` 在关闭开关时跳过 `window_lost`/`tray_hidden` 告警、弹窗提醒与暂停（托管循环改为后台温和等待继续），保存关闭时即时清除已有 `window_lost` 告警，同时 100% 保持人机验证、登录失效、频控上限与 BOSS 原生错误弹窗冻结红线；`SettingsTab.tsx`、`App.tsx`、`types/ipc.ts`、`lib/ipc.ts` 提供实时持久化开关与面向 HR 的中文说明。
+- **验证与升版**：新增 `tests/test_beta20_receipt_and_window_lost.py`、`apps/desktop/tests/beta20_hud_window_lost_and_receipt.test.ts` 与 `hud_bar.rs` 高 DPI 单测；全仓升至 `0.3.1-beta.20`（`app.manifest` `0.3.1.20`）。
 
 ### `v0.3.1-beta.19` — `2026-12-20`（根治推荐页切岗误报 `target_job_not_in_dropdown` 与完善切岗诊断）
 

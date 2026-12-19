@@ -348,6 +348,7 @@ export interface RagConfig {
 export interface BehaviorConfig {
   human_mouse_trajectory: boolean;
   user_input_avoidance: boolean;
+  boss_window_lost_check_enabled?: boolean;
   auto_start_tray: boolean;
   check_beta_updates?: boolean;
 }

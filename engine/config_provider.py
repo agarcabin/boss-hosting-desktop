@@ -84,6 +84,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "llm_confidence_threshold": 0.65,
     "mouse_trajectory_enabled": False,
     "input_avoidance_enabled": True,
+    "boss_window_lost_check_enabled": True,
     "auto_start_tray": False,
     "check_beta_updates": False,
     "reply_style": "自然亲切",
@@ -482,6 +483,7 @@ class LocalDesktopConfigProvider(ConfigProvider):
             elif key == "followup_at_time":
                 current[key] = validate_followup_at_time(value)
             elif key in (
+                "boss_window_lost_check_enabled",
                 "followup_reply_peer_read_unreplied",
                 "followup_reply_we_unreplied",
                 "followup_after_greeting",

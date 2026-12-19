@@ -322,6 +322,8 @@ class SidecarServer:
                 self.anomaly_monitor._get_active_run_id = lambda: self._active_run_id
             if getattr(self.anomaly_monitor, "_is_hosting_active", None) is None:
                 self.anomaly_monitor._is_hosting_active = self.is_hosting_active
+            if getattr(self.anomaly_monitor, "_is_window_lost_check_enabled", None) is None:
+                self.anomaly_monitor._is_window_lost_check_enabled = self.is_window_lost_check_enabled
             if self.anomaly_monitor.db_path is None:
                 self.anomaly_monitor.db_path = self.db_path
         else:
@@ -331,6 +333,7 @@ class SidecarServer:
                 db_path=self.db_path,
                 get_active_run_id=lambda: self._active_run_id,
                 is_hosting_active=self.is_hosting_active,
+                is_window_lost_check_enabled=self.is_window_lost_check_enabled,
                 on_alert=self.emit_health_alert,
                 on_freeze=self._on_anomaly_freeze,
                 on_clear=self._on_anomaly_cleared,
@@ -1112,6 +1115,15 @@ class SidecarServer:
                     self._connections.discard(conn)
                     self._desktop_connections.discard(conn)
         return delivered
+
+    def is_window_lost_check_enabled(self) -> bool:
+        """Return whether BOSS window-lost detection/alerts/pauses are enabled (defaults to True)."""
+        try:
+            raw = self.provider.get_settings() or {}
+            st = raw.get("settings") or {}
+            return bool(st.get("boss_window_lost_check_enabled", True))
+        except Exception:
+            return True
 
     def is_hosting_active(self) -> bool:
         """Return True only while a greeting run or active hosting loop is genuinely running."""
@@ -3472,6 +3484,7 @@ class SidecarServer:
         result["behavior"] = {
             "human_mouse_trajectory": bool(st.get("mouse_trajectory_enabled", False)),
             "user_input_avoidance": bool(st.get("input_avoidance_enabled", True)),
+            "boss_window_lost_check_enabled": bool(st.get("boss_window_lost_check_enabled", True)),
             "auto_start_tray": bool(st.get("auto_start_tray", False)),
             "check_beta_updates": bool(st.get("check_beta_updates", False)),
         }
@@ -3559,6 +3572,8 @@ class SidecarServer:
                     settings_patch["mouse_trajectory_enabled"] = bool(behavior_obj["human_mouse_trajectory"])
                 if "user_input_avoidance" in behavior_obj:
                     settings_patch["input_avoidance_enabled"] = bool(behavior_obj["user_input_avoidance"])
+                if "boss_window_lost_check_enabled" in behavior_obj:
+                    settings_patch["boss_window_lost_check_enabled"] = bool(behavior_obj["boss_window_lost_check_enabled"])
                 if "auto_start_tray" in behavior_obj:
                     settings_patch["auto_start_tray"] = bool(behavior_obj["auto_start_tray"])
                 if "check_beta_updates" in behavior_obj:
@@ -3570,6 +3585,12 @@ class SidecarServer:
                 # Allow flat payload convenience
                 settings_patch = params
         updated = self.provider.save_settings(settings_patch=settings_patch, secrets_patch=secrets_patch)
+        if not self.is_window_lost_check_enabled():
+            clear_fn = getattr(self.anomaly_monitor, "clear_window_lost_alert", None)
+            if callable(clear_fn):
+                cleared = clear_fn(run_id=self._active_run_id)
+                if cleared:
+                    self.log("info", "anomaly_monitor", "window_lost_alert_cleared_by_setting")
         self.log("info", "config", "settings_saved")
         return self._format_config_response(updated, platform_client=self.platform_client)
 
@@ -3941,7 +3962,7 @@ class SidecarServer:
                 "manual": "已手动暂停",
                 "manual_pause": "已手动暂停",
                 "user_pause": "已手动暂停",
-                "greeting_receipt_pending": "已暂停 · 打招呼结果待核对",
+                "greeting_receipt_pending": "已暂停 · 打招呼结果待确认",
                 "llm_auth_circuit_open": "已暂停 · 智能分析服务异常",
                 "resume_rejection_prompt": "已暂停 · 请核对不合适原因弹窗",
             }
@@ -7495,12 +7516,14 @@ class SidecarServer:
         alert = mon.active_alert_dict()
         if not isinstance(alert, dict):
             return False
+        code = str(alert.get("code") or "").strip().lower()
+        if code == "window_lost" and not self.is_window_lost_check_enabled():
+            return False
         if bool(alert.get("requires_manual_resume")):
             return True
         sev = str(alert.get("severity") or "").strip().lower()
         if sev in ("critical", "error"):
             return True
-        code = str(alert.get("code") or "").strip().lower()
         if code in (
             "human_verification_required",
             "login_expired",

@@ -852,7 +852,7 @@ fn scan_boss_exe_in_dir(dir: &Path) -> Option<PathBuf> {
 
 /// Position the top floating HUD bar window using exact Win32 physical DPI coordinates.
 pub fn position_hud_bar_window(hud_hwnd_raw: isize) {
-    position_hud_bar_window_for_mode(hud_hwnd_raw, false, true);
+    let _ = position_hud_bar_window_for_mode(hud_hwnd_raw, false, true);
 }
 
 /// Position and resize the top floating HUD bar window for either expanded capsule mode or
@@ -861,12 +861,15 @@ pub fn position_hud_bar_window_for_mode(
     hud_hwnd_raw: isize,
     expanded: bool,
     prefer_primary: bool,
-) {
+) -> Option<crate::dock_geometry::Rect> {
     #[cfg(windows)]
-    win_imp::position_hud_bar_window_for_mode(hud_hwnd_raw, expanded, prefer_primary);
+    {
+        return win_imp::position_hud_bar_window_for_mode(hud_hwnd_raw, expanded, prefer_primary);
+    }
     #[cfg(not(windows))]
     {
         let _ = (hud_hwnd_raw, expanded, prefer_primary);
+        None
     }
 }
 
@@ -1574,14 +1577,14 @@ mod win_imp {
         hud_hwnd_raw: isize,
         expanded: bool,
         prefer_primary: bool,
-    ) {
+    ) -> Option<Rect> {
         if hud_hwnd_raw == 0 {
-            return;
+            return None;
         }
         let hwnd = HWND(hud_hwnd_raw as *mut c_void);
         unsafe {
             if !IsWindow(hwnd).as_bool() {
-                return;
+                return None;
             }
             let current = GetWindowLongW(hwnd, GWL_EXSTYLE);
             let tool_flag = WS_EX_TOOLWINDOW.0 as i32;
@@ -1622,6 +1625,7 @@ mod win_imp {
                     }
                 }
             }
+            Some(rect)
         }
     }
 

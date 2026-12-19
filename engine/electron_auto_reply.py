@@ -1521,7 +1521,13 @@ class ElectronAutoReplyController:
         quiet periods; only genuine BOSS anomalies (CAPTCHA/login/rate-limit/app error) block execution.
         """
         latched = self.anomaly_monitor.active_alert_dict()
-        if latched is not None and latched.get("requires_manual_resume"):
+        wl_check_fn = getattr(self.anomaly_monitor, "window_lost_check_enabled", None)
+        wl_enabled = bool(wl_check_fn()) if callable(wl_check_fn) else True
+        if (
+            latched is not None
+            and latched.get("requires_manual_resume")
+            and not (str(latched.get("code") or "") == "window_lost" and not wl_enabled)
+        ):
             return latched
         now = self._monotonic()
         last_clean = float(getattr(self, "_last_clean_safety_scan_at", -999.0))
@@ -1536,7 +1542,13 @@ class ElectronAutoReplyController:
                     self._on_health_alert(alert_dict)
             return alert_dict
         latched = self.anomaly_monitor.active_alert_dict()
-        if latched is not None and latched.get("requires_manual_resume"):
+        wl_check_fn = getattr(self.anomaly_monitor, "window_lost_check_enabled", None)
+        wl_enabled = bool(wl_check_fn()) if callable(wl_check_fn) else True
+        if (
+            latched is not None
+            and latched.get("requires_manual_resume")
+            and not (str(latched.get("code") or "") == "window_lost" and not wl_enabled)
+        ):
             return latched
         self._last_clean_safety_scan_at = self._monotonic()
         return None
