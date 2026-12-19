@@ -492,8 +492,8 @@ class Beta19RecommendJobSwitchTests(unittest.TestCase):
         )
 
     def test_beta_version_alignment(self) -> None:
-        expected = "0.3.1-beta.20"
-        expected_manifest = "0.3.1.20"
+        expected = "0.3.1-beta.21"
+        expected_manifest = "0.3.1.21"
         self.assertEqual(updater.APP_VERSION, expected)
         pkg = json.loads((REPO_ROOT / "apps/desktop/package.json").read_text(encoding="utf-8"))
         tauri_conf = json.loads((REPO_ROOT / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))

@@ -64,6 +64,8 @@ export interface SystemHealthResult {
   dpapi_ready: boolean;
   summary: string;
   active_alert?: ActiveAlert | null;
+  pending_receipts?: PendingGreetingReceipt[];
+  pending_receipt_count?: number;
 }
 
 export interface DisplayMonitorInfo {
@@ -744,6 +746,30 @@ export interface PlatformRetryQueueFlushResult {
   message?: string;
 }
 
+export interface PendingGreetingReceipt {
+  token: string;
+  day: string;
+  opened_at: string;
+  opened_time?: string;
+  job_title?: string | null;
+}
+
+export interface PendingReceiptsListResult {
+  ok: boolean;
+  pending_receipts: PendingGreetingReceipt[];
+  pending_count: number;
+}
+
+export interface ResolvePendingReceiptResult {
+  ok: boolean;
+  resolution: 'sent' | 'not_sent';
+  resolved_tokens: string[];
+  resolved_count: number;
+  pending_receipts: PendingGreetingReceipt[];
+  pending_count: number;
+  run_status?: RunStatusResult;
+}
+
 export interface GreetingQuota {
   target: number;
   completed: number;
@@ -777,6 +803,8 @@ export interface RunStatusResult {
   secondary_display_available?: boolean;
   pause_reason?: string | null;
   active_alert?: ActiveAlert | null;
+  pending_receipts?: PendingGreetingReceipt[];
+  pending_receipt_count?: number;
   started_at?: string | null;
   start_mode?: 'normal' | 'force_current_resume';
   cleared_anomalies?: string[];

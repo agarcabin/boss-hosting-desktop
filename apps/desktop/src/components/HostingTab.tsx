@@ -37,6 +37,7 @@ import type {
   HostingScheduleStatus,
   JobConfigItem,
   JobSummary,
+  PendingGreetingReceipt,
   PlatformStatusResult,
   RunStatusResult,
   SelectorCatalogResult,
@@ -69,6 +70,7 @@ import { BossJobMappingPanel } from './BossJobMappingPanel';
 import { CollapsibleCard } from './CollapsibleCard';
 import { FocusSafeInput } from './FocusSafeField';
 import { GreetingQuotaField } from './GreetingQuotaField';
+import { PendingReceiptCard } from './PendingReceiptCard';
 import { ResumeScreenshotModal } from './ResumeScreenshotModal';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 
@@ -219,8 +221,15 @@ export function HostingTab({
   const [jobConfigs, setJobConfigs] = useState<JobConfigItem[]>(
     () => initialJobConfigs ?? runStatus.job_configs ?? [],
   );
+  const [pendingReceipts, setPendingReceipts] = useState<PendingGreetingReceipt[]>(
+    () => (Array.isArray(runStatus.pending_receipts) ? runStatus.pending_receipts : []),
+  );
+  const [resolvingReceiptMode, setResolvingReceiptMode] = useState<'sent' | 'not_sent' | null>(null);
 
-  // 3-step collapsible flow states
+  // Strict 3-stage progressive disclosure:
+  // Stage 1 (initial idle): only Step 1 (一键自检) open
+  // Stage 2 (self-check all passed): only Step 2 (岗位映射填写) open
+  // Stage 3 (hosting active / running / paused): only Step 3 (运行看板) & Step 4 (候选人判断摘要) open
   const initialAllGreen = Boolean(
     initialSelfCheckProgress &&
       !initialSelfCheckProgress.running &&
@@ -228,8 +237,8 @@ export function HostingTab({
   );
   const [step1Open, setStep1Open] = useState<boolean>(!isActiveRun && !initialAllGreen);
   const [step2Open, setStep2Open] = useState<boolean>(!isActiveRun && initialAllGreen);
-  const [dashboardOpen, setDashboardOpen] = useState<boolean>(true);
-  const [outcomesOpen, setOutcomesOpen] = useState<boolean>(true);
+  const [dashboardOpen, setDashboardOpen] = useState<boolean>(isActiveRun);
+  const [outcomesOpen, setOutcomesOpen] = useState<boolean>(isActiveRun);
   const [offlineFallbackOpen, setOfflineFallbackOpen] = useState<boolean>(false);
 
   // Requirement 4: Dashboard 3-scope switch (本次 / 今日 / 累计)
@@ -308,7 +317,9 @@ export function HostingTab({
   useEffect(() => {
     const prev = prevPhaseRef.current;
     prevPhaseRef.current = runStatus.phase;
-    if (prev !== 'running' && runStatus.phase === 'running') {
+    const wasActive = prev === 'running' || prev === 'paused';
+    const nowActive = runStatus.phase === 'running' || runStatus.phase === 'paused';
+    if (!wasActive && nowActive) {
       setStep1Open(false);
       setStep2Open(false);
       setDashboardOpen(true);
@@ -350,6 +361,98 @@ export function HostingTab({
   const isGuestOnline = Boolean(
     isPlatformOnline &&
       (platformStatus.is_guest || platformStatus.user?.role === 'guest'),
+  );
+
+  useEffect(() => {
+    if (Array.isArray(runStatus.pending_receipts)) {
+      setPendingReceipts(runStatus.pending_receipts);
+    }
+  }, [runStatus.pending_receipts]);
+
+  const refreshPendingReceipts = useCallback(async () => {
+    if (isGuestOnline) return;
+    const res = await ipc.runPendingReceipts().catch(() => null);
+    if (res?.ok && Array.isArray(res.pending_receipts)) {
+      setPendingReceipts(res.pending_receipts);
+    }
+  }, [isGuestOnline]);
+
+  useEffect(() => {
+    if (isGuestOnline || (!isPlatformOnline && !isOfflineMode)) return;
+    if (Array.isArray(runStatus.pending_receipts)) return;
+    void refreshPendingReceipts();
+  }, [
+    isGuestOnline,
+    isOfflineMode,
+    isPlatformOnline,
+    platformStatus.user?.id,
+    refreshPendingReceipts,
+    runStatus.pending_receipts,
+  ]);
+
+  const handlePendingReceiptBlockedError = useCallback(
+    async (err: unknown): Promise<boolean> => {
+      const errText = err instanceof Error ? err.message : String(err ?? '');
+      if (!errText.includes('greeting_receipt_pending')) {
+        return false;
+      }
+      await refreshPendingReceipts();
+      const latestStatus = await ipc.runStatus().catch(() => null);
+      if (latestStatus) {
+        onRunStatusChange(
+          normalizeRunStatus(
+            latestStatus as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+            runStatus,
+          ),
+        );
+      }
+      onNotify('有打招呼结果待确认，请先确认是否已发出后再继续托管', 'warn');
+      return true;
+    },
+    [onNotify, onRunStatusChange, refreshPendingReceipts, runStatus],
+  );
+
+  const handleResolvePendingReceipt = useCallback(
+    async (resolution: 'sent' | 'not_sent') => {
+      if (resolvingReceiptMode !== null) return;
+      setResolvingReceiptMode(resolution);
+      try {
+        const targetToken =
+          pendingReceipts.length === 1 ? pendingReceipts[0]?.token : undefined;
+        const res = await ipc.resolvePendingReceipt(resolution, targetToken);
+        const remaining = Array.isArray(res.pending_receipts) ? res.pending_receipts : [];
+        setPendingReceipts(remaining);
+        if (res.run_status) {
+          onRunStatusChange(
+            normalizeRunStatus(
+              res.run_status as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+              runStatus,
+            ),
+          );
+        } else {
+          const refreshed = await ipc.runStatus().catch(() => null);
+          if (refreshed) {
+            onRunStatusChange(
+              normalizeRunStatus(
+                refreshed as unknown as Partial<RunStatusResult> & Record<string, unknown>,
+                runStatus,
+              ),
+            );
+          }
+        }
+        onNotify(
+          resolution === 'sent'
+            ? '已记为已招呼并解除待确认状态，现在可以继续托管'
+            : '已清除待确认状态并释放配额，现在可以开始或继续托管',
+          'info',
+        );
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : String(err), 'error');
+      } finally {
+        setResolvingReceiptMode(null);
+      }
+    },
+    [onNotify, onRunStatusChange, pendingReceipts, resolvingReceiptMode, runStatus],
   );
   const activeMapping = platformStatus.active_mapping;
   const quotaJobId = isPlatformOnline
@@ -500,6 +603,8 @@ export function HostingTab({
       setStep1Open(false);
       if (!isActiveRun) {
         setStep2Open(true);
+        setDashboardOpen(false);
+        setOutcomesOpen(false);
       }
       void hydrateCachedJobsAndConfigs(cached);
     }, SELF_CHECK_ALL_PASSED_DWELL_MS);
@@ -949,7 +1054,9 @@ export function HostingTab({
         'info',
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      if (!(await handlePendingReceiptBlockedError(err))) {
+        onNotify(err instanceof Error ? err.message : String(err), 'error');
+      }
     } finally {
       setBusyAction(null);
     }
@@ -1060,7 +1167,9 @@ export function HostingTab({
         'info',
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      if (!(await handlePendingReceiptBlockedError(err))) {
+        onNotify(err instanceof Error ? err.message : String(err), 'error');
+      }
     } finally {
       setBusyAction(null);
     }
@@ -1090,6 +1199,12 @@ export function HostingTab({
         runStatus,
       );
       onRunStatusChange(normalized);
+      if (normalized.phase === 'running' || normalized.phase === 'paused') {
+        setStep1Open(false);
+        setStep2Open(false);
+        setDashboardOpen(true);
+        setOutcomesOpen(true);
+      }
       if (!normalized.active_alert && onClearStaleAlert) {
         onClearStaleAlert();
       }
@@ -1115,7 +1230,9 @@ export function HostingTab({
         'info',
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      if (!(await handlePendingReceiptBlockedError(err))) {
+        onNotify(err instanceof Error ? err.message : String(err), 'error');
+      }
     } finally {
       setBusyAction(null);
     }
@@ -1139,7 +1256,9 @@ export function HostingTab({
         }
       }
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      if (!(await handlePendingReceiptBlockedError(err))) {
+        onNotify(err instanceof Error ? err.message : String(err), 'error');
+      }
     } finally {
       setBusyAction(null);
     }
@@ -1567,8 +1686,23 @@ export function HostingTab({
     </section>
   );
 
+  const hasPendingReceipt =
+    pendingReceipts.length > 0 ||
+    (isPaused && runStatus.pause_reason === 'greeting_receipt_pending');
+  const pendingReceiptCardNode = hasPendingReceipt ? (
+    <PendingReceiptCard
+      pendingReceipts={pendingReceipts}
+      fallbackPending={isPaused && runStatus.pause_reason === 'greeting_receipt_pending'}
+      busyResolution={resolvingReceiptMode}
+      onResolve={(resolution) => void handleResolvePendingReceipt(resolution)}
+    />
+  ) : null;
+
   return (
     <div className="tab-stack hosting-flow-stack">
+      {/* Top-level pending greeting receipt confirmation card: always visible regardless of folded cards */}
+      {pendingReceiptCardNode}
+
       {/* One-Click Self-Check Card */}
       <CollapsibleCard
         title="一键自检"
@@ -1904,12 +2038,6 @@ export function HostingTab({
         {isPaused && runStatus.pause_reason === 'recommend_job_mapping_mismatch' && (
           <p role="status">
             自动切换 BOSS 推荐页岗位多轮重试未成功，已暂停以防串岗。请确认 BOSS「推荐」页顶部岗位下拉可正常展开后，再点「继续托管」。
-          </p>
-        )}
-
-        {isPaused && runStatus.pause_reason === 'greeting_receipt_pending' && (
-          <p role="status">
-            已尝试向候选人打招呼，但暂未收到页面成功回执。请先在 BOSS 聊天/推荐页确认是否发出，再在岗位额度中完成结果核对后继续托管。
           </p>
         )}
 

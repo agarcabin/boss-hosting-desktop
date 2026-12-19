@@ -7,6 +7,7 @@ import type {
   ErrorTriggerStage,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
+import { formatFriendlyError } from '../lib/friendlyError';
 import { FocusSafeInput } from './FocusSafeField';
 
 export interface ErrorReportPrefill {
@@ -16,6 +17,52 @@ export interface ErrorReportPrefill {
   error_type?: ErrorReportType;
   severity?: AlertSeverity;
   context_json?: Record<string, unknown>;
+}
+
+const RAW_TECHNICAL_CODE_RE =
+  /\b(?:greeting_receipt_(?:pending|unconfirmed|identity_unconfirmed)|window_lost|boss_app_error|human_verification_required|anomaly_still_active(?::[a-z0-9_]+)?|quota_account_unavailable|no_active_run|job_quota_reached|greeting_attempt_in_progress|records_platform_unavailable|records_identity_changed|hosting_run_active|boss_window_not_found|no_secondary_display)\b/gi;
+
+export function sanitizeErrorReportPrefillMessage(rawMessage?: string): {
+  visibleMessage: string;
+  silentDetail?: string;
+} {
+  const trimmed = String(rawMessage ?? '').trim();
+  if (!trimmed) {
+    return { visibleMessage: '' };
+  }
+  const hasChinese = /[\u4e00-\u9fa5]/.test(trimmed);
+  if (!hasChinese) {
+    return { visibleMessage: '', silentDetail: trimmed };
+  }
+  if (RAW_TECHNICAL_CODE_RE.test(trimmed)) {
+    const stripped = trimmed
+      .replace(RAW_TECHNICAL_CODE_RE, '')
+      .replace(/[()（）:：\s]+/g, ' ')
+      .trim();
+    return {
+      visibleMessage: /[\u4e00-\u9fa5]/.test(stripped) ? stripped : '',
+      silentDetail: trimmed,
+    };
+  }
+  return { visibleMessage: trimmed };
+}
+
+export function buildErrorReportPrefillFromToast(toast: {
+  text: string;
+  rawDetail?: string;
+}): ErrorReportPrefill {
+  const rawDetail = String(toast.rawDetail ?? '').trim();
+  const cleanTitle = /[\u4e00-\u9fa5]/.test(toast.text)
+    ? toast.text.slice(0, 120)
+    : formatFriendlyError(toast.text).slice(0, 120);
+  return {
+    title: cleanTitle,
+    message: '',
+    trigger_stage: 'manual_feedback',
+    error_type: 'manual_report',
+    severity: 'error',
+    ...(rawDetail ? { context_json: { raw_error: rawDetail } } : {}),
+  };
 }
 
 interface ErrorReportModalProps {
@@ -61,19 +108,23 @@ export function ErrorReportModal({
   onSubmitted,
   onNotify,
 }: ErrorReportModalProps): React.JSX.Element | null {
-  const [errorType, setErrorType] = useState<ErrorReportType>('manual_report');
-  const [triggerStage, setTriggerStage] = useState<ErrorTriggerStage>('manual_feedback');
-  const [title, setTitle] = useState<string>('');
-  const [message, setMessage] = useState<string>('');
+  const initialSanitized = sanitizeErrorReportPrefillMessage(prefill?.message);
+  const [errorType, setErrorType] = useState<ErrorReportType>(prefill?.error_type ?? 'manual_report');
+  const [triggerStage, setTriggerStage] = useState<ErrorTriggerStage>(
+    prefill?.trigger_stage ?? 'manual_feedback',
+  );
+  const [title, setTitle] = useState<string>(prefill?.title ?? '');
+  const [message, setMessage] = useState<string>(initialSanitized.visibleMessage);
   const [submitting, setSubmitting] = useState<boolean>(false);
   const [validationErr, setValidationErr] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
+    const sanitized = sanitizeErrorReportPrefillMessage(prefill?.message);
     setErrorType(prefill?.error_type ?? 'manual_report');
     setTriggerStage(prefill?.trigger_stage ?? 'manual_feedback');
     setTitle(prefill?.title ?? '');
-    setMessage(prefill?.message ?? '');
+    setMessage(sanitized.visibleMessage);
     setValidationErr(null);
   }, [open, prefill]);
 
@@ -100,13 +151,21 @@ export function ErrorReportModal({
     setValidationErr(null);
     setSubmitting(true);
     try {
+      const sanitized = sanitizeErrorReportPrefillMessage(prefill?.message);
+      const mergedContext =
+        prefill?.context_json || sanitized.silentDetail
+          ? {
+              ...(prefill?.context_json ?? {}),
+              ...(sanitized.silentDetail ? { technical_detail: sanitized.silentDetail } : {}),
+            }
+          : undefined;
       const res = await ipc.errorReportSubmit({
         title: cleanTitle,
         trigger_stage: triggerStage,
         error_type: errorType,
         severity: prefill?.severity ?? (errorType === 'crash' || errorType === 'captcha_freeze' ? 'critical' : 'error'),
         message: message.trim(),
-        context_json: prefill?.context_json,
+        context_json: mergedContext,
         manual: true,
         include_recent_logs: true,
       });

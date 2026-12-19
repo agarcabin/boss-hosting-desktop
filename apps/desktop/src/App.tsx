@@ -50,7 +50,11 @@ import { HostingTab } from './components/HostingTab';
 import { GreetingTab, type GreetingSubTab } from './components/GreetingTab';
 import { ReplyTab } from './components/ReplyTab';
 import { SettingsTab } from './components/SettingsTab';
-import { ErrorReportModal, type ErrorReportPrefill } from './components/ErrorReportModal';
+import {
+  ErrorReportModal,
+  buildErrorReportPrefillFromToast,
+  type ErrorReportPrefill,
+} from './components/ErrorReportModal';
 import { formatFriendlyError } from './lib/friendlyError';
 import { WindowLostNotificationTracker } from './lib/windowLostNotify';
 
@@ -982,7 +986,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.20';
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.21';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
@@ -1361,15 +1365,7 @@ export function App(): React.JSX.Element {
             <button
               type="button"
               className="toast__report-btn"
-              onClick={() =>
-                openErrorReport({
-                  title: toast.text.slice(0, 120),
-                  message: toast.rawDetail || toast.text,
-                  trigger_stage: 'manual_feedback',
-                  error_type: 'manual_report',
-                  severity: 'error',
-                })
-              }
+              onClick={() => openErrorReport(buildErrorReportPrefillFromToast(toast))}
             >
               反馈
             </button>

@@ -53,6 +53,77 @@ _RECRUITER_FOLLOWUP_NUDGE_RE = re.compile(
     r"刚才(?:给您)?发|看到吗|有看到|已读(?:消息|没回)|还没回|还考虑|方便看|加(?:一下|个|下)?微(?![博软信度波笑妙粒])|加(?:一下|个|下)?微信|换(?:一下|个|下)?微|发您参考|发您.{0,6}实拍|随时联系|方便的话|有(?:什么|啥)顾虑|担心哪方面|哪里不放心"
 )
 
+# Explicit polite closing / farewell / soft-rejection endings sent by our recruiter.
+_RECRUITER_CLOSING_FAREWELL_RE = re.compile(
+    r"打扰您了|打扰到您了?|打扰了|打扰啦|就不打扰了|先不打扰|不打扰您?了"
+    r"|(?:非常)?(?:抱歉|不好意思)打扰(?!一?下)"
+    r"|祝您?工作顺利|祝您找到满意|祝您?生活愉快|祝您?一切顺利|祝您?前程似锦|祝好|再见|拜拜"
+    r"|暂时不太合适|暂不合适|不太合适|不太符合|暂不符合|暂不匹配|目前不太匹配|不太匹配"
+    r"|年龄超出|超出年龄范围"
+    r"|有合适的再联系您?|后续有合适岗位再联系|以后有机会再合作"
+    r"|感谢您的回复[，,、\s]*先不打扰"
+)
+
+# Guard against false positives on polite openers, apologies before continuing, or questions/invitations.
+_RECRUITER_OPENING_OR_CONTINUATION_RE = re.compile(
+    r"[?？]"
+    r"|打扰一?下"
+    r"|方便(?:加|发|看|留|聊|问|沟通|把)"
+    r"|可以(?:加|发|看|留|聊|问)"
+    r"|加(?:一下|个|下)?微(?:信)?"
+    r"|发(?:份|个|下)?简历"
+    r"|考虑(?:一下|下|吗)"
+    r"|哪里(?:不太合适|不合适|不符合|不匹配)"
+    r"|请问"
+    r"|(?:吗|呢)[！!。.~～]*$"
+)
+
+
+def is_recruiter_closing_message(text: str) -> bool:
+    """Return True when a recruiter message is an explicit polite farewell or rejection closing."""
+    clean = " ".join(str(text or "").split()).strip()
+    if not clean:
+        return False
+    if _RECRUITER_OPENING_OR_CONTINUATION_RE.search(clean):
+        return False
+    return bool(_RECRUITER_CLOSING_FAREWELL_RE.search(clean))
+
+
+def is_closing_farewell_dialogue(messages: list[dict[str, Any]]) -> bool:
+    """Return True only when the last valid message is from our recruiter and the trailing 1-2
+    consecutive recruiter messages clearly end the conversation politely.
+
+    If the candidate sent any new message after our closing remark (so the last message is from
+    ``candidate``), this returns False so normal follow-up/reply still runs.
+    """
+    dialogue = [
+        m
+        for m in (messages or [])
+        if m.get("role") in ("candidate", "recruiter") and str(m.get("text") or "").strip()
+    ]
+    if not dialogue or dialogue[-1].get("role") != "recruiter":
+        return False
+
+    trailing_recruiter: list[str] = []
+    for msg in reversed(dialogue):
+        if msg.get("role") != "recruiter":
+            break
+        trailing_recruiter.append(" ".join(str(msg.get("text") or "").split()).strip())
+        if len(trailing_recruiter) >= 2:
+            break
+    trailing_recruiter.reverse()
+
+    latest_text = trailing_recruiter[-1]
+    if _RECRUITER_OPENING_OR_CONTINUATION_RE.search(latest_text):
+        return False
+    if is_recruiter_closing_message(latest_text):
+        return True
+    if len(trailing_recruiter) == 2:
+        combined = "，".join(trailing_recruiter)
+        if is_recruiter_closing_message(combined):
+            return True
+    return False
+
 _CONCERN_INQUIRY_RE = re.compile(
     r"顾虑|担心|犹豫|不放心|拿不准|不清楚|疑问|想了解|想确认|考虑哪|哪方面|卡在|介意|不合适|纠结|还有哪"
 )
@@ -311,6 +382,9 @@ def check_peer_read_followup_guard(
     cand_recent = [str(m.get("text") or "") for m in dialogue[-6:] if m.get("role") == "candidate"]
     if cand_recent and _CANDIDATE_DECLINE_RE.search(cand_recent[-1]):
         return False, "candidate_declined"
+
+    if is_closing_farewell_dialogue(dialogue):
+        return False, "closing_farewell_dialogue"
 
     # Guard against sending back-to-back follow-up nudges when our last 2 messages are already recruiter messages
     # and the latest one is already a follow-up/contact nudge.
@@ -883,6 +957,15 @@ class FollowUpController:
             turn_fp=turn_fp,
         )
         if not allowed:
+            if guard_reason == "closing_farewell_dialogue":
+                cand_alias = ear.mask_candidate_alias(
+                    " ".join(str(dialog.get("candidate_name") or "").split()).strip()
+                )
+                dlg_job_title = " ".join(str(dialog.get("job_title") or "").split()).strip()
+                self._log(
+                    "info",
+                    f"跳过跟进：已礼貌结束沟通（{cand_alias} · {dlg_job_title or '未知岗位'}）",
+                )
             return {"ok": True, "action": "skipped", "reason": guard_reason}
 
         candidate_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()

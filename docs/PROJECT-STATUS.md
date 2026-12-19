@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v0.3.1-beta.20`（`beta`，纪元 2）。
+- **本机快测版**：`v0.3.1-beta.21`（`beta`，纪元 2）。
 - **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
@@ -22,14 +22,15 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.20）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.21）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
 │       │   ├── components/
 │       │   │   ├── PlatformAuthGate.tsx    # 极简独立居中登录窗（标题「招呼托管平台桌面端」、外部网页注册链接、折叠高级设置）
 │       │   │   ├── CollapsibleCard.tsx     # 全桌面端统一可折叠大标题卡片组件（可控 CSS 过渡、折叠态摘要胶囊）
-│       │   │   ├── HostingTab.tsx          # 流程化托管（一键自检首项 1s「启动自检程序」+ 黄/绿/红灯 → 岗位映射多岗复选+定时运行 → 统一运行看板与候选人判断摘要）
+│       │   │   ├── HostingTab.tsx          # 流程化托管（严格三阶段渐进展开：仅自检→仅岗位映射→看板+判断摘要；顶部常显待确认回执一键解除卡片）
+│       │   │   ├── PendingReceiptCard.tsx  # 打招呼结果待确认温和中文确认卡片（双按钮一键确认已发出/清除未发出并解除阻断）
 │       │   │   ├── GreetingQuotaField.tsx  # 当前岗位今日剩余/已完成/每日总目标（0–500）读写，以及未知招呼回执的人工核对入口
 │       │   │   ├── GreetingTab.tsx         # 「招呼」主标签（招呼设置：云端词库/离线模式；招呼记录：点击候选人打开带红绿关键词高亮的截图简历弹窗）
 │       │   │   ├── ResumeScreenshotModal.tsx # 截图简历预览弹窗（本地 WebP > 云端 COS > 结构化回退、红绿矢量高亮层、显隐开关与缩放）
@@ -77,6 +78,8 @@ boss-hosting-desktop/
 │       │   ├── beta16_schedule_and_clear_reminders.test.ts # 0.3.1-beta.16 多时段定时运行、全站转人工清空提醒按钮与无技术标注回归单测
 │       │   ├── beta17_ui_and_selfcheck.test.ts # 0.3.1-beta.17 合并运行看板、定时运行移至岗位映射、去技术化、设置页问题反馈与 1s 自检首项前端单测
 │       │   ├── beta18_reply_modal_and_meta.test.ts # 0.3.1-beta.18 回复完整聊天记录弹窗、组合键去误标与简历截图联动前端单测
+│       │   ├── beta20_hud_window_lost_and_receipt.test.ts # 0.3.1-beta.20 悬浮窗 DPI 渲染、窗口丢失开关与回执汉化前端单测
+│       │   ├── beta21_pending_receipt_and_error_modal.test.ts # 0.3.1-beta.21 待确认回执卡片、问题反馈弹窗去英文码、设置页全收起与托管页三阶段渐进展开前端单测
 │       │   ├── log_tools.test.ts           # 日志脱敏复制/导出格式化、明细摘要与全端图标统一单测
 │       │   ├── beta5_force_and_reply.test.ts # 双「强制从当前开始」入口、自动回复控制中心与 RPC 超时契约单测
 │       │   ├── beta6_codex_15_findings.test.ts # 0.0.1-beta.6 告警清除防误抹、强制起步岗位对齐与退出超时前端单测
@@ -84,9 +87,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.20）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.20）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.20）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.21）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.21）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.21）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── hud_bar.rs              # 顶部悬浮条自动缩边状态机、Win32 光标命中轮询与红警临时弹开控制
@@ -99,7 +102,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.1-beta.20、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.3.1-beta.21、通道 beta、纪元 epoch=2
 │   ├── hosting_schedule.py             # 多时段定时运行持久化配置、时间窗评估、跨时段模式切换与手动停止防反手重启状态机
 │   ├── manual_reminders.py             # 按账号持久化转人工/待接管提醒清空水位线（不删除历史归档与云端记录）
 │   ├── hosting_sidecar/
@@ -146,7 +149,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.20`，Windows 清单为 `0.3.1.20`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.21`，Windows 清单为 `0.3.1.21`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -159,7 +162,7 @@ boss-hosting-desktop/
 
 - 已发布 beta.22 的内置升级入口遇到引擎锁可能拆散旧目录。固定路径安装使用独立恢复工具和官方发行包。恢复工具使用 Windows 扩展路径读取旧包、保存快照并原子归档事务，支持含中文和空格的深目录。修复版脚本使用同卷原子重命名和旧组件摘要清单，成功后保留完整旧配对备份。操作说明见[便携版升级与恢复](BETA22-PORTABLE-RECOVERY.md)。
 - **Beta 更新开关**：设置页新增「检测 Beta 版本更新」（`check_beta_updates`），默认不勾选（`false`），持久化保存在 `settings.json`。
-- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.20`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
+- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.21`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
 - **关键防回退保护**：明确拦截历史预重置归档 `v0.1.0`（结合已知旧包 SHA-256、纪元截止时间 `2026-12-11T04:00:00Z` 与 `epoch >= 2` 校验），确保 `v0.0.1+` 绝不会误判旧 `v0.1.0` 为新版触发回退。
 - **安全下载与热更新**。便携 Beta.21 及后续版本从官方发布校验文件取得 ZIP 的 SHA-256。脚本在隔离暂存目录检查文件清单和摘要，再运行暂存宿主的只读配对预检。预检通过后才获取安装锁并成对替换宿主与引擎，保留 `runtime/` 和引擎目录外的配置。替换或启动调用失败时恢复上一对文件。恢复受阻时保留备份及恢复说明，释放锁后可用同一脚本重试。安装版启动已校验的 NSIS 升级包。
 - **Windows PowerShell 摘要兼容性**。应用脚本使用 .NET 流式计算 SHA-256，避免 Windows PowerShell 5.1 从 `pwsh` 继承模块路径时无法解析 `Get-FileHash`。暂存全量文件和安装卷上的宿主及引擎副本均须通过原有摘要比对。
@@ -222,6 +225,8 @@ boss-hosting-desktop/
 ---
 
 ## 三、当前待办与端云联调注意事项
+
+**0.3.1-beta.21 本机快测**。完成四项核心体验与业务补齐并同步合入 `beta`：① **补齐「打招呼结果待确认」一键解除链路**：`engine/greeting_quotas.py` 新增 `list_pending()` / `resolve_pending()`，`engine/hosting_sidecar/server.py` 在 `system.health`、`run.status`、`event.run_state` 与新增 `run.pending_receipts` 中透传面向 HR 的待确认摘要（含发生时间、岗位名、零 PII），新增 `run.resolve_pending_receipt` RPC（支持 `sent` 记入配额与 `not_sent` 释放占位配额，同步清理挂起暂停态），并在 `run.start`/`run.resume` 冲突错误中附带结构化 `pending_receipts` 载荷；前端新增 `PendingReceiptCard.tsx`，固定置于托管页顶部内容流（绝不被折叠卡藏住、严禁放折叠卡标题栏）提供「已发出，记为已招呼」与「未发出，清除状态并继续」双按钮一键解除；② **修复问题反馈弹窗防原始英文码泄露**：`ErrorReportModal.tsx` 与 `App.tsx` 将报错条「反馈/上报」原始英文错误码（如 `greeting_receipt_pending`）静默收入 `context_json`，保持可见「补充说明（可选）」输入框干净无技术英文码；③ **跟进回复识别明确结束语后自动跳过**：`engine/followup_reply.py` 新增 `is_recruiter_closing_message()` / `is_closing_farewell_dialogue()`，仅当末尾有效消息为我方发出且末尾连续 1–2 条我方消息命中打扰告别类（`打扰您了`/`打扰了`/`不打扰您了` 等）、祝福告别类（`祝您工作顺利`/`祝好` 等）或婉拒收尾类（`暂不合适`/`年龄超出`/`有合适的再联系您` 等）时，在完成只读全量聊天记录归档上传后跳过发送跟进话术与加微请求并记录中文日志「跳过跟进：已礼貌结束沟通」，同时严格守护开场礼貌词（`打扰一下，方便发份简历吗`/`不好意思刚看到`/`抱歉久等了`）与候选人后续追问绝不误伤；④ **设置页默认全收起 + 托管页严格三阶段渐进展开**：`SettingsTab.tsx` 全部 8 张折叠卡片默认全收起（不恢复历史展开态）并统一「高级设置」外框样式；`HostingTab.tsx` 严格执行冷启仅展开第 1 项（`一键自检`）→ 自检全绿后仅展开第 2 项（`岗位映射填写`）→ 点击「开始托管」或接入运行态后展开第 3、4 项（`运行看板` + `候选人判断摘要`），用户随时可自由手点展开/收起。新增 `tests/test_beta21_pending_receipt_resolution.py`、`apps/desktop/tests/beta21_pending_receipt_and_error_modal.test.ts` 并扩展 `tests/test_reply_followup_engine.py`，全仓升至 `0.3.1-beta.21`（`app.manifest` `0.3.1.21`），同时安全备份并清理本机 `beta.19` 遗留的 1 条 `02:33:56` 卡住待确认令牌。
 
 **0.3.1-beta.20 本机快测**。完成三项针对性根治与开关能力并同步合入 `beta`：① **根治 `greeting_receipt_pending` 与全链路中文映射**：通过只读核查 `%LOCALAPPDATA%\BossHostingDesktop\ledger.sqlite3` 与 `greeting-quotas.sqlite3` 锁定精确根因——配额托管分支在 `dispatch()`（Chromium UIA `DoDefaultAction`）因按钮点击触发 DOM 变更抛出瞬时 COM 异常时，直接 `raise _LoopHalt("greeting_receipt_pending")` 跳过 `_verify_greeting_receipt()` 与台账记录，叠加旧 `receipt_timeout_s=2.5s` 过短、未识别 `已沟通`/`已打招呼` 及浮层自动关闭后的唯一卡片翻转校验；修复为严格单次派发（绝不重发）+ 异常后仍核验真实回执 + 按钮质量评分避开 `点击祖先实体` + `focus_guard.self_input_scope()` 保护 + 延长回执轮询窗至 `5.0s` + 全链路脱敏诊断日志与前后端纯中文映射（零裸露 `greeting_receipt_pending`）；② **修复顶部悬浮窗（`HudBar`）175% 高 DPI 缩放与收起态渲染错位**：锁定四连根因（`tauri.conf.json` 旧 `minWidth=420/minHeight=40` 与 Win32 `SetWindowPos` 后未同步 Tauri/WebView2 客户区尺寸、无 `<=24px` 视口防穿帮守卫、`.hud-capsule__left` 缺少 `overflow: hidden` 导致 `待机中` 水平溢出覆盖 `查 0 招 0`、左侧状态与右侧 `tickerText` 重复输出 `待机中`）；全面重构 Rust/WebView2 物理像素尺寸同步、`HudBarApp` 视口高度守卫与文案去重、`app.css` `@media (max-height: 24px)` 兜底与零重叠单行 flex 布局（零 `transition: all`）；③ **设置页新增「BOSS 窗口丢失判断」开关（默认勾选）**：持久化 `boss_window_lost_check_enabled`（默认 `True`），关闭后立即清除已有 `window_lost` 告警横幅、跳过 `AnomalyMonitor` 与托管/回复/跟进循环中的 `window_lost`/`tray_hidden` 暂停与系统提醒，同时 100% 保持人机验证（`captcha`）、登录失效（`login_expired`）、频控限流（`rate_limited`）与 BOSS 原生错误弹窗冻结红线不受影响。新增 `tests/test_beta20_receipt_and_window_lost.py`、`apps/desktop/tests/beta20_hud_window_lost_and_receipt.test.ts` 与 `hud_bar.rs` 高 DPI 物理尺寸单测，全仓升至 `0.3.1-beta.20`（`app.manifest` `0.3.1.20`）。
 
@@ -332,6 +337,20 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.3.1-beta.21` — `2026-12-20`（补齐「打招呼结果待确认」一键解除、问题反馈防英文码、跟进结束语跳过、设置页全收起与托管页三阶段渐进展开）
+
+- **「打招呼结果待确认」一键解除闭环**：
+  - **后端（`engine/greeting_quotas.py`、`engine/hosting_sidecar/server.py`）**：新增 `GreetingQuotas.list_pending()` / `resolve_pending()`；在 `system.health`、`run.status`、`event.run_state` 与新 RPC `run.pending_receipts` 中透传当前账号待确认回执摘要（`token`、`day`、`opened_at`、`opened_time`、`job_title`，零 PII/零原始哈希）；新增 `run.resolve_pending_receipt` RPC（接受 `{ token?, resolution: "sent" | "not_sent" }`，调用官方 `GreetingQuotas` 方法确认已发出计入配额或确认未发出释放占位配额，并同步清理挂起的 `greeting_receipt_pending` 暂停状态）；`run.start` 与 `run.resume` 遇 `greeting_receipt_pending` 时返回带 `code` / `pending_receipts` / `pending_count` 的结构化冲突载荷。
+  - **前端（`PendingReceiptCard.tsx`、`HostingTab.tsx`、`lib/ipc.ts`、`types/ipc.ts`、`styles/app.css`）**：在托管页顶部内容流（绝不被折叠卡藏住、严禁置于折叠卡标题栏）展示温和醒目的中文确认卡片，提供「已发出，记为已招呼」与「未发出，清除状态并继续」双按钮一键解除阻断，零 `transition: all`。
+- **问题反馈弹窗去技术英文码（`ErrorReportModal.tsx`、`App.tsx`）**：
+  - 从报错条点击「反馈/上报」打开问题反馈弹窗时，不再将 `greeting_receipt_pending` 等原始英文错误码预填进可见「补充说明（可选）」输入框；原始技术详情仅静默附带在 `context_json` 诊断载荷中上报。
+- **跟进回复识别明确礼貌结束语自动跳过（`engine/followup_reply.py`）**：
+  - 新增 `is_recruiter_closing_message()` 与 `is_closing_farewell_dialogue()`，覆盖打扰告别类（`打扰您了`/`打扰了`/`打扰到您了`/`不打扰您了`/`抱歉打扰` 等）、祝福告别类（`祝您工作顺利`/`祝您找到满意`/`祝好`/`再见` 等）与婉拒收尾类（`暂时不太合适`/`暂不合适`/`年龄超出`/`有合适的再联系您` 等），仅当末尾消息为我方发出且末尾连续 1–2 条命中结束语时，在保留完整只读聊天记录归档上传后跳过发送跟进话术与加微请求并记录中文日志「跳过跟进：已礼貌结束沟通」；严防误伤「打扰一下，方便发份简历吗」「不好意思刚看到」「抱歉久等了」及候选人后续追问场景。
+- **设置页默认全收起 + 托管页严格三阶段渐进展开（`SettingsTab.tsx`、`HostingTab.tsx`、`styles/app.css`）**：
+  - 设置页全部 8 张折叠卡片（`平台账号`、`云端知识库与智能分析`、`操作安全与输入避让`、`高级设置（一般无需修改）`、`虚拟副屏与离线队列`、`版本更新`、`问题反馈`、`运行日志与诊断导出`）默认全部收起并统一「高级设置」卡片外框与内边距样式；
+  - 托管页 4 张折叠卡片严格三阶段渐进展开：冷启仅展开第 1 项（`一键自检`）→ 自检全绿后仅展开第 2 项（`岗位映射填写`）→ 点击「开始托管」或接入已有运行态后展开第 3、4 项（`运行看板` + `候选人判断摘要`），用户随时可手动自由展开/收起任意卡片。
+- **验证、本机清理与升版**：新增 `tests/test_beta21_pending_receipt_resolution.py`、`apps/desktop/tests/beta21_pending_receipt_and_error_modal.test.ts` 与 `tests/test_reply_followup_engine.py` 结束语回归单测；全仓升至 `0.3.1-beta.21`（`app.manifest` `0.3.1.21`）；备份并安全清理本机 `02:33:56` 遗留卡住令牌（保留全部 47 条 `sent` 记录）。
 
 ### `v0.3.1-beta.20` — `2026-12-20`（根治 `greeting_receipt_pending`、修复悬浮窗高 DPI 渲染错位与新增「BOSS 窗口丢失判断」开关）
 

@@ -48,6 +48,8 @@ import type {
   LogsCopyTextResult,
   LogsExportResult,
   MetricsByScope,
+  PendingGreetingReceipt,
+  PendingReceiptsListResult,
   PerformanceSyncStatus,
   OperationCounts,
   PlatformDailyMappingsResult,
@@ -63,6 +65,7 @@ import type {
   ReplyHostingStatus,
   ReplyQueueEvent,
   ReplyRecordsResult,
+  ResolvePendingReceiptResult,
   ResumeImageResult,
   RunPhase,
   RunStatusResult,
@@ -318,6 +321,10 @@ export function normalizeRunStatus(
     ? (raw.job_configs as JobConfigItem[])
     : fallback.job_configs;
 
+  const pendingReceipts = Array.isArray(raw.pending_receipts)
+    ? (raw.pending_receipts as PendingGreetingReceipt[])
+    : (fallback.pending_receipts ?? []);
+
   return {
     ...fallback,
     ...raw,
@@ -327,6 +334,11 @@ export function normalizeRunStatus(
     pause_reason:
       raw.pause_reason !== undefined ? (raw.pause_reason as string | null) : fallback.pause_reason ?? null,
     active_alert: activeAlert,
+    pending_receipts: pendingReceipts,
+    pending_receipt_count:
+      typeof raw.pending_receipt_count === 'number'
+        ? raw.pending_receipt_count
+        : pendingReceipts.length,
     recent_outcomes: recentOutcomes,
     ...(metricsByScope ? { metrics_by_scope: metricsByScope } : {}),
     ...(jobConfigs ? { job_configs: jobConfigs } : {}),
@@ -819,9 +831,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '0.3.1-beta.20',
+        app_version: '0.3.1-beta.21',
         release_channel: 'beta',
-        sidecar_version: '0.3.1-beta.20',
+        sidecar_version: '0.3.1-beta.21',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -1379,6 +1391,44 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
 
     case 'run.greeting_quota':
       return { target: 0, completed: 0, remaining: 0, day: '', pending: null } as T;
+    case 'run.pending_receipts': {
+      const pending = Array.isArray(previewState.runStatus.pending_receipts)
+        ? structuredClone(previewState.runStatus.pending_receipts)
+        : [];
+      return {
+        ok: true,
+        pending_receipts: pending,
+        pending_count: pending.length,
+      } satisfies PendingReceiptsListResult as T;
+    }
+    case 'run.resolve_pending_receipt': {
+      const rawRes = String(params.resolution ?? params.result ?? '').trim().toLowerCase();
+      const normRes: 'sent' | 'not_sent' = rawRes === 'sent' ? 'sent' : 'not_sent';
+      const token = typeof params.token === 'string' && params.token.trim() ? params.token.trim() : null;
+      const current = Array.isArray(previewState.runStatus.pending_receipts)
+        ? previewState.runStatus.pending_receipts
+        : [];
+      const resolvedTokens = token
+        ? current.filter((item) => item.token === token).map((item) => item.token)
+        : current.map((item) => item.token);
+      const remaining = token ? current.filter((item) => item.token !== token) : [];
+      previewState.runStatus.pending_receipts = remaining;
+      previewState.runStatus.pending_receipt_count = remaining.length;
+      if (remaining.length === 0 && previewState.runStatus.pause_reason === 'greeting_receipt_pending') {
+        previewState.runStatus.pause_reason = null;
+        previewState.runStatus.current_step = '打招呼结果已确认，可继续托管';
+      }
+      emitPreviewEvent('onRunState', structuredClone(previewState.runStatus));
+      return {
+        ok: true,
+        resolution: normRes,
+        resolved_tokens: resolvedTokens,
+        resolved_count: resolvedTokens.length,
+        pending_receipts: structuredClone(remaining),
+        pending_count: remaining.length,
+        run_status: structuredClone(previewState.runStatus),
+      } satisfies ResolvePendingReceiptResult as T;
+    }
     case 'statistics.operations':
       return null as T;
     case 'run.status':
@@ -2010,7 +2060,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '0.3.1-beta.20',
+        current_version: '0.3.1-beta.21',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -2034,18 +2084,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '0.3.1-beta.20',
+        current_version: '0.3.1-beta.21',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '0.3.1-beta.20',
+        latest_version: '0.3.1-beta.21',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v0.3.1-beta.20（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v0.3.1-beta.21（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -2053,12 +2103,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '0.3.1-beta.20',
+        current_version: '0.3.1-beta.21',
         current_channel: 'beta',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '0.3.1-beta.20',
+        latest_version: '0.3.1-beta.21',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -2068,7 +2118,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '0.3.1-beta.20',
+        version: '0.3.1-beta.21',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -2086,7 +2136,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '0.3.1-beta.20',
+        app_version: '0.3.1-beta.21',
         release_channel: 'beta',
         pending_count: 0,
         online_ready: true,
@@ -2546,7 +2596,13 @@ export const ipc = {
   setGreetingQuota: (jobId: string, title: string, target: number) =>
     rpcCall<GreetingQuota>('run.set_greeting_quota', { job_id: jobId, boss_published_title: title, target }),
   resolveGreetingReceipt: (attempt: string, result: 'sent' | 'not-sent') =>
-    rpcCall<{ ok: boolean }>('run.resolve_greeting_receipt', { attempt, result }),
+    rpcCall<{ ok: boolean; pending_count?: number }>('run.resolve_greeting_receipt', { attempt, result }),
+  runPendingReceipts: () => rpcCall<PendingReceiptsListResult>('run.pending_receipts'),
+  resolvePendingReceipt: (resolution: 'sent' | 'not_sent', token?: string) =>
+    rpcCall<ResolvePendingReceiptResult>('run.resolve_pending_receipt', {
+      ...(token ? { token } : {}),
+      resolution,
+    }),
   runStart: (
     jobId: string | undefined,
     targetCount: number | undefined,
@@ -3113,7 +3169,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '0.3.1-beta.20',
+      app_version: '0.3.1-beta.21',
       release_channel: 'beta',
       sidecar_connected: true,
       legacy_conflicts: [],

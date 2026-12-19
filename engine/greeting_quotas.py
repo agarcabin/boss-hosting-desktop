@@ -153,3 +153,36 @@ class GreetingQuotas:
                 return False
             db.execute("UPDATE receipts SET status=? WHERE token=?", (status, token))
             return True
+
+    def list_pending(self, account):
+        """Return all pending greeting dispatch receipts for an account (newest first)."""
+        with self.transaction() as db:
+            rows = db.execute(
+                "SELECT token, job, day, opened_at FROM receipts WHERE account=? AND status='pending' ORDER BY opened_at DESC",
+                (account,),
+            ).fetchall()
+        return [
+            dict(token=row[0], job=row[1], day=row[2], opened_at=row[3])
+            for row in rows
+        ]
+
+    def resolve_pending(self, account, status, *, token=None):
+        """Resolve one or all pending receipts for an account using official status rules."""
+        if status not in ("sent", "not-sent"):
+            raise ValueError("invalid_greeting_receipt")
+        token_str = str(token or "").strip()
+        resolved_tokens = []
+        if token_str:
+            self.resolve(account, token_str, status)
+            resolved_tokens.append(token_str)
+        else:
+            for item in self.list_pending(account):
+                t = str(item["token"])
+                self.resolve(account, t, status)
+                resolved_tokens.append(t)
+        remaining = self.list_pending(account)
+        return dict(
+            resolved_tokens=resolved_tokens,
+            resolved_count=len(resolved_tokens),
+            pending_count=len(remaining),
+        )

@@ -955,6 +955,191 @@ class Task3FollowUpEngineTests(unittest.TestCase):
         self.assertFalse(ok2)
         self.assertEqual(reason2, "consecutive_followup_guard")
 
+    def test_closing_farewell_detection_and_anti_false_positive_boundaries(self):
+        # 1) Exact screenshot scenario: candidate "我今年47岁了。" + recruiter "好的不好意思" / "打扰您了"
+        screenshot_msgs = [
+            {"role": "recruiter", "text": "图和岗位详情单发您，您先看看再细聊"},
+            {"role": "candidate", "text": "我今年47岁了。"},
+            {"role": "recruiter", "text": "好的不好意思"},
+            {"role": "recruiter", "text": "打扰您了"},
+        ]
+        self.assertTrue(fr.is_closing_farewell_dialogue(screenshot_msgs))
+        ok, reason = fr.check_peer_read_followup_guard(
+            messages=screenshot_msgs,
+            sent_record=None,
+            today_date="2026-12-20",
+            turn_fp="fp-screenshot",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "closing_farewell_dialogue")
+
+        # 2) Positive closing remarks across all three categories
+        for closing_text in (
+            "打扰了",
+            "不打扰您了",
+            "就不打扰了",
+            "打扰到您了",
+            "不好意思打扰",
+            "祝您工作顺利",
+            "祝您找到满意的工作",
+            "有合适的再联系您",
+            "暂不合适",
+            "暂时不太合适",
+            "年龄超出岗位要求了",
+            "以后有机会再合作",
+            "感谢您的回复，先不打扰",
+        ):
+            self.assertTrue(
+                fr.is_recruiter_closing_message(closing_text),
+                f"Expected closing remark to match: {closing_text}",
+            )
+            self.assertTrue(
+                fr.is_closing_farewell_dialogue(
+                    [
+                        {"role": "candidate", "text": "了解"},
+                        {"role": "recruiter", "text": closing_text},
+                    ]
+                ),
+                f"Expected dialogue to close on: {closing_text}",
+            )
+
+        # 3) Negative cases: polite openers / continuation / questions MUST NOT be skipped!
+        for opener_text in (
+            "打扰一下，方便发份简历吗",
+            "抱歉打扰一下，方便加个微信吗？",
+            "不好意思刚看到",
+            "不好意思刚看到消息，我们白班包吃住",
+            "抱歉久等了",
+            "不好意思久等了，岗位还在招",
+            "您觉得这个岗位哪里不太合适吗？",
+        ):
+            self.assertFalse(
+                fr.is_recruiter_closing_message(opener_text),
+                f"Must NOT treat opener/question as closing: {opener_text}",
+            )
+            ok_open, reason_open = fr.check_peer_read_followup_guard(
+                messages=[
+                    {"role": "candidate", "text": "在吗"},
+                    {"role": "recruiter", "text": opener_text},
+                ],
+                sent_record=None,
+                today_date="2026-12-20",
+                turn_fp="fp-open",
+            )
+            self.assertTrue(ok_open, f"Opener must stay allowed ({opener_text}), got {reason_open}")
+
+        # 4) Candidate replied AFTER recruiter's closing remark -> MUST NOT skip!
+        reopened_msgs = [
+            {"role": "candidate", "text": "我今年47岁了。"},
+            {"role": "recruiter", "text": "好的不好意思"},
+            {"role": "recruiter", "text": "打扰您了"},
+            {"role": "candidate", "text": "那还有别的岗位吗"},
+        ]
+        self.assertFalse(fr.is_closing_farewell_dialogue(reopened_msgs))
+        ok_reopen, reason_reopen = fr.check_peer_read_followup_guard(
+            messages=reopened_msgs,
+            sent_record=None,
+            today_date="2026-12-20",
+            turn_fp="fp-reopen",
+        )
+        self.assertTrue(ok_reopen)
+        self.assertEqual(reason_reopen, "ok")
+
+    def test_followup_run_once_archives_then_skips_closing_farewell_and_replies_to_reopened_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            now = datetime(2026, 12, 20, 10, 30, 0, tzinfo=CN_TZ)
+            pages = [
+                [
+                    {
+                        "conversation_id": "boss-conv-farewell",
+                        "native_conversation_id": "boss-conv-farewell",
+                        "candidate_name": "甲告别",
+                        "job_title": "装配普工",
+                        "date": "00:17",
+                        "preview": "[已读] 打扰您了",
+                        "followup_state": "peer_read_unreplied",
+                        "is_unread": False,
+                        "is_selected": False,
+                    },
+                    {
+                        "conversation_id": "boss-conv-reopened",
+                        "native_conversation_id": "boss-conv-reopened",
+                        "candidate_name": "乙追问",
+                        "job_title": "装配普工",
+                        "date": "09:15",
+                        "preview": "那还有别的岗位吗",
+                        "followup_state": "we_unreplied",
+                        "is_unread": False,
+                        "is_selected": False,
+                    },
+                ]
+            ]
+            dialogs = {
+                "boss-conv-farewell": _make_dialog(
+                    "boss-conv-farewell",
+                    "甲告别",
+                    "装配普工",
+                    [
+                        {"id": "f1", "role": "candidate", "text": "我今年47岁了。", "kind": "text"},
+                        {"id": "f2", "role": "recruiter", "text": "好的不好意思", "kind": "text"},
+                        {"id": "f3", "role": "recruiter", "text": "打扰您了", "kind": "text"},
+                    ],
+                ),
+                "boss-conv-reopened": _make_dialog(
+                    "boss-conv-reopened",
+                    "乙追问",
+                    "装配普工",
+                    [
+                        {"id": "r1", "role": "candidate", "text": "我今年47岁了。", "kind": "text"},
+                        {"id": "r2", "role": "recruiter", "text": "打扰您了", "kind": "text"},
+                        {"id": "r3", "role": "candidate", "text": "那还有别的岗位吗", "kind": "text"},
+                    ],
+                ),
+            }
+            boss = _ScriptedBossAdapter(pages, dialogs)
+            platform = _FakePlatform()
+            monitor = am.AnomalyMonitor(boss_adapter=boss, db_path=root / "ledger.sqlite3")
+            provider = _make_provider(root)
+            auto_reply = ear.ElectronAutoReplyController(
+                boss_adapter=boss,
+                anomaly_monitor=monitor,
+                platform_client=platform,
+                config_provider=provider,
+                reply_db_path=root / "reply.sqlite3",
+                reply_prefs_root=root,
+                sleep_fn=lambda _s: None,
+            )
+            logs: list[str] = []
+            ctrl = fr.FollowUpController(
+                boss_adapter=boss,
+                anomaly_monitor=monitor,
+                platform_client=platform,
+                config_provider=provider,
+                auto_reply_controller=auto_reply,
+                state_path=root / "followup_state.json",
+                on_log=lambda _lvl, msg: logs.append(msg),
+                clock_fn=lambda: now,
+                sleep_fn=lambda _s: None,
+            )
+
+            res = ctrl.run_once(trigger="manual")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["stats"]["skipped"], 1)
+            self.assertEqual(res["stats"]["replied_peer_read"], 0)
+            self.assertEqual(res["stats"]["replied_we_unreplied"], 1)
+
+            # Farewell candidate's full chat history WAS archived, but NO reply and NO WeChat exchange sent!
+            uploaded_names = {rec["candidate_name"] for rec in platform.chat_ingests}
+            self.assertIn("甲告别", uploaded_names)
+            self.assertIn("乙追问", uploaded_names)
+            sent_cids = [cid for cid, _ in boss.sent_batches]
+            self.assertNotIn("boss-conv-farewell", sent_cids)
+            self.assertIn("boss-conv-reopened", sent_cids)
+            exchange_cids = [cid for cid, _ in boss.exchange_calls]
+            self.assertNotIn("boss-conv-farewell", exchange_cids)
+            self.assertTrue(any("跳过跟进：已礼貌结束沟通" in line for line in logs))
+
     def test_followup_graceful_stop_and_captcha_freeze(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

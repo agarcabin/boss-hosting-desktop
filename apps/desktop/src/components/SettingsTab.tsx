@@ -108,7 +108,7 @@ export function SettingsTab({
   const [busy, setBusy] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.20';
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.21';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -554,8 +554,10 @@ export function SettingsTab({
       <CollapsibleCard
         title="平台账号"
         icon={<Cloud size={15} className="text-brand" />}
+        defaultOpen={false}
         className="settings-account"
         ariaLabel="平台账号"
+        testId="settings-account-card"
       >
         <div className="card-body-toolbar">
           <span
@@ -589,6 +591,7 @@ export function SettingsTab({
       <CollapsibleCard
         title="云端知识库与智能分析"
         icon={isPlatformOnline ? <Cloud size={15} className="text-brand" /> : <Database size={15} className="text-brand" />}
+        defaultOpen={false}
         className={`settings-cloud-card ${
           bothCloudReady
             ? 'settings-cloud-card--ready'
@@ -597,6 +600,7 @@ export function SettingsTab({
               : 'settings-cloud-card--pending'
         }`}
         ariaLabel="云端知识库与智能分析默认状态"
+        testId="settings-cloud-card"
       >
         <div className="card-body-toolbar">
           <span
@@ -678,6 +682,8 @@ export function SettingsTab({
       <CollapsibleCard
         title="操作安全与输入避让"
         icon={<ShieldCheck size={15} className="text-brand" />}
+        defaultOpen={false}
+        testId="settings-safety-card"
       >
         <div className="switch-grid">
           <label className="switch-row switch-row--toggle">
@@ -737,8 +743,9 @@ export function SettingsTab({
         title="高级设置（一般无需修改）"
         icon={<SlidersHorizontal size={15} className="text-brand" />}
         open={advancedOpen}
+        defaultOpen={false}
         onToggle={setAdvancedOpen}
-        className="advanced-card"
+        testId="settings-advanced-card"
       >
         <div id="settings-advanced-panel" className="advanced-body">
             {isPlatformOnline && (
@@ -1004,6 +1011,8 @@ export function SettingsTab({
       <CollapsibleCard
         title="虚拟副屏与离线队列"
         icon={<MonitorUp size={15} className="text-brand" />}
+        defaultOpen={false}
+        testId="settings-display-queue-card"
       >
         <div className="kv-list">
           <div className="kv-row">
@@ -1042,6 +1051,8 @@ export function SettingsTab({
       <CollapsibleCard
         title="版本更新"
         icon={<ArrowUpCircle size={15} className="text-brand" />}
+        defaultOpen={false}
+        testId="settings-updater-card"
       >
         <div className="card-body-toolbar">
           <span
@@ -1127,7 +1138,7 @@ export function SettingsTab({
       <CollapsibleCard
         title="问题反馈"
         icon={<MessageSquareWarning size={15} className="text-brand" />}
-        defaultOpen
+        defaultOpen={false}
         ariaLabel="问题反馈"
         testId="settings-feedback-card"
       >

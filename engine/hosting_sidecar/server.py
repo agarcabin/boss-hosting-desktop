@@ -406,6 +406,8 @@ class SidecarServer:
             "run.greeting_quota": self._rpc_greeting_quota,
             "run.set_greeting_quota": self._rpc_set_greeting_quota,
             "run.resolve_greeting_receipt": self._rpc_resolve_greeting_receipt,
+            "run.pending_receipts": self._rpc_run_pending_receipts,
+            "run.resolve_pending_receipt": self._rpc_run_resolve_pending_receipt,
             "run.start": self._rpc_run_start,
             "run.force_start_from_current_resume": self._rpc_run_force_start_from_current_resume,
             "run.pause": self._rpc_run_pause,
@@ -1419,6 +1421,7 @@ class SidecarServer:
         boss_running = main_procs > 0 or state_name != "not_running"
         boss_visible = bool(boss_state.get("window")) and state_name in ("workbench_ready", "login_page")
         boss_logged_in = state_name == "workbench_ready"
+        pending_receipts = self._pending_receipts_for_current_account()
         return {
             "ok": True,
             "pid": os.getpid(),
@@ -1440,6 +1443,8 @@ class SidecarServer:
             "active_run_id": self._active_run_id,
             "active_alert": self.anomaly_monitor.active_alert_dict(),
             "recent_alerts": list(self._health_alerts[-5:]),
+            "pending_receipts": pending_receipts,
+            "pending_receipt_count": len(pending_receipts),
         }
 
     def _rpc_system_wake_boss(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -4146,6 +4151,7 @@ class SidecarServer:
             },
         )
         job_configs_view = self._build_job_configs_snapshot()
+        pending_receipts = self._pending_receipts_for_current_account()
         payload: dict[str, Any] = {
             "run_id": run_id,
             "state": control,
@@ -4155,6 +4161,8 @@ class SidecarServer:
             "active_job_title": active_job_title,
             "pause_reason": pause_reason,
             "active_alert": active_alert,
+            "pending_receipts": pending_receipts,
+            "pending_receipt_count": len(pending_receipts),
             "target": target_val,
             "target_count": target_val,
             "completed_count": sent,
@@ -4687,6 +4695,7 @@ class SidecarServer:
                 "pending_takeover": metrics_by_scope["session"]["pending_takeover"],
             }
             eff_target = job_configs_view["total_greet_target"] or 25
+        pending_receipts = self._pending_receipts_for_current_account()
         return {
             "run_id": None,
             "state": eff_state,
@@ -4701,6 +4710,8 @@ class SidecarServer:
             "display_target": self._display_side,
             "pause_reason": None,
             "active_alert": self.anomaly_monitor.active_alert_dict() if getattr(self, "anomaly_monitor", None) else None,
+            "pending_receipts": pending_receipts,
+            "pending_receipt_count": len(pending_receipts),
             "stats": eff_stats,
             "metrics_by_scope": metrics_by_scope,
             "job_configs": job_configs_view["items"],
@@ -5022,6 +5033,160 @@ class SidecarServer:
         account, job = self._quota_scope_from_params(params)
         return self.greeting_quotas.set_target(account, job, params.get("target"))
 
+    def _resolve_pending_receipt_job_titles(self, account: str) -> dict[str, str]:
+        """Best-effort read-only mapping from quota job keys to clean HR-facing job titles."""
+        titles: dict[str, str] = {}
+        try:
+            with contextlib.suppress(Exception):
+                catalog = self.provider.list_jobs()
+                for item in (catalog.get("jobs") or []):
+                    pid = str(item.get("project_id") or "").strip()
+                    pos = str(item.get("position") or item.get("display_name") or "").strip()
+                    if pid and pos:
+                        titles[pid] = pos
+            alias_to_title: dict[str, str] = {}
+            mappings: list[dict[str, Any]] = []
+            with contextlib.suppress(Exception):
+                mappings.extend(self.platform_client.daily_mappings_list() or [])
+            active_map = getattr(self.platform_client, "active_mapping", None)
+            if isinstance(active_map, dict):
+                mappings.append(active_map)
+            with self._lock:
+                published_snapshot = list(self._published_jobs)
+            for item in mappings:
+                if not isinstance(item, dict) or item.get("job_id") is None:
+                    continue
+                ref = f"cloud:{item.get('job_id')}"
+                title = str(item.get("boss_published_title") or item.get("job_title") or "").strip()
+                if not title:
+                    continue
+                label = str(item.get("boss_account_label") or "")
+                alias = hashlib.sha256(json.dumps([label, ref, title], ensure_ascii=False).encode()).hexdigest()
+                alias_to_title[alias] = title
+                titles[alias] = title
+                matched_pub = [job for job in published_snapshot if title in self._published_job_titles(job)]
+                if len(matched_pub) == 1 and matched_pub[0].get("boss_job_id"):
+                    pub_key = hashlib.sha256(
+                        json.dumps([label, str(matched_pub[0]["boss_job_id"])], ensure_ascii=False).encode()
+                    ).hexdigest()
+                    titles[pub_key] = title
+            if alias_to_title and self.greeting_quotas.path.exists():
+                with contextlib.closing(sqlite3.connect(self.greeting_quotas.path)) as db:
+                    for alias_key, job_key in db.execute(
+                        "SELECT alias, job FROM job_aliases WHERE account=?",
+                        (account,),
+                    ).fetchall():
+                        if alias_key in alias_to_title and job_key not in titles:
+                            titles[str(job_key)] = alias_to_title[str(alias_key)]
+        except Exception:
+            pass
+        return titles
+
+    def _pending_receipts_for_current_account(self) -> list[dict[str, Any]]:
+        """Return HR-facing summaries of pending greeting receipts for the active account."""
+        quotas_store = getattr(self, "greeting_quotas", None)
+        if quotas_store is None:
+            return []
+        try:
+            account = self._quota_account()
+        except Exception:
+            return []
+        try:
+            rows = quotas_store.list_pending(account)
+        except Exception:
+            return []
+        if not rows:
+            return []
+        job_titles = self._resolve_pending_receipt_job_titles(account)
+        summaries: list[dict[str, Any]] = []
+        for row in rows:
+            opened_at = str(row.get("opened_at") or "")
+            opened_time = ""
+            if opened_at:
+                with contextlib.suppress(ValueError):
+                    opened_time = datetime.fromisoformat(opened_at).strftime("%H:%M")
+            job_title = job_titles.get(str(row.get("job") or "")) or None
+            summaries.append(
+                {
+                    "token": str(row.get("token") or ""),
+                    "day": str(row.get("day") or ""),
+                    "opened_at": opened_at,
+                    "opened_time": opened_time,
+                    "job_title": job_title,
+                }
+            )
+        return summaries
+
+    def _clear_pending_receipt_pause_state(self, *, clear_pause_reason: bool = True) -> dict[str, Any]:
+        """Clear paused greeting_receipt_pending state when no pending receipts remain and push event.run_state."""
+        with self._lock:
+            run_id = self._active_run_id
+        if run_id:
+            with contextlib.closing(self._open_ledger()) as db:
+                if clear_pause_reason:
+                    with contextlib.suppress(Exception):
+                        if (
+                            ledger.control_state(db, str(run_id)) == "paused"
+                            and ledger.pause_reason(db, str(run_id)) == "greeting_receipt_pending"
+                        ):
+                            db.execute(
+                                "UPDATE run_control SET pause_reason=NULL, updated_at=? WHERE run_id=? AND state='paused' AND pause_reason='greeting_receipt_pending'",
+                                (ledger.iso(ledger.now()), str(run_id)),
+                            )
+                            with self._lock:
+                                if self._active_run_id == run_id:
+                                    self._active_step = "打招呼结果已确认，可继续托管"
+                summary = self._run_summary(db, str(run_id))
+            self.emit_event("event.run_state", summary)
+            return summary
+        summary = self._idle_run_status()
+        self.emit_event("event.run_state", summary)
+        return summary
+
+    def _rpc_run_pending_receipts(self, _params: dict[str, Any]) -> dict[str, Any]:
+        pending = self._pending_receipts_for_current_account()
+        return {
+            "ok": True,
+            "pending_receipts": pending,
+            "pending_count": len(pending),
+        }
+
+    def _rpc_run_resolve_pending_receipt(self, params: dict[str, Any]) -> dict[str, Any]:
+        self._assert_not_guest_for_reply()
+        raw_resolution = str(params.get("resolution") or params.get("result") or "").strip().lower()
+        if raw_resolution == "sent":
+            db_status = "sent"
+            norm_resolution = "sent"
+        elif raw_resolution in ("not_sent", "not-sent"):
+            db_status = "not-sent"
+            norm_resolution = "not_sent"
+        else:
+            raise protocol.ProtocolError(protocol.INVALID_PARAMS, "invalid_pending_receipt_resolution")
+        token = str(params.get("token") or params.get("attempt") or "").strip() or None
+        if not self._boss_ui_lock.acquire(blocking=False):
+            raise protocol.ProtocolError(protocol.CONFLICT, "greeting_attempt_in_progress")
+        try:
+            account = self._quota_account()
+            resolved = self.greeting_quotas.resolve_pending(account, db_status, token=token)
+        finally:
+            self._boss_ui_lock.release()
+        remaining = self._pending_receipts_for_current_account()
+        run_status = self._clear_pending_receipt_pause_state(clear_pause_reason=(len(remaining) == 0))
+        self.log(
+            "info",
+            "run",
+            f"pending_receipt_resolved resolution={norm_resolution} resolved_count={resolved['resolved_count']} pending_count={len(remaining)}",
+        )
+        return {
+            "ok": True,
+            "resolution": norm_resolution,
+            "resolved_tokens": resolved["resolved_tokens"],
+            "resolved_count": resolved["resolved_count"],
+            "pending_receipts": remaining,
+            "pending_count": len(remaining),
+            "run_status": run_status,
+        }
+
     def _rpc_resolve_greeting_receipt(self, params: dict[str, Any]) -> dict[str, Any]:
         self._assert_not_guest_for_reply()
         if not self._boss_ui_lock.acquire(blocking=False):
@@ -5032,7 +5197,9 @@ class SidecarServer:
             )
         finally:
             self._boss_ui_lock.release()
-        return {"ok": True}
+        remaining = self._pending_receipts_for_current_account()
+        self._clear_pending_receipt_pause_state(clear_pause_reason=(len(remaining) == 0))
+        return {"ok": True, "pending_count": len(remaining)}
 
     def _quota_rotation_jobs(self, account, job, boss_title):
         ref = str(job["project_id"])
@@ -5623,7 +5790,16 @@ class SidecarServer:
                 quota_jobs = self._quota_rotation_jobs(quota_account, job, boss_published_title)
                 quotas = [self.greeting_quotas.snapshot(quota_account, entry[0]) for entry in quota_jobs]
                 if quotas[0]["pending"]:
-                    raise protocol.ProtocolError(protocol.CONFLICT, "greeting_receipt_pending")
+                    pending_list = self._pending_receipts_for_current_account()
+                    raise protocol.ProtocolError(
+                        protocol.CONFLICT,
+                        "greeting_receipt_pending",
+                        {
+                            "code": "greeting_receipt_pending",
+                            "pending_receipts": pending_list,
+                            "pending_count": len(pending_list),
+                        },
+                    )
                 target = sum(quota["remaining"] for quota in quotas)
                 if not target:
                     if self._default_auto_reply_enabled(params):
@@ -5858,7 +6034,16 @@ class SidecarServer:
             if account != cfg.quota_account:
                 raise protocol.ProtocolError(protocol.CONFLICT, "quota_account_changed")
             if cfg.quota_store.snapshot(account, cfg.quota_jobs[0][0])["pending"]:
-                raise protocol.ProtocolError(protocol.CONFLICT, "greeting_receipt_pending")
+                pending_list = self._pending_receipts_for_current_account()
+                raise protocol.ProtocolError(
+                    protocol.CONFLICT,
+                    "greeting_receipt_pending",
+                    {
+                        "code": "greeting_receipt_pending",
+                        "pending_receipts": pending_list,
+                        "pending_count": len(pending_list),
+                    },
+                )
         return self._control_run(params, "resume")
 
     def _rpc_run_stop(self, params: dict[str, Any]) -> dict[str, Any]:
