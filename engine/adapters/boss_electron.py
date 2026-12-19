@@ -46,6 +46,7 @@ import subprocess
 import threading
 import time
 from typing import Any, Callable, Iterable, Iterator, Protocol
+import unicodedata
 from urllib.parse import urlsplit
 
 # ------------------------------------------------------------------ Locked Gate 0 constants
@@ -2729,11 +2730,19 @@ def extract_recommend_header(
 
     sub_tabs: list[dict[str, Any]] = []
     job_selector = None
-    job_selector_width = 0
+    best_job_selector_rank: tuple[int, int, int, int, int] = (-1, -1, -1, -1, 0)
     current_job_title = ""
     filter_button = None
+    filter_button_explicit = False
     filter_badge_count = 0
     filter_label_re = re.compile(r"^筛选(?:[·•\s(（]*(\d+)[)）]?)?$")
+    header_noise_exact = frozenset({*_RECOMMEND_SUBTAB_NAMES, "筛选", "去更新", "调整顺序", "全部职位"})
+
+    def _is_header_notice_text(text: str) -> bool:
+        return ("请及时更新" in text) or ("过期后将下线" in text)
+
+    def _is_icon_glyph(text: str) -> bool:
+        return len(text) == 1 and ord(text) >= 0xE000
 
     for desc in iter_raw_descendants(header, walker=walker, max_nodes=300):
         ct = _element_control_type(desc)
@@ -2753,28 +2762,65 @@ def extract_recommend_header(
             b = _element_bounds(desc)
             action = _element_legacy_default_action(desc).strip().lower()
             own_nm = _element_name(desc).strip()
-            if ct == CT_BUTTON or action in ("点击", "按", "click", "press") or _supports_invoke(desc):
+            explicit_click = action in ("点击", "按", "click", "press", "选择", "select")
+            ancestor_click = ("祖先" in action) or ("ancestor" in action)
+            if ct == CT_BUTTON or explicit_click or _supports_invoke(desc):
                 child_texts = [
                     _element_name(n).strip()
                     for n in iter_raw_descendants(desc, walker=walker, max_nodes=30)
                     if _element_control_type(n) == CT_TEXT and _element_name(n).strip()
                 ]
                 probe_texts = ([own_nm] if own_nm else []) + child_texts
-                if filter_button is None:
+                if filter_button is None or (explicit_click and not filter_button_explicit):
                     joined_filter = "".join(child_texts).strip()
                     for candidate_lbl in (*probe_texts, joined_filter):
                         fm = filter_label_re.match(candidate_lbl)
                         if fm:
                             filter_button = desc
+                            filter_button_explicit = explicit_click
                             if fm.group(1):
                                 filter_badge_count = int(fm.group(1))
                             elif len(child_texts) >= 2 and child_texts[0] == "筛选" and child_texts[1].isdigit():
                                 filter_badge_count = int(child_texts[1])
                             break
-                if ct == CT_GROUP and b["width"] > 180 and b["width"] > job_selector_width and child_texts:
-                    job_selector = desc
-                    job_selector_width = b["width"]
-                    current_job_title = max(child_texts, key=len)
+                if ct == CT_GROUP and b["width"] > 180 and (b["height"] == 0 or b["height"] <= 120) and child_texts:
+                    meaningful_texts = [
+                        t
+                        for t in child_texts
+                        if not _is_icon_glyph(t)
+                        and not t.isdigit()
+                        and t not in header_noise_exact
+                        and not filter_label_re.match(t)
+                        and not _is_header_notice_text(t)
+                    ]
+                    if not meaningful_texts:
+                        continue
+                    contains_non_job_controls = any(
+                        (t in _RECOMMEND_SUBTAB_NAMES)
+                        or bool(filter_label_re.match(t))
+                        or (t == "去更新")
+                        or _is_header_notice_text(t)
+                        for t in child_texts
+                    )
+                    candidate_title = max(meaningful_texts, key=len)
+                    is_clean_box = 1 if (not contains_non_job_controls and len(meaningful_texts) <= 3) else 0
+                    has_job_hint = (
+                        1
+                        if any(("_" in t or "元" in t or "k" in t.lower() or "/" in t or "+" in t) for t in meaningful_texts)
+                        else 0
+                    )
+                    # Prefer clean single-job explicit-click box over outer headerWrap wrappers ("点击祖先实体")
+                    rank = (
+                        is_clean_box,
+                        1 if explicit_click else 0,
+                        0 if ancestor_click else 1,
+                        has_job_hint,
+                        -int(b["width"]),
+                    )
+                    if rank > best_job_selector_rank:
+                        best_job_selector_rank = rank
+                        job_selector = desc
+                        current_job_title = candidate_title
 
     return {
         "found": True,
@@ -2800,19 +2846,31 @@ _RECOMMEND_EMPTY_HINTS = (
 )
 
 
+def _normalize_recommend_job_match_text(raw: str) -> tuple[str, str]:
+    """Return ``(normalized, compact_no_space)`` forms for robust recommend job title matching."""
+    nfkc = unicodedata.normalize("NFKC", str(raw or ""))
+    collapsed = " ".join(nfkc.split()).strip()
+    collapsed = re.sub(r"(?:\.{2,}|…+)\s*$", "", collapsed).strip()
+    low = collapsed.lower()
+    compact = re.sub(r"\s+", "", low)
+    return low, compact
+
+
 def match_recommend_job_title(option_label: str, target_job_title: str) -> int:
     """Return a match score (>0 when matched) between a BOSS recommend job label and target title.
 
     BOSS Electron v1.7.5 formats recommend header/dropdown options as:
     ``<job_title> _ <company> _ <city> <salary>``.
+    Supports normalized full-width/half-width punctuation, spacing variance, and trailing ellipsis.
     """
     raw_target = " ".join(str(target_job_title or "").split()).strip()
     raw_option = " ".join(str(option_label or "").split()).strip()
     if not raw_target or not raw_option:
         return 0
 
-    clean_target, _, _ = clean_boss_job_title(raw_target)
-    t_norm = (clean_target or raw_target).lower()
+    target_prefix_raw = re.split(r"\s+_\s+|\s+_|_\s+", raw_target, maxsplit=1)[0].strip()
+    clean_target, _, _ = clean_boss_job_title(target_prefix_raw or raw_target)
+    t_norm, t_compact = _normalize_recommend_job_match_text(clean_target or target_prefix_raw or raw_target)
     if not t_norm:
         return 0
 
@@ -2820,16 +2878,24 @@ def match_recommend_job_title(option_label: str, target_job_title: str) -> int:
     opt_prefix_raw = re.split(r"\s+_\s+|\s+_|_\s+", raw_option, maxsplit=1)[0].strip()
     clean_opt_prefix, _, _ = clean_boss_job_title(opt_prefix_raw)
     clean_opt_full, _, _ = clean_boss_job_title(raw_option)
-    p_norm = (clean_opt_prefix or opt_prefix_raw).lower()
-    f_norm = (clean_opt_full or raw_option).lower()
+    p_norm, p_compact = _normalize_recommend_job_match_text(clean_opt_prefix or opt_prefix_raw)
+    f_norm, f_compact = _normalize_recommend_job_match_text(clean_opt_full or raw_option)
 
-    if p_norm == t_norm:
+    if p_norm == t_norm or (t_compact and p_compact == t_compact):
         return 4
-    if f_norm == t_norm:
+    if f_norm == t_norm or (t_compact and f_compact == t_compact):
         return 3
-    if len(t_norm) >= 4 and (p_norm.startswith(t_norm) or t_norm.startswith(p_norm)):
+    if len(t_compact) >= 4 and (
+        p_norm.startswith(t_norm)
+        or t_norm.startswith(p_norm)
+        or (len(p_compact) >= 4 and (p_compact.startswith(t_compact) or t_compact.startswith(p_compact)))
+    ):
         return 2
-    if len(t_norm) >= 4 and (t_norm in f_norm or (len(p_norm) >= 4 and p_norm in t_norm)):
+    if len(t_compact) >= 4 and (
+        t_norm in f_norm
+        or t_compact in f_compact
+        or (len(p_compact) >= 4 and (p_norm in t_norm or p_compact in t_compact))
+    ):
         return 1
     return 0
 
@@ -2843,10 +2909,9 @@ def extract_recommend_job_dropdown_options(
 ) -> list[dict[str, Any]]:
     """Extract clickable job options from an open recommend-page top job dropdown.
 
-    Skips the heavy ``recommend-list`` candidate subtree so 15+ candidate cards never
-    exhaust the UIA node budget before reaching popover/portal dropdown menus, supports
-    multiple control types (ListItem/MenuItem/Button/Group/Text inside popover containers),
-    and optionally scans sibling/parent documents (``extra_roots``) for teleported menus.
+    Skips the heavy ``recommend-list`` candidate subtree and any nested ``CT_DOCUMENT``
+    (e.g. embedded ``c-resume`` drawer) so pre-open page content, warning banners, or
+    candidate cards are never mistaken for dropdown options.
     """
     if not _is_live_element(recommend_doc_element):
         return []
@@ -2876,6 +2941,7 @@ def extract_recommend_job_dropdown_options(
     ignore_exact_labels = frozenset(
         {
             *_RECOMMEND_SUBTAB_NAMES,
+            *GREETING_BUTTON_NAMES,
             "筛选",
             "清空",
             "重置",
@@ -2885,16 +2951,21 @@ def extract_recommend_job_dropdown_options(
             "发布职位",
             "去发布职位",
             "不限",
+            "去更新",
+            "调整顺序",
+            "收藏",
+            "转发",
+            "举报",
+            "经历概览",
         }
     )
 
-    def _skip_heavy_subtrees(node: Any) -> bool:
-        aid = _element_automation_id(node)
-        if aid == "recommend-list":
+    def _is_non_job_notice_label(text: str) -> bool:
+        return ("请及时更新" in text) or ("过期后将下线" in text) or ("客户关系" in text)
+
+    def _looks_like_job_option_label(text: str) -> bool:
+        if any(sep in text for sep in (" _ ", "_", "元/月", "元/小时", "元/天", "K", "k", "/", "+")):
             return True
-        if sel_id and id(node) == sel_id:
-            # Do NOT skip job_selector itself if dropdown items are nested inside it!
-            return False
         return False
 
     def _bounds_ok_for_dropdown(b: dict[str, int], *, strict_item: bool) -> bool:
@@ -2903,16 +2974,20 @@ def extract_recommend_job_dropdown_options(
             return False
         if not has_sel_bounds or not has_bounds:
             return strict_item
-        min_w = 100 if strict_item else 120
-        if b["width"] < min_w:
+        min_w = max(100 if strict_item else 140, int(sel_bounds["width"] * 0.45))
+        max_w = max(sel_bounds["width"] + 260, int(sel_bounds["width"] * 1.4))
+        if b["width"] < min_w or b["width"] > max_w:
             return False
         if b["height"] > 120:
             return False
         # Dropdown items sit below the selector's top half
         if b["y"] < sel_bounds["y"] + max(8, sel_bounds["height"] // 2):
             return False
-        # Avoid grabbing items far down the page when not a strict list item
-        if not strict_item and b["y"] > sel_bounds["y"] + sel_bounds["height"] + 620:
+        max_y_offset = 900 if strict_item else 620
+        if b["y"] > sel_bounds["y"] + sel_bounds["height"] + max_y_offset:
+            return False
+        # Must align horizontally with the job selector (reject right-side resume panels & full-width banners)
+        if abs(b["x"] - sel_bounds["x"]) > max(180, int(sel_bounds["width"] * 0.5)):
             return False
         sel_right = sel_bounds["x"] + sel_bounds["width"]
         opt_right = b["x"] + b["width"]
@@ -2930,6 +3005,15 @@ def extract_recommend_job_dropdown_options(
         seen_strict: set[str] = set()
         seen_fallback: set[str] = set()
 
+        def _skip_heavy_subtrees(node: Any) -> bool:
+            aid = _element_automation_id(node)
+            if aid == "recommend-list":
+                return True
+            if node is not root_el and _element_control_type(node) == CT_DOCUMENT:
+                # Never descend into nested iframe documents (e.g. c-resume drawer)
+                return True
+            return False
+
         for desc in iter_raw_descendants(
             root_el,
             walker=walker,
@@ -2939,7 +3023,7 @@ def extract_recommend_job_dropdown_options(
             if id(desc) in rec_list_nodes or (sel_id and id(desc) == sel_id):
                 continue
             ct = _element_control_type(desc)
-            if ct not in (CT_LIST_ITEM, CT_MENU_ITEM, CT_BUTTON, CT_GROUP, CT_TEXT):
+            if ct not in (CT_LIST_ITEM, CT_MENU_ITEM, CT_BUTTON, CT_GROUP):
                 continue
             if _element_is_offscreen(desc):
                 continue
@@ -2950,17 +3034,18 @@ def extract_recommend_job_dropdown_options(
                 continue
 
             action = _element_legacy_default_action(desc).strip().lower()
+            ancestor_click = ("祖先" in action) or ("ancestor" in action)
+            if ancestor_click:
+                # Chromium sets "点击祖先实体" on non-interactive wrappers & resume list items
+                continue
+            explicit_click = action in ("点击", "按", "click", "press", "选择", "select")
             if is_strict_item:
-                if action and action not in ("点击", "按", "click", "press", "选择", "select"):
+                if action and not explicit_click:
                     continue
             else:
-                clickable = (
-                    ct == CT_BUTTON
-                    or action in ("点击", "按", "click", "press", "选择", "select")
-                    or _supports_invoke(desc)
-                )
-                # For CT_TEXT / non-invokable CT_GROUP inside popover, allow only single-row leaf texts
-                if not clickable and ct != CT_TEXT:
+                # Non-strict CT_GROUP/CT_BUTTON fallback requires explicit click action (never bare InvokePattern
+                # since Electron reports InvokePattern=True on passive page containers/banners).
+                if not explicit_click:
                     continue
 
             has_greeting_btn = False
@@ -2968,18 +3053,17 @@ def extract_recommend_job_dropdown_options(
             item_name = " ".join(_element_name(desc).split()).strip()
             if item_name:
                 txts.append(item_name)
-            if ct != CT_TEXT:
-                for child in iter_raw_descendants(desc, walker=walker, max_nodes=40):
-                    cct = _element_control_type(child)
-                    if cct == CT_BUTTON:
-                        bname = _element_name(child).strip()
-                        if bname in GREETING_BUTTON_NAMES:
-                            has_greeting_btn = True
-                            break
-                    elif cct == CT_TEXT:
-                        t = " ".join(_element_name(child).split()).strip()
-                        if t and t not in txts:
-                            txts.append(t)
+            for child in iter_raw_descendants(desc, walker=walker, max_nodes=40):
+                cct = _element_control_type(child)
+                if cct == CT_BUTTON:
+                    bname = _element_name(child).strip()
+                    if bname in GREETING_BUTTON_NAMES:
+                        has_greeting_btn = True
+                        break
+                elif cct == CT_TEXT:
+                    t = " ".join(_element_name(child).split()).strip()
+                    if t and t not in txts:
+                        txts.append(t)
             if has_greeting_btn or not txts:
                 continue
 
@@ -2990,15 +3074,23 @@ def extract_recommend_job_dropdown_options(
                 and not t.isdigit()
                 and t not in ignore_exact_labels
                 and not filter_label_re.match(t)
+                and not _is_non_job_notice_label(t)
             ]
             if not non_badge:
                 continue
 
             main_label = max(non_badge, key=len)
-            if main_label in ignore_exact_labels or len(main_label) < 2 or filter_label_re.match(main_label):
+            if (
+                main_label in ignore_exact_labels
+                or len(main_label) < 2
+                or filter_label_re.match(main_label)
+                or _is_non_job_notice_label(main_label)
+            ):
                 continue
             # Avoid capturing an entire container that concatenated multiple job rows
             if not is_strict_item and (len(txts) > 6 or len(main_label) > 120):
+                continue
+            if not is_strict_item and not _looks_like_job_option_label(main_label):
                 continue
 
             badges = [t for t in txts if t != main_label]
@@ -8234,24 +8326,57 @@ class BossElectronAdapter:
                     seen_el_ids.add(id(ch.element))
                     roots.append(ch.element)
             for doc in (getattr(self, "bound_documents", None) or ()):
+                doc_url = str(getattr(doc, "url", "") or "").lower()
+                if "/c-resume" in doc_url or "/resume/" in doc_url:
+                    continue
                 el = getattr(doc, "element", None)
                 if el is not None and id(el) not in seen_el_ids:
                     seen_el_ids.add(id(el))
                     roots.append(el)
             return roots
 
-        def _poll_dropdown_options(cur_rec_doc: Any, sel_el: Any, cur_walker: Any, timeout_s: float) -> tuple[list[dict[str, Any]], Any]:
+        def _option_sig(opt: dict[str, Any]) -> tuple[str, int, int, int, int]:
+            ob = opt.get("bounds") or {}
+            return (
+                str(opt.get("label") or ""),
+                int(ob.get("x") or 0),
+                int(ob.get("y") or 0),
+                int(ob.get("width") or 0),
+                int(ob.get("height") or 0),
+            )
+
+        def _filter_pre_open_noise(
+            opts: list[dict[str, Any]],
+            noise_sigs: set[tuple[str, int, int, int, int]],
+        ) -> list[dict[str, Any]]:
+            if not opts or not noise_sigs:
+                return opts
+            filtered = [o for o in opts if _option_sig(o) not in noise_sigs]
+            return filtered
+
+        def _poll_dropdown_options(
+            cur_rec_doc: Any,
+            sel_el: Any,
+            cur_walker: Any,
+            timeout_s: float,
+            *,
+            noise_sigs: set[tuple[str, int, int, int, int]] | None = None,
+        ) -> tuple[list[dict[str, Any]], Any]:
             opts: list[dict[str, Any]] = []
             deadline = monotonic_fn() + max(0.2, float(timeout_s))
             active_doc = cur_rec_doc
+            active_noise = noise_sigs or set()
             while True:
                 sleep_fn(min(0.22, max(0.05, poll_interval_s)))
                 extra = _collect_extra_roots(active_doc)
-                opts = extract_recommend_job_dropdown_options(
-                    active_doc.element,
-                    job_selector=sel_el,
-                    walker=cur_walker,
-                    extra_roots=extra,
+                opts = _filter_pre_open_noise(
+                    extract_recommend_job_dropdown_options(
+                        active_doc.element,
+                        job_selector=sel_el,
+                        walker=cur_walker,
+                        extra_roots=extra,
+                    ),
+                    active_noise,
                 )
                 if not opts:
                     try:
@@ -8260,11 +8385,14 @@ class BossElectronAdapter:
                         if refreshed_layers is not None and refreshed_layers.recommend_frame is not None:
                             active_doc = refreshed_layers.recommend_frame
                             extra2 = _collect_extra_roots(active_doc)
-                            opts = extract_recommend_job_dropdown_options(
-                                active_doc.element,
-                                job_selector=sel_el,
-                                walker=cur_walker,
-                                extra_roots=extra2,
+                            opts = _filter_pre_open_noise(
+                                extract_recommend_job_dropdown_options(
+                                    active_doc.element,
+                                    job_selector=sel_el,
+                                    walker=cur_walker,
+                                    extra_roots=extra2,
+                                ),
+                                active_noise,
                             )
                     except Exception:
                         pass
@@ -8404,122 +8532,6 @@ class BossElectronAdapter:
                     last_reason = "job_selector_not_found"
                     continue
 
-            # Open top job selector dropdown with multi-strategy escalation:
-            # 1) UIA Invoke/Legacy (with stale-handle rebind)
-            # 2) If UIA succeeded silently yet dropdown options are still empty -> safe mixed-DPI bounds/render click
-            # 3) If still empty -> inner title/arrow trigger click inside job_selector
-            open_ok = False
-            open_route = "uia"
-            open_err: Exception | None = None
-            options: list[dict[str, Any]] = []
-            try:
-                self.dispatch_action(selector_el)
-                open_ok = True
-                tried_open_routes.append(f"a{attempt}:uia")
-            except Exception as exc:
-                open_err = exc
-                if self._is_uia_stale_or_dispatch_error(exc):
-                    # Discard stale UIA refs, re-bind window & recommend_frame, re-enumerate live header
-                    try:
-                        state_info = self.detect_state(ax_timeout_s=0.4)
-                    except Exception:
-                        state_info = None
-                    if isinstance(state_info, dict) and str(state_info.get("state") or "workbench_ready") != "workbench_ready":
-                        return {
-                            "ok": False,
-                            "switched": False,
-                            "already_selected": False,
-                            "reason": f"boss_not_ready:{state_info.get('state')}",
-                            "current_job_title": last_current_title,
-                            "cards_count": 0,
-                            "attempts": attempt,
-                        }
-                    layers = getattr(self, "bound_layers", None)
-                    fresh_rec_doc = layers.recommend_frame if layers is not None else None
-                    if fresh_rec_doc is not None and fresh_rec_doc.element is not None:
-                        rec_doc = fresh_rec_doc
-                        walker = self._resolve_walker()
-                        hdr_fresh = self._extract_live_recommend_header(rec_doc, walker=walker)
-                        fresh_title = str(hdr_fresh.get("current_job_title") or "")
-                        if fresh_title:
-                            current_title = fresh_title
-                            last_current_title = fresh_title
-                            if match_recommend_job_title(fresh_title, target) > 0:
-                                cards = self.extract_recommend_cards(rec_doc, walker=walker)
-                                return {
-                                    "ok": True,
-                                    "switched": False,
-                                    "already_selected": True,
-                                    "reason": "already_selected",
-                                    "current_job_title": fresh_title,
-                                    "cards_count": len(cards),
-                                    "attempts": attempt,
-                                }
-                        fresh_selector = hdr_fresh.get("job_selector")
-                        if _is_live_element(fresh_selector):
-                            selector_el = fresh_selector
-                            try:
-                                self.dispatch_action(selector_el)
-                                open_ok = True
-                                open_route = "uia_rebind"
-                                tried_open_routes.append(f"a{attempt}:uia_rebind")
-                            except Exception as exc2:
-                                open_err = exc2
-                                if self._is_uia_stale_or_dispatch_error(exc2):
-                                    clicked, click_route = self._click_element_bounds_safe(selector_el, walker=walker)
-                                    if clicked:
-                                        open_ok = True
-                                        open_route = f"bounds_fallback:{click_route}"
-                                        tried_open_routes.append(f"a{attempt}:{open_route}")
-                        elif _is_live_element(selector_el):
-                            clicked, click_route = self._click_element_bounds_safe(selector_el, walker=walker)
-                            if clicked:
-                                open_ok = True
-                                open_route = f"bounds_fallback:{click_route}"
-                                tried_open_routes.append(f"a{attempt}:{open_route}")
-
-            if not open_ok:
-                last_reason = f"job_selector_open_failed:{open_err}"
-                continue
-
-            options, rec_doc = _poll_dropdown_options(rec_doc, selector_el, walker, 0.9)
-
-            # Strategy 2: UIA Invoke on outer CT_GROUP often returns S_OK without opening Vue/BOSS dropdown.
-            # Escalate immediately to verified mixed-DPI bounds/render click on job_selector!
-            if not options and not open_route.startswith("bounds_fallback"):
-                clicked, click_route = self._click_element_bounds_safe(selector_el, walker=walker)
-                if clicked:
-                    open_route = f"bounds_after_empty:{click_route}"
-                    tried_open_routes.append(f"a{attempt}:{open_route}")
-                    options, rec_doc = _poll_dropdown_options(rec_doc, selector_el, walker, 0.9)
-
-            # Strategy 3: Click inner title text / arrow button inside job_selector
-            if not options:
-                inner_triggers = _find_inner_selector_triggers(selector_el, current_title, walker)
-                for idx_t, trig in enumerate(inner_triggers):
-                    trig_ok = False
-                    trig_route = ""
-                    clicked, click_route = self._click_element_bounds_safe(trig, walker=walker)
-                    if clicked:
-                        trig_ok = True
-                        trig_route = f"inner_bounds_{idx_t}:{click_route}"
-                    else:
-                        with contextlib.suppress(Exception):
-                            self.dispatch_action(trig)
-                            trig_ok = True
-                            trig_route = f"inner_uia_{idx_t}"
-                    if trig_ok:
-                        open_route = trig_route
-                        tried_open_routes.append(f"a{attempt}:{trig_route}")
-                        options, rec_doc = _poll_dropdown_options(rec_doc, selector_el, walker, 0.8)
-                        if options:
-                            break
-
-            last_open_route = open_route
-            if not options:
-                last_reason = "job_selector_dropdown_empty"
-                continue
-
             def _pick_best_option(opts: list[dict[str, Any]]) -> dict[str, Any] | None:
                 chosen: dict[str, Any] | None = None
                 chosen_rank: tuple[int, int, int] = (0, 0, 0)
@@ -8533,14 +8545,186 @@ class BossElectronAdapter:
                         chosen = opt
                 return chosen
 
-            best_opt = _pick_best_option(options)
-            if best_opt is None:
-                # Close dropdown cleanly before returning
+            # Snapshot pre-open candidates BEFORE clicking selector_el so pre-existing page widgets
+            # (banners/notices/drawers) can never masquerade as an opened dropdown and skip open_route.
+            pre_open_options = extract_recommend_job_dropdown_options(
+                rec_doc.element,
+                job_selector=selector_el,
+                walker=walker,
+                extra_roots=_collect_extra_roots(rec_doc),
+            )
+            pre_open_noise_sigs: set[tuple[str, int, int, int, int]] = set()
+            open_ok = False
+            open_route = "uia"
+            open_err: Exception | None = None
+            options: list[dict[str, Any]] = []
+
+            if pre_open_options:
+                if _pick_best_option(pre_open_options) is not None:
+                    open_ok = True
+                    open_route = "already_open"
+                    tried_open_routes.append(f"a{attempt}:already_open")
+                    options = pre_open_options
+                elif current_title and any(
+                    match_recommend_job_title(str(o.get("label") or ""), current_title) > 0
+                    for o in pre_open_options
+                ):
+                    # Dropdown is already genuinely open (contains current job), keep as real options
+                    open_ok = True
+                    open_route = "already_open"
+                    tried_open_routes.append(f"a{attempt}:already_open")
+                    options = pre_open_options
+                else:
+                    # Pre-existing non-job elements below selector: exclude as noise so open_route runs
+                    pre_open_noise_sigs = {_option_sig(o) for o in pre_open_options}
+
+            if not options:
+                # Open top job selector dropdown with multi-strategy escalation:
+                # 1) UIA Invoke/Legacy (with stale-handle rebind)
+                # 2) If UIA succeeded silently yet dropdown options are still empty -> safe mixed-DPI bounds/render click
+                # 3) If still empty -> inner title/arrow trigger click inside job_selector
                 try:
                     self.dispatch_action(selector_el)
-                except Exception:
-                    with contextlib.suppress(Exception):
-                        self._click_element_bounds_safe(selector_el, walker=walker)
+                    open_ok = True
+                    tried_open_routes.append(f"a{attempt}:uia")
+                except Exception as exc:
+                    open_err = exc
+                    if self._is_uia_stale_or_dispatch_error(exc):
+                        # Discard stale UIA refs, re-bind window & recommend_frame, re-enumerate live header
+                        try:
+                            state_info = self.detect_state(ax_timeout_s=0.4)
+                        except Exception:
+                            state_info = None
+                        if isinstance(state_info, dict) and str(state_info.get("state") or "workbench_ready") != "workbench_ready":
+                            return {
+                                "ok": False,
+                                "switched": False,
+                                "already_selected": False,
+                                "reason": f"boss_not_ready:{state_info.get('state')}",
+                                "current_job_title": last_current_title,
+                                "cards_count": 0,
+                                "attempts": attempt,
+                                "open_route": open_route,
+                                "tried_open_routes": list(tried_open_routes),
+                                "option_route": "",
+                                "elapsed_s": round(monotonic_fn() - overall_started, 3),
+                            }
+                        layers = getattr(self, "bound_layers", None)
+                        fresh_rec_doc = layers.recommend_frame if layers is not None else None
+                        if fresh_rec_doc is not None and fresh_rec_doc.element is not None:
+                            rec_doc = fresh_rec_doc
+                            walker = self._resolve_walker()
+                            hdr_fresh = self._extract_live_recommend_header(rec_doc, walker=walker)
+                            fresh_title = str(hdr_fresh.get("current_job_title") or "")
+                            if fresh_title:
+                                current_title = fresh_title
+                                last_current_title = fresh_title
+                                if match_recommend_job_title(fresh_title, target) > 0:
+                                    cards = self.extract_recommend_cards(rec_doc, walker=walker)
+                                    return {
+                                        "ok": True,
+                                        "switched": False,
+                                        "already_selected": True,
+                                        "reason": "already_selected",
+                                        "current_job_title": fresh_title,
+                                        "cards_count": len(cards),
+                                        "attempts": attempt,
+                                        "open_route": "",
+                                        "option_route": "",
+                                        "elapsed_s": round(monotonic_fn() - overall_started, 3),
+                                    }
+                            fresh_selector = hdr_fresh.get("job_selector")
+                            if _is_live_element(fresh_selector):
+                                selector_el = fresh_selector
+                                try:
+                                    self.dispatch_action(selector_el)
+                                    open_ok = True
+                                    open_route = "uia_rebind"
+                                    tried_open_routes.append(f"a{attempt}:uia_rebind")
+                                except Exception as exc2:
+                                    open_err = exc2
+                                    if self._is_uia_stale_or_dispatch_error(exc2):
+                                        clicked, click_route = self._click_element_bounds_safe(selector_el, walker=walker)
+                                        if clicked:
+                                            open_ok = True
+                                            open_route = f"bounds_fallback:{click_route}"
+                                            tried_open_routes.append(f"a{attempt}:{open_route}")
+                            elif _is_live_element(selector_el):
+                                clicked, click_route = self._click_element_bounds_safe(selector_el, walker=walker)
+                                if clicked:
+                                    open_ok = True
+                                    open_route = f"bounds_fallback:{click_route}"
+                                    tried_open_routes.append(f"a{attempt}:{open_route}")
+
+                if not open_ok:
+                    last_reason = f"job_selector_open_failed:{open_err}"
+                    continue
+
+                options, rec_doc = _poll_dropdown_options(
+                    rec_doc, selector_el, walker, 0.9, noise_sigs=pre_open_noise_sigs
+                )
+
+                # Strategy 2: UIA Invoke on outer CT_GROUP often returns S_OK without opening Vue/BOSS dropdown.
+                # Escalate immediately to verified mixed-DPI bounds/render click on job_selector!
+                if not options and not open_route.startswith("bounds_fallback"):
+                    clicked, click_route = self._click_element_bounds_safe(selector_el, walker=walker)
+                    if clicked:
+                        open_route = f"bounds_after_empty:{click_route}"
+                        tried_open_routes.append(f"a{attempt}:{open_route}")
+                        options, rec_doc = _poll_dropdown_options(
+                            rec_doc, selector_el, walker, 0.9, noise_sigs=pre_open_noise_sigs
+                        )
+
+                # Strategy 3: Click inner title text / arrow button inside job_selector
+                if not options:
+                    inner_triggers = _find_inner_selector_triggers(selector_el, current_title, walker)
+                    for idx_t, trig in enumerate(inner_triggers):
+                        trig_ok = False
+                        trig_route = ""
+                        clicked, click_route = self._click_element_bounds_safe(trig, walker=walker)
+                        if clicked:
+                            trig_ok = True
+                            trig_route = f"inner_bounds_{idx_t}:{click_route}"
+                        else:
+                            with contextlib.suppress(Exception):
+                                self.dispatch_action(trig)
+                                trig_ok = True
+                                trig_route = f"inner_uia_{idx_t}"
+                        if trig_ok:
+                            open_route = trig_route
+                            tried_open_routes.append(f"a{attempt}:{trig_route}")
+                            options, rec_doc = _poll_dropdown_options(
+                                rec_doc, selector_el, walker, 0.8, noise_sigs=pre_open_noise_sigs
+                            )
+                            if options:
+                                break
+
+            last_open_route = open_route
+            if not options:
+                last_reason = "job_selector_dropdown_empty"
+                continue
+
+            option_labels = [
+                " ".join(str(o.get("label") or "").split()).strip()[:120]
+                for o in options[:20]
+                if str(o.get("label") or "").strip()
+            ]
+            best_opt = _pick_best_option(options)
+            if best_opt is None:
+                # Close dropdown cleanly before returning (Escape first, then selector toggle fallback)
+                closed_dropdown = False
+                with contextlib.suppress(Exception):
+                    win_close = getattr(self, "bound_window", None)
+                    bg_esc = getattr(getattr(self, "backend", None), "send_escape_key_to_renderer", None)
+                    if win_close is not None and callable(bg_esc):
+                        bg_esc(win_close.hwnd, all_renderers=True)
+                        closed_dropdown = True
+                if not closed_dropdown:
+                    try:
+                        self.dispatch_action(selector_el)
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            self._click_element_bounds_safe(selector_el, walker=walker)
                 return {
                     "ok": False,
                     "switched": False,
@@ -8549,8 +8733,13 @@ class BossElectronAdapter:
                     "target_job_title": target,
                     "current_job_title": current_title,
                     "options_count": len(options),
+                    "option_labels": option_labels,
                     "cards_count": 0,
                     "attempts": attempt,
+                    "open_route": open_route,
+                    "tried_open_routes": list(tried_open_routes),
+                    "option_route": "",
+                    "elapsed_s": round(monotonic_fn() - overall_started, 3),
                 }
 
             prev_cards = self.extract_recommend_cards(rec_doc, walker=walker)
@@ -8570,10 +8759,14 @@ class BossElectronAdapter:
                     layers_opt = getattr(self, "bound_layers", None)
                     if layers_opt is not None and layers_opt.recommend_frame is not None:
                         rec_doc = layers_opt.recommend_frame
-                    fresh_opts = extract_recommend_job_dropdown_options(
-                        rec_doc.element,
-                        job_selector=selector_el,
-                        walker=self._resolve_walker(),
+                    fresh_opts = _filter_pre_open_noise(
+                        extract_recommend_job_dropdown_options(
+                            rec_doc.element,
+                            job_selector=selector_el,
+                            walker=self._resolve_walker(),
+                            extra_roots=_collect_extra_roots(rec_doc),
+                        ),
+                        pre_open_noise_sigs,
                     )
                     fresh_best = _pick_best_option(fresh_opts) if fresh_opts else None
                     if fresh_best is not None:

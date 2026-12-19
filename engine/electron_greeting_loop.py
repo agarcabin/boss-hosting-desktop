@@ -3817,6 +3817,11 @@ class ElectronGreetingLoop:
                 )
                 if sw_res.get("ok"):
                     self._recommend_job_synced = True
+                opt_labels_suffix = (
+                    f" option_labels={sw_res.get('option_labels')!r}"
+                    if (not sw_res.get("ok") and sw_res.get("option_labels"))
+                    else ""
+                )
                 self._emit_log(
                     "info" if sw_res.get("ok") else "warning",
                     (
@@ -3825,7 +3830,7 @@ class ElectronGreetingLoop:
                         f"current={sw_res.get('current_job_title')!r} cards={sw_res.get('cards_count')} "
                         f"options={sw_res.get('options_count', 0)} open_route={sw_res.get('open_route') or '-'} "
                         f"option_route={sw_res.get('option_route') or '-'} elapsed={sw_res.get('elapsed_s', 0)}s "
-                        f"reason={sw_res.get('reason')}"
+                        f"reason={sw_res.get('reason')}{opt_labels_suffix}"
                     ),
                 )
                 nav_result["job_switch"] = sw_res
@@ -3945,6 +3950,11 @@ class ElectronGreetingLoop:
                 )
                 if not isinstance(sw_res, dict):
                     sw_res = {"ok": False, "reason": "invalid_select_recommend_job_response"}
+                opt_labels_suffix = (
+                    f" option_labels={sw_res.get('option_labels')!r}"
+                    if (not sw_res.get("ok") and sw_res.get("option_labels"))
+                    else ""
+                )
                 self._emit_log(
                     "info" if sw_res.get("ok") else "warning",
                     (
@@ -3952,8 +3962,8 @@ class ElectronGreetingLoop:
                         f"switched={sw_res.get('switched')} already={sw_res.get('already_selected')} "
                         f"target={target!r} current={sw_res.get('current_job_title')!r} "
                         f"cards={sw_res.get('cards_count')} options={sw_res.get('options_count', 0)} "
-                        f"open_route={sw_res.get('open_route') or '-'} elapsed={sw_res.get('elapsed_s', 0)}s "
-                        f"reason={sw_res.get('reason')}"
+                        f"open_route={sw_res.get('open_route') or '-'} option_route={sw_res.get('option_route') or '-'} "
+                        f"elapsed={sw_res.get('elapsed_s', 0)}s reason={sw_res.get('reason')}{opt_labels_suffix}"
                     ),
                 )
                 if not sw_res.get("ok"):
