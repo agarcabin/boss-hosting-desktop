@@ -37,6 +37,23 @@ describe('item 92 desktop record metadata display contracts', () => {
     assert.equal(bossNativeStar.displayName, '张*');
     assert.equal(bossNativeStar.maskedSource, false);
 
+    // Composite-identity BOSS Electron records (without native conversation_key) must NOT be flagged legacyMissing
+    const compositeNew = replyRecordView({
+      id: 'r-composite',
+      timestamp: '2026-12-20 00:55:23',
+      sent_at: '2026-12-20T00:55:23+08:00',
+      candidate_alias: 'xiix',
+      candidate_name: 'xiix',
+      conversation_key: null,
+      conversation_id: 'composite-xiix-job1',
+      job_title: '24 元/小时+年底结清+装配普工',
+      question_summary: '请问怎么上班',
+      reply_text: '您好，这边为您介绍',
+      knowledge_track: '公开轨 (external)',
+    });
+    assert.equal(compositeNew.displayName, 'xiix');
+    assert.equal(compositeNew.legacyMissing, false);
+
     const legacy: SentReplyRecordItem = {
       id: 'r-old',
       timestamp: '2026-12-14 09:30:00',
@@ -120,7 +137,8 @@ describe('item 92 desktop record metadata display contracts', () => {
     const metaSrc = readFileSync(resolve(desktopRoot, 'src/lib/recordMeta.ts'), 'utf-8');
     const typesSrc = readFileSync(resolve(desktopRoot, 'src/types/ipc.ts'), 'utf-8');
     assert.ok(replySrc.includes('replyRecordView'));
-    assert.ok(replySrc.includes('历史记录未含完整姓名/会话标识'));
+    assert.ok(!replySrc.includes('历史记录未含完整姓名/会话标识'));
+    assert.ok(replySrc.includes('早期记录信息较少'));
     assert.ok(!replySrc.includes('来源已脱敏'));
     assert.ok(greetingSrc.includes('greetingRecordView'));
     assert.ok(greetingSrc.includes('view.chatLinkLabel'));

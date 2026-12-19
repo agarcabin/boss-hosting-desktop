@@ -1010,6 +1010,7 @@ class FollowUpController:
             source_name_masked=linkage["source_name_masked"],
             account_key=linkage["account_key"],
             conversation_key=linkage["conversation_key"],
+            conversation_id=conv_id,
             candidate_uid=linkage["candidate_uid"],
             job_title=job_title,
             question_summary="[对方已读未回 · 自动跟进]",

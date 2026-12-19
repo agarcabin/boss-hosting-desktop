@@ -295,6 +295,8 @@ export function replyRecordView(
     | 'candidate_alias'
     | 'source_name_masked'
     | 'conversation_key'
+    | 'conversation_id'
+    | 'candidate_uid'
     | 'sent_at'
     | 'timestamp'
     | 'reply_source'
@@ -316,12 +318,18 @@ export function replyRecordView(
     rec.candidate_alias,
   );
   const hasName = exactName.length > 0;
+  const hasConversationId = Boolean(
+    (typeof rec.conversation_key === 'string' && rec.conversation_key.trim()) ||
+      (typeof rec.conversation_id === 'string' && rec.conversation_id.trim()) ||
+      (typeof rec.candidate_uid === 'string' && rec.candidate_uid.trim()),
+  );
+  const hasSentAt = typeof rec.sent_at === 'string' && rec.sent_at.trim().length > 0;
   const rawTime =
     (typeof rec.sent_at === 'string' && rec.sent_at.trim()) || rec.timestamp;
   return {
     displayName: hasName ? exactName : MISSING_NAME_PLACEHOLDER,
     maskedSource: false,
-    legacyMissing: !hasName || !rec.conversation_key,
+    legacyMissing: !hasName || (!hasConversationId && !hasSentAt),
     timeText: formatDisplayTimestamp(rawTime) || rawTime,
     source: formatReplySource(rec.reply_source ?? rec.source),
     exchanged: resolveExchangedInfo(rec),

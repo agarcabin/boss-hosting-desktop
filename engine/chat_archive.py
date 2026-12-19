@@ -300,3 +300,49 @@ class ChatArchive:
                             (attempts + 1, now + min(600, 5 * 2 ** min(attempts, 7)), scope, conv_id),
                         )
             return delivered
+
+    def read_conversation_messages(self, scope: str, conversation_key: str) -> list[dict]:
+        """Read-only lookup of locally stored bubbles for a given scope + conversation_key."""
+        if not scope or not conversation_key or not self.path.exists():
+            return []
+        try:
+            with closing(sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=1.5)) as db:
+                rows = db.execute(
+                    "SELECT id, payload FROM bubbles WHERE scope=? AND payload IS NOT NULL ORDER BY rowid ASC",
+                    (scope,),
+                ).fetchall()
+        except sqlite3.Error:
+            return []
+        matched: list[dict] = []
+        for msg_id, blob in rows:
+            try:
+                rec = json.loads(self.cipher.unprotect(blob))
+            except Exception:
+                continue
+            if not isinstance(rec, dict) or rec.get("conversation_key") != conversation_key:
+                continue
+            content = str(rec.get("content") or "").strip()
+            if not content and rec.get("kind") != "text":
+                kind_lbl = str(rec.get("kind") or "消息")
+                content = f"[{kind_lbl}]"
+            if not content:
+                continue
+            matched.append(
+                {
+                    "client_message_id": str(rec.get("client_message_id") or msg_id),
+                    "direction": str(rec.get("direction") or "candidate"),
+                    "kind": str(rec.get("kind") or "text"),
+                    "reply_source": (
+                        "auto_rag"
+                        if rec.get("source") == "auto"
+                        else ("candidate" if rec.get("direction") == "candidate" else "manual")
+                    ),
+                    "content": content,
+                    "sent_at": rec.get("sent_at"),
+                    "sent_at_text": rec.get("sent_at_text"),
+                    "observed_at": rec.get("observed_at"),
+                    "source_sequence": rec.get("source_sequence"),
+                    "source_kind": "chat_archive",
+                }
+            )
+        return matched

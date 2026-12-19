@@ -738,9 +738,192 @@ class ElectronAutoReplyController:
                 updated_at TEXT NOT NULL,
                 PRIMARY KEY (record_owner, dedup_key)
             );
+
+            CREATE TABLE IF NOT EXISTS conversation_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                record_owner TEXT NOT NULL DEFAULT '',
+                conv_id TEXT NOT NULL DEFAULT '',
+                conversation_key TEXT NOT NULL DEFAULT '',
+                candidate_uid TEXT NOT NULL DEFAULT '',
+                candidate_name TEXT NOT NULL DEFAULT '',
+                job_title TEXT NOT NULL DEFAULT '',
+                client_message_id TEXT NOT NULL,
+                direction TEXT NOT NULL DEFAULT 'candidate',
+                kind TEXT NOT NULL DEFAULT 'text',
+                reply_source TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                sent_at_text TEXT NOT NULL DEFAULT '',
+                sent_at TEXT NOT NULL DEFAULT '',
+                observed_at TEXT NOT NULL DEFAULT '',
+                sequence_no INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                UNIQUE(record_owner, client_message_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_conv_messages_lookup
+                ON conversation_messages(record_owner, conv_id, conversation_key, candidate_name);
             """
         )
         return db
+
+    def record_conversation_messages(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        conv_id: str = "",
+        conversation_key: str = "",
+        candidate_uid: str = "",
+        candidate_name: str = "",
+        job_title: str = "",
+        record_owner: str = "",
+    ) -> int:
+        """Persist observed & sent chat messages locally in ``reply.sqlite3::conversation_messages``.
+
+        Works for both native-ID and composite-ID BOSS Electron conversations so HR can always
+        inspect a candidate's complete multi-turn chat history offline or online.
+        """
+        if not messages:
+            return 0
+        eff_owner = str(record_owner or "").strip()
+        eff_conv_id = str(conv_id or "").strip()
+        eff_conv_key = str(conversation_key or "").strip()
+        eff_uid = str(candidate_uid or "").strip()
+        eff_name = " ".join(str(candidate_name or "").split()).strip()[:128]
+        if eff_name in ("候选人", "当前候选人", "未知候选人"):
+            eff_name = ""
+        eff_job = " ".join(str(job_title or "").split()).strip()[:160]
+        now_iso = self._clock().astimezone().replace(microsecond=0).isoformat()
+        rows_to_upsert: list[tuple[Any, ...]] = []
+        for idx, msg in enumerate(messages):
+            if not isinstance(msg, dict):
+                continue
+            content = str(msg.get("content") or msg.get("text") or "").strip()
+            if not content:
+                continue
+            direction = str(msg.get("direction") or msg.get("role") or "candidate").strip().lower()
+            if direction not in ("candidate", "recruiter", "system"):
+                direction = "candidate"
+            kind = str(msg.get("kind") or "text").strip().lower() or "text"
+            raw_src = str(msg.get("reply_source") or msg.get("source") or "").strip().lower()
+            if direction == "candidate":
+                reply_source = "candidate"
+            elif raw_src in ("auto_rag", "auto_followup", "auto", "fallback", "greeting", "hosting"):
+                reply_source = raw_src
+            else:
+                reply_source = "manual"
+            sent_at = str(msg.get("sent_at") or msg.get("message_time") or "").strip()
+            sent_at_text = str(msg.get("sent_at_text") or "").strip()
+            observed_at = str(msg.get("observed_at") or sent_at or now_iso).strip()
+            cmid = str(msg.get("client_message_id") or "").strip()
+            if not cmid:
+                seed = f"{eff_conv_id or eff_conv_key or eff_name}|{idx}|{direction}|{kind}|{content}|{sent_at or sent_at_text}"
+                cmid = "local-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24]
+            rows_to_upsert.append(
+                (
+                    eff_owner,
+                    eff_conv_id,
+                    eff_conv_key,
+                    eff_uid,
+                    eff_name,
+                    eff_job,
+                    cmid,
+                    direction,
+                    kind,
+                    reply_source,
+                    content[:2000],
+                    sent_at_text[:64],
+                    sent_at[:64],
+                    observed_at[:64],
+                    int(msg.get("source_sequence") if msg.get("source_sequence") is not None else idx),
+                    now_iso,
+                )
+            )
+        if not rows_to_upsert:
+            return 0
+        try:
+            with contextlib.closing(self._open_reply_ledger_db()) as db, db:
+                db.executemany(
+                    """
+                    INSERT INTO conversation_messages (
+                        record_owner, conv_id, conversation_key, candidate_uid,
+                        candidate_name, job_title, client_message_id,
+                        direction, kind, reply_source, content,
+                        sent_at_text, sent_at, observed_at, sequence_no, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(record_owner, client_message_id) DO UPDATE SET
+                        conv_id = CASE WHEN excluded.conv_id <> '' THEN excluded.conv_id ELSE conversation_messages.conv_id END,
+                        conversation_key = CASE WHEN excluded.conversation_key <> '' THEN excluded.conversation_key ELSE conversation_messages.conversation_key END,
+                        candidate_uid = CASE WHEN excluded.candidate_uid <> '' THEN excluded.candidate_uid ELSE conversation_messages.candidate_uid END,
+                        candidate_name = CASE WHEN excluded.candidate_name <> '' THEN excluded.candidate_name ELSE conversation_messages.candidate_name END,
+                        job_title = CASE WHEN excluded.job_title <> '' THEN excluded.job_title ELSE conversation_messages.job_title END,
+                        reply_source = CASE
+                            WHEN conversation_messages.direction = 'recruiter' AND excluded.reply_source IN ('auto_rag', 'auto_followup', 'fallback', 'greeting')
+                            THEN excluded.reply_source
+                            ELSE conversation_messages.reply_source
+                        END,
+                        sent_at_text = CASE WHEN excluded.sent_at_text <> '' THEN excluded.sent_at_text ELSE conversation_messages.sent_at_text END,
+                        sent_at = CASE WHEN excluded.sent_at <> '' THEN excluded.sent_at ELSE conversation_messages.sent_at END
+                    """,
+                    rows_to_upsert,
+                )
+            return len(rows_to_upsert)
+        except Exception:
+            return 0
+
+    def lookup_conversation_id_map(self, record_owner: str = "") -> dict[tuple[str, str], str]:
+        """Build a read-only ``(candidate_name, job_title) -> conv_id`` index from ``reply.sqlite3``."""
+        mapping: dict[tuple[str, str], str] = {}
+        if not self.reply_db_path.exists():
+            return mapping
+        try:
+            with contextlib.closing(
+                sqlite3.connect(f"file:{self.reply_db_path}?mode=ro", uri=True, timeout=2.0)
+            ) as db:
+                db.row_factory = sqlite3.Row
+                tables = {
+                    r[0]
+                    for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "auto_sent_ledger" in tables:
+                    rows = db.execute(
+                        """
+                        SELECT candidate_name, job_title, conv_id, conversation_key
+                        FROM auto_sent_ledger
+                        WHERE (? = '' OR record_owner = '' OR record_owner = ?)
+                          AND candidate_name <> ''
+                          AND (conv_id <> '' OR conversation_key <> '')
+                        ORDER BY id DESC
+                        """,
+                        (record_owner, record_owner),
+                    ).fetchall()
+                    for r in rows:
+                        cname = str(r["candidate_name"] or "").strip()
+                        jtitle = str(r["job_title"] or "").strip()
+                        cid = str(r["conv_id"] or r["conversation_key"] or "").strip()
+                        if cname and cid:
+                            mapping.setdefault((cname, jtitle), cid)
+                            mapping.setdefault((cname, ""), cid)
+                if "conversation_messages" in tables:
+                    rows = db.execute(
+                        """
+                        SELECT candidate_name, job_title, conv_id, conversation_key
+                        FROM conversation_messages
+                        WHERE (? = '' OR record_owner = '' OR record_owner = ?)
+                          AND candidate_name <> ''
+                          AND (conv_id <> '' OR conversation_key <> '')
+                        ORDER BY id DESC
+                        """,
+                        (record_owner, record_owner),
+                    ).fetchall()
+                    for r in rows:
+                        cname = str(r["candidate_name"] or "").strip()
+                        jtitle = str(r["job_title"] or "").strip()
+                        cid = str(r["conv_id"] or r["conversation_key"] or "").strip()
+                        if cname and cid:
+                            mapping.setdefault((cname, jtitle), cid)
+                            mapping.setdefault((cname, ""), cid)
+        except Exception:
+            pass
+        return mapping
 
     def record_auto_sent_ledger(
         self,
@@ -1583,6 +1766,7 @@ class ElectronAutoReplyController:
         source_name_masked: bool | None = None,
         account_key: str | None = None,
         conversation_key: str | None = None,
+        conversation_id: str | None = None,
         candidate_uid: str | None = None,
         run_id: str | None = None,
         name_source: dict[str, Any] | None = None,
@@ -1625,6 +1809,14 @@ class ElectronAutoReplyController:
             raw_exact_name = ""
         display_name = raw_exact_name or None
         track_label = "公开轨 · 保底待核实" if needs_verification else "公开轨 (external)"
+        eff_conv_id = str(
+            conversation_id
+            or (name_source or {}).get("native_conversation_id")
+            or (name_source or {}).get("selected_row_id")
+            or (name_source or {}).get("conversation_id")
+            or conversation_key
+            or ""
+        ).strip()
         try:
             prefs = self._open_preferences()
             sent_list = prefs.data.setdefault("sent_replies", [])
@@ -1644,6 +1836,7 @@ class ElectronAutoReplyController:
                     "source_name_masked": False if display_name else None,
                     "account_key": account_key or None,
                     "conversation_key": conversation_key or None,
+                    "conversation_id": eff_conv_id or None,
                     "candidate_uid": candidate_uid or None,
                     "job_title": str(job_title or ""),
                     "question_summary": llm_client.redact_pii(question_summary)[:160],
@@ -1679,13 +1872,53 @@ class ElectronAutoReplyController:
         except Exception:
             pass
         self._update_conversation_exchange_flags(
-            keys=[conversation_key or "", candidate_uid or ""],
+            keys=[conversation_key or "", eff_conv_id, candidate_uid or ""],
             flags=resolved_details,
             record_owner=record_owner,
             candidate_uid=str(candidate_uid or ""),
             candidate_name=raw_exact_name,
             job_title=str(job_title or ""),
         )
+        # Ensure this turn is also indexed in local conversation_messages for instant modal lookup.
+        fallback_turn_msgs: list[dict[str, Any]] = []
+        clean_q = llm_client.redact_pii(str(question_summary or "")).strip()
+        clean_r = llm_client.redact_pii(str(reply_text or "")).strip()
+        if clean_q and not clean_q.startswith("["):
+            fallback_turn_msgs.append(
+                {
+                    "client_message_id": f"sent-q-{record_id}",
+                    "direction": "candidate",
+                    "kind": "text",
+                    "reply_source": "candidate",
+                    "content": clean_q,
+                    "sent_at": sent_at_iso,
+                    "observed_at": sent_at_iso,
+                    "source_sequence": 0,
+                }
+            )
+        if clean_r:
+            fallback_turn_msgs.append(
+                {
+                    "client_message_id": f"sent-r-{record_id}",
+                    "direction": "recruiter",
+                    "kind": "text",
+                    "reply_source": norm_reply_source,
+                    "content": clean_r,
+                    "sent_at": sent_at_iso,
+                    "observed_at": sent_at_iso,
+                    "source_sequence": 1,
+                }
+            )
+        if fallback_turn_msgs:
+            self.record_conversation_messages(
+                messages=fallback_turn_msgs,
+                conv_id=eff_conv_id,
+                conversation_key=str(conversation_key or ""),
+                candidate_uid=str(candidate_uid or ""),
+                candidate_name=raw_exact_name,
+                job_title=str(job_title or ""),
+                record_owner=record_owner,
+            )
 
     def _persist_handoff(
         self,
@@ -2123,6 +2356,34 @@ class ElectronAutoReplyController:
             and all(bool(str(m.get("native_id") or "").strip()) for m in raw_all if isinstance(m, dict))
         )
 
+        payload_msgs = self._build_full_ingest_messages(
+            dialog,
+            conv_id=conv_id or "conv-unknown",
+            automatic_ids=automatic_ids,
+            sent_reply_texts=sent_reply_texts,
+            auto_ledger_matcher=ledger_matcher,
+        )
+        if payload_msgs:
+            local_exact_name = " ".join(
+                str(
+                    dialog.get("source_candidate_name")
+                    or dialog.get("candidate_name")
+                    or ""
+                ).split()
+            ).strip()
+            local_job_title = " ".join(
+                str(dialog.get("source_job_title") or dialog.get("job_title") or "").split()
+            ).strip()
+            self.record_conversation_messages(
+                messages=payload_msgs,
+                conv_id=conv_id,
+                conversation_key=str(obs_linkage.get("conversation_key") or ""),
+                candidate_uid=str(obs_linkage.get("candidate_uid") or dialog.get("native_candidate_id") or ""),
+                candidate_name=local_exact_name,
+                job_title=local_job_title,
+                record_owner=obs_owner,
+            )
+
         ingest_called = False
         ingest_queued = False
         ingest_count = 0
@@ -2137,13 +2398,6 @@ class ElectronAutoReplyController:
         )
 
         if can_call_ingest and (force_ingest or not d06_covers_all):
-            payload_msgs = self._build_full_ingest_messages(
-                dialog,
-                conv_id=conv_id or "conv-unknown",
-                automatic_ids=automatic_ids,
-                sent_reply_texts=sent_reply_texts,
-                auto_ledger_matcher=ledger_matcher,
-            )
             if payload_msgs:
                 exact_name = " ".join(
                     str(
@@ -3355,6 +3609,7 @@ class ElectronAutoReplyController:
                 source_name_masked=linkage_pre["source_name_masked"],
                 account_key=linkage_pre["account_key"],
                 conversation_key=linkage_pre["conversation_key"],
+                conversation_id=conv_id,
                 candidate_uid=linkage_pre["candidate_uid"],
                 job_title=job_title,
                 question_summary="[已交换微信]",
@@ -3855,6 +4110,7 @@ class ElectronAutoReplyController:
             source_name_masked=linkage["source_name_masked"],
             account_key=linkage["account_key"],
             conversation_key=linkage["conversation_key"],
+            conversation_id=conv_id,
             candidate_uid=linkage["candidate_uid"],
             job_title=job_title,
             question_summary=question,

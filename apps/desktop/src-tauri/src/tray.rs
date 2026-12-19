@@ -166,11 +166,10 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
                             if ok {
-                                let on_sec = target == "secondary"
-                                    || val
-                                        .get("on_secondary_display")
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(false);
+                                let on_sec = val
+                                    .get("on_secondary_display")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(target == "secondary");
                                 let _ = crate::set_hud_bar_visible_inner(&app_handle, on_sec);
                                 let st = app_handle.state::<AppState>();
                                 st.dock.signal_reconcile();

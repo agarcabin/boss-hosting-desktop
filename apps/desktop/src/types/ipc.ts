@@ -605,6 +605,7 @@ export interface SentReplyRecordItem {
   source_name_masked?: boolean | null;
   account_key?: string | null;
   conversation_key?: string | null;
+  conversation_id?: string | null;
   candidate_uid?: string | null;
   job_title: string;
   question_summary: string;
@@ -682,6 +683,52 @@ export interface ReplyRecordsResult {
   reply_status?: ReplyHostingStatus;
 }
 
+export interface ReplyConversationMessage {
+  id: string;
+  direction: 'candidate' | 'recruiter' | 'system' | string;
+  kind?: string;
+  content: string;
+  reply_source?: 'hosting' | 'manual' | 'candidate' | 'system' | string;
+  reply_source_label?: string;
+  timestamp: string;
+  sent_at?: string | null;
+  source_kind?: string;
+}
+
+export interface ReplyConversationDetailRequest {
+  conversation_id?: string | null;
+  conversation_key?: string | null;
+  candidate_uid?: string | null;
+  candidate_name?: string | null;
+  job_title?: string | null;
+  record_id?: string | null;
+  records_account?: string | null;
+}
+
+export interface ReplyConversationDetailResult {
+  ok: boolean;
+  candidate_name: string;
+  job_title: string;
+  conversation_id?: string | null;
+  conversation_key?: string | null;
+  candidate_uid?: string | null;
+  wechat_exchanged?: boolean;
+  phone_exchanged?: boolean;
+  resume_exchanged?: boolean;
+  exchanged_wechat?: string | boolean | null;
+  exchanged_phone?: string | boolean | null;
+  exchanged_resume?: string | boolean | null;
+  messages: ReplyConversationMessage[];
+  total_messages: number;
+  handoff?: { reason: string; updated_at?: string } | null;
+  resume_record_id?: string | null;
+  has_resume_image?: boolean;
+  resume_record?: GreetingRecordItem | null;
+  sources_used?: string[];
+  cloud_synced?: boolean;
+  message?: string;
+}
+
 export interface HudStateEvent {
   visible: boolean;
   expanded?: boolean;
@@ -751,6 +798,7 @@ export interface ReplyQueueEvent {
 
 export interface TakeoverItem {
   id: string;
+  conversation_id?: string | null;
   candidate_alias: string;
   candidate_display_name?: string | null;
   candidate_name?: string | null;

@@ -423,6 +423,7 @@ class SidecarServer:
             "reply.mappings.save": self._rpc_reply_mappings_save,
             "reply.takeovers.list": self._rpc_reply_takeovers_list,
             "reply.records.list": self._rpc_reply_records_list,
+            "reply.conversation.detail": self._rpc_reply_conversation_detail,
             "followup.config.get": self._rpc_followup_config_get,
             "followup.config.save": self._rpc_followup_config_save,
             "followup.start": self._rpc_followup_start,
@@ -1363,6 +1364,8 @@ class SidecarServer:
                 raise protocol.ProtocolError(protocol.INTERNAL_ERROR, "greeting_records_read_failed") from None
             if method == "reply.records.list":
                 raise protocol.ProtocolError(protocol.INTERNAL_ERROR, "reply_records_read_failed") from None
+            if method == "reply.conversation.detail":
+                raise protocol.ProtocolError(protocol.INTERNAL_ERROR, "reply_conversation_read_failed") from None
             raise
         if not desktop_wire:
             return raw
@@ -5888,11 +5891,13 @@ class SidecarServer:
             # hold `_boss_ui_lock` (preventing contention with active hosting loops).
             if not physical and first_secondary is not None and os.name == "nt":
                 with contextlib.suppress(Exception):
-                    vdd_mod.sync_virtual_display_to_primary(
+                    align_res = vdd_mod.sync_virtual_display_to_primary(
                         monitors=monitors,
                         target_device=str(first_secondary.get("device") or "") or None,
                         logger=self.log,
                     )
+                    if isinstance(align_res, dict) and align_res.get("changed"):
+                        time.sleep(0.25)
 
             result = _bounded_switch_display("secondary")
             if physical or result.get("ok") or result.get("code") != "no_secondary_display":
@@ -5906,6 +5911,14 @@ class SidecarServer:
             except vdd_mod.VirtualDisplayError as exc:
                 code = str(exc)
                 return {**result, "code": code.split(":", 1)[0], "message": vdd_mod.describe_error(code)}
+            # Let Windows finish settling the newly attached extended monitor rects before moving BOSS
+            if callable(list_monitors):
+                settle_deadline = time.monotonic() + 2.0
+                while time.monotonic() < settle_deadline:
+                    fresh_mons = list(list_monitors())
+                    if any(not m.get("is_primary") for m in fresh_mons):
+                        break
+                    time.sleep(0.1)
             return _bounded_switch_display("secondary")
         except Exception as exc:
             self.log("warn", "boss_electron", f"switch_to_secondary_display_error={type(exc).__name__}:{exc}")
@@ -6503,6 +6516,10 @@ class SidecarServer:
             if hasattr(self.auto_reply_controller, "load_conversation_exchange_map"):
                 with contextlib.suppress(Exception):
                     ex_status_map.update(self.auto_reply_controller.load_conversation_exchange_map(record_owner=account_key))
+            conv_id_map: dict[tuple[str, str], str] = {}
+            if hasattr(self.auto_reply_controller, "lookup_conversation_id_map"):
+                with contextlib.suppress(Exception):
+                    conv_id_map = self.auto_reply_controller.lookup_conversation_id_map(record_owner=account_key)
             takeovers_data = self._read_reply_takeovers(account_key, preferences=prefs.data)
             all_owned_rows: list[tuple[float, str, dict[str, Any], datetime | None]] = []
             seen = set()
@@ -6562,6 +6579,14 @@ class SidecarServer:
                 )
                 src_label = record_linking.format_reply_source_label(norm_src)
                 raw_track = str(row.get("knowledge_track") or "公开轨 (external)").replace("自动 RAG", "托管回复")
+                row_job = str(row.get("job_title") or row.get("job") or "")
+                resolved_conv_id = (
+                    str(row.get("conversation_id") or "").strip()
+                    or str(row.get("conversation_key") or "").strip()
+                    or (conv_id_map.get((name, row_job)) if name else "")
+                    or (conv_id_map.get((name, "")) if name else "")
+                    or ""
+                )
                 sent_records.append(
                     {
                         "id": record_id,
@@ -6573,8 +6598,9 @@ class SidecarServer:
                         "source_name_masked": False if name else None,
                         "account_key": str(row.get("account_key") or "") or None,
                         "conversation_key": str(row.get("conversation_key") or "") or None,
+                        "conversation_id": resolved_conv_id or None,
                         "candidate_uid": str(row.get("candidate_uid") or "") or None,
-                        "job_title": str(row.get("job_title") or row.get("job") or ""),
+                        "job_title": row_job,
                         "question_summary": llm_client.redact_pii(q_sum_raw)[:160],
                         "reply_text": llm_client.redact_pii(str(row.get("reply_text") or row.get("reply") or ""))[:240],
                         "reply_source": norm_src,
@@ -6671,6 +6697,670 @@ class SidecarServer:
             "quiet_queue": list(takeovers_data.get("quiet_queue") or []),
             "rag_channel": "external",
             "reply_status": status,
+        }
+
+    def _rpc_reply_conversation_detail(self, params: dict[str, Any]) -> dict[str, Any]:
+        """Return full chronological chat history, exchanged info, and linked resume for a candidate."""
+        name_store, owner, account_key = self._business_record_access(strict=True, require_native=True)
+        requested_account = str(params.get("records_account") or "").strip()
+        if requested_account and requested_account != account_key:
+            raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
+
+        req_conv_id = str(params.get("conversation_id") or "").strip()
+        req_conv_key = str(params.get("conversation_key") or "").strip()
+        req_uid = str(params.get("candidate_uid") or "").strip()
+        req_name = " ".join(str(params.get("candidate_name") or "").split()).strip()
+        if req_name in ("姓名未获取", "候选人", "当前候选人", "未知候选人"):
+            req_name = ""
+        req_job = " ".join(str(params.get("job_title") or "").split()).strip()
+        req_record_id = str(params.get("record_id") or "").strip()
+
+        resolved_name = req_name
+        resolved_job = req_job
+        resolved_conv_id = req_conv_id
+        resolved_conv_key = req_conv_key
+        resolved_uid = req_uid
+
+        cn_tz = timezone(timedelta(hours=8))
+
+        def _parse_ts_sort(raw_ts: Any, fallback_order: int) -> tuple[float, int]:
+            dt = self._record_timestamp(str(raw_ts or "").strip())
+            if dt is not None:
+                return (dt.timestamp(), fallback_order)
+            return (float("inf"), fallback_order)
+
+        def _fmt_display_ts(raw_ts: Any, fallback_text: str = "") -> tuple[str, str | None]:
+            s = str(raw_ts or "").strip()
+            dt = self._record_timestamp(s)
+            if dt is not None:
+                dt_cn = dt.astimezone(cn_tz).replace(microsecond=0)
+                return dt_cn.strftime("%Y-%m-%d %H:%M:%S"), dt_cn.isoformat()
+            if fallback_text:
+                return fallback_text, None
+            return s, None
+
+        def _norm_msg_text(raw: str) -> str:
+            return re.sub(r"\s+", " ", str(raw or "").strip())
+
+        # 1. Inspect reply_preferences (sent_replies / reply_records) to enrich identifiers & collect turns
+        prefs_data: dict[str, Any] = {}
+        matched_sent_rows: list[dict[str, Any]] = []
+        ex_status_map: dict[str, dict[str, Any]] = {}
+        try:
+            prefs = self._open_reply_preferences()
+            prefs_data = prefs.data if isinstance(prefs.data, dict) else {}
+            if isinstance(prefs_data.get("conversation_exchange_status"), dict):
+                ex_status_map.update(prefs_data["conversation_exchange_status"])
+            if hasattr(self.auto_reply_controller, "load_conversation_exchange_map"):
+                with contextlib.suppress(Exception):
+                    ex_status_map.update(
+                        self.auto_reply_controller.load_conversation_exchange_map(record_owner=account_key)
+                    )
+            all_sent_owned: list[dict[str, Any]] = []
+            seen_ids: set[str] = set()
+            for storage_key in ("sent_replies", "reply_records"):
+                history = prefs_data.get(storage_key)
+                if not isinstance(history, list):
+                    continue
+                for idx, row in enumerate(history):
+                    if not isinstance(row, dict) or not self._reply_record_matches_account(row, account_key):
+                        continue
+                    rid = str(row.get("id") or f"{storage_key}-{idx}")
+                    if rid in seen_ids:
+                        continue
+                    seen_ids.add(rid)
+                    all_sent_owned.append({**row, "_rid": rid})
+
+            if req_record_id:
+                for row in all_sent_owned:
+                    if row["_rid"] == req_record_id:
+                        resolved_name = resolved_name or str(row.get("candidate_name") or row.get("candidate_alias") or "").strip()
+                        resolved_job = resolved_job or str(row.get("job_title") or row.get("job") or "").strip()
+                        resolved_conv_id = resolved_conv_id or str(row.get("conversation_id") or "").strip()
+                        resolved_conv_key = resolved_conv_key or str(row.get("conversation_key") or "").strip()
+                        resolved_uid = resolved_uid or str(row.get("candidate_uid") or "").strip()
+                        break
+
+            if not resolved_conv_id and resolved_name and hasattr(self.auto_reply_controller, "lookup_conversation_id_map"):
+                with contextlib.suppress(Exception):
+                    cid_map = self.auto_reply_controller.lookup_conversation_id_map(record_owner=account_key)
+                    resolved_conv_id = (
+                        cid_map.get((resolved_name, resolved_job))
+                        or cid_map.get((resolved_name, ""))
+                        or ""
+                    )
+
+            for row in all_sent_owned:
+                r_cid = str(row.get("conversation_id") or "").strip()
+                r_ckey = str(row.get("conversation_key") or "").strip()
+                r_uid = str(row.get("candidate_uid") or "").strip()
+                r_name = " ".join(str(row.get("candidate_name") or row.get("candidate_alias") or "").split()).strip()
+                r_job = " ".join(str(row.get("job_title") or row.get("job") or "").split()).strip()
+                matched = False
+                if req_record_id and row["_rid"] == req_record_id:
+                    matched = True
+                elif resolved_conv_key and r_ckey and r_ckey == resolved_conv_key:
+                    matched = True
+                elif resolved_conv_id and r_cid and r_cid == resolved_conv_id:
+                    matched = True
+                elif resolved_uid and r_uid and r_uid == resolved_uid:
+                    matched = True
+                elif resolved_name and r_name and r_name == resolved_name:
+                    if not resolved_job or not r_job or r_job == resolved_job:
+                        matched = True
+                if matched:
+                    matched_sent_rows.append(row)
+                    if not resolved_conv_key and r_ckey:
+                        resolved_conv_key = r_ckey
+                    if not resolved_conv_id and r_cid:
+                        resolved_conv_id = r_cid
+                    if not resolved_uid and r_uid:
+                        resolved_uid = r_uid
+                    if not resolved_name and r_name and r_name != "候选人":
+                        resolved_name = r_name
+                    if not resolved_job and r_job:
+                        resolved_job = r_job
+        except (OSError, ValueError, sqlite3.Error):
+            pass
+
+        sources_used: list[str] = []
+        raw_messages: list[dict[str, Any]] = []
+        has_rich_transcript = False
+        handoff_info: dict[str, Any] | None = None
+        backfill_resume_url: str | None = None
+        db_exchange_flags: dict[str, Any] = {}
+
+        # 2. Local reply.sqlite3 (conversation_messages, auto_sent_ledger, handoffs, conversation_exchanges, resume_backfill_cache)
+        reply_db_path = getattr(self.auto_reply_controller, "reply_db_path", None)
+        if reply_db_path is not None and Path(reply_db_path).exists():
+            try:
+                with contextlib.closing(
+                    sqlite3.connect(f"file:{Path(reply_db_path)}?mode=ro", uri=True, timeout=2.0)
+                ) as rdb:
+                    rdb.row_factory = sqlite3.Row
+                    tables = {
+                        r[0]
+                        for r in rdb.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                    }
+                    if "conversation_messages" in tables:
+                        conds: list[str] = []
+                        args: list[Any] = [account_key, account_key]
+                        if resolved_conv_key:
+                            conds.append("conversation_key = ?")
+                            args.append(resolved_conv_key)
+                        if resolved_conv_id:
+                            conds.append("conv_id = ?")
+                            args.append(resolved_conv_id)
+                        if resolved_uid:
+                            conds.append("candidate_uid = ?")
+                            args.append(resolved_uid)
+                        if resolved_name:
+                            if resolved_job:
+                                conds.append("(candidate_name = ? AND (job_title = '' OR job_title = ?))")
+                                args.extend([resolved_name, resolved_job])
+                            else:
+                                conds.append("candidate_name = ?")
+                                args.append(resolved_name)
+                        if conds:
+                            q = (
+                                "SELECT id, client_message_id, conv_id, conversation_key, candidate_uid, "
+                                "candidate_name, job_title, direction, kind, reply_source, content, "
+                                "sent_at_text, sent_at, observed_at, sequence_no, created_at "
+                                "FROM conversation_messages "
+                                "WHERE (? = '' OR record_owner = '' OR record_owner = ?) "
+                                f"AND ({' OR '.join(conds)}) "
+                                "ORDER BY id ASC"
+                            )
+                            mrows = rdb.execute(q, args).fetchall()
+                            if mrows:
+                                sources_used.append("local_messages")
+                                for mr in mrows:
+                                    cmid = str(mr["client_message_id"] or "")
+                                    if not cmid.startswith(("sent-q-", "sent-r-")):
+                                        has_rich_transcript = True
+                                    raw_messages.append(
+                                        {
+                                            "id": cmid or f"cm-{mr['id']}",
+                                            "direction": str(mr["direction"] or "candidate"),
+                                            "kind": str(mr["kind"] or "text"),
+                                            "reply_source": str(mr["reply_source"] or ""),
+                                            "content": str(mr["content"] or ""),
+                                            "sent_at": str(mr["sent_at"] or mr["observed_at"] or mr["created_at"] or ""),
+                                            "sent_at_text": str(mr["sent_at_text"] or ""),
+                                            "source_sequence": int(mr["sequence_no"] or 0),
+                                            "source_kind": "local_messages",
+                                        }
+                                    )
+                                    if not resolved_conv_id and mr["conv_id"]:
+                                        resolved_conv_id = str(mr["conv_id"])
+                                    if not resolved_conv_key and mr["conversation_key"]:
+                                        resolved_conv_key = str(mr["conversation_key"])
+                                    if not resolved_name and mr["candidate_name"]:
+                                        resolved_name = str(mr["candidate_name"])
+                                    if not resolved_job and mr["job_title"]:
+                                        resolved_job = str(mr["job_title"])
+
+                    if "auto_sent_ledger" in tables:
+                        l_conds: list[str] = []
+                        l_args: list[Any] = [account_key, account_key]
+                        if resolved_conv_key:
+                            l_conds.append("conversation_key = ?")
+                            l_args.append(resolved_conv_key)
+                        if resolved_conv_id:
+                            l_conds.append("conv_id = ?")
+                            l_args.append(resolved_conv_id)
+                        if resolved_uid:
+                            l_conds.append("candidate_uid = ?")
+                            l_args.append(resolved_uid)
+                        if resolved_name:
+                            if resolved_job:
+                                l_conds.append("(candidate_name = ? AND (job_title = '' OR job_title = ?))")
+                                l_args.extend([resolved_name, resolved_job])
+                            else:
+                                l_conds.append("candidate_name = ?")
+                                l_args.append(resolved_name)
+                        if l_conds:
+                            lq = (
+                                "SELECT id, conv_id, conversation_key, candidate_name, job_title, "
+                                "reply_source, entry_kind, raw_text, created_at "
+                                "FROM auto_sent_ledger "
+                                "WHERE (? = '' OR record_owner = '' OR record_owner = ?) "
+                                "AND entry_kind = 'full' "
+                                f"AND ({' OR '.join(l_conds)}) "
+                                "ORDER BY id ASC"
+                            )
+                            lrows = rdb.execute(lq, l_args).fetchall()
+                            if lrows:
+                                sources_used.append("auto_sent_ledger")
+                                for lr in lrows:
+                                    raw_messages.append(
+                                        {
+                                            "id": f"ledger-{lr['id']}",
+                                            "direction": "recruiter",
+                                            "kind": "text",
+                                            "reply_source": str(lr["reply_source"] or "auto_rag"),
+                                            "content": str(lr["raw_text"] or ""),
+                                            "sent_at": str(lr["created_at"] or ""),
+                                            "sent_at_text": "",
+                                            "source_sequence": 0,
+                                            "source_kind": "auto_sent_ledger",
+                                        }
+                                    )
+                                    if not resolved_conv_id and lr["conv_id"]:
+                                        resolved_conv_id = str(lr["conv_id"])
+                                    if not resolved_conv_key and lr["conversation_key"]:
+                                        resolved_conv_key = str(lr["conversation_key"])
+
+                    if "handoffs" in tables:
+                        h_conds: list[str] = []
+                        h_args: list[Any] = []
+                        if resolved_conv_id:
+                            h_conds.append("conversation = ?")
+                            h_args.append(resolved_conv_id)
+                        if resolved_conv_key:
+                            h_conds.append("conversation = ? OR conversation = ?")
+                            h_args.extend([resolved_conv_key, f"chat:{resolved_conv_key}"])
+                        if resolved_name:
+                            h_conds.append("candidate_name = ?")
+                            h_args.append(resolved_name)
+                        if h_conds:
+                            has_owners = "handoff_owners" in tables
+                            if has_owners:
+                                hq = (
+                                    "SELECT h.conversation, h.question, h.reason, h.source, h.created, h.updated, h.candidate_name "
+                                    "FROM handoffs h LEFT JOIN handoff_owners o ON h.conversation = o.conversation "
+                                    f"WHERE (o.owner IS NULL OR o.owner = '' OR o.owner = ?) AND ({' OR '.join(h_conds)}) "
+                                    "ORDER BY h.updated ASC"
+                                )
+                                h_args = [account_key, *h_args]
+                            else:
+                                hq = (
+                                    "SELECT conversation, question, reason, source, created, updated, candidate_name "
+                                    f"FROM handoffs WHERE ({' OR '.join(h_conds)}) ORDER BY updated ASC"
+                                )
+                            hrows = rdb.execute(hq, h_args).fetchall()
+                            for hr in hrows:
+                                if "handoffs" not in sources_used:
+                                    sources_used.append("handoffs")
+                                qtxt = llm_client.redact_pii(str(hr["question"] or "")).strip()
+                                h_disp, h_iso, _ = self._format_takeover_timestamp(hr["updated"] or hr["created"])
+                                if qtxt:
+                                    raw_messages.append(
+                                        {
+                                            "id": f"handoff-{hr['conversation']}-{hr['updated'] or hr['created']}",
+                                            "direction": "candidate",
+                                            "kind": "text",
+                                            "reply_source": "candidate",
+                                            "content": qtxt,
+                                            "sent_at": h_iso or h_disp,
+                                            "sent_at_text": h_disp,
+                                            "source_sequence": 0,
+                                            "source_kind": "handoffs",
+                                        }
+                                    )
+                                handoff_info = {
+                                    "reason": llm_client.redact_pii(str(hr["reason"] or "需人工跟进")),
+                                    "updated_at": h_disp,
+                                }
+                                if not resolved_name and hr["candidate_name"]:
+                                    resolved_name = str(hr["candidate_name"]).strip()
+                                if not resolved_job and hr["source"]:
+                                    resolved_job = str(hr["source"]).strip()
+
+                    if "conversation_exchanges" in tables:
+                        e_conds: list[str] = []
+                        e_args: list[Any] = [account_key, account_key]
+                        for k in (resolved_conv_key, resolved_conv_id, resolved_uid):
+                            if k:
+                                e_conds.append("conv_key = ?")
+                                e_args.append(k)
+                        if resolved_name:
+                            e_conds.append("candidate_name = ?")
+                            e_args.append(resolved_name)
+                        if e_conds:
+                            erows = rdb.execute(
+                                "SELECT wechat_exchanged, phone_exchanged, resume_exchanged, "
+                                "exchanged_wechat, exchanged_phone, exchanged_resume "
+                                "FROM conversation_exchanges "
+                                "WHERE (? = '' OR record_owner = '' OR record_owner = ?) "
+                                f"AND ({' OR '.join(e_conds)}) ORDER BY updated_at DESC",
+                                e_args,
+                            ).fetchall()
+                            for er in erows:
+                                db_exchange_flags["wechat_exchanged"] = bool(db_exchange_flags.get("wechat_exchanged")) or bool(er["wechat_exchanged"])
+                                db_exchange_flags["phone_exchanged"] = bool(db_exchange_flags.get("phone_exchanged")) or bool(er["phone_exchanged"])
+                                db_exchange_flags["resume_exchanged"] = bool(db_exchange_flags.get("resume_exchanged")) or bool(er["resume_exchanged"])
+                                if not db_exchange_flags.get("exchanged_wechat") and er["exchanged_wechat"]:
+                                    db_exchange_flags["exchanged_wechat"] = er["exchanged_wechat"]
+                                if not db_exchange_flags.get("exchanged_phone") and er["exchanged_phone"]:
+                                    db_exchange_flags["exchanged_phone"] = er["exchanged_phone"]
+                                if not db_exchange_flags.get("exchanged_resume") and er["exchanged_resume"]:
+                                    db_exchange_flags["exchanged_resume"] = er["exchanged_resume"]
+
+                    if "resume_backfill_cache" in tables and (resolved_uid or resolved_name):
+                        rb_conds: list[str] = []
+                        rb_args: list[Any] = [account_key, account_key]
+                        if resolved_uid:
+                            rb_conds.append("candidate_uid = ?")
+                            rb_args.append(resolved_uid)
+                        if resolved_name:
+                            rb_conds.append("candidate_name = ?")
+                            rb_args.append(resolved_name)
+                        rbr = rdb.execute(
+                            "SELECT resume_image_url FROM resume_backfill_cache "
+                            "WHERE (? = '' OR record_owner = '' OR record_owner = ?) "
+                            f"AND ({' OR '.join(rb_conds)}) AND resume_image_url IS NOT NULL AND resume_image_url <> '' "
+                            "ORDER BY updated_at DESC LIMIT 1",
+                            rb_args,
+                        ).fetchone()
+                        if rbr and rbr["resume_image_url"]:
+                            backfill_resume_url = str(rbr["resume_image_url"]).strip()
+            except sqlite3.Error:
+                pass
+
+        # 3. ChatArchive (D06 encrypted bubbles)
+        chat_archive = getattr(self.platform_client, "_chat_archive", None)
+        archive_scope = (
+            self.platform_client.chat_archive_scope()
+            if callable(getattr(self.platform_client, "chat_archive_scope", None))
+            else ""
+        )
+        if chat_archive is not None and archive_scope and resolved_conv_key and hasattr(chat_archive, "read_conversation_messages"):
+            with contextlib.suppress(Exception):
+                arch_msgs = chat_archive.read_conversation_messages(archive_scope, resolved_conv_key)
+                if arch_msgs:
+                    sources_used.append("chat_archive")
+                    has_rich_transcript = True
+                    for idx, am in enumerate(arch_msgs):
+                        raw_messages.append(
+                            {
+                                "id": str(am.get("client_message_id") or f"arch-{idx}"),
+                                "direction": str(am.get("direction") or "candidate"),
+                                "kind": str(am.get("kind") or "text"),
+                                "reply_source": str(am.get("reply_source") or ""),
+                                "content": str(am.get("content") or ""),
+                                "sent_at": str(am.get("sent_at") or am.get("observed_at") or ""),
+                                "sent_at_text": str(am.get("sent_at_text") or ""),
+                                "source_sequence": int(am.get("source_sequence") or idx),
+                                "source_kind": "chat_archive",
+                            }
+                        )
+
+        # 4. Sent replies turns from reply_preferences
+        if matched_sent_rows:
+            sources_used.append("sent_replies")
+            for idx, sr in enumerate(matched_sent_rows):
+                sr_ts = str(sr.get("sent_at") or sr.get("timestamp") or "").strip()
+                q_txt = llm_client.redact_pii(str(sr.get("question_summary") or sr.get("question") or "")).strip()
+                r_txt = llm_client.redact_pii(str(sr.get("reply_text") or sr.get("reply") or "")).strip()
+                norm_src = record_linking.normalize_reply_source(
+                    sr.get("reply_source") or sr.get("source"),
+                    question_summary=q_txt,
+                    needs_verification=bool(sr.get("needs_verification")),
+                )
+                if q_txt and not q_txt.startswith("["):
+                    raw_messages.append(
+                        {
+                            "id": f"pref-q-{sr['_rid']}-{idx}",
+                            "direction": "candidate",
+                            "kind": "text",
+                            "reply_source": "candidate",
+                            "content": q_txt,
+                            "sent_at": sr_ts,
+                            "sent_at_text": str(sr.get("timestamp") or ""),
+                            "source_sequence": idx * 2,
+                            "source_kind": "sent_replies",
+                        }
+                    )
+                if r_txt:
+                    raw_messages.append(
+                        {
+                            "id": f"pref-r-{sr['_rid']}-{idx}",
+                            "direction": "recruiter",
+                            "kind": "text",
+                            "reply_source": norm_src,
+                            "content": r_txt,
+                            "sent_at": sr_ts,
+                            "sent_at_text": str(sr.get("timestamp") or ""),
+                            "source_sequence": idx * 2 + 1,
+                            "source_kind": "sent_replies",
+                        }
+                    )
+
+        # 5. Optional read-only cloud chat history fallback when local archive is incomplete
+        cloud_synced = False
+        cloud_resume_url: str | None = None
+        cloud_exchange: dict[str, Any] = {}
+        fetch_cloud = getattr(self.platform_client, "fetch_candidate_chat_history", None)
+        if (
+            not has_rich_transcript
+            and callable(fetch_cloud)
+            and bool(getattr(self.platform_client, "is_authenticated", False))
+            and not bool(getattr(self.platform_client, "offline_mode", False))
+            and not bool(getattr(self.platform_client, "is_guest", False))
+            and (resolved_uid or resolved_conv_key or resolved_name)
+        ):
+            with contextlib.suppress(Exception):
+                c_res = fetch_cloud(
+                    candidate_uid=resolved_uid,
+                    candidate_name=resolved_name,
+                    conversation_key=resolved_conv_key,
+                    job_title=resolved_job,
+                    timeout_seconds=4.0,
+                    candidate_owner=owner,
+                )
+                if isinstance(c_res, dict) and c_res.get("ok"):
+                    cloud_synced = True
+                    cloud_resume_url = str(c_res.get("resume_image_url") or "").strip() or None
+                    for k in (
+                        "wechat_exchanged", "phone_exchanged", "resume_exchanged",
+                        "exchanged_wechat", "exchanged_phone", "exchanged_resume",
+                    ):
+                        if c_res.get(k) is not None:
+                            cloud_exchange[k] = c_res.get(k)
+                    c_msgs = c_res.get("messages") or []
+                    if c_msgs:
+                        sources_used.append("cloud")
+                        for idx, cm in enumerate(c_msgs):
+                            raw_messages.append(
+                                {
+                                    "id": str(cm.get("client_message_id") or f"cloud-{idx}"),
+                                    "direction": str(cm.get("direction") or "candidate"),
+                                    "kind": str(cm.get("kind") or "text"),
+                                    "reply_source": str(cm.get("reply_source") or ""),
+                                    "content": str(cm.get("content") or ""),
+                                    "sent_at": str(cm.get("sent_at") or cm.get("observed_at") or ""),
+                                    "sent_at_text": str(cm.get("sent_at_text") or ""),
+                                    "source_sequence": idx,
+                                    "source_kind": "cloud",
+                                }
+                            )
+
+        # 6. Sort chronologically and deduplicate messages
+        indexed = list(enumerate(raw_messages))
+        indexed.sort(
+            key=lambda pair: (
+                *_parse_ts_sort(pair[1].get("sent_at") or pair[1].get("sent_at_text"), pair[0]),
+                int(pair[1].get("source_sequence") or 0),
+                0 if pair[1].get("direction") == "candidate" else 1,
+            )
+        )
+        deduped_messages: list[dict[str, Any]] = []
+        seen_msg_ids: set[str] = set()
+        seen_content_keys: set[tuple[str, str, str]] = set()
+        for _, m in indexed:
+            content = llm_client.redact_pii(str(m.get("content") or "")).strip()
+            if not content:
+                continue
+            direction = str(m.get("direction") or "candidate").strip().lower()
+            if direction not in ("candidate", "recruiter", "system"):
+                direction = "candidate"
+            mid = str(m.get("id") or "")
+            if mid and mid in seen_msg_ids:
+                continue
+            disp_ts, iso_ts = _fmt_display_ts(m.get("sent_at"), str(m.get("sent_at_text") or ""))
+            norm_txt = _norm_msg_text(content)
+            minute_bucket = disp_ts[:16] if len(disp_ts) >= 16 else ""
+            content_key = (direction, norm_txt, minute_bucket)
+            if content_key in seen_content_keys:
+                continue
+            if deduped_messages:
+                prev = deduped_messages[-1]
+                if prev["direction"] == direction and _norm_msg_text(prev["content"]) == norm_txt:
+                    if not minute_bucket or not prev["timestamp"] or prev["timestamp"][:16] == minute_bucket:
+                        continue
+            if mid:
+                seen_msg_ids.add(mid)
+            seen_content_keys.add(content_key)
+
+            raw_src = str(m.get("reply_source") or "").strip().lower()
+            if direction == "candidate":
+                r_src = "candidate"
+                r_lbl = "候选人"
+            elif direction == "system":
+                r_src = "system"
+                r_lbl = "系统消息"
+            else:
+                norm_src = record_linking.normalize_reply_source(raw_src)
+                r_src = "manual" if norm_src == "manual" else "hosting"
+                r_lbl = "人工回复" if r_src == "manual" else "托管回复"
+
+            deduped_messages.append(
+                {
+                    "id": mid or f"msg-{len(deduped_messages)}",
+                    "direction": direction,
+                    "kind": str(m.get("kind") or "text"),
+                    "content": content,
+                    "reply_source": r_src,
+                    "reply_source_label": r_lbl,
+                    "timestamp": disp_ts,
+                    "sent_at": iso_ts or (str(m.get("sent_at") or "") or None),
+                    "source_kind": str(m.get("source_kind") or "local"),
+                }
+            )
+
+        # 7. Resolve merged exchanged info
+        merged_ex_seed: dict[str, Any] = {
+            **db_exchange_flags,
+            **cloud_exchange,
+            "conversation_key": resolved_conv_key or None,
+            "conversation_id": resolved_conv_id or None,
+            "candidate_uid": resolved_uid or None,
+        }
+        for sr in matched_sent_rows:
+            for bk in ("wechat_exchanged", "phone_exchanged", "resume_exchanged"):
+                if sr.get(bk):
+                    merged_ex_seed[bk] = True
+            for sk in ("exchanged_wechat", "exchanged_phone", "exchanged_resume"):
+                if not merged_ex_seed.get(sk) and sr.get(sk):
+                    merged_ex_seed[sk] = sr.get(sk)
+        ex_details = record_linking.resolve_reply_exchange_details(
+            merged_ex_seed,
+            exchange_status_map=ex_status_map,
+        )
+
+        # 8. Locate associated electronic resume record
+        resume_record: dict[str, Any] | None = None
+        resume_record_id: str | None = None
+        has_resume_image = False
+        try:
+            with contextlib.closing(self._open_ledger()) as db:
+                greeting_items = self._query_greeting_records(
+                    db,
+                    limit=600,
+                    record_owner=account_key,
+                    business_names=True,
+                )
+            with candidate_name_reader(name_store, owner, account_key) as g_reader:
+                if g_reader:
+                    for g_item in greeting_items:
+                        g_name, g_conv = g_reader.resolve(
+                            g_item["id"],
+                            source_name=g_item.get("candidate_name") or "",
+                            alias=g_item.get("candidate_alias") or "",
+                        )
+                        if g_name:
+                            g_item.update(candidate_name=g_name, candidate_display_name=g_name, candidate_alias=g_name)
+                        if g_conv:
+                            g_item["conversation_key"] = g_conv
+            best_greet: dict[str, Any] | None = None
+            best_rank = -1
+            for g_item in greeting_items:
+                rank = -1
+                g_ckey = str(g_item.get("conversation_key") or "").strip()
+                g_name = " ".join(
+                    str(g_item.get("candidate_display_name") or g_item.get("candidate_name") or g_item.get("candidate_alias") or "").split()
+                ).strip()
+                g_job = " ".join(str(g_item.get("job_title") or "").split()).strip()
+                if resolved_conv_key and g_ckey and g_ckey == resolved_conv_key:
+                    rank = 10
+                elif resolved_name and g_name and g_name == resolved_name:
+                    rank = 6 if (resolved_job and g_job == resolved_job) else 4
+                if rank >= 0:
+                    if g_item.get("resume_image_path") or g_item.get("resume_image_url"):
+                        rank += 2
+                    if rank > best_rank:
+                        best_rank = rank
+                        best_greet = g_item
+            if best_greet is not None:
+                resume_record = dict(best_greet)
+                if not resume_record.get("resume_image_url") and (backfill_resume_url or cloud_resume_url):
+                    resume_record["resume_image_url"] = backfill_resume_url or cloud_resume_url
+                resume_record_id = str(resume_record.get("id") or "") or None
+                has_resume_image = bool(resume_record.get("resume_image_path") or resume_record.get("resume_image_url"))
+            elif backfill_resume_url or cloud_resume_url:
+                fallback_url = backfill_resume_url or cloud_resume_url
+                resume_record_id = f"resume-{resolved_conv_id or resolved_conv_key or resolved_name or 'candidate'}"
+                has_resume_image = True
+                resume_record = {
+                    "id": resume_record_id,
+                    "run_id": "",
+                    "timestamp": deduped_messages[-1]["timestamp"] if deduped_messages else "",
+                    "candidate_display_name": resolved_name or "候选人",
+                    "candidate_name": resolved_name or "候选人",
+                    "candidate_name_state": "source_full" if resolved_name else "missing",
+                    "candidate_alias": resolved_name or "候选人",
+                    "job_title": resolved_job,
+                    "decision": "sent",
+                    "score": None,
+                    "hits": [],
+                    "negative_hits": [],
+                    "reason_code": "chat_resume_backfill",
+                    "reason_zh": "关联自聊天记录的电子简历截图",
+                    "duration_seconds": None,
+                    "ai_decision": "",
+                    "resume_image_path": None,
+                    "resume_image_url": fallback_url,
+                    "resume_summary": None,
+                    "resume_highlights": None,
+                }
+        except Exception:
+            pass
+
+        if not self._record_account_is_current(owner, account_key, strict=True):
+            raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
+
+        return {
+            "ok": True,
+            "candidate_name": resolved_name or "候选人",
+            "job_title": resolved_job,
+            "conversation_id": resolved_conv_id or None,
+            "conversation_key": resolved_conv_key or None,
+            "candidate_uid": resolved_uid or None,
+            "wechat_exchanged": bool(ex_details.get("wechat_exchanged")),
+            "phone_exchanged": bool(ex_details.get("phone_exchanged")),
+            "resume_exchanged": bool(ex_details.get("resume_exchanged")),
+            "exchanged_wechat": ex_details.get("exchanged_wechat"),
+            "exchanged_phone": ex_details.get("exchanged_phone"),
+            "exchanged_resume": ex_details.get("exchanged_resume"),
+            "messages": deduped_messages,
+            "total_messages": len(deduped_messages),
+            "handoff": handoff_info,
+            "resume_record_id": resume_record_id,
+            "has_resume_image": has_resume_image,
+            "resume_record": resume_record,
+            "sources_used": sources_used,
+            "cloud_synced": cloud_synced,
         }
 
     # ------------------------------------------------------------------ RPC: reply.*
@@ -7324,6 +8014,7 @@ class SidecarServer:
             items.append(
                 {
                     "id": f"handoff-{idx}-{conv or idx}",
+                    "conversation_id": conv or None,
                     "candidate_alias": clean_cand or "候选人",
                     "candidate_name": clean_cand or None,
                     "job_title": str(row.get("source") or "待确认岗位"),
@@ -7344,6 +8035,7 @@ class SidecarServer:
             items.append(
                 {
                     "id": f"manual-{cid or idx}",
+                    "conversation_id": cid or None,
                     "candidate_alias": clean_cid,
                     "candidate_name": None if clean_cid == "候选人" else clean_cid,
                     "job_title": str(row.get("job") or "未知岗位"),

@@ -244,7 +244,7 @@ _user32.ChangeDisplaySettingsExW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(DE
 _user32.ChangeDisplaySettingsExW.restype = wintypes.LONG
 
 _session = None
-_session_lock = threading.Lock()
+_session_lock = threading.RLock()
 
 
 def _open_device():
@@ -1099,6 +1099,7 @@ def sync_virtual_display_to_primary(
                             dpi_changed = True
                             any_changed = True
                             applied_dpi = dpi_plan["effective_percent"]
+                            sleep_fn(0.25)
                             if not dpi_plan["exact_match"]:
                                 dpi_fallback = True
                         else:

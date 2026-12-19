@@ -3823,6 +3823,8 @@ class ElectronGreetingLoop:
                         f"recommend_job_sync ok={sw_res.get('ok')} switched={sw_res.get('switched')} "
                         f"already={sw_res.get('already_selected')} target={target_boss_job!r} "
                         f"current={sw_res.get('current_job_title')!r} cards={sw_res.get('cards_count')} "
+                        f"options={sw_res.get('options_count', 0)} open_route={sw_res.get('open_route') or '-'} "
+                        f"option_route={sw_res.get('option_route') or '-'} elapsed={sw_res.get('elapsed_s', 0)}s "
                         f"reason={sw_res.get('reason')}"
                     ),
                 )
@@ -3949,7 +3951,9 @@ class ElectronGreetingLoop:
                         f"recommend_job_sync_recovery round={round_idx}/{rounds} ok={sw_res.get('ok')} "
                         f"switched={sw_res.get('switched')} already={sw_res.get('already_selected')} "
                         f"target={target!r} current={sw_res.get('current_job_title')!r} "
-                        f"cards={sw_res.get('cards_count')} reason={sw_res.get('reason')}"
+                        f"cards={sw_res.get('cards_count')} options={sw_res.get('options_count', 0)} "
+                        f"open_route={sw_res.get('open_route') or '-'} elapsed={sw_res.get('elapsed_s', 0)}s "
+                        f"reason={sw_res.get('reason')}"
                     ),
                 )
                 if not sw_res.get("ok"):

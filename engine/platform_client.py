@@ -3411,6 +3411,109 @@ class PlatformClient:
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
 
+    def fetch_candidate_chat_history(
+        self,
+        *,
+        candidate_uid: str = "",
+        candidate_name: str = "",
+        conversation_key: str = "",
+        job_title: str = "",
+        limit: int = 120,
+        timeout_seconds: float = 4.0,
+        candidate_owner: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only fetch of cloud chat history for a candidate with graceful degradation.
+
+        Never raises on 404/405/501/timeout/offline so local full-history modal never stalls.
+        """
+        if not self.is_authenticated or self.offline_mode or self.is_guest:
+            return {"ok": False, "degraded": True, "messages": [], "reason": "not_authenticated"}
+        if candidate_owner is None:
+            candidate_owner = self.candidate_name_scope()
+        query: dict[str, Any] = {"limit": max(1, min(300, int(limit or 120)))}
+        if str(candidate_uid or "").strip():
+            query["candidate_uid"] = str(candidate_uid).strip()[:96]
+        if str(conversation_key or "").strip():
+            query["conversation_key"] = str(conversation_key).strip()[:128]
+        if str(candidate_name or "").strip():
+            query["candidate_name"] = str(candidate_name).strip()[:128]
+        if str(job_title or "").strip():
+            query["job_title"] = str(job_title).strip()[:160]
+        if len(query) <= 1:
+            return {"ok": False, "degraded": True, "messages": [], "reason": "missing_lookup_key"}
+        try:
+            resp = self._request_json(
+                "GET",
+                "/chats/history",
+                query=query,
+                auth_required=True,
+                candidate_owner=candidate_owner,
+                timeout_seconds=max(1.0, float(timeout_seconds)),
+            )
+            data = resp if isinstance(resp, dict) else {}
+            raw_msgs = data.get("messages") or data.get("items") or []
+            if not isinstance(raw_msgs, list):
+                raw_msgs = []
+            normalized: list[dict[str, Any]] = []
+            for idx, m in enumerate(raw_msgs):
+                if not isinstance(m, dict):
+                    continue
+                content = str(m.get("content") or m.get("text") or "").strip()
+                if not content:
+                    continue
+                raw_dir = str(m.get("direction") or m.get("role") or "candidate").strip().lower()
+                if raw_dir not in ("candidate", "recruiter", "system"):
+                    raw_dir = "candidate"
+                raw_src = str(m.get("reply_source") or m.get("source") or "").strip().lower()
+                if raw_dir == "candidate":
+                    reply_source = "candidate"
+                elif raw_src in ("auto_rag", "auto", "auto_followup", "fallback", "greeting", "hosting"):
+                    reply_source = raw_src
+                else:
+                    reply_source = "manual"
+                sent_at = str(m.get("sent_at") or m.get("message_time") or m.get("created_at") or "").strip() or None
+                normalized.append(
+                    {
+                        "client_message_id": str(m.get("client_message_id") or m.get("id") or f"cloud-{idx}"),
+                        "direction": raw_dir,
+                        "kind": str(m.get("kind") or m.get("message_type") or "text"),
+                        "reply_source": reply_source,
+                        "content": content,
+                        "sent_at": sent_at,
+                        "sent_at_text": str(m.get("sent_at_text") or "").strip() or None,
+                        "observed_at": str(m.get("observed_at") or "").strip() or sent_at,
+                        "source_kind": "cloud",
+                    }
+                )
+            return {
+                "ok": True,
+                "degraded": False,
+                "messages": normalized,
+                "resume_image_url": str(data.get("resume_image_url") or "").strip() or None,
+                "candidate_master_id": data.get("candidate_master_id"),
+                "exchanged_wechat": data.get("exchanged_wechat"),
+                "exchanged_phone": data.get("exchanged_phone"),
+                "exchanged_resume": data.get("exchanged_resume"),
+                "wechat_exchanged": data.get("wechat_exchanged"),
+                "phone_exchanged": data.get("phone_exchanged"),
+                "resume_exchanged": data.get("resume_exchanged"),
+            }
+        except PlatformClientError as exc:
+            return {
+                "ok": False,
+                "degraded": True,
+                "messages": [],
+                "status_code": exc.status_code,
+                "reason": f"cloud_http_{exc.status_code}" if exc.status_code else f"cloud_{exc.code or 'network'}",
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "degraded": True,
+                "messages": [],
+                "reason": f"cloud_error_{type(exc).__name__}",
+            }
+
     def report_unanswered_question(
         self,
         question_text: str,

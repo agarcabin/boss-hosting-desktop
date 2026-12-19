@@ -104,6 +104,8 @@ CT_HYPERLINK = 50005
 CT_IMAGE = 50006
 CT_LIST_ITEM = 50007
 CT_LIST = 50008
+CT_MENU = 50009
+CT_MENU_ITEM = 50011
 CT_RADIO_BUTTON = 50013
 CT_SLIDER = 50015
 CT_TAB_ITEM = 50019
@@ -2837,13 +2839,21 @@ def extract_recommend_job_dropdown_options(
     *,
     job_selector: Any = None,
     walker: Any = None,
+    extra_roots: list[Any] | tuple[Any, ...] | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract clickable job options from an open recommend-page top job dropdown."""
+    """Extract clickable job options from an open recommend-page top job dropdown.
+
+    Skips the heavy ``recommend-list`` candidate subtree so 15+ candidate cards never
+    exhaust the UIA node budget before reaching popover/portal dropdown menus, supports
+    multiple control types (ListItem/MenuItem/Button/Group/Text inside popover containers),
+    and optionally scans sibling/parent documents (``extra_roots``) for teleported menus.
+    """
     if not _is_live_element(recommend_doc_element):
         return []
 
     sel_bounds = _element_bounds(job_selector) if _is_live_element(job_selector) else {"x": 0, "y": 0, "width": 0, "height": 0}
     has_sel_bounds = sel_bounds["width"] > 0 and sel_bounds["height"] > 0
+    sel_id = id(job_selector) if _is_live_element(job_selector) else 0
 
     # Identify recommend-list container & its ListItems so candidate rows are never mistaken for job options
     rec_list_container = find_element_by_automation_id(
@@ -2855,93 +2865,177 @@ def extract_recommend_job_dropdown_options(
     rec_list_y_exclude: set[tuple[int, int, int, int]] = set()
     rec_list_nodes: set[int] = set()
     if _is_live_element(rec_list_container):
-        for n in iter_raw_descendants(rec_list_container, walker=walker, max_nodes=120):
+        for n in iter_raw_descendants(rec_list_container, walker=walker, max_nodes=80):
             if _element_control_type(n) == CT_LIST_ITEM:
                 rec_list_nodes.add(id(n))
                 nb = _element_bounds(n)
                 if nb["width"] > 0:
                     rec_list_y_exclude.add((nb["x"], nb["y"], nb["width"], nb["height"]))
 
-    options: list[dict[str, Any]] = []
-    seen_labels: set[str] = set()
+    filter_label_re = re.compile(r"^筛选(?:[·•\s(（]*\d+[)）]?)?$")
+    ignore_exact_labels = frozenset(
+        {
+            *_RECOMMEND_SUBTAB_NAMES,
+            "筛选",
+            "清空",
+            "重置",
+            "确定",
+            "取消",
+            "全部职位",
+            "发布职位",
+            "去发布职位",
+            "不限",
+        }
+    )
 
-    for desc in iter_raw_descendants(recommend_doc_element, walker=walker, max_nodes=800):
-        if _element_control_type(desc) != CT_LIST_ITEM:
-            continue
-        if id(desc) in rec_list_nodes:
-            continue
-        if _element_is_offscreen(desc):
-            continue
+    def _skip_heavy_subtrees(node: Any) -> bool:
+        aid = _element_automation_id(node)
+        if aid == "recommend-list":
+            return True
+        if sel_id and id(node) == sel_id:
+            # Do NOT skip job_selector itself if dropdown items are nested inside it!
+            return False
+        return False
 
-        b = _element_bounds(desc)
+    def _bounds_ok_for_dropdown(b: dict[str, int], *, strict_item: bool) -> bool:
         has_bounds = b["width"] > 0 and b["height"] > 0
         if has_bounds and (b["x"], b["y"], b["width"], b["height"]) in rec_list_y_exclude:
-            continue
+            return False
+        if not has_sel_bounds or not has_bounds:
+            return strict_item
+        min_w = 100 if strict_item else 120
+        if b["width"] < min_w:
+            return False
+        if b["height"] > 120:
+            return False
+        # Dropdown items sit below the selector's top half
+        if b["y"] < sel_bounds["y"] + max(8, sel_bounds["height"] // 2):
+            return False
+        # Avoid grabbing items far down the page when not a strict list item
+        if not strict_item and b["y"] > sel_bounds["y"] + sel_bounds["height"] + 620:
+            return False
+        sel_right = sel_bounds["x"] + sel_bounds["width"]
+        opt_right = b["x"] + b["width"]
+        horiz_overlap = min(sel_right, opt_right) - max(sel_bounds["x"], b["x"])
+        min_overlap = min(80, max(30, min(sel_bounds["width"], b["width"]) // 4))
+        if horiz_overlap < min_overlap:
+            return False
+        return True
 
-        action = _element_legacy_default_action(desc).strip().lower()
-        if action and action not in ("点击", "按", "click", "press", "选择", "select"):
-            continue
+    def _extract_from_root(root_el: Any, *, source_name: str) -> list[dict[str, Any]]:
+        if not _is_live_element(root_el):
+            return []
+        strict_opts: list[dict[str, Any]] = []
+        fallback_opts: list[dict[str, Any]] = []
+        seen_strict: set[str] = set()
+        seen_fallback: set[str] = set()
 
-        if has_sel_bounds and has_bounds:
-            # Dropdown items sit below the selector and align horizontally with it
-            if b["width"] < 180:
+        for desc in iter_raw_descendants(
+            root_el,
+            walker=walker,
+            max_nodes=1600,
+            skip_subtree=_skip_heavy_subtrees,
+        ):
+            if id(desc) in rec_list_nodes or (sel_id and id(desc) == sel_id):
                 continue
-            if b["y"] < sel_bounds["y"] + max(10, sel_bounds["height"] // 2):
+            ct = _element_control_type(desc)
+            if ct not in (CT_LIST_ITEM, CT_MENU_ITEM, CT_BUTTON, CT_GROUP, CT_TEXT):
                 continue
-            sel_right = sel_bounds["x"] + sel_bounds["width"]
-            opt_right = b["x"] + b["width"]
-            horiz_overlap = min(sel_right, opt_right) - max(sel_bounds["x"], b["x"])
-            if horiz_overlap < 100:
+            if _element_is_offscreen(desc):
                 continue
 
-        # Collect option texts (skip candidate card rows that contain greeting buttons)
-        has_greeting_btn = False
-        txts: list[str] = []
-        item_name = " ".join(_element_name(desc).split()).strip()
-        if item_name:
-            txts.append(item_name)
-        for child in iter_raw_descendants(desc, walker=walker, max_nodes=40):
-            cct = _element_control_type(child)
-            if cct == CT_BUTTON:
-                bname = _element_name(child).strip()
-                if bname in GREETING_BUTTON_NAMES:
-                    has_greeting_btn = True
-                    break
-            elif cct == CT_TEXT:
-                t = " ".join(_element_name(child).split()).strip()
-                if t and t not in txts:
-                    txts.append(t)
-        if has_greeting_btn or not txts:
-            continue
+            is_strict_item = ct in (CT_LIST_ITEM, CT_MENU_ITEM)
+            b = _element_bounds(desc)
+            if not _bounds_ok_for_dropdown(b, strict_item=is_strict_item):
+                continue
 
-        # Filter out sub-tabs ("推荐", "精选", "新牛人", "最新") and pure numeric badges
-        non_badge = [t for t in txts if len(t) > 1 and not t.isdigit() and t not in _RECOMMEND_SUBTAB_NAMES]
-        if not non_badge:
-            continue
+            action = _element_legacy_default_action(desc).strip().lower()
+            if is_strict_item:
+                if action and action not in ("点击", "按", "click", "press", "选择", "select"):
+                    continue
+            else:
+                clickable = (
+                    ct == CT_BUTTON
+                    or action in ("点击", "按", "click", "press", "选择", "select")
+                    or _supports_invoke(desc)
+                )
+                # For CT_TEXT / non-invokable CT_GROUP inside popover, allow only single-row leaf texts
+                if not clickable and ct != CT_TEXT:
+                    continue
 
-        main_label = max(non_badge, key=len)
-        if main_label in _RECOMMEND_SUBTAB_NAMES or len(main_label) < 2:
-            continue
-        if main_label in seen_labels:
-            continue
-        seen_labels.add(main_label)
+            has_greeting_btn = False
+            txts: list[str] = []
+            item_name = " ".join(_element_name(desc).split()).strip()
+            if item_name:
+                txts.append(item_name)
+            if ct != CT_TEXT:
+                for child in iter_raw_descendants(desc, walker=walker, max_nodes=40):
+                    cct = _element_control_type(child)
+                    if cct == CT_BUTTON:
+                        bname = _element_name(child).strip()
+                        if bname in GREETING_BUTTON_NAMES:
+                            has_greeting_btn = True
+                            break
+                    elif cct == CT_TEXT:
+                        t = " ".join(_element_name(child).split()).strip()
+                        if t and t not in txts:
+                            txts.append(t)
+            if has_greeting_btn or not txts:
+                continue
 
-        badges = [t for t in txts if t != main_label]
-        is_pending = any(b_txt in ("待", "待开放", "审", "审核中") for b_txt in badges)
-        is_closed = is_closed_job_title(main_label) or any(
-            b_txt in ("关", "已关闭", "已下线", "停") for b_txt in badges
-        )
-        options.append(
-            {
+            non_badge = [
+                t
+                for t in txts
+                if len(t) > 1
+                and not t.isdigit()
+                and t not in ignore_exact_labels
+                and not filter_label_re.match(t)
+            ]
+            if not non_badge:
+                continue
+
+            main_label = max(non_badge, key=len)
+            if main_label in ignore_exact_labels or len(main_label) < 2 or filter_label_re.match(main_label):
+                continue
+            # Avoid capturing an entire container that concatenated multiple job rows
+            if not is_strict_item and (len(txts) > 6 or len(main_label) > 120):
+                continue
+
+            badges = [t for t in txts if t != main_label]
+            is_pending = any(b_txt in ("待", "待开放", "审", "审核中") for b_txt in badges)
+            is_closed = is_closed_job_title(main_label) or any(
+                b_txt in ("关", "已关闭", "已下线", "停") for b_txt in badges
+            )
+            entry = {
                 "element": desc,
                 "label": main_label,
                 "badges": badges,
                 "is_pending": is_pending,
                 "is_closed": is_closed,
                 "bounds": b,
+                "control_type": ct,
+                "source": source_name,
             }
-        )
+            if is_strict_item:
+                if main_label not in seen_strict:
+                    seen_strict.add(main_label)
+                    strict_opts.append(entry)
+            else:
+                if main_label not in seen_fallback:
+                    seen_fallback.add(main_label)
+                    fallback_opts.append(entry)
 
+        return strict_opts if strict_opts else fallback_opts
+
+    options = _extract_from_root(recommend_doc_element, source_name="recommend_frame")
+    if not options and extra_roots:
+        for idx, extra_el in enumerate(extra_roots):
+            if not _is_live_element(extra_el) or extra_el is recommend_doc_element:
+                continue
+            extra_opts = _extract_from_root(extra_el, source_name=f"extra_root_{idx}")
+            if extra_opts:
+                options = extra_opts
+                break
     return options
 
 
@@ -5584,6 +5678,20 @@ class Win32BossBackend:
                 ("szDevice", wintypes.WCHAR * 32),
             ]
 
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+        class WINDOWPLACEMENT(ctypes.Structure):
+            _fields_ = [
+                ("length", wintypes.UINT),
+                ("flags", wintypes.UINT),
+                ("showCmd", wintypes.UINT),
+                ("ptMinPosition", POINT),
+                ("ptMaxPosition", POINT),
+                ("rcNormalPosition", RECT),
+            ]
+
+        sw_show_normal = 1
         sw_maximize = 3
         swp_no_zorder = 0x0004
         swp_no_activate = 0x0010
@@ -5595,17 +5703,48 @@ class Win32BossBackend:
         w_left, w_top, w_right, w_bottom = (int(work_rect[0]), int(work_rect[1]), int(work_rect[2]), int(work_rect[3]))
         work_w = max(MIN_MAIN_WINDOW_WIDTH, w_right - w_left)
         work_h = max(MIN_MAIN_WINDOW_HEIGHT, w_bottom - w_top)
+        target_is_primary = bool(target_monitor.get("is_primary"))
+        target_device = str(target_monitor.get("device") or "")
+
+        def _query_monitor_state() -> tuple[bool, str]:
+            hmon = user32.MonitorFromWindow(int(hwnd), MONITOR_DEFAULTTONEAREST)
+            cur_pri = target_is_primary
+            cur_dev = target_device
+            if hmon:
+                mi_q = MONITORINFOEXW()
+                mi_q.cbSize = ctypes.sizeof(MONITORINFOEXW)
+                if user32.GetMonitorInfoW(wintypes.HANDLE(hmon), ctypes.byref(mi_q)):
+                    cur_pri = bool(mi_q.dwFlags & MONITORINFOF_PRIMARY)
+                    cur_dev = str(mi_q.szDevice or cur_dev)
+            return cur_pri, cur_dev
+
+        def _wait_unzoomed(timeout_s: float = 0.5) -> None:
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                if not user32.IsZoomed(int(hwnd)) and not user32.IsIconic(int(hwnd)):
+                    return
+                time.sleep(0.025)
 
         if user32.IsIconic(int(hwnd)):
             user32.ShowWindow(int(hwnd), SW_RESTORE)
+            _wait_unzoomed(0.4)
         was_zoomed = bool(user32.IsZoomed(int(hwnd)))
         if was_zoomed:
-            # Windows ignores cross-monitor SetWindowPos while a window is maximized.
+            # Cross-process ShowWindow(SW_RESTORE) on Electron windows is asynchronous;
+            # wait briefly until WS_MAXIMIZE clears so SetWindowPos actually crosses monitors
+            # instead of snapping back to primary's rcNormalPosition.
             user32.ShowWindow(int(hwnd), SW_RESTORE)
+            _wait_unzoomed(0.5)
 
         cur_rect = RECT()
         if was_zoomed or not user32.GetWindowRect(int(hwnd), ctypes.byref(cur_rect)):
-            new_x, new_y, target_w, target_h = w_left, w_top, work_w, work_h
+            # Place restored window cleanly inside target monitor work area before re-maximizing
+            margin_x = min(48, max(0, (work_w - MIN_MAIN_WINDOW_WIDTH) // 4))
+            margin_y = min(32, max(0, (work_h - MIN_MAIN_WINDOW_HEIGHT) // 4))
+            new_x = w_left + margin_x
+            new_y = w_top + margin_y
+            target_w = max(MIN_MAIN_WINDOW_WIDTH, work_w - margin_x * 2)
+            target_h = max(MIN_MAIN_WINDOW_HEIGHT, work_h - margin_y * 2)
         else:
             cur_w = max(MIN_MAIN_WINDOW_WIDTH, int(cur_rect.right - cur_rect.left))
             cur_h = max(MIN_MAIN_WINDOW_HEIGHT, int(cur_rect.bottom - cur_rect.top))
@@ -5613,6 +5752,17 @@ class Win32BossBackend:
             target_h = min(cur_h, work_h)
             new_x = w_left + max(0, (work_w - target_w) // 2)
             new_y = w_top + max(0, (work_h - target_h) // 2)
+
+        def _apply_placement_fallback() -> None:
+            if not hasattr(user32, "SetWindowPlacement"):
+                return
+            wp = WINDOWPLACEMENT()
+            wp.length = ctypes.sizeof(WINDOWPLACEMENT)
+            wp.flags = 0
+            wp.showCmd = sw_maximize if was_zoomed else sw_show_normal
+            wp.rcNormalPosition = RECT(int(new_x), int(new_y), int(new_x + target_w), int(new_y + target_h))
+            with contextlib.suppress(Exception):
+                user32.SetWindowPlacement(int(hwnd), ctypes.byref(wp))
 
         try:
             moved_ok = bool(
@@ -5648,15 +5798,22 @@ class Win32BossBackend:
             if was_zoomed:
                 user32.ShowWindow(int(hwnd), sw_maximize)
 
-        hmon_after = user32.MonitorFromWindow(int(hwnd), MONITOR_DEFAULTTONEAREST)
-        on_primary = bool(target_monitor.get("is_primary"))
-        actual_device = str(target_monitor.get("device") or "")
-        if hmon_after:
-            mi = MONITORINFOEXW()
-            mi.cbSize = ctypes.sizeof(MONITORINFOEXW)
-            if user32.GetMonitorInfoW(wintypes.HANDLE(hmon_after), ctypes.byref(mi)):
-                on_primary = bool(mi.dwFlags & MONITORINFOF_PRIMARY)
-                actual_device = str(mi.szDevice or actual_device)
+        on_primary, actual_device = _query_monitor_state()
+        if on_primary != target_is_primary:
+            # Retry via SetWindowPlacement (atomically updates rcNormalPosition + showCmd on target monitor)
+            _apply_placement_fallback()
+            if not was_zoomed:
+                user32.SetWindowPos(
+                    int(hwnd),
+                    None,
+                    int(new_x),
+                    int(new_y),
+                    int(target_w),
+                    int(target_h),
+                    swp_flags,
+                )
+            time.sleep(0.06)
+            on_primary, actual_device = _query_monitor_state()
 
         final_rect_struct = RECT()
         final_rect: list[int] | None = None
@@ -5668,17 +5825,26 @@ class Win32BossBackend:
                 int(final_rect_struct.bottom),
             ]
 
+        landed_ok = (on_primary == target_is_primary)
         display_target = "primary" if on_primary else "secondary"
         out: dict[str, Any] = {
-            "ok": True,
-            "state": "moved",
+            "ok": landed_ok,
+            "state": "moved" if landed_ok else "move_unconfirmed",
             "hwnd": int(hwnd),
             "was_zoomed": was_zoomed,
             "display_target": display_target,
             "display": "主屏" if on_primary else "副屏",
             "on_secondary_display": not on_primary,
             "device": actual_device,
+            "target_device": target_device,
         }
+        if not landed_ok:
+            out["code"] = "monitor_move_unconfirmed"
+            out["message"] = (
+                "未能将 BOSS 窗口移至副屏，请确认系统显示模式为「扩展」后重试"
+                if not target_is_primary
+                else "未能将 BOSS 窗口拉回主屏，请手动切换或重试"
+            )
         if final_rect is not None:
             out["rect"] = final_rect
         return out
@@ -5854,7 +6020,14 @@ class Win32BossBackend:
             work_h = max(MIN_MAIN_WINDOW_HEIGHT, bottom - top)
             if was_zoomed:
                 user32.ShowWindow(int(hwnd), SW_RESTORE)
-                target_w, target_h, new_x, new_y = work_w, work_h, left, top
+                deadline_u = time.monotonic() + 0.5
+                while time.monotonic() < deadline_u and user32.IsZoomed(int(hwnd)):
+                    time.sleep(0.025)
+                margin_x = min(48, max(0, (work_w - MIN_MAIN_WINDOW_WIDTH) // 4))
+                margin_y = min(32, max(0, (work_h - MIN_MAIN_WINDOW_HEIGHT) // 4))
+                target_w = max(MIN_MAIN_WINDOW_WIDTH, work_w - margin_x * 2)
+                target_h = max(MIN_MAIN_WINDOW_HEIGHT, work_h - margin_y * 2)
+                new_x, new_y = left + margin_x, top + margin_y
             elif has_cur_rect:
                 cur_w = max(MIN_MAIN_WINDOW_WIDTH, int(cur_rect.right - cur_rect.left))
                 cur_h = max(MIN_MAIN_WINDOW_HEIGHT, int(cur_rect.bottom - cur_rect.top))
@@ -8042,12 +8215,99 @@ class BossElectronAdapter:
 
         monotonic_fn = getattr(self, "_monotonic", time.monotonic)
         sleep_fn = getattr(self, "_sleep", time.sleep)
+        overall_started = monotonic_fn()
         total_attempts = max(1, int(max_attempts))
         last_reason = "recommend_frame_missing"
         last_current_title = ""
+        last_open_route = ""
+        tried_open_routes: list[str] = []
+
+        def _collect_extra_roots(primary_doc: Any) -> list[Any]:
+            roots: list[Any] = []
+            seen_el_ids: set[int] = set()
+            if primary_doc is not None and getattr(primary_doc, "element", None) is not None:
+                seen_el_ids.add(id(primary_doc.element))
+            layers_now = getattr(self, "bound_layers", None)
+            if layers_now is not None:
+                ch = getattr(layers_now, "client_host", None)
+                if ch is not None and getattr(ch, "element", None) is not None and id(ch.element) not in seen_el_ids:
+                    seen_el_ids.add(id(ch.element))
+                    roots.append(ch.element)
+            for doc in (getattr(self, "bound_documents", None) or ()):
+                el = getattr(doc, "element", None)
+                if el is not None and id(el) not in seen_el_ids:
+                    seen_el_ids.add(id(el))
+                    roots.append(el)
+            return roots
+
+        def _poll_dropdown_options(cur_rec_doc: Any, sel_el: Any, cur_walker: Any, timeout_s: float) -> tuple[list[dict[str, Any]], Any]:
+            opts: list[dict[str, Any]] = []
+            deadline = monotonic_fn() + max(0.2, float(timeout_s))
+            active_doc = cur_rec_doc
+            while True:
+                sleep_fn(min(0.22, max(0.05, poll_interval_s)))
+                extra = _collect_extra_roots(active_doc)
+                opts = extract_recommend_job_dropdown_options(
+                    active_doc.element,
+                    job_selector=sel_el,
+                    walker=cur_walker,
+                    extra_roots=extra,
+                )
+                if not opts:
+                    try:
+                        self.detect_state(ax_timeout_s=0.3)
+                        refreshed_layers = getattr(self, "bound_layers", None)
+                        if refreshed_layers is not None and refreshed_layers.recommend_frame is not None:
+                            active_doc = refreshed_layers.recommend_frame
+                            extra2 = _collect_extra_roots(active_doc)
+                            opts = extract_recommend_job_dropdown_options(
+                                active_doc.element,
+                                job_selector=sel_el,
+                                walker=cur_walker,
+                                extra_roots=extra2,
+                            )
+                    except Exception:
+                        pass
+                if opts or monotonic_fn() >= deadline:
+                    break
+            return opts, active_doc
+
+        def _find_inner_selector_triggers(sel_el: Any, cur_title: str, cur_walker: Any) -> list[Any]:
+            triggers: list[Any] = []
+            if not _is_live_element(sel_el):
+                return triggers
+            for desc in iter_raw_descendants(sel_el, walker=cur_walker, max_nodes=40):
+                if desc is sel_el:
+                    continue
+                ct = _element_control_type(desc)
+                if ct not in (CT_TEXT, CT_GROUP, CT_BUTTON):
+                    continue
+                b = _element_bounds(desc)
+                if b["width"] <= 0 or b["height"] <= 0:
+                    continue
+                nm = " ".join(_element_name(desc).split()).strip()
+                if cur_title and nm and (nm == cur_title or cur_title.startswith(nm) or nm in cur_title):
+                    triggers.insert(0, desc)
+                elif ct in (CT_BUTTON, CT_GROUP) and b["width"] >= 16:
+                    triggers.append(desc)
+            return triggers[:2]
 
         for attempt in range(1, total_attempts + 1):
             walker = self._resolve_walker()
+            # Pre-switch hygiene: dismiss any residual resume detail or rejection overlay
+            # that could steal clicks or obscure headerWrap right after greeting a candidate.
+            with contextlib.suppress(Exception):
+                layers_pre = getattr(self, "bound_layers", None)
+                if layers_pre is not None and getattr(layers_pre, "resume_frame", None) is not None:
+                    close_resume = getattr(self, "close_resume_detail", None)
+                    if callable(close_resume):
+                        close_resume()
+                elif callable(getattr(self, "has_resume_rejection_prompt", None)) and self.has_resume_rejection_prompt():
+                    win_pre = getattr(self, "bound_window", None)
+                    bg_esc = getattr(getattr(self, "backend", None), "send_escape_key_to_renderer", None)
+                    if win_pre is not None and callable(bg_esc):
+                        bg_esc(win_pre.hwnd, all_renderers=True)
+                        sleep_fn(0.15)
             if attempt > 1:
                 # Progressive recovery: re-navigate / refresh the Recommend page to obtain fresh UIA handles
                 try:
@@ -8144,13 +8404,18 @@ class BossElectronAdapter:
                     last_reason = "job_selector_not_found"
                     continue
 
-            # Open top job selector dropdown with stale-handle re-bind + safe bounds click fallback
+            # Open top job selector dropdown with multi-strategy escalation:
+            # 1) UIA Invoke/Legacy (with stale-handle rebind)
+            # 2) If UIA succeeded silently yet dropdown options are still empty -> safe mixed-DPI bounds/render click
+            # 3) If still empty -> inner title/arrow trigger click inside job_selector
             open_ok = False
             open_route = "uia"
             open_err: Exception | None = None
+            options: list[dict[str, Any]] = []
             try:
                 self.dispatch_action(selector_el)
                 open_ok = True
+                tried_open_routes.append(f"a{attempt}:uia")
             except Exception as exc:
                 open_err = exc
                 if self._is_uia_stale_or_dispatch_error(exc):
@@ -8197,6 +8462,7 @@ class BossElectronAdapter:
                                 self.dispatch_action(selector_el)
                                 open_ok = True
                                 open_route = "uia_rebind"
+                                tried_open_routes.append(f"a{attempt}:uia_rebind")
                             except Exception as exc2:
                                 open_err = exc2
                                 if self._is_uia_stale_or_dispatch_error(exc2):
@@ -8204,44 +8470,52 @@ class BossElectronAdapter:
                                     if clicked:
                                         open_ok = True
                                         open_route = f"bounds_fallback:{click_route}"
+                                        tried_open_routes.append(f"a{attempt}:{open_route}")
                         elif _is_live_element(selector_el):
                             clicked, click_route = self._click_element_bounds_safe(selector_el, walker=walker)
                             if clicked:
                                 open_ok = True
                                 open_route = f"bounds_fallback:{click_route}"
+                                tried_open_routes.append(f"a{attempt}:{open_route}")
 
             if not open_ok:
                 last_reason = f"job_selector_open_failed:{open_err}"
                 continue
 
-            # Wait briefly for dropdown options to render
-            options: list[dict[str, Any]] = []
-            open_deadline = monotonic_fn() + 1.5
-            while True:
-                sleep_fn(min(0.25, max(0.05, poll_interval_s)))
-                cur_doc = rec_doc
-                options = extract_recommend_job_dropdown_options(
-                    cur_doc.element,
-                    job_selector=selector_el,
-                    walker=walker,
-                )
-                if not options:
-                    try:
-                        self.detect_state(ax_timeout_s=0.3)
-                        refreshed_layers = getattr(self, "bound_layers", None)
-                        if refreshed_layers is not None and refreshed_layers.recommend_frame is not None:
-                            cur_doc = refreshed_layers.recommend_frame
-                            rec_doc = cur_doc
-                            options = extract_recommend_job_dropdown_options(
-                                cur_doc.element,
-                                job_selector=selector_el,
-                                walker=walker,
-                            )
-                    except Exception:
-                        pass
-                if options or monotonic_fn() >= open_deadline:
-                    break
+            options, rec_doc = _poll_dropdown_options(rec_doc, selector_el, walker, 0.9)
 
+            # Strategy 2: UIA Invoke on outer CT_GROUP often returns S_OK without opening Vue/BOSS dropdown.
+            # Escalate immediately to verified mixed-DPI bounds/render click on job_selector!
+            if not options and not open_route.startswith("bounds_fallback"):
+                clicked, click_route = self._click_element_bounds_safe(selector_el, walker=walker)
+                if clicked:
+                    open_route = f"bounds_after_empty:{click_route}"
+                    tried_open_routes.append(f"a{attempt}:{open_route}")
+                    options, rec_doc = _poll_dropdown_options(rec_doc, selector_el, walker, 0.9)
+
+            # Strategy 3: Click inner title text / arrow button inside job_selector
+            if not options:
+                inner_triggers = _find_inner_selector_triggers(selector_el, current_title, walker)
+                for idx_t, trig in enumerate(inner_triggers):
+                    trig_ok = False
+                    trig_route = ""
+                    clicked, click_route = self._click_element_bounds_safe(trig, walker=walker)
+                    if clicked:
+                        trig_ok = True
+                        trig_route = f"inner_bounds_{idx_t}:{click_route}"
+                    else:
+                        with contextlib.suppress(Exception):
+                            self.dispatch_action(trig)
+                            trig_ok = True
+                            trig_route = f"inner_uia_{idx_t}"
+                    if trig_ok:
+                        open_route = trig_route
+                        tried_open_routes.append(f"a{attempt}:{trig_route}")
+                        options, rec_doc = _poll_dropdown_options(rec_doc, selector_el, walker, 0.8)
+                        if options:
+                            break
+
+            last_open_route = open_route
             if not options:
                 last_reason = "job_selector_dropdown_empty"
                 continue
@@ -8336,6 +8610,7 @@ class BossElectronAdapter:
             new_title = current_title
             cards_count = 0
             header_matched = False
+            tried_option_bounds_fallback = option_route.startswith("bounds_fallback")
 
             while True:
                 sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.05, switch_deadline - monotonic_fn())))
@@ -8355,6 +8630,15 @@ class BossElectronAdapter:
                     elapsed = monotonic_fn() - switch_started
                     if header_matched and cards_count > 0 and (first_changed or elapsed >= min_refresh_settle_s):
                         break
+                    # If UIA dispatch on option didn't flip the header after 1.1s, try verified bounds click once
+                    if not header_matched and not tried_option_bounds_fallback and elapsed >= 1.1:
+                        tried_option_bounds_fallback = True
+                        if _is_live_element(best_opt["element"]):
+                            clicked_fb, route_fb = self._click_element_bounds_safe(
+                                best_opt["element"], walker=self._resolve_walker()
+                            )
+                            if clicked_fb:
+                                option_route = f"bounds_after_no_flip:{route_fb}"
                 if monotonic_fn() >= switch_deadline:
                     break
 
@@ -8372,11 +8656,13 @@ class BossElectronAdapter:
                 "previous_job_title": current_title,
                 "current_job_title": new_title,
                 "selected_option": str(best_opt["label"]),
+                "match_score": match_recommend_job_title(str(best_opt["label"]), target),
                 "options_count": len(options),
                 "cards_count": cards_count,
-                "elapsed_s": round(monotonic_fn() - switch_started, 3),
+                "elapsed_s": round(monotonic_fn() - overall_started, 3),
                 "attempts": attempt,
                 "open_route": open_route,
+                "tried_open_routes": list(tried_open_routes),
                 "option_route": option_route,
             }
 
@@ -8387,8 +8673,12 @@ class BossElectronAdapter:
             "reason": last_reason,
             "target_job_title": target,
             "current_job_title": last_current_title,
+            "options_count": 0,
             "cards_count": 0,
             "attempts": total_attempts,
+            "open_route": last_open_route,
+            "tried_open_routes": list(tried_open_routes),
+            "elapsed_s": round(monotonic_fn() - overall_started, 3),
         }
 
     def list_display_monitors(self) -> list[dict[str, Any]]:

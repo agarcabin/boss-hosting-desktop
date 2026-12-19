@@ -2,12 +2,12 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v0.3.1-beta.17`（`beta`，纪元 2）。
+- **本机快测版**：`v0.3.1-beta.18`（`beta`，纪元 2）。
 - **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
 - **P0/P1 修复集成**：基于正式候选 `2967e7b`，在独立集成分支纳入招呼、遥测与 UI 导航、自动回复修复。
-- **更新日期**：`2026-12-19`
+- **更新日期**：`2026-12-20`
 
 ---
 
@@ -22,7 +22,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.17）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.18）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -38,7 +38,8 @@ boss-hosting-desktop/
 │       │   │   ├── BossJobMappingPanel.tsx # 托管页核心：BOSS 在招岗位 + 实时指标 ⇄ 云端企业/岗位映射、目标切换与昨日业绩状态条
 │       │   │   ├── CloudJobSelectorCard.tsx# 词库页云端企业/岗位快捷选择与实时词库状态
 │       │   │   ├── SearchableSelect.tsx    # 离线支持汉字/全拼/拼音首字母搜索的下拉框
-│       │   │   ├── ReplyTab.tsx            # 「回复」主标签（可折叠「跟进回复」卡片、顶部自动回复控制中心、「强制从当前对话框开始回复」+预览、独立监听启停）
+│       │   │   ├── ReplyTab.tsx            # 「回复」主标签（可折叠「跟进回复」卡片、顶部自动回复控制中心、「强制从当前对话框开始回复」+预览、点击候选人打开完整聊天记录弹窗）
+│       │   │   ├── ReplyConversationModal.tsx # 候选人完整聊天记录微信气泡弹窗（本地多源+云端合并去重、托管/人工回复标签、已交换信息与一键预览红绿标注简历截图）
 │       │   │   ├── JobsTab.tsx             # 云端岗位词库同步、本地离线岗位开关配置（内嵌于招呼设置）
 │       │   │   ├── SettingsTab.tsx         # 云端 RAG/AI 状态、Parsec VDD 虚拟副屏、离线补传队列、Beta 更新开关与错误上报
 │       │   │   ├── AnomalyAlertBanner.tsx  # 置顶异常/人机验证/BOSS 自身错误冻结告警条（召回主屏/复查恢复/一键上报）
@@ -75,6 +76,7 @@ boss-hosting-desktop/
 │       │   ├── beta15_ui_polish_and_metrics.test.ts  # 0.3.1-beta.15 去技术标注、窗口失联提醒、顶栏状态点、极简折叠卡与看板统计口径前端单测
 │       │   ├── beta16_schedule_and_clear_reminders.test.ts # 0.3.1-beta.16 多时段定时运行、全站转人工清空提醒按钮与无技术标注回归单测
 │       │   ├── beta17_ui_and_selfcheck.test.ts # 0.3.1-beta.17 合并运行看板、定时运行移至岗位映射、去技术化、设置页问题反馈与 1s 自检首项前端单测
+│       │   ├── beta18_reply_modal_and_meta.test.ts # 0.3.1-beta.18 回复完整聊天记录弹窗、组合键去误标与简历截图联动前端单测
 │       │   ├── log_tools.test.ts           # 日志脱敏复制/导出格式化、明细摘要与全端图标统一单测
 │       │   ├── beta5_force_and_reply.test.ts # 双「强制从当前开始」入口、自动回复控制中心与 RPC 超时契约单测
 │       │   ├── beta6_codex_15_findings.test.ts # 0.0.1-beta.6 告警清除防误抹、强制起步岗位对齐与退出超时前端单测
@@ -82,9 +84,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.17）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.17）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.17）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.18）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.18）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.18）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── hud_bar.rs              # 顶部悬浮条自动缩边状态机、Win32 光标命中轮询与红警临时弹开控制
@@ -97,7 +99,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.1-beta.17、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.3.1-beta.18、通道 beta、纪元 epoch=2
 │   ├── hosting_schedule.py             # 多时段定时运行持久化配置、时间窗评估、跨时段模式切换与手动停止防反手重启状态机
 │   ├── manual_reminders.py             # 按账号持久化转人工/待接管提醒清空水位线（不删除历史归档与云端记录）
 │   ├── hosting_sidecar/
@@ -144,7 +146,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.17`，Windows 清单为 `0.3.1.17`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.18`，Windows 清单为 `0.3.1.18`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -157,7 +159,7 @@ boss-hosting-desktop/
 
 - 已发布 beta.22 的内置升级入口遇到引擎锁可能拆散旧目录。固定路径安装使用独立恢复工具和官方发行包。恢复工具使用 Windows 扩展路径读取旧包、保存快照并原子归档事务，支持含中文和空格的深目录。修复版脚本使用同卷原子重命名和旧组件摘要清单，成功后保留完整旧配对备份。操作说明见[便携版升级与恢复](BETA22-PORTABLE-RECOVERY.md)。
 - **Beta 更新开关**：设置页新增「检测 Beta 版本更新」（`check_beta_updates`），默认不勾选（`false`），持久化保存在 `settings.json`。
-- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.17`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
+- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.18`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
 - **关键防回退保护**：明确拦截历史预重置归档 `v0.1.0`（结合已知旧包 SHA-256、纪元截止时间 `2026-12-11T04:00:00Z` 与 `epoch >= 2` 校验），确保 `v0.0.1+` 绝不会误判旧 `v0.1.0` 为新版触发回退。
 - **安全下载与热更新**。便携 Beta.21 及后续版本从官方发布校验文件取得 ZIP 的 SHA-256。脚本在隔离暂存目录检查文件清单和摘要，再运行暂存宿主的只读配对预检。预检通过后才获取安装锁并成对替换宿主与引擎，保留 `runtime/` 和引擎目录外的配置。替换或启动调用失败时恢复上一对文件。恢复受阻时保留备份及恢复说明，释放锁后可用同一脚本重试。安装版启动已校验的 NSIS 升级包。
 - **Windows PowerShell 摘要兼容性**。应用脚本使用 .NET 流式计算 SHA-256，避免 Windows PowerShell 5.1 从 `pwsh` 继承模块路径时无法解析 `Get-FileHash`。暂存全量文件和安装卷上的宿主及引擎副本均须通过原有摘要比对。
@@ -220,6 +222,8 @@ boss-hosting-desktop/
 ---
 
 ## 三、当前待办与端云联调注意事项
+
+**0.3.1-beta.18 本机快测**。完成回复明细完整聊天记录弹窗与三项 P0 根因彻底修复并合入 `beta`：① **回复明细点开查看完整聊天记录 + 根治「历史记录未含完整姓名/会话标识」误标**：查明 BOSS Electron 当前全部会话均走 `composite` 组合标识（无原生 `native_conversation_id`，`auto_sent_ledger` 136/136 含 `conv_id` 而 0/136 含 `conversation_key`），且旧 `_persist_sent_reply` 未落盘 `conversation_id`、`recordMeta.ts` 以 `!rec.conversation_key` 一刀切误标；新增 `reply.sqlite3::conversation_messages` 本地全量消息持久化、`ChatArchive.read_conversation_messages`、`platform_client.fetch_candidate_chat_history` 只读云端兜底与 `reply.conversation.detail` 多源合并去重 RPC，并在前端新增微信气泡式 `ReplyConversationModal.tsx`（支持从已回复与待人工卡片一键点开、展示已交换信息、联动默认红绿高亮的 `ResumeScreenshotModal`）；② **根治推荐页中途切岗卡死（`job_selector_dropdown_empty` → `recommend_job_mapping_mismatch`）**：定位 `extract_recommend_job_dropdown_options` 遍历文档未跳过 `recommend-list` 致 15 张候选人卡耗尽 `max_nodes=800` 截断下游下拉弹层、仅认 `CT_LIST_ITEM` 且未扫 `extra_roots` 门户容器，以及 `select_recommend_job` 在 `CT_GROUP` 上 `dispatch_action` 静默无异常却未弹开菜单时从不降级至混合 DPI 边界渲染点击；升级为跳过 `recommend-list` + 多控件类型/多文档扫描 + UIA Invoke → 混合 DPI 渲染点击 → 内部标题触发器三阶打开 + 切岗前置清理与点击未翻转兜底；③ **根治副屏切换永久死锁与最大化跨屏移动失败**：实机复现并定位 `engine/virtual_display.py::_session_lock = threading.Lock()` 非可重入锁在 `activate_virtual_display()` → `_Session.start()` → `_wait_monitor()` → `is_virtual_device()` → `_managed_virtual_devices()` 再次申请 `_session_lock` 造成的同线程永久自死锁（同步也堵塞 `_Session.release()`），以及 `boss_electron.py::move_window_to_monitor()` 对跨进程 Electron 最大化窗口发 `SW_RESTORE` 后未等待 `IsZoomed` 清除即 `SetWindowPos` 且落屏失败仍硬返回 `ok=True`；改为 `threading.RLock()`（实机验证 1.46s 激活并精确对齐 `2560x1600@175%`、2.17s 干净释放）、升级跨屏移动等待解除最大化 + 目标工作区居中复定位 + `SetWindowPlacement` 兜底 + 真实显示器核验，并修正 `tray.rs` 副屏状态同步。全仓升至 `0.3.1-beta.18`（`app.manifest` `0.3.1.18`）。
 
 **0.3.1-beta.17 本机快测**。完成 P0 切副屏/30s 超时与历史记录无法读取双根治，并交付 5 项 HR 体验改造合入 `beta`：① **根治切副屏错误与 `schedule.config.save` 30s 超时**：定位 `SidecarServer.serve_connection()` 单线程串行分发、`_rpc_run_switch_display` 持 `_boss_ui_lock` 同步激活虚拟副屏且 Rust 超时仅 30s、`_rpc_schedule_config_save` 同步调 `check_hosting_schedule_tick()` 互锁以及 `2560x1600` 屏幕下 `_right_of_primary` 垂直偏移误回滚 4 项根因；改为 `ASYNC_RPC_METHODS` 后台线程并发分发（轻量 RPC 毫秒级响应绝不饿死）、虚拟副屏激活/对齐脱离 `_boss_ui_lock` 并放宽非重叠扩展屏判定、调度保存改事件异步唤醒、Rust/前端为 `run.switch_display` 授予 120s 预算并新增 `friendlyError.ts` 隐藏英文技术报错；② **根治招呼记录与回复记录读取不到**：除解除管道饿死外，修复前端 `recordsAccount=""` 初始化空串误触后端 `records_identity_changed` 导致轮询永久停滞，并修复 `scope="recent"` 选中 0 评估中断运行或重启后 `latest_run_id=None` 致空页的问题（同时默认切至「今日」视图，保留历史记录在清空提醒后可读）；③ **UI / 交互 / 去技术化 / 自检动画**：去除「第一步」「第二步」徽章、合并「托管操作」与「运行看板」为统一「运行看板」、将「定时运行」移至「岗位映射」底部「开始托管」正上方（不勾选即立即启动，勾选按时段启动或就绪等待）、顶栏移除「已吸附」与虫子图标并将「问题反馈」迁入设置页、全端清除面向 HR 的技术词、自检首项固定 1.0 秒「启动自检程序」并将 BOSS 遮罩进度条改为「慢 → 加速 → 慢」三段 S 型波动曲线。全仓升至 `0.3.1-beta.17`（`app.manifest` `0.3.1.17`）。
 
@@ -324,6 +328,21 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.3.1-beta.18` — `2026-12-20`（回复明细完整聊天记录弹窗、根治组合键误标、推荐页切岗卡死与虚拟副屏死锁）
+
+- **任务 1：回复明细点开个人查看完整聊天记录 + 根治「历史记录未含完整姓名/会话标识」误标**：
+  - **精确根因**：BOSS Electron 当前全部会话均走 `composite` 组合标识（实查 `reply.sqlite3::auto_sent_ledger` 136/136 含 `conv_id` 与姓名、0/136 含 `native_conv_id`/`conversation_key`），而 `sent_reply_chat_linkage()` 仅在存在 `native_conversation_id` 时生成 `conversation_key`，`_persist_sent_reply()` 未保存 `conversation_id`，前端 `recordMeta.ts` 仅凭 `!rec.conversation_key` 即把所有正常新回复误判为 `legacyMissing`；
+  - **后端落地**：`engine/electron_auto_reply.py` 新增 `conversation_messages` 表与 `record_conversation_messages()` / `lookup_conversation_id_map()`，在 `sync_opened_dialog_history()` 与 `_persist_sent_reply()` 持久化 `conversation_id` 及完整消息气泡；`engine/chat_archive.py` 新增只读 `read_conversation_messages()`；`engine/platform_client.py` 新增 4s 短超时只读降级 `fetch_candidate_chat_history()`；`engine/hosting_sidecar/server.py` 新增 `reply.conversation.detail` RPC，按时间正序合并去重本地抓取消息、`ChatArchive`、`sent_replies`、`auto_sent_ledger`、`handoffs` 与可选云端历史，并透传已交换信息与关联简历记录（`resume_record_id` / `has_resume_image` / `resume_record`），同时在 `reply.records.list` / `_flatten_takeovers` 补全 `conversation_id`；
+  - **前端落地**：新增微信聊天气泡样式弹窗 `apps/desktop/src/components/ReplyConversationModal.tsx`（左侧候选人、右侧我方并标「托管回复 / 人工回复」与北京时间、顶部展示已交换信息与一键「查看简历截图」直达默认红绿高亮 `ResumeScreenshotModal`）；`ReplyTab.tsx` 为已回复与待人工卡片均接入点击候选人姓名与「查看聊天记录」入口；`recordMeta.ts` 修复 `legacyMissing` 判定并将极少数真正缺失姓名的旧记录提示软化为「早期记录信息较少」。
+- **任务 2：根治推荐页打招呼中途切岗卡死（`job_selector_dropdown_empty` → `recommend_job_mapping_mismatch`）**：
+  - **精确根因**：① `extract_recommend_job_dropdown_options()` 遍历推荐页时未跳过 `recommend-list`，15 张候选人卡片（约 900+ UIA 节点）在到达文档尾部的下拉弹层前即耗尽 `max_nodes=800` 截断；② 仅认 `CT_LIST_ITEM` 且未扫描 `extra_roots` 跨文档弹层容器；③ `select_recommend_job()` 在外层 `CT_GROUP` 选择器上调用 `dispatch_action()` 静默返回无异常但未真正弹开下拉框时从不降级，多轮 recovery 重复相同无效点击；
+  - **修复落地**：在 `engine/adapters/boss_electron.py` 为 `extract_recommend_job_dropdown_options()` 增加 `recommend-list` 子树跳过、`max_nodes=1600`、多控件类型（`CT_LIST_ITEM`/`CT_MENU_ITEM`/`CT_BUTTON`/`CT_GROUP`/`CT_TEXT`）与 `extra_roots` 门户容器扫描及自适应几何校验；在 `select_recommend_job()` 增加切岗前残留浮层清理、三阶下拉展开策略（UIA Invoke → 混合 DPI 渲染点击 → 内部标题/箭头触发器点击）、选项点击未翻转兜底与详细诊断字段，并同步在 `engine/electron_greeting_loop.py` 输出切岗诊断日志。
+- **任务 3：根治副屏切换问题（实机捕获 Parsec VDD 自死锁 + 最大化窗口跨屏移动）**：
+  - **精确根因**：① `engine/virtual_display.py` 全局 `_session_lock = threading.Lock()`（非可重入），`activate_virtual_display()` / `ensure()` 持锁调用 `_Session.start()` → `_wait_monitor()` → `is_virtual_device()` → `classify_display_device()` → `_managed_virtual_devices()` 再次申请 `_session_lock`，造成同线程永久自死锁（`_Session.release()` 调 `_wait_no_virtual()` 亦同）；② `engine/adapters/boss_electron.py::move_window_to_monitor()` 对跨进程最大化 Electron 窗口发 `SW_RESTORE` 后未等待 `IsZoomed` 清除即 `SetWindowPos`，且未核验真实落屏即硬返回 `ok=True`；
+  - **修复落地**：将 `_session_lock` 升级为 `threading.RLock()` 并在 DPI 变更及新副屏激活后补充短时稳定等待（本机实测 1.46s 点亮并精准对齐 `2560x1600@175%`、2.17s 干净卸载恢复单屏）；升级 `move_window_to_monitor()` 与 `recall_window_to_primary()` 等待 `IsZoomed` 解除、目标工作区安全复定位、必要时 `SetWindowPlacement` 原子兜底及真实显示器核验（落屏失败返回 `ok=False` 与中文指引）；修正 `apps/desktop/src-tauri/src/tray.rs` 副屏状态优先采信 RPC 真实返回。
+- **测试、升版与本机覆盖安装**：
+  - 新增 Python 单测 `tests/test_beta18_chat_jobswitch_display.py` 与前端单测 `apps/desktop/tests/beta18_reply_modal_and_meta.test.ts`；全仓升至 `0.3.1-beta.18`（`app.manifest` `0.3.1.18`），快进本地 `beta` 分支并完成本机覆盖安装与隔离真实库实测验证。
 
 ### `v0.3.1-beta.17` — `2026-12-20`（根治切副屏 30s 超时与记录读取不到、合并运行看板、全端去技术化与 S 型自检遮罩曲线）
 

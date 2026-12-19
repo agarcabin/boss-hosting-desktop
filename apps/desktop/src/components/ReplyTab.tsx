@@ -23,9 +23,11 @@ import type {
   FollowupStatusResult,
   ForceCurrentDialogReplyResult,
   GreetingRecordItem,
+  ReplyConversationMessage,
   ReplyHostingStatus,
   ReplyQueueEvent,
   SentReplyRecordItem,
+  TakeoverItem,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
 import { useRecordPage } from '../lib/useRecordPage';
@@ -38,6 +40,10 @@ import {
 } from '../lib/recordMeta';
 import { CollapsibleCard } from './CollapsibleCard';
 import { FocusSafeInput } from './FocusSafeField';
+import {
+  ReplyConversationModal,
+  type ReplyConversationTarget,
+} from './ReplyConversationModal';
 import { ResumeScreenshotModal } from './ResumeScreenshotModal';
 import {
   RECORDS_PAGE_SIZE,
@@ -177,6 +183,85 @@ export function ReplyTab({
   const [followupStatus, setFollowupStatus] = useState<FollowupStatusResult | null>(null);
   const [followupOpen, setFollowupOpen] = useState<boolean>(true);
   const [selectedGreetRecord, setSelectedGreetRecord] = useState<GreetingRecordItem | null>(null);
+  const [selectedConversation, setSelectedConversation] =
+    useState<ReplyConversationTarget | null>(null);
+
+  const openSentReplyConversation = useCallback(
+    (rec: SentReplyRecordItem) => {
+      const view = replyRecordView(rec);
+      const fallbackMessages: ReplyConversationMessage[] = [];
+      if (rec.question_summary && !rec.question_summary.startsWith('[')) {
+        fallbackMessages.push({
+          id: `fallback-q-${rec.id}`,
+          direction: 'candidate',
+          kind: 'text',
+          content: rec.question_summary,
+          reply_source: 'candidate',
+          reply_source_label: '候选人',
+          timestamp: view.timeText,
+          sent_at: rec.sent_at ?? null,
+        });
+      }
+      if (rec.reply_text) {
+        fallbackMessages.push({
+          id: `fallback-r-${rec.id}`,
+          direction: 'recruiter',
+          kind: 'text',
+          content: rec.reply_text,
+          reply_source: view.source.kind,
+          reply_source_label: view.source.label,
+          timestamp: view.timeText,
+          sent_at: rec.sent_at ?? null,
+        });
+      }
+      setSelectedConversation({
+        request: {
+          conversation_id: rec.conversation_id ?? null,
+          conversation_key: rec.conversation_key ?? null,
+          candidate_uid: rec.candidate_uid ?? null,
+          candidate_name: view.displayName !== '姓名未获取' ? view.displayName : null,
+          job_title: rec.job_title || null,
+          record_id: rec.id,
+          ...(recordsAccount ? { records_account: recordsAccount } : {}),
+        },
+        displayName: view.displayName,
+        jobTitle: rec.job_title || '',
+        fallbackMessages,
+        fallbackExchanged: {
+          wechat_exchanged: rec.wechat_exchanged,
+          phone_exchanged: rec.phone_exchanged,
+          resume_exchanged: rec.resume_exchanged,
+          exchanged_wechat: rec.exchanged_wechat,
+          exchanged_phone: rec.exchanged_phone,
+          exchanged_resume: rec.exchanged_resume,
+        },
+        fallbackResumeRecord: rec.greeted ? buildGreetModalRecord(rec) : null,
+      });
+    },
+    [recordsAccount],
+  );
+
+  const openTakeoverConversation = useCallback(
+    (item: TakeoverItem) => {
+      const candidateLabel =
+        resolveExactCandidateName(
+          item.candidate_display_name,
+          item.candidate_name,
+          item.candidate_alias,
+        ) || '姓名未获取';
+      setSelectedConversation({
+        request: {
+          conversation_id: item.conversation_id ?? null,
+          candidate_name: candidateLabel !== '姓名未获取' ? candidateLabel : null,
+          job_title: item.job_title || null,
+          ...(recordsAccount ? { records_account: recordsAccount } : {}),
+        },
+        displayName: candidateLabel,
+        jobTitle: item.job_title || '',
+      });
+    },
+    [recordsAccount],
+  );
 
   const refreshReplyStatus = useCallback(async () => {
     try {
@@ -872,7 +957,11 @@ export function ReplyTab({
                   {sentRecords.map((rec) => {
                     const view = replyRecordView(rec);
                     return (
-                      <article key={rec.id} className="record-card">
+                      <article
+                        key={rec.id}
+                        className="record-card record-card--clickable"
+                        data-testid={`reply-record-card-${rec.id}`}
+                      >
                         <div className="record-card__top">
                           <div className="record-card__who">
                             <span className="decision-pill decision-pill--sent">已回复</span>
@@ -901,11 +990,21 @@ export function ReplyTab({
                                 已打招呼
                               </button>
                             )}
-                            <span className="record-card__alias">{view.displayName}</span>
+                            <button
+                              type="button"
+                              className="record-card__alias-btn"
+                              title={`点击查看 ${view.displayName} 的完整聊天记录`}
+                              onClick={() => openSentReplyConversation(rec)}
+                            >
+                              <span className="record-card__alias">{view.displayName}</span>
+                              <MessageSquareText
+                                size={11}
+                                className="record-card__resume-icon"
+                                aria-hidden="true"
+                              />
+                            </button>
                             {view.legacyMissing && (
-                              <span className="badge badge--neutral">
-                                历史记录未含完整姓名/会话标识
-                              </span>
+                              <span className="badge badge--neutral">早期记录信息较少</span>
                             )}
                           </div>
                           <span className="record-card__time">{view.timeText}</span>
@@ -930,20 +1029,30 @@ export function ReplyTab({
                             </span>
                           )}
                         </div>
-                        <details className="record-details">
-                          <summary>查看问答</summary>
-                          <div className="record-card__job">回复来源：{view.source.label}</div>
-                          <div className="record-card__job">
-                            已交换信息：{view.exchanged.summaryText}
-                          </div>
-                          {rec.question_summary && (
-                            <div className="record-card__q">问：{rec.question_summary}</div>
-                          )}
-                          <div className="record-card__reason">
-                            答：{rec.reply_text || '历史记录未保留回复内容'}
-                          </div>
-                          <div className="record-card__job">知识库：公开轨</div>
-                        </details>
+                        <div className="record-card__footer-actions">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            data-testid={`open-chat-history-${rec.id}`}
+                            onClick={() => openSentReplyConversation(rec)}
+                          >
+                            <MessageSquareText size={11} />
+                            查看聊天记录
+                          </button>
+                          <details className="record-details">
+                            <summary>查看本条问答</summary>
+                            <div className="record-card__job">回复来源：{view.source.label}</div>
+                            <div className="record-card__job">
+                              已交换信息：{view.exchanged.summaryText}
+                            </div>
+                            {rec.question_summary && (
+                              <div className="record-card__q">问：{rec.question_summary}</div>
+                            )}
+                            <div className="record-card__reason">
+                              答：{rec.reply_text || '历史记录未保留回复内容'}
+                            </div>
+                          </details>
+                        </div>
                       </article>
                     );
                   })}
@@ -1018,16 +1127,38 @@ export function ReplyTab({
                       ) || '姓名未获取';
                     const timeLabel = formatTakeoverTimestamp(item);
                     return (
-                      <div key={item.id} className="takeover-card">
+                      <div key={item.id} className="takeover-card takeover-card--clickable">
                         <div className="takeover-top">
                           <MessageSquareWarning size={14} className="text-warn" />
-                          <span className="takeover-title">{candidateLabel}</span>
+                          <button
+                            type="button"
+                            className="record-card__alias-btn takeover-title-btn"
+                            title={`点击查看 ${candidateLabel} 的完整聊天记录`}
+                            onClick={() => openTakeoverConversation(item)}
+                          >
+                            <span className="takeover-title">{candidateLabel}</span>
+                            <MessageSquareText
+                              size={11}
+                              className="record-card__resume-icon"
+                              aria-hidden="true"
+                            />
+                          </button>
                           <span className="takeover-time">{timeLabel}</span>
                         </div>
-                        <details className="record-details">
-                          <summary>{formatRecordReason(item.reason, '待人工处理')}</summary>
-                          <div className="record-card__job">岗位：{item.job_title || '未知'}</div>
-                        </details>
+                        <div className="record-card__footer-actions">
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            onClick={() => openTakeoverConversation(item)}
+                          >
+                            <MessageSquareText size={11} />
+                            查看聊天记录
+                          </button>
+                          <details className="record-details">
+                            <summary>{formatRecordReason(item.reason, '待人工处理')}</summary>
+                            <div className="record-card__job">岗位：{item.job_title || '未知'}</div>
+                          </details>
+                        </div>
                       </div>
                     );
                   })}
@@ -1074,6 +1205,12 @@ export function ReplyTab({
           )}
         </>
       )}
+
+      <ReplyConversationModal
+        target={selectedConversation}
+        onClose={() => setSelectedConversation(null)}
+        onOpenResume={(rec) => setSelectedGreetRecord(rec)}
+      />
 
       <ResumeScreenshotModal
         record={selectedGreetRecord}
