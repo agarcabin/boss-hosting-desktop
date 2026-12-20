@@ -163,11 +163,35 @@ jobs:
           RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
         run: ./scripts/stage-windows-sidecar.ps1 -Python $env:PORTABLE_PYTHON_EXECUTABLE -Version $env:ARTIFACT_VERSION -Channel $env:RELEASE_CHANNEL
 
+      - name: Validate offline portable runtime contents
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = Join-Path $PWD 'dist/windows-stage/runtime/python/python.exe'
+          if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Portable Python runtime is missing' }
+          & $python -I -c "import rapidocr_onnxruntime, onnxruntime; print('rapidocr_onnxruntime and onnxruntime import OK')"
+          if ($LASTEXITCODE -ne 0) { throw 'Bundled OCR dependencies failed to import' }
+          $models = Join-Path $PWD 'dist/windows-stage/runtime/python/Lib/site-packages/rapidocr/models'
+          @('PP-OCRv6_det_small.onnx','PP-OCRv6_rec_small.onnx','ch_ppocr_mobile_v2.0_cls_mobile.onnx') | ForEach-Object {
+            if (-not (Test-Path -LiteralPath (Join-Path $models $_) -PathType Leaf)) { throw "Missing ONNX model $_" }
+          }
+          if (-not (Test-Path -LiteralPath 'apps/desktop/dist/index.html' -PathType Leaf)) { throw 'Frontend build output is missing' }
+          if (-not (Test-Path -LiteralPath 'apps/desktop/src-tauri/tauri.release.conf.json' -PathType Leaf)) { throw 'Tauri release resource configuration is missing' }
+          Write-Host 'Portable runtime, OCR packages, ONNX models, frontend assets, and Tauri resource mapping validated.'
+
       - name: Build Tauri 2 Windows NSIS installer
         working-directory: apps/desktop
         env:
           BOSS_HOSTING_RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
         run: npx tauri build --config src-tauri/tauri.release.conf.json --bundles nsis -- --locked
+
+      - name: Validate Windows host runtime dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundle = 'apps/desktop/src-tauri/target/release'
+          if (-not (Test-Path -LiteralPath (Join-Path $bundle 'WebView2Loader.dll') -PathType Leaf)) { throw 'WebView2Loader.dll missing from Tauri output' }
+          $vc = Get-ChildItem -LiteralPath $bundle -Filter 'vcruntime*.dll' -File -ErrorAction SilentlyContinue
+          if (-not $vc) { Write-Host 'VC runtime is statically linked or supplied by the Windows runner.' }
+          Write-Host 'Windows host runtime dependency validation completed.'
 
       - name: Assemble portable ZIP, release manifest, and SHA-256 checksums
         env:

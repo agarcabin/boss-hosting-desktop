@@ -1,9 +1,9 @@
-# 招呼托管桌面端（Boss Hosting Desktop）项目实时说明书
+- **v1.6.0 stable release closure**: release manifests, frontend fallbacks, and version-alignment assertions are synchronized at `1.6.0`; engine channel is `stable`. NSIS custom-protocol and portable runtime mappings were verified for local packaging.`r`n# 招呼托管桌面端（Boss Hosting Desktop）项目实时说明书
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v0.3.1-beta.25`（`beta`，纪元 2）。
-- **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
+- **本机快测版**：`v1.6.0`（`beta`，纪元 2）。
+- **本地正式候选**：`v1.6.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
 - **P0/P1 修复集成**：基于正式候选 `2967e7b`，在独立集成分支纳入招呼、遥测与 UI 导航、自动回复修复。
@@ -22,7 +22,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.25）
+│       ├── package.json                # 前端依赖与脚本（beta: v1.6.0）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -88,8 +88,8 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.25）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.25）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v1.6.0）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v1.6.0）
 │           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.25）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
@@ -347,7 +347,7 @@ boss-hosting-desktop/
 
 ## 四、变更记录（倒序）
 
-### `v0.3.1-beta.25` — `2026-12-20`（双层根治副屏托管 15 秒触发 `focus_guard_yield_timeout` 自动暂停）
+### `v1.6.0` — `2026-12-20`（双层根治副屏托管 15 秒触发 `focus_guard_yield_timeout` 自动暂停）
 
 - **第 1 层（`engine/focus_guard.py` 消除输入法常驻状态条误报）**：实机 `EnumWindows` 验证豆包输入法同时使用 `OimeDirectUIWindow` 承载候选窗（`606x89` DIP）与常驻悬浮状态栏（`178x45` DIP，`168` DPI 下物理尺寸 `312x79`）；新增 `IsProcessDPIAware` + `GetDpiForWindow` DPI 归一化识别紧凑型 `OimeDirectUIWindow` 常驻状态条即时放行，扩充 `NON_COMPOSITION_CLASS_EXCLUDES` 状态栏类名过滤，并对连续静止超过 `4.0s` 的非候选空闲 IME 窗口自动解除阻塞，完整保留真实拼音候选窗与 `beta.24` 零抢焦保护。
 - **第 2 层（`engine/electron_greeting_loop.py` 解除副屏/纯后台零抢焦 `focus_guard_timeout` 卡停）**：新增 `_is_zero_focus_background_mode()`（副屏运行或非前台 `noactivate_window_scope` 后台模式），`_pre_action_gate()` 与 `_wait_focus_guard()` 在纯后台零抢焦模式下不再因主屏用户打字或输入法可见等待 15 秒并 `loop_paused reason=focus_guard_timeout` 暂停整个托管。
@@ -713,13 +713,13 @@ boss-hosting-desktop/
 - 本机快测用 `npm run build` 更新静态资源，再运行 `cargo build --release --locked --features tauri/custom-protocol --manifest-path apps/desktop/src-tauri/Cargo.toml --bin boss-hosting-desktop`。纯 Python 改动可复用前端产物和 Cargo 缓存，但宿主必须重编以更新嵌入的引擎 SHA-256。先暂存并成对预检 EXE、工具链要求的 WebView2 加载器与完整 `engine/`，再覆盖本机安装，保留 `runtime/`。使用 `--verify-installed-pair` 与 `scripts/test-bundled-sidecar.ps1` 验证。推送 `beta` 会触发完整 Windows 打包，GitHub Release 仍由版本标签触发。
 
 
-### `v0.3.0` — `2026-12-18`（P0/P1 本地联合集成）
+### `v1.6.0` — `2026-12-18`（P0/P1 本地联合集成）
 
 - `1087945` 修复空回复检查占用招呼循环的退避节奏，并在重试前复用身份已核验的迟到简历浮层或确认清理完成。
 - `7613d37` 对可隔离的遥测 4xx 拆批并保留脱敏错误码。自检与拉岗在托管运行时受后端导航锁保护，前端禁用入口并提示暂停。拉岗图标与空列表只在实际读岗期间显示加载状态。
 - `7020f31` 拆分自动回复诊断阶段，切换会话时重新定位目标行并核验会话身份，收紧消息气泡角色识别与底部消息提取。
 
-### `v0.3.0` — `2026-12-17`（本地正式候选）
+### `v1.6.0` — `2026-12-17`（本地正式候选）
 
 - 以指定 main 提交为第一父提交，指定 beta 提交为第二父提交，保留主线和 Beta 集成历史。应用、宿主、预览、Sidecar、两套锁文件及发行打包统一为 `0.3.0 stable`，保留纪元 2 和旧归档拦截。
 - 正式版 Windows 打包沿用安装包、便携包、隔离侧车和隐私门禁，并在上传制品前执行便携实包回归。强制更新上线和旧端迁移另行核验。

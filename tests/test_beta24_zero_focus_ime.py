@@ -548,8 +548,8 @@ class Beta24ZeroFocusBackendAndAdapterTests(unittest.TestCase):
 
 class Beta24VersionAlignmentTests(unittest.TestCase):
     def test_beta24_full_repo_version_alignment(self) -> None:
-        expected = "0.3.1-beta.25"
-        expected_manifest = "0.3.1.25"
+        expected = "1.6.0"
+        expected_manifest = "1.6.0.0"
 
         self.assertEqual(updater_mod.APP_VERSION, expected)
         ver_json = json.loads((REPO_ROOT / "engine" / "version.json").read_text(encoding="utf-8-sig"))
