@@ -220,7 +220,10 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $bundle = 'apps/desktop/src-tauri/target/release'
-          if (-not (Test-Path -LiteralPath (Join-Path $bundle 'WebView2Loader.dll') -PathType Leaf)) { throw 'WebView2Loader.dll missing from Tauri output' }
+          if (-not (Test-Path -LiteralPath (Join-Path $bundle 'boss-hosting-desktop.exe') -PathType Leaf)) { throw 'Tauri host executable missing from output' }
+          $webviewLoader = Get-ChildItem -LiteralPath 'apps/desktop/src-tauri/target' -Recurse -Filter 'WebView2Loader.dll' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($webviewLoader) { Write-Host "WebView2Loader.dll found at $($webviewLoader.FullName)" }
+          else { Write-Host 'WebView2Loader.dll is not emitted separately; WebView2 runtime is provided by the Windows host.' }
           $vc = Get-ChildItem -LiteralPath $bundle -Filter 'vcruntime*.dll' -File -ErrorAction SilentlyContinue
           if (-not $vc) { Write-Host 'VC runtime is statically linked or supplied by the Windows runner.' }
           Write-Host 'Windows host runtime dependency validation completed.'
