@@ -35,7 +35,7 @@ class Beta6Stage1BackendTests(unittest.TestCase):
         backend = SimpleNamespace(
             click_chat_point_direct=lambda hwnd, el, point=None: direct_clicks.append((hwnd, el)) or True,
             write_chat_editor_direct=lambda hwnd, el, text, *, activate_window=False: (
-                direct_writes.append((hwnd, text, activate_window)) or activate_window
+                direct_writes.append((hwnd, text, activate_window)) or (len(direct_writes) >= 2)
             ),
             click_render_point_for_element=Mock(side_effect=AssertionError("must_not_call_deferring_click")),
             type_unicode_into_focused_element=Mock(side_effect=AssertionError("must_not_call_deferring_type")),
@@ -129,10 +129,10 @@ class Beta6Stage1BackendTests(unittest.TestCase):
 
         self.assertTrue(res["ok"], res)
         self.assertEqual(res["sent_texts"], ["您好，岗位正在热招中"])
-        # First direct write had activate_window=False (empty draft), then retried with activate_window=True.
+        # Background auto-reply while third-party foreground is active must NEVER escalate activate_window to True.
         self.assertEqual(
             direct_writes,
-            [(1001, "您好，岗位正在热招中", False), (1001, "您好，岗位正在热招中", True)],
+            [(1001, "您好，岗位正在热招中", False), (1001, "您好，岗位正在热招中", False)],
         )
         self.assertTrue(any(el is send_btn for _, el in direct_clicks))
 

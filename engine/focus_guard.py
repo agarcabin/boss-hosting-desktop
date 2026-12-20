@@ -28,6 +28,11 @@ SHELL_FOREGROUND_CLASSES = frozenset({
 COMPOSITION_CLASS_HINTS = (
     "composition",
     "msctfime",
+    "oime",
+    "doubao",
+    "wetype",
+    "wxime",
+    "huayu",
     "sogou",
     "sopy",
     "qqpy",
@@ -35,6 +40,14 @@ COMPOSITION_CLASS_HINTS = (
     "iflytek",
     "rime",
     "weasel",
+)
+NON_COMPOSITION_CLASS_EXCLUDES = (
+    "crossdeviceclipboard",
+    "supertransfer",
+    "voicewave",
+    "traywindow",
+    "messagewindow",
+    "tsfnotify",
 )
 COMPOSITION_TITLE_HINTS = ("candidate", "候选")
 
@@ -82,6 +95,8 @@ if os.name == "nt":
     _user32.IsWindow.restype = wintypes.BOOL
     _user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
     _user32.GetAncestor.restype = wintypes.HWND
+    _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    _user32.GetWindowRect.restype = wintypes.BOOL
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _kernel32.GetCurrentThreadId.restype = wintypes.DWORD
     _kernel32.GetTickCount.restype = wintypes.DWORD
@@ -396,9 +411,18 @@ def _composition_visible(*, strict: bool = False) -> bool:
         _user32.GetWindowTextW(hwnd, title, len(title))
         class_text = class_name.value.casefold()
         title_text = title.value.casefold()
+        if any(excl in class_text for excl in NON_COMPOSITION_CLASS_EXCLUDES):
+            return True
         if any(hint in class_text for hint in COMPOSITION_CLASS_HINTS) or any(
             hint in title_text for hint in COMPOSITION_TITLE_HINTS
         ):
+            if hasattr(_user32, "GetWindowRect"):
+                rc = wintypes.RECT()
+                with contextlib.suppress(Exception):
+                    rect_ok = _user32.GetWindowRect(hwnd, ctypes.byref(rc))
+                    if isinstance(rect_ok, (bool, int)) and rect_ok and (rc.left or rc.top or rc.right or rc.bottom):
+                        if (rc.right - rc.left) <= 2 or (rc.bottom - rc.top) <= 2:
+                            return True
             found = True
             return False
         return True

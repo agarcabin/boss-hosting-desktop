@@ -12,7 +12,7 @@
    `session <= today <= total`, mid-resume stop retention, and live reply/takeover `event.run_state` push).
 5) Req 6: Multi-job sequential top-to-bottom greeting completion (no round-robin alternating after each `sent`),
    exhaustion fallback logging, and persisted `platform_job_sort_order_json` across restarts and job refreshes.
-6) Full-repo version alignment for 0.3.1-beta.23 / app.manifest 0.3.1.23.
+6) Full-repo version alignment for 0.3.1-beta.24 / app.manifest 0.3.1.24.
 """
 from __future__ import annotations
 
@@ -281,15 +281,26 @@ class Beta23Req2ZeroFocusReplyInputTests(unittest.TestCase):
         self.assertTrue(diag["fg_preserved"])
         self.assertEqual((diag["fg_before"], diag["fg_after"]), (keeper_fg_hwnd, keeper_fg_hwnd))
 
-        # Temporary WS_EX_NOACTIVATE (0x08000000) applied then restored cleanly
-        self.assertEqual(user32.SetWindowLongW.call_count, 2)
-        self.assertEqual(user32.SetWindowLongW.call_args_list[0].args[2], 0x00040000 | 0x08000000)
-        self.assertEqual(user32.SetWindowLongW.call_args_list[1].args[2], 0x00040000)
+        # Dual-layer temporary WS_EX_NOACTIVATE (0x08000000) applied to boss_hwnd + render_hwnd and restored in reverse
+        self.assertEqual(user32.SetWindowLongW.call_count, 4)
+        self.assertEqual(
+            [c.args for c in user32.SetWindowLongW.call_args_list],
+            [
+                (boss_hwnd, -20, 0x00040000 | 0x08000000),
+                (render_hwnd, -20, 0x00040000 | 0x08000000),
+                (render_hwnd, -20, 0x00040000),
+                (boss_hwnd, -20, 0x00040000),
+            ],
+        )
 
-        # Verify posted message sequence: WM_ACTIVATE(WA_ACTIVE), WM_SETFOCUS, click, and WM_CHAR (0x0A, zero 0x0D!)
+        # Verify posted message sequence: WM_SETFOCUS to render_hwnd ONLY (never WM_ACTIVATE or cold WM_LBUTTONDOWN!),
+        # followed by UTF-16LE WM_CHAR (0x0A, zero 0x0D!)
         posted = [(c.args[0], c.args[1], c.args[2]) for c in user32.PostMessageW.call_args_list]
-        self.assertIn((boss_hwnd, 0x0006, 1), posted)
-        self.assertIn((boss_hwnd, 0x0007, 0), posted)
+        self.assertNotIn((boss_hwnd, 0x0006, 1), posted, "Must NEVER post WM_ACTIVATE(WA_ACTIVE) to background BOSS")
+        self.assertFalse(
+            any(msg == 0x0201 for (_target, msg, _wparam) in posted),
+            "Must NEVER post WM_LBUTTONDOWN to cold background render HWND",
+        )
         self.assertIn((render_hwnd, 0x0007, 0), posted)
         char_codes = [wparam for (target, msg, wparam) in posted if target == render_hwnd and msg == 0x0102]
         expected_text = "您好，方便沟通吗？\n期待回复！"
@@ -724,8 +735,8 @@ class Beta23Req6SequentialMultiJobAndOrderPersistenceTests(unittest.TestCase):
 
 class Beta23VersionAlignmentTests(unittest.TestCase):
     def test_beta23_version_alignment(self) -> None:
-        expected = "0.3.1-beta.23"
-        expected_manifest = "0.3.1.23"
+        expected = "0.3.1-beta.24"
+        expected_manifest = "0.3.1.24"
         self.assertEqual(updater_mod.APP_VERSION, expected)
         ver_json = json.loads((REPO_ROOT / "engine" / "version.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(ver_json["version"], expected)

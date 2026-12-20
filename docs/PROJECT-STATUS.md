@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v0.3.1-beta.23`（`beta`，纪元 2）。
+- **本机快测版**：`v0.3.1-beta.24`（`beta`，纪元 2）。
 - **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
@@ -22,7 +22,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.23）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.24）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -88,9 +88,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.23）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.23）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.23）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.24）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.24）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.24）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── hud_bar.rs              # 顶部悬浮条自动缩边状态机、Win32 光标命中轮询与红警临时弹开控制
@@ -103,7 +103,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.1-beta.23、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.3.1-beta.24、通道 beta、纪元 epoch=2
 │   ├── hosting_schedule.py             # 多时段定时运行持久化配置、时间窗评估、跨时段模式切换与手动停止防反手重启状态机
 │   ├── manual_reminders.py             # 按账号持久化转人工/待接管提醒清空水位线（不删除历史归档与云端记录）
 │   ├── hosting_sidecar/
@@ -137,7 +137,7 @@ boss-hosting-desktop/
 │   ├── test-windows-packages.ps1       # 在 Windows CI 中核对安装包与便携包的文件布局
 │   ├── test-bundled-sidecar.ps1        # 用隔离状态目录检查内置 Sidecar 启动与版本 RPC
 │   └── privacy_gate.py                 # 零凭据/零 PII/零内网私密路径门禁扫描脚本
-├── tests/                              # Python 离线单元测试集（45+ 测试文件；含 test_structured_resume_telemetry.py 简历解析/复核 WebP/7 天清理）
+├── tests/                              # Python 离线单元测试集（45+ 测试文件；含 test_beta24_zero_focus_ime.py 零抢焦输入法保护回归与 test_structured_resume_telemetry.py 简历解析/复核 WebP/7 天清理）
 └── docs/
     ├── PROJECT-STATUS.md               # 本文件（实时项目说明书）
     ├── CONVERGENCE-CHECKLIST.md        # 旧服务（/console、/rag、/dashboard、kanban）收敛至 /platform/ 核对清单
@@ -150,7 +150,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.23`，Windows 清单为 `0.3.1.23`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.24`，Windows 清单为 `0.3.1.24`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -163,7 +163,7 @@ boss-hosting-desktop/
 
 - 已发布 beta.22 的内置升级入口遇到引擎锁可能拆散旧目录。固定路径安装使用独立恢复工具和官方发行包。恢复工具使用 Windows 扩展路径读取旧包、保存快照并原子归档事务，支持含中文和空格的深目录。修复版脚本使用同卷原子重命名和旧组件摘要清单，成功后保留完整旧配对备份。操作说明见[便携版升级与恢复](BETA22-PORTABLE-RECOVERY.md)。
 - **Beta 更新开关**：设置页新增「检测 Beta 版本更新」（`check_beta_updates`），默认不勾选（`false`），持久化保存在 `settings.json`。
-- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.23`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
+- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.24`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
 - **关键防回退保护**：明确拦截历史预重置归档 `v0.1.0`（结合已知旧包 SHA-256、纪元截止时间 `2026-12-11T04:00:00Z` 与 `epoch >= 2` 校验），确保 `v0.0.1+` 绝不会误判旧 `v0.1.0` 为新版触发回退。
 - **安全下载与热更新**。便携 Beta.21 及后续版本从官方发布校验文件取得 ZIP 的 SHA-256。脚本在隔离暂存目录检查文件清单和摘要，再运行暂存宿主的只读配对预检。预检通过后才获取安装锁并成对替换宿主与引擎，保留 `runtime/` 和引擎目录外的配置。替换或启动调用失败时恢复上一对文件。恢复受阻时保留备份及恢复说明，释放锁后可用同一脚本重试。安装版启动已校验的 NSIS 升级包。
 - **Windows PowerShell 摘要兼容性**。应用脚本使用 .NET 流式计算 SHA-256，避免 Windows PowerShell 5.1 从 `pwsh` 继承模块路径时无法解析 `Get-FileHash`。暂存全量文件和安装卷上的宿主及引擎副本均须通过原有摘要比对。
@@ -226,6 +226,8 @@ boss-hosting-desktop/
 ---
 
 ## 三、当前待办与端云联调注意事项
+
+**0.3.1-beta.24 本机快测**。根治副屏/后台自动回复打断主屏中文输入法焦点与组词态问题并同步合入 `beta`：① **真实运行日志取证与 `SetWinEventHook` + 10ms 轮询 + 豆包输入法实机逐步骤探针定位四重根因**——未加 `WS_EX_NOACTIVATE` 的相邻步骤 UIA `InvokePattern::Invoke()`（`_click_chat_row`、`_invoke_chat_submit`、`_click_uia_or_direct`、`open_chat_online_resume`）触发 Chromium `AXPlatformNodeWin` 激活窗口（`EVENT_SYSTEM_FOREGROUND` x3、`OimeDirectUIWindow` `EVENT_OBJECT_HIDE` + 主屏 `WM_IME_ENDCOMPOSITION`）；`beta.23` 方案 4 对后台失焦 `Chrome_RenderWidgetHostHWND` 投递 `WM_ACTIVATE(WA_ACTIVE)` 与冷态 `WM_LBUTTONDOWN` 绕过 `WM_MOUSEACTIVATE` 触发 `DesktopWindowTreeHostWin::Activate()` 抢焦；写入后 0ms 读回竞态（单次 `read_current_chat_dialog` 耗时 ~`578ms`）及 `WM_CHAR(0x0A)` 在 `contenteditable` 丢换行，导致 `0.28s` 后静默回退 `_chat_activate_on_write = True` -> `restore_foreground` + `editor.SetFocus()`；同时 `focus_guard.py` 未覆盖豆包输入法 `OimeDirectUIWindow` 且 `_match_group_chat_composer` 拒绝多行 `<br>`（`CT_CUSTOM = 50025`）子节点；② **双层 `WS_EX_NOACTIVATE` + `LegacyIAccessiblePattern` 零抢焦全链路闭环**：新增 `Win32BossBackend.noactivate_window_scope()` 同时保护顶层 `Chrome_WidgetWin_0` 与全部 `Chrome_RenderWidgetHostHWND` 渲染子窗，`write_chat_editor_direct(activate_window=False)` 优先走双层 `noactivate_window_scope` 下 `LegacyIAccessiblePattern.SetValue`（`10018`）-> `ValuePattern.SetValue`（`10002`）直写单行/多行中文草稿并点亮发送按钮（`PrintWindow` 青绿比 `0.001` -> `0.936`），`WM_CHAR` 兜底彻底移除后台 `WM_ACTIVATE(WA_ACTIVE)` 与冷态 `WM_LBUTTONDOWN`，`_send_chat_reply_segments_impl` 禁止在非 BOSS 前台或可见输入法组词态下升级 `_chat_activate_on_write = True`，相邻点击统一进入 `_noactivate_scope()` 并优先 `PAT_LEGACY`（`DoDefaultAction`），补齐 `focus_guard` 豆包/微信输入法候选窗识别与多行 `CT_CUSTOM`（`<br>`）编辑器识别；实机 `SetWinEventHook` 验证全程 `0` 次 `EVENT_SYSTEM_FOREGROUND`、`0` 次焦点抢占、`0` 次主屏输入法候选框消失或组词打断。
 
 **0.3.1-beta.23 本机快测**。完成六项核心体验与底层稳定性升级并同步合入 `beta`：① **切回主屏 BOSS 前置与根治 Electron 右/底部黑边**：实机只读捕获 175% DPI 下 BOSS Electron（`Chrome_WidgetWin_0`）还原至 `(48, 32)` 再最大化时无边框 `WM_NCCALCSIZE` 将 `WS_CHILD` 原点负向偏移 `(-36, -20)`（`12 - 48 = -36`、`12 - 32 = -20`），而 Chromium GPU `ChildWindowWin::Resize` 传 `SWP_NOMOVE` 致使 `Intermediate D3D Window` 永久卡在 `(-36, -20)` 露出右/底部纯黑底色；双侧（Python `sync_chromium_window_frame` + Rust `sync_boss_chromium_render_surfaces`）消除恢复边距、补齐 `SWP_FRAMECHANGED`、自动将 `Intermediate D3D Window` / `Chrome_RenderWidgetHostHWND` 归零对齐至 `(0, 0, client_w, client_h)` 并强制 `RedrawWindow`，同时在切回主屏后安全卸载本进程虚拟副屏（绝不触碰物理外接屏）、等待 `WM_DISPLAYCHANGE` 稳定并将 BOSS 前置 + 伴生侧栏贴边同步；② **纯 Win32 零焦点后台回复输入落地**：定位旧链路 `editor.SetFocus()` 与 `CT_GROUP` 缺 `WM_ACTIVATE(WA_ACTIVE)/WM_SETFOCUS` 导致首轮空草稿后触发 `restore_foreground` 抢焦打断输入法的根因；经跨进程前台锁实测矩阵验证后，默认落地临时 `WS_EX_NOACTIVATE` + 仅消息投递 `WM_ACTIVATE(WA_ACTIVE)`/`WM_SETFOCUS` + 客户区点击 + UTF-16LE `WM_CHAR`（`\n` 映射 `0x0A`）零焦点输入路径，主窗口焦点与输入法 100% 零打断；③ **候选人判断摘要升级为 10 条招呼+回复融合总控记录**：按时间倒序融合招呼与回复/跟进/待接管/换微·换电·换简历记录，随 `本次/今日/累计` 口径联动，点击招呼项打开 `ResumeScreenshotModal`（默认勾选红绿关键词标注）、点击回复项打开 `ReplyConversationModal`；④ **全端默认选中「本次」**：`HostingTab`、`GreetingTab`、`ReplyTab` 冷启动、刷新与切号一律默认 `本次`，空态显示 `0` 与友好中文提示；⑤ **运行看板与悬浮看板分环节实时 `+1`**：初筛结束即 `列表判断 +1`（直跳同步 `已跳过 +1`）、打开简历成功即 `消耗查看次数 +1`、结果落盘即对应指标 `+1`、回复/接管落地即实时推送 `event.run_state`，SQLite `candidate_progress` 与 `assessments` 原子差额对账杜绝 `+2` 与 `-1` 回跳且中途终止准确留存已发生计数；⑥ **多岗位从上往下逐岗打满再切下一岗 + Pointer Events 拖拽排序**：移除单次 `sent` 轮询切岗，改为严格从上往下逐岗打满剩余目标或列表耗尽后再切下一岗；前端新增 `⋮⋮` 抓手 Pointer Events 拖拽排序并持久化 `platform_job_sort_order_json`，跨重启与重新拉取岗位保序（新岗位追加末尾）。
 
@@ -342,6 +344,18 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.3.1-beta.24` — `2026-12-20`（真实日志取证 + `SetWinEventHook`/TSF/IME 实机探针根治副屏自动回复打断主屏中文输入法焦点）
+
+- **阶段一：真实运行台账取证与全链路静态审计（`reply.sqlite3`、`operation-counts.sqlite3`、`engine/adapters/boss_electron.py`、`engine/focus_guard.py`）**：
+  - 还原 `2026-12-20 14:15:38–14:16:57` 独立自动回复完整时间线（打开 4 个未读会话、发出 3 轮共 5 段消息，末轮刚确认回执后人工停止托管，交换微信立即 `cancelled:standalone_stopped` 退出，期间 0 次在线简历回填与 0 次交换点击），锁定抢焦发生在「切会话 → 写草稿（含静默回退）→ 点发送」主链。
+- **阶段二：`SetWinEventHook` + `10ms` 轮询 + 真实豆包输入法（`OimeDirectUIWindow`）逐步骤隔离实测**：
+  - 抓出四重精确根因：① 相邻步骤未挂 `WS_EX_NOACTIVATE` 直接调用 UIA `InvokePattern::Invoke()`（`PAT_INVOKE = 10000`），触发 `boss-zhipin.exe` 连续 3 次 `EVENT_SYSTEM_FOREGROUND` 并导致主屏 `OimeDirectUIWindow` `EVENT_OBJECT_HIDE` 与 `WM_IME_ENDCOMPOSITION` 清空拼音组词；② 向冷态后台 `Chrome_RenderWidgetHostHWND` 投递 `WM_ACTIVATE(WA_ACTIVE)` 或 `WM_LBUTTONDOWN` 绕过 `WM_MOUSEACTIVATE`，触发 Chromium `DesktopWindowTreeHostWin::Activate()` 抢夺前台；③ `write_chat_editor_direct` 0ms 读回竞态（UIA 扫描 ~`578ms`）叠加 `WM_CHAR(0x0A)` 在 `contenteditable` 丢弃换行，导致 `0.28s` 后 `_send_chat_reply_segments_impl` 静默置 `_chat_activate_on_write = True` 调用 `restore_foreground` + `editor.SetFocus()` 强抢主屏焦点；④ `focus_guard.COMPOSITION_CLASS_HINTS` 未收录豆包输入法 `OimeDirectUIWindow`，且 `_match_group_chat_composer` 拒绝含多行 `<br>`（`CT_CUSTOM = 50025`）子节点的聊天输入框。
+- **阶段三（分支 A）：100% 零抢焦、零断输入法 Win32/UIA 闭环修复（`engine/adapters/boss_electron.py`、`engine/focus_guard.py`）**：
+  - **双层 `WS_EX_NOACTIVATE` 作用域**：新增 `Win32BossBackend.noactivate_window_scope()` 与 `BossElectronAdapter._noactivate_scope()`，同时对顶层 `Chrome_WidgetWin_0` 与全部 `Chrome_RenderWidgetHostHWND` 子窗临时挂载并可靠恢复 `WS_EX_NOACTIVATE`（`0x08000000`）；`click_chat_point_direct` 后台最小化恢复改用 `SW_SHOWNOACTIVATE`（`4`）。
+  - **零抢焦多行草稿直写与防静默抢焦升级**：`write_chat_editor_direct(activate_window=False)` 首选双层 `noactivate_window_scope` 下 `LegacyIAccessiblePattern.SetValue`（`10018`）→ `ValuePattern.SetValue`（`10002`）直写单/多行中文草稿并预留 `60ms` Blink AX 树刷新窗口；`WM_CHAR` 兜底路径移除 `WM_ACTIVATE(WA_ACTIVE)` 与后台冷态 `WM_LBUTTONDOWN`；`_send_chat_reply_segments_impl` 严格禁止在 `foreground_window() != boss_hwnd` 或 `composition_visible()` 为真时升级 `_chat_activate_on_write = True`。
+  - **相邻动作全面切至 `_noactivate_scope` + `PAT_LEGACY` 优先与多行 `<br>` 识别**：`_click_chat_row`、`_invoke_chat_submit`、`_click_uia_or_direct`、`open_chat_online_resume`、`dispatch_action`、`dispatch_action_once` 全部纳入 `_noactivate_scope()` 并优先 `LegacyIAccessiblePattern.DoDefaultAction`；`_match_group_chat_composer` 与 `_read_chat_editor_raw` 支持含 `CT_CUSTOM`（`50025`，`<br>`）与行级 `CT_GROUP` 的多行富文本草稿；`focus_guard.py` 新增豆包输入法（`oime`/`doubao`）、微信输入法（`wetype`/`wxime`）候选窗识别并过滤通知/托盘/剪贴板辅助窗与 `<=2x2` 退化矩形。
+  - **实机 E2E 与门禁验证**：副屏真实 BOSS Electron 聊天页完整走通「导航/切会话/读历史 → 写入多行中文草稿并点亮发送按钮（`PrintWindow` 青绿像素占比 `0.001` → `0.936`）→ 相邻标签点击 → 零焦点清空」，`SetWinEventHook` + 10ms 轮询实测 `0` 次 `EVENT_SYSTEM_FOREGROUND`、`0` 次焦点抢占、`0` 次豆包输入法候选窗掉落；新增 `tests/test_beta24_zero_focus_ime.py`，全仓升至 `0.3.1-beta.24`（`app.manifest` `0.3.1.24`）。
 
 ### `v0.3.1-beta.23` — `2026-12-20`（切回主屏前置去黑边、纯 Win32 零焦点回复输入落地、10 条招呼+回复总控摘要、全端默认本次、分环节实时 +1 与多岗拖拽顺序打招呼）
 

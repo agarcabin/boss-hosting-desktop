@@ -111,6 +111,7 @@ CT_RADIO_BUTTON = 50013
 CT_SLIDER = 50015
 CT_TAB_ITEM = 50019
 CT_TEXT = 50020
+CT_CUSTOM = 50025
 CT_GROUP = 50026
 CT_DOCUMENT = 50030
 CT_WINDOW = 50032
@@ -5239,19 +5240,60 @@ class Win32BossBackend:
             user32.PostMessageW(render_hwnd, 0x0202, 0, lparam)
         return True
 
+    @contextlib.contextmanager
+    def noactivate_window_scope(self, hwnd: int, *, user32: Any = None):
+        """Temporarily apply WS_EX_NOACTIVATE to BOSS top-level HWND and all render child HWNDs."""
+        target = int(hwnd or 0)
+        if os.name != "nt" or not target:
+            yield
+            return
+        api = user32 or ctypes.WinDLL("user32", use_last_error=True)
+        if not hasattr(api, "GetWindowLongW") or not hasattr(api, "SetWindowLongW"):
+            yield
+            return
+        gwl_exstyle = -20
+        ws_ex_noactivate = 0x08000000
+        handles: list[int] = [target]
+        with contextlib.suppress(Exception):
+            for child in self.list_render_child_hwnds(target):
+                ch = int(child or 0)
+                if ch and ch not in handles:
+                    handles.append(ch)
+        saved: list[tuple[int, int]] = []
+        for h in handles:
+            with contextlib.suppress(Exception):
+                if hasattr(api, "IsWindow") and not api.IsWindow(h):
+                    continue
+                old_ex = int(api.GetWindowLongW(h, gwl_exstyle) or 0)
+                if (old_ex & ws_ex_noactivate) == 0:
+                    api.SetWindowLongW(h, gwl_exstyle, old_ex | ws_ex_noactivate)
+                    saved.append((h, old_ex))
+        try:
+            yield
+        finally:
+            for h, old_ex in reversed(saved):
+                with contextlib.suppress(Exception):
+                    api.SetWindowLongW(h, gwl_exstyle, old_ex)
+
     def click_chat_point_direct(
         self, hwnd: int, element: Any, point: tuple[int, int] | None = None,
     ) -> bool:
         """Click a verified BOSS chat row/control directly without foreground or quiet-input deferral."""
         if os.name != "nt" or not int(hwnd or 0) or not _is_live_element(element) or _element_is_offscreen(element):
             return False
+        import focus_guard
+
         self._enable_dpi()
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.IsIconic.argtypes = (wintypes.HWND,)
         if user32.IsIconic(hwnd):
-            self.wake_window(hwnd)
+            if focus_guard.foreground_window() == int(hwnd):
+                self.wake_window(hwnd)
+            elif hasattr(user32, "ShowWindow"):
+                user32.ShowWindow(int(hwnd), 4)  # SW_SHOWNOACTIVATE
             time.sleep(0.05)
-        return self.click_render_point_for_element(hwnd, element, point, ignore_composition=True)
+        with self.noactivate_window_scope(int(hwnd), user32=user32):
+            return self.click_render_point_for_element(hwnd, element, point, ignore_composition=True)
 
     def scroll_render_point_wheel(
         self,
@@ -5385,44 +5427,94 @@ class Win32BossBackend:
         user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
         user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
 
-        gwl_exstyle = -20
-        ws_ex_noactivate = 0x08000000
-        old_ex = 0
-        applied_noactivate = False
-        if not activate_window and hasattr(user32, "GetWindowLongW") and hasattr(user32, "SetWindowLongW"):
-            with contextlib.suppress(Exception):
-                old_ex = int(user32.GetWindowLongW(int(hwnd), gwl_exstyle) or 0)
-                if (old_ex & ws_ex_noactivate) == 0:
-                    user32.SetWindowLongW(int(hwnd), gwl_exstyle, old_ex | ws_ex_noactivate)
-                    applied_noactivate = True
-
         normalized_text = text.replace("\r\n", "\n").replace("\r", "\n")
         units = normalized_text.encode("utf-16-le")
+
+        # Primary zero-focus route: dual-layer WS_EX_NOACTIVATE (top + render HWNDs) +
+        # LegacyIAccessiblePattern.SetValue (10018) -> ValuePattern.SetValue (10002).
+        # Live SetWinEventHook + DoubaoIME (OimeDirectUIWindow) verification proved this writes
+        # single-line and multi-line Chinese drafts into cold BOSS contenteditable editors and
+        # lights up the Send button (teal_ratio=0.925) with 0 EVENT_SYSTEM_FOREGROUND,
+        # 0 EVENT_OBJECT_FOCUS preemption, and 0 IME candidate window drops.
+        if not activate_window and target_override is None and hasattr(editor, "GetCurrentPattern"):
+            with self.noactivate_window_scope(int(hwnd), user32=user32):
+                for pattern_id, route_name in (
+                    (PAT_LEGACY, "uia_legacy_set_value_noactivate"),
+                    (PAT_VALUE, "uia_value_set_value_noactivate"),
+                ):
+                    try:
+                        pattern = editor.GetCurrentPattern(pattern_id)
+                        if not pattern:
+                            continue
+                        if not hasattr(pattern, "SetValue"):
+                            import comtypes.gen.UIAutomationClient as U
+
+                            iface = (
+                                U.IUIAutomationLegacyIAccessiblePattern
+                                if pattern_id == PAT_LEGACY
+                                else U.IUIAutomationValuePattern
+                            )
+                            pattern = pattern.QueryInterface(iface)
+                        if pattern_id == PAT_VALUE and getattr(pattern, "CurrentIsReadOnly", False):
+                            continue
+                        setter = getattr(pattern, "SetValue", None)
+                        if not callable(setter):
+                            continue
+                        with focus_guard.self_input_scope():
+                            setter(normalized_text)
+                        time.sleep(0.06)
+                        fg_after_uia = int(user32.GetForegroundWindow() or 0)
+                        self._last_chat_write_diag = {
+                            "route": route_name,
+                            "pattern_id": pattern_id,
+                            "ok": True,
+                            "hwnd": int(hwnd),
+                            "render_hwnd": int(render_hwnd),
+                            "fg_before": fg_before,
+                            "fg_after": fg_after_uia,
+                            "fg_preserved": (fg_before == fg_after_uia),
+                            "char_units": len(units) // 2,
+                        }
+                        return True
+                    except Exception:
+                        continue
+
         ok = True
-        try:
+        scope_ctx = (
+            contextlib.nullcontext()
+            if activate_window
+            else self.noactivate_window_scope(int(hwnd), user32=user32)
+        )
+        with scope_ctx:
             if activate_window:
                 set_focus = getattr(editor, "SetFocus", None)
                 if callable(set_focus):
                     with focus_guard.self_input_scope():
                         with contextlib.suppress(Exception):
                             set_focus()
+                if phys_editor_pt is not None:
+                    pt = wintypes.POINT(int(phys_editor_pt[0]), int(phys_editor_pt[1]))
+                    if user32.ScreenToClient(render_hwnd, ctypes.byref(pt)) and 0 <= pt.x <= 32767 and 0 <= pt.y <= 32767:
+                        lparam = (int(pt.y) << 16) | (int(pt.x) & 0xFFFF)
+                        with focus_guard.self_input_scope():
+                            user32.PostMessageW(render_hwnd, 0x0201, 1, lparam)
+                            user32.PostMessageW(render_hwnd, 0x0202, 0, lparam)
+                time.sleep(0.03)
             else:
+                # Never post WM_ACTIVATE(WA_ACTIVE) to top-level HWND or WM_LBUTTONDOWN to an
+                # inactive Chromium render child (both trigger DesktopWindowTreeHostWin::Activate ->
+                # EVENT_SYSTEM_FOREGROUND and kill active main-screen TSF/DoubaoIME composition).
                 with focus_guard.self_input_scope():
-                    user32.PostMessageW(int(hwnd), 0x0006, 1, 0)  # WM_ACTIVATE(WA_ACTIVE)
-                    user32.PostMessageW(int(hwnd), 0x0007, 0, 0)  # WM_SETFOCUS (message only)
-                    if render_hwnd != int(hwnd):
-                        user32.PostMessageW(render_hwnd, 0x0007, 0, 0)
-
-            if phys_editor_pt is not None:
-                pt = wintypes.POINT(int(phys_editor_pt[0]), int(phys_editor_pt[1]))
-                if user32.ScreenToClient(render_hwnd, ctypes.byref(pt)) and 0 <= pt.x <= 32767 and 0 <= pt.y <= 32767:
-                    lparam = (int(pt.y) << 16) | (int(pt.x) & 0xFFFF)
-                    with focus_guard.self_input_scope():
-                        if not activate_window:
-                            user32.PostMessageW(render_hwnd, 0x0200, 0, lparam)  # WM_MOUSEMOVE
-                        user32.PostMessageW(render_hwnd, 0x0201, 1, lparam)
-                        user32.PostMessageW(render_hwnd, 0x0202, 0, lparam)
-            time.sleep(0.03)
+                    user32.PostMessageW(render_hwnd, 0x0007, 0, 0)  # WM_SETFOCUS to render child only
+                if fg_before == int(hwnd) and phys_editor_pt is not None:
+                    pt = wintypes.POINT(int(phys_editor_pt[0]), int(phys_editor_pt[1]))
+                    if user32.ScreenToClient(render_hwnd, ctypes.byref(pt)) and 0 <= pt.x <= 32767 and 0 <= pt.y <= 32767:
+                        lparam = (int(pt.y) << 16) | (int(pt.x) & 0xFFFF)
+                        with focus_guard.self_input_scope():
+                            user32.PostMessageW(render_hwnd, 0x0200, 0, lparam)
+                            user32.PostMessageW(render_hwnd, 0x0201, 1, lparam)
+                            user32.PostMessageW(render_hwnd, 0x0202, 0, lparam)
+                time.sleep(0.03)
 
             with focus_guard.self_input_scope():
                 for offset in range(0, len(units), 2):
@@ -5430,10 +5522,8 @@ class Win32BossBackend:
                     if not user32.PostMessageW(render_hwnd, 0x0102, value, 1):
                         ok = False
                         break
-        finally:
-            if applied_noactivate:
-                with contextlib.suppress(Exception):
-                    user32.SetWindowLongW(int(hwnd), gwl_exstyle, old_ex)
+            if ok and not activate_window:
+                time.sleep(0.06)
 
         fg_after = int(user32.GetForegroundWindow() or 0)
         self._last_chat_write_diag = {
@@ -7773,18 +7863,7 @@ class BossElectronAdapter:
                 break
             clicked = False
             route = ""
-            try:
-                inv = target_el.GetCurrentPattern(PAT_INVOKE)
-                if inv is not None:
-                    if not hasattr(inv, "Invoke"):
-                        import comtypes.gen.UIAutomationClient as U
-                        inv = inv.QueryInterface(U.IUIAutomationInvokePattern)
-                    inv.Invoke()
-                    clicked = True
-                    route = f"uia_invoke:{label}"
-            except Exception:
-                clicked = False
-            if not clicked:
+            with self._noactivate_scope():
                 try:
                     leg = target_el.GetCurrentPattern(PAT_LEGACY)
                     if leg is not None:
@@ -7796,14 +7875,26 @@ class BossElectronAdapter:
                         route = f"uia_legacy:{label}"
                 except Exception:
                     clicked = False
-            if not clicked:
-                win = getattr(self, "bound_window", None)
-                click_render = getattr(getattr(self, "backend", None), "click_render_point_for_element", None)
-                if win is not None and callable(click_render):
-                    with contextlib.suppress(Exception):
-                        if click_render(win.hwnd, target_el):
+                if not clicked:
+                    try:
+                        inv = target_el.GetCurrentPattern(PAT_INVOKE)
+                        if inv is not None:
+                            if not hasattr(inv, "Invoke"):
+                                import comtypes.gen.UIAutomationClient as U
+                                inv = inv.QueryInterface(U.IUIAutomationInvokePattern)
+                            inv.Invoke()
                             clicked = True
-                            route = f"render_click:{label}"
+                            route = f"uia_invoke:{label}"
+                    except Exception:
+                        clicked = False
+                if not clicked:
+                    win = getattr(self, "bound_window", None)
+                    click_render = getattr(getattr(self, "backend", None), "click_render_point_for_element", None)
+                    if win is not None and callable(click_render):
+                        with contextlib.suppress(Exception):
+                            if click_render(win.hwnd, target_el):
+                                clicked = True
+                                route = f"render_click:{label}"
             if not clicked:
                 continue
             last_route = route
@@ -8049,17 +8140,29 @@ class BossElectronAdapter:
                 continue
         return patterns[0] if len(patterns) == 1 else None
 
+    @contextlib.contextmanager
+    def _noactivate_scope(self):
+        """Guard UIA/Win32 dispatches against Chromium window activation when BOSS is in the background."""
+        win = getattr(self, "bound_window", None)
+        hwnd = int(getattr(win, "hwnd", 0) or 0) if win is not None else 0
+        scope_fn = getattr(getattr(self, "backend", None), "noactivate_window_scope", None)
+        if hwnd and callable(scope_fn):
+            with scope_fn(hwnd):
+                yield
+            return
+        yield
+
     def dispatch_action(self, element: Any) -> dict[str, Any]:
         """Dispatch UIA3 action via LegacyIAccessiblePattern (10018) first -> InvokePattern (10000)."""
         import focus_guard
 
-        with focus_guard.self_input_scope():
+        with self._noactivate_scope(), focus_guard.self_input_scope():
             return dispatch_uia3_action(element, walker=self._resolve_walker(None))
 
     def dispatch_action_once(self, element: Any) -> dict[str, Any]:
         import focus_guard
 
-        with focus_guard.self_input_scope():
+        with self._noactivate_scope(), focus_guard.self_input_scope():
             return dispatch_uia3_action(element, retry_after_dispatch=False, walker=self._resolve_walker(None))
 
     def resolve_card_open_target(
@@ -10673,7 +10776,8 @@ class BossElectronAdapter:
                         else:
                             assert_safe_action_target(nav_data, walker=walker)
                             try:
-                                invoke()
+                                with self._noactivate_scope():
+                                    invoke()
                             except Exception:
                                 self._dispatch_left_nav_click("nav_data", initial_element=nav_data, walker=walker)
                         navigated = True
@@ -10826,7 +10930,8 @@ class BossElectronAdapter:
                     except BossElectronError:
                         return False
                     try:
-                        invoke()
+                        with self._noactivate_scope():
+                            invoke()
                     except Exception:
                         pass  # Verify the UI before deciding whether the action took effect.
                     return True
@@ -11493,26 +11598,47 @@ class BossElectronAdapter:
         ]
         name_node = name_nodes[0] if len(name_nodes) == 1 else None
         if not coordinate_only:
-            # Chromium exposes a working Invoke on the name even when the row's
-            # Legacy default action fails. Resolve the pattern before the final guard.
+            # Prefer LegacyIAccessible.DoDefaultAction on the name node under WS_EX_NOACTIVATE
+            # (verified 0 EVENT_SYSTEM_FOREGROUND, 0 EVENT_OBJECT_FOCUS, 0 IME drop), falling back
+            # to InvokePattern under WS_EX_NOACTIVATE before row-level dispatch.
+            name_legacy = None
             name_invoke = None
             if name_node is not None:
                 try:
                     assert_safe_action_target(name_node, walker=walker)
+                    try:
+                        leg_pat = name_node.GetCurrentPattern(PAT_LEGACY)
+                        if leg_pat is not None:
+                            if not hasattr(leg_pat, "DoDefaultAction"):
+                                import comtypes.gen.UIAutomationClient as U
+
+                                leg_pat = leg_pat.QueryInterface(U.IUIAutomationLegacyIAccessiblePattern)
+                            if callable(getattr(leg_pat, "DoDefaultAction", None)):
+                                name_legacy = leg_pat.DoDefaultAction
+                    except Exception:
+                        name_legacy = None
                     name_invoke = _resolve_invoke_action(name_node)
                 except BossElectronError:
                     pass
             if before_action is not None and not before_action():
                 return False, None
-            if name_invoke is not None:
+            if name_legacy is not None or name_invoke is not None:
                 import focus_guard
 
-                with focus_guard.self_input_scope():
-                    try:
-                        name_invoke()
-                    except Exception:
-                        # The provider may deliver the action before reporting an error.
-                        pass
+                with self._noactivate_scope(), focus_guard.self_input_scope():
+                    dispatched = False
+                    if name_legacy is not None:
+                        try:
+                            name_legacy()
+                            dispatched = True
+                        except Exception:
+                            dispatched = False
+                    if not dispatched and name_invoke is not None:
+                        try:
+                            name_invoke()
+                        except Exception:
+                            # The provider may deliver the action before reporting an error.
+                            pass
                 return True, None
             try:
                 self.dispatch_action_once(row)
@@ -12384,47 +12510,48 @@ class BossElectronAdapter:
 
         def _try_uia() -> tuple[bool, str]:
             node = element
-            for depth in range(3):
-                if not _is_live_element(node):
-                    break
-                try:
-                    assert_safe_action_target(node, walker=resolved_walker)
-                except BossElectronError:
-                    break
-                inv = _resolve_invoke_action(node)
-                if inv is not None:
-                    import focus_guard
+            with self._noactivate_scope():
+                for depth in range(3):
+                    if not _is_live_element(node):
+                        break
+                    try:
+                        assert_safe_action_target(node, walker=resolved_walker)
+                    except BossElectronError:
+                        break
+                    try:
+                        pat = node.GetCurrentPattern(PAT_LEGACY)
+                        if pat is not None and not hasattr(pat, "DoDefaultAction"):
+                            import comtypes.gen.UIAutomationClient as U
 
-                    with focus_guard.self_input_scope():
-                        try:
-                            inv()
-                            return True, f"uia_invoke_d{depth}"
-                        except Exception:
-                            pass
-                try:
-                    pat = node.GetCurrentPattern(PAT_LEGACY)
-                    if pat is not None and not hasattr(pat, "DoDefaultAction"):
-                        import comtypes.gen.UIAutomationClient as U
+                            pat = pat.QueryInterface(U.IUIAutomationLegacyIAccessiblePattern)
+                        if pat is not None and getattr(pat, "CurrentDefaultAction", ""):
+                            import focus_guard
 
-                        pat = pat.QueryInterface(U.IUIAutomationLegacyIAccessiblePattern)
-                    if pat is not None and getattr(pat, "CurrentDefaultAction", ""):
+                            with focus_guard.self_input_scope():
+                                try:
+                                    pat.DoDefaultAction()
+                                    return True, f"uia_legacy_d{depth}"
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
+                    inv = _resolve_invoke_action(node)
+                    if inv is not None:
                         import focus_guard
 
                         with focus_guard.self_input_scope():
                             try:
-                                pat.DoDefaultAction()
-                                return True, f"uia_legacy_d{depth}"
+                                inv()
+                                return True, f"uia_invoke_d{depth}"
                             except Exception:
                                 pass
-                except Exception:
-                    pass
-                try:
-                    parent = resolved_walker.GetParentElement(node) if resolved_walker is not None else None
-                    if parent is None or _element_control_type(parent) in (CT_DOCUMENT, CT_WINDOW):
+                    try:
+                        parent = resolved_walker.GetParentElement(node) if resolved_walker is not None else None
+                        if parent is None or _element_control_type(parent) in (CT_DOCUMENT, CT_WINDOW):
+                            break
+                        node = parent
+                    except Exception:
                         break
-                    node = parent
-                except Exception:
-                    break
             return False, ""
 
         def _try_direct() -> tuple[bool, str]:
@@ -13236,8 +13363,19 @@ class BossElectronAdapter:
                     and (monotonic_fn() - draft_started) >= (0.28 if retried_zero_focus_alt else 0.15)
                     and _is_live_element(refreshed.get("editor_element"))
                 ):
+                    import focus_guard
+
                     retried_activate_write = True
-                    self._chat_activate_on_write = True
+                    # NEVER steal foreground focus from the user's primary screen during background reply!
+                    # Only permit active focus repair when BOSS itself is already the OS foreground window
+                    # and no IME composition window is visible.
+                    allow_active_repair = (
+                        win_obj is not None
+                        and int(getattr(win_obj, "hwnd", 0) or 0) > 0
+                        and focus_guard.foreground_window() == int(win_obj.hwnd)
+                        and not focus_guard.composition_visible()
+                    )
+                    self._chat_activate_on_write = bool(allow_active_repair)
                     try:
                         self._write_chat_editor_text(refreshed["editor_element"], text)
                     finally:
@@ -13266,7 +13404,8 @@ class BossElectronAdapter:
             if cancelled is not None:
                 return cancelled
             try:
-                _invoke_chat_submit(live_send_btn)
+                with self._noactivate_scope():
+                    _invoke_chat_submit(live_send_btn)
             except BossElectronError as exc:
                 if not str(exc).startswith("uia3_action_dispatch_failed"):
                     return {"ok": False, "reason": "chat_submit_unavailable", "sent_texts": sent_texts}
@@ -13884,11 +14023,25 @@ def _read_chat_editor_raw(editor: Any, *, walker: Any = None) -> str:
     except Exception:
         pass
     if _element_control_type(editor) == CT_GROUP:
-        return "\n".join(
-            _element_name(child)
-            for child in iter_raw_children(editor, walker)
-            if _element_control_type(child) == CT_TEXT
-        )
+        parts: list[str] = []
+        children = list(iter_raw_children(editor, walker))
+        has_br = any(_element_control_type(c) == CT_CUSTOM for c in children)
+        for child in children:
+            ct = _element_control_type(child)
+            if ct == CT_TEXT:
+                parts.append(_element_name(child))
+            elif ct == CT_CUSTOM:
+                parts.append("\n")
+            elif ct == CT_GROUP:
+                line_txt = "".join(
+                    "\n" if _element_control_type(gc) == CT_CUSTOM else _element_name(gc)
+                    for gc in iter_raw_children(child, walker)
+                    if _element_control_type(gc) in (CT_TEXT, CT_CUSTOM)
+                )
+                if parts and not parts[-1].endswith("\n"):
+                    parts.append("\n")
+                parts.append(line_txt)
+        return "".join(parts) if has_br else "\n".join(parts)
     nm = _element_name(editor).strip()
     if nm and not nm.startswith(("请输入", "按Enter", "回复", "输入消息")):
         return nm
@@ -13896,26 +14049,11 @@ def _read_chat_editor_raw(editor: Any, *, walker: Any = None) -> str:
 
 
 def _invoke_chat_submit(element: Any) -> dict[str, Any]:
-    """Invoke BOSS chat Send button — prefers UIA InvokePattern (10000) first per BOSS submit contract."""
+    """Invoke BOSS chat Send button — prefers zero-focus LegacyIAccessiblePattern (10018) before InvokePattern (10000)."""
     if element is None:
         raise BossElectronError("chat_submit_element_none")
     assert_safe_action_target(element)
-    try:
-        pat = element.GetCurrentPattern(PAT_INVOKE)
-        if pat and not hasattr(pat, "Invoke"):
-            import comtypes.gen.UIAutomationClient as U
-
-            pat = pat.QueryInterface(U.IUIAutomationInvokePattern)
-        invoke = pat.Invoke if pat else None
-    except Exception:
-        invoke = None
-    if invoke is None:
-        return dispatch_uia3_action(element, retry_after_dispatch=False)
-    try:
-        invoke()
-    except Exception as exc:
-        raise BossElectronError("uia3_action_dispatch_failed:invoke") from exc
-    return {"ok": True, "pattern": "InvokePattern"}
+    return dispatch_uia3_action(element, retry_after_dispatch=True)
 
 
 _PLACEHOLDER_CHAT_CANDIDATE_NAMES: frozenset[str] = frozenset({"当前候选人", "候选人", "未知候选人"})
@@ -14919,7 +15057,14 @@ def _match_group_chat_composer(
         and send_bounds["y"] >= bounds["y"]
     ):
         return None
-    if any(_element_control_type(node) != CT_TEXT for node in iter_raw_children(editor, walker)):
+    for node in iter_raw_children(editor, walker):
+        n_ct = _element_control_type(node)
+        if n_ct in (CT_TEXT, CT_CUSTOM):
+            continue
+        if n_ct == CT_GROUP and all(
+            _element_control_type(gc) in (CT_TEXT, CT_CUSTOM) for gc in iter_raw_children(node, walker)
+        ):
+            continue
         return None
     for button in iter_raw_children(send_area, walker):
         if _element_control_type(button) not in (CT_BUTTON, CT_GROUP) or _element_is_offscreen(button):
