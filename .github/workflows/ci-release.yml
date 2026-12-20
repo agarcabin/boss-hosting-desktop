@@ -29,6 +29,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Python 3.12
+        id: setup-python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -146,11 +147,18 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
+      - name: Stage engine and bundled Python runtime
+        env:
+          PORTABLE_PYTHON_EXECUTABLE: ${{ steps.setup-python.outputs.python-path }}
+          ARTIFACT_VERSION: ${{ steps.meta.outputs.artifact_version }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: ./scripts/stage-windows-sidecar.ps1 -Python $env:PORTABLE_PYTHON_EXECUTABLE -Version $env:ARTIFACT_VERSION -Channel $env:RELEASE_CHANNEL
+
       - name: Build Tauri 2 Windows NSIS installer
         working-directory: apps/desktop
         env:
           BOSS_HOSTING_RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
-        run: npx tauri build --bundles nsis
+        run: npx tauri build --config src-tauri/tauri.release.conf.json --bundles nsis
 
       - name: Assemble portable ZIP, release manifest, and SHA-256 checksums
         env:
@@ -160,8 +168,8 @@ jobs:
           $version = $env:ARTIFACT_VERSION
           $channel = $env:RELEASE_CHANNEL
           $releaseOut = Join-Path $PWD "release-artifacts"
-          $portableStage = Join-Path $PWD "portable-stage"
-          New-Item -ItemType Directory -Force -Path $releaseOut, $portableStage | Out-Null
+          $portableStage = Join-Path $PWD "dist/windows-stage"
+          New-Item -ItemType Directory -Force -Path $releaseOut | Out-Null
 
           # Copy NSIS installer(s)
           $nsisDir = "apps/desktop/src-tauri/target/release/bundle/nsis"
@@ -175,25 +183,12 @@ jobs:
             Copy-Item $_.FullName -Destination $dest -Force
           }
 
-          # Stage portable bundle (host EXE + engine source without caches)
+          # Add the same host to the staged bundle used by NSIS.
           $hostExe = "apps/desktop/src-tauri/target/release/boss-hosting-desktop.exe"
           if (-not (Test-Path $hostExe)) {
             throw "Expected compiled Tauri host executable at $hostExe"
           }
           Copy-Item $hostExe -Destination (Join-Path $portableStage "boss-hosting-desktop.exe") -Force
-          if (Test-Path "engine") {
-            Copy-Item "engine" -Destination (Join-Path $portableStage "engine") -Recurse -Force
-            Get-ChildItem -Path (Join-Path $portableStage "engine") -Recurse -Include "__pycache__","*.pyc",".pytest_cache" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
-            # Stamp resolved channel & version into staged engine/version.json
-            $stagedVersionPath = Join-Path $portableStage "engine/version.json"
-            if (Test-Path $stagedVersionPath) {
-              $verObj = Get-Content $stagedVersionPath -Raw | ConvertFrom-Json
-              $verObj | Add-Member -NotePropertyName "channel" -NotePropertyValue $channel -Force
-              $verObj | Add-Member -NotePropertyName "version" -NotePropertyValue $version -Force
-              $verObj | Add-Member -NotePropertyName "epoch" -NotePropertyValue 2 -Force
-              $verObj | ConvertTo-Json -Depth 4 | Out-File -FilePath $stagedVersionPath -Encoding utf8
-            }
-          }
 
           if (Test-Path "scripts/privacy_gate.py") {
             python scripts/privacy_gate.py --scan-all --root $portableStage
