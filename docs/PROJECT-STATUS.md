@@ -1343,3 +1343,8 @@ Job management is authoritative and data and recommendation dropdowns are merged
 
 Rust stable MSVC 1.100.1 is available through rustup, but the MSVC linker link.exe is absent. Install Visual Studio Build Tools with Microsoft.VisualStudio.Component.VC.Tools.x86.x64, then run cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release.
 
+
+### beta2 local fast install completed
+
+Installed Visual Studio Build Tools 17.14.47 with MSVC and SDK components. Release host compiled with custom-protocol, copied over the registered install, --verify-installed-pair passed, and scripts/test-bundled-sidecar.ps1 passed for 1.6.1-beta.2 beta.
+
