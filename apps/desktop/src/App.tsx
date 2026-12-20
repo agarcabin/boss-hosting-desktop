@@ -953,6 +953,10 @@ export function App(): React.JSX.Element {
     setActiveTab('greeting');
   }, []);
 
+  const handleOpenReplyRecords = useCallback(() => {
+    setActiveTab('reply');
+  }, []);
+
   const handlePublishedJobsChange = useCallback(
     (
       nextJobs: BossPublishedJob[],
@@ -986,7 +990,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.22';
+  const appVersion = hostInfo?.app_version ?? '0.3.1-beta.23';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
@@ -1246,6 +1250,7 @@ export function App(): React.JSX.Element {
             onClearManualReminders={handleClearManualReminders}
             onToggleHudBar={handleToggleHudBar}
             onOpenGreetingRecords={handleOpenGreetingRecords}
+            onOpenReplyRecords={handleOpenReplyRecords}
             onPublishedJobsChange={handlePublishedJobsChange}
             onSelectJobId={setSelectedJobId}
             onRunStatusChange={setRunStatus}

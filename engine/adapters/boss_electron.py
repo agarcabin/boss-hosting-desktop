@@ -5316,9 +5316,21 @@ class Win32BossBackend:
         }
 
     def write_chat_editor_direct(
-        self, hwnd: int, editor: Any, text: str, *, activate_window: bool = False,
+        self,
+        hwnd: int,
+        editor: Any,
+        text: str,
+        *,
+        activate_window: bool = False,
+        target_override: int | None = None,
     ) -> bool:
-        """Focus and write Unicode text directly into a verified BOSS chat editor without foreground deferral."""
+        """Write Unicode text into a verified BOSS chat editor.
+
+        When ``activate_window=False`` (default), uses pure Win32 zero-focus message delivery
+        (temporary ``WS_EX_NOACTIVATE`` guard + posted ``WM_ACTIVATE(WA_ACTIVE)``/``WM_SETFOCUS`` +
+        client click + ``WM_CHAR`` UTF-16LE with ``\\n`` sent as ``0x0A``) — zero ``SetForegroundWindow``,
+        zero ``AttachThreadInput``, zero UIA ``SetFocus()``, zero ``SendInput``, and zero clipboard.
+        """
         if os.name != "nt" or not int(hwnd or 0) or not _is_live_element(editor) or _element_is_offscreen(editor):
             return False
         import focus_guard
@@ -5329,12 +5341,19 @@ class Win32BossBackend:
         user32.IsWindowEnabled.argtypes = (wintypes.HWND,)
         user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
         user32.GetAncestor.restype = wintypes.HWND
+        user32.GetForegroundWindow.restype = wintypes.HWND
         if not user32.IsWindowEnabled(hwnd):
             return False
+        fg_before = int(user32.GetForegroundWindow() or 0)
         if user32.IsIconic(hwnd):
-            self.wake_window(hwnd)
+            if activate_window:
+                self.wake_window(hwnd)
+            else:
+                user32.ShowWindow(int(hwnd), 4)  # SW_SHOWNOACTIVATE
             time.sleep(0.05)
         elif activate_window:
+            if focus_guard.composition_visible():
+                return False
             focus_guard.restore_foreground(hwnd, timeout_seconds=0.25)
             time.sleep(0.04)
 
@@ -5354,36 +5373,98 @@ class Win32BossBackend:
 
         all_renderers = self.list_render_child_hwnds(hwnd)
         direct_renderers = [child for child in all_renderers if user32.GetAncestor(child, 2) == hwnd]
-        if not direct_renderers and activate_window:
+        if not direct_renderers and activate_window and not focus_guard.composition_visible():
             focus_guard.restore_foreground(hwnd, timeout_seconds=0.25)
             time.sleep(0.05)
-        render_hwnd = self._select_render_target_hwnd(user32, int(hwnd), phys_point=phys_editor_pt)
+        render_hwnd = (
+            int(target_override)
+            if target_override
+            else int(self._select_render_target_hwnd(user32, int(hwnd), phys_point=phys_editor_pt))
+        )
 
         user32.PostMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
         user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
 
-        set_focus = getattr(editor, "SetFocus", None)
-        if callable(set_focus):
-            with focus_guard.self_input_scope():
-                with contextlib.suppress(Exception):
-                    set_focus()
+        gwl_exstyle = -20
+        ws_ex_noactivate = 0x08000000
+        old_ex = 0
+        applied_noactivate = False
+        if not activate_window and hasattr(user32, "GetWindowLongW") and hasattr(user32, "SetWindowLongW"):
+            with contextlib.suppress(Exception):
+                old_ex = int(user32.GetWindowLongW(int(hwnd), gwl_exstyle) or 0)
+                if (old_ex & ws_ex_noactivate) == 0:
+                    user32.SetWindowLongW(int(hwnd), gwl_exstyle, old_ex | ws_ex_noactivate)
+                    applied_noactivate = True
 
-        if phys_editor_pt is not None:
-            pt = wintypes.POINT(int(phys_editor_pt[0]), int(phys_editor_pt[1]))
-            if user32.ScreenToClient(render_hwnd, ctypes.byref(pt)) and 0 <= pt.x <= 32767 and 0 <= pt.y <= 32767:
-                lparam = (int(pt.y) << 16) | (int(pt.x) & 0xFFFF)
+        normalized_text = text.replace("\r\n", "\n").replace("\r", "\n")
+        units = normalized_text.encode("utf-16-le")
+        ok = True
+        try:
+            if activate_window:
+                set_focus = getattr(editor, "SetFocus", None)
+                if callable(set_focus):
+                    with focus_guard.self_input_scope():
+                        with contextlib.suppress(Exception):
+                            set_focus()
+            else:
                 with focus_guard.self_input_scope():
-                    user32.PostMessageW(render_hwnd, 0x0201, 1, lparam)
-                    user32.PostMessageW(render_hwnd, 0x0202, 0, lparam)
-        time.sleep(0.03)
+                    user32.PostMessageW(int(hwnd), 0x0006, 1, 0)  # WM_ACTIVATE(WA_ACTIVE)
+                    user32.PostMessageW(int(hwnd), 0x0007, 0, 0)  # WM_SETFOCUS (message only)
+                    if render_hwnd != int(hwnd):
+                        user32.PostMessageW(render_hwnd, 0x0007, 0, 0)
 
-        units = text.encode("utf-16-le")
-        with focus_guard.self_input_scope():
-            for offset in range(0, len(units), 2):
-                value = int.from_bytes(units[offset:offset + 2], "little")
-                if not user32.PostMessageW(render_hwnd, 0x0102, value, 1):
-                    return False
-        return True
+            if phys_editor_pt is not None:
+                pt = wintypes.POINT(int(phys_editor_pt[0]), int(phys_editor_pt[1]))
+                if user32.ScreenToClient(render_hwnd, ctypes.byref(pt)) and 0 <= pt.x <= 32767 and 0 <= pt.y <= 32767:
+                    lparam = (int(pt.y) << 16) | (int(pt.x) & 0xFFFF)
+                    with focus_guard.self_input_scope():
+                        if not activate_window:
+                            user32.PostMessageW(render_hwnd, 0x0200, 0, lparam)  # WM_MOUSEMOVE
+                        user32.PostMessageW(render_hwnd, 0x0201, 1, lparam)
+                        user32.PostMessageW(render_hwnd, 0x0202, 0, lparam)
+            time.sleep(0.03)
+
+            with focus_guard.self_input_scope():
+                for offset in range(0, len(units), 2):
+                    value = int.from_bytes(units[offset:offset + 2], "little")
+                    if not user32.PostMessageW(render_hwnd, 0x0102, value, 1):
+                        ok = False
+                        break
+        finally:
+            if applied_noactivate:
+                with contextlib.suppress(Exception):
+                    user32.SetWindowLongW(int(hwnd), gwl_exstyle, old_ex)
+
+        fg_after = int(user32.GetForegroundWindow() or 0)
+        self._last_chat_write_diag = {
+            "route": "win32_foreground_fallback" if activate_window else "win32_zero_focus_wm_char",
+            "ok": ok,
+            "hwnd": int(hwnd),
+            "render_hwnd": int(render_hwnd),
+            "fg_before": fg_before,
+            "fg_after": fg_after,
+            "fg_preserved": (fg_before == fg_after) if not activate_window else True,
+            "char_units": len(units) // 2,
+        }
+        return ok
+
+    def write_chat_editor_zero_focus_alternate(self, hwnd: int, editor: Any, text: str) -> bool:
+        """Retry zero-focus chat write against alternate direct render child or top-level HWND."""
+        if os.name != "nt" or not int(hwnd or 0):
+            return False
+        prev_target = int((getattr(self, "_last_chat_write_diag", None) or {}).get("render_hwnd") or 0)
+        candidates: list[int] = []
+        for child in self.list_render_child_hwnds(int(hwnd)):
+            if int(child) and int(child) != prev_target and int(child) not in candidates:
+                candidates.append(int(child))
+        if int(hwnd) != prev_target and int(hwnd) not in candidates:
+            candidates.append(int(hwnd))
+        for alt_target in candidates:
+            if self.write_chat_editor_direct(
+                int(hwnd), editor, text, activate_window=False, target_override=alt_target
+            ):
+                return True
+        return False
 
     @staticmethod
     def _element_is_or_within(uia: Any, candidate: Any, target: Any, *, max_depth: int = 6) -> bool:
@@ -5821,7 +5902,154 @@ class Win32BossBackend:
     def list_display_monitors(self) -> list[dict[str, Any]]:
         return list_display_monitors()
 
-    def move_window_to_monitor(self, hwnd: int, target_monitor: dict[str, Any]) -> dict[str, Any]:
+    def sync_chromium_window_frame(self, hwnd: int) -> dict[str, Any]:
+        """Realign Electron/Chromium child D3D & RenderWidget surfaces to client (0,0) and force clean redraw.
+
+        Fixes the 8-15px DIP (20-36px physical @ 175% DPI) right/bottom pure black border caused when
+        frameless Electron ``WM_NCCALCSIZE`` transitions shift ``WS_CHILD`` origins negative while
+        Chromium ``gpu::ChildWindowWin::Resize`` passes ``SWP_NOMOVE`` on ``Intermediate D3D Window``.
+        """
+        if os.name != "nt" or not int(hwnd or 0):
+            return {"ok": False, "reason": "non_windows_or_invalid_hwnd"}
+        self._enable_dpi()
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+        class RECT(ctypes.Structure):
+            _fields_ = [
+                ("left", wintypes.LONG),
+                ("top", wintypes.LONG),
+                ("right", wintypes.LONG),
+                ("bottom", wintypes.LONG),
+            ]
+
+        class POINT(ctypes.Structure):
+            _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+        target = int(hwnd)
+        if not all(
+            hasattr(user32, fn_name)
+            for fn_name in ("GetClientRect", "ClientToScreen", "EnumChildWindows", "SetWindowPos")
+        ):
+            return {"ok": False, "reason": "win32_apis_unavailable"}
+        if (hasattr(user32, "IsWindow") and not user32.IsWindow(target)) or (
+            hasattr(user32, "IsIconic") and user32.IsIconic(target)
+        ):
+            return {"ok": False, "reason": "window_missing_or_iconic"}
+
+        swp_nomove = 0x0002
+        swp_nosize = 0x0001
+        swp_nozorder = 0x0004
+        swp_noactivate = 0x0010
+        swp_framechanged = 0x0020
+        swp_noownerzorder = 0x0200
+
+        user32.SetWindowPos(
+            target,
+            None,
+            0,
+            0,
+            0,
+            0,
+            swp_nomove | swp_nosize | swp_nozorder | swp_noactivate | swp_framechanged,
+        )
+
+        client_rc = RECT()
+        origin_pt = POINT(0, 0)
+        if not user32.GetClientRect(target, ctypes.byref(client_rc)) or not user32.ClientToScreen(
+            target, ctypes.byref(origin_pt)
+        ):
+            return {"ok": False, "reason": "client_rect_unavailable"}
+        client_w = max(1, int(client_rc.right - client_rc.left))
+        client_h = max(1, int(client_rc.bottom - client_rc.top))
+
+        realigned: list[dict[str, Any]] = []
+        d3d_size_lagged = False
+        user32.GetParent.argtypes = (wintypes.HWND,)
+        user32.GetParent.restype = wintypes.HWND
+        enum_cb_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _inspect_child(child_hwnd: int, _lparam: int) -> bool:
+            nonlocal d3d_size_lagged
+            ch = int(child_hwnd or 0)
+            if not ch or int(user32.GetParent(ch) or 0) != target:
+                return True
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(ch, cls_buf, 128)
+            cls_name = cls_buf.value
+            rc = RECT()
+            if not user32.GetWindowRect(ch, ctypes.byref(rc)):
+                return True
+            rel_x = int(rc.left) - int(origin_pt.x)
+            rel_y = int(rc.top) - int(origin_pt.y)
+            cw = max(0, int(rc.right - rc.left))
+            ch_h = max(0, int(rc.bottom - rc.top))
+
+            if cls_name in ("Intermediate D3D Window", "Chrome_RenderWidgetHostHWND") and user32.IsWindowVisible(ch):
+                is_rwh = cls_name == "Chrome_RenderWidgetHostHWND"
+                if is_rwh and (cw < client_w - 64 or ch_h < client_h - 64):
+                    return True
+                if cls_name == "Intermediate D3D Window" and (abs(cw - client_w) > 2 or abs(ch_h - client_h) > 2):
+                    d3d_size_lagged = True
+                if rel_x != 0 or rel_y != 0 or cw < client_w or ch_h < client_h:
+                    new_w = max(cw, client_w) if is_rwh else client_w
+                    new_h = max(ch_h, client_h) if is_rwh else client_h
+                    user32.SetWindowPos(
+                        ch,
+                        None,
+                        0,
+                        0,
+                        int(new_w),
+                        int(new_h),
+                        swp_nozorder | swp_noactivate | swp_noownerzorder | swp_framechanged,
+                    )
+                    realigned.append(
+                        {"hwnd": ch, "class": cls_name, "from": [rel_x, rel_y, cw, ch_h], "to": [0, 0, new_w, new_h]}
+                    )
+            elif cls_name == "OimeTsfNotifyWindow" and (rel_x < 0 or rel_y < 0):
+                user32.SetWindowPos(
+                    ch,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    swp_nosize | swp_nozorder | swp_noactivate | swp_noownerzorder,
+                )
+            return True
+
+        cb = enum_cb_type(_inspect_child)
+        user32.EnumChildWindows(target, cb, 0)
+
+        nudged = False
+        if d3d_size_lagged and not user32.IsZoomed(target):
+            outer_rc = RECT()
+            if user32.GetWindowRect(target, ctypes.byref(outer_rc)):
+                ow = max(MIN_MAIN_WINDOW_WIDTH, int(outer_rc.right - outer_rc.left))
+                oh = max(MIN_MAIN_WINDOW_HEIGHT, int(outer_rc.bottom - outer_rc.top))
+                nudge_flags = swp_nomove | swp_nozorder | swp_noactivate | swp_framechanged
+                user32.SetWindowPos(target, None, 0, 0, ow + 1, oh, nudge_flags)
+                user32.SetWindowPos(target, None, 0, 0, ow, oh, nudge_flags)
+                nudged = True
+                user32.EnumChildWindows(target, cb, 0)
+
+        rdw_flags = 0x0001 | 0x0004 | 0x0400 | 0x0080 | 0x0100  # INVALIDATE|ERASE|FRAME|ALLCHILDREN|UPDATENOW
+        if hasattr(user32, "RedrawWindow"):
+            user32.RedrawWindow(target, None, None, rdw_flags)
+
+        return {
+            "ok": True,
+            "client_size": [client_w, client_h],
+            "realigned_children": realigned,
+            "nudged_swapchain": nudged,
+        }
+
+    def move_window_to_monitor(
+        self,
+        hwnd: int,
+        target_monitor: dict[str, Any],
+        *,
+        activate_on_primary: bool = False,
+    ) -> dict[str, Any]:
         """Move BOSS window onto the target monitor work area without requiring an active run."""
         if os.name != "nt":
             raise BossElectronError("switch_display_requires_windows")
@@ -5862,7 +6090,8 @@ class Win32BossBackend:
         sw_maximize = 3
         swp_no_zorder = 0x0004
         swp_no_activate = 0x0010
-        swp_flags = swp_no_zorder | swp_no_activate | SWP_SHOWWINDOW
+        swp_frame_changed = 0x0020
+        swp_flags = swp_no_zorder | swp_no_activate | swp_frame_changed | SWP_SHOWWINDOW
 
         work_rect = target_monitor.get("work_rect") or target_monitor.get("rect")
         if not work_rect or len(work_rect) != 4:
@@ -5905,13 +6134,12 @@ class Win32BossBackend:
 
         cur_rect = RECT()
         if was_zoomed or not user32.GetWindowRect(int(hwnd), ctypes.byref(cur_rect)):
-            # Place restored window cleanly inside target monitor work area before re-maximizing
-            margin_x = min(48, max(0, (work_w - MIN_MAIN_WINDOW_WIDTH) // 4))
-            margin_y = min(32, max(0, (work_h - MIN_MAIN_WINDOW_HEIGHT) // 4))
-            new_x = w_left + margin_x
-            new_y = w_top + margin_y
-            target_w = max(MIN_MAIN_WINDOW_WIDTH, work_w - margin_x * 2)
-            target_h = max(MIN_MAIN_WINDOW_HEIGHT, work_h - margin_y * 2)
+            # Anchor directly at (w_left, w_top) without positive margin offsets so frameless Electron
+            # WM_NCCALCSIZE normal->maximized transitions never shift WS_CHILD origins negative.
+            new_x = w_left
+            new_y = w_top
+            target_w = work_w
+            target_h = work_h
         else:
             cur_w = max(MIN_MAIN_WINDOW_WIDTH, int(cur_rect.right - cur_rect.left))
             cur_h = max(MIN_MAIN_WINDOW_HEIGHT, int(cur_rect.bottom - cur_rect.top))
@@ -5982,6 +6210,16 @@ class Win32BossBackend:
             time.sleep(0.06)
             on_primary, actual_device = _query_monitor_state()
 
+        if was_zoomed:
+            time.sleep(0.04)
+        frame_sync = self.sync_chromium_window_frame(int(hwnd))
+
+        fg_ok = False
+        if on_primary == target_is_primary and target_is_primary and activate_on_primary:
+            import focus_guard
+
+            fg_ok = bool(focus_guard.restore_foreground(int(hwnd), timeout_seconds=0.35))
+
         final_rect_struct = RECT()
         final_rect: list[int] | None = None
         if user32.GetWindowRect(int(hwnd), ctypes.byref(final_rect_struct)):
@@ -6004,7 +6242,10 @@ class Win32BossBackend:
             "on_secondary_display": not on_primary,
             "device": actual_device,
             "target_device": target_device,
+            "frame_sync": frame_sync,
         }
+        if target_is_primary and activate_on_primary:
+            out["brought_to_foreground"] = fg_ok
         if not landed_ok:
             out["code"] = "monitor_move_unconfirmed"
             out["message"] = (
@@ -6190,11 +6431,7 @@ class Win32BossBackend:
                 deadline_u = time.monotonic() + 0.5
                 while time.monotonic() < deadline_u and user32.IsZoomed(int(hwnd)):
                     time.sleep(0.025)
-                margin_x = min(48, max(0, (work_w - MIN_MAIN_WINDOW_WIDTH) // 4))
-                margin_y = min(32, max(0, (work_h - MIN_MAIN_WINDOW_HEIGHT) // 4))
-                target_w = max(MIN_MAIN_WINDOW_WIDTH, work_w - margin_x * 2)
-                target_h = max(MIN_MAIN_WINDOW_HEIGHT, work_h - margin_y * 2)
-                new_x, new_y = left + margin_x, top + margin_y
+                target_w, target_h, new_x, new_y = work_w, work_h, left, top
             elif has_cur_rect:
                 cur_w = max(MIN_MAIN_WINDOW_WIDTH, int(cur_rect.right - cur_rect.left))
                 cur_h = max(MIN_MAIN_WINDOW_HEIGHT, int(cur_rect.bottom - cur_rect.top))
@@ -6211,14 +6448,20 @@ class Win32BossBackend:
                 int(new_y),
                 int(target_w),
                 int(target_h),
-                SWP_SHOWWINDOW,
+                SWP_SHOWWINDOW | 0x0020,  # SWP_FRAMECHANGED
             )
             if was_zoomed:
                 user32.ShowWindow(int(hwnd), 3)  # SW_MAXIMIZE
+                time.sleep(0.04)
             moved = True
 
-        user32.BringWindowToTop(int(hwnd))
-        fg_ok = bool(user32.SetForegroundWindow(int(hwnd)))
+        frame_sync = self.sync_chromium_window_frame(int(hwnd))
+        import focus_guard
+
+        fg_ok = bool(focus_guard.restore_foreground(int(hwnd), timeout_seconds=0.35))
+        if not fg_ok:
+            user32.BringWindowToTop(int(hwnd))
+            fg_ok = bool(user32.SetForegroundWindow(int(hwnd)))
         return {
             "ok": True,
             "hwnd": int(hwnd),
@@ -6228,6 +6471,7 @@ class Win32BossBackend:
             "display": "主屏",
             "device": primary_device,
             "brought_to_foreground": fg_ok,
+            "frame_sync": frame_sync,
         }
 
     def launch_exe(self, exe_path: Path) -> None:
@@ -9530,7 +9774,11 @@ class BossElectronAdapter:
         backend = getattr(self, "backend", None)
         move_fn = getattr(backend, "move_window_to_monitor", None)
         if callable(move_fn):
-            res = dict(move_fn(target_hwnd, target_mon))
+            want_fg = (desired == "primary")
+            try:
+                res = dict(move_fn(target_hwnd, target_mon, activate_on_primary=want_fg))
+            except TypeError:
+                res = dict(move_fn(target_hwnd, target_mon))
         else:
             res = {
                 "ok": True,
@@ -12928,6 +13176,7 @@ class BossElectronAdapter:
                 sleep_fn(min(0.15, foreground_deadline - now))
                 continue  # Reread identity, draft, cancellation and risk before any write.
             foreground_deadline = None
+            retried_zero_focus_alt = False
             retried_activate_write = False
             # The provider can refresh the editor after accepting the write.
             # Always require exact readback from the newly validated dialog.
@@ -12963,12 +13212,28 @@ class BossElectronAdapter:
                     and current_draft_norm == target_norm
                 ):
                     break
+                alt_zero_writer = getattr(
+                    getattr(self, "backend", None), "write_chat_editor_zero_focus_alternate", None
+                )
+                win_obj = getattr(self, "bound_window", None)
                 if (
+                    not retried_zero_focus_alt
+                    and getattr(self, "_chat_ignore_foreground_guard", False)
+                    and callable(alt_zero_writer)
+                    and win_obj is not None
+                    and not current_draft_norm
+                    and (monotonic_fn() - draft_started) >= 0.12
+                    and _is_live_element(refreshed.get("editor_element"))
+                ):
+                    retried_zero_focus_alt = True
+                    alt_zero_writer(win_obj.hwnd, refreshed["editor_element"], text)
+                    draft_deadline = max(draft_deadline, monotonic_fn() + 1.0)
+                elif (
                     not retried_activate_write
                     and getattr(self, "_chat_ignore_foreground_guard", False)
                     and callable(getattr(getattr(self, "backend", None), "write_chat_editor_direct", None))
                     and not current_draft_norm
-                    and (monotonic_fn() - draft_started) >= 0.15
+                    and (monotonic_fn() - draft_started) >= (0.28 if retried_zero_focus_alt else 0.15)
                     and _is_live_element(refreshed.get("editor_element"))
                 ):
                     retried_activate_write = True
@@ -13148,10 +13413,23 @@ class BossElectronAdapter:
         }
 
     def _write_chat_editor_text(self, editor: Any, text: str) -> bool:
-        """Write single-line text into BOSS chat editor (zero-focus ValuePattern/Legacy first, direct WM_CHAR fallback)."""
+        """Write single-line or multi-line text into BOSS chat editor (zero-focus background WM_CHAR first)."""
         target_norm = _normalize_chat_editor_text(text)
         if not target_norm:
             return False
+
+        win = getattr(self, "bound_window", None)
+        if getattr(self, "_chat_ignore_foreground_guard", False):
+            direct_writer = getattr(getattr(self, "backend", None), "write_chat_editor_direct", None)
+            if win and callable(direct_writer):
+                return bool(
+                    direct_writer(
+                        win.hwnd,
+                        editor,
+                        text,
+                        activate_window=bool(getattr(self, "_chat_activate_on_write", False)),
+                    )
+                )
 
         group_editor = _element_control_type(editor) == CT_GROUP
 
@@ -13178,18 +13456,6 @@ class BossElectronAdapter:
                     writer(text)
                 return True
 
-        win = getattr(self, "bound_window", None)
-        if getattr(self, "_chat_ignore_foreground_guard", False):
-            direct_writer = getattr(getattr(self, "backend", None), "write_chat_editor_direct", None)
-            if win and callable(direct_writer):
-                return bool(
-                    direct_writer(
-                        win.hwnd,
-                        editor,
-                        text,
-                        activate_window=bool(getattr(self, "_chat_activate_on_write", False)),
-                    )
-                )
         writer = getattr(getattr(self, "backend", None), "write_focused_chat_editor", None)
         return bool(win and writer and writer(win.hwnd, editor, text))
 

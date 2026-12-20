@@ -357,7 +357,8 @@ def restore_foreground(hwnd, timeout_seconds=0.5) -> bool:
         )
         attached_fg = False
         attached_target = False
-        _user32.AllowSetForegroundWindow(0xFFFFFFFF)
+        allow_pid = int(process_id.value) if int(process_id.value) > 0 else 0xFFFFFFFF
+        _user32.AllowSetForegroundWindow(allow_pid)
         if fg_thread and fg_thread != current_thread:
             attached_fg = bool(_user32.AttachThreadInput(current_thread, fg_thread, True))
         if target_thread and target_thread != current_thread and target_thread != fg_thread:

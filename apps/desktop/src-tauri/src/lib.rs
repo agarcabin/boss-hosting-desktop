@@ -85,13 +85,30 @@ async fn rpc_call(
 }
 
 #[tauri::command]
-async fn recall_boss(state: State<'_, AppState>) -> Result<Value, String> {
-    invoke_sidecar_rpc(
+async fn recall_boss(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+    let res = invoke_sidecar_rpc(
         state.sidecar.clone(),
         "system.recall_boss".to_string(),
         json!({}),
     )
-    .await
+    .await;
+    let _ = set_hud_bar_visible_inner(&app, false);
+    relax_window_min_size_for_docking(&app);
+    let ev = state.dock.focus_boss_on_primary_and_sync_sidebar();
+    let _ = app.emit(TAURI_EVENT_BOSS_WINDOW, &ev);
+    res
+}
+
+#[tauri::command]
+fn focus_boss_on_primary(app: AppHandle, state: State<'_, AppState>) -> BossWindowEvent {
+    let _ = set_hud_bar_visible_inner(&app, false);
+    relax_window_min_size_for_docking(&app);
+    if !state.dock.is_standalone_auth() && state.dock.current_mode() == DockMode::DetachedHidden {
+        let _ = state.dock.set_mode(DockMode::DockedDrawer);
+    }
+    let ev = state.dock.focus_boss_on_primary_and_sync_sidebar();
+    let _ = app.emit(TAURI_EVENT_BOSS_WINDOW, &ev);
+    ev
 }
 
 #[tauri::command]
@@ -476,7 +493,8 @@ async fn restore_from_hud(
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.show();
     }
-    state.dock.signal_reconcile();
+    let ev = state.dock.focus_boss_on_primary_and_sync_sidebar();
+    let _ = app.emit(TAURI_EVENT_BOSS_WINDOW, &ev);
     rpc_res
 }
 
@@ -682,6 +700,7 @@ fn run_application() {
         .invoke_handler(tauri::generate_handler![
             rpc_call,
             recall_boss,
+            focus_boss_on_primary,
             acknowledge_anomaly,
             get_anomaly_status,
             set_dock_mode,

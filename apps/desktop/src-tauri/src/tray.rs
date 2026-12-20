@@ -172,9 +172,25 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
                                     .unwrap_or(target == "secondary");
                                 let _ = crate::set_hud_bar_visible_inner(&app_handle, on_sec);
                                 let st = app_handle.state::<AppState>();
-                                st.dock.signal_reconcile();
+                                if !on_sec {
+                                    crate::relax_window_min_size_for_docking(&app_handle);
+                                    if !st.dock.is_standalone_auth()
+                                        && st.dock.current_mode() == DockMode::DetachedHidden
+                                    {
+                                        let _ = st.dock.set_mode(DockMode::DockedDrawer);
+                                    }
+                                    let ev = st.dock.focus_boss_on_primary_and_sync_sidebar();
+                                    let _ = app_handle.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
+                                } else {
+                                    st.dock.signal_reconcile();
+                                }
                                 std::thread::sleep(std::time::Duration::from_millis(160));
-                                st.dock.signal_reconcile();
+                                if !on_sec {
+                                    let ev = st.dock.focus_boss_on_primary_and_sync_sidebar();
+                                    let _ = app_handle.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
+                                } else {
+                                    st.dock.signal_reconcile();
+                                }
                             } else {
                                 let code = val
                                     .get("code")

@@ -3053,6 +3053,64 @@ pre,
   border-color: var(--brand-border);
 }
 
+.boss-map-row.is-dragging {
+  border-color: var(--brand);
+  background: #ecfdf5;
+  box-shadow: 0 4px 12px rgba(13, 148, 136, 0.16);
+  opacity: 0.92;
+}
+
+.boss-map-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 22px;
+  padding: 0;
+  margin-top: -1px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: grab;
+  flex-shrink: 0;
+  touch-action: none;
+  user-select: none;
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+
+.boss-map-drag-handle:hover:not(:disabled) {
+  color: var(--brand);
+  background: rgba(13, 148, 136, 0.08);
+  border-color: rgba(13, 148, 136, 0.24);
+}
+
+.boss-map-drag-handle:active:not(:disabled) {
+  cursor: grabbing;
+  background: rgba(13, 148, 136, 0.14);
+}
+
+.boss-map-drag-handle:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.boss-map-drag-grip {
+  font-size: 11px;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: -1px;
+}
+
+.boss-map-drop-indicator {
+  height: 2px;
+  margin: -2px 2px;
+  border-radius: 2px;
+  background: var(--brand);
+  box-shadow: 0 0 0 1px rgba(13, 148, 136, 0.25);
+  pointer-events: none;
+}
+
 .boss-map-row__head {
   display: flex;
   align-items: flex-start;
@@ -5518,6 +5576,104 @@ body.is-hud-window #root {
   color: var(--brand);
   flex-shrink: 0;
   opacity: 0.75;
+}
+
+.hr-summary-toolbar {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.hr-summary-links {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.recent-outcome-row--rich {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  padding: 6px 8px;
+}
+
+.recent-outcome-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+}
+
+.recent-outcome-badges {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.hr-kind-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  flex-shrink: 0;
+}
+
+.hr-kind-pill--greeting {
+  background: rgba(13, 148, 136, 0.12);
+  color: var(--brand);
+}
+
+.hr-kind-pill--reply {
+  background: rgba(37, 99, 235, 0.11);
+  color: #1d4ed8;
+}
+
+.hr-exchange-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  height: 15px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 600;
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.recent-outcome-time {
+  margin-left: auto;
+  font-size: 10px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.recent-outcome-bottom {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+}
+
+.recent-outcome-job {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 5px;
+  max-width: 118px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* Resume Screenshot Modal with Red/Green Vector Highlight Overlay */

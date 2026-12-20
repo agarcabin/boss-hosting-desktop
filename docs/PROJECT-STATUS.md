@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v0.3.1-beta.22`（`beta`，纪元 2）。
+- **本机快测版**：`v0.3.1-beta.23`（`beta`，纪元 2）。
 - **本地正式候选**：`v0.3.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
@@ -22,7 +22,7 @@ boss-hosting-desktop/
 │       └── ci-release.yml              # Windows CI 验证 + main(stable)/beta 双分支构建打包
 ├── apps/
 │   └── desktop/                        # Tauri 2 + React 19 Windows 桌面应用
-│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.22）
+│       ├── package.json                # 前端依赖与脚本（beta: v0.3.1-beta.23）
 │       ├── src/
 │       │   ├── main.tsx                # React 入口（路由 `?view=hud` 顶部悬浮看板条 / 主侧栏，挂载 ErrorBoundary）
 │       │   ├── App.tsx                 # 全局状态编排、独立登录窗/磁吸侧栏切换、4 页签（托管/招呼/回复/设置）与悬浮条联动
@@ -80,6 +80,7 @@ boss-hosting-desktop/
 │       │   ├── beta18_reply_modal_and_meta.test.ts # 0.3.1-beta.18 回复完整聊天记录弹窗、组合键去误标与简历截图联动前端单测
 │       │   ├── beta20_hud_window_lost_and_receipt.test.ts # 0.3.1-beta.20 悬浮窗 DPI 渲染、窗口丢失开关与回执汉化前端单测
 │       │   ├── beta21_pending_receipt_and_error_modal.test.ts # 0.3.1-beta.21 待确认回执卡片、问题反馈弹窗去英文码、设置页全收起与托管页三阶段渐进展开前端单测
+│       │   ├── beta23_hr_summary_metrics_and_drag.test.ts # 0.3.1-beta.23 10 条招呼+回复融合总控摘要、全端默认本次、分环节实时 +1 与岗位 Pointer Events 拖拽排序前端单测
 │       │   ├── log_tools.test.ts           # 日志脱敏复制/导出格式化、明细摘要与全端图标统一单测
 │       │   ├── beta5_force_and_reply.test.ts # 双「强制从当前开始」入口、自动回复控制中心与 RPC 超时契约单测
 │       │   ├── beta6_codex_15_findings.test.ts # 0.0.1-beta.6 告警清除防误抹、强制起步岗位对齐与退出超时前端单测
@@ -87,9 +88,9 @@ boss-hosting-desktop/
 │       │   ├── item92_record_metadata.test.ts  # item 92 记录姓名/历史缺失提示与聊天关联状态前端单测
 │       │   └── pinyin.test.ts              # 拼音匹配与搜索过滤前端单元测试
 │       └── src-tauri/                      # Rust 宿主进程
-│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.22）
-│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.22）
-│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.22）
+│           ├── Cargo.toml                  # Rust 依赖与版本（beta: v0.3.1-beta.23）
+│           ├── tauri.conf.json             # Tauri 2 窗口（含 `hud_bar` 置顶悬浮条）/安全 CSP/NSIS 打包配置（beta: v0.3.1-beta.23）
+│           ├── app.manifest                # Windows PerMonitorV2 DPI 与清单（beta: 0.3.1.23）
 │           └── src/
 │               ├── lib.rs                  # Tauri 命令导出、HostInfo、`hud_bar` 控制与安全退出
 │               ├── hud_bar.rs              # 顶部悬浮条自动缩边状态机、Win32 光标命中轮询与红警临时弹开控制
@@ -102,7 +103,7 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.1-beta.22、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 0.3.1-beta.23、通道 beta、纪元 epoch=2
 │   ├── hosting_schedule.py             # 多时段定时运行持久化配置、时间窗评估、跨时段模式切换与手动停止防反手重启状态机
 │   ├── manual_reminders.py             # 按账号持久化转人工/待接管提醒清空水位线（不删除历史归档与云端记录）
 │   ├── hosting_sidecar/
@@ -149,7 +150,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.22`，Windows 清单为 `0.3.1.22`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.23`，Windows 清单为 `0.3.1.23`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -162,7 +163,7 @@ boss-hosting-desktop/
 
 - 已发布 beta.22 的内置升级入口遇到引擎锁可能拆散旧目录。固定路径安装使用独立恢复工具和官方发行包。恢复工具使用 Windows 扩展路径读取旧包、保存快照并原子归档事务，支持含中文和空格的深目录。修复版脚本使用同卷原子重命名和旧组件摘要清单，成功后保留完整旧配对备份。操作说明见[便携版升级与恢复](BETA22-PORTABLE-RECOVERY.md)。
 - **Beta 更新开关**：设置页新增「检测 Beta 版本更新」（`check_beta_updates`），默认不勾选（`false`），持久化保存在 `settings.json`。
-- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.22`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
+- **后台非阻塞自动更新检查与准备**：`system.self_check` 在快检完成后于后台线程异步调用 `/platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=0.3.1-beta.23`（云端不可达时兜底查询 GitHub Releases API），不阻塞一键自检全绿与自动折叠流转，查到新版本后经 `event.update_status` 异步推送至前端。
 - **关键防回退保护**：明确拦截历史预重置归档 `v0.1.0`（结合已知旧包 SHA-256、纪元截止时间 `2026-12-11T04:00:00Z` 与 `epoch >= 2` 校验），确保 `v0.0.1+` 绝不会误判旧 `v0.1.0` 为新版触发回退。
 - **安全下载与热更新**。便携 Beta.21 及后续版本从官方发布校验文件取得 ZIP 的 SHA-256。脚本在隔离暂存目录检查文件清单和摘要，再运行暂存宿主的只读配对预检。预检通过后才获取安装锁并成对替换宿主与引擎，保留 `runtime/` 和引擎目录外的配置。替换或启动调用失败时恢复上一对文件。恢复受阻时保留备份及恢复说明，释放锁后可用同一脚本重试。安装版启动已校验的 NSIS 升级包。
 - **Windows PowerShell 摘要兼容性**。应用脚本使用 .NET 流式计算 SHA-256，避免 Windows PowerShell 5.1 从 `pwsh` 继承模块路径时无法解析 `Get-FileHash`。暂存全量文件和安装卷上的宿主及引擎副本均须通过原有摘要比对。
@@ -225,6 +226,8 @@ boss-hosting-desktop/
 ---
 
 ## 三、当前待办与端云联调注意事项
+
+**0.3.1-beta.23 本机快测**。完成六项核心体验与底层稳定性升级并同步合入 `beta`：① **切回主屏 BOSS 前置与根治 Electron 右/底部黑边**：实机只读捕获 175% DPI 下 BOSS Electron（`Chrome_WidgetWin_0`）还原至 `(48, 32)` 再最大化时无边框 `WM_NCCALCSIZE` 将 `WS_CHILD` 原点负向偏移 `(-36, -20)`（`12 - 48 = -36`、`12 - 32 = -20`），而 Chromium GPU `ChildWindowWin::Resize` 传 `SWP_NOMOVE` 致使 `Intermediate D3D Window` 永久卡在 `(-36, -20)` 露出右/底部纯黑底色；双侧（Python `sync_chromium_window_frame` + Rust `sync_boss_chromium_render_surfaces`）消除恢复边距、补齐 `SWP_FRAMECHANGED`、自动将 `Intermediate D3D Window` / `Chrome_RenderWidgetHostHWND` 归零对齐至 `(0, 0, client_w, client_h)` 并强制 `RedrawWindow`，同时在切回主屏后安全卸载本进程虚拟副屏（绝不触碰物理外接屏）、等待 `WM_DISPLAYCHANGE` 稳定并将 BOSS 前置 + 伴生侧栏贴边同步；② **纯 Win32 零焦点后台回复输入落地**：定位旧链路 `editor.SetFocus()` 与 `CT_GROUP` 缺 `WM_ACTIVATE(WA_ACTIVE)/WM_SETFOCUS` 导致首轮空草稿后触发 `restore_foreground` 抢焦打断输入法的根因；经跨进程前台锁实测矩阵验证后，默认落地临时 `WS_EX_NOACTIVATE` + 仅消息投递 `WM_ACTIVATE(WA_ACTIVE)`/`WM_SETFOCUS` + 客户区点击 + UTF-16LE `WM_CHAR`（`\n` 映射 `0x0A`）零焦点输入路径，主窗口焦点与输入法 100% 零打断；③ **候选人判断摘要升级为 10 条招呼+回复融合总控记录**：按时间倒序融合招呼与回复/跟进/待接管/换微·换电·换简历记录，随 `本次/今日/累计` 口径联动，点击招呼项打开 `ResumeScreenshotModal`（默认勾选红绿关键词标注）、点击回复项打开 `ReplyConversationModal`；④ **全端默认选中「本次」**：`HostingTab`、`GreetingTab`、`ReplyTab` 冷启动、刷新与切号一律默认 `本次`，空态显示 `0` 与友好中文提示；⑤ **运行看板与悬浮看板分环节实时 `+1`**：初筛结束即 `列表判断 +1`（直跳同步 `已跳过 +1`）、打开简历成功即 `消耗查看次数 +1`、结果落盘即对应指标 `+1`、回复/接管落地即实时推送 `event.run_state`，SQLite `candidate_progress` 与 `assessments` 原子差额对账杜绝 `+2` 与 `-1` 回跳且中途终止准确留存已发生计数；⑥ **多岗位从上往下逐岗打满再切下一岗 + Pointer Events 拖拽排序**：移除单次 `sent` 轮询切岗，改为严格从上往下逐岗打满剩余目标或列表耗尽后再切下一岗；前端新增 `⋮⋮` 抓手 Pointer Events 拖拽排序并持久化 `platform_job_sort_order_json`，跨重启与重新拉取岗位保序（新岗位追加末尾）。
 
 **0.3.1-beta.22 本机快测**。完成回复跟进两项核心修复并同步合入 `beta`：① **根治回复跟进左侧会话列表不翻页问题**：锁定三连根因——BOSS Electron 左侧虚拟会话列表默认不暴露 UIA `ScrollPattern`（导致 `_find_chat_conversation_list_scroller()` 返回 `None` 并在第一页后直接退出）、`scroll_chat_conversation_list()` 缺少后台 `WM_MOUSEWHEEL` 兜底且在到达 100% 时提前置 `at_end=True` 导致 `FollowUpController.run_once()` 跳过末页扫描；落地多策略左侧列表滚动闭环（`Win32BossBackend.scroll_render_point_wheel()` 严格限定左侧会话列表视口中心投递后台 `WM_MOUSEMOVE` + `WM_MOUSEWHEEL` 物理屏幕坐标、绝不误滚右侧聊天正文，`reset_chat_conversation_list_top()` 支持启动前回顶，`scroll_chat_conversation_list()` 按视口 65%–80% 步幅并支持无位移加大步长重试与 `ScrollItemPattern` 兜底），并在 `FollowUpController.run_once()` 实现跨页稳定指纹去重、排除顶部置顶会话干扰后的连续超出日期下界截断（支持 `today`/`yesterday`/`recent_3d`/`recent_7d`/`all`/自定义起止）、连续无新项/签名不变触底判定、最大页数与中途暂停/异常冻结检查以及面向 HR 的纯中文翻页进度；② **【送达】对话直接跳过（零点击 + 对话内二次兜底）**：`classify_chat_row_followup_state()` 与 `extract_chat_conversations()` 精确识别 `[送达]`/`【送达】`/独立状态标签（绝不误伤正文含「送达」的候选人消息），列表阶段零点击直接跳过（不点开、不补抓、不回复、不加微）并记入 `skipped`/`skipped_sent_unread` 与中文日志「跳过跟进：对方尚未查看（送达）」；`extract_current_chat_dialog()` 保留气泡 `delivery_status` 与 `last_recruiter_delivery_status`，在列表摘要截断导致点开会话后才发现我方最新气泡仍为「送达」时触发 `is_dialog_last_recruiter_message_delivered()` 二次兜底跳过且零发送；同步更新 `ReplyTab.tsx` 面向 HR 文案与统计芯片，新增 `tests/test_beta22_followup_scroll_and_skip_delivered.py`，全仓升至 `0.3.1-beta.22`（`app.manifest` `0.3.1.22`）。
 
@@ -339,6 +342,24 @@ boss-hosting-desktop/
 ---
 
 ## 四、变更记录（倒序）
+
+### `v0.3.1-beta.23` — `2026-12-20`（切回主屏前置去黑边、纯 Win32 零焦点回复输入落地、10 条招呼+回复总控摘要、全端默认本次、分环节实时 +1 与多岗拖拽顺序打招呼）
+
+- **需求 1：切回主屏 BOSS 前置 + 根治 Electron 右/底部黑边（`engine/adapters/boss_electron.py`、`engine/hosting_sidecar/server.py`、`apps/desktop/src-tauri/src/dock_manager.rs`、`lib.rs`、`tray.rs`）**：
+  - **实机确切根因**：175% DPI（`2560x1600`，`DWM` 最大化边框内缩 `12px`）下，`move_window_to_monitor` / `recall_window_to_primary` 将最大化 BOSS 先还原至 `(48, 32)` 再 `SW_MAXIMIZE` 且缺 `SWP_FRAMECHANGED`，无边框 Electron `WM_NCCALCSIZE` 状态切换使子窗口客户区原点偏移 `(12 - 48, 12 - 32) = (-36, -20)`；Chromium 主进程重置了 `Chrome_RenderWidgetHostHWND` 原点，但 GPU 进程 `ChildWindowWin::Resize` 固定携带 `SWP_NOMOVE`，导致 `Intermediate D3D Window` 维持 `(-36, -20)` 偏移，在右侧（`36px` 物理 / ~`20.5 DIP`）与底部（`20px` 物理 / ~`11.4 DIP`）漏出纯黑底色。
+  - **修复与主屏前置**：移除还原正边距并补齐 `SWP_FRAMECHANGED`；Python `Win32BossBackend.sync_chromium_window_frame()` 与 Rust `win_imp::sync_boss_chromium_render_surfaces()` 双端自动检测并将偏移的 `Intermediate D3D Window` / `Chrome_RenderWidgetHostHWND` 归位至 `(0, 0, client_w, client_h)`（尺寸滞后时执行 1px 微调还原重建 SwapChain）及 `RedrawWindow` 全树重绘；切回主屏（`_rpc_run_switch_display(primary)` / `_rpc_system_recall_boss` / HUD 切回 / 托盘切回）后仅在检测到本进程激活的虚拟副屏时调用 `close_virtual_display_only()` 卸载并等待显示变更稳定，随后经宿主 `focus_boss_on_primary` 将 BOSS 可靠前置并同步展开/吸附伴生侧栏。
+- **需求 2：纯 Win32 零焦点后台回复输入排查与默认落地（`engine/adapters/boss_electron.py`、`engine/focus_guard.py`）**：
+  - **抢焦根因与实测结论**：定位旧 `write_chat_editor_direct` 无条件调用 UIA `editor.SetFocus()`，且在失焦 Chromium `CT_GROUP`（`<div contenteditable>`）上因未先投递 `WM_ACTIVATE(WA_ACTIVE)` + `WM_SETFOCUS` 消息导致首轮 `WM_CHAR` 被丢弃，0.15s 后触发 `_chat_activate_on_write = True` -> `restore_foreground` 抢夺系统焦点与输入法。经独立前台进程锁实测验证：临时挂载 `WS_EX_NOACTIVATE` + `PostMessageW` 投递 `WM_ACTIVATE(WA_ACTIVE=1)`/`WM_SETFOCUS`（零 Win32 `SetFocus()` API、零 `SetForegroundWindow`、零 `AttachThreadInput`、零 `SendInput`、零剪贴板）+ 客户区坐标点击 + UTF-16LE `WM_CHAR`（换行符统一发送 `0x0A` 防误触回车发送）在 `CT_GROUP`、`role="textbox"` 与 `<textarea>` 三类编辑器上均 100% 写入中文含标点换行、触发前端 `input` 事件点亮发送按钮，且前台窗口句柄、线程焦点与输入法上下文 100% 零打断；已落地为 `0.3.1-beta.23` 默认后台回复写入路径（含读回校验、备用渲染句柄零焦点重试、IME 候选窗避让与 `AllowSetForegroundWindow(target_pid)` 最小权限收窄）。
+- **需求 3：候选人判断摘要升级为 10 条 HR 总控记录（`engine/hosting_sidecar/server.py`、`HostingTab.tsx`、`App.tsx`、`types/ipc.ts`、`lib/ipc.ts`、`styles/app.css`）**：
+  - `_build_recent_hr_records_by_scope()` 按 `session` / `today` / `total` 三口径融合最近 **10 条**招呼记录（`已招呼`/`已跳过`/`转人工`）与回复记录（`已回复`/`跟进回复`/`待接管` 及 `已换微信`·`已换电话`·`已换简历` 标签），严格按时间倒序排列并解析原样未脱敏 BOSS 候选人姓名；点击招呼条目直接打开 `ResumeScreenshotModal`（默认勾选红绿关键词标注），点击回复条目直接打开 `ReplyConversationModal`（完整聊天记录 + 关联简历截图）；卡片工具栏保留「最近 X 条」「清空提醒」及「招呼记录 >」「回复记录 >」跳转，卡片标题栏维持极简。
+- **需求 4：全端「本次 / 今日 / 累计」统一默认选中「本次」（`HostingTab.tsx`、`GreetingTab.tsx`、`ReplyTab.tsx`）**：
+  - `GreetingTab` 与 `ReplyTab` 默认范围由 `'today'` 统一改为 `'recent'`（`本次`），`HostingTab` 维持默认 `'session'`（`本次`），并在账号切换时自动重置回 `本次`；未启动或空运行态下正常展示 `0` 与友好中文空态，绝不报错或自动跳回 `今日`。
+- **需求 5：运行看板与悬浮看板分环节实时 `+1` 与严格防重记账（`engine/electron_greeting_loop.py`、`engine/hosting_sidecar/server.py`）**：
+  - 初筛完成立即幂等写入 `candidate_progress(started_at)` 并推送 `列表判断 +1`（列表跳过同步 `已跳过 +1`）；点开电子简历浮层成功立即幂等写入 `candidate_progress(electronic_opened_at)` 并推送 `消耗查看次数 +1`；打招呼/跳过/转人工落盘立即推送结果 `+1`；自动回复与跟进回复在发送成功或转待接管时经 `_on_reply_subsystem_event` 实时广播 `event.run_state`。`_compute_metrics_by_scope()` 对未进 `assessments` 的在途/中途终止 `candidate_progress` 行与内存增量做原子差额对账，确保 `本次 <= 今日 <= 累计` 恒成立、同一候选人绝不 `+2` 或 `-1` 回跳，且打开简历后中途点「终止」准确留存已发生的 `列表判断 +1` 与 `消耗查看次数 +1`。
+- **需求 6：多岗位按列表顺序从上往下依次打满再切下一岗 + Pointer Events 拖拽排序（`BossJobMappingPanel.tsx`、`HostingTab.tsx`、`styles/app.css`、`engine/electron_greeting_loop.py`、`engine/platform_client.py`、`engine/hosting_sidecar/server.py`）**：
+  - 前端为每张岗位卡片新增 `⋮⋮` 拖拽抓手（纯 Pointer Events `onPointerDown/Move/Up/Cancel` + `setPointerCapture` + 键盘上下方向键无障碍支持，零 HTML5 `draggable`、零 `transition: all`，仅抓手触发不干扰下拉框/输入框/复选框/步进器），提供拖拽高亮与插入位置指示线，松手立即通过 `platform.job_configs.save(order_only=true)` 持久化至 `platform_job_sort_order_json`，跨重启与重新「拉取岗位」保留已排顺序（新岗位追加末尾）。
+  - 后端 `_choose_quota_job()` 与打招呼主循环移除单次 `sent` / 休息间隔后的轮询切岗，改为严格按列表从上往下逐岗打满剩余目标人数（或该岗推荐列表无更多符合未读候选人时记录清晰中文日志）后再切换至下一勾选岗位。
+- **验证与升版**：新增 `tests/test_beta23_desktop_upgrades.py`、`apps/desktop/tests/beta23_hr_summary_metrics_and_drag.test.ts` 与 `dock_manager.rs` Chromium 子表面归位单测；全仓升至 `0.3.1-beta.23`（`app.manifest` `0.3.1.23`）。
 
 ### `v0.3.1-beta.22` — `2026-12-20`（根治回复跟进左侧会话列表不翻页问题与【送达】对话直接跳过）
 

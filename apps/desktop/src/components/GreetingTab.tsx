@@ -104,7 +104,7 @@ export function GreetingTab({
 }: GreetingTabProps): React.JSX.Element {
   const [subTab, setSubTab] = useState<GreetingSubTab>(initialSubTab);
   const [filter, setFilter] = useState<DecisionFilter>('all');
-  const [scope, setScope] = useState<RecordScope>('today');
+  const [scope, setScope] = useState<RecordScope>('recent');
   const [page, setPage] = useState(0);
   const [summaryCopied, setSummaryCopied] = useState<boolean>(false);
   const [refreshingWb, setRefreshingWb] = useState<boolean>(false);
@@ -118,6 +118,11 @@ export function GreetingTab({
   useEffect(() => {
     setSubTab(initialSubTab);
   }, [initialSubTab]);
+
+  useEffect(() => {
+    setScope('recent');
+    setPage(0);
+  }, [recordsAccount]);
 
   const activeMapping = platformStatus.active_mapping;
   const activeWordbook =

@@ -12,6 +12,7 @@ import {
   ExternalLink,
   FileImage,
   FolderOpen,
+  MessageSquareText,
   Monitor,
   MonitorUp,
   PanelTop,
@@ -35,10 +36,12 @@ import type {
   HostingScheduleConfigResult,
   HostingScheduleSlot,
   HostingScheduleStatus,
+  HrSummaryRecordItem,
   JobConfigItem,
   JobSummary,
   PendingGreetingReceipt,
   PlatformStatusResult,
+  ReplyConversationMessage,
   RunStatusResult,
   SelectorCatalogResult,
   SelfCheckItem,
@@ -53,7 +56,7 @@ import {
   createDefaultScheduleSlot,
   validateScheduleSlots,
 } from '../lib/hostingSchedule';
-import { resolveExactCandidateName } from '../lib/recordMeta';
+import { formatDisplayTimestamp, resolveExactCandidateName } from '../lib/recordMeta';
 import { formatAlertCodeLabel, formatPhaseStep } from '../lib/phaseLabel';
 import { formatRecordReason } from '../lib/recordReasons';
 import {
@@ -71,6 +74,10 @@ import { CollapsibleCard } from './CollapsibleCard';
 import { FocusSafeInput } from './FocusSafeField';
 import { GreetingQuotaField } from './GreetingQuotaField';
 import { PendingReceiptCard } from './PendingReceiptCard';
+import {
+  ReplyConversationModal,
+  type ReplyConversationTarget,
+} from './ReplyConversationModal';
 import { ResumeScreenshotModal } from './ResumeScreenshotModal';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
 
@@ -99,6 +106,7 @@ export interface HostingTabProps {
   onClearManualReminders?: (scope: ClearManualReminderScope) => Promise<void>;
   onToggleHudBar?: (visible: boolean) => Promise<void>;
   onOpenGreetingRecords?: () => void;
+  onOpenReplyRecords?: () => void;
   onPublishedJobsChange: (
     jobs: BossPublishedJob[],
     meta: Omit<BossPublishedJobsResult, 'jobs'> | null,
@@ -194,6 +202,7 @@ export function HostingTab({
   onClearManualReminders,
   onToggleHudBar,
   onOpenGreetingRecords,
+  onOpenReplyRecords,
   onPublishedJobsChange,
   onSelectJobId,
   onRunStatusChange,
@@ -218,6 +227,9 @@ export function HostingTab({
     record: GreetingRecordItem;
     nameOverride: string;
   } | null>(null);
+  const [selectedReplyModal, setSelectedReplyModal] = useState<ReplyConversationTarget | null>(
+    null,
+  );
   const [jobConfigs, setJobConfigs] = useState<JobConfigItem[]>(
     () => initialJobConfigs ?? runStatus.job_configs ?? [],
   );
@@ -274,7 +286,7 @@ export function HostingTab({
       : !recordsAccount && !runStatus.records_account
         ? runStatus.recent_outcomes
         : undefined;
-  const outcomeIds = JSON.stringify((recentOutcomes ?? []).slice(0, 3).map((row) => row.id));
+  const outcomeIds = JSON.stringify((recentOutcomes ?? []).slice(0, 10).map((row) => row.id));
   const outcomeAccount = JSON.stringify([
     platformStatus.base_url,
     platformStatus.user,
@@ -287,6 +299,11 @@ export function HostingTab({
     names: Record<string, string>;
   }>();
   const outcomeScope = JSON.stringify([outcomeAccount, recordsAccount, runStatus.run_id, outcomeIds]);
+
+  // Requirement 4: Reset dashboard scope to `本次` (`session`) whenever account changes
+  useEffect(() => {
+    setDashboardScope(initialDashboardScope);
+  }, [recordsAccount, outcomeAccount, initialDashboardScope]);
 
   useEffect(() => {
     let current = true;
@@ -940,6 +957,25 @@ export function HostingTab({
     }
   };
 
+  const handleSaveJobOrder = useCallback(
+    async (configs: JobConfigItem[], accountLabel: string, orderKeys: string[]) => {
+      try {
+        const savedSnap = await ipc.platformJobConfigsSave({
+          boss_account_label: accountLabel,
+          items: configs,
+          order_only: true,
+          order_keys: orderKeys,
+        });
+        if (savedSnap?.ok && Array.isArray(savedSnap.items)) {
+          setJobConfigs(savedSnap.items);
+        }
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : String(err), 'warn');
+      }
+    },
+    [onNotify],
+  );
+
   const handleStartHostingWithConfigs = async (
     configs: JobConfigItem[],
     accountLabel: string,
@@ -1434,6 +1470,165 @@ export function HostingTab({
     );
   };
 
+  const hrSummaryRecords = useMemo<HrSummaryRecordItem[]>(() => {
+    const accountMatched =
+      (recordsAccount && recordsAccount === runStatus.records_account) ||
+      (!recordsAccount && !runStatus.records_account);
+    if (!accountMatched) return [];
+
+    const scopedFeed = runStatus.recent_hr_records_by_scope?.[dashboardScope];
+    if (Array.isArray(scopedFeed)) {
+      return scopedFeed.slice(0, 10).map((entry) => {
+        if (entry.kind === 'greeting' && entry.greeting_record) {
+          const resolved = resolveOutcomeCandidateName(entry.greeting_record);
+          return {
+            ...entry,
+            candidate_name:
+              resolveExactCandidateName(entry.candidate_name, resolved) || '候选人',
+          };
+        }
+        return entry;
+      });
+    }
+
+    if (dashboardScope !== 'session' && runStatus.recent_hr_records_by_scope) {
+      return [];
+    }
+
+    return (recentOutcomes ?? []).slice(0, 10).map((rec) => {
+      const candidateName = resolveOutcomeCandidateName(rec);
+      const dec = rec.decision;
+      const statusLabel =
+        dec === 'sent'
+          ? '已招呼'
+          : dec === 'review'
+            ? '转人工'
+            : dec === 'unknown'
+              ? '待确认'
+              : '已跳过';
+      const statusTone =
+        dec === 'sent' ? 'sent' : dec === 'review' || dec === 'unknown' ? 'review' : 'skipped';
+      const formattedTs = formatDisplayTimestamp(rec.timestamp);
+      const shortTime =
+        formattedTs.length >= 16 ? formattedTs.slice(11, 16) : formattedTs.slice(0, 16);
+      return {
+        id: `greet:${rec.id}`,
+        kind: 'greeting',
+        type_label: '招呼',
+        status_code: dec,
+        status_label: statusLabel,
+        status_tone: statusTone,
+        candidate_name: candidateName,
+        job_title: rec.job_title || '',
+        timestamp: rec.timestamp || '',
+        time_label: shortTime,
+        summary_zh: rec.reason_zh || '判定已记录',
+        exchange_badges: [],
+        greeting_record: rec,
+        reply_record: null,
+        takeover_item: null,
+      };
+    });
+  }, [
+    dashboardScope,
+    outcomeNames,
+    outcomeScope,
+    recentOutcomes,
+    recordsAccount,
+    runStatus.recent_hr_records_by_scope,
+    runStatus.records_account,
+  ]);
+
+  const handleOpenHrSummaryItem = (entry: HrSummaryRecordItem) => {
+    if (entry.kind === 'greeting' && entry.greeting_record) {
+      setSelectedResumeModal({
+        record: entry.greeting_record,
+        nameOverride: entry.candidate_name,
+      });
+      return;
+    }
+    if (entry.reply_record) {
+      const rec = entry.reply_record;
+      const displayName =
+        resolveExactCandidateName(
+          entry.candidate_name,
+          rec.candidate_display_name,
+          rec.candidate_name,
+          rec.candidate_alias,
+        ) || '候选人';
+      const timeText = formatDisplayTimestamp(rec.sent_at ?? rec.timestamp);
+      const fallbackMessages: ReplyConversationMessage[] = [];
+      if (rec.question_summary && !rec.question_summary.startsWith('[')) {
+        fallbackMessages.push({
+          id: `fallback-q-${rec.id}`,
+          direction: 'candidate',
+          kind: 'text',
+          content: rec.question_summary,
+          reply_source: 'candidate',
+          reply_source_label: '候选人',
+          timestamp: timeText,
+          sent_at: rec.sent_at ?? null,
+        });
+      }
+      if (rec.reply_text) {
+        fallbackMessages.push({
+          id: `fallback-r-${rec.id}`,
+          direction: 'recruiter',
+          kind: 'text',
+          content: rec.reply_text,
+          reply_source: 'hosting',
+          reply_source_label: rec.reply_source_label || '托管回复',
+          timestamp: timeText,
+          sent_at: rec.sent_at ?? null,
+        });
+      }
+      setSelectedReplyModal({
+        request: {
+          conversation_id: rec.conversation_id ?? null,
+          conversation_key: rec.conversation_key ?? null,
+          candidate_uid: rec.candidate_uid ?? null,
+          candidate_name: displayName !== '候选人' && displayName !== '姓名未获取' ? displayName : null,
+          job_title: rec.job_title || entry.job_title || null,
+          record_id: rec.id,
+          ...(recordsAccount ? { records_account: recordsAccount } : {}),
+        },
+        displayName,
+        jobTitle: rec.job_title || entry.job_title || '',
+        fallbackMessages,
+        fallbackExchanged: {
+          wechat_exchanged: rec.wechat_exchanged,
+          phone_exchanged: rec.phone_exchanged,
+          resume_exchanged: rec.resume_exchanged,
+          exchanged_wechat: rec.exchanged_wechat,
+          exchanged_phone: rec.exchanged_phone,
+          exchanged_resume: rec.exchanged_resume,
+        },
+        fallbackResumeRecord: rec.greet_record ?? null,
+      });
+      return;
+    }
+    if (entry.takeover_item) {
+      const tk = entry.takeover_item;
+      const displayName =
+        resolveExactCandidateName(
+          entry.candidate_name,
+          tk.candidate_display_name,
+          tk.candidate_name,
+          tk.candidate_alias,
+        ) || '候选人';
+      setSelectedReplyModal({
+        request: {
+          conversation_id: tk.conversation_id ?? null,
+          candidate_name: displayName !== '候选人' && displayName !== '姓名未获取' ? displayName : null,
+          job_title: tk.job_title || entry.job_title || null,
+          ...(recordsAccount ? { records_account: recordsAccount } : {}),
+        },
+        displayName,
+        jobTitle: tk.job_title || entry.job_title || '',
+      });
+    }
+  };
+
   useEffect(() => {
     let active = true;
     const loadSchedule = async () => {
@@ -1865,6 +2060,7 @@ export function HostingTab({
           onWakeBoss={handleWakeBoss}
           onRefreshCatalog={onRefreshSelectorCatalog}
           onStartHosting={handleStartHostingWithConfigs}
+          onSaveJobOrder={handleSaveJobOrder}
           onNotify={onNotify}
         />
       )}
@@ -2168,7 +2364,7 @@ export function HostingTab({
         </div>
       </CollapsibleCard>
 
-      {/* Workbench Card 3 (Bottom): Recent Candidate Decision Summaries */}
+      {/* Workbench Card 3 (Bottom): Unified 10-Item HR Candidate Summary (Greeting + Reply) */}
       <CollapsibleCard
         title="候选人判断摘要"
         icon={<UserCheck size={15} className="text-brand" />}
@@ -2177,20 +2373,20 @@ export function HostingTab({
         ariaLabel="候选人判断摘要"
         testId="workbench-outcomes-card"
       >
-        <div className="card-body-toolbar">
+        <div className="card-body-toolbar hr-summary-toolbar">
           <span className="collapsible-card__summary collapsible-card__summary--neutral">
-            {recentOutcomes && recentOutcomes.length > 0
-              ? `最近 ${Math.min(3, recentOutcomes.length)} 条`
-              : '暂无'}
+            {hrSummaryRecords.length > 0
+              ? `最近 ${Math.min(10, hrSummaryRecords.length)} 条`
+              : '最近 10 条 · 暂无'}
           </span>
-          <div className="btn-inline">
-            {dashMetrics.review > 0 && (
+          <div className="btn-inline hr-summary-links">
+            {(dashMetrics.review > 0 || dashMetrics.pendingTakeover > 0) && (
               <button
                 type="button"
                 className="btn btn-secondary btn-xs"
                 data-testid="hosting-outcomes-clear-reminders-btn"
                 disabled={clearingReminders}
-                onClick={() => void handleClearHostingReminders('greeting')}
+                onClick={() => void handleClearHostingReminders('all')}
               >
                 <BellOff size={11} />
                 清空提醒
@@ -2200,57 +2396,104 @@ export function HostingTab({
               <button
                 type="button"
                 className="link-btn-xs"
+                data-testid="hosting-open-greeting-records-link"
                 onClick={onOpenGreetingRecords}
               >
-                全部招呼记录
+                招呼记录
+                <ChevronRight size={11} />
+              </button>
+            )}
+            {onOpenReplyRecords && (
+              <button
+                type="button"
+                className="link-btn-xs"
+                data-testid="hosting-open-reply-records-link"
+                onClick={onOpenReplyRecords}
+              >
+                回复记录
                 <ChevronRight size={11} />
               </button>
             )}
           </div>
         </div>
-        {recentOutcomes && recentOutcomes.length > 0 ? (
-          <div className="recent-outcomes-list">
-            {recentOutcomes.slice(0, 3).map((rec) => {
-              const candidateName = resolveOutcomeCandidateName(rec);
+        {hrSummaryRecords.length > 0 ? (
+          <div className="recent-outcomes-list" data-testid="hr-summary-records-list">
+            {hrSummaryRecords.slice(0, 10).map((entry) => {
+              const formattedSummary = formatRecordReason(
+                entry.summary_zh,
+                entry.kind === 'reply' ? '已自动处理沟通' : '判定已记录',
+              );
+              const toneCls =
+                entry.status_tone === 'sent'
+                  ? 'decision-pill--sent'
+                  : entry.status_tone === 'review'
+                    ? 'decision-pill--review'
+                    : 'decision-pill--skipped';
+              const actionHint =
+                entry.kind === 'reply'
+                  ? `点击查看与 ${entry.candidate_name} 的完整聊天记录与关联简历`
+                  : `点击查看 ${entry.candidate_name} 的截图简历与红绿关键词标注`;
               return (
                 <button
-                  key={rec.id}
+                  key={entry.id}
                   type="button"
-                  className="recent-outcome-row recent-outcome-row--clickable"
-                  title={`点击查看 ${candidateName} 的截图简历与红绿关键词高亮`}
-                  onClick={() =>
-                    setSelectedResumeModal({ record: rec, nameOverride: candidateName })
-                  }
+                  data-record-kind={entry.kind}
+                  className="recent-outcome-row recent-outcome-row--clickable recent-outcome-row--rich"
+                  title={actionHint}
+                  onClick={() => handleOpenHrSummaryItem(entry)}
                 >
-                  <span
-                    className={`decision-pill ${
-                      rec.decision === 'sent'
-                        ? 'decision-pill--sent'
-                        : rec.decision === 'review'
-                          ? 'decision-pill--review'
-                          : 'decision-pill--skipped'
-                    }`}
-                  >
-                    {rec.decision === 'sent'
-                      ? '已招呼'
-                      : rec.decision === 'review'
-                        ? '转人工'
-                        : '已跳过'}
-                  </span>
-                  <span className="recent-outcome-alias">{candidateName}</span>
-                  <span
-                    className="recent-outcome-reason"
-                    title={formatRecordReason(rec.reason_zh, '判定已记录')}
-                  >
-                    {formatRecordReason(rec.reason_zh, '判定已记录')}
-                  </span>
-                  <FileImage size={12} className="recent-outcome-resume-icon" aria-hidden="true" />
+                  <div className="recent-outcome-top">
+                    <span className="recent-outcome-badges">
+                      <span
+                        className={`hr-kind-pill ${
+                          entry.kind === 'reply' ? 'hr-kind-pill--reply' : 'hr-kind-pill--greeting'
+                        }`}
+                      >
+                        {entry.type_label}
+                      </span>
+                      <span className={`decision-pill ${toneCls}`}>{entry.status_label}</span>
+                      {(entry.exchange_badges ?? []).map((ex) => (
+                        <span key={ex} className="hr-exchange-pill">
+                          {ex}
+                        </span>
+                      ))}
+                    </span>
+                    <span className="recent-outcome-alias">{entry.candidate_name}</span>
+                    {entry.time_label && (
+                      <span className="recent-outcome-time">{entry.time_label}</span>
+                    )}
+                    {entry.kind === 'reply' ? (
+                      <MessageSquareText
+                        size={12}
+                        className="recent-outcome-resume-icon"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <FileImage
+                        size={12}
+                        className="recent-outcome-resume-icon"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </div>
+                  <div className="recent-outcome-bottom">
+                    {entry.job_title && (
+                      <span className="recent-outcome-job" title={entry.job_title}>
+                        {entry.job_title}
+                      </span>
+                    )}
+                    <span className="recent-outcome-reason" title={formattedSummary}>
+                      {formattedSummary}
+                    </span>
+                  </div>
                 </button>
               );
             })}
           </div>
         ) : (
-          <div className="empty-hint">开始托管后，此处实时展示最近 3 位候选人的判定与原因。</div>
+          <div className="empty-hint">
+            当前统计范围内暂无招呼或回复记录；运行托管后此处按时间倒序实时汇总最近 10 条记录。
+          </div>
         )}
       </CollapsibleCard>
 
@@ -2258,6 +2501,22 @@ export function HostingTab({
         record={selectedResumeModal?.record ?? null}
         candidateNameOverride={selectedResumeModal?.nameOverride}
         onClose={() => setSelectedResumeModal(null)}
+      />
+
+      <ReplyConversationModal
+        target={selectedReplyModal}
+        onClose={() => setSelectedReplyModal(null)}
+        onOpenResume={(rec) =>
+          setSelectedResumeModal({
+            record: rec,
+            nameOverride:
+              resolveExactCandidateName(
+                rec.candidate_display_name,
+                rec.candidate_name,
+                rec.candidate_alias,
+              ) || '候选人',
+          })
+        }
       />
     </div>
   );

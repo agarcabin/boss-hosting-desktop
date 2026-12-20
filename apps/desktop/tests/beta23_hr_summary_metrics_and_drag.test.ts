@@ -1,0 +1,492 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { createServer } from 'vite';
+
+import type {
+  BossJobMappingPanel as BossJobMappingPanelType,
+  computePointerDropSlot as ComputeDropSlotFn,
+  mergeOrderedOpenJobs as MergeOrderedJobsFn,
+  reorderItemsBySlot as ReorderBySlotFn,
+} from '../src/components/BossJobMappingPanel.tsx';
+import type { GreetingTab as GreetingTabType } from '../src/components/GreetingTab.tsx';
+import type { HostingTab as HostingTabType } from '../src/components/HostingTab.tsx';
+import type { ReplyTab as ReplyTabType } from '../src/components/ReplyTab.tsx';
+import type { ResumeScreenshotModal as ResumeScreenshotModalType } from '../src/components/ResumeScreenshotModal.tsx';
+import { normalizeRunStatus } from '../src/lib/ipc.ts';
+import type {
+  BossPublishedJob,
+  HrSummaryRecordItem,
+  JobConfigItem,
+  PlatformStatusResult,
+  RunStatusResult,
+} from '../src/types/ipc.ts';
+
+const DESKTOP_ROOT = path.resolve(import.meta.dirname, '..');
+
+function makePlatformStatus(): PlatformStatusResult {
+  return {
+    authenticated: true,
+    is_guest: false,
+    offline_mode: false,
+    base_url: 'https://example.test/platform',
+    default_base_url: 'https://example.test/platform',
+    using_default_base_url: true,
+    base_url_masked: 'https://example.test/platform',
+    token_masked: 'tok_****',
+    user: {
+      id: 1,
+      username: 'hr_demo',
+      display_name: '测试专员',
+      role: 'recruiter',
+      team_id: null,
+      team_name: '招聘组',
+      is_active: true,
+    },
+    ai_profile: null,
+    cloud_ai_ready: true,
+    rag_profile: null,
+    cloud_rag_ready: true,
+    active_mapping: null,
+    active_wordbook: null,
+    pending_queue_size: 0,
+  };
+}
+
+describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics & Pointer Events job drag', () => {
+  it('defaults HostingTab, GreetingTab, and ReplyTab to 本次 (session/recent) with clean empty state and zero transition:all', async () => {
+    const cssSrc = fs.readFileSync(path.join(DESKTOP_ROOT, 'src', 'styles', 'app.css'), 'utf-8');
+    assert.doesNotMatch(cssSrc, /transition\s*:\s*all\b/i, 'app.css must maintain zero transition: all');
+
+    const greetingSrc = fs.readFileSync(
+      path.join(DESKTOP_ROOT, 'src', 'components', 'GreetingTab.tsx'),
+      'utf-8',
+    );
+    const replySrc = fs.readFileSync(
+      path.join(DESKTOP_ROOT, 'src', 'components', 'ReplyTab.tsx'),
+      'utf-8',
+    );
+    const resumeModalSrc = fs.readFileSync(
+      path.join(DESKTOP_ROOT, 'src', 'components', 'ResumeScreenshotModal.tsx'),
+      'utf-8',
+    );
+    assert.match(greetingSrc, /useState<RecordScope>\('recent'\)/);
+    assert.match(replySrc, /useState<RecordScope>\('recent'\)/);
+    assert.match(
+      resumeModalSrc,
+      /const \[showHighlights, setShowHighlights\] = useState<boolean>\(true\)/,
+      'ResumeScreenshotModal must default keyword highlight overlay to checked (true)',
+    );
+
+    const vite = await createServer({
+      root: DESKTOP_ROOT,
+      server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true },
+    });
+    try {
+      const { HostingTab } = (await vite.ssrLoadModule('/src/components/HostingTab.tsx')) as {
+        HostingTab: typeof HostingTabType;
+      };
+      const { GreetingTab } = (await vite.ssrLoadModule('/src/components/GreetingTab.tsx')) as {
+        GreetingTab: typeof GreetingTabType;
+      };
+      const { ReplyTab } = (await vite.ssrLoadModule('/src/components/ReplyTab.tsx')) as {
+        ReplyTab: typeof ReplyTabType;
+      };
+
+      const idleRun: RunStatusResult = {
+        phase: 'running',
+        records_account: 'acc-1',
+        active_job_id: 'cloud:11',
+        active_job_title: '电子测试工程师',
+        target_count: 10,
+        completed_count: 0,
+        current_step: '待机中',
+        on_secondary_display: false,
+        stats: { judged: 0, viewed: 0, greeted: 0, replied: 0, takeover: 0, skipped: 0, review: 0 },
+        metrics_by_scope: {
+          session: { viewed: 0, judged: 0, greeted: 0, skipped: 0, review: 0, replied: 0, pending_takeover: 0 },
+          today: { viewed: 8, judged: 12, greeted: 3, skipped: 5, review: 1, replied: 4, pending_takeover: 1 },
+          total: { viewed: 30, judged: 45, greeted: 12, skipped: 18, review: 2, replied: 15, pending_takeover: 1 },
+        },
+        recent_hr_records_by_scope: { session: [], today: [], total: [] },
+      };
+
+      const hostingIdleHtml = renderToStaticMarkup(
+        createElement(HostingTab, {
+          recordsAccount: 'acc-1',
+          bossWindow: {
+            attached: true,
+            hwnd: 100,
+            pid: 200,
+            title: 'BOSS直聘',
+            mode: 'docked_drawer',
+            folded_inward: false,
+            is_zoomed: true,
+            is_foreground: true,
+            dpi_scale: 1.75,
+            boss_running: true,
+            boss_visible: true,
+            focus_input_mode: false,
+            is_pinned: true,
+            is_fullscreen_embedded: true,
+            dock_side: 'right_external',
+          },
+          runStatus: idleRun,
+          jobs: [],
+          selectedJobId: '',
+          platformStatus: makePlatformStatus(),
+          selectorCatalog: { items: [] },
+          publishedJobs: [],
+          publishedJobsMeta: null,
+          onPublishedJobsChange: () => {},
+          onSelectJobId: () => {},
+          onRunStatusChange: () => {},
+          onRefreshSelectorCatalog: async () => {},
+          onMappingConfirmed: () => {},
+          onOpenAuthGate: () => {},
+          onNotify: () => {},
+        }),
+      );
+      assert.match(hostingIdleHtml, /data-scope="session"/);
+      assert.match(hostingIdleHtml, /data-metric="judged">0</);
+      assert.match(hostingIdleHtml, /data-metric="viewed">0</);
+      assert.match(hostingIdleHtml, /最近 10 条 · 暂无/);
+
+      const greetingHtml = renderToStaticMarkup(
+        createElement(GreetingTab, {
+          recordsAccount: 'acc-1',
+          runStatus: idleRun,
+          jobs: [],
+          selectedJobId: '',
+          platformStatus: makePlatformStatus(),
+          selectorCatalog: { items: [] },
+          onSelectJobId: () => {},
+          onJobUpdated: () => {},
+          onRefreshSelectorCatalog: async () => {},
+          onRefreshEffectiveWordbook: async () => {},
+          onMappingConfirmed: () => {},
+          onOpenAuthGate: () => {},
+          onNotify: () => {},
+        }),
+      );
+      assert.match(greetingHtml, /aria-pressed="true"[^>]*>本次</);
+
+      const replyHtml = renderToStaticMarkup(
+        createElement(ReplyTab, {
+          recordsAccount: 'acc-1',
+          replyQueue: {
+            pending_count: 0,
+            silence_remaining_sec: 0,
+            silence_total_sec: 30,
+            active_candidate_label: null,
+          },
+          onNotify: () => {},
+        }),
+      );
+      assert.match(replyHtml, /aria-pressed="true"[^>]*>本次</);
+    } finally {
+      await vite.close();
+    }
+  });
+
+  it('renders 10 mixed greeting + reply HR summary records in HostingTab with minimal header and jump links', async () => {
+    const vite = await createServer({
+      root: DESKTOP_ROOT,
+      server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true },
+    });
+    try {
+      const { HostingTab } = (await vite.ssrLoadModule('/src/components/HostingTab.tsx')) as {
+        HostingTab: typeof HostingTabType;
+      };
+      const { ResumeScreenshotModal } = (await vite.ssrLoadModule(
+        '/src/components/ResumeScreenshotModal.tsx',
+      )) as { ResumeScreenshotModal: typeof ResumeScreenshotModalType };
+
+      const mixedTen: HrSummaryRecordItem[] = Array.from({ length: 10 }, (_, idx) => {
+        const isReply = idx % 2 === 0;
+        const n = idx + 1;
+        return isReply
+          ? {
+              id: `reply:r-${n}`,
+              kind: 'reply',
+              type_label: '回复',
+              status_code: idx === 0 ? 'followup_replied' : idx === 2 ? 'takeover' : 'replied',
+              status_label: idx === 0 ? '跟进回复' : idx === 2 ? '待接管' : '已回复',
+              status_tone: idx === 2 ? 'review' : 'sent',
+              candidate_name: `合成候选人${n}号`,
+              job_title: '硬件测试工程师',
+              timestamp: '2026-12-20T10:20:00+08:00',
+              time_label: `10:${20 + idx}`,
+              summary_zh: idx === 0 ? '已换微信｜您好，已发送岗位详情' : '您好，双休五险一金齐全',
+              exchange_badges: idx === 0 ? ['已换微信'] : [],
+              reply_record: {
+                id: `r-${n}`,
+                timestamp: '2026-12-20T10:20:00+08:00',
+                candidate_alias: `合成候选人${n}号`,
+                candidate_name: `合成候选人${n}号`,
+                job_title: '硬件测试工程师',
+                question_summary: '请问福利待遇？',
+                reply_text: '您好，双休五险一金齐全',
+                knowledge_track: '公开轨 (external)',
+              },
+            }
+          : {
+              id: `greet:g-${n}`,
+              kind: 'greeting',
+              type_label: '招呼',
+              status_code: 'sent',
+              status_label: '已招呼',
+              status_tone: 'sent',
+              candidate_name: `合成牛人${n}号`,
+              job_title: '电子测试工程师',
+              timestamp: '2026-12-20T10:15:00+08:00',
+              time_label: `10:${10 + idx}`,
+              summary_zh: '命中电子简历正向词库且分值达标，符合要求',
+              exchange_badges: [],
+              greeting_record: {
+                id: `g-${n}`,
+                run_id: 'run-1',
+                timestamp: '2026-12-20T10:15:00+08:00',
+                candidate_alias: `合成牛人${n}号`,
+                candidate_name: `合成牛人${n}号`,
+                candidate_display_name: `合成牛人${n}号`,
+                job_title: '电子测试工程师',
+                decision: 'sent',
+                score: 88,
+                hits: ['示波器', '万用表'],
+                negative_hits: [],
+                reason_code: 'hr_job_eligible',
+                reason_zh: '命中电子简历正向词库且分值达标，符合要求',
+                duration_seconds: 3.2,
+                ai_decision: 'suitable',
+                resume_highlights: {
+                  version: 1,
+                  image_width: 800,
+                  image_height: 1000,
+                  items: [
+                    {
+                      keyword: '示波器',
+                      kind: 'positive',
+                      score_delta: 20,
+                      label: '+20',
+                      source_text: '示波器',
+                      x: 100,
+                      y: 200,
+                      w: 80,
+                      h: 24,
+                    },
+                  ],
+                },
+              },
+            };
+      });
+
+      const normalized = normalizeRunStatus(
+        {
+          phase: 'running',
+          records_account: 'acc-1',
+          active_job_id: 'cloud:11',
+          active_job_title: '电子测试工程师',
+          target_count: 20,
+          completed_count: 5,
+          current_step: '正在查看候选人简历（已打招呼 5/20）',
+          on_secondary_display: false,
+          stats: { judged: 9, viewed: 7, greeted: 5, replied: 5, takeover: 1, skipped: 2, review: 1, pending_takeover: 1 },
+          recent_hr_records_by_scope: {
+            session: mixedTen,
+            today: mixedTen,
+            total: mixedTen,
+          },
+        },
+        {
+          phase: 'idle',
+          active_job_id: null,
+          active_job_title: null,
+          target_count: 25,
+          completed_count: 0,
+          current_step: '待机中',
+          on_secondary_display: false,
+          stats: { judged: 0, viewed: 0, greeted: 0, replied: 0, takeover: 0 },
+        },
+      );
+
+      const html = renderToStaticMarkup(
+        createElement(HostingTab, {
+          recordsAccount: 'acc-1',
+          bossWindow: {
+            attached: true,
+            hwnd: 100,
+            pid: 200,
+            title: 'BOSS直聘',
+            mode: 'docked_drawer',
+            folded_inward: false,
+            is_zoomed: true,
+            is_foreground: true,
+            dpi_scale: 1.75,
+            boss_running: true,
+            boss_visible: true,
+            focus_input_mode: false,
+            is_pinned: true,
+            is_fullscreen_embedded: true,
+            dock_side: 'right_external',
+          },
+          runStatus: normalized,
+          jobs: [],
+          selectedJobId: '',
+          platformStatus: makePlatformStatus(),
+          selectorCatalog: { items: [] },
+          publishedJobs: [],
+          publishedJobsMeta: null,
+          onOpenGreetingRecords: () => {},
+          onOpenReplyRecords: () => {},
+          onPublishedJobsChange: () => {},
+          onSelectJobId: () => {},
+          onRunStatusChange: () => {},
+          onRefreshSelectorCatalog: async () => {},
+          onMappingConfirmed: () => {},
+          onOpenAuthGate: () => {},
+          onNotify: () => {},
+        }),
+      );
+
+      assert.match(html, /最近 10 条/);
+      assert.match(html, /data-testid="hosting-open-greeting-records-link"[^>]*>招呼记录/);
+      assert.match(html, /data-testid="hosting-open-reply-records-link"[^>]*>回复记录/);
+      assert.equal((html.match(/data-record-kind="reply"/g) ?? []).length, 5);
+      assert.equal((html.match(/data-record-kind="greeting"/g) ?? []).length, 5);
+      assert.match(html, /跟进回复/);
+      assert.match(html, /待接管/);
+      assert.match(html, /已换微信/);
+      assert.match(html, /合成候选人1号/);
+      assert.match(html, /合成牛人2号/);
+
+      // ResumeScreenshotModal renders with keyword highlights enabled (checked) by default
+      const modalHtml = renderToStaticMarkup(
+        createElement(ResumeScreenshotModal, {
+          record: mixedTen[1]!.greeting_record!,
+          initialLocalDataUrl: 'data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=',
+          onClose: () => {},
+        }),
+      );
+      assert.match(modalHtml, /aria-pressed="true"[^>]*data-testid="resume-highlight-toggle"/);
+      assert.match(modalHtml, /data-testid="resume-highlight-layer"/);
+    } finally {
+      await vite.close();
+    }
+  });
+
+  it('reorders job mapping cards via Pointer Events drag helpers without HTML5 draggable and preserves order on refresh', async () => {
+    const panelSrc = fs.readFileSync(
+      path.join(DESKTOP_ROOT, 'src', 'components', 'BossJobMappingPanel.tsx'),
+      'utf-8',
+    );
+    assert.doesNotMatch(
+      panelSrc,
+      /\bdraggable\s*=/,
+      'BossJobMappingPanel must NOT use HTML5 draggable (conflicts with Tauri/WebView2)',
+    );
+    assert.match(panelSrc, /onPointerDown=/);
+    assert.match(panelSrc, /onPointerMove=/);
+    assert.match(panelSrc, /onPointerUp=/);
+
+    const vite = await createServer({
+      root: DESKTOP_ROOT,
+      server: { middlewareMode: true, ws: false, watch: null },
+      optimizeDeps: { noDiscovery: true },
+    });
+    try {
+      const {
+        BossJobMappingPanel,
+        reorderItemsBySlot,
+        computePointerDropSlot,
+        mergeOrderedOpenJobs,
+      } = (await vite.ssrLoadModule('/src/components/BossJobMappingPanel.tsx')) as {
+        BossJobMappingPanel: typeof BossJobMappingPanelType;
+        reorderItemsBySlot: typeof ReorderBySlotFn;
+        computePointerDropSlot: typeof ComputeDropSlotFn;
+        mergeOrderedOpenJobs: typeof MergeOrderedJobsFn;
+      };
+
+      assert.deepEqual(reorderItemsBySlot(['A', 'B', 'C'], 2, 0), ['C', 'A', 'B']);
+      assert.deepEqual(reorderItemsBySlot(['A', 'B', 'C'], 0, 3), ['B', 'C', 'A']);
+      assert.deepEqual(reorderItemsBySlot(['A', 'B', 'C'], 1, 1), ['A', 'B', 'C']);
+      assert.deepEqual(reorderItemsBySlot(['A', 'B', 'C'], 1, 2), ['A', 'B', 'C']);
+
+      assert.equal(computePointerDropSlot(90, [120, 220, 320]), 0);
+      assert.equal(computePointerDropSlot(175, [120, 220, 320]), 1);
+      assert.equal(computePointerDropSlot(360, [120, 220, 320]), 3);
+
+      const rawFetched: BossPublishedJob[] = [
+        { key: 'boss-id:1', boss_job_key: 'boss-id:1', title: '岗位甲', status: 'active' },
+        { key: 'boss-id:4', boss_job_key: 'boss-id:4', title: '新拉取岗位丁', status: 'active' },
+        { key: 'boss-id:2', boss_job_key: 'boss-id:2', title: '岗位乙', status: 'active' },
+        { key: 'boss-id:3', boss_job_key: 'boss-id:3', title: '岗位丙', status: 'active' },
+      ];
+      const savedConfigs: JobConfigItem[] = [
+        {
+          boss_job_key: 'boss-id:3',
+          boss_published_title: '岗位丙',
+          company_id: 1,
+          cloud_job_id: 301,
+          auto_reply: true,
+          auto_greet: true,
+          greet_target: 15,
+        },
+        {
+          boss_job_key: 'boss-id:1',
+          boss_published_title: '岗位甲',
+          company_id: 1,
+          cloud_job_id: 101,
+          auto_reply: true,
+          auto_greet: true,
+          greet_target: 10,
+        },
+        {
+          boss_job_key: 'boss-id:2',
+          boss_published_title: '岗位乙',
+          company_id: 1,
+          cloud_job_id: 201,
+          auto_reply: false,
+          auto_greet: true,
+          greet_target: 5,
+        },
+      ];
+      const merged = mergeOrderedOpenJobs(rawFetched, savedConfigs, []);
+      assert.deepEqual(
+        merged.map((j) => j.title),
+        ['岗位丙', '岗位甲', '岗位乙', '新拉取岗位丁'],
+      );
+
+      const panelHtml = renderToStaticMarkup(
+        createElement(BossJobMappingPanel, {
+          platformStatus: makePlatformStatus(),
+          catalog: { items: [] },
+          publishedJobs: rawFetched,
+          publishedJobsMeta: {
+            ok: true,
+            total_count: 4,
+            active_count: 4,
+            account_label: '测试账号',
+          },
+          jobConfigs: savedConfigs,
+          open: true,
+          onFetchPublishedJobs: async () => {},
+          onWakeBoss: async () => {},
+          onRefreshCatalog: async () => {},
+          onStartHosting: async () => {},
+          onNotify: () => {},
+        }),
+      );
+      assert.match(panelHtml, /可拖拽调整打招呼顺序，将按从上往下依次打满目标后再切下一岗/);
+      assert.equal((panelHtml.match(/class="boss-map-drag-handle"/g) ?? []).length, 4);
+      assert.match(panelHtml, /⋮⋮/);
+    } finally {
+      await vite.close();
+    }
+  });
+});

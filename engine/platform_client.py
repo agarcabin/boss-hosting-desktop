@@ -898,6 +898,7 @@ class PlatformClient:
         self._offline_mode: bool = False
         self._active_mapping: dict[str, Any] | None = None
         self._daily_mappings: dict[str, dict[str, Any]] = {}
+        self._job_sort_order: list[str] = []
         self._active_wordbook: dict[str, Any] | None = None
         self._wordbook_versions: dict[str, dict[str, Any]] = {}
         self._saved_username: str = ""
@@ -948,6 +949,12 @@ class PlatformClient:
             title_key = str(self._active_mapping["boss_published_title"]).strip()
             if title_key and title_key not in self._daily_mappings:
                 self._daily_mappings[title_key] = dict(self._active_mapping)
+        raw_sort_order = _safe_json_loads(data.get("platform_job_sort_order_json", ""))
+        self._job_sort_order = (
+            [str(k).strip() for k in raw_sort_order if str(k).strip()]
+            if isinstance(raw_sort_order, list)
+            else []
+        )
         self._saved_username = str(data.get("platform_saved_username") or "").strip()
         self._saved_password = str(data.get("platform_saved_password") or "")
         self._remember_password = _parse_dpapi_bool(data.get("platform_remember_password"), default=True)
@@ -997,6 +1004,9 @@ class PlatformClient:
             ),
             "platform_daily_mappings_json": (
                 json.dumps(self._daily_mappings, ensure_ascii=False) if self._daily_mappings else ""
+            ),
+            "platform_job_sort_order_json": (
+                json.dumps(self._job_sort_order, ensure_ascii=False) if self._job_sort_order else ""
             ),
             "platform_saved_username": self._saved_username,
             "platform_saved_password": self._saved_password if self._remember_password else "",
@@ -1181,9 +1191,61 @@ class PlatformClient:
             self._persist_session()
             return self.login_prefs()
 
+    def job_sort_order(self) -> list[str]:
+        with self._lock:
+            return list(self._job_sort_order)
+
+    def save_job_sort_order(self, order_keys: list[str]) -> list[str]:
+        """Persist ordered BOSS job keys/titles across restarts and job refreshes."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw_k in order_keys or []:
+            k = str(raw_k or "").strip()
+            if k and k not in seen:
+                seen.add(k)
+                cleaned.append(k)
+        with self._lock:
+            for prev_k in self._job_sort_order:
+                if prev_k not in seen:
+                    seen.add(prev_k)
+                    cleaned.append(prev_k)
+            self._job_sort_order = cleaned
+            for idx_m, (t_key, item) in enumerate(list(self._daily_mappings.items())):
+                b_key = str(item.get("boss_job_key") or "")
+                t_token = f"title:{t_key}"
+                if b_key and b_key in self._job_sort_order:
+                    item["sort_order"] = self._job_sort_order.index(b_key)
+                elif t_token in self._job_sort_order:
+                    item["sort_order"] = self._job_sort_order.index(t_token)
+                elif t_key in self._job_sort_order:
+                    item["sort_order"] = self._job_sort_order.index(t_key)
+                else:
+                    item.setdefault("sort_order", 10_000 + idx_m)
+            self._persist_session()
+            return list(self._job_sort_order)
+
     def daily_mappings_list(self) -> list[dict[str, Any]]:
         with self._lock:
-            return [dict(v) for v in self._daily_mappings.values()]
+            order_index = {k: i for i, k in enumerate(self._job_sort_order)}
+            indexed = list(enumerate(self._daily_mappings.values()))
+
+            def _rank(pair: tuple[int, dict[str, Any]]) -> tuple[int, int]:
+                orig_idx, item = pair
+                b_key = str(item.get("boss_job_key") or "").strip()
+                title = str(item.get("boss_published_title") or "").strip()
+                if b_key and b_key in order_index:
+                    return (order_index[b_key], orig_idx)
+                if title and f"title:{title}" in order_index:
+                    return (order_index[f"title:{title}"], orig_idx)
+                if title and title in order_index:
+                    return (order_index[title], orig_idx)
+                raw_so = item.get("sort_order")
+                if isinstance(raw_so, int) and not isinstance(raw_so, bool):
+                    return (10_000 + raw_so, orig_idx)
+                return (1_000_000 + orig_idx, orig_idx)
+
+            indexed.sort(key=_rank)
+            return [dict(v) for _, v in indexed]
 
     def status(self) -> dict[str, Any]:
         """Return strictly sanitized platform status (never exposes plaintext access token or password)."""
@@ -1974,8 +2036,9 @@ class PlatformClient:
     ) -> list[dict[str, Any]]:
         """Persist per-job multi-select hosting configs (auto_reply, auto_greet, greet_target, cloud binding)."""
         saved: list[dict[str, Any]] = []
+        new_order_keys: list[str] = []
         with self._lock:
-            for cfg in configs or []:
+            for sort_idx, cfg in enumerate(configs or []):
                 if not isinstance(cfg, dict):
                     continue
                 title = str(cfg.get("boss_published_title") or "").strip()
@@ -1984,6 +2047,13 @@ class PlatformClient:
                 prev = dict(self._daily_mappings.get(title) or {})
                 merged = {**prev, **cfg}
                 merged["boss_published_title"] = title
+                merged["sort_order"] = sort_idx
+                b_key = str(merged.get("boss_job_key") or f"title:{title}").strip()
+                if b_key and b_key not in new_order_keys:
+                    new_order_keys.append(b_key)
+                t_tok = f"title:{title}"
+                if t_tok not in new_order_keys:
+                    new_order_keys.append(t_tok)
                 if merged.get("cloud_job_id") is not None and merged.get("job_id") is None:
                     merged["job_id"] = int(merged["cloud_job_id"])
                 elif merged.get("job_id") is not None:
@@ -2000,6 +2070,11 @@ class PlatformClient:
                 merged["greet_target"] = max(0, int(merged.get("greet_target") or 0))
                 self._daily_mappings[title] = merged
                 saved.append(dict(merged))
+            if new_order_keys:
+                for prev_k in self._job_sort_order:
+                    if prev_k not in new_order_keys:
+                        new_order_keys.append(prev_k)
+                self._job_sort_order = new_order_keys
             if active_title and active_title in self._daily_mappings and self._daily_mappings[active_title].get("job_id") is not None:
                 self._active_mapping = dict(self._daily_mappings[active_title])
                 self._active_wordbook = None
@@ -2044,7 +2119,7 @@ class PlatformClient:
                 if exc.status_code not in (403, 404, 405):
                     raise
         with self._lock:
-            items = [dict(v) for v in self._daily_mappings.values()]
+            items = self.daily_mappings_list()
         return {
             "ok": True,
             "source": source,

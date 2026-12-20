@@ -176,7 +176,7 @@ export function ReplyTab({
 }: ReplyTabProps): React.JSX.Element {
   const [subTab, setSubTab] = useState<ReplySubTab>(initialSubTab);
   const [filter, setFilter] = useState<ReplyFilter>('all');
-  const [scope, setScope] = useState<RecordScope>('today');
+  const [scope, setScope] = useState<RecordScope>('recent');
   const [page, setPage] = useState(0);
   const [replyStatus, setReplyStatus] = useState<ReplyHostingStatus | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -187,6 +187,11 @@ export function ReplyTab({
   const [selectedGreetRecord, setSelectedGreetRecord] = useState<GreetingRecordItem | null>(null);
   const [selectedConversation, setSelectedConversation] =
     useState<ReplyConversationTarget | null>(null);
+
+  useEffect(() => {
+    setScope('recent');
+    setPage(0);
+  }, [recordsAccount]);
 
   const openSentReplyConversation = useCallback(
     (rec: SentReplyRecordItem) => {

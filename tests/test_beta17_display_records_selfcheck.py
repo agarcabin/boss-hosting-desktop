@@ -327,8 +327,8 @@ class TestBeta17DisplayRecordsAndSelfCheck(unittest.TestCase):
                 self.assertNotIn(forbidden, combined)
 
     def test_beta_version_alignment(self) -> None:
-        expected = "0.3.1-beta.22"
-        expected_manifest = "0.3.1.22"
+        expected = "0.3.1-beta.23"
+        expected_manifest = "0.3.1.23"
         pkg = json.loads((REPO_ROOT / "apps" / "desktop" / "package.json").read_text(encoding="utf-8"))
         pkg_lock = json.loads((REPO_ROOT / "apps" / "desktop" / "package-lock.json").read_text(encoding="utf-8"))
         tauri_conf = json.loads((REPO_ROOT / "apps" / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))

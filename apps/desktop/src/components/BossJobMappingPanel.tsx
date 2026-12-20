@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BookOpen,
@@ -55,6 +55,11 @@ export interface BossJobMappingPanelProps {
   onWakeBoss: () => Promise<void>;
   onRefreshCatalog: () => Promise<void>;
   onStartHosting: (configs: JobConfigItem[], accountLabel: string) => Promise<void>;
+  onSaveJobOrder?: (
+    configs: JobConfigItem[],
+    accountLabel: string,
+    orderKeys: string[],
+  ) => Promise<void>;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
 
@@ -172,6 +177,78 @@ export function validateJobConfigsBeforeStart(
   return { ok: true };
 }
 
+export function reorderItemsBySlot<T>(
+  items: readonly T[],
+  fromIndex: number,
+  insertSlot: number,
+): T[] {
+  if (fromIndex < 0 || fromIndex >= items.length || items.length <= 1) {
+    return [...items];
+  }
+  const clampedSlot = Math.max(0, Math.min(items.length, insertSlot));
+  if (clampedSlot === fromIndex || clampedSlot === fromIndex + 1) {
+    return [...items];
+  }
+  const copy = [...items];
+  const [moved] = copy.splice(fromIndex, 1);
+  const targetIdx = clampedSlot > fromIndex ? clampedSlot - 1 : clampedSlot;
+  copy.splice(targetIdx, 0, moved);
+  return copy;
+}
+
+export function computePointerDropSlot(
+  pointerClientY: number,
+  rowMidpointsY: readonly number[],
+): number {
+  for (let i = 0; i < rowMidpointsY.length; i += 1) {
+    if (pointerClientY < rowMidpointsY[i]) {
+      return i;
+    }
+  }
+  return rowMidpointsY.length;
+}
+
+export function mergeOrderedOpenJobs(
+  rawJobs: readonly BossPublishedJob[],
+  savedConfigs: readonly JobConfigItem[],
+  localOrderKeys: readonly string[] = [],
+): BossPublishedJob[] {
+  if (rawJobs.length <= 1) return [...rawJobs];
+  const rankMap = new Map<string, number>();
+  let rank = 0;
+  for (const key of localOrderKeys) {
+    const k = String(key || '').trim();
+    if (k && !rankMap.has(k)) {
+      rankMap.set(k, rank);
+      rank += 1;
+    }
+  }
+  if (rankMap.size === 0) {
+    for (const cfg of savedConfigs) {
+      if (cfg.boss_job_key && !rankMap.has(cfg.boss_job_key)) {
+        rankMap.set(cfg.boss_job_key, rank);
+        rank += 1;
+      }
+      const titleKey = `title:${cfg.boss_published_title}`;
+      if (cfg.boss_published_title && !rankMap.has(titleKey)) {
+        rankMap.set(titleKey, rank);
+        rank += 1;
+      }
+    }
+  }
+  if (rankMap.size === 0) return [...rawJobs];
+
+  return rawJobs
+    .map((job, idx) => {
+      const bKey = job.boss_job_key || job.key;
+      const tKey = `title:${job.boss_published_title || job.title}`;
+      const matchedRank = rankMap.get(bKey) ?? rankMap.get(tKey) ?? 1_000_000 + idx;
+      return { job, matchedRank, idx };
+    })
+    .sort((a, b) => a.matchedRank - b.matchedRank || a.idx - b.idx)
+    .map((entry) => entry.job);
+}
+
 /**
  * Step 2 Card: Open BOSS Jobs <-> Cloud Job Mapping & Multi-Job Hosting Configuration.
  * Directly consumes cached open jobs from Step 1 self-check without triggering secondary BOSS navigation.
@@ -193,6 +270,7 @@ export function BossJobMappingPanel({
   onWakeBoss,
   onRefreshCatalog,
   onStartHosting,
+  onSaveJobOrder,
   onNotify,
 }: BossJobMappingPanelProps): React.JSX.Element {
   const idPrefix = useId();
@@ -205,23 +283,33 @@ export function BossJobMappingPanel({
 
   const [busyTop, setBusyTop] = useState<'fetch' | 'catalog' | 'wake' | null>(null);
   const [drafts, setDrafts] = useState<Record<string, RowConfigDraft>>({});
+  const [localOrderKeys, setLocalOrderKeys] = useState<string[]>([]);
+  const [dragState, setDragState] = useState<{
+    draggingKey: string;
+    fromIndex: number;
+    insertSlot: number;
+    pointerId: number;
+  } | null>(null);
+  const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
-  // Merge cached open jobs with any backend jobConfigs so Step 2 always reflects cached open jobs directly
+  // Merge cached open jobs with saved backend jobConfigs order + local drag order (new jobs append to bottom)
   const openJobs = useMemo<BossPublishedJob[]>(() => {
-    if (publishedJobs.length > 0) return publishedJobs;
-    if (jobConfigs.length === 0) return [];
-    return jobConfigs.map((cfg) => ({
-      key: cfg.boss_job_key || `title:${cfg.boss_published_title}`,
-      boss_job_key: cfg.boss_job_key,
-      boss_job_id: cfg.boss_job_id ?? undefined,
-      title: cfg.boss_published_title,
-      boss_published_title: cfg.boss_published_title,
-      city: cfg.boss_city,
-      salary: cfg.boss_salary,
-      status: 'active',
-      status_label: cfg.boss_job_status || '开放中',
-    }));
-  }, [publishedJobs, jobConfigs]);
+    const baseJobs: BossPublishedJob[] =
+      publishedJobs.length > 0
+        ? publishedJobs
+        : jobConfigs.map((cfg) => ({
+            key: cfg.boss_job_key || `title:${cfg.boss_published_title}`,
+            boss_job_key: cfg.boss_job_key,
+            boss_job_id: cfg.boss_job_id ?? undefined,
+            title: cfg.boss_published_title,
+            boss_published_title: cfg.boss_published_title,
+            city: cfg.boss_city,
+            salary: cfg.boss_salary,
+            status: 'active',
+            status_label: cfg.boss_job_status || '开放中',
+          }));
+    return mergeOrderedOpenJobs(baseJobs, jobConfigs, localOrderKeys);
+  }, [publishedJobs, jobConfigs, localOrderKeys]);
 
   const titleCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -472,9 +560,9 @@ export function BossJobMappingPanel({
     }));
   };
 
-  const buildPayloadItems = (): JobConfigItem[] => {
+  const buildPayloadItems = (jobsList: readonly BossPublishedJob[] = openJobs): JobConfigItem[] => {
     const accLabel = publishedJobsMeta?.account_label || '当前BOSS账号';
-    return openJobs.map((bJob) => {
+    return jobsList.map((bJob, sortIdx) => {
       const draft = drafts[bJob.key];
       const comp = companies.find((c) => c.company_id === draft?.companyId);
       const cloudJob = comp?.jobs.find((j) => j.job_id === draft?.jobId);
@@ -499,8 +587,111 @@ export function BossJobMappingPanel({
         auto_greet: autoGreet,
         greet_target: autoGreet ? clampGreetTarget(draft?.greetTarget ?? 0) : 0,
         greet_completed: draft?.greetCompleted ?? 0,
+        sort_order: sortIdx,
       };
     });
+  };
+
+  const commitJobReorder = (fromIndex: number, insertSlot: number) => {
+    const reordered = reorderItemsBySlot(openJobs, fromIndex, insertSlot);
+    const unchanged =
+      reordered.length === openJobs.length &&
+      reordered.every((job, i) => job.key === openJobs[i]?.key);
+    if (unchanged) return;
+    const nextOrderKeys: string[] = [];
+    for (const j of reordered) {
+      const bKey = j.boss_job_key || j.key;
+      const tKey = `title:${j.boss_published_title || j.title}`;
+      if (bKey && !nextOrderKeys.includes(bKey)) nextOrderKeys.push(bKey);
+      if (tKey && !nextOrderKeys.includes(tKey)) nextOrderKeys.push(tKey);
+    }
+    setLocalOrderKeys(nextOrderKeys);
+    if (onSaveJobOrder) {
+      const accLabel = publishedJobsMeta?.account_label || '当前BOSS账号';
+      const payload = buildPayloadItems(reordered);
+      void onSaveJobOrder(payload, accLabel, nextOrderKeys);
+    }
+  };
+
+  const readRenderedRowMidpoints = (): number[] =>
+    openJobs.map((j) => {
+      const el = rowRefs.current.get(j.key);
+      if (!el) return 0;
+      const rect = el.getBoundingClientRect();
+      return rect.top + rect.height / 2;
+    });
+
+  const handleDragPointerDown = (
+    ev: React.PointerEvent<HTMLButtonElement>,
+    bJob: BossPublishedJob,
+    idx: number,
+  ) => {
+    if (isHostingRunning || startingHosting || openJobs.length <= 1) return;
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    try {
+      ev.currentTarget.setPointerCapture(ev.pointerId);
+    } catch {
+      // Ignore synthetic test events without native pointer capture
+    }
+    setDragState({
+      draggingKey: bJob.key,
+      fromIndex: idx,
+      insertSlot: idx,
+      pointerId: ev.pointerId,
+    });
+  };
+
+  const handleDragPointerMove = (ev: React.PointerEvent<HTMLButtonElement>) => {
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    ev.preventDefault();
+    const midpoints = readRenderedRowMidpoints();
+    const slot = computePointerDropSlot(ev.clientY, midpoints);
+    if (slot !== dragState.insertSlot) {
+      setDragState((prev) => (prev ? { ...prev, insertSlot: slot } : null));
+    }
+  };
+
+  const handleDragPointerUp = (ev: React.PointerEvent<HTMLButtonElement>) => {
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    ev.preventDefault();
+    const { fromIndex, insertSlot, pointerId } = dragState;
+    try {
+      if (ev.currentTarget.hasPointerCapture?.(pointerId)) {
+        ev.currentTarget.releasePointerCapture(pointerId);
+      }
+    } catch {
+      // Ignore
+    }
+    setDragState(null);
+    commitJobReorder(fromIndex, insertSlot);
+  };
+
+  const handleDragPointerCancel = (ev: React.PointerEvent<HTMLButtonElement>) => {
+    if (!dragState || ev.pointerId !== dragState.pointerId) return;
+    try {
+      if (ev.currentTarget.hasPointerCapture?.(ev.pointerId)) {
+        ev.currentTarget.releasePointerCapture(ev.pointerId);
+      }
+    } catch {
+      // Ignore
+    }
+    setDragState(null);
+  };
+
+  const handleDragHandleKeyDown = (
+    ev: React.KeyboardEvent<HTMLButtonElement>,
+    idx: number,
+  ) => {
+    if (isHostingRunning || startingHosting || openJobs.length <= 1) return;
+    if (ev.key === 'ArrowUp' && idx > 0) {
+      ev.preventDefault();
+      commitJobReorder(idx, idx - 1);
+    } else if (ev.key === 'ArrowDown' && idx < openJobs.length - 1) {
+      ev.preventDefault();
+      commitJobReorder(idx, idx + 2);
+    }
   };
 
   const handleStartClick = async () => {
@@ -631,8 +822,8 @@ export function BossJobMappingPanel({
         <Zap size={11} />
         <span>
           {isHostingRunning
-            ? '托管运行中：暂停后可调整各岗位映射或剩余招呼目标数量'
-            : '直接复用已读取的在招岗位；支持多岗独立勾选自动回复、自动招呼与目标数量'}
+            ? '托管运行中：暂停后可拖拽调整顺序、修改岗位映射或剩余招呼目标数量'
+            : '可拖拽调整打招呼顺序，将按从上往下依次打满目标后再切下一岗'}
         </span>
       </div>
 
@@ -719,13 +910,64 @@ export function BossJobMappingPanel({
                 (draft.autoReply || (draft.autoGreet && draft.greetTarget > 0));
               const targetInputId = `${idPrefix}-greet-target-${idx}`;
 
+              const isDraggingThis = dragState?.draggingKey === bJob.key;
+              const showIndicatorBefore =
+                dragState !== null &&
+                dragState.insertSlot === idx &&
+                dragState.insertSlot !== dragState.fromIndex &&
+                dragState.insertSlot !== dragState.fromIndex + 1;
+              const showIndicatorAfterLast =
+                idx === openJobs.length - 1 &&
+                dragState !== null &&
+                dragState.insertSlot === openJobs.length &&
+                dragState.insertSlot !== dragState.fromIndex &&
+                dragState.insertSlot !== dragState.fromIndex + 1;
+
               return (
-                <div
-                  key={bJob.key}
-                  className={`boss-map-row ${isConfigured ? 'is-active-target' : ''}`}
-                >
-                  <div className="boss-map-row__head">
-                    <div className="boss-map-row__title-wrap">
+                <React.Fragment key={bJob.key}>
+                  {showIndicatorBefore && (
+                    <div
+                      className="boss-map-drop-indicator"
+                      data-testid="boss-map-drop-indicator"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <div
+                    ref={(el) => {
+                      if (el) {
+                        rowRefs.current.set(bJob.key, el);
+                      } else {
+                        rowRefs.current.delete(bJob.key);
+                      }
+                    }}
+                    data-job-key={bJob.boss_job_key || bJob.key}
+                    className={`boss-map-row ${isConfigured ? 'is-active-target' : ''} ${
+                      isDraggingThis ? 'is-dragging' : ''
+                    }`}
+                  >
+                    <div className="boss-map-row__head">
+                      <button
+                        type="button"
+                        className="boss-map-drag-handle"
+                        data-testid={`job-drag-handle-${idx}`}
+                        aria-label={`拖拽调整 ${bJob.title} 打招呼顺序`}
+                        title={
+                          isHostingRunning
+                            ? '请先暂停托管后再拖拽调整顺序'
+                            : '按住 ⋮⋮ 上下拖动调整打招呼顺序（也可按上下方向键）'
+                        }
+                        disabled={isHostingRunning || startingHosting || openJobs.length <= 1}
+                        onPointerDown={(ev) => handleDragPointerDown(ev, bJob, idx)}
+                        onPointerMove={handleDragPointerMove}
+                        onPointerUp={handleDragPointerUp}
+                        onPointerCancel={handleDragPointerCancel}
+                        onKeyDown={(ev) => handleDragHandleKeyDown(ev, idx)}
+                      >
+                        <span className="boss-map-drag-grip" aria-hidden="true">
+                          ⋮⋮
+                        </span>
+                      </button>
+                      <div className="boss-map-row__title-wrap">
                       <div className="boss-map-row__title-line">
                         <span className="boss-map-row__title" title={bJob.title}>
                           {bJob.title}
@@ -915,6 +1157,14 @@ export function BossJobMappingPanel({
                     </div>
                   )}
                 </div>
+                {showIndicatorAfterLast && (
+                  <div
+                    className="boss-map-drop-indicator"
+                    data-testid="boss-map-drop-indicator"
+                    aria-hidden="true"
+                  />
+                )}
+                </React.Fragment>
               );
             })}
           </div>

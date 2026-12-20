@@ -781,9 +781,9 @@ impl DockManager {
     pub fn move_boss_to_primary_fallback(&self) -> Result<String, String> {
         #[cfg(windows)]
         {
-            if win_imp::ensure_boss_on_primary() {
+            if win_imp::ensure_boss_and_focus_on_primary() {
                 win_imp::signal_reconcile_now();
-                Ok("已将 BOSS 窗口切换至主屏".to_string())
+                Ok("已将 BOSS 窗口切换至主屏并前置".to_string())
             } else {
                 Err("未检测到可见的 BOSS 客户端窗口，请先唤起 BOSS".to_string())
             }
@@ -792,6 +792,17 @@ impl DockManager {
         {
             Err("display switching is only supported on Windows".to_string())
         }
+    }
+
+    /// Ensure BOSS is on primary, heal Chromium D3D black-border offsets, foreground BOSS,
+    /// and immediately reconcile the companion sidebar beside BOSS on the primary screen.
+    pub fn focus_boss_on_primary_and_sync_sidebar(&self) -> BossWindowEvent {
+        #[cfg(windows)]
+        {
+            let _ = win_imp::ensure_boss_and_focus_on_primary();
+            win_imp::signal_reconcile_now();
+        }
+        self.current_status()
     }
 
     /// Restore any pinned BOSS window and stop WinEvent hook / patrol threads cleanly.
@@ -855,6 +866,50 @@ pub fn position_hud_bar_window(hud_hwnd_raw: isize) {
     let _ = position_hud_bar_window_for_mode(hud_hwnd_raw, false, true);
 }
 
+/// Pure geometry decision for realigning negative-shifted Chromium `Intermediate D3D Window`,
+/// `Chrome_RenderWidgetHostHWND`, and `OimeTsfNotifyWindow` direct children back to client `(0, 0)`.
+/// Returns `Some((new_x, new_y, new_w, new_h, nosize))` when a child surface is misaligned.
+pub fn compute_chromium_child_realign(
+    class_name: &str,
+    client_w: i32,
+    client_h: i32,
+    rel_x: i32,
+    rel_y: i32,
+    child_w: i32,
+    child_h: i32,
+) -> Option<(i32, i32, i32, i32, bool)> {
+    if client_w <= 0 || client_h <= 0 {
+        return None;
+    }
+    match class_name {
+        "Intermediate D3D Window" => {
+            if rel_x != 0 || rel_y != 0 || child_w != client_w || child_h != client_h {
+                Some((0, 0, client_w, client_h, false))
+            } else {
+                None
+            }
+        }
+        "Chrome_RenderWidgetHostHWND" => {
+            if child_w < client_w - 64 || child_h < client_h - 64 {
+                return None;
+            }
+            if rel_x != 0 || rel_y != 0 || child_w < client_w || child_h < client_h {
+                Some((0, 0, child_w.max(client_w), child_h.max(client_h), false))
+            } else {
+                None
+            }
+        }
+        "OimeTsfNotifyWindow" => {
+            if rel_x < 0 || rel_y < 0 {
+                Some((0, 0, child_w, child_h, true))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Position and resize the top floating HUD bar window for either expanded capsule mode or
 /// collapsed top-edge hairline mode (`y = monitor_top`, ~6-10px height).
 pub fn position_hud_bar_window_for_mode(
@@ -895,8 +950,9 @@ mod win_imp {
     };
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
+        ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, RedrawWindow, HRGN,
+        MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, RDW_ALLCHILDREN,
+        RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
     };
     use windows::Win32::System::Threading::{
         AttachThreadInput, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
@@ -906,21 +962,19 @@ mod win_imp {
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
     use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, DispatchMessageW, EnumWindows, GetClassNameW, GetClientRect,
-        GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GetWindowPlacement, GUITHREADINFO,
-        WINDOWPLACEMENT, GetMessageW, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostThreadMessageW,
-        SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
-        CHILDID_SELF, EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE,
-        EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND,
-        GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP,
-        HWND_TOPMOST, MSG,
-        OBJID_WINDOW,
-        SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW,
-        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW,
+        AllowSetForegroundWindow, BringWindowToTop, DispatchMessageW, EnumChildWindows,
+        EnumWindows, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
+        GetGUIThreadInfo, GetMessageW, GetParent, GetWindow, GetWindowLongW, GetWindowPlacement,
+        GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+        IsWindowVisible, IsZoomed, PostThreadMessageW, SetForegroundWindow, SetWindowLongW,
+        SetWindowPos, ShowWindow, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_DESTROY,
+        EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND,
+        EVENT_SYSTEM_MOVESIZESTART, GUITHREADINFO, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP,
+        HWND_TOPMOST, MSG, OBJID_WINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
+        SW_MAXIMIZE, SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+        WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
     use crate::dock_geometry::{
@@ -1670,6 +1724,11 @@ mod win_imp {
             } else {
                 let _ = ShowWindow(hwnd, SW_SHOW);
             }
+            let mut target_pid: u32 = 0;
+            let target_tid = GetWindowThreadProcessId(hwnd, Some(&mut target_pid));
+            if target_pid != 0 {
+                let _ = AllowSetForegroundWindow(target_pid);
+            }
             let fg = GetForegroundWindow();
             let cur_tid = GetCurrentThreadId();
             let fg_tid = if !fg.is_invalid() {
@@ -1677,12 +1736,19 @@ mod win_imp {
             } else {
                 0
             };
-            let attached = fg_tid != 0
+            let attached_fg = fg_tid != 0
                 && fg_tid != cur_tid
                 && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, true).as_bool();
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
-            if attached {
+            if attached_target {
+                let _ = AttachThreadInput(cur_tid, target_tid, false);
+            }
+            if attached_fg {
                 let _ = AttachThreadInput(cur_tid, fg_tid, false);
             }
         }
@@ -2047,6 +2113,9 @@ mod win_imp {
                     }
                 }
             }
+            // Self-heal any shifted Chromium Intermediate D3D Window / RenderWidgetHostHWND
+            // (-36,-20 right/bottom black border) whenever BOSS is docked.
+            sync_boss_chromium_render_surfaces(boss_hwnd);
 
             if let Some(raw_sb_rect) = effective_sb_rect {
                 let sb_rect = ensure_sidebar_rect_visible(
@@ -2122,11 +2191,12 @@ mod win_imp {
                 outer.top,
                 outer.width().max(1),
                 outer.height().max(1),
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
             if was_zoomed {
                 let _ = ShowWindow(hwnd, SW_MAXIMIZE);
             }
+            sync_boss_chromium_render_surfaces(hwnd);
         }
     }
 
@@ -2179,9 +2249,127 @@ mod win_imp {
         let primary = read_primary_monitor_work_area();
         let (_, snap_opt) = find_boss_main_window();
         if let Some(snap) = snap_opt {
-            return ensure_hwnd_on_primary(HWND(snap.hwnd as *mut c_void), primary);
+            let hwnd = HWND(snap.hwnd as *mut c_void);
+            let ok = ensure_hwnd_on_primary(hwnd, primary);
+            if ok {
+                sync_boss_chromium_render_surfaces(hwnd);
+            }
+            return ok;
         }
         false
+    }
+
+    pub fn ensure_boss_and_focus_on_primary() -> bool {
+        let primary = read_primary_monitor_work_area();
+        let (_, snap_opt) = find_boss_main_window();
+        if let Some(snap) = snap_opt {
+            let hwnd = HWND(snap.hwnd as *mut c_void);
+            let ok = ensure_hwnd_on_primary(hwnd, primary);
+            sync_boss_chromium_render_surfaces(hwnd);
+            bring_window_to_foreground(hwnd);
+            return ok;
+        }
+        false
+    }
+
+    struct ChildSurfaceSyncCtx {
+        boss_hwnd: HWND,
+        origin_x: i32,
+        origin_y: i32,
+        client_w: i32,
+        client_h: i32,
+        realigned: bool,
+    }
+
+    unsafe extern "system" fn sync_chromium_child_proc(child: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut ChildSurfaceSyncCtx);
+        if child.is_invalid() || GetParent(child).ok() != Some(ctx.boss_hwnd) {
+            return TRUE;
+        }
+        let mut cls_buf = [0u16; 128];
+        let len = GetClassNameW(child, &mut cls_buf);
+        if len <= 0 {
+            return TRUE;
+        }
+        let cls_name = String::from_utf16_lossy(&cls_buf[..len as usize]);
+        let visible = IsWindowVisible(child).as_bool();
+        if !visible && cls_name != "OimeTsfNotifyWindow" {
+            return TRUE;
+        }
+        let mut rc = RECT::default();
+        if GetWindowRect(child, &mut rc).is_err() {
+            return TRUE;
+        }
+        let rel_x = rc.left - ctx.origin_x;
+        let rel_y = rc.top - ctx.origin_y;
+        let cw = (rc.right - rc.left).max(0);
+        let ch = (rc.bottom - rc.top).max(0);
+        if let Some((nx, ny, nw, nh, nosize)) = super::compute_chromium_child_realign(
+            &cls_name,
+            ctx.client_w,
+            ctx.client_h,
+            rel_x,
+            rel_y,
+            cw,
+            ch,
+        ) {
+            let flags = if nosize {
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER
+            } else {
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_FRAMECHANGED
+            };
+            if SetWindowPos(child, HWND::default(), nx, ny, nw, nh, flags).is_ok() {
+                ctx.realigned = true;
+            }
+        }
+        TRUE
+    }
+
+    /// Snap any negative-shifted Chromium `Intermediate D3D Window` / `Chrome_RenderWidgetHostHWND`
+    /// back to `(0, 0, client_w, client_h)` and repaint the frame when realigned.
+    pub fn sync_boss_chromium_render_surfaces(boss_hwnd: HWND) {
+        unsafe {
+            if boss_hwnd.is_invalid()
+                || !IsWindow(boss_hwnd).as_bool()
+                || IsIconic(boss_hwnd).as_bool()
+            {
+                return;
+            }
+            let mut client_rc = RECT::default();
+            if GetClientRect(boss_hwnd, &mut client_rc).is_err() {
+                return;
+            }
+            let client_w = client_rc.right - client_rc.left;
+            let client_h = client_rc.bottom - client_rc.top;
+            if client_w <= 0 || client_h <= 0 {
+                return;
+            }
+            let mut origin = POINT { x: 0, y: 0 };
+            if !ClientToScreen(boss_hwnd, &mut origin).as_bool() {
+                return;
+            }
+            let mut ctx = ChildSurfaceSyncCtx {
+                boss_hwnd,
+                origin_x: origin.x,
+                origin_y: origin.y,
+                client_w,
+                client_h,
+                realigned: false,
+            };
+            let _ = EnumChildWindows(
+                boss_hwnd,
+                Some(sync_chromium_child_proc),
+                LPARAM(&mut ctx as *mut ChildSurfaceSyncCtx as isize),
+            );
+            if ctx.realigned {
+                let _ = RedrawWindow(
+                    boss_hwnd,
+                    None,
+                    HRGN::default(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
+                );
+            }
+        }
     }
 
     pub fn ensure_boss_and_sidebar_on_primary(sidebar_hwnd_raw: isize) {
@@ -2211,6 +2399,7 @@ mod win_imp {
             }
             if restore.was_zoomed {
                 let _ = ShowWindow(boss_hwnd, SW_MAXIMIZE);
+                sync_boss_chromium_render_surfaces(boss_hwnd);
                 return;
             }
             let r = restore.original_rect;
@@ -2226,8 +2415,9 @@ mod win_imp {
                     outer.top,
                     outer.width(),
                     outer.height(),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
+                sync_boss_chromium_render_surfaces(boss_hwnd);
             }
         }
     }
@@ -3059,5 +3249,39 @@ mod tests {
         let _ = dock.set_standalone_auth_mode(true).unwrap();
         let re_docked = dock.set_standalone_auth_mode(false).unwrap();
         assert!(re_docked.is_pinned);
+    }
+
+    #[test]
+    fn test_compute_chromium_child_realign_heals_d3d_negative_shift_and_ignores_popups() {
+        // Exact live 175%-DPI smoking gun: Intermediate D3D Window shifted to (-36, -20)
+        assert_eq!(
+            compute_chromium_child_realign("Intermediate D3D Window", 1895, 1516, -36, -20, 1895, 1516),
+            Some((0, 0, 1895, 1516, false))
+        );
+        // Already aligned D3D child produces no redundant SetWindowPos
+        assert_eq!(
+            compute_chromium_child_realign("Intermediate D3D Window", 1895, 1516, 0, 0, 1895, 1516),
+            None
+        );
+        // Lagging D3D SwapChain size triggers resize back to full client dimensions
+        assert_eq!(
+            compute_chromium_child_realign("Intermediate D3D Window", 2560, 1516, 0, 0, 1895, 1516),
+            Some((0, 0, 2560, 1516, false))
+        );
+        // Full-window Chrome_RenderWidgetHostHWND shifted negative snaps back to (0, 0)
+        assert_eq!(
+            compute_chromium_child_realign("Chrome_RenderWidgetHostHWND", 1895, 1516, -12, -12, 1897, 1518),
+            Some((0, 0, 1897, 1518, false))
+        );
+        // Small popup RenderWidgetHostHWND must NOT be stretched to full client size
+        assert_eq!(
+            compute_chromium_child_realign("Chrome_RenderWidgetHostHWND", 1895, 1516, 120, 80, 260, 180),
+            None
+        );
+        // Negative OimeTsfNotifyWindow origin snaps back with SWP_NOSIZE (nosize = true)
+        assert_eq!(
+            compute_chromium_child_realign("OimeTsfNotifyWindow", 1895, 1516, -36, -20, 0, 0),
+            Some((0, 0, 0, 0, true))
+        );
     }
 }

@@ -237,6 +237,7 @@ export interface JobConfigItem {
   greet_target: number;
   greet_initial_target?: number;
   greet_completed?: number;
+  sort_order?: number;
 }
 
 export interface JobConfigsSnapshot {
@@ -781,6 +782,26 @@ export interface GreetingQuota {
   pending: { token: string; day: string; opened_at: string } | null;
 }
 
+export interface HrSummaryRecordItem {
+  id: string;
+  kind: 'greeting' | 'reply';
+  type_label: '招呼' | '回复' | string;
+  status_code: string;
+  status_label: string;
+  status_tone: 'sent' | 'review' | 'skipped' | string;
+  candidate_name: string;
+  job_title: string;
+  timestamp: string;
+  time_label: string;
+  summary_zh: string;
+  exchange_badges?: string[];
+  greeting_record?: GreetingRecordItem | null;
+  reply_record?: SentReplyRecordItem | null;
+  takeover_item?: TakeoverItem | null;
+}
+
+export type RecentHrRecordsByScope = Record<DashboardScope, HrSummaryRecordItem[]>;
+
 export interface RunStatusResult {
   records_account?: string;
   active_seconds?: number;
@@ -813,6 +834,7 @@ export interface RunStatusResult {
   cleared_anomalies?: string[];
   aligned_boss_job?: string;
   recent_outcomes?: GreetingRecordItem[];
+  recent_hr_records_by_scope?: RecentHrRecordsByScope;
   job_configs?: JobConfigItem[];
   metrics_by_scope?: MetricsByScope;
   stats: TodayStats;

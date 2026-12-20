@@ -317,6 +317,18 @@ export function normalizeRunStatus(
     ? (raw.recent_outcomes as GreetingRecordItem[])
     : (fallback.recent_outcomes ?? []);
 
+  const rawHrRecordsByScope = raw.recent_hr_records_by_scope as
+    | RunStatusResult['recent_hr_records_by_scope']
+    | undefined;
+  const recentHrRecordsByScope =
+    rawHrRecordsByScope && typeof rawHrRecordsByScope === 'object'
+      ? {
+          session: Array.isArray(rawHrRecordsByScope.session) ? rawHrRecordsByScope.session : [],
+          today: Array.isArray(rawHrRecordsByScope.today) ? rawHrRecordsByScope.today : [],
+          total: Array.isArray(rawHrRecordsByScope.total) ? rawHrRecordsByScope.total : [],
+        }
+      : fallback.recent_hr_records_by_scope;
+
   const jobConfigs = Array.isArray(raw.job_configs)
     ? (raw.job_configs as JobConfigItem[])
     : fallback.job_configs;
@@ -340,6 +352,7 @@ export function normalizeRunStatus(
         ? raw.pending_receipt_count
         : pendingReceipts.length,
     recent_outcomes: recentOutcomes,
+    ...(recentHrRecordsByScope ? { recent_hr_records_by_scope: recentHrRecordsByScope } : {}),
     ...(metricsByScope ? { metrics_by_scope: metricsByScope } : {}),
     ...(jobConfigs ? { job_configs: jobConfigs } : {}),
     stats,
@@ -833,9 +846,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '0.3.1-beta.22',
+        app_version: '0.3.1-beta.23',
         release_channel: 'beta',
-        sidecar_version: '0.3.1-beta.22',
+        sidecar_version: '0.3.1-beta.23',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -2062,7 +2075,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '0.3.1-beta.22',
+        current_version: '0.3.1-beta.23',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -2086,18 +2099,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '0.3.1-beta.22',
+        current_version: '0.3.1-beta.23',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '0.3.1-beta.22',
+        latest_version: '0.3.1-beta.23',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v0.3.1-beta.22（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v0.3.1-beta.23（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -2105,12 +2118,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '0.3.1-beta.22',
+        current_version: '0.3.1-beta.23',
         current_channel: 'beta',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '0.3.1-beta.22',
+        latest_version: '0.3.1-beta.23',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -2120,7 +2133,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '0.3.1-beta.22',
+        version: '0.3.1-beta.23',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -2138,7 +2151,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '0.3.1-beta.22',
+        app_version: '0.3.1-beta.23',
         release_channel: 'beta',
         pending_count: 0,
         online_ready: true,
@@ -2669,8 +2682,17 @@ export const ipc = {
   runPause: () => rpcCall<RunStatusResult>('run.pause'),
   runResume: () => rpcCall<RunStatusResult>('run.resume'),
   runStop: () => rpcCall<RunStatusResult>('run.stop'),
-  runSwitchDisplay: (target?: 'primary' | 'secondary') =>
-    rpcCall<RunStatusResult>('run.switch_display', target ? { target } : {}),
+  runSwitchDisplay: async (target?: 'primary' | 'secondary') => {
+    const res = await rpcCall<RunStatusResult>('run.switch_display', target ? { target } : {});
+    if (
+      isTauriRuntime() &&
+      res.ok !== false &&
+      (target === 'primary' || (!res.on_secondary_display && res.display_target === 'primary'))
+    ) {
+      await invoke('focus_boss_on_primary').catch(() => {});
+    }
+    return res;
+  },
   recordsAccount: () => rpcCall<string>('records.account', {}),
   runRecentOutcomeNames: (ids: string[], records_account: string, run_id?: string | null) =>
     rpcCall<Record<string, string>>('run.recent_outcome_names', { ids, records_account, run_id }),
@@ -2820,6 +2842,8 @@ export const ipc = {
     boss_account_label?: string;
     mapping_date?: string;
     items: JobConfigItem[];
+    order_only?: boolean;
+    order_keys?: string[];
     followup_after_greeting?: boolean;
     followup_at_time_enabled?: boolean;
     followup_at_time?: string;
@@ -3171,7 +3195,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '0.3.1-beta.22',
+      app_version: '0.3.1-beta.23',
       release_channel: 'beta',
       sidecar_connected: true,
       legacy_conflicts: [],

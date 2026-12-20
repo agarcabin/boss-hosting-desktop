@@ -1001,6 +1001,8 @@ class ElectronGreetingLoop:
         self._auto_reply_no_progress_cooldown_s: float = 75.0
         self._last_auto_reply_interleave_at: float = -999.0
         self._last_interleave_no_progress: bool = False
+        self._stage_judged_hashes: set[str] = set()
+        self._stage_opened_hashes: set[str] = set()
 
         if anomaly_monitor is not None:
             self.anomaly_monitor = anomaly_monitor
@@ -1136,10 +1138,13 @@ class ElectronGreetingLoop:
     def _choose_quota_job(self) -> set[str]:
         store, account, _ = self._quota_context()
         jobs = self.config.quota_jobs
-        first = self._quota_job_index + int(self._quota_rotate)
+        prev_index = self._quota_job_index
+        prev_key = jobs[prev_index][0] if jobs else ""
+        prev_title = str(jobs[prev_index][2].get("boss_published_title") or prev_key) if jobs else ""
         self._quota_rotate = False
-        for offset in range(len(jobs)):
-            index = (first + offset) % len(jobs)
+        # Strictly sequential top-to-bottom multi-job execution:
+        # finish each checked job's remaining target (or exhaust its candidate list) before switching to the next job.
+        for index in range(len(jobs)):
             job, profile, mapping = jobs[index]
             quota = store.snapshot(account, job)
             if quota["day"] != self._quota_day:
@@ -1164,6 +1169,17 @@ class ElectronGreetingLoop:
                     raise _LoopHalt("greeting_receipt_pending")
                 if not refreshed["remaining"]:
                     continue
+                next_title = str(mapping.get("boss_published_title") or job)
+                if prev_title and prev_title != next_title:
+                    switch_reason_zh = (
+                        "推荐列表已无更多符合条件的未读候选人"
+                        if prev_key in self._quota_exhausted
+                        else "已完成设定打招呼目标"
+                    )
+                    self._emit_log(
+                        "info",
+                        f"岗位「{prev_title}」{switch_reason_zh}，按列表顺序切换至下一岗位「{next_title}」",
+                    )
                 self.hot_swap_profile(profile, mapping=mapping)
                 self._pending_job_switch = True
                 self._quota_job_index = index
@@ -1173,8 +1189,14 @@ class ElectronGreetingLoop:
     def _exhaust_quota_job(self) -> bool:
         if self.config.quota_store is None:
             return False
-        self._quota_exhausted.add(self.config.quota_jobs[self._quota_job_index][0])
+        cur_job_key, _, cur_mapping = self.config.quota_jobs[self._quota_job_index]
+        cur_title = str(cur_mapping.get("boss_published_title") or cur_job_key)
+        self._quota_exhausted.add(cur_job_key)
         self._quota_rotate = True
+        self._emit_log(
+            "info",
+            f"岗位「{cur_title}」推荐列表暂无更多未读候选人，准备按列表顺序检查下一勾选岗位",
+        )
         return True
 
     @staticmethod
@@ -1369,6 +1391,101 @@ class ElectronGreetingLoop:
             image_height=int(size[1]),
             score_detail=score_detail,
         )
+
+    def _candidate_run_digest(self, candidate_id: str) -> str:
+        return hashlib.sha256(f"{self._run_id}\x00{candidate_id}".encode("utf-8")).hexdigest()
+
+    def _record_stage_list_judged(
+        self,
+        candidate_id: str,
+        summary: LoopSummary,
+        *,
+        emit: bool = True,
+    ) -> bool:
+        """Idempotently record `列表判断 +1` immediately when list prefilter finishes and push real-time progress."""
+        digest = self._candidate_run_digest(candidate_id)
+        if digest in self._stage_judged_hashes:
+            return False
+        self._stage_judged_hashes.add(digest)
+        summary.viewed += 1
+        stamp = ledger.iso(self._clock())
+        with contextlib.suppress(Exception):
+            with contextlib.closing(ledger.connect(self.db_path)) as db:
+                with run_safety.action_lock(db):
+                    ordinal = (
+                        db.execute(
+                            "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM candidate_progress WHERE run_id=?",
+                            (self._run_id,),
+                        ).fetchone()[0]
+                    )
+                    db.execute(
+                        "INSERT OR IGNORE INTO candidate_visits(run_id, candidate_id, candidate_hash, ordinal) VALUES (?, ?, ?, ?)",
+                        (self._run_id, candidate_id, digest, ordinal),
+                    )
+                    db.execute(
+                        """INSERT OR IGNORE INTO candidate_progress(
+                               run_id, candidate_hash, ordinal, started_at
+                           ) VALUES (?, ?, ?, ?)""",
+                        (self._run_id, digest, ordinal, stamp),
+                    )
+        if emit:
+            self._emit_progress(summary, stage="list_judged")
+        return True
+
+    def _rollback_aborted_preopen_judge(self, candidate_id: str, summary: LoopSummary) -> None:
+        """Rollback tentative list-judge count ONLY if pre-open discovered card was already viewed or previous overlay stuck."""
+        digest = self._candidate_run_digest(candidate_id)
+        if digest not in self._stage_judged_hashes or digest in self._stage_opened_hashes:
+            return
+        self._stage_judged_hashes.discard(digest)
+        summary.viewed = max(0, summary.viewed - 1)
+        with contextlib.suppress(Exception):
+            with contextlib.closing(ledger.connect(self.db_path)) as db:
+                with run_safety.action_lock(db):
+                    db.execute(
+                        "DELETE FROM candidate_progress WHERE run_id=? AND candidate_hash=? AND electronic_opened_at IS NULL",
+                        (self._run_id, digest),
+                    )
+                    db.execute(
+                        "DELETE FROM candidate_visits WHERE run_id=? AND candidate_hash=?",
+                        (self._run_id, digest),
+                    )
+
+    def _record_stage_resume_opened(
+        self,
+        candidate_id: str,
+        summary: LoopSummary,
+        *,
+        emit: bool = True,
+    ) -> bool:
+        """Idempotently record `消耗查看次数 +1` immediately when resume overlay opens and push real-time progress."""
+        self._record_stage_list_judged(candidate_id, summary, emit=False)
+        digest = self._candidate_run_digest(candidate_id)
+        if digest in self._stage_opened_hashes:
+            return False
+        self._stage_opened_hashes.add(digest)
+        summary.electronic_opened += 1
+        stamp = ledger.iso(self._clock())
+        with contextlib.suppress(Exception):
+            with contextlib.closing(ledger.connect(self.db_path)) as db:
+                with run_safety.action_lock(db):
+                    ordinal = (
+                        db.execute(
+                            "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM candidate_progress WHERE run_id=?",
+                            (self._run_id,),
+                        ).fetchone()[0]
+                    )
+                    db.execute(
+                        """INSERT INTO candidate_progress(
+                               run_id, candidate_hash, ordinal, started_at, electronic_opened_at
+                           ) VALUES (?, ?, ?, ?, ?)
+                           ON CONFLICT(run_id, candidate_hash) DO UPDATE SET
+                               electronic_opened_at = COALESCE(candidate_progress.electronic_opened_at, excluded.electronic_opened_at)""",
+                        (self._run_id, digest, ordinal, stamp, stamp),
+                    )
+        if emit:
+            self._emit_progress(summary, stage="resume_opened")
+        return True
 
     def _ledger_record_candidate(
         self,
@@ -2960,7 +3077,7 @@ class ElectronGreetingLoop:
     ) -> str:
         """Evaluate an already-open ``ResumeOverlay``, greet if eligible, record outcome, and optionally close."""
         pause_generation = self._pause_generation
-        summary.electronic_opened += 1
+        self._record_stage_resume_opened(candidate_id, summary, emit=True)
         attempt_id = attempt_id or uuid.uuid4().hex
         counts = self.config.operation_counts
         operation_session = counts.observe() if counts and not self.config.dry_run else None
@@ -3706,7 +3823,6 @@ class ElectronGreetingLoop:
         """Process one candidate card end-to-end and return final status."""
         if card.already_viewed:
             return "skipped"
-        summary.viewed += 1
         stage_timings: list[dict[str, Any]] = []
         card_decision = "eligible"
 
@@ -3717,6 +3833,7 @@ class ElectronGreetingLoop:
             stage_timings.append(
                 self._make_stage_timing(candidate_id, "list_screen", list_started_mono, list_started_dt)
             )
+            self._record_stage_list_judged(candidate_id, summary, emit=False)
             summary.skipped += 1
             summary.already_greeted_skipped += 1
             self._ledger_record_candidate(
@@ -3758,6 +3875,7 @@ class ElectronGreetingLoop:
                 _, disp_zh = self._current_display_info()
                 cand_lbl = _extract_boss_candidate_name(card=card) or _extract_card_primary_name(card) or "候选人"
                 self._emit_log("info", f"[{disp_zh}] {cand_lbl}：{detail_zh}")
+            self._record_stage_list_judged(candidate_id, summary, emit=False)
             summary.skipped += 1
             summary.list_skipped += 1
             self._ledger_record_candidate(
@@ -3786,6 +3904,7 @@ class ElectronGreetingLoop:
         )
         if not list_res.get("eligible"):
             reason = "list_veto" if list_res.get("vetoed") else "list_prefilter_miss"
+            self._record_stage_list_judged(candidate_id, summary, emit=False)
             summary.skipped += 1
             summary.list_skipped += 1
             self._ledger_record_candidate(
@@ -3808,6 +3927,9 @@ class ElectronGreetingLoop:
             )
             return "skipped"
 
+        # List prefilter passed: record `列表判断 +1` immediately and push real-time progress
+        self._record_stage_list_judged(candidate_id, summary, emit=True)
+
         # 3. Open electronic resume overlay (zero-focus LegacyIAccessible/Invoke)
         opened_at = self._monotonic()
         open_started_dt = self._clock()
@@ -3826,11 +3948,11 @@ class ElectronGreetingLoop:
             if fail_reason == "previous_resume_overlay_not_closed":
                 _, display = self._current_display_info()
                 self._emit_log("warning", f"[{display}] 残留简历浮层未能关闭，已暂停")
-                summary.viewed -= 1
+                self._rollback_aborted_preopen_judge(candidate_id, summary)
                 self._freeze_run_with_reason("overlay_stuck_same_candidate")
                 raise _LoopHalt("overlay_stuck_same_candidate", state="paused")
             if fail_reason == "already_viewed":
-                summary.viewed -= 1
+                self._rollback_aborted_preopen_judge(candidate_id, summary)
                 return "skipped"
             if fail_reason == "resume_overlay_identity_unverified":
                 return self._review_unconfirmed_resume(
@@ -4355,7 +4477,6 @@ class ElectronGreetingLoop:
                     seen_candidates.add(cid)
                     if step_idx == 1:
                         self._emit_log("info", f"[{disp_zh}] 强制从当前开始打招呼：已定位当前打开简历，直接评估推进")
-                    summary.viewed += 1
                     opened_at = self._monotonic()
                     card_txt = "\n".join(
                         cur_ov.header_texts
@@ -4386,10 +4507,13 @@ class ElectronGreetingLoop:
                         processed_overlays.append(cur_ov)
 
                     if self.config.quota_store is not None and outcome == "sent":
-                        if cur_ov is not None:
-                            self._close_resume_overlay(cur_ov)
-                        self._quota_rotate = True
-                        return consecutive_greetings + 1
+                        q_store_f, q_acc_f, q_job_f = self._quota_context()
+                        q_snap_f = q_store_f.snapshot(q_acc_f, q_job_f)
+                        if q_snap_f["day"] != self._quota_day or not q_snap_f["remaining"]:
+                            if cur_ov is not None:
+                                self._close_resume_overlay(cur_ov)
+                            self._quota_rotate = True
+                            return consecutive_greetings + 1
 
                     if outcome == "sent":
                         consecutive_greetings += 1
@@ -4482,6 +4606,8 @@ class ElectronGreetingLoop:
                     self._emit_log("warning", "run_duration_finish_failed")
 
     def _run(self) -> LoopSummary:
+        self._stage_judged_hashes.clear()
+        self._stage_opened_hashes.clear()
         run_id = self._ensure_run_record()
         summary = LoopSummary(
             run_id=run_id,
@@ -4781,17 +4907,27 @@ class ElectronGreetingLoop:
                             self._emit_progress(summary, stage="resting", detail=f"{rest_seconds}s")
                             self._interruptible_sleep(rest_seconds)
                             if self.config.quota_store is not None:
-                                self._quota_rotate = True
-                                break
+                                q_store_r, q_acc_r, q_job_r = self._quota_context()
+                                q_snap_r = q_store_r.snapshot(q_acc_r, q_job_r)
+                                if q_snap_r["day"] != self._quota_day or not q_snap_r["remaining"]:
+                                    self._quota_rotate = True
+                                    break
                             if nav_rest:
                                 # Recommend DOM was reloaded after visiting Chat: discard stale UIA cards immediately!
                                 break
                             continue
 
                     nav_after_cand = self._maybe_interleave_auto_reply(summary, trigger="after_candidate")
-                    if self.config.quota_store is not None and outcome in ("sent", "job_quota_reached", "quota_day_changed"):
-                        self._quota_rotate = True
-                        break
+                    if self.config.quota_store is not None:
+                        if outcome in ("job_quota_reached", "quota_day_changed"):
+                            self._quota_rotate = True
+                            break
+                        if outcome == "sent":
+                            q_store_c, q_acc_c, q_job_c = self._quota_context()
+                            q_snap_c = q_store_c.snapshot(q_acc_c, q_job_c)
+                            if q_snap_c["day"] != self._quota_day or not q_snap_c["remaining"]:
+                                self._quota_rotate = True
+                                break
                     if nav_after_cand:
                         # Recommend DOM was reloaded after visiting Chat: break immediately to fetch fresh UIA cards!
                         break

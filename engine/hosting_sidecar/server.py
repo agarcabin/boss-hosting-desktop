@@ -277,6 +277,8 @@ class SidecarServer:
         self._schedule_managed_run: bool = False
         self._schedule_managed_mode: str | None = None
         self._active_loop_review_cleared_baseline: tuple[str, int] | None = None
+        self._last_pushed_reply_sig: tuple[int, int] | None = None
+        self._last_pushed_followup_sig: tuple[int, int, int] | None = None
         self.schedule_store = hosting_schedule.HostingScheduleStore(
             self.db_path.with_name("hosting_schedule.json")
         )
@@ -348,14 +350,14 @@ class SidecarServer:
             reply_db_path=self.reply_db_path,
             reply_prefs_root=self.reply_prefs_root,
             ui_lock=self._boss_ui_lock,
-            on_log=lambda lvl, msg: self.log(
-                lvl,
-                "auto_reply",
-                msg if str(msg).startswith("[auto_reply]") else f"[auto_reply] {msg}",
-            ),
-            on_event=self.emit_event,
-            on_health_alert=self.emit_health_alert,
-        )
+                on_log=lambda lvl, msg: self.log(
+                    lvl,
+                    "auto_reply",
+                    msg if str(msg).startswith("[auto_reply]") else f"[auto_reply] {msg}",
+                ),
+                on_event=self._on_reply_subsystem_event,
+                on_health_alert=self.emit_health_alert,
+            )
         self.auto_reply_controller.boss_job_title_is_ambiguous = self._boss_job_title_is_ambiguous
         self.auto_reply_controller.boss_job_recruiting_status = self._boss_job_recruiting_status
 
@@ -372,7 +374,7 @@ class SidecarServer:
                 "followup",
                 msg if str(msg).startswith("[followup]") else f"[followup] {msg}",
             ),
-            on_event=self.emit_event,
+            on_event=self._on_reply_subsystem_event,
             on_health_alert=self.emit_health_alert,
             is_busy_fn=lambda: self.has_active_loop() or self.is_self_check_running(),
         )
@@ -1471,12 +1473,69 @@ class SidecarServer:
         )
         return result
 
+    def _finalize_primary_display_return(self, *, hwnd_hint: int = 0) -> dict[str, Any]:
+        """Unload active Parsec VDD virtual display (never physical monitors), settle WM_DISPLAYCHANGE,
+        realign BOSS Chromium D3D surfaces to eliminate black borders, and bring BOSS to foreground."""
+        vdd_closed = False
+        try:
+            import virtual_display as vdd_mod
+
+            if vdd_mod.is_virtual_active():
+                close_res = vdd_mod.close_virtual_display_only()
+                vdd_closed = bool(close_res.get("virtual_display_closed"))
+                if vdd_closed:
+                    time.sleep(0.18)
+        except Exception as exc:
+            self.log("warn", "boss_electron", f"primary_return_vdd_close_warn={type(exc).__name__}:{exc}")
+
+        recalled: dict[str, Any] = {}
+        acquired = self._boss_ui_lock.acquire(timeout=2.0)
+        try:
+            recall_fn = getattr(self.boss, "recall_to_primary", None)
+            if vdd_closed and callable(recall_fn):
+                recalled = dict(recall_fn(hwnd_hint or None))
+            else:
+                target_hwnd = int(
+                    hwnd_hint
+                    or getattr(getattr(self.boss, "bound_window", None), "hwnd", 0)
+                    or 0
+                )
+                backend = getattr(self.boss, "backend", None)
+                sync_fn = getattr(backend, "sync_chromium_window_frame", None)
+                if target_hwnd and callable(sync_fn):
+                    recalled["frame_sync"] = sync_fn(target_hwnd)
+                if target_hwnd and os.name == "nt" and hasattr(backend, "recall_window_to_primary"):
+                    import focus_guard
+
+                    recalled["brought_to_foreground"] = bool(
+                        focus_guard.restore_foreground(target_hwnd, timeout_seconds=0.3)
+                    )
+        except Exception as exc:
+            self.log("warn", "boss_electron", f"primary_return_sync_warn={type(exc).__name__}:{exc}")
+        finally:
+            if acquired:
+                self._boss_ui_lock.release()
+        return {"virtual_display_closed": vdd_closed, **recalled}
+
     def _rpc_system_recall_boss(self, _params: dict[str, Any]) -> dict[str, Any]:
         """Recall BOSS window from secondary/virtual/offscreen display back to primary and refresh window_lost."""
         if self._boss_recaller is not None:
             result = dict(self._boss_recaller())
         else:
-            result = self.boss.recall_to_primary()
+            acquired = self._boss_ui_lock.acquire(timeout=2.0)
+            try:
+                result = dict(self.boss.recall_to_primary())
+            finally:
+                if acquired:
+                    self._boss_ui_lock.release()
+            if result.get("ok"):
+                post = self._finalize_primary_display_return(hwnd_hint=int(result.get("hwnd") or 0))
+                if post.get("virtual_display_closed"):
+                    result["virtual_display_closed"] = True
+                if "brought_to_foreground" in post:
+                    result["brought_to_foreground"] = bool(
+                        result.get("brought_to_foreground") or post["brought_to_foreground"]
+                    )
         cleared_window_lost = False
         if result.get("ok"):
             self._display_side = "primary"
@@ -2903,7 +2962,7 @@ class SidecarServer:
             status = str(j.get("status") or "active").strip().lower()
             if status in ("closed", "offline", "inactive"):
                 continue
-            title = str(j.get("title") or "").strip()
+            title = str(j.get("title") or j.get("boss_published_title") or "").strip()
             if not title:
                 continue
             boss_job_id = str(j.get("boss_job_id") or "").strip() or None
@@ -3994,6 +4053,12 @@ class SidecarServer:
     ) -> str:
         if stage == "started":
             return "托管运行中（正在扫描推荐牛人）"
+        if stage == "list_judged":
+            return f"正在初筛推荐列表候选人（已打招呼 {sent}/{target}）"
+        if stage == "list_skipped":
+            return f"列表初筛已跳过不匹配候选人（已打招呼 {sent}/{target}）"
+        if stage == "resume_opened":
+            return f"正在查看候选人简历（已打招呼 {sent}/{target}）"
         if stage == "candidate_processed":
             if detail == "sent":
                 return f"已成功打招呼（{sent}/{target}）"
@@ -4198,7 +4263,13 @@ class SidecarServer:
             "total_greet_target": job_configs_view["total_greet_target"],
             "records_account": record_owner,
             "recent_outcomes": self._query_greeting_records(
-                db, run_id=run_id, limit=3, record_owner=record_owner, business_names=True,
+                db, run_id=run_id, limit=10, record_owner=record_owner, business_names=True,
+            ),
+            "recent_hr_records_by_scope": self._build_recent_hr_records_by_scope(
+                db,
+                record_owner=record_owner,
+                current_run_id=run_id,
+                limit=10,
             ),
             "display": self._display_side,
         }
@@ -4717,9 +4788,55 @@ class SidecarServer:
             "job_configs": job_configs_view["items"],
             "total_greet_target": job_configs_view["total_greet_target"],
             "records_account": record_owner,
-            "recent_outcomes": self._safe_recent_greeting_records(limit=3, record_owner=record_owner) if include_records else [],
+            "recent_outcomes": self._safe_recent_greeting_records(limit=10, record_owner=record_owner) if include_records else [],
+            "recent_hr_records_by_scope": (
+                self._safe_build_recent_hr_records_by_scope(record_owner=record_owner, limit=10)
+                if include_records
+                else {"session": [], "today": [], "total": []}
+            ),
             "display": self._display_side,
         }
+
+    def _on_reply_subsystem_event(self, method: str, params: dict[str, Any]) -> None:
+        self.emit_event(method, params)
+        should_push = False
+        if method == "event.reply_queue" and isinstance(params, dict):
+            st = params.get("stats") if isinstance(params.get("stats"), dict) else {}
+            sig = (int(st.get("replied") or 0), int(st.get("handoffs") or 0))
+            with self._lock:
+                prev = self._last_pushed_reply_sig
+                self._last_pushed_reply_sig = sig
+            if prev is not None and sig != prev:
+                should_push = True
+            elif prev is None and (sig[0] > 0 or sig[1] > 0):
+                should_push = True
+        elif method == "event.followup_progress" and isinstance(params, dict):
+            st = params.get("stats") if isinstance(params.get("stats"), dict) else {}
+            sig_f = (
+                int(st.get("replied_we_unreplied") or 0) + int(st.get("replied_peer_read") or 0),
+                int(st.get("handoffs") or 0),
+                int(st.get("exchange_succeeded") or 0),
+            )
+            with self._lock:
+                prev_f = self._last_pushed_followup_sig
+                self._last_pushed_followup_sig = sig_f
+            if prev_f is not None and sig_f != prev_f:
+                should_push = True
+            elif prev_f is None and any(v > 0 for v in sig_f):
+                should_push = True
+        if should_push:
+            self._broadcast_live_run_state(stage="reply_updated")
+
+    def _broadcast_live_run_state(self, *, stage: str = "reply_updated") -> None:
+        with contextlib.suppress(Exception):
+            with self._lock:
+                active_run = self._active_run_id
+            if active_run:
+                with contextlib.closing(self._open_ledger()) as db:
+                    snap = self._run_summary(db, str(active_run), stage=stage)
+            else:
+                snap = self._idle_run_status()
+            self.emit_event("event.run_state", snap)
 
     def _reply_item_matches_owner(self, item: dict[str, Any], record_owner: str) -> bool:
         if record_owner:
@@ -4864,6 +4981,7 @@ class SidecarServer:
             r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         }
         has_owners = "greeting_record_owners" in tables
+        db_run_counts = {"judged": 0, "viewed": 0, "greeted": 0, "skipped": 0, "review": 0}
         if "assessments" in tables and (not has_owners or record_owner or current_run_id):
             db.create_function("record_business_date", 1, self._timestamp_to_cn_date)
             source = self._greeting_record_source(db)
@@ -4898,7 +5016,8 @@ class SidecarServer:
                 bucket = "greeted" if dec == "sent" else ("skipped" if dec == "skipped" else ("review" if dec == "review" else ""))
                 day_val = self._timestamp_to_cn_date(str(r_at or ""))
                 dt_obj = self._record_timestamp(str(r_at or ""))
-                in_session = (str(r_run or "") in session_runs) or (
+                r_run_s = str(r_run or "")
+                in_session = (r_run_s in session_runs) or (
                     dt_obj is not None and dt_obj.timestamp() >= (session_start - 1.0)
                 )
                 is_resume_opened = bool(int(r_elec_opened or 0))
@@ -4909,6 +5028,18 @@ class SidecarServer:
                             is_resume_opened = False
                     except ValueError:
                         pass
+                rev_counted = bucket == "review" and (
+                    review_cleared_at <= 0.0 or (dt_obj is not None and dt_obj.timestamp() > review_cleared_at)
+                )
+                if current_run_id and r_run_s == str(current_run_id):
+                    db_run_counts["judged"] += 1
+                    if is_resume_opened:
+                        db_run_counts["viewed"] += 1
+                    if bucket == "review":
+                        if rev_counted:
+                            db_run_counts["review"] += 1
+                    elif bucket:
+                        db_run_counts[bucket] += 1
                 for sc_name, matched in (("total", True), ("today", day_val == today_str), ("session", in_session)):
                     if not matched:
                         continue
@@ -4916,12 +5047,64 @@ class SidecarServer:
                     if is_resume_opened:
                         scopes[sc_name]["viewed"] += 1
                     if bucket == "review":
-                        if review_cleared_at <= 0.0 or (
-                            dt_obj is not None and dt_obj.timestamp() > review_cleared_at
-                        ):
+                        if rev_counted:
                             scopes[sc_name]["review"] += 1
                     elif bucket:
                         scopes[sc_name][bucket] += 1
+
+            # Include unfinalized in-flight or mid-resume-stopped rows from `candidate_progress`
+            # (strictly `NOT EXISTS` in `assessments` so committing an assessment produces zero +2 / -1 bounce).
+            if "candidate_progress" in tables:
+                if record_owner and has_owners:
+                    prog_sql = """
+                        SELECT cp.run_id, cp.started_at, cp.electronic_opened_at
+                        FROM candidate_progress cp
+                        WHERE EXISTS (
+                            SELECT 1 FROM greeting_record_owners gro
+                            WHERE gro.run_id = cp.run_id AND gro.record_key = '' AND gro.owner = ? AND gro.owner <> ''
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM assessments a
+                            WHERE a.run_id = cp.run_id AND a.candidate_hash = cp.candidate_hash
+                        )
+                    """
+                    prog_args: tuple[Any, ...] = (record_owner,)
+                elif current_run_id:
+                    prog_sql = """
+                        SELECT cp.run_id, cp.started_at, cp.electronic_opened_at
+                        FROM candidate_progress cp
+                        WHERE cp.run_id = ?
+                        AND NOT EXISTS (
+                            SELECT 1 FROM assessments a
+                            WHERE a.run_id = cp.run_id AND a.candidate_hash = cp.candidate_hash
+                        )
+                    """
+                    prog_args = (current_run_id,)
+                else:
+                    prog_sql = ""
+                    prog_args = ()
+                if prog_sql:
+                    for cp_run, cp_started, cp_opened in db.execute(prog_sql, prog_args):
+                        cp_run_s = str(cp_run or "")
+                        ts_ref = str(cp_opened or cp_started or "")
+                        day_val = self._timestamp_to_cn_date(ts_ref)
+                        if not day_val and current_run_id and cp_run_s == str(current_run_id):
+                            day_val = today_str
+                        dt_cp = self._record_timestamp(ts_ref)
+                        in_session = (cp_run_s in session_runs) or (
+                            dt_cp is not None and dt_cp.timestamp() >= (session_start - 1.0)
+                        )
+                        opened_flag = bool(cp_opened)
+                        if current_run_id and cp_run_s == str(current_run_id):
+                            db_run_counts["judged"] += 1
+                            if opened_flag:
+                                db_run_counts["viewed"] += 1
+                        for sc_name, matched in (("total", True), ("today", day_val == today_str), ("session", in_session)):
+                            if not matched:
+                                continue
+                            scopes[sc_name]["judged"] += 1
+                            if opened_flag:
+                                scopes[sc_name]["viewed"] += 1
         elif "candidates" in tables and current_run_id:
             progress_total = 0
             progress_opened = 0
@@ -4941,18 +5124,29 @@ class SidecarServer:
                 cand_total += 1
                 bucket = "greeted" if st_s == "sent" else ("skipped" if st_s == "skipped" else ("review" if st_s == "review" else ""))
                 dt_c = self._record_timestamp(str(r_upd or ""))
+                rev_c = bucket == "review" and (
+                    review_cleared_at <= 0.0 or (dt_c is not None and dt_c.timestamp() > review_cleared_at)
+                )
+                db_run_counts["judged"] += 1
+                if bucket == "review":
+                    if rev_c:
+                        db_run_counts["review"] += 1
+                elif bucket:
+                    db_run_counts[bucket] += 1
                 for sc_name in ("session", "today", "total"):
                     scopes[sc_name]["judged"] += 1
                     if bucket == "review":
-                        if review_cleared_at <= 0.0 or (
-                            dt_c is not None and dt_c.timestamp() > review_cleared_at
-                        ):
+                        if rev_c:
                             scopes[sc_name]["review"] += 1
                     elif bucket:
                         scopes[sc_name][bucket] += 1
+            eff_judged = max(db_run_counts["judged"], progress_total)
+            eff_viewed = progress_opened if progress_total > 0 else cand_total
+            db_run_counts["judged"] = eff_judged
+            db_run_counts["viewed"] = eff_viewed
             for sc_name in ("session", "today", "total"):
-                scopes[sc_name]["judged"] = max(scopes[sc_name]["judged"], progress_total)
-                scopes[sc_name]["viewed"] = progress_opened if progress_total > 0 else cand_total
+                scopes[sc_name]["judged"] = eff_judged
+                scopes[sc_name]["viewed"] = eff_viewed
 
         if isinstance(current_run_counts, dict):
             c_view = int(current_run_counts.get("viewed") or 0)
@@ -4965,12 +5159,17 @@ class SidecarServer:
                 c_sent + c_skip + c_rev,
             )
             c_rep = int(current_run_counts.get("replied") or 0)
+            d_judged = max(0, c_judged - db_run_counts["judged"])
+            d_viewed = max(0, c_view - db_run_counts["viewed"])
+            d_sent = max(0, c_sent - db_run_counts["greeted"])
+            d_skip = max(0, c_skip - db_run_counts["skipped"])
+            d_rev = max(0, c_rev - db_run_counts["review"])
             for sc_name in ("session", "today", "total"):
-                scopes[sc_name]["viewed"] = max(scopes[sc_name]["viewed"], c_view)
-                scopes[sc_name]["judged"] = max(scopes[sc_name]["judged"], c_judged)
-                scopes[sc_name]["greeted"] = max(scopes[sc_name]["greeted"], c_sent)
-                scopes[sc_name]["skipped"] = max(scopes[sc_name]["skipped"], c_skip)
-                scopes[sc_name]["review"] = max(scopes[sc_name]["review"], c_rev)
+                scopes[sc_name]["judged"] += d_judged
+                scopes[sc_name]["viewed"] += d_viewed
+                scopes[sc_name]["greeted"] += d_sent
+                scopes[sc_name]["skipped"] += d_skip
+                scopes[sc_name]["review"] += d_rev
                 scopes[sc_name]["replied"] = max(scopes[sc_name]["replied"], c_rep)
         for sc_name in ("session", "today", "total"):
             scopes[sc_name]["judged"] = max(scopes[sc_name]["judged"], scopes[sc_name]["viewed"])
@@ -5209,7 +5408,30 @@ class SidecarServer:
         jobs = [(primary, Path(job["profile"]), mapping)]
         seen = {primary}
         if cloud:
-            for item in self.platform_client.daily_mappings_list():
+            cfg_items = []
+            with contextlib.suppress(Exception):
+                cfg_items = list(self._build_job_configs_snapshot().get("items") or [])
+            cfg_rank: dict[tuple[Any, str], int] = {}
+            for r_idx, c_it in enumerate(cfg_items):
+                c_title = str(c_it.get("boss_published_title") or "").strip()
+                c_jid = c_it.get("cloud_job_id") if c_it.get("cloud_job_id") is not None else c_it.get("job_id")
+                if c_title and c_jid is not None and (int(c_jid), c_title) not in cfg_rank:
+                    cfg_rank[(int(c_jid), c_title)] = r_idx
+            daily_items = list(self.platform_client.daily_mappings_list() or [])
+            daily_indexed = list(enumerate(daily_items))
+            daily_indexed.sort(
+                key=lambda pair: (
+                    cfg_rank.get(
+                        (
+                            int(pair[1]["job_id"]) if pair[1].get("job_id") is not None else -1,
+                            str(pair[1].get("boss_published_title") or "").strip(),
+                        ),
+                        10_000 + pair[0],
+                    ),
+                    pair[0],
+                )
+            )
+            for _, item in daily_indexed:
                 title = str(item.get("boss_published_title") or "")
                 if not title or item.get("boss_account_label") != mapping.get("boss_account_label"):
                     continue
@@ -6217,6 +6439,21 @@ class SidecarServer:
                 else "primary"
             )
             self.anomaly_monitor.update_boss_display_side(self._display_side == "secondary")
+            if self._display_side == "primary":
+                post = self._finalize_primary_display_return(hwnd_hint=int(result.get("hwnd") or 0))
+                if post.get("virtual_display_closed"):
+                    result["virtual_display_closed"] = True
+                    result["secondary_display_available"] = bool(
+                        self._physical_secondary_monitors(
+                            list(self.boss.list_display_monitors())
+                            if callable(getattr(self.boss, "list_display_monitors", None))
+                            else []
+                        )
+                    )
+                if "brought_to_foreground" in post:
+                    result["brought_to_foreground"] = bool(
+                        result.get("brought_to_foreground") or post["brought_to_foreground"]
+                    )
 
         if run_id:
             with contextlib.closing(self._open_ledger()) as db:
@@ -6445,12 +6682,362 @@ class SidecarServer:
                 )
         return records
 
-    def _safe_recent_greeting_records(self, *, limit: int = 3, record_owner: str = "") -> list[dict[str, Any]]:
+    def _safe_recent_greeting_records(self, *, limit: int = 10, record_owner: str = "") -> list[dict[str, Any]]:
         try:
             with contextlib.closing(self._open_ledger()) as db:
                 return self._query_greeting_records(db, limit=limit, record_owner=record_owner, business_names=True)
         except Exception:
             return []
+
+    def _safe_build_recent_hr_records_by_scope(
+        self, *, record_owner: str = "", limit: int = 10
+    ) -> dict[str, list[dict[str, Any]]]:
+        try:
+            with contextlib.closing(self._open_ledger()) as db:
+                return self._build_recent_hr_records_by_scope(
+                    db, record_owner=record_owner, current_run_id=self._active_run_id, limit=limit
+                )
+        except Exception:
+            return {"session": [], "today": [], "total": []}
+
+    def _build_recent_hr_records_by_scope(
+        self,
+        db: sqlite3.Connection,
+        *,
+        record_owner: str,
+        current_run_id: str | None = None,
+        limit: int = 10,
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Build unified reverse-chronological 10-item HR feed (greeting + reply/followup/takeover) per scope."""
+        empty_scopes: dict[str, list[dict[str, Any]]] = {"session": [], "today": [], "total": []}
+        if not record_owner and not current_run_id:
+            return empty_scopes
+
+        today_str = self._records_today()
+        session_runs = set(getattr(self, "_session_run_ids", set()) or set())
+        if current_run_id:
+            session_runs.add(str(current_run_id))
+        session_start = float(getattr(self, "_started_at", 0.0) or 0.0)
+        cn_tz = timezone(timedelta(hours=8))
+
+        def _fmt_time_short(dt_val: datetime | None, raw_s: str = "") -> str:
+            if dt_val is not None:
+                dt_cn = dt_val.astimezone(cn_tz)
+                if dt_cn.date().isoformat() == today_str:
+                    return dt_cn.strftime("%H:%M")
+                return dt_cn.strftime("%m-%d %H:%M")
+            s = str(raw_s or "").strip()
+            return s[11:16] if len(s) >= 16 else s[:16]
+
+        name_store, owner_stamp, verified_account = self._business_record_access()
+        eff_owner = record_owner or verified_account
+
+        # 1. Greeting records
+        greet_items: list[dict[str, Any]] = []
+        with contextlib.suppress(Exception):
+            greet_items = self._query_greeting_records(
+                db,
+                limit=max(40, limit * 4),
+                record_owner=eff_owner,
+                business_names=True,
+                run_id=current_run_id if not eff_owner else None,
+            )
+        if greet_items and eff_owner:
+            with contextlib.suppress(Exception):
+                with candidate_name_reader(name_store, owner_stamp, eff_owner) as g_reader:
+                    if g_reader:
+                        for g_item in greet_items:
+                            g_name, g_conv = g_reader.resolve(
+                                g_item["id"],
+                                source_name=g_item.get("candidate_name") or "",
+                                alias=g_item.get("candidate_alias") or "",
+                            )
+                            if g_name:
+                                g_item.update(
+                                    candidate_name=g_name,
+                                    candidate_display_name=g_name,
+                                    candidate_alias=g_name,
+                                    candidate_name_state="source_full",
+                                )
+                            if g_conv:
+                                g_item["conversation_key"] = g_conv
+
+        # 2. Reply & Follow-up & Pending Takeover records
+        ex_status_map: dict[str, Any] = {}
+        conv_id_map: dict[tuple[str, str], str] = {}
+        prefs_data: dict[str, Any] = {}
+        with contextlib.suppress(Exception):
+            prefs = self._open_reply_preferences()
+            if isinstance(prefs.data, dict):
+                prefs_data = prefs.data
+                if isinstance(prefs_data.get("conversation_exchange_status"), dict):
+                    ex_status_map.update(prefs_data["conversation_exchange_status"])
+        if eff_owner and hasattr(self.auto_reply_controller, "load_conversation_exchange_map"):
+            with contextlib.suppress(Exception):
+                ex_status_map.update(self.auto_reply_controller.load_conversation_exchange_map(record_owner=eff_owner))
+        if eff_owner and hasattr(self.auto_reply_controller, "lookup_conversation_id_map"):
+            with contextlib.suppress(Exception):
+                conv_id_map = self.auto_reply_controller.lookup_conversation_id_map(record_owner=eff_owner)
+
+        raw_replies = self._iter_deduped_sent_replies(eff_owner)
+        raw_replies.sort(key=lambda entry: entry[0], reverse=True)
+        reply_items: list[tuple[float, str, dict[str, Any], dict[str, Any]]] = []
+        for idx, (ts_val, day_str, row) in enumerate(raw_replies[: max(40, limit * 4)]):
+            record_id = str(row.get("id") or f"reply-{idx}")
+            name = full_name(row.get("candidate_name")) if row.get("source_name_masked") is not True else ""
+            src_name = str(row.get("candidate_name") or "").strip()
+            if not name and src_name and src_name != "候选人" and not src_name.startswith(("候选人#", "未知")):
+                name = src_name
+            ex_details = record_linking.resolve_reply_exchange_details(row, exchange_status_map=ex_status_map)
+            q_sum_raw = str(row.get("question_summary") or row.get("question") or "")
+            raw_reply_src = str(row.get("reply_source") or row.get("source") or "").strip()
+            norm_src = record_linking.normalize_reply_source(
+                raw_reply_src,
+                question_summary=q_sum_raw,
+                needs_verification=bool(row.get("needs_verification")),
+            )
+            src_label = record_linking.format_reply_source_label(norm_src)
+            raw_track = str(row.get("knowledge_track") or "公开轨 (external)").replace("自动 RAG", "托管回复")
+            row_job = str(row.get("job_title") or row.get("job") or "")
+            resolved_conv_id = (
+                str(row.get("conversation_id") or "").strip()
+                or str(row.get("conversation_key") or "").strip()
+                or (conv_id_map.get((name, row_job)) if name else "")
+                or (conv_id_map.get((name, "")) if name else "")
+                or ""
+            )
+            sent_obj: dict[str, Any] = {
+                "id": record_id,
+                "run_id": str(row.get("run_id") or "") or None,
+                "timestamp": str(row.get("timestamp") or row.get("sent_at") or ""),
+                "sent_at": str(row.get("sent_at") or "") or None,
+                "candidate_alias": str(name or row.get("candidate_alias") or row.get("candidate") or "候选人"),
+                "candidate_name": name or None,
+                "candidate_display_name": name or None,
+                "source_name_masked": False if name else None,
+                "account_key": str(row.get("account_key") or "") or None,
+                "conversation_key": str(row.get("conversation_key") or "") or None,
+                "conversation_id": resolved_conv_id or None,
+                "candidate_uid": str(row.get("candidate_uid") or "") or None,
+                "job_title": row_job,
+                "question_summary": llm_client.redact_pii(q_sum_raw)[:160],
+                "reply_text": llm_client.redact_pii(str(row.get("reply_text") or row.get("reply") or ""))[:240],
+                "reply_source": norm_src,
+                "reply_source_label": src_label,
+                "knowledge_track": raw_track,
+                "wechat_exchanged": bool(ex_details["wechat_exchanged"]),
+                "phone_exchanged": bool(ex_details["phone_exchanged"]),
+                "resume_exchanged": bool(ex_details["resume_exchanged"]),
+                "exchanged_wechat": ex_details.get("exchanged_wechat"),
+                "exchanged_phone": ex_details.get("exchanged_phone"),
+                "exchanged_resume": ex_details.get("exchanged_resume"),
+            }
+            reply_items.append((ts_val, day_str, row, sent_obj))
+
+        if reply_items and eff_owner:
+            with contextlib.suppress(Exception):
+                with candidate_name_reader(name_store, owner_stamp, eff_owner) as r_reader:
+                    if r_reader:
+                        for _, _, _, sent_obj in reply_items:
+                            r_name, _ = r_reader.resolve(
+                                sent_obj["id"],
+                                conversation_key=str(sent_obj.get("conversation_key") or ""),
+                                source_name=str(sent_obj.get("candidate_name") or ""),
+                                alias=str(sent_obj.get("candidate_alias") or ""),
+                                allow_record=not sent_obj.get("candidate_uid"),
+                            )
+                            if r_name:
+                                sent_obj.update(
+                                    candidate_name=r_name,
+                                    candidate_display_name=r_name,
+                                    candidate_alias=r_name,
+                                    source_name_masked=False,
+                                )
+
+        if greet_items and reply_items:
+            with contextlib.suppress(Exception):
+                reply_links, _ = record_linking.link_greetings_and_replies(
+                    greet_items,
+                    [s_obj for _, _, _, s_obj in reply_items],
+                    exchange_status_map=ex_status_map,
+                )
+                for _, _, _, s_obj in reply_items:
+                    r_link = reply_links.get(str(s_obj.get("id") or ""))
+                    if r_link:
+                        s_obj["greeted"] = True
+                        s_obj["greeted_at"] = r_link.get("greeted_at")
+                        s_obj["greet_job_title"] = r_link.get("greet_job_title")
+                        s_obj["greet_score"] = r_link.get("greet_score")
+                        s_obj["greet_record"] = r_link.get("greet_record")
+
+        takeovers_flat: list[dict[str, Any]] = []
+        if eff_owner:
+            with contextlib.suppress(Exception):
+                takeovers_raw = self._read_reply_takeovers(eff_owner, preferences=prefs_data)
+                with candidate_name_reader(name_store, owner_stamp, eff_owner) as tk_reader:
+                    def _tk_name(key: str) -> str | None:
+                        if tk_reader is None:
+                            return None
+                        return tk_reader.resolve(key)[0] or None
+
+                    takeovers_flat = self._flatten_takeovers(takeovers_raw, handoff_name=_tk_name)
+
+        buckets: dict[str, list[tuple[float, int, dict[str, Any]]]] = {
+            "session": [],
+            "today": [],
+            "total": [],
+        }
+        seq = 0
+
+        for g in greet_items:
+            seq += 1
+            raw_ts = str(g.get("timestamp") or "")
+            dt = self._record_timestamp(raw_ts)
+            ts = dt.timestamp() if dt is not None else 0.0
+            day_val = self._timestamp_to_cn_date(raw_ts)
+            in_session = (str(g.get("run_id") or "") in session_runs) or (
+                dt is not None and ts >= (session_start - 1.0)
+            )
+            in_today = day_val == today_str
+            dec = str(g.get("decision") or "skipped")
+            if dec == "sent":
+                st_lbl, st_tone = "已招呼", "sent"
+            elif dec == "review":
+                st_lbl, st_tone = "转人工", "review"
+            elif dec == "unknown":
+                st_lbl, st_tone = "待确认", "review"
+            else:
+                st_lbl, st_tone = "已跳过", "skipped"
+            disp_name = (
+                str(g.get("candidate_display_name") or "").strip()
+                or str(g.get("candidate_name") or "").strip()
+                or str(g.get("candidate_alias") or "").strip()
+                or "候选人"
+            )
+            entry = {
+                "id": f"greet:{g.get('id')}",
+                "kind": "greeting",
+                "type_label": "招呼",
+                "status_code": dec,
+                "status_label": st_lbl,
+                "status_tone": st_tone,
+                "candidate_name": disp_name,
+                "job_title": str(g.get("job_title") or ""),
+                "timestamp": raw_ts,
+                "time_label": _fmt_time_short(dt, raw_ts),
+                "summary_zh": str(g.get("reason_zh") or "判定已记录"),
+                "exchange_badges": [],
+                "greeting_record": g,
+                "reply_record": None,
+                "takeover_item": None,
+            }
+            buckets["total"].append((ts, -seq, entry))
+            if in_today:
+                buckets["today"].append((ts, -seq, entry))
+            if in_session:
+                buckets["session"].append((ts, -seq, entry))
+
+        for ts_val, day_str, raw_row, s_obj in reply_items:
+            seq += 1
+            dt = self._record_timestamp(str(s_obj.get("sent_at") or s_obj.get("timestamp") or ""))
+            row_run = str(raw_row.get("run_id") or "").strip()
+            in_session = bool(
+                (current_run_id and row_run == str(current_run_id))
+                or (session_runs and row_run in session_runs)
+                or (ts_val >= (session_start - 1.0))
+            )
+            in_today = day_str == today_str
+            raw_src_l = str(raw_row.get("reply_source") or raw_row.get("source") or "").lower()
+            track_s = str(s_obj.get("knowledge_track") or "")
+            is_followup = ("followup" in raw_src_l) or ("追问" in track_s) or ("跟进" in track_s)
+            ex_badges: list[str] = []
+            if s_obj.get("wechat_exchanged"):
+                ex_badges.append("已换微信")
+            if s_obj.get("phone_exchanged"):
+                ex_badges.append("已换电话")
+            if s_obj.get("resume_exchanged"):
+                ex_badges.append("已换简历")
+            st_lbl = "跟进回复" if is_followup else "已回复"
+            st_code = "followup_replied" if is_followup else "replied"
+            disp_name = (
+                str(s_obj.get("candidate_display_name") or "").strip()
+                or str(s_obj.get("candidate_name") or "").strip()
+                or str(s_obj.get("candidate_alias") or "").strip()
+                or "候选人"
+            )
+            rep_txt = str(s_obj.get("reply_text") or "").strip()
+            if ex_badges and not rep_txt:
+                summary_zh = "、".join(ex_badges)
+            elif ex_badges:
+                summary_zh = f"{'·'.join(ex_badges)}｜{rep_txt}"
+            else:
+                summary_zh = rep_txt or "已自动发送回复"
+            entry = {
+                "id": f"reply:{s_obj.get('id')}",
+                "kind": "reply",
+                "type_label": "回复",
+                "status_code": st_code,
+                "status_label": st_lbl,
+                "status_tone": "sent",
+                "candidate_name": disp_name,
+                "job_title": str(s_obj.get("job_title") or ""),
+                "timestamp": str(s_obj.get("sent_at") or s_obj.get("timestamp") or ""),
+                "time_label": _fmt_time_short(dt, str(s_obj.get("timestamp") or "")),
+                "summary_zh": summary_zh[:160],
+                "exchange_badges": ex_badges,
+                "greeting_record": None,
+                "reply_record": s_obj,
+                "takeover_item": None,
+            }
+            buckets["total"].append((ts_val, -seq, entry))
+            if in_today:
+                buckets["today"].append((ts_val, -seq, entry))
+            if in_session:
+                buckets["session"].append((ts_val, -seq, entry))
+
+        for tk in takeovers_flat:
+            seq += 1
+            ts_f = float(tk.get("updated_at_ts") or 0.0)
+            dt_tk = datetime.fromtimestamp(ts_f, tz=cn_tz) if ts_f > 0 else self._record_timestamp(str(tk.get("created_at_iso") or ""))
+            if ts_f <= 0 and dt_tk is not None:
+                ts_f = dt_tk.timestamp()
+            in_session = ts_f >= (session_start - 1.0)
+            in_today = dt_tk is not None and dt_tk.astimezone(cn_tz).date().isoformat() == today_str
+            disp_name = (
+                str(tk.get("candidate_display_name") or "").strip()
+                or str(tk.get("candidate_name") or "").strip()
+                or str(tk.get("candidate_alias") or "").strip()
+                or "候选人"
+            )
+            reason_raw = str(tk.get("reason") or "需人工接管跟进").strip()
+            entry = {
+                "id": f"takeover:{tk.get('id')}",
+                "kind": "reply",
+                "type_label": "回复",
+                "status_code": "takeover",
+                "status_label": "待接管",
+                "status_tone": "review",
+                "candidate_name": disp_name,
+                "job_title": str(tk.get("job_title") or ""),
+                "timestamp": str(tk.get("created_at_iso") or tk.get("created_at") or ""),
+                "time_label": _fmt_time_short(dt_tk, str(tk.get("created_at") or "")),
+                "summary_zh": reason_raw[:160],
+                "exchange_badges": [],
+                "greeting_record": None,
+                "reply_record": None,
+                "takeover_item": tk,
+            }
+            buckets["total"].append((ts_f, -seq, entry))
+            if in_today:
+                buckets["today"].append((ts_f, -seq, entry))
+            if in_session:
+                buckets["session"].append((ts_f, -seq, entry))
+
+        out: dict[str, list[dict[str, Any]]] = {}
+        for sc_key, entries in buckets.items():
+            entries.sort(key=lambda pair: (pair[0], pair[1]), reverse=True)
+            out[sc_key] = [pair[2] for pair in entries[: max(1, int(limit))]]
+        return out
 
     @staticmethod
     def _record_timestamp(raw: str) -> datetime | None:
@@ -8149,6 +8736,8 @@ class SidecarServer:
                     "cleared_codes": cleared_list,
                 },
             )
+        if not preview_only and str(res.get("action") or "") in ("replied", "manual"):
+            self._broadcast_live_run_state(stage="reply_updated")
         return res
 
     def _open_reply_preferences(self):
@@ -8781,6 +9370,41 @@ class SidecarServer:
                 if t not in seen_titles:
                     source_rows.append({"open_job": None, "mapping": m})
 
+        saved_order = (
+            list(client.job_sort_order() or [])
+            if client is not None and hasattr(client, "job_sort_order")
+            else []
+        )
+        if saved_order or any(isinstance((row.get("mapping") or {}).get("sort_order"), int) for row in source_rows):
+            order_map = {k: idx for idx, k in enumerate(saved_order)}
+            indexed_rows = list(enumerate(source_rows))
+
+            def _source_row_rank(pair: tuple[int, dict[str, Any]]) -> tuple[int, int]:
+                orig_i, entry_row = pair
+                oj_r = entry_row.get("open_job") or {}
+                m_r = entry_row.get("mapping") or {}
+                t_r = str(oj_r.get("boss_published_title") or m_r.get("boss_published_title") or "").strip()
+                bid_r = oj_r.get("boss_job_id") or m_r.get("boss_job_id")
+                bkey_r = str(
+                    oj_r.get("boss_job_key")
+                    or m_r.get("boss_job_key")
+                    or (f"boss-id:{bid_r}" if bid_r else f"title:{t_r}")
+                ).strip()
+                if bkey_r and bkey_r in order_map:
+                    return (order_map[bkey_r], orig_i)
+                if t_r and f"title:{t_r}" in order_map:
+                    return (order_map[f"title:{t_r}"], orig_i)
+                if t_r and t_r in order_map:
+                    return (order_map[t_r], orig_i)
+                raw_so = m_r.get("sort_order")
+                if isinstance(raw_so, int) and not isinstance(raw_so, bool):
+                    return (100_000 + raw_so, orig_i)
+                # Newly fetched BOSS jobs not yet in saved sort order append at the bottom!
+                return (10_000_000 + orig_i, orig_i)
+
+            indexed_rows.sort(key=_source_row_rank)
+            source_rows = [pair[1] for pair in indexed_rows]
+
         items_out: list[dict[str, Any]] = []
         total_greet_target = 0
         auto_greet_count = 0
@@ -8853,6 +9477,7 @@ class SidecarServer:
                     "greet_target": greet_remaining,
                     "greet_initial_target": int(quota_snap["target"]),
                     "greet_completed": int(quota_snap["completed"]),
+                    "sort_order": len(items_out),
                 }
             )
         f_cfg = self.followup_controller.get_config() if getattr(self, "followup_controller", None) is not None else dict(followup_reply.DEFAULT_FOLLOWUP_CONFIG)
@@ -8989,6 +9614,8 @@ class SidecarServer:
 
     def _rpc_platform_job_configs_save(self, params: dict[str, Any]) -> dict[str, Any]:
         items = params.get("items") if isinstance(params.get("items"), list) else params.get("job_configs")
+        order_only = bool(params.get("order_only", False))
+        order_keys = params.get("order_keys") if isinstance(params.get("order_keys"), list) else None
         followup_patch_keys = (
             "followup_after_greeting",
             "followup_at_time_enabled",
@@ -8996,6 +9623,41 @@ class SidecarServer:
             "followup_config",
         )
         has_followup_patch = any(k in params and params.get(k) is not None for k in followup_patch_keys)
+        if order_only:
+            self._assert_not_guest_for_reply()
+            extracted_keys: list[str] = []
+            if order_keys:
+                extracted_keys.extend(str(k).strip() for k in order_keys if str(k).strip())
+            if isinstance(items, list):
+                for raw in items:
+                    if not isinstance(raw, dict):
+                        continue
+                    t = str(raw.get("boss_published_title") or raw.get("title") or "").strip()
+                    bk = str(raw.get("boss_job_key") or (f"title:{t}" if t else "")).strip()
+                    if bk:
+                        extracted_keys.append(bk)
+                    if t:
+                        extracted_keys.append(f"title:{t}")
+            if extracted_keys and hasattr(self.platform_client, "save_job_sort_order"):
+                self.platform_client.save_job_sort_order(extracted_keys)
+            if isinstance(items, list):
+                safe_items = [
+                    it
+                    for it in items
+                    if isinstance(it, dict)
+                    and (
+                        (it.get("cloud_job_id") not in (None, "") or it.get("job_id") not in (None, ""))
+                        or (not it.get("auto_reply") and not it.get("auto_greet"))
+                    )
+                ]
+                if safe_items and len(safe_items) == len(items):
+                    with contextlib.suppress(Exception):
+                        return self._save_job_configs_internal(
+                            items,
+                            boss_account_label=str(params.get("boss_account_label") or "").strip(),
+                            mapping_date=str(params.get("mapping_date") or "").strip() or None,
+                        )
+            return self._build_job_configs_snapshot()
         if not isinstance(items, list):
             if has_followup_patch:
                 self._assert_not_guest_for_reply()
