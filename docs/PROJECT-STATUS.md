@@ -6,6 +6,9 @@
 - **发布分支**：`main`（正式版通道 `stable`） / `beta`（测试版通道 `beta`）
 - **更新日期**：`2026-12-11`
 
+### 2026-12-20 安装包 smoke 验证接入
+- Windows 发布工作流在上传 artifact 前运行 `test-bundled-sidecar.ps1` 的 `--verify-installed-pair`、宿主版本/通道/状态目录隔离与 named-pipe 健康检查，并运行 `test-windows-packages.ps1` 覆盖 clean NSIS 安装、覆盖升级、engine/runtime 文件一致性与配置保留。
+
 ### 2026-12-20 CI 安装包门禁验证
 - Windows workflow 已在分支 `agarcabin/fix-startup-engine-mismatch` 完成 Python、privacy gate、前端与 Rust 校验。发布阶段继续校验 engine，排除上游 CPython 标准库样例文本，避免把 runtime 文档误报为项目隐私发现。
 

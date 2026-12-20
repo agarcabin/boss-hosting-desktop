@@ -225,6 +225,23 @@ jobs:
 
           Get-ChildItem -Path $releaseOut -File | Format-Table Name, Length -AutoSize
 
+      - name: Smoke-test installed pair and bundled sidecar
+        timeout-minutes: 20
+        env:
+          ARTIFACT_VERSION: ${{ steps.meta.outputs.artifact_version }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: |
+          $state = Join-Path $env:RUNNER_TEMP "boss-sidecar-smoke-$([guid]::NewGuid().ToString('N'))"
+          New-Item -ItemType Directory -Path $state | Out-Null
+          ./scripts/test-bundled-sidecar.ps1 -Bundle (Join-Path $PWD "dist/windows-stage") -State $state -Version $env:ARTIFACT_VERSION -Channel $env:RELEASE_CHANNEL
+
+      - name: Smoke-test clean NSIS install and overlay upgrade
+        timeout-minutes: 20
+        env:
+          ARTIFACT_VERSION: ${{ steps.meta.outputs.artifact_version }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+        run: ./scripts/test-windows-packages.ps1 -Artifacts (Join-Path $PWD "release-artifacts") -Version $env:ARTIFACT_VERSION -Channel $env:RELEASE_CHANNEL
+
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
         with:
