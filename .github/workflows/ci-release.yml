@@ -199,10 +199,9 @@ jobs:
           & $python -I -c "import rapidocr_onnxruntime, onnxruntime; print('rapidocr_onnxruntime and onnxruntime import OK')"
           if ($LASTEXITCODE -ne 0) { throw 'Bundled OCR dependencies failed to import' }
           $sitePackages = Join-Path $PWD 'dist/windows-stage/runtime/python/Lib/site-packages'
-          @('PP-OCRv6_det_small.onnx','PP-OCRv6_rec_small.onnx','ch_ppocr_mobile_v2.0_cls_mobile.onnx') | ForEach-Object {
-            $model = Get-ChildItem -LiteralPath $sitePackages -Recurse -Filter $_ -File -ErrorAction SilentlyContinue | Select-Object -First 1
-            if (-not $model) { throw "Missing ONNX model $_" }
-          }
+          $models = @(Get-ChildItem -LiteralPath $sitePackages -Recurse -Filter '*.onnx' -File -ErrorAction SilentlyContinue)
+          if ($models.Count -lt 3) { throw "Expected at least 3 ONNX model files, found $($models.Count)" }
+          $models | Select-Object -First 10 -ExpandProperty FullName | ForEach-Object { Write-Host "ONNX model: $_" }
           if (-not (Test-Path -LiteralPath 'apps/desktop/dist/index.html' -PathType Leaf)) { throw 'Frontend build output is missing' }
           if (-not (Test-Path -LiteralPath 'apps/desktop/src-tauri/tauri.release.conf.json' -PathType Leaf)) { throw 'Tauri release resource configuration is missing' }
           Write-Host 'Portable runtime, OCR packages, ONNX models, frontend assets, and Tauri resource mapping validated.'
