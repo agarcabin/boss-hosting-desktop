@@ -392,10 +392,16 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $repo = '${{ github.repository }}'
           $tag = 'v1.6.0'
-          gh release view $tag --repo $repo *> $null
-          if ($LASTEXITCODE -eq 0) { throw "Release $tag already exists" }
-          gh api "repos/$repo/git/ref/tags/$tag" *> $null
-          if ($LASTEXITCODE -eq 0) { throw "Tag $tag already exists" }
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          foreach ($uri in @("https://api.github.com/repos/$repo/releases/tags/$tag", "https://api.github.com/repos/$repo/git/ref/tags/$tag")) {
+            try {
+              Invoke-RestMethod -Headers $headers -Uri $uri -Method Get | Out-Null
+              throw "Release or tag $tag already exists"
+            } catch {
+              $status = $_.Exception.Response.StatusCode.value__
+              if ($status -ne 404) { throw }
+            }
+          }
 
           $root = (Resolve-Path 'release-artifacts').ProviderPath
           $setup = Join-Path $root 'BossHostingDesktop-Setup-1.6.0-x64.exe'
