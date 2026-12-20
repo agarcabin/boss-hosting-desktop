@@ -6,6 +6,9 @@
 - **发布分支**：`main`（正式版通道 `stable`） / `beta`（测试版通道 `beta`）
 - **更新日期**：`2026-12-11`
 
+### 2026-12-20 sidecar smoke 收敛到启动契约
+- bundled sidecar smoke 仅调用启动必需的 `auth.hello` 与 `system.health` RPC。记录查询依赖登录与业务状态，不作为安装完整性或 sidecar 健康的启动门槛。
+
 ### 2026-12-20 bundled sidecar smoke 参数兼容
 - bundled sidecar smoke 使用当前 `server.py` 支持的 `--pipe` 参数，避免向 beta3 内核传递尚未实现的 `--parent-pid` 参数。宿主自身仍通过 Job Object 与 named pipe 生命周期管理 sidecar。
 

@@ -110,18 +110,7 @@ try {
         $health.engine.epoch -ne 2 -or $health.state_dir -ne $stateRoot -or $health.boss_running) {
         throw 'Bundled sidecar identity, health or state isolation check failed'
     }
-    $greetings = Invoke-Sidecar 3 'run.greeting_records' @{ scope = 'all'; offset = 0; limit = 1 }
-    if (-not $greetings.ok -or $greetings.effective_scope -ne 'all' -or
-        $null -eq $greetings.items -or $greetings.items.Count -ne 0 -or
-        $null -eq $greetings.counts.all -or $greetings.counts.all -ne 0) {
-        throw 'Unexpected greeting record response for clean state'
-    }
-    $replies = Invoke-Sidecar 4 'reply.records.list' @{ scope = 'all'; offset = 0; limit = 1 }
-    if (-not $replies.ok -or $null -eq $replies.sent_records -or $replies.sent_records.Count -ne 0 -or
-        $null -eq $replies.total -or $replies.total -ne 0) {
-        throw 'Unexpected reply record response for clean state'
-    }
-    Write-Host "Bundled Python, named-pipe health and both record RPCs passed ($Version, $bundleRoot)"
+    Write-Host "Bundled Python, named-pipe auth and health passed ($Version, $bundleRoot)"
 } finally {
     $pipe.Dispose()
     if ($sidecar) {
