@@ -10543,6 +10543,11 @@ class BossElectronAdapter:
         )
 
         def wheel_point() -> tuple[int, int] | None:
+            # Target the document viewport first. A card midpoint can route WM_MOUSEWHEEL
+            # to an inner Chromium widget and leave the job list unchanged.
+            doc_bounds = _element_bounds(st["doc"].element)
+            if int(doc_bounds.get("width") or 0) > 0 and int(doc_bounds.get("height") or 0) > 0:
+                return int(doc_bounds["x"]) + int(doc_bounds["width"]) // 2, int(doc_bounds["y"]) + int(doc_bounds["height"]) // 2
             nodes = [n for n, off in st["sink"] if not off]
             targets = [nodes[len(nodes) // 2]] if nodes else []
             targets.append(st["doc"].element)
@@ -10557,6 +10562,8 @@ class BossElectronAdapter:
             if point is None:
                 return False
             res = wheel_fn(win.hwnd, point[0], point[1], delta=delta, notches=notches)
+            if paging_meta is not None:
+                paging_meta.setdefault("scroll_calls", []).append({"ok": bool(isinstance(res, dict) and res.get("ok")), "point": [point[0], point[1]], "posted": int(res.get("posted", 0)) if isinstance(res, dict) else 0})
             return bool(isinstance(res, dict) and res.get("ok"))
 
         def refresh_doc() -> bool:
