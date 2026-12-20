@@ -10716,6 +10716,7 @@ class BossElectronAdapter:
            top-right「全部职位」dropdown as a fallback.
         4. Fallback: Recommend job selector dropdown or active recommend header.
         """
+        fetch_started = self._monotonic()
         state_info = self.detect_state(ax_timeout_s=0.35)
         state_name = str(state_info.get("state") or "not_running")
         abort = _detect_state_chat_abort_reason(state_info)
@@ -10870,7 +10871,7 @@ class BossElectronAdapter:
                 if include_closed
                 else [j for j in job_list_items if is_open_boss_job(j)]
             )
-            if include_data_dropdown and not has_primary_jobs:
+            if include_data_dropdown:
                 if win is not None and backend is not None and unsafe(self.discover_documents(win.hwnd, timeout_s=0.25)):
                     return {"ok": False, "code": "boss_operation_blocked", "jobs": []}
                 open_data_doc = self._find_doc_matching(
@@ -10930,7 +10931,17 @@ class BossElectronAdapter:
                     except Exception:
                         pass
 
+        # Read recommendation selector as a third cross-check source and merge all sources.
+        recommend_items: list[dict[str, Any]] = []
+        rec_doc = layers.recommend_frame or layers.client_host
+        if rec_doc is not None and rec_doc.element is not None:
+            recommend_items = extract_published_jobs_from_document(
+                rec_doc.element, walker=walker, doc_url=rec_doc.url
+            )
+            if recommend_items:
+                sources_used.append("recommend_dropdown")
         extracted = merge_boss_published_jobs(job_list_items, data_dropdown_items)
+        extracted = merge_boss_published_jobs(extracted, recommend_items)
         source_used = sources_used[0] if sources_used else "none"
 
         # 3) Fallback: Recommend job selector dropdown or active recommend header
@@ -10964,6 +10975,18 @@ class BossElectronAdapter:
         closed_jobs = [j for j in extracted if not is_open_boss_job(j)]
         returned_jobs = extracted if include_closed else active_jobs
         paging_incomplete = bool(paging_meta) and not paging_meta.get("complete", True)
+        source_counts = {
+            "job_management": len([j for j in job_list_items if include_closed or is_open_boss_job(j)]),
+            "data_recruit_dropdown": len([j for j in data_dropdown_items if include_closed or is_open_boss_job(j)]),
+            "recommend_dropdown": len([j for j in recommend_items if include_closed or is_open_boss_job(j)]),
+        }
+        source_summary = (
+            f"sources=job_management:{source_counts['job_management']},"
+            f"data_recruit_dropdown:{source_counts['data_recruit_dropdown']},"
+            f"recommend_dropdown:{source_counts['recommend_dropdown']};merged:{len(returned_jobs)};"
+            f"elapsed_ms:{int((self._monotonic() - fetch_started) * 1000)};"
+            f"paged:{bool(paging_meta.get('pages', 0) > 1)}"
+        )
 
         return {
             "ok": True,
@@ -10977,6 +11000,8 @@ class BossElectronAdapter:
                 else "当前未在 BOSS 工作台读取到已发布岗位，请确认已发布在招职位或进入「职位管理」后点击重试"
             ),
             "paging": dict(paging_meta),
+            "source_counts": source_counts,
+            "source_summary": source_summary,
             "action_hint": "" if returned_jobs else "open_boss_jobs",
             "source": source_used,
             "sources": sources_used,
