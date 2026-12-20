@@ -12,6 +12,12 @@ on:
       - main
       - beta
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the validated v1.6.0 stable release
+        required: true
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -358,3 +364,62 @@ jobs:
           files: release-artifacts/*
           prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
+
+  publish-release:
+    name: Publish v1.6.0 GitHub Release
+    needs:
+      - verify
+      - frontend-tests
+      - package-release
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download validated Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: boss-hosting-desktop-windows-x64
+          path: release-artifacts
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Validate v1.6.0 release payload and uniqueness
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $repo = '${{ github.repository }}'
+          $tag = 'v1.6.0'
+          gh release view $tag --repo $repo *> $null
+          if ($LASTEXITCODE -eq 0) { throw "Release $tag already exists" }
+          gh api "repos/$repo/git/ref/tags/$tag" *> $null
+          if ($LASTEXITCODE -eq 0) { throw "Tag $tag already exists" }
+
+          $root = (Resolve-Path 'release-artifacts').ProviderPath
+          $setup = Join-Path $root 'BossHostingDesktop-Setup-1.6.0-x64.exe'
+          $checksumFile = "$setup.sha256"
+          $manifestFile = Join-Path $root 'release-manifest.json'
+          foreach ($path in @($setup, $checksumFile, $manifestFile)) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing release payload: $path" }
+          }
+          $manifest = Get-Content -Raw -LiteralPath $manifestFile | ConvertFrom-Json
+          if ($manifest.version -cne '1.6.0' -or $manifest.channel -cne 'stable' -or $manifest.epoch -ne 2) { throw 'Release manifest metadata mismatch' }
+          $actual = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLowerInvariant()
+          $declared = (Get-Content -Raw -LiteralPath $checksumFile).Trim()
+          if ($declared -cne "$actual  BossHostingDesktop-Setup-1.6.0-x64.exe") { throw 'Setup SHA-256 sidecar mismatch' }
+          Write-Host "Setup SHA-256: $actual"
+
+      - name: Create v1.6.0 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.6.0
+          target_commitish: ${{ github.sha }}
+          name: 招呼托管桌面端 v1.6.0
+          prerelease: false
+          generate_release_notes: false
+          files: |
+            release-artifacts/BossHostingDesktop-Setup-1.6.0-x64.exe
+            release-artifacts/BossHostingDesktop-Setup-1.6.0-x64.exe.sha256
+            release-artifacts/release-manifest.json
