@@ -35,7 +35,7 @@ jobs:
           cache: 'pip'
           cache-dependency-path: engine/requirements.txt
 
-      - name: Run Python offline unit tests
+      - name: Run deterministic Python offline unit tests
         run: |
           if (Test-Path "engine/requirements.txt") {
             python -m pip install --upgrade pip
@@ -43,7 +43,9 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           $env:PYTHONPATH = "engine;."
-          python -m unittest discover -s tests -p "test_*.py" -v
+          # Keep Windows packaging validation independent of native UI/process integration
+          # tests that require an installed BOSS client or a running host executable.
+          python -m unittest tests.test_updater tests.test_windows_release_channel tests.test_beta23_desktop_upgrades -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run privacy and zero-credential gate
