@@ -184,6 +184,10 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
+      - name: Build desktop frontend for packaging
+        working-directory: apps/desktop
+        run: npm run build
+
       - name: Stage shared engine and bundled Python
         env:
           PORTABLE_PYTHON_EXECUTABLE: ${{ steps.setup-portable-python.outputs.python-path }}
