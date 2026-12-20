@@ -740,7 +740,7 @@ class Beta23VersionAlignmentTests(unittest.TestCase):
         self.assertEqual(updater_mod.APP_VERSION, expected)
         ver_json = json.loads((REPO_ROOT / "engine" / "version.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(ver_json["version"], expected)
-        self.assertEqual(ver_json["channel"], "beta")
+        self.assertEqual(ver_json["channel"], "stable")
         self.assertEqual(ver_json["epoch"], 2)
 
         pkg = json.loads((REPO_ROOT / "apps" / "desktop" / "package.json").read_text(encoding="utf-8-sig"))
