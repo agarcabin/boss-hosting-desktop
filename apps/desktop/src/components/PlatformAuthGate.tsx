@@ -376,7 +376,9 @@ export function PlatformAuthGate({
             className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}
             title={`当前版本 v${appVersion}（${releaseChannel === 'beta' ? '测试版通道 beta' : '正式版通道 stable'}）`}
           >
-            {releaseChannel === 'beta' ? `v${appVersion}-beta` : `v${appVersion}`}
+            {releaseChannel === 'beta' && !appVersion.includes('-beta')
+              ? `v${appVersion}-beta`
+              : `v${appVersion}`}
           </span>
         </div>
         <div className="auth-titlebar__controls">

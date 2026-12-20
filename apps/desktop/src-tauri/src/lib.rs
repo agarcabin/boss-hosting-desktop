@@ -317,7 +317,13 @@ fn get_host_info(app: AppHandle, state: State<'_, AppState>) -> HostInfo {
             option_env!("BOSS_HOSTING_RELEASE_CHANNEL")
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| s == "beta" || s == "stable")
-                .unwrap_or_else(|| "stable".to_string())
+                .unwrap_or_else(|| {
+                    if env!("CARGO_PKG_VERSION").contains('-') {
+                        "beta".to_string()
+                    } else {
+                        "stable".to_string()
+                    }
+                })
         });
 
     HostInfo {

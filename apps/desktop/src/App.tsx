@@ -947,7 +947,9 @@ export function App(): React.JSX.Element {
             className={`ver-pill ${releaseChannel === 'beta' ? 'ver-pill--beta' : 'ver-pill--stable'}`}
             title={`当前版本 v${appVersion}（${releaseChannel === 'beta' ? '测试版 beta' : '正式版 stable'}）`}
           >
-            {releaseChannel === 'beta' ? `v${appVersion}-beta` : `v${appVersion}`}
+            {releaseChannel === 'beta' && !appVersion.includes('-beta')
+              ? `v${appVersion}-beta`
+              : `v${appVersion}`}
           </span>
           <span
             className={`conn-capsule ${
