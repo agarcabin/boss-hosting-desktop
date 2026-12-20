@@ -9,6 +9,10 @@
 - **P0/P1 修复集成**：基于正式候选 `2967e7b`，在独立集成分支纳入招呼、遥测与 UI 导航、自动回复修复。
 - **更新日期**：`2026-12-20`
 
+### 2026-12-20 启动安装配对校验修复
+- 桌面宿主启动前固定以 `current_exe` 所在目录作为安装根目录，检查 `.portable-update` 中断标记、`engine/version.json`、内置 Python 与宿主构建时绑定的托管内核源文件摘要。`--verify-installed-pair` 复用同一链路，避免覆盖安装后旧宿主、旧 sidecar 或快捷方式工作目录造成误判。
+- NSIS 发布配置把经过隐私门禁的 `engine/` 与独立 Python runtime 一起写入安装目录，并增加 bundled sidecar 健康检查脚本，覆盖宿主版本、发布通道、epoch、状态目录隔离与 named pipe RPC。
+
 ---
 
 ## 一、文件夹与核心文件说明书
