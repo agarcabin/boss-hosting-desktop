@@ -149,10 +149,9 @@ jobs:
 
       - name: Stage engine and bundled Python runtime
         env:
-          PORTABLE_PYTHON_EXECUTABLE: ${{ steps.setup-python.outputs.python-path }}
           ARTIFACT_VERSION: ${{ steps.meta.outputs.artifact_version }}
           RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
-        run: ./scripts/stage-windows-sidecar.ps1 -Python $env:PORTABLE_PYTHON_EXECUTABLE -Version $env:ARTIFACT_VERSION -Channel $env:RELEASE_CHANNEL
+        run: ./scripts/stage-windows-sidecar.ps1 -Python (Join-Path $env:pythonLocation 'python.exe') -Version $env:ARTIFACT_VERSION -Channel $env:RELEASE_CHANNEL
 
       - name: Build Tauri 2 Windows NSIS installer
         working-directory: apps/desktop
