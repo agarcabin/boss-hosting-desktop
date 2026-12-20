@@ -1,4 +1,4 @@
-"""Stdlib-only Desktop Auto-Updater for Boss Hosting Desktop (v0.0.1+ dual-channel).
+"""Stdlib-only Desktop Auto-Updater for Boss Hosting Desktop (v1.6.1-beta.4+ dual-channel).
 
 Features:
 - Queries cloud ``GET /platform/api/v1/desktop/updates/latest?channel=<stable|beta>&current_version=<ver>``
@@ -9,7 +9,7 @@ Features:
 - **Anti-Rollback Guard against legacy pre-reset v0.1.0**:
   The repository previously published an archived pre-reset ``v0.1.0`` tag (``2026-12-10T10:09:08Z``).
   This updater explicitly rejects legacy pre-reset ``0.1.0`` builds (by version/epoch/cutoff/hash)
-  so ``v0.0.1+`` clients NEVER roll back to the old ``v0.1.0`` archive.
+  so ``v1.6.1-beta.4+`` clients NEVER roll back to the old ``v0.1.0`` archive.
 - Streaming download with progress callback, mandatory SHA-256 checksum verification,
   Zip-Slip-safe portable extraction, Windows safe replace-and-restart script generation
   (waiting for running EXE exit to avoid file-lock failures while preserving bundled ``runtime/``),
@@ -38,8 +38,8 @@ from zipfile import ZipFile
 
 import state_paths
 
-APP_VERSION = "0.0.1"
-DEFAULT_RELEASE_CHANNEL = "stable"
+APP_VERSION = "1.6.1-beta.4"
+DEFAULT_RELEASE_CHANNEL = "beta"
 DEFAULT_GITHUB_REPO = "agarcabin/boss-hosting-desktop"
 DEFAULT_UPDATE_TIMEOUT_SECONDS = 8.0
 DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 120.0
@@ -170,7 +170,7 @@ def is_legacy_archived_release(
 ) -> bool:
     """Return True iff the release candidate is a pre-reset archived v0.1.0 release.
 
-    Guards against accidental rollback when a v0.0.1+ client queries an endpoint or
+    Guards against accidental rollback when a v1.6.1-beta.4+ client queries an endpoint or
     GitHub Releases feed that still lists the archived pre-reset v0.1.0 tag.
     """
     clean_hash = str(sha256 or "").strip().lower()

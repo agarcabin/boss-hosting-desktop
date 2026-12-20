@@ -2,9 +2,12 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **当前版本**：`v0.0.1`（纪元 `epoch: 2`，重新归零起步）
+- **当前版本**：`v1.6.1-beta.4`（纪元 `epoch: 2`，beta 通道）
 - **发布分支**：`main`（正式版通道 `stable`） / `beta`（测试版通道 `beta`）
 - **更新日期**：`2026-12-11`
+
+### 2026-12-21 版本基线恢复至 1.6.1 beta 线
+- 全端版本统一为 `1.6.1-beta.4`，包含前端 package/lock、Cargo、Tauri、Windows manifest、Python sidecar、UI fallback 与发布工作流 artifact version。安装包使用 `BossHostingDesktop-Setup-1.6.1-beta.4-x64.exe` 和 `BossHostingDesktop-1.6.1-beta.4-win64-portable.zip`，启动配对校验与 a1b53e3 岗位下拉修复继续保留。
 
 ### 2026-12-20 sidecar smoke 收敛到启动契约
 - bundled sidecar smoke 仅调用启动必需的 `auth.hello` 与 `system.health` RPC。记录查询依赖登录与业务状态，不作为安装完整性或 sidecar 健康的启动门槛。

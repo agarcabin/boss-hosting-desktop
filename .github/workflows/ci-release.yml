@@ -110,7 +110,7 @@ jobs:
           $ref = "$env:GITHUB_REF"
           $refName = "$env:GITHUB_REF_NAME"
           $channel = "stable"
-          if ($ref -eq "refs/heads/beta" -or $refName -match '-(?:beta|alpha|rc)') {
+          if ($ref -eq "refs/heads/beta" -or $refName -match '-(?:beta|alpha|rc)' -or [string]$pkg.version -match '-beta') {
             $channel = "beta"
           }
           $baseVersion = if ($refName -match '^v(.+)$') { $Matches[1] } else { [string]$pkg.version }

@@ -2307,14 +2307,14 @@ class PlatformClient:
         self,
         *,
         channel: str = "stable",
-        current_version: str = "0.0.1",
+        current_version: str = "1.6.1-beta.4",
     ) -> dict[str, Any]:
         """Query ``GET /api/v1/desktop/updates/latest`` for desktop release metadata."""
         ch = "beta" if str(channel or "").strip().lower() == "beta" else "stable"
         return self._request_json(
             "GET",
             "/desktop/updates/latest",
-            query={"channel": ch, "current_version": str(current_version or "0.0.1").strip()},
+            query={"channel": ch, "current_version": str(current_version or "1.6.1-beta.4").strip()},
             auth_required=False,
         )
 

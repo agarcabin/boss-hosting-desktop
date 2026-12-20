@@ -878,9 +878,9 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = Boolean(bossWindow.is_pinned || bossWindow.mode === 'pinned_split');
-  const appVersion = hostInfo?.app_version ?? '0.0.1';
+  const appVersion = hostInfo?.app_version ?? '1.6.1-beta.4';
   const releaseChannel: 'stable' | 'beta' =
-    hostInfo?.release_channel === 'beta' ? 'beta' : 'stable';
+    hostInfo?.release_channel === 'stable' ? 'stable' : 'beta';
 
   if (autoLoggingIn) {
     return (
