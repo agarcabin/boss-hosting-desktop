@@ -1333,3 +1333,8 @@ Windows PowerShell 5.1 实包复现了旧脚本解锁重试两次后仍缺入口
 - 新增离线全拼/首字母拼音搜索组件 `SearchableSelect`；
 - 实现一键自检真实副屏切屏往返验证与 Parsec VDD 虚拟副屏引导安装；
 - 按 UI/UX Pro Max 极简扁平桌面体系重构核心界面并默认直连云端 `/platform` 接口。
+
+### v1.6.1-beta.2 - multi-source job merge
+
+Job management is authoritative and data and recommendation dropdowns are merged as cross-check sources.
+
