@@ -310,6 +310,7 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
                     "job_title": "数控车床操作工",
                     "effective_source": "local_override" if has_ov else "team_published",
                     "published_version": 4,
+                    "version_label": "v1.3@示例",
                     "override_base_version": 3 if has_ov else None,
                     "has_newer_team_version": bool(has_ov),
                     "effective_config_json": {"meta": {"job_title": "数控车床操作工"}},
@@ -346,6 +347,7 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
                     "job_title": "数控车床操作工",
                     "version": 4,
                     "published_version": 4,
+                    "version_label": "v1.3@示例",
                     "config_json": {"meta": {"job_title": "数控车床操作工"}},
                     "rendered_markdown": state.wordbook_published_markdown,
                     "published_markdown": state.wordbook_published_markdown,
@@ -2014,7 +2016,8 @@ class PlatformClientAndSyncTests(unittest.TestCase):
                     self.assertFalse(wb_published["is_personal_override"])
                     self.assertEqual(wb_published["source"], "team_published")
                     self.assertEqual(wb_published["published_version"], 4)
-                    self.assertIn("正式版 v4", wb_published["display_label"])
+                    self.assertIn("正式版 v1.3", wb_published["display_label"])
+                    self.assertNotIn("v4", wb_published["display_label"])
                     self.assertNotIn("五轴加工", Path(wb_published["cache_path"]).read_text(encoding="utf-8"))
                 finally:
                     client_conn.close()

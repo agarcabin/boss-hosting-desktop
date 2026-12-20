@@ -23,15 +23,20 @@ use tauri::{AppHandle, Emitter, Runtime};
 pub const MAX_RESTART_ATTEMPTS: u32 = 3;
 pub const RPC_TIMEOUT_SECS: u64 = 30;
 pub const LONG_RPC_TIMEOUT_SECS: u64 = 120;
+/// BOSS job reading pages through long lists (12–30+ jobs) and the one-click self-check embeds it,
+/// so both get an elastic 4-minute budget instead of a fixed 120s cut-off.
+pub const JOB_PAGING_RPC_TIMEOUT_SECS: u64 = 240;
 
 /// Resolve the RPC timeout for a given JSON-RPC method.
-/// UIA scraping, full self-check, virtual display setup, and update downloads
-/// receive a 120s budget. Record reads surface queue or transport delays sooner.
+/// UIA scraping, virtual display setup, and update downloads receive a 120s budget;
+/// the paged BOSS job read and the self-check receive 240s.
+/// Record reads surface queue or transport delays sooner.
 pub fn rpc_timeout_for_method(method: &str) -> Duration {
     match method {
-        "system.self_check"
-        | "boss.fetch_published_jobs"
-        | "boss.fetch_daily_performance"
+        "system.self_check" | "boss.fetch_published_jobs" => {
+            Duration::from_secs(JOB_PAGING_RPC_TIMEOUT_SECS)
+        }
+        "boss.fetch_daily_performance"
         | "boss.sync_yesterday_performance"
         | "display.install_virtual_display"
         | "display.verify_switch"
@@ -964,9 +969,14 @@ mod tests {
 
     #[test]
     fn test_rpc_timeout_for_method_grants_two_minutes_to_long_running_rpcs() {
+        for paging_method in ["system.self_check", "boss.fetch_published_jobs"] {
+            assert_eq!(
+                rpc_timeout_for_method(paging_method),
+                Duration::from_secs(240),
+                "expected 240s timeout for {paging_method}"
+            );
+        }
         for long_method in [
-            "system.self_check",
-            "boss.fetch_published_jobs",
             "boss.fetch_daily_performance",
             "boss.sync_yesterday_performance",
             "display.install_virtual_display",

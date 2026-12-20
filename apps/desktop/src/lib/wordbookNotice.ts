@@ -1,10 +1,42 @@
 import type { SelectorWordbookInfo } from '../types/ipc';
 
+/**
+ * Website wordbook labels look like `v1.2` or `v1.2@作者`; the trailing `@作者` is shown
+ * separately on the web, so desktop UI only shows `vX.Y`. The integer `version` /
+ * `published_version` is a database revision counter, never a display label.
+ */
+export const LEGACY_WORDBOOK_VERSION_LABEL = 'v1.0';
+const WORDBOOK_LABEL_RE = /^[vV]?\s*(\d+)\.(\d+)(?:\s*@.*)?$/;
+
+/** Normalise a cloud label to `vX.Y`; returns '' for empty / bare-integer / malformed text. */
+export function normalizeWordbookVersionLabel(raw: string | null | undefined): string {
+  const text = (raw ?? '').trim();
+  if (!text) return '';
+  const m = WORDBOOK_LABEL_RE.exec(text);
+  if (!m) return '';
+  let major = Number(m[1]);
+  let minor = Number(m[2]);
+  if (minor >= 10) {
+    major += Math.floor(minor / 10);
+    minor %= 10;
+  }
+  return `v${major}.${minor}`;
+}
+
+function hasAnyVersionSignal(book: WordbookVersionLike): boolean {
+  const num = (v: number | null | undefined) => typeof v === 'number' && Number.isFinite(v) && v > 0;
+  return (
+    Boolean((book.version_label ?? '').trim()) ||
+    Boolean((book.active_version ?? '').trim()) ||
+    num(book.published_version) ||
+    num(book.version)
+  );
+}
+
 export function mappingWordbookLabel(book: SelectorWordbookInfo | null): string {
   if (!book) return '无词库';
   if (book.effective_source === 'personal_override') return '词库 · 个人草稿';
-  const realLabel = (book.version_label ?? book.active_version ?? '').trim();
-  return realLabel ? `词库 ${/^v/i.test(realLabel) ? realLabel : `v${realLabel}`}` : '词库就绪';
+  return `词库 ${resolveWordbookVersionText(book, LEGACY_WORDBOOK_VERSION_LABEL)}`;
 }
 
 export interface WordbookVersionLike {
@@ -15,28 +47,46 @@ export interface WordbookVersionLike {
 }
 
 /**
- * Resolve the real cloud wordbook version label for UI display.
- * Prefers `version_label` / `active_version` returned by the cloud platform;
- * returns `fallback` (`未同步` / `—`) when unsynced rather than synthesizing a schema `v2`.
+ * Resolve the real cloud wordbook version label for UI display (`v1.2`).
+ * Prefers `version_label` / `active_version`; a book that only carries the integer revision
+ * falls back to the website's legacy `v1.0`; a missing book returns `fallback`.
  */
 export function resolveWordbookVersionText(
   book: WordbookVersionLike | null | undefined,
   fallback: string = '未同步',
 ): string {
   if (!book) return fallback;
-  const rawLabel = (book.version_label ?? book.active_version ?? '').trim();
-  if (rawLabel) {
-    return /^v/i.test(rawLabel) ? `v${rawLabel.slice(1)}` : `v${rawLabel}`;
-  }
-  const num = book.published_version;
-  if (typeof num === 'number' && Number.isFinite(num) && num > 0) {
-    return `v${Math.floor(num)}`;
-  }
-  return fallback;
+  const label =
+    normalizeWordbookVersionLabel(book.version_label) ||
+    normalizeWordbookVersionLabel(book.active_version);
+  if (label) return label;
+  return hasAnyVersionSignal(book) ? LEGACY_WORDBOOK_VERSION_LABEL : fallback;
 }
 
 import type { EffectiveWordbookInfo, SyncedWordbookItem } from '../types/ipc';
 import { DEFAULT_WEB_PLATFORM_BASE_URL } from './authLinks.ts';
+
+/** Source text for the active wordbook in HR-facing summaries (never exposes revision integers). */
+export function describeActiveWordbookSource(
+  book: (WordbookVersionLike & {
+    is_personal_override?: boolean;
+    effective_source?: string | null;
+    override_base_version?: number | null;
+    override_base_version_label?: string | null;
+  }) | null | undefined,
+  fallback: string,
+): string {
+  if (!book) return fallback;
+  const teamLabel = resolveWordbookVersionText(book, LEGACY_WORDBOOK_VERSION_LABEL);
+  const personal = Boolean(book.is_personal_override) || book.effective_source === 'personal_override';
+  if (!personal) return `云端实时词库（正式版 ${teamLabel}）`;
+  const baseLabel =
+    normalizeWordbookVersionLabel(book.override_base_version_label) ||
+    (book.override_base_version == null || book.override_base_version === book.published_version
+      ? teamLabel
+      : '');
+  return baseLabel ? `云端实时词库（个人草稿 · 基 ${baseLabel}）` : '云端实时词库（个人草稿）';
+}
 
 export interface WordbookVersionNoticeModel {
   key: string;
@@ -55,15 +105,10 @@ export function formatWordbookVersionLabel(
   versionLabel?: string | null,
   publishedVersion?: number | null,
 ): string {
-  const raw = (versionLabel ?? '').trim();
-  if (raw) {
-    return /^v/i.test(raw) ? `v${raw.slice(1)}` : `v${raw}`;
-  }
-  const num =
-    typeof publishedVersion === 'number' && Number.isFinite(publishedVersion) && publishedVersion > 0
-      ? Math.floor(publishedVersion)
-      : 1;
-  return `v${num}`;
+  return resolveWordbookVersionText(
+    { version_label: versionLabel, published_version: publishedVersion },
+    LEGACY_WORDBOOK_VERSION_LABEL,
+  );
 }
 
 /**

@@ -722,6 +722,47 @@ def _parse_version_tuple(label: str, fallback_int: int) -> tuple[int, ...]:
     return (int(fallback_int),)
 
 
+_WORDBOOK_LABEL_RE = re.compile(r"^[vV]?\s*(\d+)\.(\d+)(?:\s*@.*)?$")
+# The web platform upgrades empty / malformed legacy labels to ``v1.0`` (see
+# ``backend.wordbook_diff.normalize_version_label``); the desktop mirrors it.
+LEGACY_WORDBOOK_VERSION_LABEL = "v1.0"
+
+
+def normalize_wordbook_version_label(label: Any) -> str:
+    """Return the web-facing ``vX.Y`` label (author suffix stripped) or ``""``.
+
+    The integer ``version`` / ``published_version`` is a database revision
+    counter and is never a display label, so bare integers (``2`` / ``v2``) and
+    any other malformed text normalise to ``""`` (caller decides the fallback).
+    """
+    raw = str(label or "").strip()
+    if not raw:
+        return ""
+    m = _WORDBOOK_LABEL_RE.match(raw)
+    if not m:
+        return ""
+    major, minor = int(m.group(1)), int(m.group(2))
+    if minor >= 10:
+        major += minor // 10
+        minor = minor % 10
+    return f"v{major}.{minor}"
+
+
+def _wordbook_override_base_label(item: dict[str, Any], base_version: Any) -> str:
+    """Real web label for a personal draft's base revision, or ``""`` if unknown."""
+    direct = normalize_wordbook_version_label(item.get("override_base_version_label"))
+    if direct:
+        return direct
+    versions = item.get("versions")
+    if isinstance(versions, list) and base_version is not None:
+        for row in versions:
+            if isinstance(row, dict) and str(row.get("version")) == str(base_version):
+                lbl = normalize_wordbook_version_label(row.get("version_label"))
+                if lbl:
+                    return lbl
+    return ""
+
+
 def _extract_wordbook_version_meta(item: dict[str, Any]) -> tuple[int, str]:
     raw_pub = item.get("published_version")
     raw_ver = item.get("version")
@@ -733,8 +774,8 @@ def _extract_wordbook_version_meta(item: dict[str, Any]) -> tuple[int, str]:
         "active_version",
         "lexicon_version",
     ):
-        cand = str(item.get(label_key) or "").strip()
-        if cand and "/" not in cand:
+        cand = normalize_wordbook_version_label(item.get(label_key))
+        if cand:
             raw_label = cand
             break
 
@@ -756,12 +797,15 @@ def _extract_wordbook_version_meta(item: dict[str, Any]) -> tuple[int, str]:
             break
 
     if raw_label:
-        norm_label = raw_label if raw_label.lower().startswith("v") else f"v{raw_label}"
-    elif isinstance(raw_ver, str) and "." in raw_ver.strip():
-        cleaned = raw_ver.strip()
-        norm_label = cleaned if cleaned.lower().startswith("v") else f"v{cleaned}"
-    elif has_numeric_version:
-        norm_label = f"v{pub_int}"
+        norm_label = raw_label
+    elif isinstance(raw_ver, str) and normalize_wordbook_version_label(raw_ver):
+        norm_label = normalize_wordbook_version_label(raw_ver)
+    elif has_numeric_version or any(
+        str(item.get(k) or "").strip()
+        for k in ("version_label", "published_version_label", "active_version_label", "active_version", "lexicon_version")
+    ):
+        # Revision counter only (or a malformed label): never synthesise ``v<n>``.
+        norm_label = LEGACY_WORDBOOK_VERSION_LABEL
     else:
         norm_label = ""
     return pub_int, norm_label
@@ -1825,10 +1869,14 @@ class PlatformClient:
                     or book.get("version_label")
                     or book.get("active_version")
                 )
-                if isinstance(label, str) and label.strip():
-                    norm_lbl = label.strip()
-                    book["version_label"] = norm_lbl if norm_lbl.lower().startswith("v") else f"v{norm_lbl}"
-                    book["active_version"] = book["version_label"]
+                # The website normalises labels to ``vX.Y[@author]``; ``version`` is only
+                # the integer revision counter and must never become ``v<n>`` in the UI.
+                norm_lbl = normalize_wordbook_version_label(label)
+                if norm_lbl:
+                    book["version_label"] = norm_lbl
+                    book["active_version"] = norm_lbl
+                # No canonical label: leave the entry alone; the UI falls back to the website's
+                # ``v1.0`` and never renders the integer ``version`` revision counter.
                 if source in ("local_override", "personal_override") or info.get("has_my_override"):
                     book["effective_source"] = "personal_override"
                 elif source == "team_published":
@@ -2225,6 +2273,9 @@ class PlatformClient:
             item["published_version"] = pub_ver
             item["version_label"] = ver_label
             item["active_version"] = ver_label
+            item["override_base_version_label"] = _wordbook_override_base_label(item, ov_base) or (
+                ver_label if (ov_base is None or int(ov_base) == pub_ver) else ""
+            )
             item["version_changed"] = bool(ver_check["version_changed"])
             item["previous_published_version"] = ver_check["previous_published_version"]
             item["previous_version_label"] = ver_check["previous_version_label"]
@@ -2704,14 +2755,15 @@ class PlatformClient:
         pub_ver_int, version_label = _extract_wordbook_version_meta(
             {**matched, "published_version": published_version}
         )
-        base_label = str(matched.get("override_base_version_label") or "").strip()
-        if not base_label:
-            if override_base_version is not None and override_base_version != pub_ver_int:
-                base_label = f"v{override_base_version}"
-            else:
-                base_label = version_label or (f"v{override_base_version or pub_ver_int}")
+        base_label = _wordbook_override_base_label(matched, override_base_version)
+        if not base_label and (override_base_version is None or override_base_version == pub_ver_int):
+            base_label = version_label
+        if is_personal:
+            personal_text = f"个人草稿 · 基 {base_label}" if base_label else "个人草稿"
+        else:
+            personal_text = ""
         display_label = (
-            f"云端实时词库（个人草稿 · 基 {base_label}）"
+            f"云端实时词库（{personal_text}）"
             if is_personal
             else (
                 f"云端实时词库（正式版 {version_label}）"
@@ -2746,6 +2798,7 @@ class PlatformClient:
             "previous_version_label": ver_check["previous_version_label"],
             "version_changed": bool(ver_check["version_changed"]),
             "override_base_version": override_base_version,
+            "override_base_version_label": base_label,
             "has_newer_team_version": effective_has_newer,
             "override_note": override_note,
             "display_label": display_label,
@@ -3969,7 +4022,9 @@ class PlatformClient:
                     if isinstance(k, str) and isinstance(v, dict):
                         loaded[k] = {
                             "published_version": int(v.get("published_version") or 1),
-                            "version_label": str(v.get("version_label") or f"v{int(v.get('published_version') or 1)}"),
+                            # Older builds persisted the integer revision as ``v<n>``; drop it
+                            # so it is never shown or compared as a real web label.
+                            "version_label": normalize_wordbook_version_label(v.get("version_label")),
                             "updated_at": str(v.get("updated_at") or ""),
                         }
                 with self._lock:

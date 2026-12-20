@@ -2414,7 +2414,7 @@ class SidecarServer:
             samples = raw.get("samples_ms") if isinstance(raw, dict) else raw
             if not isinstance(samples, list):
                 return []
-            cleaned = [int(v) for v in samples if isinstance(v, (int, float)) and 0 < int(v) <= 120000]
+            cleaned = [int(v) for v in samples if isinstance(v, (int, float)) and 0 < int(v) <= 240000]
             return cleaned[-_MAX_BOSS_JOBS_FETCH_TIMING_SAMPLES:]
         except Exception:
             return []
@@ -2451,7 +2451,7 @@ class SidecarServer:
         median_ms = ordered[mid] if n % 2 == 1 else int(round((ordered[mid - 1] + ordered[mid]) / 2.0))
         p90_idx = min(n - 1, max(0, int(round(0.9 * (n - 1)))))
         p90_ms = ordered[p90_idx]
-        recommended_ms = max(1200, min(15000, int(round(avg_ms * 1.15))))
+        recommended_ms = max(1200, min(30000, int(round(avg_ms * 1.15))))
         return {
             "sample_count": n,
             "avg_ms": avg_ms,
@@ -2472,7 +2472,7 @@ class SidecarServer:
         with self._lock:
             samples = list(getattr(self, "_fetch_jobs_durations_ms", []) or [])
             if ok and duration_ms > 0:
-                samples.append(min(120000, int(duration_ms)))
+                samples.append(min(240000, int(duration_ms)))
                 samples = samples[-_MAX_BOSS_JOBS_FETCH_TIMING_SAMPLES:]
                 self._fetch_jobs_durations_ms = samples
                 to_save = list(samples)
@@ -2600,6 +2600,8 @@ class SidecarServer:
                 )
                 if result.get("ok") and result.get("code") == "ok" and result["jobs"]:
                     result["message"] = f"已拉取 {len(result['jobs'])} 个 BOSS 已发布岗位"
+                    if (result.get("paging") or {}).get("complete") is False:
+                        result["message"] += "（岗位列表可能未读完，请稍后再拉取一次）"
             published_jobs = list(result.get("jobs") or [])
             with self._lock:
                 self._published_jobs = published_jobs

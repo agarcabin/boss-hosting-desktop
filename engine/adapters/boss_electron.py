@@ -4078,8 +4078,13 @@ def extract_published_jobs_from_document(
     *,
     walker: Any = None,
     doc_url: str = "",
+    card_sink: list[tuple[Any, bool]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Extract published BOSS jobs from a Job Management or Data-Recruit/Recommend UIA3 document."""
+    """Extract published BOSS jobs from a Job Management or Data-Recruit/Recommend UIA3 document.
+
+    ``card_sink`` (optional) receives ``(card_node, is_offscreen)`` for every Job Management card
+    container in document order, so a pager can scroll a specific card into view.
+    """
     if not _is_live_element(doc_element):
         return []
 
@@ -4093,7 +4098,11 @@ def extract_published_jobs_from_document(
     if is_job_list or not url_lower:
         def _walk_job_cards(node: Any, budget: list[int]) -> bool:
             """Return True if ``node`` or any descendant yielded a parsed job card."""
-            if budget[0] <= 0 or not _is_live_element(node) or _element_is_offscreen(node):
+            if budget[0] <= 0 or not _is_live_element(node):
+                return False
+            if _element_is_offscreen(node):
+                if card_sink is not None and "job-item-container" in _element_class_name(node).split():
+                    card_sink.append((node, True))
                 return False
             budget[0] -= 1
             if "job-item-container" in _element_class_name(node).split():
@@ -4101,6 +4110,8 @@ def extract_published_jobs_from_document(
                 parsed = parse_boss_published_job_card(tokens, title_candidates=title_cands) if matched else None
                 if parsed is not None:
                     jobs.append(_set_published_job_identity(parsed, _published_job_id(node, walker)))
+                    if card_sink is not None:
+                        card_sink.append((node, False))
                     return True
             children = iter_raw_children(node, walker)
             child_found = False
@@ -4114,10 +4125,12 @@ def extract_published_jobs_from_document(
                 parsed = parse_boss_published_job_card(tokens, title_candidates=title_cands)
                 if parsed is not None:
                     jobs.append(_set_published_job_identity(parsed, _published_job_id(node, walker)))
+                    if card_sink is not None:
+                        card_sink.append((node, False))
                     return True
             return False
 
-        _walk_job_cards(doc_element, [2200])
+        _walk_job_cards(doc_element, [6000])
 
     if jobs or is_job_list:
         return merge_boss_published_jobs(jobs, [])
@@ -8967,6 +8980,56 @@ class BossElectronAdapter:
                         chosen = opt
                 return chosen
 
+            def _page_dropdown_for_target(
+                opts: list[dict[str, Any]],
+                cur_rec_doc: Any,
+                sel_el: Any,
+                cur_walker: Any,
+            ) -> tuple[list[dict[str, Any]], Any, dict[str, Any] | None]:
+                win_dd = getattr(self, "bound_window", None)
+                wheel = getattr(getattr(self, "backend", None), "scroll_render_point_wheel", None)
+                if win_dd is None or not callable(wheel):
+                    return opts, cur_rec_doc, None
+
+                def _key(o: dict[str, Any]) -> str:
+                    return " ".join(str(o.get("label") or "").split()).strip()
+
+                seen = {_key(o) for o in opts}
+                merged_opts = list(opts)
+                cur_opts = list(opts)
+                stagnant = 0
+                for page_no in range(24):
+                    anchor = (cur_opts[-1].get("bounds") or {}) if cur_opts else {}
+                    if int(anchor.get("width") or 0) <= 0 or int(anchor.get("height") or 0) <= 0:
+                        break
+                    cx = int(anchor["x"]) + int(anchor["width"]) // 2
+                    cy = int(anchor["y"]) + int(anchor["height"]) // 2
+                    w_res = wheel(win_dd.hwnd, cx, cy, delta=-120, notches=3)
+                    if not isinstance(w_res, dict) or not w_res.get("ok"):
+                        break
+                    sleep_fn(min(0.35, 0.14 + 0.01 * page_no))
+                    cur_opts = _filter_pre_open_noise(
+                        extract_recommend_job_dropdown_options(
+                            cur_rec_doc.element,
+                            job_selector=sel_el,
+                            walker=cur_walker,
+                            extra_roots=_collect_extra_roots(cur_rec_doc),
+                        ),
+                        pre_open_noise_sigs,
+                    )
+                    if not cur_opts:
+                        break
+                    fresh = [o for o in cur_opts if _key(o) and _key(o) not in seen]
+                    for o in fresh:
+                        seen.add(_key(o))
+                        merged_opts.append(o)
+                    picked = _pick_best_option(cur_opts)
+                    if picked is not None:
+                        return merged_opts, cur_rec_doc, picked
+                    stagnant = 0 if fresh else stagnant + 1
+                    if stagnant >= 2:
+                        break
+                return merged_opts, cur_rec_doc, None
             # Snapshot pre-open candidates BEFORE clicking selector_el so pre-existing page widgets
             # (banners/notices/drawers) can never masquerade as an opened dropdown and skip open_route.
             pre_open_options = extract_recommend_job_dropdown_options(
@@ -9132,6 +9195,15 @@ class BossElectronAdapter:
                 if str(o.get("label") or "").strip()
             ]
             best_opt = _pick_best_option(options)
+            if best_opt is None and options:
+                # Long dropdowns (6–12+ jobs) only render the first screen: page it with background
+                # wheel notches (zero focus steal) until the target shows up or the list ends.
+                options, rec_doc, best_opt = _page_dropdown_for_target(options, rec_doc, selector_el, walker)
+                option_labels = [
+                    " ".join(str(o.get("label") or "").split()).strip()[:120]
+                    for o in options[:40]
+                    if str(o.get("label") or "").strip()
+                ]
             if best_opt is None:
                 # Close dropdown cleanly before returning (Escape first, then selector toggle fallback)
                 closed_dropdown = False
@@ -10058,6 +10130,60 @@ class BossElectronAdapter:
                         return False
         return False
 
+    def _page_data_recruit_dropdown(
+        self,
+        data_doc: DocumentInfo,
+        open_items: list[Any],
+        jobs: list[dict[str, Any]],
+        *,
+        walker: Any = None,
+        include_closed: bool = False,
+        max_pages: int = 24,
+    ) -> list[dict[str, Any]]:
+        """Page the open「全部职位」dropdown with background wheel notches and merge every screen.
+
+        A short dropdown costs one extra read: if the first notch yields nothing new the list is
+        already complete.  Longer lists (12–30+ jobs) are walked until two consecutive pages add
+        nothing, preserving BOSS order and de-duplicating through ``merge_boss_published_jobs``.
+        """
+        win = getattr(self, "bound_window", None)
+        wheel = getattr(getattr(self, "backend", None), "scroll_render_point_wheel", None)
+        if win is None or not callable(wheel) or len(open_items) < 5:
+            # Fast path: a handful of options always fits the dropdown without scrolling.
+            return jobs
+        merged = merge_boss_published_jobs(jobs, [])
+        current = open_items
+        stagnant = 0
+        for page_no in range(max_pages):
+            anchor = _element_bounds(current[-1][1]) if current else {}
+            if int(anchor.get("width") or 0) <= 0 or int(anchor.get("height") or 0) <= 0:
+                break
+            try:
+                w_res = wheel(
+                    win.hwnd,
+                    int(anchor["x"]) + int(anchor["width"]) // 2,
+                    int(anchor["y"]) + int(anchor["height"]) // 2,
+                    delta=-120,
+                    notches=3,
+                )
+            except Exception:
+                break
+            if not isinstance(w_res, dict) or not w_res.get("ok"):
+                break
+            self._sleep(min(0.35, 0.14 + 0.01 * page_no))
+            nxt = _extract_data_recruit_dropdown_elements(
+                data_doc.element, walker=walker, include_closed=include_closed
+            )
+            if not nxt:
+                break
+            before = len(merged)
+            merged = merge_boss_published_jobs(merged + [job for job, _el in nxt], [])
+            current = nxt
+            stagnant = 0 if len(merged) > before else stagnant + 1
+            if stagnant >= (1 if page_no == 0 else 2):
+                break
+        return merged
+
     def _read_data_recruit_dropdown_jobs(
         self,
         data_doc: DocumentInfo,
@@ -10091,6 +10217,9 @@ class BossElectronAdapter:
                 data_doc.element, walker=walker, include_closed=include_closed
             )
             jobs = [job for job, _el in open_items]
+            jobs = self._page_data_recruit_dropdown(
+                data_doc, open_items, jobs, walker=walker, include_closed=include_closed
+            )
         except Exception:
             jobs = []
         finally:
@@ -10099,6 +10228,214 @@ class BossElectronAdapter:
             except Exception:
                 pass
         return jobs
+
+    def _read_job_list_paged(
+        self,
+        doc: DocumentInfo,
+        *,
+        walker: Any,
+        win: Any,
+        allow_navigation: bool,
+        is_unsafe: Callable[[list[DocumentInfo]], Any],
+        paging_meta: dict[str, Any] | None = None,
+        config: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Read every card of the BOSS「职位」list, page by page, in BOSS order.
+
+        Shared by the one-click self-check and the stand-alone「拉取岗位」button (both go through
+        ``fetch_published_jobs``).  Policy lives in :mod:`job_paging`; this method only supplies the
+        UIA callbacks.  Scrolling prefers ``ScrollPattern`` (percent, viewport-sized steps) and falls
+        back to ``ScrollItemPattern`` on the next hidden card, both zero-focus-steal.
+        """
+        from job_paging import PagedJobReader, PageObservation, PagingConfig, next_percent_step
+
+        def observe_doc(current: DocumentInfo) -> tuple[list[dict[str, Any]], list[tuple[Any, bool]]]:
+            sink: list[tuple[Any, bool]] = []
+            with uia_observation(self):
+                cards = extract_published_jobs_from_document(
+                    current.element, walker=walker, doc_url=current.url, card_sink=sink
+                )
+            return cards, sink
+
+        first_cards, first_sink = observe_doc(doc)
+        if not first_cards or not allow_navigation or win is None:
+            return first_cards
+
+        st: dict[str, Any] = {
+            "doc": doc,
+            "sink": first_sink,
+            "pattern": _performance_scroller(doc.element, doc.element, walker),
+            "blocked": False,
+            "lost": False,
+            "fresh": True,
+        }
+        pattern0 = st["pattern"]
+        initial_percent: float | None = None
+        if pattern0 is not None:
+            try:
+                initial_percent = float(pattern0.CurrentVerticalScrollPercent)
+            except Exception:
+                initial_percent = None
+        has_hidden_cards = any(off for _n, off in first_sink)
+        wheel_fn = getattr(getattr(self, "backend", None), "scroll_render_point_wheel", None)
+        # No UIA scroller and no hidden cards in the tree: a list showing fewer than 4 cards always
+        # fits on screen (fast path); longer visible lists are paged with background wheel notches.
+        st["wheel"] = bool(
+            pattern0 is None and not has_hidden_cards and callable(wheel_fn) and len(first_cards) >= 4
+        )
+
+        def wheel_point() -> tuple[int, int] | None:
+            nodes = [n for n, off in st["sink"] if not off]
+            targets = [nodes[len(nodes) // 2]] if nodes else []
+            targets.append(st["doc"].element)
+            for node in targets:
+                b = _element_bounds(node)
+                if int(b.get("width") or 0) > 0 and int(b.get("height") or 0) > 0:
+                    return int(b["x"]) + int(b["width"]) // 2, int(b["y"]) + int(b["height"]) // 2
+            return None
+
+        def wheel_scroll(delta: int, notches: int) -> bool:
+            point = wheel_point()
+            if point is None:
+                return False
+            res = wheel_fn(win.hwnd, point[0], point[1], delta=delta, notches=notches)
+            return bool(isinstance(res, dict) and res.get("ok"))
+
+        def refresh_doc() -> bool:
+            """Re-resolve the live document before every page; freeze on any BOSS anomaly."""
+            latest = self.discover_documents(win.hwnd, timeout_s=0.25)
+            if is_unsafe(latest):
+                st["blocked"] = True
+                return False
+            current = self._find_doc_matching(
+                latest, lambda d: d.url == doc.url and not d.is_offscreen
+            )
+            if current is None:
+                st["lost"] = True
+                return False
+            if current.element is not st["doc"].element:
+                st["doc"] = current
+                st["pattern"] = _performance_scroller(current.element, current.element, walker)
+            return True
+
+        def observe() -> Any:
+            now = self._monotonic()
+            first_read = bool(st.pop("fresh", False))
+            # Re-resolve the document once per page (not on every settle poll).
+            if not first_read and now - float(st.get("refreshed_at", 0.0)) >= 0.3:
+                st["refreshed_at"] = now
+                if not refresh_doc():
+                    return PageObservation(jobs=[], position=None, scrollable=False, at_bottom=False)
+            cards, sink = observe_doc(st["doc"])
+            st["sink"] = sink
+            pattern = st["pattern"]
+            position: float | None = None
+            scrollable = False
+            at_bottom = False
+            if pattern is not None:
+                try:
+                    position = float(pattern.CurrentVerticalScrollPercent)
+                    scrollable = bool(pattern.CurrentVerticallyScrollable)
+                    at_bottom = position >= 99.5
+                except Exception:
+                    st["pattern"] = None
+                    pattern = None
+            if pattern is None:
+                hidden = any(off for _n, off in sink)
+                scrollable = hidden or has_hidden_cards or bool(st["wheel"])
+                at_bottom = not hidden and not st["wheel"]
+            return PageObservation(jobs=cards, position=position, scrollable=scrollable, at_bottom=at_bottom)
+
+        def scroll_to_top() -> bool:
+            pattern = st["pattern"]
+            if pattern is not None:
+                pattern.SetScrollPercent(-1.0, 0.0)
+                self._sleep(0.12)
+                return True
+            if st["wheel"]:
+                previous: tuple[str, ...] | None = None
+                for _ in range(15):
+                    cards, st["sink"] = observe_doc(st["doc"])
+                    sig = tuple(str(c.get("key") or c.get("title")) for c in cards)
+                    if sig == previous or not wheel_scroll(120, 10):
+                        break
+                    previous = sig
+                    self._sleep(0.1)
+                return True
+            for _ in range(12):
+                sink = st["sink"]
+                if not sink or not sink[0][1]:
+                    break
+                scroll_element_into_view(sink[0][0])
+                self._sleep(0.12)
+                cards, st["sink"] = observe_doc(st["doc"])
+            return True
+
+        def scroll_next(obs: Any) -> bool:
+            pattern = st["pattern"]
+            if pattern is not None:
+                before = float(obs.position if obs.position is not None else pattern.CurrentVerticalScrollPercent)
+                try:
+                    view = float(pattern.CurrentVerticalViewSize)  # percent of the content in view
+                except Exception:
+                    view = 0.0
+                target = next_percent_step(before, view if view > 0 else None)
+                pattern.SetScrollPercent(-1.0, target)
+                after = float(pattern.CurrentVerticalScrollPercent)
+                if after - before > 0.2:
+                    return True
+                if not any(off for _n, off in st["sink"]):
+                    return False
+            if st["wheel"]:
+                return wheel_scroll(-120, 3)
+            sink = st["sink"]
+            visible_idx = [i for i, (_n, off) in enumerate(sink) if not off]
+            hidden_after = [i for i, (_n, off) in enumerate(sink) if off and visible_idx and i > visible_idx[-1]]
+            if not visible_idx or not hidden_after:
+                return False
+            target_idx = min(hidden_after[-1], visible_idx[-1] + max(1, len(visible_idx) - 1))
+            scroll_element_into_view(sink[target_idx][0])
+            return True
+
+        def restore() -> None:
+            if st["wheel"]:
+                with contextlib.suppress(Exception):
+                    wheel_scroll(120, 15)
+                return
+            pattern = st["pattern"]
+            if pattern is not None and initial_percent is not None:
+                try:
+                    pattern.SetScrollPercent(-1.0, initial_percent)
+                except Exception:
+                    pass
+
+        reader = PagedJobReader(
+            observe=observe,
+            scroll_to_top=scroll_to_top,
+            scroll_next=scroll_next,
+            restore=restore,
+            is_unsafe=lambda: bool(st["blocked"] or st["lost"]),
+            merge=merge_boss_published_jobs,
+            config=config or PagingConfig(),
+            sleep=self._sleep,
+            monotonic=self._monotonic,
+        )
+        result = reader.read()
+        if paging_meta is not None:
+            paging_meta.update(
+                {
+                    "pages": result.pages,
+                    "reason": result.reason,
+                    "complete": bool(result.complete and not st["lost"]),
+                    "elapsed_ms": int(result.elapsed_s * 1000),
+                    "count": len(result.jobs),
+                }
+            )
+        if st["blocked"]:
+            return []
+        if st["lost"] and paging_meta is not None:
+            paging_meta["complete"] = False
+        return result.jobs
 
     def fetch_published_jobs(
         self,
@@ -10199,6 +10536,7 @@ class BossElectronAdapter:
         job_list_items: list[dict[str, Any]] = []
         data_dropdown_items: list[dict[str, Any]] = []
         sources_used: list[str] = []
+        paging_meta: dict[str, Any] = {}
 
         def unsafe(current_docs):
             return (self.detect_boss_app_error_window()
@@ -10206,32 +10544,14 @@ class BossElectronAdapter:
                     or any(LOGIN_ROUTE_RE.search(d.url or "") for d in current_docs))
 
         def read_cards(doc):
-            def observe(current):
-                with uia_observation(self):
-                    return extract_published_jobs_from_document(current.element, walker=walker, doc_url=current.url)
-
-            cards = observe(doc)
-            if not cards or not allow_navigation:
-                return cards
-            pattern = _performance_scroller(doc.element, doc.element, walker)
-            if pattern is None:
-                return cards
-            try:
-                initial_percent = float(pattern.CurrentVerticalScrollPercent)
-                for step in range(21):
-                    latest = self.discover_documents(win.hwnd, timeout_s=0.25)
-                    if unsafe(latest):
-                        return []
-                    current = self._find_doc_matching(latest, lambda d: d.url == doc.url and not d.is_offscreen)
-                    if current is None:
-                        return []
-                    pattern.SetScrollPercent(-1.0, step * 5.0)
-                    self._sleep(0.125)
-                    cards = merge_boss_published_jobs(cards, observe(current))
-                pattern.SetScrollPercent(-1.0, initial_percent)
-            except Exception:
-                pass
-            return cards
+            return self._read_job_list_paged(
+                doc,
+                walker=walker,
+                win=win,
+                allow_navigation=allow_navigation,
+                is_unsafe=unsafe,
+                paging_meta=paging_meta,
+            )
 
         try:
             def _find_job_list_doc(doc_list: list[DocumentInfo]) -> DocumentInfo | None:
@@ -10385,15 +10705,20 @@ class BossElectronAdapter:
         active_jobs = [j for j in extracted if is_open_boss_job(j)]
         closed_jobs = [j for j in extracted if not is_open_boss_job(j)]
         returned_jobs = extracted if include_closed else active_jobs
+        paging_incomplete = bool(paging_meta) and not paging_meta.get("complete", True)
 
         return {
             "ok": True,
             "code": "ok" if returned_jobs else "no_published_jobs_found",
             "message": (
-                f"已拉取 {len(returned_jobs)} 个 BOSS 已发布岗位"
+                (
+                    f"已拉取 {len(returned_jobs)} 个 BOSS 已发布岗位"
+                    + ("（岗位列表可能未读完，请稍后再拉取一次）" if paging_incomplete else "")
+                )
                 if returned_jobs
                 else "当前未在 BOSS 工作台读取到已发布岗位，请确认已发布在招职位或进入「职位管理」后点击重试"
             ),
+            "paging": dict(paging_meta),
             "action_hint": "" if returned_jobs else "open_boss_jobs",
             "source": source_used,
             "sources": sources_used,

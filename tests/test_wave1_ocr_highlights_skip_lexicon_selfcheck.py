@@ -426,7 +426,7 @@ class TestRealCloudLexiconVersion(unittest.TestCase):
             "version_label": "v1.1@示例",
         })
         self.assertEqual(pub, 2)
-        self.assertEqual(label, "v1.1@示例")
+        self.assertEqual(label, "v1.1")
 
         _, label_active = platform_client._extract_wordbook_version_meta({
             "published_version": 2,
@@ -463,9 +463,9 @@ class TestRealCloudLexiconVersion(unittest.TestCase):
                 }],
             })
             wb = client.fetch_effective_wordbook_markdown(job_id=266, cache_dir=root / "wb")
-            self.assertEqual(wb["version_label"], "v1.1@示例")
-            self.assertEqual(wb["active_version"], "v1.1@示例")
-            self.assertIn("v1.1@示例", wb["display_label"])
+            self.assertEqual(wb["version_label"], "v1.1")
+            self.assertEqual(wb["active_version"], "v1.1")
+            self.assertIn("v1.1", wb["display_label"])
             self.assertNotIn("v2", wb["display_label"])
 
 

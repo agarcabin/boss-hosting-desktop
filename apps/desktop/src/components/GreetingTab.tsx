@@ -30,7 +30,7 @@ import { ipc } from '../lib/ipc';
 import { copyTextToClipboard, formatGreetingRecordsSummary } from '../lib/logTools';
 import { formatRecordReason } from '../lib/recordReasons';
 import { greetingRecordView, resolveExchangedInfo } from '../lib/recordMeta';
-import { resolveWordbookVersionText } from '../lib/wordbookNotice';
+import { describeActiveWordbookSource, resolveWordbookVersionText } from '../lib/wordbookNotice';
 import { CollapsibleCard } from './CollapsibleCard';
 import { JobsTab } from './JobsTab';
 import { ResumeScreenshotModal } from './ResumeScreenshotModal';
@@ -302,13 +302,7 @@ export function GreetingTab({
                 <span className="kv-label">生效词库来源</span>
                 <span className="kv-val">
                   {activeWordbook
-                    ? (() => {
-                        const verText = resolveWordbookVersionText(activeWordbook, '');
-                        const baseText = activeWordbook.display_label || '云端实时词库';
-                        return verText && !baseText.includes(verText)
-                          ? `${baseText}（${verText}）`
-                          : baseText;
-                      })()
+                    ? describeActiveWordbookSource(activeWordbook, '云端实时词库')
                     : platformStatus.offline_mode
                       ? '本机离线词库'
                       : '登录后按映射岗位自动拉取'}

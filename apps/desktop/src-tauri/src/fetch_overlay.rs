@@ -26,7 +26,7 @@ use serde_json::Value;
 pub const DEFAULT_RECOMMENDED_DURATION_MS: u64 = 4_500;
 pub const MIN_RECOMMENDED_DURATION_MS: u64 = 1_200;
 pub const MAX_RECOMMENDED_DURATION_MS: u64 = 30_000;
-pub const OVERLAY_SAFETY_TIMEOUT_MS: u64 = 30_000;
+pub const OVERLAY_SAFETY_TIMEOUT_MS: u64 = 180_000;
 pub const FINISH_ANIMATION_MS: u64 = 280;
 pub const OVERLAY_TITLE_ZH: &str = "正在读取数据中，请勿点击";
 

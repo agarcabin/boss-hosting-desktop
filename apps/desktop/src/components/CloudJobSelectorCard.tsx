@@ -16,7 +16,11 @@ import type {
   SyncedWordbookItem,
 } from '../types/ipc';
 import { ipc } from '../lib/ipc';
-import { mappingWordbookLabel, resolveWordbookVersionText } from '../lib/wordbookNotice';
+import {
+  mappingWordbookLabel,
+  normalizeWordbookVersionLabel,
+  resolveWordbookVersionText,
+} from '../lib/wordbookNotice';
 import { FocusSafeInput } from './FocusSafeField';
 import { CollapsibleCard } from './CollapsibleCard';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
@@ -490,10 +494,11 @@ export function CloudJobSelectorCard({
                   <span className="cloud-pill cloud-pill--brand">
                     {wb.effective_source === 'local_override'
                       ? `个人覆写(基 ${
-                          wb.override_base_version != null &&
-                          wb.override_base_version !== wb.published_version
-                            ? `v${wb.override_base_version}`
-                            : resolveWordbookVersionText(wb, '已同步')
+                          normalizeWordbookVersionLabel(wb.override_base_version_label) ||
+                          (wb.override_base_version == null ||
+                          wb.override_base_version === wb.published_version
+                            ? resolveWordbookVersionText(wb, '已同步')
+                            : '旧版')
                         })`
                       : `团队版 ${resolveWordbookVersionText(wb, '已同步')}`}
                   </span>

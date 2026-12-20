@@ -28,11 +28,11 @@ function makeEffectiveWordbook(
     is_personal_override: false,
     has_personal_override: false,
     published_version: 3,
-    version_label: 'v3',
+    version_label: 'v1.2',
     version_changed: false,
     override_base_version: null,
     has_newer_team_version: false,
-    display_label: '云端实时词库（正式版 v3）',
+    display_label: '云端实时词库（正式版 v1.2）',
     ...overrides,
   };
 }
@@ -41,7 +41,8 @@ describe('cloud wordbook version-change notice helper & UI wiring', () => {
   it('formats version labels cleanly and builds safe web platform wordbook URLs', () => {
     assert.equal(formatWordbookVersionLabel('2.1', 2), 'v2.1');
     assert.equal(formatWordbookVersionLabel('v3.4', 3), 'v3.4');
-    assert.equal(formatWordbookVersionLabel('', 5), 'v5');
+    assert.equal(formatWordbookVersionLabel('', 5), 'v1.0');
+    assert.equal(formatWordbookVersionLabel('v5', 5), 'v1.0');
 
     assert.equal(
       buildPlatformWordbooksUrl('https://platform.example.com/platform', 501),
@@ -144,9 +145,9 @@ it('displays the selected publication label and keeps personal drafts separate',
   const first = { id: 1, code: 'sample-1', title: '岗位甲', version: 2 };
   const second = { id: 2, code: 'sample-2', title: '岗位乙', version: 2 };
   assert.equal(mappingWordbookLabel({ ...first, version_label: 'v1.2' }), '词库 v1.2');
-  assert.equal(mappingWordbookLabel({ ...second, version_label: 'v1.4@示例' }), '词库 v1.4@示例');
+  assert.equal(mappingWordbookLabel({ ...second, version_label: 'v1.4@示例' }), '词库 v1.4');
   assert.equal(mappingWordbookLabel({ ...first, effective_source: 'personal_override', version_label: 'v1.2' }), '词库 · 个人草稿');
-  assert.equal(mappingWordbookLabel(first), '词库就绪');
+  assert.equal(mappingWordbookLabel(first), '词库 v1.0');
 });
 
 import { resolveWordbookVersionText } from '../src/lib/wordbookNotice.ts';
@@ -154,7 +155,7 @@ import { resolveWordbookVersionText } from '../src/lib/wordbookNotice.ts';
 it('prefers real cloud version_label over numeric published_version and never fakes v2 when unsynced', () => {
   assert.equal(
     resolveWordbookVersionText({ published_version: 2, version_label: 'v1.1@示例' }),
-    'v1.1@示例',
+    'v1.1',
   );
   assert.equal(
     resolveWordbookVersionText({ published_version: 2, active_version: '1.0' }),

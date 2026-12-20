@@ -1,0 +1,216 @@
+"""Paged, order-preserving reader for scrollable BOSS job lists.
+
+The BOSS「职位」list (and job dropdowns) only expose the cards that are
+currently rendered, so accounts with more than a handful of open jobs need to be
+read screen by screen.  This module owns the *policy* (start from the top,
+collect, scroll, adaptively wait for the list to settle, merge with a stable job
+identity, stop cleanly at the bottom, bounded by safety limits).  It is pure
+Python and UIA-free: the adapter supplies four small callbacks, which keeps the
+policy unit-testable with a synthetic list.
+
+Both the one-click self-check and the stand-alone「拉取岗位」button reach this
+reader through ``BossElectronAdapter.fetch_published_jobs`` so they can never
+disagree about how many jobs exist.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Sequence
+
+
+@dataclass(frozen=True)
+class PagingConfig:
+    """Tunable but conservative limits; defaults support 30+ jobs comfortably."""
+
+    max_pages: int = 80
+    max_jobs: int = 300
+    total_budget_s: float = 90.0
+    # Adaptive settle: poll until two consecutive reads agree (or the cap).
+    settle_poll_s: float = 0.08
+    settle_max_s: float = 1.2
+    stable_reads: int = 2
+    # Calm pacing between pages; grows slightly for long lists so UIA can keep up.
+    page_pause_s: float = 0.12
+    page_pause_max_s: float = 0.32
+    # Consecutive pages without any new job / position change before stopping.
+    stagnant_limit: int = 2
+    bottom_percent: float = 99.5
+
+
+@dataclass
+class PageObservation:
+    """One read of the currently visible part of the list."""
+
+    jobs: list[dict[str, Any]]
+    # Scroll position in percent (0..100) when the list exposes one, else ``None``.
+    position: float | None = None
+    scrollable: bool = False
+    at_bottom: bool = False
+
+
+@dataclass
+class PagedReadResult:
+    jobs: list[dict[str, Any]]
+    pages: int = 1
+    reason: str = "single_page"  # single_page|bottom|stagnant|limit|time|blocked|error
+    elapsed_s: float = 0.0
+    complete: bool = True
+    notes: list[str] = field(default_factory=list)
+
+
+def job_identity_key(job: dict[str, Any]) -> str:
+    """Stable per-job key: BOSS id first, else title plus distinguishing metadata."""
+
+    key = str(job.get("key") or "").strip()
+    if key:
+        return key
+    ident = str(job.get("boss_job_id") or "").strip()
+    if ident:
+        return f"boss-id:{ident}"
+    return "|".join(
+        str(job.get(f) or "").strip()
+        for f in ("title", "company", "city", "salary", "experience")
+    )
+
+
+def _signature(jobs: Sequence[dict[str, Any]]) -> tuple[str, ...]:
+    return tuple(job_identity_key(j) for j in jobs)
+
+
+class PagedJobReader:
+    """Read every job from a scrollable list, top to bottom, without duplicates."""
+
+    def __init__(
+        self,
+        *,
+        observe: Callable[[], PageObservation],
+        scroll_to_top: Callable[[], bool],
+        scroll_next: Callable[[PageObservation], bool],
+        restore: Callable[[], None] | None = None,
+        is_unsafe: Callable[[], bool] | None = None,
+        merge: Callable[[list[dict[str, Any]], list[dict[str, Any]]], list[dict[str, Any]]],
+        config: PagingConfig | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> None:
+        self._observe = observe
+        self._scroll_to_top = scroll_to_top
+        self._scroll_next = scroll_next
+        self._restore = restore
+        self._is_unsafe = is_unsafe
+        self._merge = merge
+        self._cfg = config or PagingConfig()
+        self._sleep = sleep
+        self._monotonic = monotonic
+        self._on_progress = on_progress
+
+    # -- helpers ---------------------------------------------------------------------------
+    def _settled_observation(self, first: PageObservation | None = None) -> PageObservation:
+        """Adaptive settle: re-read until consecutive reads agree, never a fixed long sleep."""
+
+        cfg = self._cfg
+        obs = first if first is not None else self._observe()
+        deadline = self._monotonic() + cfg.settle_max_s
+        stable = 1
+        while stable < cfg.stable_reads and self._monotonic() < deadline:
+            self._sleep(cfg.settle_poll_s)
+            nxt = self._observe()
+            if _signature(nxt.jobs) == _signature(obs.jobs) and nxt.position == obs.position:
+                stable += 1
+            else:
+                stable = 1
+            obs = nxt
+        return obs
+
+    def _pause(self, pages: int) -> None:
+        cfg = self._cfg
+        self._sleep(min(cfg.page_pause_max_s, cfg.page_pause_s + 0.01 * max(0, pages - 1)))
+
+    # -- main entry ------------------------------------------------------------------------
+    def read(self) -> PagedReadResult:
+        cfg = self._cfg
+        started = self._monotonic()
+        merged: list[dict[str, Any]] = []
+        result = PagedReadResult(jobs=merged)
+
+        def finish(reason: str, complete: bool = True) -> PagedReadResult:
+            result.jobs = merged
+            result.reason = reason
+            result.complete = complete
+            result.elapsed_s = max(0.0, self._monotonic() - started)
+            if self._restore is not None:
+                try:
+                    self._restore()
+                except Exception:
+                    result.notes.append("restore_failed")
+            return result
+
+        try:
+            first = self._observe()
+            if not first.scrollable:
+                # Fast path: a short list that fits one screen needs no waiting at all.
+                merged = self._merge(merged + list(first.jobs), [])
+                result.pages = 1
+                return finish("single_page")
+
+            # Scrollable: anchor at the top first so BOSS order is preserved, then read.
+            try:
+                self._scroll_to_top()
+            except Exception:
+                result.notes.append("scroll_to_top_failed")
+            obs = self._settled_observation()
+            merged = self._merge(merged + list(obs.jobs), [])
+            result.pages = 1
+            if self._on_progress:
+                self._on_progress(result.pages, len(merged))
+
+            stagnant = 0
+            while True:
+                if self._is_unsafe is not None and self._is_unsafe():
+                    return finish("blocked", complete=False)
+                if result.pages >= cfg.max_pages or len(merged) >= cfg.max_jobs:
+                    return finish("limit", complete=False)
+                if self._monotonic() - started >= cfg.total_budget_s:
+                    return finish("time", complete=False)
+
+                prev_sig = _signature(obs.jobs)
+                prev_pos = obs.position
+                if obs.at_bottom and result.pages > 1:
+                    return finish("bottom")
+                moved = bool(self._scroll_next(obs))
+                if not moved:
+                    return finish("bottom")
+                self._pause(result.pages)
+                obs = self._settled_observation()
+                result.pages += 1
+                before = len(merged)
+                merged = self._merge(merged + list(obs.jobs), [])
+                gained = len(merged) - before
+                if self._on_progress:
+                    self._on_progress(result.pages, len(merged))
+
+                unchanged = _signature(obs.jobs) == prev_sig and obs.position == prev_pos
+                if gained == 0 and unchanged:
+                    stagnant += 1
+                    if stagnant >= cfg.stagnant_limit:
+                        return finish("stagnant")
+                else:
+                    stagnant = 0
+                if gained == 0 and obs.at_bottom:
+                    return finish("bottom")
+        except Exception as exc:  # keep whatever was collected
+            result.notes.append(f"error:{type(exc).__name__}")
+            return finish("error", complete=False)
+
+
+def next_percent_step(current: float, view_size: float | None, *, minimum: float = 6.0) -> float:
+    """Next scroll percentage: ~85% of a viewport (overlapping a little), never beyond 100."""
+
+    if view_size is not None and 0.0 < view_size < 100.0:
+        step = max(minimum, view_size * 0.85)
+    else:
+        step = 15.0
+    return min(100.0, current + step)

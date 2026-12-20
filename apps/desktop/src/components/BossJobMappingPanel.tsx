@@ -20,7 +20,7 @@ import type {
   SelectorCompanyGroup,
   SelectorJobItem,
 } from '../types/ipc';
-import { mappingWordbookLabel } from '../lib/wordbookNotice';
+import { mappingWordbookLabel, resolveWordbookVersionText } from '../lib/wordbookNotice';
 import { CollapsibleCard } from './CollapsibleCard';
 import { FocusSafeInput } from './FocusSafeField';
 import { SearchableSelect, type SearchableSelectOption } from './SearchableSelect';
@@ -373,7 +373,7 @@ export function BossJobMappingPanel({
           value: String(job.job_id),
           label: job.title,
           sublabel: job.salary_structure || job.work_location || undefined,
-          badge: job.wordbook ? `v${job.wordbook.version}` : undefined,
+          badge: job.wordbook ? resolveWordbookVersionText(job.wordbook, '') || undefined : undefined,
           badgeTone: job.rag_sync.rag_ready ? 'ok' : 'brand',
           keywords: [job.job_code, job.work_location, job.wordbook?.title || ''].filter(Boolean),
         })),

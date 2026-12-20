@@ -2,7 +2,7 @@
 
 > **维护规则**：依据根目录 [AGENTS.md](../AGENTS.md)，每次代码改动合入前**必须同步更新本文件**，确保架构目录、当前版本能力、待办与倒序变更记录始终与代码一致。
 
-- **本机快测版**：`v1.6.0`（`beta`，纪元 2）。
+- **本机快测版**：`v1.6.1-beta.1`（`beta`，纪元 2；本机快编覆盖安装，未打包、未动 `main`、未打 tag）。
 - **本地正式候选**：`v1.6.0`（通道 `stable`，纪元 `epoch: 2`），保留指定 main 和 beta 的完整历史，待 Windows 制品验证。
 - **发布分支**：`beta`（日常迭代与修复唯一发布分支，版本号每次 `+1`） / `main`（正式版通道 `stable`，仅老板明确手动指令发正式版时才动）
 - **本地集成**：从通过 CI 的 `46f2675` 合并 `4a3f625`，保留双方提交历史。集成人员操作计数、当前会话昨日八项业绩与短时断网隔离，并保留 Windows 便携恢复和侧车启动编码修复。
@@ -103,7 +103,8 @@ boss-hosting-desktop/
 │               ├── tray.rs                 # 系统托盘菜单、主副屏切换与 `hud_bar` 自动联动
 │               └── updater.rs              # Rust 侧 Ed25519 + SHA-256 校验与防 v0.1.0 回退 semver 校验
 ├── engine/                             # Python 3.12 托管内核（stdlib 优先，适配便携版内置 runtime）
-│   ├── version.json                    # 版本 0.3.1-beta.25、通道 beta、纪元 epoch=2
+│   ├── version.json                    # 版本 1.6.1-beta.1、通道 beta、纪元 epoch=2
+│   ├── job_paging.py                   # BOSS 岗位列表翻页读取策略（顶部起读、自适应 settle、稳定身份去重、触底/停滞/时限/上限终止），一键自检与独立拉取岗位共用
 │   ├── hosting_schedule.py             # 多时段定时运行持久化配置、时间窗评估、跨时段模式切换与手动停止防反手重启状态机
 │   ├── manual_reminders.py             # 按账号持久化转人工/待接管提醒清空水位线（不删除历史归档与云端记录）
 │   ├── hosting_sidecar/
@@ -150,7 +151,7 @@ boss-hosting-desktop/
 ## 二、当前能力与双分支发版现状
 
 ### 1. 版本与双分支发版体系
-- **同通道版本同步**。本机快测版的应用与内核统一为 `0.3.1-beta.25`，Windows 清单为 `0.3.1.25`，设置页显示完整版本与通道。
+- **同通道版本同步**。本机快测版的应用与内核统一为 `1.6.1-beta.1`，Windows 清单为 `1.6.1.1`，设置页显示完整版本与通道。
 - **双分支策略**：
   - `main`：正式版稳定通道（`stable`），Windows CI 自动产出 `BossHostingDesktop-Setup-0.3.0-x64.exe`、`BossHostingDesktop-0.3.0-win64-portable.zip`、`.sha256` 校验文件及 `release-manifest.json`（含 `epoch: 2`）；
   - `beta`：测试版通道（`beta`），Windows CI 自动嵌入 `channel: "beta"` 并产出 `boss-hosting-desktop-windows-x64-beta` 测试包；
@@ -347,6 +348,20 @@ boss-hosting-desktop/
 
 ## 四、变更记录（倒序）
 
+### `v1.6.1-beta.1` — `2026-12-20`（词库真实版本号全端对齐 + BOSS 岗位翻页弹性读取）
+
+- **任务一：面向 HR 的词库版本一律显示网站真实标签 `vX.Y`**。根因：网站接口里整数 `version` / `published_version` 只是数据库修订计数（如 `2`），真实展示字段是 `version_label`（`v1.2@作者`，网页端徽标去掉 `@作者`）；桌面端多处把整数拼成了 `v2`。修复位置：
+  - `engine/platform_client.py`：新增 `normalize_wordbook_version_label()`（对齐网页 `normalize_version_label`：去 `@作者`、`.>=10` 进位、纯整数/畸形一律视为缺失）；`_extract_wordbook_version_meta()` 缺失标签时兜底网站口径 `v1.0`，绝不再合成 `v<n>`；云端岗位目录（`get_selector_catalog`）的词库标签统一为规范标签；`fetch_effective_wordbook_markdown()` 的 `display_label` 个人草稿基线改用 `override_base_version_label`（来自标签或版本历史，未知时只写「个人草稿」），不再拼 `基 v<整数>`；`wordbook_versions.json` 本地缓存加载时丢弃旧版写入的 `v<整数>` 标签；同步摘要新增 `override_base_version_label`。
+  - `apps/desktop/src/lib/wordbookNotice.ts`：新增 `normalizeWordbookVersionLabel()` / `describeActiveWordbookSource()`，`resolveWordbookVersionText()`、`formatWordbookVersionLabel()`、`mappingWordbookLabel()` 统一走规范化（`v1.2@作者`→`v1.2`、整数→`v1.0`）。
+  - `BossJobMappingPanel.tsx`（岗位映射下拉的词库徽标，原 `v${wordbook.version}`）、`CloudJobSelectorCard.tsx`（个人覆写「基 v<整数>」与团队版/最新版徽标）、`GreetingTab.tsx`（招呼设置「云端岗位与实时词库」摘要与「生效词库来源」）、`HostingTab.tsx`（托管页顶部词库芯片 title）、`WordbookVersionNotice`（团队词库更新提醒）、`types/ipc.ts`、`lib/ipc.ts` 预览 Mock。回复页/记录页/悬浮窗/候选人摘要不展示词库版本号，已逐一核对。
+  - 顺带修正遗留的默认版本号占位（`PlatformAuthGate.tsx` / `SettingsTab.tsx` 仍写着 `0.3.1-beta.25`）。应用版本号 `v${appVersion}`、更新卡片属真实应用版本，保持不变；协议 `v2`、`schema` 等内部标识未出现在 UI。
+- **任务二：BOSS 岗位翻页弹性读取（一键自检与「拉取岗位」按钮同一套引擎）**。两个入口都经 `boss.fetch_published_jobs` → `BossElectronAdapter.fetch_published_jobs`，现统一委托新增的 `engine/job_paging.py::PagedJobReader`：
+  - 顶部起读（UIA `ScrollPattern` 置 0%），按视口约 85% 的步长逐屏采集；无 `ScrollPattern` 时用 `ScrollItemPattern` 滚动下一张隐藏卡片，仍无法滚动时用后台 `WM_MOUSEWHEEL`（零抢焦，复用既有 `scroll_render_point_wheel`）；全程按稳定身份键（BOSS 岗位 ID，其次 标题+公司+城市+薪资+经验）顺序合并去重，同名不同城市/薪资不误合并。
+  - 终止：触底（滚动百分比 ≥99.5%）、连续两页无新增且位置/尾项不变、页数 ≤80 / 岗位 ≤300 / 单次预算 90 秒；读取完成后恢复原滚动位置。读取不全（时限/上限/文档丢失）时在结果里标记 `paging.complete=false` 并提示稍后重拉；检测到 BOSS 异常弹窗/登录失效立即冻结并丢弃半成品。
+  - 弹性节奏：首屏放得下（<4 张卡片或不可滚动）直接结束、零等待；多岗每页自适应 settle（连续两次读取一致即继续，上限 1.2 秒）+ 平稳页间隔（0.12→0.32 秒）。
+  - 数据页「全部职位」下拉兜底路径（≥5 项才翻页）与推荐页切岗下拉（目标不在首屏时）同步用后台滚轮逐页翻页，第 7–12+ 个岗位也能切换；其余切岗逻辑未改。
+  - 全链路超时：Tauri `boss.fetch_published_jobs` / `system.self_check` 与前端 RPC 由 120 秒提高到 240 秒；遮罩安全超时 30 秒提高到 180 秒；读取耗时基线样本上限提高到 240 秒；自检/拉取按钮状态文案改为「正在读取 BOSS 开放中岗位，岗位较多时会自动翻页，请稍候…」。
+- **验证（beta 极速档，不跑全量）**：新增 `tests/test_v161_job_paging_and_wordbook_versions.py`（词库标签归一化/兜底、目录与个人草稿标签、旧缓存清洗，2 岗快路径、6 岗翻页、12/30 岗多页、同名不同城市、异常冻结、停滞/时限终止、滚轮兜底、下拉翻页、超时预算）与前端 `apps/desktop/tests/v161_wordbook_version_and_paging.test.ts`；全仓版本、两套锁文件、`app.manifest`（`1.6.1.1`）、引擎通道（`beta`）、前端兜底统一升至 `1.6.1-beta.1`；本机快编覆盖安装（保留 `runtime/`）并通过 `--verify-installed-pair`。未改 `main`，未打包、未打 tag、未推送。
 ### `v1.6.0` — `2026-12-20`（双层根治副屏托管 15 秒触发 `focus_guard_yield_timeout` 自动暂停）
 
 - **第 1 层（`engine/focus_guard.py` 消除输入法常驻状态条误报）**：实机 `EnumWindows` 验证豆包输入法同时使用 `OimeDirectUIWindow` 承载候选窗（`606x89` DIP）与常驻悬浮状态栏（`178x45` DIP，`168` DPI 下物理尺寸 `312x79`）；新增 `IsProcessDPIAware` + `GetDpiForWindow` DPI 归一化识别紧凑型 `OimeDirectUIWindow` 常驻状态条即时放行，扩充 `NON_COMPOSITION_CLASS_EXCLUDES` 状态栏类名过滤，并对连续静止超过 `4.0s` 的非候选空闲 IME 窗口自动解除阻塞，完整保留真实拼音候选窗与 `beta.24` 零抢焦保护。

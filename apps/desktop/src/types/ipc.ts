@@ -988,6 +988,7 @@ export interface EffectiveWordbookInfo {
   previous_version_label?: string;
   version_changed?: boolean;
   override_base_version: number | null;
+  override_base_version_label?: string | null;
   has_newer_team_version: boolean;
   override_note?: string;
   display_label: string;
@@ -1200,6 +1201,7 @@ export interface SyncedWordbookItem {
   has_personal_override?: boolean;
   is_personal_override?: boolean;
   override_base_version: number | null;
+  override_base_version_label?: string | null;
   has_newer_team_version: boolean;
   override_note?: string;
 }

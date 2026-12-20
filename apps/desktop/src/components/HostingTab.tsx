@@ -68,7 +68,7 @@ import {
   SELF_CHECK_STEP_ANIMATION_MS,
   type SelfCheckVisualQueueState,
 } from '../lib/selfCheckQueue';
-import { resolveWordbookVersionText } from '../lib/wordbookNotice';
+import { describeActiveWordbookSource, resolveWordbookVersionText } from '../lib/wordbookNotice';
 import { BossJobMappingPanel } from './BossJobMappingPanel';
 import { CollapsibleCard } from './CollapsibleCard';
 import { FocusSafeInput } from './FocusSafeField';
@@ -1973,7 +1973,7 @@ export function HostingTab({
               {busyAction === 'check'
                 ? '正在逐项自检并读取 BOSS 在招岗位，完成后将自动展开岗位映射...'
                 : busyAction === 'fetch_jobs'
-                  ? '正在读取 BOSS 开放中岗位（最多 2 分钟）...'
+                  ? '正在读取 BOSS 开放中岗位，岗位较多时会自动翻页，请稍候...'
                   : '正在安装并检测虚拟副屏（最多 2 分钟）...'}
             </span>
           </div>
@@ -2170,7 +2170,7 @@ export function HostingTab({
             className="dashboard-meta-chip"
             title={
               activeWordbook
-                ? `${activeWordbook.display_label || '云端词库'} (${resolveWordbookVersionText(activeWordbook, '未同步')})`
+                ? `${describeActiveWordbookSource(activeWordbook, '云端词库')}`
                 : '尚未同步云端词库'
             }
           >

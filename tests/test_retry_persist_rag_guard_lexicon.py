@@ -95,7 +95,7 @@ class _PlatformServerState:
         ]
         self.knowledge_reply: str = "综合月薪 7500-9000 元，包住有餐补，园区有免费班车接送。"
         self.wordbook_version: int = 3
-        self.wordbook_version_label: str = ""
+        self.wordbook_version_label: str = "v1.2@示例"
         self.wordbook_has_personal_override: bool = False
         self.wordbook_override_base_version: int = 2
 
@@ -614,7 +614,7 @@ class RetryPersistRagGuardLexiconTests(unittest.TestCase):
             # Baseline fetch at v3 -> version_changed is False
             wb1 = c1.fetch_effective_wordbook_markdown(job_id=101, wordbook_id=501, cache_dir=wb_cache)
             self.assertEqual(wb1["published_version"], 3)
-            self.assertEqual(wb1["version_label"], "v3")
+            self.assertEqual(wb1["version_label"], "v1.2")
             self.assertFalse(wb1["version_changed"])
             self.assertFalse(wb1["has_personal_override"])
 
@@ -630,7 +630,7 @@ class RetryPersistRagGuardLexiconTests(unittest.TestCase):
             wb2 = c2.fetch_effective_wordbook_markdown(job_id=101, wordbook_id=501, cache_dir=wb_cache)
             self.assertTrue(wb2["version_changed"])
             self.assertEqual(wb2["previous_published_version"], 3)
-            self.assertEqual(wb2["previous_version_label"], "v3")
+            self.assertEqual(wb2["previous_version_label"], "v1.2")
             self.assertEqual(wb2["published_version"], 4)
             self.assertEqual(wb2["version_label"], "v4.1")
             self.assertTrue(wb2["has_personal_override"])

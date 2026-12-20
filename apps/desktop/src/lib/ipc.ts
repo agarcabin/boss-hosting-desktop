@@ -87,6 +87,10 @@ export const DEFAULT_PLATFORM_BASE_URL = 'https://new.jiebo.vip/platform';
 
 export const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 export const LONG_RPC_TIMEOUT_MS = 120_000;
+/** Paged BOSS job reading (12–30+ jobs) and the self-check that embeds it need an elastic budget. */
+export const JOB_PAGING_RPC_TIMEOUT_MS = 240_000;
+
+const JOB_PAGING_RPC_METHODS = new Set<string>(['system.self_check', 'boss.fetch_published_jobs']);
 
 const LONG_RUNNING_RPC_METHODS = new Set<string>([
   'system.self_check',
@@ -104,6 +108,7 @@ const LONG_RUNNING_RPC_METHODS = new Set<string>([
 ]);
 
 export function getRpcTimeoutMs(method: string): number {
+  if (JOB_PAGING_RPC_METHODS.has(method)) return JOB_PAGING_RPC_TIMEOUT_MS;
   return LONG_RUNNING_RPC_METHODS.has(method) ? LONG_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS;
 }
 
@@ -846,9 +851,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '1.6.0',
+        app_version: '1.6.1-beta.1',
         release_channel: 'beta',
-        sidecar_version: '1.6.0',
+        sidecar_version: '1.6.1-beta.1',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -2009,6 +2014,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         display_label: isPersonal
           ? `云端实时词库（个人草稿 · 基 ${resolvedLabel}）`
           : `云端实时词库（正式版 ${resolvedLabel}）`,
+        override_base_version_label: isPersonal ? resolvedLabel : null,
       };
       const mapping: DailyMappingResult = {
         id: Date.now() % 100000,
@@ -2075,7 +2081,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '1.6.0',
+        current_version: '1.6.1-beta.1',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -2099,18 +2105,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '1.6.0',
+        current_version: '1.6.1-beta.1',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '1.6.0',
+        latest_version: '1.6.1-beta.1',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v1.6.0（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v1.6.1-beta.1（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -2118,12 +2124,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '1.6.0',
+        current_version: '1.6.1-beta.1',
         current_channel: 'beta',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '1.6.0',
+        latest_version: '1.6.1-beta.1',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -2133,7 +2139,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '1.6.0',
+        version: '1.6.1-beta.1',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -2151,7 +2157,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '1.6.0',
+        app_version: '1.6.1-beta.1',
         release_channel: 'beta',
         pending_count: 0,
         online_ready: true,
@@ -3195,7 +3201,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '1.6.0',
+      app_version: '1.6.1-beta.1',
       release_channel: 'beta',
       sidecar_connected: true,
       legacy_conflicts: [],
