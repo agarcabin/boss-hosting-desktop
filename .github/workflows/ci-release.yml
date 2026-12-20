@@ -198,9 +198,10 @@ jobs:
           if (-not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Portable Python runtime is missing' }
           & $python -I -c "import rapidocr_onnxruntime, onnxruntime; print('rapidocr_onnxruntime and onnxruntime import OK')"
           if ($LASTEXITCODE -ne 0) { throw 'Bundled OCR dependencies failed to import' }
-          $models = Join-Path $PWD 'dist/windows-stage/runtime/python/Lib/site-packages/rapidocr/models'
+          $sitePackages = Join-Path $PWD 'dist/windows-stage/runtime/python/Lib/site-packages'
           @('PP-OCRv6_det_small.onnx','PP-OCRv6_rec_small.onnx','ch_ppocr_mobile_v2.0_cls_mobile.onnx') | ForEach-Object {
-            if (-not (Test-Path -LiteralPath (Join-Path $models $_) -PathType Leaf)) { throw "Missing ONNX model $_" }
+            $model = Get-ChildItem -LiteralPath $sitePackages -Recurse -Filter $_ -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $model) { throw "Missing ONNX model $_" }
           }
           if (-not (Test-Path -LiteralPath 'apps/desktop/dist/index.html' -PathType Leaf)) { throw 'Frontend build output is missing' }
           if (-not (Test-Path -LiteralPath 'apps/desktop/src-tauri/tauri.release.conf.json' -PathType Leaf)) { throw 'Tauri release resource configuration is missing' }
