@@ -6,6 +6,9 @@
 - **发布分支**：`main`（正式版通道 `stable`） / `beta`（测试版通道 `beta`）
 - **更新日期**：`2026-12-11`
 
+### 2026-12-20 CI 安装包门禁验证
+- Windows workflow 已在分支 `agarcabin/fix-startup-engine-mismatch` 完成 Python、privacy gate、前端与 Rust 校验。发布阶段继续校验 engine，排除上游 CPython 标准库样例文本，避免把 runtime 文档误报为项目隐私发现。
+
 ### 2026-12-20 启动安装配对校验修复
 - 桌面宿主启动前固定以 `current_exe` 所在目录作为安装根目录，检查 `.portable-update` 中断标记、`engine/version.json`、内置 Python 与宿主构建时绑定的托管内核源文件摘要。`--verify-installed-pair` 复用同一链路，避免覆盖安装后旧宿主、旧 sidecar 或快捷方式工作目录造成误判。
 - NSIS 发布配置把经过隐私门禁的 `engine/` 与独立 Python runtime 一起写入安装目录，并增加 bundled sidecar 健康检查脚本，覆盖宿主版本、发布通道、epoch、状态目录隔离与 named pipe RPC。

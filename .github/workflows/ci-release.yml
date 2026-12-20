@@ -190,7 +190,10 @@ jobs:
           Copy-Item $hostExe -Destination (Join-Path $portableStage "boss-hosting-desktop.exe") -Force
 
           if (Test-Path "scripts/privacy_gate.py") {
-            python scripts/privacy_gate.py --scan-all --root $portableStage
+            # CPython's standard library contains documented sample addresses and
+            # email strings. The privacy gate covers our staged engine sources,
+            # while the interpreter is an upstream runtime payload.
+            python scripts/privacy_gate.py --scan-all --root (Join-Path $portableStage "engine")
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
