@@ -591,7 +591,7 @@ class TestDeepSeekModelsAndBetaVersion(unittest.TestCase):
         self.assertEqual(updater.APP_VERSION, expected)
         ver_json = json.loads((ENGINE_DIR / "version.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(ver_json["version"], expected)
-        self.assertEqual(ver_json["channel"], "beta")
+        self.assertEqual(ver_json["channel"], "stable")
         self.assertEqual(ver_json["epoch"], 2)
 
         pkg_json = json.loads((ROOT / "apps" / "desktop" / "package.json").read_text(encoding="utf-8-sig"))

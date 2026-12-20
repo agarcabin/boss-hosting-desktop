@@ -93,7 +93,7 @@ describe('0.0.1-beta.6 Codex 15-finding frontend & host regression guards', () =
     assert.equal(pkg.version, '1.6.0');
     assert.equal(tauriConf.version, '1.6.0');
     assert.equal(engVer.version, '1.6.0');
-    assert.equal(engVer.channel, 'beta');
+    assert.equal(engVer.channel, 'stable');
     assert.equal(engVer.epoch, 2);
   });
 });
