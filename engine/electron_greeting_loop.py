@@ -1765,11 +1765,38 @@ class ElectronGreetingLoop:
 
     # ------------------------------------------------------------------ Safety Gates
 
-    def _wait_focus_guard(self) -> None:
-        """Politely wait while user is composing in IME / typing in another window without stealing focus."""
+    def _is_zero_focus_background_mode(self) -> bool:
+        """Return True when BOSS runs off primary or via zero-focus noactivate UIA/PrintWindow."""
+        try:
+            if self._current_display_info()[0] == "secondary":
+                return True
+        except Exception:
+            pass
+        backend = getattr(self.boss, "backend", None)
+        if callable(getattr(backend, "noactivate_window_scope", None)):
+            win = getattr(self.boss, "bound_window", None)
+            hwnd = int(getattr(win, "hwnd", 0) or 0) if win is not None else 0
+            if hwnd:
+                try:
+                    return int(self._foreground_window() or 0) != hwnd
+                except Exception:
+                    return True
+            return True
+        return False
+
+    def _wait_focus_guard(self, *, require_foreground_focus: bool = False) -> bool:
+        """Politely wait while user is composing in IME / typing only when action needs foreground focus."""
         if not focus_guard.ENABLED:
-            return
-        deadline = self._monotonic() + max(0.0, float(self.config.focus_timeout_seconds))
+            return True
+        zero_focus_bg = self._is_zero_focus_background_mode()
+        if zero_focus_bg and not require_foreground_focus:
+            return True
+        timeout_s = (
+            min(2.0, max(0.0, float(self.config.focus_timeout_seconds)))
+            if zero_focus_bg
+            else max(0.0, float(self.config.focus_timeout_seconds))
+        )
+        deadline = self._monotonic() + timeout_s
         waited = 0.0
         while True:
             if self._stop_event.is_set():
@@ -1778,9 +1805,11 @@ class ElectronGreetingLoop:
                 raise _LoopHalt("manual_pause", state="paused")
             ime_active = bool(self._composition_visible())
             if not ime_active:
-                return
+                return True
             remaining = deadline - self._monotonic()
             if remaining <= 0:
+                if zero_focus_bg:
+                    return False
                 self._emit_log("warning", "focus_guard_yield_timeout", waited_seconds=round(waited, 2))
                 raise _LoopHalt("focus_guard_timeout", state="paused")
             step = min(0.1, remaining)
@@ -1857,8 +1886,9 @@ class ElectronGreetingLoop:
                 alert=latched,
             )
 
-        # Polite focus_guard yield (skip heavy desktop EnumWindows when reusing a recent clean scan)
-        if not skip_heavy:
+        # Polite focus_guard yield (skip heavy desktop EnumWindows when reusing a recent clean scan,
+        # and skip completely in pure background zero-focus mode so primary typing never stalls/pauses BOSS).
+        if not skip_heavy and not self._is_zero_focus_background_mode():
             self._wait_focus_guard()
         if self._stop_event.is_set() or self._ledger_control_state() == "stopped":
             raise _LoopHalt("manual_stop", state="stopped")

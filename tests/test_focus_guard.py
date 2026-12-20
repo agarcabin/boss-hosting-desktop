@@ -191,6 +191,44 @@ class FocusGuardTests(unittest.TestCase):
             self.assertEqual(adapter.uia3("ensure-recommendation"), {"state": "ready"})
             restore.assert_not_called()
 
+    def test_secondary_zero_focus_loop_never_pauses_on_focus_guard_timeout(self) -> None:
+        import threading
+        import electron_greeting_loop as egl
+
+        loop = object.__new__(egl.ElectronGreetingLoop)
+        loop.config = SimpleNamespace(focus_timeout_seconds=0.3)
+        loop._stop_event = threading.Event()
+        loop._pause_event = threading.Event()
+        loop._composition_visible = lambda: True
+        loop._foreground_window = lambda: 9999
+        loop._monotonic = Mock(side_effect=[0.0, 0.5, 1.0])
+        loop._sleep = Mock(side_effect=AssertionError("zero-focus secondary loop must not sleep for IME"))
+        loop._emit_log = Mock()
+        loop._ledger_control_state = lambda: "running"
+        loop._update_duration = Mock()
+        loop._is_window_lost_check_enabled = lambda: False
+        loop._last_clean_gate_mono = -999.0
+        loop._run_id = "run-sec"
+        loop.anomaly_monitor = SimpleNamespace(
+            _on_alert=None,
+            inspect_once=lambda **_kw: SimpleNamespace(anomaly_detected=False, alert=None),
+            active_alert_dict=lambda: None,
+        )
+        loop.boss = SimpleNamespace(
+            is_on_secondary_display=lambda: True,
+            current_display_info=lambda: ("secondary", "副屏"),
+            bound_window=SimpleNamespace(hwnd=1001),
+            backend=SimpleNamespace(noactivate_window_scope=lambda _h: None),
+        )
+        loop._pre_action_gate(check_screenshot=False, allow_recent_scan=False)
+        loop._emit_log.assert_not_called()
+
+        # Primary zero-focus background mode (noactivate_window_scope + foreground != BOSS) also skips wait.
+        loop.boss.is_on_secondary_display = lambda: False
+        loop.boss.current_display_info = lambda: ("primary", "主屏")
+        loop._pre_action_gate(check_screenshot=False, allow_recent_scan=False)
+        loop._emit_log.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

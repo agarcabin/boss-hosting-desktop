@@ -133,6 +133,40 @@ class Beta24FocusGuardImeTests(unittest.TestCase):
         with patch.object(focus_guard, "_user32", _make_fake_enum_user32(active_wetype)):
             self.assertTrue(focus_guard.composition_visible())
 
+    def test_focus_guard_ignores_doubao_floating_status_bar_and_persistent_idle_toolbar(self) -> None:
+        focus_guard.reset_self_input_state()
+        # 1) Compact DoubaoIME floating status bar (178x45 @ 100% DPI) -> immediately False
+        status_100 = [
+            {"hwnd": 401, "visible": True, "class_name": "OimeDirectUIWindow", "rect": (1283, 821, 1461, 866)},
+        ]
+        with patch.object(focus_guard, "_user32", _make_fake_enum_user32(status_100)):
+            self.assertFalse(focus_guard.composition_visible())
+
+        # 2) Same floating status bar under 175% DPI (312x79 physical -> 178x45 DIP) -> immediately False
+        dpi_user32 = _make_fake_enum_user32(
+            [{"hwnd": 402, "visible": True, "class_name": "OimeDirectUIWindow", "rect": (2245, 1437, 2557, 1516)}]
+        )
+        dpi_user32.IsProcessDPIAware = lambda: 1
+        dpi_user32.GetDpiForWindow = lambda _h: 168
+        with patch.object(focus_guard, "_user32", dpi_user32):
+            self.assertFalse(focus_guard.composition_visible())
+
+        # 3) Non-compact static OimeDirectUIWindow remaining unchanged >= 4s -> transitions to False
+        sticky_user32 = _make_fake_enum_user32(
+            [{"hwnd": 403, "visible": True, "class_name": "OimeDirectUIWindow", "rect": (0, 0, 232, 111)}]
+        )
+        now = [100.0]
+        with (
+            patch.object(focus_guard, "_user32", sticky_user32),
+            patch.object(focus_guard.time, "monotonic", side_effect=lambda: now[0]),
+        ):
+            self.assertTrue(focus_guard.composition_visible())
+            now[0] = 102.0
+            self.assertTrue(focus_guard.composition_visible())
+            now[0] = 104.2
+            self.assertFalse(focus_guard.composition_visible())
+        focus_guard.reset_self_input_state()
+
 
 class Beta24ZeroFocusBackendAndAdapterTests(unittest.TestCase):
     def test_noactivate_window_scope_protects_top_and_render_children_and_restores_on_exception(self) -> None:
@@ -514,8 +548,8 @@ class Beta24ZeroFocusBackendAndAdapterTests(unittest.TestCase):
 
 class Beta24VersionAlignmentTests(unittest.TestCase):
     def test_beta24_full_repo_version_alignment(self) -> None:
-        expected = "0.3.1-beta.24"
-        expected_manifest = "0.3.1.24"
+        expected = "0.3.1-beta.25"
+        expected_manifest = "0.3.1.25"
 
         self.assertEqual(updater_mod.APP_VERSION, expected)
         ver_json = json.loads((REPO_ROOT / "engine" / "version.json").read_text(encoding="utf-8-sig"))

@@ -18,6 +18,8 @@ ENABLED = True
 RESUME_IME_WAIT = "resume_scroll_ime_wait"
 RESUME_IME_QUIET_SECONDS = 0.45
 SELF_INPUT_GRACE_MS = 600
+PERSISTENT_IME_TOOLBAR_SECONDS = 4.0
+PERSISTENT_IME_POLL_GAP_SECONDS = 2.5
 COMPANION_PROCESS_NAMES = frozenset({"boss-hosting-desktop.exe"})
 SHELL_FOREGROUND_CLASSES = frozenset({
     "progman",
@@ -48,6 +50,12 @@ NON_COMPOSITION_CLASS_EXCLUDES = (
     "traywindow",
     "messagewindow",
     "tsfnotify",
+    "statusbar",
+    "floatbar",
+    "languagebar",
+    "dockbar",
+    "toolbar",
+    "status",
 )
 COMPOSITION_TITLE_HINTS = ("candidate", "候选")
 
@@ -97,6 +105,11 @@ if os.name == "nt":
     _user32.GetAncestor.restype = wintypes.HWND
     _user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
     _user32.GetWindowRect.restype = wintypes.BOOL
+    if hasattr(_user32, "IsProcessDPIAware"):
+        _user32.IsProcessDPIAware.restype = wintypes.BOOL
+    if hasattr(_user32, "GetDpiForWindow"):
+        _user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+        _user32.GetDpiForWindow.restype = wintypes.UINT
     _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     _kernel32.GetCurrentThreadId.restype = wintypes.DWORD
     _kernel32.GetTickCount.restype = wintypes.DWORD
@@ -120,6 +133,7 @@ _self_input_lock = threading.Lock()
 _self_input_spans: list[tuple[int, int]] = []
 _self_input_ticks: list[int] = []
 _companion_pids: set[int] = set()
+_sticky_ime_windows: dict[tuple[int, int], tuple[tuple[int, int, int, int], float, float]] = {}
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 
 
@@ -147,6 +161,7 @@ def reset_self_input_state() -> None:
         _self_input_spans.clear()
         _self_input_ticks.clear()
         _companion_pids.clear()
+        _sticky_ime_windows.clear()
 
 
 def record_self_input(
@@ -395,20 +410,91 @@ def restore_foreground(hwnd, timeout_seconds=0.5) -> bool:
     return _foreground_window() == previous
 
 
+def _window_logical_size(user32: Any, hwnd: int, rc: wintypes.RECT) -> tuple[float, float]:
+    w = max(0, int(rc.right) - int(rc.left))
+    h = max(0, int(rc.bottom) - int(rc.top))
+    scale = 1.0
+    try:
+        is_aware_fn = getattr(user32, "IsProcessDPIAware", None)
+        dpi_fn = getattr(user32, "GetDpiForWindow", None)
+        if callable(is_aware_fn) and callable(dpi_fn) and bool(is_aware_fn()):
+            dpi = int(dpi_fn(hwnd) or 96)
+            if dpi > 0:
+                scale = dpi / 96.0
+    except Exception:
+        scale = 1.0
+    return (w / scale, h / scale)
+
+
+def _is_compact_oime_status_bar(class_text: str, title_text: str, w_dip: float, h_dip: float) -> bool:
+    """Exclude DoubaoIME (OimeDirectUIWindow) compact floating status/toolbar pills."""
+    if not ("oime" in class_text or "doubao" in class_text):
+        return False
+    if "candidate" in class_text or "composition" in class_text:
+        return False
+    if any(hint in title_text for hint in COMPOSITION_TITLE_HINTS):
+        return False
+    return w_dip <= 260.0 and h_dip <= 64.0
+
+
+def _is_persistent_idle_ime_window(
+    user32: Any,
+    hwnd: int,
+    rect_tuple: tuple[int, int, int, int],
+    now: float,
+) -> bool:
+    """Return True once an unchanged IME window stays visible continuously past PERSISTENT_IME_TOOLBAR_SECONDS."""
+    key = (id(user32), int(hwnd))
+    with _self_input_lock:
+        entry = _sticky_ime_windows.get(key)
+        if entry is None:
+            _sticky_ime_windows[key] = (rect_tuple, now, now)
+            return False
+        prev_rect, first_seen, last_seen = entry
+        if prev_rect != rect_tuple or (now - last_seen) > PERSISTENT_IME_POLL_GAP_SECONDS:
+            _sticky_ime_windows[key] = (rect_tuple, now, now)
+            return False
+        _sticky_ime_windows[key] = (rect_tuple, first_seen, now)
+        return (now - first_seen) >= PERSISTENT_IME_TOOLBAR_SECONDS
+
+
+def _prune_sticky_ime_windows(user32: Any, seen_hwnds: set[int], *, completed: bool) -> None:
+    uid = id(user32)
+    with _self_input_lock:
+        stale = []
+        for key in _sticky_ime_windows:
+            if key[0] != uid:
+                continue
+            hwnd = key[1]
+            if completed and hwnd not in seen_hwnds:
+                stale.append(key)
+            elif not completed and hwnd not in seen_hwnds:
+                try:
+                    if not user32.IsWindowVisible(hwnd):
+                        stale.append(key)
+                except Exception:
+                    stale.append(key)
+        for key in stale:
+            _sticky_ime_windows.pop(key, None)
+
+
 def _composition_visible(*, strict: bool = False) -> bool:
-    if _user32 is None:
+    user32 = _user32
+    if user32 is None:
         return False
     found = False
+    now = time.monotonic()
+    seen_hwnds: set[int] = set()
     callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def inspect(hwnd, _lparam):
         nonlocal found
-        if not _user32.IsWindowVisible(hwnd):
+        if not user32.IsWindowVisible(hwnd):
             return True
         class_name = ctypes.create_unicode_buffer(256)
         title = ctypes.create_unicode_buffer(256)
-        _user32.GetClassNameW(hwnd, class_name, len(class_name))
-        _user32.GetWindowTextW(hwnd, title, len(title))
+        user32.GetClassNameW(hwnd, class_name, len(class_name))
+        user32.GetWindowTextW(hwnd, title, len(title))
         class_text = class_name.value.casefold()
         title_text = title.value.casefold()
         if any(excl in class_text for excl in NON_COMPOSITION_CLASS_EXCLUDES):
@@ -416,19 +502,29 @@ def _composition_visible(*, strict: bool = False) -> bool:
         if any(hint in class_text for hint in COMPOSITION_CLASS_HINTS) or any(
             hint in title_text for hint in COMPOSITION_TITLE_HINTS
         ):
-            if hasattr(_user32, "GetWindowRect"):
+            rect_tuple: tuple[int, int, int, int] | None = None
+            if hasattr(user32, "GetWindowRect"):
                 rc = wintypes.RECT()
                 with contextlib.suppress(Exception):
-                    rect_ok = _user32.GetWindowRect(hwnd, ctypes.byref(rc))
+                    rect_ok = user32.GetWindowRect(hwnd, ctypes.byref(rc))
                     if isinstance(rect_ok, (bool, int)) and rect_ok and (rc.left or rc.top or rc.right or rc.bottom):
                         if (rc.right - rc.left) <= 2 or (rc.bottom - rc.top) <= 2:
                             return True
+                        w_dip, h_dip = _window_logical_size(user32, hwnd, rc)
+                        if _is_compact_oime_status_bar(class_text, title_text, w_dip, h_dip):
+                            return True
+                        rect_tuple = (int(rc.left), int(rc.top), int(rc.right), int(rc.bottom))
+            if rect_tuple is not None:
+                seen_hwnds.add(int(hwnd))
+                if _is_persistent_idle_ime_window(user32, int(hwnd), rect_tuple, now):
+                    return True
             found = True
             return False
         return True
 
     callback = callback_type(inspect)
-    completed = _user32.EnumWindows(callback, 0)
+    completed = user32.EnumWindows(callback, 0)
+    _prune_sticky_ime_windows(user32, seen_hwnds, completed=bool(completed))
     if strict and not completed and not found:
         raise UserTyping("foreground_ime_state_unknown")
     return found

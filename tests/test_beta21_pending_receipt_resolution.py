@@ -196,8 +196,8 @@ class TestBeta21PendingReceiptResolution(unittest.TestCase):
 
 class TestBeta21VersionAlignment(unittest.TestCase):
     def test_beta_version_alignment(self):
-        expected = "0.3.1-beta.24"
-        expected_manifest = "0.3.1.24"
+        expected = "0.3.1-beta.25"
+        expected_manifest = "0.3.1.25"
 
         ver_json = json.loads((REPO_ROOT / "engine" / "version.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_json["version"], expected)
