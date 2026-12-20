@@ -95,7 +95,7 @@ $pipe = [IO.Pipes.NamedPipeServerStream]::new(
 $sidecar = $null
 try {
     $connection = $pipe.WaitForConnectionAsync()
-    $sidecar = New-BundledPythonProcess "-I -B `"$server`" --pipe `"\\.\pipe\$pipeName`" --parent-pid $PID"
+    $sidecar = New-BundledPythonProcess "-I -B `"$server`" --pipe `"\\.\pipe\$pipeName`""
     $random = [byte[]]::new(32)
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
     try { $rng.GetBytes($random) } finally { $rng.Dispose() }
