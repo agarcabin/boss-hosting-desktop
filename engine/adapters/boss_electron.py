@@ -2920,8 +2920,12 @@ def extract_recommend_job_dropdown_options(
     job_selector: Any = None,
     walker: Any = None,
     extra_roots: list[Any] | tuple[Any, ...] | None = None,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]]:
     """Extract clickable job options from an open recommend-page top job dropdown.
+
+    ``deadline`` (``time.monotonic()`` based) bounds the UIA walk so a huge tree can never stall a
+    job switch for 30–40 seconds; the partial result found so far is returned.
 
     Skips the heavy ``recommend-list`` candidate subtree and any nested ``CT_DOCUMENT``
     (e.g. embedded ``c-resume`` drawer) so pre-open page content, warning banners, or
@@ -3034,6 +3038,8 @@ def extract_recommend_job_dropdown_options(
             max_nodes=1600,
             skip_subtree=_skip_heavy_subtrees,
         ):
+            if deadline is not None and time.monotonic() > deadline:
+                break
             if id(desc) in rec_list_nodes or (sel_id and id(desc) == sel_id):
                 continue
             ct = _element_control_type(desc)
@@ -3136,12 +3142,152 @@ def extract_recommend_job_dropdown_options(
     options = _extract_from_root(recommend_doc_element, source_name="recommend_frame")
     if not options and extra_roots:
         for idx, extra_el in enumerate(extra_roots):
+            if deadline is not None and time.monotonic() > deadline:
+                break
             if not _is_live_element(extra_el) or extra_el is recommend_doc_element:
                 continue
             extra_opts = _extract_from_root(extra_el, source_name=f"extra_root_{idx}")
             if extra_opts:
                 options = extra_opts
                 break
+    return options
+
+
+_JOB_DROPDOWN_OPEN_ANCHORS = ("请输入职位名称", "调整顺序")
+
+
+def detect_recommend_job_dropdown_open(
+    roots: list[Any] | tuple[Any, ...],
+    *,
+    walker: Any = None,
+    deadline: float | None = None,
+    max_nodes: int = 1500,
+) -> dict[str, Any]:
+    """Cheap, time-bounded check whether the recommend job dropdown popover is already mounted.
+
+    The popover always carries the 「请输入职位名称」search box and the 「调整顺序」footer.  Seeing either
+    on screen means a further click on the selector would *close* it, so callers must not toggle.
+    """
+    found: dict[str, Any] = {"open": False, "search": None, "order": None}
+
+    def _skip(node: Any) -> bool:
+        return _element_automation_id(node) == "recommend-list" or _element_control_type(node) == CT_DOCUMENT
+
+    for root in roots or ():
+        if not _is_live_element(root):
+            continue
+        for node in iter_raw_descendants(
+            root,
+            walker=walker,
+            max_nodes=max_nodes,
+            skip_subtree=lambda n, _r=root: n is not _r and _skip(n),
+        ):
+            if deadline is not None and time.monotonic() > deadline:
+                return found
+            if _element_is_offscreen(node):
+                continue
+            texts = (" ".join(_element_name(node).split()).strip(), " ".join(_element_value(node).split()).strip())
+            for txt in texts:
+                if not txt:
+                    continue
+                if "请输入职位名称" in txt and found["search"] is None:
+                    found["search"] = node
+                elif txt == "调整顺序" and found["order"] is None:
+                    found["order"] = node
+            if found["search"] is not None or found["order"] is not None:
+                found["open"] = True
+                if found["search"] is not None and found["order"] is not None:
+                    return found
+        if found["open"]:
+            return found
+    return found
+
+
+def extract_open_dropdown_options_by_anchor(
+    roots: list[Any] | tuple[Any, ...],
+    hint: dict[str, Any],
+    *,
+    job_selector: Any = None,
+    walker: Any = None,
+    deadline: float | None = None,
+) -> list[dict[str, Any]]:
+    """Read job options of an already-open dropdown by geometry between its search box and footer.
+
+    Independent of the selector-relative bounds / ``点击`` default-action filters of
+    :func:`extract_recommend_job_dropdown_options`, so an expanded popover can never read as empty.
+    """
+    search_b = _element_bounds(hint["search"]) if _is_live_element(hint.get("search")) else None
+    order_b = _element_bounds(hint["order"]) if _is_live_element(hint.get("order")) else None
+    if search_b is not None and (search_b["width"] <= 0 or search_b["height"] <= 0):
+        search_b = None
+    if order_b is not None and (order_b["width"] <= 0 or order_b["height"] <= 0):
+        order_b = None
+    if search_b is None and order_b is None:
+        return []
+    top = (search_b["y"] + search_b["height"]) if search_b else order_b["y"] - 900
+    bottom = order_b["y"] if order_b else top + 900
+    sel_b = _element_bounds(job_selector) if _is_live_element(job_selector) else None
+    if sel_b and sel_b["width"] > 0:
+        left, right = sel_b["x"] - 60, sel_b["x"] + sel_b["width"] + 60
+    else:
+        ref = search_b or order_b
+        left, right = ref["x"] - 400, ref["x"] + max(ref["width"], 800) + 400
+
+    ignore = {"调整顺序", "请输入职位名称", "全部职位", "发布职位", "去发布职位", "不限", "筛选", "清空", "确定", "取消"}
+    options: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _skip(node: Any) -> bool:
+        return _element_automation_id(node) == "recommend-list" or _element_control_type(node) == CT_DOCUMENT
+
+    for root in roots or ():
+        if not _is_live_element(root):
+            continue
+        for node in iter_raw_descendants(
+            root,
+            walker=walker,
+            max_nodes=1500,
+            skip_subtree=lambda n, _r=root: n is not _r and _skip(n),
+        ):
+            if deadline is not None and time.monotonic() > deadline:
+                return options
+            ct = _element_control_type(node)
+            if ct not in (CT_LIST_ITEM, CT_MENU_ITEM, CT_GROUP, CT_TEXT, CT_BUTTON) or _element_is_offscreen(node):
+                continue
+            b = _element_bounds(node)
+            if b["width"] <= 0 or b["height"] <= 0 or b["height"] > 140:
+                continue
+            if b["y"] < top - 4 or b["y"] + b["height"] > bottom + 4:
+                continue
+            if b["x"] < left or b["x"] + b["width"] > right:
+                continue
+            label = " ".join(_element_name(node).split()).strip()
+            if not label and ct != CT_TEXT:
+                parts = [
+                    " ".join(_element_name(c).split()).strip()
+                    for c in iter_raw_descendants(node, walker=walker, max_nodes=12)
+                    if _element_control_type(c) == CT_TEXT and _element_name(c).strip()
+                ]
+                label = max(parts, key=len) if parts else ""
+            if not label or label in ignore or len(label) < 4 or len(label) > 160:
+                continue
+            if not ("_" in label or _BOSS_SALARY_RE.search(label)):
+                continue
+            if label in seen:
+                continue
+            seen.add(label)
+            options.append(
+                {
+                    "element": node,
+                    "label": label,
+                    "badges": [],
+                    "is_pending": False,
+                    "is_closed": is_closed_job_title(label),
+                    "bounds": b,
+                    "control_type": ct,
+                    "source": "anchor_geometry",
+                }
+            )
     return options
 
 
@@ -8789,6 +8935,41 @@ class BossElectronAdapter:
             filtered = [o for o in opts if _option_sig(o) not in noise_sigs]
             return filtered
 
+        dd_state: dict[str, Any] = {"open": False, "hint": None}
+
+        def _open_state(cur_rec_doc: Any, budget_s: float = 1.5) -> dict[str, Any]:
+            """Time-bounded "is the dropdown popover mounted?" probe (search box / 调整顺序 footer)."""
+            roots = [cur_rec_doc.element, *_collect_extra_roots(cur_rec_doc)]
+            try:
+                return detect_recommend_job_dropdown_open(
+                    roots, walker=self._resolve_walker(), deadline=time.monotonic() + budget_s
+                )
+            except Exception:
+                return {"open": False, "search": None, "order": None}
+
+        def _anchor_options(cur_rec_doc: Any, hint: dict[str, Any], sel_el: Any) -> list[dict[str, Any]]:
+            roots = [cur_rec_doc.element, *_collect_extra_roots(cur_rec_doc)]
+            try:
+                return extract_open_dropdown_options_by_anchor(
+                    roots,
+                    hint,
+                    job_selector=sel_el,
+                    walker=self._resolve_walker(),
+                    deadline=time.monotonic() + 2.0,
+                )
+            except Exception:
+                return []
+
+        def _close_dropdown_safely() -> None:
+            """Close an open-but-unreadable dropdown with Escape (never by toggling the selector)."""
+            with contextlib.suppress(Exception):
+                win_close = getattr(self, "bound_window", None)
+                bg_esc = getattr(getattr(self, "backend", None), "send_escape_key_to_renderer", None)
+                if win_close is not None and callable(bg_esc):
+                    bg_esc(win_close.hwnd, all_renderers=True)
+                    sleep_fn(0.2)
+            dd_state["open"] = False
+
         def _poll_dropdown_options(
             cur_rec_doc: Any,
             sel_el: Any,
@@ -8810,6 +8991,7 @@ class BossElectronAdapter:
                         job_selector=sel_el,
                         walker=cur_walker,
                         extra_roots=extra,
+                        deadline=time.monotonic() + 2.5,
                     ),
                     active_noise,
                 )
@@ -8826,11 +9008,22 @@ class BossElectronAdapter:
                                     job_selector=sel_el,
                                     walker=cur_walker,
                                     extra_roots=extra2,
+                                    deadline=time.monotonic() + 2.5,
                                 ),
                                 active_noise,
                             )
                     except Exception:
                         pass
+                if not opts:
+                    # The popover may be mounted even though the selector-relative reader saw nothing
+                    # (mixed DPI / secondary display): read it by its own anchors instead of re-clicking.
+                    hint = _open_state(active_doc, 1.2)
+                    dd_state["hint"] = hint
+                    dd_state["open"] = bool(hint.get("open"))
+                    if dd_state["open"]:
+                        opts = _filter_pre_open_noise(_anchor_options(active_doc, hint, sel_el), active_noise)
+                if opts:
+                    dd_state["open"] = True
                 if opts or monotonic_fn() >= deadline:
                     break
             return opts, active_doc
@@ -9014,9 +9207,31 @@ class BossElectronAdapter:
                             job_selector=sel_el,
                             walker=cur_walker,
                             extra_roots=_collect_extra_roots(cur_rec_doc),
+                            deadline=time.monotonic() + 2.5,
                         ),
                         pre_open_noise_sigs,
                     )
+                    fresh = [o for o in cur_opts if _key(o) and _key(o) not in seen]
+                    if not fresh:
+                        # Re-bind live handles once (the list re-renders while it scrolls) before
+                        # concluding the page added nothing.
+                        with contextlib.suppress(Exception):
+                            self.detect_state(ax_timeout_s=0.3)
+                            layers_pg = getattr(self, "bound_layers", None)
+                            if layers_pg is not None and layers_pg.recommend_frame is not None:
+                                cur_rec_doc = layers_pg.recommend_frame
+                        hint_pg = _open_state(cur_rec_doc, 1.0)
+                        if hint_pg.get("open"):
+                            cur_opts = _filter_pre_open_noise(
+                                extract_recommend_job_dropdown_options(
+                                    cur_rec_doc.element,
+                                    job_selector=sel_el,
+                                    walker=cur_walker,
+                                    extra_roots=_collect_extra_roots(cur_rec_doc),
+                                    deadline=time.monotonic() + 2.5,
+                                ),
+                                pre_open_noise_sigs,
+                            ) or _anchor_options(cur_rec_doc, hint_pg, sel_el)
                     if not cur_opts:
                         break
                     fresh = [o for o in cur_opts if _key(o) and _key(o) not in seen]
@@ -9037,7 +9252,10 @@ class BossElectronAdapter:
                 job_selector=selector_el,
                 walker=walker,
                 extra_roots=_collect_extra_roots(rec_doc),
+                deadline=time.monotonic() + 2.5,
             )
+            attempt_budget_deadline = monotonic_fn() + 20.0
+            dd_state["open"] = False
             pre_open_noise_sigs: set[tuple[str, int, int, int, int]] = set()
             open_ok = False
             open_route = "uia"
@@ -9060,8 +9278,32 @@ class BossElectronAdapter:
                     tried_open_routes.append(f"a{attempt}:already_open")
                     options = pre_open_options
                 else:
-                    # Pre-existing non-job elements below selector: exclude as noise so open_route runs
-                    pre_open_noise_sigs = {_option_sig(o) for o in pre_open_options}
+                    # Options below the selector that match neither target nor current job: they are
+                    # either page noise or a genuinely open dropdown.  The popover anchors decide —
+                    # an open dropdown must never be treated as noise (that read as 'empty' forever).
+                    pre_hint = _open_state(rec_doc, 1.5)
+                    if pre_hint.get("open"):
+                        dd_state["open"] = True
+                        open_ok = True
+                        open_route = "already_open"
+                        tried_open_routes.append(f"a{attempt}:already_open")
+                        options = pre_open_options
+                    else:
+                        pre_open_noise_sigs = {_option_sig(o) for o in pre_open_options}
+            else:
+                # Nothing readable yet: if the popover is nevertheless mounted (a previous click opened
+                # it), read it by anchors instead of clicking the selector again (which would close it).
+                pre_hint = _open_state(rec_doc, 1.5)
+                if pre_hint.get("open"):
+                    anchor_opts = _anchor_options(rec_doc, pre_hint, selector_el)
+                    if anchor_opts:
+                        dd_state["open"] = True
+                        open_ok = True
+                        open_route = "already_open_anchor"
+                        tried_open_routes.append(f"a{attempt}:already_open_anchor")
+                        options = anchor_opts
+                    else:
+                        _close_dropdown_safely()
 
             if not options:
                 # Open top job selector dropdown with multi-strategy escalation:
@@ -9151,7 +9393,7 @@ class BossElectronAdapter:
 
                 # Strategy 2: UIA Invoke on outer CT_GROUP often returns S_OK without opening Vue/BOSS dropdown.
                 # Escalate immediately to verified mixed-DPI bounds/render click on job_selector!
-                if not options and not open_route.startswith("bounds_fallback"):
+                if not options and not open_route.startswith("bounds_fallback") and not dd_state["open"]:
                     clicked, click_route = self._click_element_bounds_safe(selector_el, walker=walker)
                     if clicked:
                         open_route = f"bounds_after_empty:{click_route}"
@@ -9160,10 +9402,26 @@ class BossElectronAdapter:
                             rec_doc, selector_el, walker, 0.9, noise_sigs=pre_open_noise_sigs
                         )
 
-                # Strategy 3: Click inner title text / arrow button inside job_selector
+                # Strategy 3: Click inner title text / arrow button inside job_selector.
+                # Never click while the popover is already mounted (a click would close it) and never
+                # past the per-attempt time budget.
+                if not options and dd_state["open"]:
+                    _close_dropdown_safely()
                 if not options:
                     inner_triggers = _find_inner_selector_triggers(selector_el, current_title, walker)
                     for idx_t, trig in enumerate(inner_triggers):
+                        if monotonic_fn() >= attempt_budget_deadline:
+                            break
+                        if idx_t > 0:
+                            hint_now = _open_state(rec_doc, 1.0)
+                            if hint_now.get("open"):
+                                dd_state["open"] = True
+                                options = _anchor_options(rec_doc, hint_now, selector_el)
+                                if options:
+                                    open_route = "already_open_anchor"
+                                    break
+                                _close_dropdown_safely()
+                                break
                         trig_ok = False
                         trig_route = ""
                         clicked, click_route = self._click_element_bounds_safe(trig, walker=walker)

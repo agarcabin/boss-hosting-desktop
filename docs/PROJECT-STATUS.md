@@ -361,6 +361,11 @@ boss-hosting-desktop/
   - 弹性节奏：首屏放得下（<4 张卡片或不可滚动）直接结束、零等待；多岗每页自适应 settle（连续两次读取一致即继续，上限 1.2 秒）+ 平稳页间隔（0.12→0.32 秒）。
   - 数据页「全部职位」下拉兜底路径（≥5 项才翻页）与推荐页切岗下拉（目标不在首屏时）同步用后台滚轮逐页翻页，第 7–12+ 个岗位也能切换；其余切岗逻辑未改。
   - 全链路超时：Tauri `boss.fetch_published_jobs` / `system.self_check` 与前端 RPC 由 120 秒提高到 240 秒；遮罩安全超时 30 秒提高到 180 秒；读取耗时基线样本上限提高到 240 秒；自检/拉取按钮状态文案改为「正在读取 BOSS 开放中岗位，岗位较多时会自动翻页，请稍候…」。
+- **追加任务：推荐页切岗卡顿 30–43 秒与「下拉框已展开却读空」（`job_selector_dropdown_empty`）**。现场证据：同一 5 岗账号打满一个岗位后切下一岗，副屏连续 3 轮各卡 42 秒报 `job_selector_dropdown_empty`，截图显示下拉框其实已展开；`open_route=inner_bounds_1` 失败而 `inner_bounds_0` 成功。根因三层：①**把已展开的下拉当噪声**——点击前快照到的选项若既不含目标也不含当前岗位（如上一轮已展开），被记入 `pre_open_noise_sigs` 全部过滤，之后永远读到 0 项；②**重复点击反复开关**——`inner_bounds_0` 其实已展开却因读不到选项，再点 `inner_bounds_1` 把它点关；③**无时限的全树深搜**——每轮对推荐页与全部 `bound_documents` 逐个遍历至 1600 节点且只在遍历后才检查超时，`_poll_dropdown_options` 重复数轮即 30–43 秒。修复（`engine/adapters/boss_electron.py::select_recommend_job`）：
+  - 新增 `detect_recommend_job_dropdown_open()`（以弹出层固有的「请输入职位名称」搜索框/「调整顺序」页脚为锚点的限时探测）与 `extract_open_dropdown_options_by_anchor()`（按搜索框与页脚之间的几何区域读取选项，不依赖选择器相对宽度/默认动作过滤，适配混合 DPI 与副屏）。点击前已展开→直接 `already_open` 使用，不再当噪声、不再点击；展开但读不出→`already_open_anchor`，仍读不出则用后台 Escape 关闭（绝不靠再点选择器切换）；内层触发器第二个按钮之前先探测，已展开绝不再点。
+  - `extract_recommend_job_dropdown_options()` 新增 `deadline`（单次读取 ≤2.5 秒，超时返回已读到的部分）；探测 ≤1.2–1.5 秒；单次尝试 20 秒预算；翻页读取后重绑活句柄并在候选为空时重读，目标在第 7–12+ 项时后台滚轮逐页翻页（沿用零抢焦 `scroll_render_point_wheel`，主屏/副屏一致），切换后仍校验顶部当前岗位文本与候选人列表已刷新。
+  - 新增 `tests/test_v161_recommend_dropdown_switch.py`（合成岗位名：已展开不重复点击、展开但几何不匹配经锚点读取、关闭时只点一次、14 岗目标在首屏外翻页切换含已展开场景、目标不存在时 Escape 收起且有界、读取与探测限时）。
+  - 顺带印证：5 岗账号 `data_recruit_dropdown` 只返回 4 个而 `job_management` 返回 5 个——数据页下拉仅作兜底，本版已加滚轮翻页；主路径仍为「职位」页翻页读取。
 - **验证（beta 极速档，不跑全量）**：新增 `tests/test_v161_job_paging_and_wordbook_versions.py`（词库标签归一化/兜底、目录与个人草稿标签、旧缓存清洗，2 岗快路径、6 岗翻页、12/30 岗多页、同名不同城市、异常冻结、停滞/时限终止、滚轮兜底、下拉翻页、超时预算）与前端 `apps/desktop/tests/v161_wordbook_version_and_paging.test.ts`；全仓版本、两套锁文件、`app.manifest`（`1.6.1.1`）、引擎通道（`beta`）、前端兜底统一升至 `1.6.1-beta.1`；本机快编覆盖安装（保留 `runtime/`）并通过 `--verify-installed-pair`。未改 `main`，未打包、未打 tag、未推送。
 ### `v1.6.0` — `2026-12-20`（双层根治副屏托管 15 秒触发 `focus_guard_yield_timeout` 自动暂停）
 
