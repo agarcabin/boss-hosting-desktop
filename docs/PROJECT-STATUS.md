@@ -1348,3 +1348,8 @@ Rust stable MSVC 1.100.1 is available through rustup, but the MSVC linker link.e
 
 Installed Visual Studio Build Tools 17.14.47 with MSVC and SDK components. Release host compiled with custom-protocol, copied over the registered install, --verify-installed-pair passed, and scripts/test-bundled-sidecar.ps1 passed for 1.6.1-beta.2 beta.
 
+
+### v1.6.1-beta.3 - paging wheel target
+
+Job list background wheel now targets the document viewport before card descendants and records scroll post results in paging metadata. The beta3 host was compiled with custom-protocol, overlaid into the registered install, pair verification passed, and sidecar health passed.
+
