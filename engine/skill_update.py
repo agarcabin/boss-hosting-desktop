@@ -38,9 +38,9 @@ LIMIT = 32 * 1024 * 1024
 
 
 def release_base_version(value: str) -> str:
-    """Return the numeric release version, preserving an optional prerelease suffix."""
+    """Return the numeric release version, preserving an optional beta channel."""
     value = value.removeprefix('v')
-    return re.sub(r'-(?:beta|alpha|rc)(?:\.\d+)?$', '', value)
+    return re.sub(r'-beta(?:\.\d+)?$', '', value)
 
 
 def version_key(value: str) -> tuple[int, int, int]:
@@ -64,7 +64,7 @@ def installed_version(root: Path) -> str:
     skill_md = root / 'SKILL.md'
     if skill_md.is_file():
         text = skill_md.read_text(encoding='utf-8-sig')
-        match = re.search(r'(?m)^  version: ["\']?([0-9.]+(?:-beta)?)["\']?\s*$', text)
+        match = re.search(r'(?m)^  version: ["\']?([0-9.]+(?:-beta(?:\.\d+)?)?)["\']?\s*$', text)
         if match:
             version_key(match[1])
             return match[1]
