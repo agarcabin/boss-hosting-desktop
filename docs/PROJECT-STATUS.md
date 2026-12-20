@@ -9,6 +9,7 @@
 ### 2026-12-21 版本基线恢复至 1.6.1 beta 线
 - 全端版本统一为 `1.6.1-beta.4`，包含前端 package/lock、Cargo、Tauri、Windows manifest、Python sidecar、UI fallback 与发布工作流 artifact version。安装包使用 `BossHostingDesktop-Setup-1.6.1-beta.4-x64.exe` 和 `BossHostingDesktop-1.6.1-beta.4-win64-portable.zip`，启动配对校验与 a1b53e3 岗位下拉修复继续保留。
 - 更新器版本解析同时接受 `-beta.N` 形式，避免 beta.4 版本在既有安装迁移与测试夹具中被判定为无效版本。
+- 本机 Windows 安装验证完成。`C:\APP\招呼托管平台\Boss Hosting Desktop` 中 `engine/version.json`、宿主 EXE 文件版本和安装快捷方式目标均指向 `1.6.1-beta.4`，`--verify-installed-pair` 返回 0，启动进程 PID `815052` 的路径为该目录宿主，窗口标题为 `招呼托管平台桌面端`，内置 sidecar Python PID `813988` 来自同目录 runtime。
 
 ### 2026-12-20 sidecar smoke 收敛到启动契约
 - bundled sidecar smoke 仅调用启动必需的 `auth.hello` 与 `system.health` RPC。记录查询依赖登录与业务状态，不作为安装完整性或 sidecar 健康的启动门槛。
