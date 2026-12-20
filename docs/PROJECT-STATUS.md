@@ -1338,3 +1338,8 @@ Windows PowerShell 5.1 实包复现了旧脚本解锁重试两次后仍缺入口
 
 Job management is authoritative and data and recommendation dropdowns are merged as cross-check sources.
 
+
+### beta2 build environment
+
+Rust stable MSVC 1.100.1 is available through rustup, but the MSVC linker link.exe is absent. Install Visual Studio Build Tools with Microsoft.VisualStudio.Component.VC.Tools.x86.x64, then run cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release.
+
