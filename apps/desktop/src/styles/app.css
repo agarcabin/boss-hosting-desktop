@@ -2110,14 +2110,14 @@ pre,
 
 .auth-window {
   width: 100%;
-  max-width: 436px;
-  height: auto;
-  max-height: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
   display: flex;
   flex-direction: column;
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
+  border-radius: 0;
   box-shadow: var(--shadow-window);
   overflow: hidden;
 }

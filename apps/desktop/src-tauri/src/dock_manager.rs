@@ -160,6 +160,9 @@ impl DockManager {
                     win_imp::restore_boss_window(restore);
                 }
                 win_imp::apply_standalone_auth_window(sidebar_hwnd, !was_positioned, logical_h);
+                if !was_positioned {
+                    win_imp::maximize_standalone_auth_window(sidebar_hwnd);
+                }
             }
             #[cfg(not(windows))]
             {
@@ -1025,6 +1028,14 @@ mod win_imp {
             if !IsWindow(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                 return;
             }
+            if recenter && !IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = SetForegroundWindow(hwnd);
+                return;
+            }
+            if IsZoomed(hwnd).as_bool() {
+                return;
+            }
             let mut win_rect = RECT::default();
             let cur_rect = if GetWindowRect(hwnd, &mut win_rect).is_ok() {
                 let r = Rect::new(win_rect.left, win_rect.top, win_rect.right, win_rect.bottom);
@@ -1057,6 +1068,22 @@ mod win_imp {
                     target.height(),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 );
+            }
+        }
+    }
+
+    /// Maximize the standalone authentication window only when it is first shown.
+    /// Later manual restore is respected because resize calls skip a maximized HWND
+    /// and do not re-maximize an already positioned window.
+    pub fn maximize_standalone_auth_window(sidebar_hwnd_raw: isize) {
+        if sidebar_hwnd_raw == 0 {
+            return;
+        }
+        let hwnd = HWND(sidebar_hwnd_raw as *mut c_void);
+        unsafe {
+            if IsWindow(hwnd).as_bool() && !IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                let _ = SetForegroundWindow(hwnd);
             }
         }
     }

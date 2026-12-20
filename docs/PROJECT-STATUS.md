@@ -11,6 +11,8 @@
 - 更新器版本解析同时接受 `-beta.N` 形式，避免 beta.4 版本在既有安装迁移与测试夹具中被判定为无效版本。
 - 本机 Windows 安装验证完成。`C:\APP\招呼托管平台\Boss Hosting Desktop` 中 `engine/version.json`、宿主 EXE 文件版本和安装快捷方式目标均指向 `1.6.1-beta.4`，`--verify-installed-pair` 返回 0，启动进程 PID `815052` 的路径为该目录宿主，窗口标题为 `招呼托管平台桌面端`，内置 sidecar Python PID `813988` 来自同目录 runtime。
 - 追加本机 UI 实测修复。旧版问题来自 NSIS bundle 目录残留旧构建且覆盖安装时旧宿主进程持锁，清空 `target/release/bundle`、彻底退出旧宿主/sidecar 后重新打包安装，AX 文案显示 `v1.6.1-beta.4` 与 `测试版通道 beta`，窗口标题与登录控件为当前前端内容。宿主未注入通道环境变量时现在按 Cargo prerelease 版本自动回退 beta，避免界面显示 stable。
+- 启动窗口现首次进入独立登录态自动最大化到工作区，登录态关闭/重新打开会再次最大化；用户手动还原后，动态登录窗 resize 路径尊重该手动状态，不会在后续布局同步中强制重新最大化。
+- 本机最终 CUA 截图确认登录界面铺满工作区，AX 标题栏提供“还原”操作，版本文案为 `v1.6.1-beta.4`、通道为 `测试版通道 beta`，登录账号/密码/立即登录/高级设置内容正常。
 
 ### 2026-12-20 sidecar smoke 收敛到启动契约
 - bundled sidecar smoke 仅调用启动必需的 `auth.hello` 与 `system.health` RPC。记录查询依赖登录与业务状态，不作为安装完整性或 sidecar 健康的启动门槛。
