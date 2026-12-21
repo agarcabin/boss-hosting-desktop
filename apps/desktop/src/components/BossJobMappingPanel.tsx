@@ -4,11 +4,15 @@ import {
   BookOpen,
   Briefcase,
   CheckCircle2,
+  Check,
+  Edit3,
   ExternalLink,
   Layers,
   Play,
   RefreshCw,
   Sparkles,
+  Plus,
+  Trash2,
   Zap,
 } from 'lucide-react';
 import type {
@@ -253,7 +257,17 @@ export function mergeOrderedOpenJobs(
  * Step 2 Card: Open BOSS Jobs <-> Cloud Job Mapping & Multi-Job Hosting Configuration.
  * Directly consumes cached open jobs from Step 1 self-check without triggering secondary BOSS navigation.
  */
-export function BossJobMappingPanel({
+export function BossJobMappingPanel(props: BossJobMappingPanelProps) {
+  const { platformStatus: platform, publishedJobsMeta: meta } = props;
+  const account = meta?.boss_account_id || meta?.observed_account_label ||
+    (meta?.account_label !== '当前BOSS账号' && meta?.account_label);
+  const scope = JSON.stringify([platform.base_url, platform.user?.id, platform.user?.username,
+    account || null, account ? null : meta?.fetched_at]);
+  return <MappingEditor key={scope} {...props} storageKey={account ? 'mapping-v2:' + scope : ''} />;
+}
+
+function MappingEditor({
+  storageKey,
   platformStatus,
   catalog,
   publishedJobs,
@@ -272,7 +286,7 @@ export function BossJobMappingPanel({
   onStartHosting,
   onSaveJobOrder,
   onNotify,
-}: BossJobMappingPanelProps): React.JSX.Element {
+}: BossJobMappingPanelProps & { storageKey: string }): React.JSX.Element {
   const idPrefix = useId();
   const companies = useMemo(() => catalog?.items ?? [], [catalog?.items]);
   const dailyMappings = useMemo(() => platformStatus.daily_mappings ?? [], [platformStatus.daily_mappings]);
@@ -283,6 +297,19 @@ export function BossJobMappingPanel({
 
   const [busyTop, setBusyTop] = useState<'fetch' | 'catalog' | 'wake' | null>(null);
   const [drafts, setDrafts] = useState<Record<string, RowConfigDraft>>({});
+  const [initial] = useState(() => {
+    try {
+      const data = storageKey && JSON.parse(localStorage.getItem(storageKey) || 'null');
+      if (Array.isArray(data?.manualJobs) && data.manualJobs.every((j: BossPublishedJob) =>
+        j?.key?.startsWith('manual:') && typeof j.title === 'string') && data.titles &&
+        Object.values(data.titles).every(v => typeof v === 'string')) return data;
+    } catch { /* Continue with empty local edits. */ }
+    return { manualJobs: [], titles: {} };
+  });
+  const [manualJobs, setManualJobs] = useState<BossPublishedJob[]>(initial.manualJobs);
+  const [titleOverrides, setTitleOverrides] = useState<Record<string, string>>(initial.titles);
+  const [editingTitleKey, setEditingTitleKey] = useState<string | null>(null);
+  const [editingTitleValue, setEditingTitleValue] = useState('');
   const [localOrderKeys, setLocalOrderKeys] = useState<string[]>([]);
   const [dragState, setDragState] = useState<{
     draggingKey: string;
@@ -292,24 +319,22 @@ export function BossJobMappingPanel({
   } | null>(null);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
-  // Merge cached open jobs with saved backend jobConfigs order + local drag order (new jobs append to bottom)
+  useEffect(() => {
+    if (!storageKey) return;
+    try {
+      localStorage.setItem(storageKey, JSON.stringify({ manualJobs, titles: titleOverrides }));
+    } catch { onNotify('本地保存失败，本次修改仅在当前页面有效', 'warn'); }
+  }, [manualJobs, titleOverrides, storageKey]);
+
   const openJobs = useMemo<BossPublishedJob[]>(() => {
-    const baseJobs: BossPublishedJob[] =
-      publishedJobs.length > 0
-        ? publishedJobs
-        : jobConfigs.map((cfg) => ({
-            key: cfg.boss_job_key || `title:${cfg.boss_published_title}`,
-            boss_job_key: cfg.boss_job_key,
-            boss_job_id: cfg.boss_job_id ?? undefined,
-            title: cfg.boss_published_title,
-            boss_published_title: cfg.boss_published_title,
-            city: cfg.boss_city,
-            salary: cfg.boss_salary,
-            status: 'active',
-            status_label: cfg.boss_job_status || '开放中',
-          }));
-    return mergeOrderedOpenJobs(baseJobs, jobConfigs, localOrderKeys);
-  }, [publishedJobs, jobConfigs, localOrderKeys]);
+    const fetched = publishedJobs.map(job => {
+      const title = titleOverrides[job.key];
+      return title ? { ...job, title, boss_published_title: title, title_aliases: [] } : job;
+    });
+    const names = new Set(fetched.map(job => job.title.trim()));
+    const manual = manualJobs.filter(job => !names.has(job.title));
+    return mergeOrderedOpenJobs([...fetched, ...manual], jobConfigs, localOrderKeys);
+  }, [publishedJobs, jobConfigs, localOrderKeys, manualJobs, titleOverrides]);
 
   const titleCounts = useMemo(() => {
     const counts = new Map<string, number>();
@@ -695,6 +720,7 @@ export function BossJobMappingPanel({
   };
 
   const handleStartClick = async () => {
+    if (editingTitleKey !== null) return onNotify('请先保存或取消岗位名称编辑', 'warn');
     const payload = buildPayloadItems();
     const validation = validateJobConfigsBeforeStart(payload, ambiguousTitles);
     if (!validation.ok) {
@@ -733,6 +759,45 @@ export function BossJobMappingPanel({
     }
   };
 
+  const handleAddManualJob = () => {
+    setEditingTitleKey('new');
+    setEditingTitleValue('');
+  };
+
+  const saveTitleOverride = (job?: BossPublishedJob) => {
+    const title = editingTitleValue.trim();
+    if (!title || openJobs.some(j => j.key !== job?.key && (j.title === title || j.title_aliases?.includes(title)))) {
+      onNotify('请输入非空且不重复的 BOSS 岗位名称', 'warn');
+      return;
+    }
+    if (!job) {
+      const key = 'manual:' + crypto.randomUUID();
+      setManualJobs(prev => [...prev, { key, boss_job_key: key, title, boss_published_title: title,
+        status: 'active', status_label: '手动添加', source: 'manual_mapping' }]);
+    } else if (job.source === 'manual_mapping') {
+      setManualJobs(prev => prev.map(j => j.key === job.key ? { ...j, title, boss_published_title: title } : j));
+    } else {
+      setTitleOverrides(prev => ({ ...prev, [job.key]: title }));
+    }
+    setEditingTitleKey(null);
+  };
+
+  const titleEditor = (job?: BossPublishedJob) => (
+    <div className="boss-map-row__title-line" style={{ flex: 1 }}>
+      <FocusSafeInput className="boss-map-row__title-edit" value={editingTitleValue}
+        autoFocus maxLength={120} placeholder="输入 BOSS 上的完整岗位名称" aria-label="编辑本地岗位名称"
+        onChange={e => setEditingTitleValue(e.target.value)}
+        onKeyDown={e => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === 'Enter') saveTitleOverride(job);
+          if (e.key === 'Escape') setEditingTitleKey(null);
+        }} />
+      <button type="button" className="boss-map-row__edit-title" aria-label="保存名称"
+        disabled={isHostingRunning || startingHosting} onClick={() => saveTitleOverride(job)}><Check size={14} /></button>
+      <button type="button" className="btn btn-xs btn-secondary" onClick={() => setEditingTitleKey(null)}>取消</button>
+    </div>
+  );
+
   const handleCatalogClick = async () => {
     setBusyTop('catalog');
     try {
@@ -760,7 +825,7 @@ export function BossJobMappingPanel({
 
   const configuredRows = openJobs.filter((j) => {
     const d = drafts[j.key];
-    return d && d.jobId != null && (d.autoReply || (d.autoGreet && d.greetTarget > 0));
+    return d && d.jobId != null && d.companyId != null;
   });
   const totalGreetTarget = openJobs.reduce((sum, j) => {
     const d = drafts[j.key];
@@ -770,11 +835,9 @@ export function BossJobMappingPanel({
   const autoReplyCount = openJobs.filter((j) => drafts[j.key]?.autoReply).length;
 
   const summaryText =
-    configuredRows.length > 0
-      ? `已配置 ${configuredRows.length} 岗`
-      : openJobs.length > 0
-        ? `${openJobs.length} 个在招岗`
-        : '待读取岗位';
+    openJobs.length > 0
+      ? `已配置 ${configuredRows.length}/${openJobs.length} 岗`
+      : '已配置 0/0 岗';
 
   return (
     <CollapsibleCard
@@ -816,8 +879,21 @@ export function BossJobMappingPanel({
             <Layers size={11} className={busyTop === 'catalog' ? 'spin' : ''} />
             云端库
           </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            disabled={startingHosting || isHostingRunning}
+            onClick={handleAddManualJob}
+            title="抓取失败时手动添加一个岗位映射"
+          >
+            <Plus size={11} />
+            手动添加岗位
+          </button>
         </div>
       </div>
+      {editingTitleKey === 'new' && titleEditor()}
+      {!storageKey && (manualJobs.length > 0 || editingTitleKey !== null) &&
+        <small>尚未识别 BOSS 账号，手动修改仅在当前页面有效。</small>}
       <div className="boss-mapping-sub">
         <Zap size={11} />
         <span>
@@ -852,7 +928,7 @@ export function BossJobMappingPanel({
                 onClick={() => void handleWakeClick()}
               >
                 <ExternalLink size={11} />
-                唤起 BOSS
+                打开boss
               </button>
             )}
             <button
@@ -870,7 +946,8 @@ export function BossJobMappingPanel({
         <>
           <div className="boss-mapping-list">
             {openJobs.map((bJob, idx) => {
-              const ambiguous = titleCounts.get(bJob.title) !== 1;
+              const rowTitle = bJob.title;
+              const ambiguous = titleCounts.get(rowTitle) !== 1;
               const draft: RowConfigDraft = drafts[bJob.key] ?? {
                 companyId: null,
                 jobId: null,
@@ -950,7 +1027,7 @@ export function BossJobMappingPanel({
                         type="button"
                         className="boss-map-drag-handle"
                         data-testid={`job-drag-handle-${idx}`}
-                        aria-label={`拖拽调整 ${bJob.title} 打招呼顺序`}
+                        aria-label={`拖拽调整 ${rowTitle} 打招呼顺序`}
                         title={
                           isHostingRunning
                             ? '请先暂停托管后再拖拽调整顺序'
@@ -969,9 +1046,21 @@ export function BossJobMappingPanel({
                       </button>
                       <div className="boss-map-row__title-wrap">
                       <div className="boss-map-row__title-line">
-                        <span className="boss-map-row__title" title={bJob.title}>
-                          {bJob.title}
-                        </span>
+                        {editingTitleKey === bJob.key ? titleEditor(bJob) : <>
+                          <span className="boss-map-row__title" title={rowTitle}>{rowTitle}</span>
+                          <button type="button" className="boss-map-row__edit-title"
+                            aria-label={'编辑 ' + rowTitle + ' 名称'} title="修改本地匹配名称"
+                            disabled={isHostingRunning || startingHosting}
+                            onClick={() => { setEditingTitleKey(bJob.key); setEditingTitleValue(rowTitle); }}>
+                            <Edit3 size={12} />
+                          </button>
+                          {bJob.source === 'manual_mapping' && <button type="button"
+                            className="boss-map-row__edit-title" aria-label="删除手动岗位"
+                            disabled={isHostingRunning || startingHosting}
+                            onClick={() => setManualJobs(prev => prev.filter(j => j.key !== bJob.key))}>
+                            <Trash2 size={12} />
+                          </button>}
+                        </>}
                         <span className={`boss-job-status-tag boss-job-status-tag--${statusTone}`}>
                           {bJob.status_label || '开放中'}
                         </span>

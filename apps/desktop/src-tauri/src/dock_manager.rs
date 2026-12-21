@@ -57,9 +57,27 @@ impl Default for BossWindowEvent {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MinimizeAction {
+    Minimize,
+    Hold,
+    Restore,
+    Proceed,
+}
+
+fn minimize_action(boss_iconic: bool, sidebar_iconic: bool, linked: bool) -> MinimizeAction {
+    match (boss_iconic, sidebar_iconic, linked) {
+        (true, false, _) => MinimizeAction::Minimize,
+        (true, true, _) | (false, true, false) => MinimizeAction::Hold,
+        (false, true, true) => MinimizeAction::Restore,
+        _ => MinimizeAction::Proceed,
+    }
+}
+
 struct DockInner {
     sm: DockStateMachine,
     first_launch: BossFirstLaunchGuard,
+    minimized_by_boss: bool,
     sidebar_hwnd: isize,
     last_snapshot: Option<BossWindowSnapshot>,
     #[cfg(windows)]
@@ -91,6 +109,7 @@ impl DockInner {
         Self {
             sm: DockStateMachine::new(),
             first_launch: BossFirstLaunchGuard::new(),
+            minimized_by_boss: false,
             sidebar_hwnd: 0,
             last_snapshot: None,
             #[cfg(windows)]
@@ -346,8 +365,7 @@ impl DockManager {
             return Ok(g.last_event.clone());
         }
 
-        // Exiting standalone login mode -> dock alongside BOSS if visible, or display
-        // as a visible floating sidebar inside the primary monitor work area if BOSS is closed/minimized.
+        // Leave a minimized BOSS alone. The reconcile thread follows its state.
         g.standalone_auth = false;
         g.standalone_positioned = false;
         g.standalone_logical_height = STANDALONE_AUTH_LOGICAL_HEIGHT;
@@ -360,7 +378,7 @@ impl DockManager {
         let directive = g.first_launch.evaluate(
             true,
             boss_present,
-            boss_snap.as_ref(),
+            boss_snap.as_ref().filter(|snap| !snap.is_iconic),
             std::time::Instant::now(),
             false,
         );
@@ -422,7 +440,9 @@ impl DockManager {
 
             #[cfg(windows)]
             {
-                win_imp::apply_floating_sidebar_window(sidebar_hwnd, true);
+                if !boss_snap.as_ref().is_some_and(|snap| snap.is_iconic) {
+                    win_imp::apply_floating_sidebar_window(sidebar_hwnd, true);
+                }
                 win_imp::signal_reconcile_now();
             }
             #[cfg(not(windows))]
@@ -973,7 +993,7 @@ mod win_imp {
         EVENT_SYSTEM_MOVESIZESTART, GUITHREADINFO, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOP,
         HWND_TOPMOST, MSG, OBJID_WINDOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOOWNERZORDER, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE,
-        SW_MAXIMIZE, SW_RESTORE, SW_SHOW, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
+        SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT,
         WINEVENT_SKIPOWNPROCESS, WM_QUIT, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     };
 
@@ -1202,6 +1222,56 @@ mod win_imp {
         let gesture = MOVE_SIZE.lock().ok().and_then(|mut events| events.take());
         let (mut boss_running, mut snapshot) = find_boss_main_window();
 
+        // Run before first-launch maximization and floating fallback. Keep the
+        // dock geometry intact while iconic, including the user's pin choice.
+        let (sidebar, sync, changed) = {
+            let Ok(mut g) = inner.lock() else { return 1000 };
+            let sidebar = HWND(g.sidebar_hwnd as *mut c_void);
+            if g.standalone_auth || g.bootstrap_hold || g.user_hidden
+                || !unsafe { IsWindow(sidebar).as_bool() }
+            {
+                g.minimized_by_boss = false;
+                (sidebar, MinimizeAction::Proceed, None)
+            } else {
+                let iconic = snapshot.as_ref().is_some_and(|s| s.is_iconic);
+                let sync = minimize_action(
+                    iconic,
+                    unsafe { IsIconic(sidebar).as_bool() },
+                    g.minimized_by_boss,
+                );
+                let mut changed = None;
+                if iconic {
+                    g.first_launch.mark_user_override();
+                    g.last_snapshot = snapshot.clone();
+                    if g.last_event.boss_visible {
+                        g.last_event.boss_visible = false;
+                        g.last_event.attached = false;
+                        changed = Some(g.last_event.clone());
+                    }
+                }
+                if sync == MinimizeAction::Minimize {
+                    g.minimized_by_boss = true;
+                } else if !iconic {
+                    g.minimized_by_boss = false;
+                }
+                (sidebar, sync, changed)
+            }
+        };
+        if let Some(ev) = changed {
+            let _ = app.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
+        }
+        match sync {
+            MinimizeAction::Minimize => {
+                unsafe { let _ = ShowWindow(sidebar, SW_SHOWMINNOACTIVE); }
+                return 250;
+            }
+            MinimizeAction::Hold => return 1000,
+            MinimizeAction::Restore => unsafe {
+                let _ = ShowWindow(sidebar, SW_SHOWNOACTIVATE);
+            },
+            MinimizeAction::Proceed => {}
+        }
+
         // Startup & runtime off-screen recovery: if BOSS is visible & non-iconic yet stranded
         // outside all active monitors (e.g. coordinates left behind on a disconnected virtual
         // secondary display), safely pull it back onto the primary monitor work area.
@@ -1251,7 +1321,7 @@ mod win_imp {
             g.first_launch.evaluate(
                 logged_in,
                 boss_running,
-                snapshot.as_ref(),
+                snapshot.as_ref().filter(|snap| !snap.is_iconic),
                 now,
                 user_interactive,
             )
@@ -3283,5 +3353,24 @@ mod tests {
             compute_chromium_child_realign("OimeTsfNotifyWindow", 1895, 1516, -36, -20, 0, 0),
             Some((0, 0, 0, 0, true))
         );
+    }
+}
+
+#[cfg(test)]
+mod minimize_tests {
+    use super::{minimize_action, MinimizeAction::*};
+
+    #[test]
+    fn follows_minimize_and_restore_without_repeating() {
+        assert_eq!(minimize_action(true, false, false), Minimize);
+        assert_eq!(minimize_action(true, true, true), Hold);
+        assert_eq!(minimize_action(false, true, true), Restore);
+        assert_eq!(minimize_action(false, false, false), Proceed);
+    }
+
+    #[test]
+    fn manual_minimize_is_not_undone_by_boss() {
+        assert_eq!(minimize_action(true, true, false), Hold);
+        assert_eq!(minimize_action(false, true, false), Hold);
     }
 }

@@ -87,6 +87,10 @@ const DASHBOARD_SCOPES: ReadonlyArray<{ key: DashboardScope; label: string }> = 
   { key: 'total', label: '累计' },
 ];
 
+// This module is loaded once per desktop WebView session. Keep the automatic startup
+// check marker here so switching tabs and remounting HostingTab cannot trigger another check.
+let startupSelfCheckStarted = false;
+
 export interface HostingTabProps {
   recordsAccount: string;
   bossWindow: BossWindowEvent;
@@ -185,7 +189,6 @@ export function resolveDashboardMetrics(
 
 export function HostingTab({
   recordsAccount,
-  bossWindow,
   runStatus,
   jobs,
   selectedJobId,
@@ -277,6 +280,7 @@ export function HostingTab({
       : '',
   );
   const collapseTimerRef = useRef<number | null>(null);
+  const bossDownloadPromptedRef = useRef(false);
   const latestBackendSelfCheckRef = useRef<SelfCheckProgressEvent | null>(initialSelfCheckProgress);
   const prevPhaseRef = useRef(runStatus.phase);
 
@@ -492,20 +496,10 @@ export function HostingTab({
       if (Array.isArray(cachedFromEvent) && cachedFromEvent.length > 0) {
         onPublishedJobsChange(cachedFromEvent, publishedJobsMeta);
       } else if (publishedJobs.length === 0) {
-        const cachedRes = await ipc.bossCachedPublishedJobs().catch(() => null);
-        if (cachedRes?.ok && Array.isArray(cachedRes.cached_open_jobs) && cachedRes.cached_open_jobs.length > 0) {
-          onPublishedJobsChange(cachedRes.cached_open_jobs, {
-            ok: true,
-            code: 'ok',
-            message: `已读取 ${cachedRes.total_count} 个在招岗位`,
-            source: 'cache',
-            account_label: cachedRes.account_label || '当前BOSS账号',
-            total_count: cachedRes.total_count,
-            active_count: cachedRes.total_count,
-            closed_count: 0,
-            fetched_at: cachedRes.fetched_date || '',
-          });
-        }
+        // Do not hydrate the UI from the previous sidecar cache before the current BOSS account
+        // has been identified.  That cache is intentionally process-local and can belong to a
+        // different BOSS login.  The startup self-check/fetch supplies the current account's
+        // authoritative list and replaces this state.
       }
       if (isPlatformOnline && !isGuestOnline) {
         const cfgSnap = await ipc.platformJobConfigsGet().catch(() => null);
@@ -671,24 +665,11 @@ export function HostingTab({
   }, [selfCheck]);
 
   const allSelfCheckPassed = isSelfCheckAllPassed(lightItems) && !visualQueue.animating;
-  const anySelfCheckFailed = lightItems.some((it) => it.status === 'failed');
   const isSelfCheckRunning =
     busyAction === 'check' || Boolean(selfCheckProgress?.running) || visualQueue.animating;
-
-  const step1Summary = isSelfCheckRunning
-    ? '检查中'
-    : allSelfCheckPassed
-      ? '已通过'
-      : anySelfCheckFailed
-        ? '发现异常'
-        : '待自检';
-  const step1SummaryTone = isSelfCheckRunning
-    ? 'warn'
-    : allSelfCheckPassed
-      ? 'ok'
-      : anySelfCheckFailed
-        ? 'err'
-        : 'neutral';
+  const selfCheckPassedCount = lightItems.filter((item) => item.status === 'passed').length;
+  const selfCheckTotalCount = lightItems.length;
+  const selfCheckSummaryText = `检测通过 ${selfCheckPassedCount}/${selfCheckTotalCount}`;
 
   const secondaryCheckItem = selfCheck?.items.find((item) => item.key === 'secondary_display');
   const secondaryDisplayAvailable: boolean | null =
@@ -704,12 +685,6 @@ export function HostingTab({
   );
   const showVirtualDisplayInstall =
     !isOnSecondaryDisplay && secondaryDisplayAvailable === false && !selfCheck?.vdd_driver_installed;
-
-  const dockSideLabel = bossWindow.is_fullscreen_embedded
-    ? '已固定'
-    : bossWindow.dock_side === 'left_external'
-      ? '跟随左侧'
-      : '跟随右侧';
 
   const offlineJobOptions: SearchableSelectOption[] = useMemo(
     () =>
@@ -731,7 +706,7 @@ export function HostingTab({
       } catch {
         // Host launch already triggered; ignore if sidecar is still connecting.
       }
-      onNotify('已发送 BOSS 客户端唤起指令', 'info');
+      onNotify('已发送打开 BOSS 客户端指令', 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
@@ -793,8 +768,7 @@ export function HostingTab({
         include_screenshot: true,
         fetch_jobs: true,
         verify_display_switch: false,
-        check_updates: true,
-        auto_download_update: true,
+        check_updates: false,
       });
       const hostingBlock = result.items.find((item) => item.key === 'hosting_run_active');
       if (hostingBlock) {
@@ -803,7 +777,28 @@ export function HostingTab({
         return;
       }
       setSelfCheck(result);
-      const nextOpenJobs = result.cached_open_jobs ?? result.published_jobs;
+      const bossClientMissing = result.items.some(
+        (item) => item.key === 'boss_proc' && item.status === 'fail',
+      );
+      if (bossClientMissing && !bossDownloadPromptedRef.current
+          && (await ipc.findBoss().catch(() => null))?.found === false) {
+        bossDownloadPromptedRef.current = true;
+        if (
+          window.confirm(
+            '未检测到 BOSS 客户端。是否打开官方桌面客户端下载页面？',
+          )
+        ) {
+          await ipc.openExternalUrl('https://www.zhipin.com/desktop/');
+        }
+      } else if (!bossClientMissing) {
+        bossDownloadPromptedRef.current = false;
+      }
+      // The self-check response contains the authoritative list fetched in this run.
+      // Prefer it over the sidecar cache even when the cache is an empty array, otherwise
+      // the UI can show zero jobs while the manual「拉取岗位」button returns the correct list.
+      const nextOpenJobs = Array.isArray(result.published_jobs)
+        ? result.published_jobs
+        : result.cached_open_jobs;
       if (Array.isArray(nextOpenJobs)) {
         onPublishedJobsChange(nextOpenJobs, result.published_jobs_meta ?? null);
       }
@@ -854,6 +849,16 @@ export function HostingTab({
       setBusyAction(null);
     }
   };
+
+  // Run the same guarded self-check as the visible button once after the online hosting view
+  // becomes available.  The ref prevents duplicate calls during the several hydration renders
+  // that occur while the sidecar and platform session finish initializing.
+  useEffect(() => {
+    if (startupSelfCheckStarted) return;
+    if (!isPlatformOnline || isGuestOnline || isRunning || busyAction !== null) return;
+    startupSelfCheckStarted = true;
+    void handleSelfCheck();
+  }, [isPlatformOnline, isGuestOnline, isRunning, busyAction]);
 
   const handleDownloadUpdate = async () => {
     setBusyAction('update_download');
@@ -1394,7 +1399,7 @@ export function HostingTab({
           onClick={() => void handleWakeBoss()}
         >
           <ExternalLink size={11} />
-          唤起 BOSS
+          打开boss
         </button>
       );
     }
@@ -1577,7 +1582,6 @@ export function HostingTab({
           kind: 'text',
           content: rec.reply_text,
           reply_source: 'hosting',
-          reply_source_label: rec.reply_source_label || '托管回复',
           timestamp: timeText,
           sent_at: rec.sent_at ?? null,
         });
@@ -1898,7 +1902,7 @@ export function HostingTab({
       {/* Top-level pending greeting receipt confirmation card: always visible regardless of folded cards */}
       {pendingReceiptCardNode}
 
-      {/* One-Click Self-Check Card */}
+      {/* Startup Check Card */}
       <CollapsibleCard
         title="一键自检"
         icon={<ClipboardCheck size={15} className="text-brand" />}
@@ -1907,35 +1911,12 @@ export function HostingTab({
         ariaLabel="一键自检"
         testId="step1-self-check-card"
       >
-        <div className="card-body-toolbar">
-          <div className="boss-status-line">
-            <span
-              className={`dot ${
-                bossWindow.attached
-                  ? 'dot--ok'
-                  : bossWindow.boss_running
-                    ? 'dot--warn'
-                    : 'dot--off'
-              }`}
-            />
-            <span className="boss-status-text">
-              {bossWindow.attached
-                ? `跟随 BOSS 窗口 · ${dockSideLabel}`
-                : bossWindow.boss_running
-                  ? '后台托盘隐藏中'
-                  : '未检测到运行中的客户端'}
-            </span>
-          </div>
-          <span
-            className={`collapsible-card__summary collapsible-card__summary--${step1SummaryTone}`}
-            data-testid="step1-status-pill"
-          >
-            {step1Summary}
-          </span>
-        </div>
-
         <div className="card-row">
-          <div className="btn-inline full-width-actions">
+          <div className="startup-check-toolbar">
+            <span className="selfcheck-summary-text" data-testid="selfcheck-summary-text">
+              {selfCheckSummaryText}
+            </span>
+            <div className="btn-inline">
             <button
               type="button"
               className="btn btn-secondary btn-xs"
@@ -1943,18 +1924,19 @@ export function HostingTab({
               onClick={() => void handleWakeBoss()}
             >
               <ExternalLink size={12} />
-              唤起
+              打开boss
             </button>
             <button
               type="button"
               className="btn btn-primary btn-xs"
               disabled={bossNavigationDisabled}
-              title={isRunning ? bossNavigationHint : '执行一键环境自检与开放中岗位同步'}
+              title={isRunning ? bossNavigationHint : '执行一键自检与开放中岗位同步'}
               onClick={() => void handleSelfCheck()}
             >
               <RefreshCw size={12} className={isSelfCheckRunning ? 'spin' : ''} />
-              {isSelfCheckRunning ? '自检中...' : '一键自检'}
+              {isSelfCheckRunning ? '检查中...' : '一键自检'}
             </button>
+            </div>
           </div>
         </div>
 

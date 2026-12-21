@@ -375,7 +375,7 @@ describe('0.3.1-beta.15 UI polish, window_lost notifications, minimalist headers
       );
 
       // Dock status omits DPI annotation; current_step renders clean Chinese without window_lost
-      assert.match(hostingHtml, /跟随 BOSS 窗口 · 已固定/);
+      assert.doesNotMatch(hostingHtml, /跟随 BOSS 窗口 · 已固定/);
       assert.doesNotMatch(hostingHtml, /DPI\s*175%/i);
       assert.match(hostingHtml, /已暂停 · 窗口失联/);
       assert.doesNotMatch(hostingHtml, /已暂停\s*\(window_lost\)/);

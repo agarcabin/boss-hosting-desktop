@@ -97,6 +97,8 @@ export function SettingsTab({
 
   const [humanMouse, setHumanMouse] = useState(config.behavior.human_mouse_trajectory);
   const [inputAvoid, setInputAvoid] = useState(config.behavior.user_input_avoidance);
+  const [exitWithBoss, setExitWithBoss] = useState(config.behavior.exit_with_boss ?? true);
+  useEffect(() => setExitWithBoss(config.behavior.exit_with_boss ?? true), [config.behavior.exit_with_boss]);
   const [bossWindowLostCheck, setBossWindowLostCheck] = useState(
     config.behavior.boss_window_lost_check_enabled ?? true,
   );
@@ -165,6 +167,20 @@ export function SettingsTab({
       onConfigUpdated(saved);
       onNotify('常规设置已保存', 'info');
     } catch (err) {
+      onNotify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const toggleExitWithBoss = async (checked: boolean) => {
+    setBusy('save_window_lost_toggle');
+    setExitWithBoss(checked);
+    try {
+      const saved = await ipc.configSave({ behavior: { exit_with_boss: checked } });
+      onConfigUpdated(saved);
+    } catch (err) {
+      setExitWithBoss(!checked);
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
       setBusy(null);
@@ -701,6 +717,14 @@ export function SettingsTab({
               checked={inputAvoid}
               onChange={(e) => setInputAvoid(e.target.checked)}
             />
+          </label>
+          <label className="switch-row switch-row--toggle">
+            <span className="switch-label-group">
+              <span className="switch-label">BOSS 退出时同步退出托管平台</span>
+              <span className="switch-sub-hint">BOSS 主进程退出 6 秒后安全退出。最小化或收起到托盘时保持运行。</span>
+            </span>
+            <input type="checkbox" data-testid="exit-with-boss" checked={exitWithBoss}
+              disabled={busy !== null} onChange={e => void toggleExitWithBoss(e.target.checked)} />
           </label>
           <label className="switch-row switch-row--toggle" data-testid="settings-window-lost-check-row">
             <span className="switch-label-group">

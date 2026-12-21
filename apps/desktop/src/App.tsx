@@ -253,6 +253,21 @@ export function App(): React.JSX.Element {
     }, level === 'error' ? 6000 : 4200);
   }, []);
 
+  const startupUpdateStarted = useRef(false);
+  useEffect(() => {
+    if (!isTauriRuntime() || !hostInfo?.sidecar_connected || startupUpdateStarted.current) return;
+    startupUpdateStarted.current = true;
+    void ipc.updaterCheck({ check_beta_updates: false, auto_download: false }).then(async (info) => {
+      if (!info.ok || !info.has_update || info.target_channel !== 'stable') return;
+      setUpdateState(info);
+      if (!window.confirm(`发现正式版 v${info.latest_version}，是否现在下载？下载校验后，可在设置中重启安装。`)) return;
+      const result = await ipc.updaterDownload(info);
+      setUpdateState({ ...info, ...result });
+      if (!result.ok) notify(result.message || '下载失败，可在设置中重试', 'warn');
+      else if (result.ready_to_restart && !result.latest_version) notify('更新已校验，请在设置中重启安装', 'info');
+    }).catch(() => notify('更新服务暂不可用，可在设置中重试', 'warn'));
+  }, [hostInfo?.sidecar_connected, notify]);
+
   const openErrorReport = useCallback((prefill?: ErrorReportPrefill) => {
     setErrorModalPrefill(prefill ?? null);
     setErrorModalOpen(true);
@@ -990,7 +1005,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '1.6.1-beta.1';
+  const appVersion = hostInfo?.app_version ?? '1.6.6';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,

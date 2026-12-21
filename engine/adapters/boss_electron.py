@@ -287,6 +287,10 @@ _BOSS_JOB_ACTION_TOKENS = frozenset({
     "预览",
 })
 _BOSS_JOB_BADGE_TOKENS = frozenset({"集", "竞", "急", "新", "荐", "顶"})
+_BOSS_JOB_METADATA_TOKENS = frozenset({
+    "全职", "兼职", "实习", "经验不限", "学历不限", "初中及以下", "小学及以下",
+    "高中", "中专/中技", "大专", "本科", "硕士", "博士",
+})
 _BOSS_JOB_CARD_METRIC_LABELS: dict[str, str] = {
     "看过我": "viewed_me_count",
     "沟通过": "chatted_count",
@@ -2994,9 +2998,14 @@ def extract_recommend_job_dropdown_options(
             return strict_item
         min_w = max(100 if strict_item else 140, int(sel_bounds["width"] * 0.45))
         max_w = max(sel_bounds["width"] + 260, int(sel_bounds["width"] * 1.4))
+        # BOSS right-aligns its popup and can extend it far to the left of a
+        # narrow selector. Keep the width/overlap guards for unrelated widgets.
+        right_aligned = abs(b["x"] + b["width"] - sel_bounds["x"] - sel_bounds["width"]) <= max(24, sel_bounds["height"])
+        if right_aligned:
+            max_w = max(max_w, sel_bounds["width"] * 2)
         if b["width"] < min_w or b["width"] > max_w:
             return False
-        if b["height"] > 120:
+        if b["height"] > (max(120, sel_bounds["height"] * 2) if right_aligned else 120):
             return False
         # Dropdown items sit below the selector's top half
         if b["y"] < sel_bounds["y"] + max(8, sel_bounds["height"] // 2):
@@ -3005,7 +3014,7 @@ def extract_recommend_job_dropdown_options(
         if b["y"] > sel_bounds["y"] + sel_bounds["height"] + max_y_offset:
             return False
         # Must align horizontally with the job selector (reject right-side resume panels & full-width banners)
-        if abs(b["x"] - sel_bounds["x"]) > max(180, int(sel_bounds["width"] * 0.5)):
+        if not right_aligned and abs(b["x"] - sel_bounds["x"]) > max(180, int(sel_bounds["width"] * 0.5)):
             return False
         sel_right = sel_bounds["x"] + sel_bounds["width"]
         opt_right = b["x"] + b["width"]
@@ -3227,12 +3236,18 @@ def extract_open_dropdown_options_by_anchor(
     top = (search_b["y"] + search_b["height"]) if search_b else order_b["y"] - 900
     bottom = order_b["y"] if order_b else top + 900
     sel_b = _element_bounds(job_selector) if _is_live_element(job_selector) else None
-    if sel_b and sel_b["width"] > 0:
+    if search_b and search_b["width"] >= 180:
+        pad = max(32, search_b["height"])
+        left, right = search_b["x"] - pad, search_b["x"] + search_b["width"] + pad
+    elif sel_b and sel_b["width"] > 0:
         left, right = sel_b["x"] - 60, sel_b["x"] + sel_b["width"] + 60
     else:
         ref = search_b or order_b
         left, right = ref["x"] - 400, ref["x"] + max(ref["width"], 800) + 400
 
+    if order_b:
+        left = min(left, order_b["x"] - max(48, 2 * order_b["height"]))
+    row_height_limit = max(140, 2 * (search_b or sel_b or {}).get("height", 0))
     ignore = {"调整顺序", "请输入职位名称", "全部职位", "发布职位", "去发布职位", "不限", "筛选", "清空", "确定", "取消"}
     options: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -3255,7 +3270,7 @@ def extract_open_dropdown_options_by_anchor(
             if ct not in (CT_LIST_ITEM, CT_MENU_ITEM, CT_GROUP, CT_TEXT, CT_BUTTON) or _element_is_offscreen(node):
                 continue
             b = _element_bounds(node)
-            if b["width"] <= 0 or b["height"] <= 0 or b["height"] > 140:
+            if b["width"] <= 0 or b["height"] <= 0 or b["height"] > row_height_limit:
                 continue
             if b["y"] < top - 4 or b["y"] + b["height"] > bottom + 4:
                 continue
@@ -3720,7 +3735,7 @@ def parse_boss_published_job_card(
         for idx, v in enumerate(values):
             if idx in metric_indices or idx in status_indices:
                 continue
-            if v in _BOSS_JOB_ACTION_TOKENS or v in _BOSS_JOB_BADGE_TOKENS:
+            if v in _BOSS_JOB_ACTION_TOKENS or v in _BOSS_JOB_BADGE_TOKENS or v in _BOSS_JOB_METADATA_TOKENS:
                 continue
             cand_clean, _, _ = clean_boss_job_title(v)
             if cand_clean and not is_boss_job_promo_or_chrome(cand_clean):
@@ -4235,13 +4250,28 @@ def extract_published_jobs_from_document(
         return []
 
     url_lower = str(doc_url or "").lower()
-    is_job_list = bool(BOSS_JOB_LIST_URL_RE.match(url_lower)) or "/job/list" in url_lower
+    # Current BOSS builds render Job Management in an inner frame URL such as
+    # ``/web/frame/job_v2/list``.  It is the authoritative job-management surface too,
+    # even though it does not contain the older ``/job/list`` path.
+    is_job_list = (
+        bool(BOSS_JOB_LIST_URL_RE.match(url_lower))
+        or "/job/list" in url_lower
+        or "/frame/job" in url_lower
+    )
     is_data_page = bool(BOSS_DATA_RECRUIT_URL_RE.match(url_lower)) or "/data-recruit" in url_lower
     jobs: list[dict[str, Any]] = []
 
     # Pass 1: Job Management cards — walk innermost matching card containers (never outer wrappers
     # or inner subtitle-only Groups).
     if is_job_list or not url_lower:
+        # Real BOSS Job Management pages mark every genuine row with this class.  Detect that
+        # marker once so unrelated list items, banners, and selector remnants cannot use the
+        # permissive synthetic-tree fallback below when a real card list is present.
+        has_known_card_container = any(
+            "job-item-container" in _element_class_name(desc).split()
+            for desc in iter_raw_descendants(doc_element, walker=walker, max_nodes=6000)
+        )
+
         def _walk_job_cards(node: Any, budget: list[int]) -> bool:
             """Return True if ``node`` or any descendant yielded a parsed job card."""
             if budget[0] <= 0 or not _is_live_element(node):
@@ -4249,6 +4279,20 @@ def extract_published_jobs_from_document(
             if _element_is_offscreen(node):
                 if card_sink is not None and "job-item-container" in _element_class_name(node).split():
                     card_sink.append((node, True))
+                return False
+            # During page transitions BOSS can leave the top job selector mounted in the same
+            # RawView as the Job Management list.  Its list items contain status-like text and
+            # can be mistaken for real cards.  Never descend into selector/menu containers.
+            node_classes = set(_element_class_name(node).split())
+            if node_classes.intersection(
+                {
+                    "ui-select-dropdown",
+                    "ui-select-item",
+                    "ui-dropdown-list",
+                    "job-selector-dropdown",
+                    "job-dropdown",
+                }
+            ):
                 return False
             budget[0] -= 1
             if "job-item-container" in _element_class_name(node).split():
@@ -4266,14 +4310,18 @@ def extract_published_jobs_from_document(
                     child_found = True
             if child_found:
                 return True
-            matched, tokens, title_cands = _is_job_card_candidate(node, walker=walker)
-            if matched:
-                parsed = parse_boss_published_job_card(tokens, title_candidates=title_cands)
-                if parsed is not None:
-                    jobs.append(_set_published_job_identity(parsed, _published_job_id(node, walker)))
-                    if card_sink is not None:
-                        card_sink.append((node, False))
-                    return True
+            # Synthetic fixtures and older accessibility trees may omit the class.  Keep the
+            # fallback only when the document has no marked rows at all.  On a real marked page,
+            # parsing this branch would admit unrelated list entries as phantom jobs.
+            if not has_known_card_container:
+                matched, tokens, title_cands = _is_job_card_candidate(node, walker=walker)
+                if matched:
+                    parsed = parse_boss_published_job_card(tokens, title_candidates=title_cands)
+                    if parsed is not None:
+                        jobs.append(_set_published_job_identity(parsed, _published_job_id(node, walker)))
+                        if card_sink is not None:
+                            card_sink.append((node, False))
+                        return True
             return False
 
         _walk_job_cards(doc_element, [6000])
@@ -4899,7 +4947,7 @@ class Win32BossBackend:
         self._tls.uia = uia
         return uia
 
-    def list_boss_processes(self) -> list[ProcessInfo]:
+    def list_boss_processes(self, *, strict=False) -> list[ProcessInfo]:
         if os.name != "nt":
             return []
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -4918,21 +4966,30 @@ class Win32BossBackend:
                 ("szExeFile", wintypes.WCHAR * 260),
             ]
 
+        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
         if not snap or snap == wintypes.HANDLE(-1).value:
+            if strict:
+                raise ctypes.WinError(ctypes.get_last_error())
             return []
         found: list[ProcessInfo] = []
         try:
             entry = PROCESSENTRY32W()
             entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            ok = kernel32.Process32FirstW(wintypes.HANDLE(snap), ctypes.byref(entry))
+            if strict and not ok:
+                raise ctypes.WinError(ctypes.get_last_error())
             while ok:
                 exe = entry.szExeFile
                 if exe.lower() in BOSS_PROCESS_NAMES:
                     pid = int(entry.th32ProcessID)
                     path = self._query_image(kernel32, pid)
                     found.append(ProcessInfo(pid=pid, exe=exe, path=path, ppid=int(entry.th32ParentProcessID)))
-                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+                ok = kernel32.Process32NextW(wintypes.HANDLE(snap), ctypes.byref(entry))
+            if strict and ctypes.get_last_error() != 18:
+                raise ctypes.WinError(ctypes.get_last_error())
         finally:
             kernel32.CloseHandle(snap)
         return found
@@ -4944,7 +5001,7 @@ class Win32BossBackend:
         try:
             size = wintypes.DWORD(1024)
             buf = ctypes.create_unicode_buffer(size.value)
-            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            if kernel32.QueryFullProcessImageNameW(wintypes.HANDLE(handle), 0, buf, ctypes.byref(size)):
                 return buf.value
             return ""
         finally:
@@ -5300,6 +5357,7 @@ class Win32BossBackend:
         point: tuple[int, int] | None = None,
         *,
         ignore_composition: bool = False,
+        require_renderer: bool = False,
     ) -> bool:
         """Non-focus-stealing fallback click on a verified safe element inside BOSS's render child.
 
@@ -5343,6 +5401,14 @@ class Win32BossBackend:
             return False
         phys_x, phys_y = self.map_uia_point_to_physical_screen(int(hwnd), uia_x, uia_y)
         render_hwnd = self._select_render_target_hwnd(user32, int(hwnd), phys_point=(phys_x, phys_y))
+        if require_renderer:
+            # Never deliver a job click to Chromium's top-level title bar or
+            # to a parked renderer after moving between monitors.
+            rect = self.get_window_rect(render_hwnd)
+            if (render_hwnd == int(hwnd) or not rect or not user32.IsWindowVisible(render_hwnd)
+                    or not (rect[0] <= phys_x < rect[2] and rect[1] <= phys_y < rect[3])
+                    or _element_bounds(element) != bounds or _element_is_offscreen(element)):
+                return False
         pt = wintypes.POINT(int(phys_x), int(phys_y))
         user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
         if not user32.ScreenToClient(render_hwnd, ctypes.byref(pt)):
@@ -5941,6 +6007,16 @@ class Win32BossBackend:
             user32.ShowWindow(target, SW_SHOW)
         user32.BringWindowToTop(target)
         return bool(user32.SetForegroundWindow(target))
+
+    @staticmethod
+    def visible_zoom_state(hwnd: int) -> bool | None:
+        if os.name != "nt" or not hwnd:
+            return None
+        api = ctypes.WinDLL("user32", use_last_error=True)
+        target = wintypes.HWND(hwnd)
+        if not api.IsWindowVisible(target) or api.IsIconic(target):
+            return None
+        return bool(api.IsZoomed(target))
 
     def maximize_window(self, hwnd: int) -> bool:
         """Maximize a top-level BOSS window on its current monitor (SW_RESTORE first if iconic)."""
@@ -6879,6 +6955,9 @@ class BossElectronAdapter:
                             return nested
             except OSError:
                 continue
+        if isinstance(self.backend, Win32BossBackend):
+            from boss_install import discover
+            return discover()
         return self._explicit_exe
 
     @staticmethod
@@ -8793,6 +8872,7 @@ class BossElectronAdapter:
         element: Any,
         *,
         walker: Any = None,
+        renderer_only: bool = False,
     ) -> tuple[bool, str]:
         """Safe coordinate-click fallback using verified live BoundingRectangle inside BOSS window."""
         if not _is_live_element(element) or _element_is_offscreen(element):
@@ -8829,6 +8909,9 @@ class BossElectronAdapter:
         click_render = getattr(backend, "click_render_point_for_element", None)
         if callable(click_render):
             try:
+                if renderer_only and isinstance(backend, Win32BossBackend):
+                    ok = click_render(win.hwnd, element, (cx, cy), ignore_composition=True, require_renderer=True)
+                    return bool(ok), "verified_renderer"
                 try:
                     ok = bool(click_render(win.hwnd, element, (cx, cy), ignore_composition=True))
                 except TypeError:
@@ -8841,6 +8924,8 @@ class BossElectronAdapter:
             except Exception:
                 pass
 
+        if renderer_only:
+            return False, "renderer_unavailable"
         click_el = getattr(backend, "click_element_point", None)
         if callable(click_el):
             try:
@@ -8894,6 +8979,30 @@ class BossElectronAdapter:
         last_current_title = ""
         last_open_route = ""
         tried_open_routes: list[str] = []
+
+        @contextlib.contextmanager
+        def _keep_maximized():
+            # Limit recovery to the same window during one automated action.
+            # Never unminimize a hidden window or maximize a user's normal window.
+            win = getattr(self, "bound_window", None)
+            hwnd = getattr(win, "hwnd", 0)
+            backend = getattr(self, "backend", None)
+            zoomed = getattr(backend, "visible_zoom_state", None)
+            was_max = bool(hwnd and callable(zoomed) and zoomed(hwnd) is True)
+            try:
+                yield
+            finally:
+                if (was_max and getattr(self.bound_window, "hwnd", 0) == hwnd
+                        and zoomed(hwnd) is False):
+                    backend.maximize_window(hwnd)
+
+        def _job_dispatch(element):
+            with _keep_maximized():
+                return self.dispatch_action(element)
+
+        def _job_click(element, *, walker):
+            with _keep_maximized():
+                return self._click_element_bounds_safe(element, walker=walker, renderer_only=True)
 
         def _collect_extra_roots(primary_doc: Any) -> list[Any]:
             roots: list[Any] = []
@@ -9165,13 +9274,32 @@ class BossElectronAdapter:
                 chosen_rank: tuple[int, int, int] = (0, 0, 0)
                 for opt in opts:
                     score = match_recommend_job_title(opt["label"], target)
-                    if score <= 0:
+                    if score <= 0 or opt.get("is_closed") or opt.get("is_pending"):
                         continue
                     rank = (score, 0 if opt.get("is_closed") else 1, 0 if opt.get("is_pending") else 1)
                     if rank > chosen_rank:
                         chosen_rank = rank
                         chosen = opt
                 return chosen
+
+            def _fresh_option(doc):
+                if doc is None or not _is_live_element(doc.element):
+                    return None
+                fresh_walker = self._resolve_walker()
+                live_selector = self._extract_live_recommend_header(doc, walker=fresh_walker).get("job_selector")
+                if not _is_live_element(live_selector):
+                    return None
+                choices = extract_recommend_job_dropdown_options(
+                    doc.element, job_selector=live_selector, walker=fresh_walker,
+                    extra_roots=_collect_extra_roots(doc), deadline=time.monotonic() + 1.2,
+                )
+                picked = _pick_best_option(_filter_pre_open_noise(choices, pre_open_noise_sigs))
+                if picked is None:
+                    hint = _open_state(doc, 1.0)
+                    if hint.get("open"):
+                        choices = _anchor_options(doc, hint, live_selector)
+                        picked = _pick_best_option(_filter_pre_open_noise(choices, pre_open_noise_sigs))
+                return picked
 
             def _page_dropdown_for_target(
                 opts: list[dict[str, Any]],
@@ -9311,7 +9439,7 @@ class BossElectronAdapter:
                 # 2) If UIA succeeded silently yet dropdown options are still empty -> safe mixed-DPI bounds/render click
                 # 3) If still empty -> inner title/arrow trigger click inside job_selector
                 try:
-                    self.dispatch_action(selector_el)
+                    _job_dispatch(selector_el)
                     open_ok = True
                     tried_open_routes.append(f"a{attempt}:uia")
                 except Exception as exc:
@@ -9364,20 +9492,20 @@ class BossElectronAdapter:
                             if _is_live_element(fresh_selector):
                                 selector_el = fresh_selector
                                 try:
-                                    self.dispatch_action(selector_el)
+                                    _job_dispatch(selector_el)
                                     open_ok = True
                                     open_route = "uia_rebind"
                                     tried_open_routes.append(f"a{attempt}:uia_rebind")
                                 except Exception as exc2:
                                     open_err = exc2
                                     if self._is_uia_stale_or_dispatch_error(exc2):
-                                        clicked, click_route = self._click_element_bounds_safe(selector_el, walker=walker)
+                                        clicked, click_route = _job_click(selector_el, walker=walker)
                                         if clicked:
                                             open_ok = True
                                             open_route = f"bounds_fallback:{click_route}"
                                             tried_open_routes.append(f"a{attempt}:{open_route}")
                             elif _is_live_element(selector_el):
-                                clicked, click_route = self._click_element_bounds_safe(selector_el, walker=walker)
+                                clicked, click_route = _job_click(selector_el, walker=walker)
                                 if clicked:
                                     open_ok = True
                                     open_route = f"bounds_fallback:{click_route}"
@@ -9394,7 +9522,7 @@ class BossElectronAdapter:
                 # Strategy 2: UIA Invoke on outer CT_GROUP often returns S_OK without opening Vue/BOSS dropdown.
                 # Escalate immediately to verified mixed-DPI bounds/render click on job_selector!
                 if not options and not open_route.startswith("bounds_fallback") and not dd_state["open"]:
-                    clicked, click_route = self._click_element_bounds_safe(selector_el, walker=walker)
+                    clicked, click_route = _job_click(selector_el, walker=walker)
                     if clicked:
                         open_route = f"bounds_after_empty:{click_route}"
                         tried_open_routes.append(f"a{attempt}:{open_route}")
@@ -9406,7 +9534,14 @@ class BossElectronAdapter:
                 # Never click while the popover is already mounted (a click would close it) and never
                 # past the per-attempt time budget.
                 if not options and dd_state["open"]:
-                    _close_dropdown_safely()
+                    # A mounted popup can finish rendering after the first UIA snapshot.
+                    options, rec_doc = _poll_dropdown_options(
+                        rec_doc, selector_el, walker, 1.8, noise_sigs=pre_open_noise_sigs
+                    )
+                    if not options:
+                        last_reason = "job_selector_dropdown_empty"
+                        _close_dropdown_safely()
+                        continue
                 if not options:
                     inner_triggers = _find_inner_selector_triggers(selector_el, current_title, walker)
                     for idx_t, trig in enumerate(inner_triggers):
@@ -9424,13 +9559,13 @@ class BossElectronAdapter:
                                 break
                         trig_ok = False
                         trig_route = ""
-                        clicked, click_route = self._click_element_bounds_safe(trig, walker=walker)
+                        clicked, click_route = _job_click(trig, walker=walker)
                         if clicked:
                             trig_ok = True
                             trig_route = f"inner_bounds_{idx_t}:{click_route}"
                         else:
                             with contextlib.suppress(Exception):
-                                self.dispatch_action(trig)
+                                _job_dispatch(trig)
                                 trig_ok = True
                                 trig_route = f"inner_uia_{idx_t}"
                         if trig_ok:
@@ -9453,6 +9588,13 @@ class BossElectronAdapter:
                 if str(o.get("label") or "").strip()
             ]
             best_opt = _pick_best_option(options)
+            if best_opt is None:
+                hint = _open_state(rec_doc, 1.0)
+                if hint.get("open"):
+                    anchored = _filter_pre_open_noise(_anchor_options(rec_doc, hint, selector_el), pre_open_noise_sigs)
+                    if anchored:
+                        options = anchored
+                        best_opt = _pick_best_option(anchored)
             if best_opt is None and options:
                 # Long dropdowns (6–12+ jobs) only render the first screen: page it with background
                 # wheel notches (zero focus steal) until the target shows up or the list ends.
@@ -9473,10 +9615,10 @@ class BossElectronAdapter:
                         closed_dropdown = True
                 if not closed_dropdown:
                     try:
-                        self.dispatch_action(selector_el)
+                        _job_dispatch(selector_el)
                     except Exception:
                         with contextlib.suppress(Exception):
-                            self._click_element_bounds_safe(selector_el, walker=walker)
+                            _job_click(selector_el, walker=walker)
                 return {
                     "ok": False,
                     "switched": False,
@@ -9501,7 +9643,7 @@ class BossElectronAdapter:
             option_route = "uia"
             opt_err: Exception | None = None
             try:
-                self.dispatch_action(best_opt["element"])
+                _job_dispatch(best_opt["element"])
                 opt_ok = True
             except Exception as exc:
                 opt_err = exc
@@ -9511,38 +9653,22 @@ class BossElectronAdapter:
                     layers_opt = getattr(self, "bound_layers", None)
                     if layers_opt is not None and layers_opt.recommend_frame is not None:
                         rec_doc = layers_opt.recommend_frame
-                    fresh_opts = _filter_pre_open_noise(
-                        extract_recommend_job_dropdown_options(
-                            rec_doc.element,
-                            job_selector=selector_el,
-                            walker=self._resolve_walker(),
-                            extra_roots=_collect_extra_roots(rec_doc),
-                        ),
-                        pre_open_noise_sigs,
-                    )
-                    fresh_best = _pick_best_option(fresh_opts) if fresh_opts else None
+                    fresh_best = _fresh_option(rec_doc)
                     if fresh_best is not None:
                         best_opt = fresh_best
                         try:
-                            self.dispatch_action(best_opt["element"])
+                            _job_dispatch(best_opt["element"])
                             opt_ok = True
                             option_route = "uia_rebind"
                         except Exception as exc2:
                             opt_err = exc2
                             if self._is_uia_stale_or_dispatch_error(exc2):
-                                clicked, click_route = self._click_element_bounds_safe(
+                                clicked, click_route = _job_click(
                                     best_opt["element"], walker=self._resolve_walker()
                                 )
                                 if clicked:
                                     opt_ok = True
                                     option_route = f"bounds_fallback:{click_route}"
-                    elif _is_live_element(best_opt["element"]):
-                        clicked, click_route = self._click_element_bounds_safe(
-                            best_opt["element"], walker=self._resolve_walker()
-                        )
-                        if clicked:
-                            opt_ok = True
-                            option_route = f"bounds_fallback:{click_route}"
 
             if not opt_ok:
                 last_reason = f"job_option_click_failed:{opt_err}"
@@ -9561,7 +9687,9 @@ class BossElectronAdapter:
                 sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.05, switch_deadline - monotonic_fn())))
                 self.detect_state(ax_timeout_s=0.35)
                 layers = getattr(self, "bound_layers", None)
-                rec_doc = layers.recommend_frame if layers is not None else rec_doc
+                rec_doc = layers.recommend_frame if layers is not None else None
+                new_title = ""
+                header_matched = False
                 if rec_doc is not None and rec_doc.element is not None:
                     hdr2 = self._extract_live_recommend_header(rec_doc, walker=walker)
                     new_title = str(hdr2.get("current_job_title") or "")
@@ -9578,9 +9706,18 @@ class BossElectronAdapter:
                     # If UIA dispatch on option didn't flip the header after 1.1s, try verified bounds click once
                     if not header_matched and not tried_option_bounds_fallback and elapsed >= 1.1:
                         tried_option_bounds_fallback = True
-                        if _is_live_element(best_opt["element"]):
-                            clicked_fb, route_fb = self._click_element_bounds_safe(
-                                best_opt["element"], walker=self._resolve_walker()
+                        # The dropdown re-renders its option nodes after the first click.  Rebind
+                        # the target option before falling back to coordinates, otherwise the old
+                        # UIA node can remain valid-looking but point at no clickable item.
+                        fresh_best = None
+                        with contextlib.suppress(Exception):
+                            layers_fb = getattr(self, "bound_layers", None)
+                            live_doc_fb = layers_fb.recommend_frame if layers_fb is not None else rec_doc
+                            fresh_best = _fresh_option(live_doc_fb)
+                        click_target = fresh_best.get("element") if fresh_best else None
+                        if _is_live_element(click_target):
+                            clicked_fb, route_fb = _job_click(
+                                click_target, walker=self._resolve_walker()
                             )
                             if clicked_fb:
                                 option_route = f"bounds_after_no_flip:{route_fb}"
@@ -9589,7 +9726,7 @@ class BossElectronAdapter:
 
             if new_title:
                 last_current_title = new_title
-            if new_title and not header_matched:
+            if not new_title or not header_matched:
                 last_reason = f"job_switch_not_confirmed:current={new_title}"
                 continue
 
@@ -10072,7 +10209,7 @@ class BossElectronAdapter:
             "reason": "applied_with_vip_fallback" if vip_degraded else "applied",
         }
 
-    def dismiss_resume_overlay_fallback(self, overlay: ResumeOverlay | None = None) -> bool:
+    def dismiss_resume_overlay_fallback(self, overlay: ResumeOverlay | None = None, *, prefer_render=False) -> bool:
         """Close the same live resume via fresh UIA close, render-child close click, or Escape.
 
         Note: Does NOT abort on ``win.rect != previous.rect`` because ``switch_display``,
@@ -10106,7 +10243,7 @@ class BossElectronAdapter:
             return False
         if current.close_button is not None and _is_live_element(current.close_button):
             try:
-                if self.dispatch_action(current.close_button).get("ok"):
+                if not prefer_render and self.dispatch_action(current.close_button).get("ok"):
                     return True
             except BossElectronError:
                 pass
@@ -10386,6 +10523,24 @@ class BossElectronAdapter:
                         return True
                     except Exception:
                         return False
+
+        # Some BOSS builds expose the status tabs through nested wrappers rather than as
+        # direct children of one tab container. The first exact "开放中" node in document
+        # order is the page filter and appears before any card-level status labels.
+        for desc in iter_raw_descendants(job_doc_element, walker=walker, max_nodes=900):
+            if _element_is_offscreen(desc) or _node_label(desc) != "开放中":
+                continue
+            if _is_element_selected(desc, walker):
+                return True
+            action = _element_legacy_default_action(desc).strip().lower()
+            ct = _element_control_type(desc)
+            if action in CLICKABLE_CARD_OPEN_ACTIONS or ct in (CT_BUTTON, CT_HYPERLINK, CT_LIST_ITEM, CT_GROUP, CT_TEXT):
+                try:
+                    self.dispatch_action(desc)
+                    self._sleep(0.25)
+                    return True
+                except Exception:
+                    return False
         return False
 
     def _page_data_recruit_dropdown(
@@ -10803,6 +10958,30 @@ class BossElectronAdapter:
         data_dropdown_items: list[dict[str, Any]] = []
         sources_used: list[str] = []
         paging_meta: dict[str, Any] = {}
+        # Once the account's Job Management document is present, it is the only
+        # authoritative source for this fetch.  A temporarily empty document can
+        # happen during a page transition.  Falling back to Data/Recommend in
+        # that state imports selector items from another context and creates
+        # phantom jobs.
+        job_list_page_seen = False
+        job_list_has_known_cards = False
+
+        def _document_has_job_cards(doc: DocumentInfo | None) -> bool:
+            if doc is None or doc.element is None:
+                return False
+            return any(
+                "job-item-container" in _element_class_name(node).split()
+                for node in iter_raw_descendants(doc.element, walker=walker, max_nodes=6000)
+            )
+
+        def _document_job_card_count(doc: DocumentInfo | None) -> int:
+            if doc is None or doc.element is None:
+                return 0
+            return sum(
+                1
+                for node in iter_raw_descendants(doc.element, walker=walker, max_nodes=6000)
+                if "job-item-container" in _element_class_name(node).split()
+            )
 
         def unsafe(current_docs):
             return (self.detect_boss_app_error_window()
@@ -10810,6 +10989,11 @@ class BossElectronAdapter:
                     or any(LOGIN_ROUTE_RE.search(d.url or "") for d in current_docs))
 
         def read_cards(doc):
+            from job_paging import PagingConfig
+            remaining = 60.0 - (self._monotonic() - fetch_started)
+            if remaining <= 0 or paging_meta.get("reason") == "time":
+                paging_meta.update(reason="time", complete=False)
+                return []
             return self._read_job_list_paged(
                 doc,
                 walker=walker,
@@ -10817,6 +11001,7 @@ class BossElectronAdapter:
                 allow_navigation=allow_navigation,
                 is_unsafe=unsafe,
                 paging_meta=paging_meta,
+                config=PagingConfig(total_budget_s=remaining),
             )
 
         try:
@@ -10838,9 +11023,42 @@ class BossElectronAdapter:
             # 1) Position B: Read an already-open Job Management document, or navigate to「职位」
             open_job_doc = _find_job_list_doc(docs)
             if open_job_doc is not None:
+                job_list_page_seen = True
+                job_list_has_known_cards = _document_has_job_cards(open_job_doc)
                 if not include_closed:
                     self._try_select_open_jobs_filter(open_job_doc.element, walker=walker)
                 found = read_cards(open_job_doc)
+                # BOSS can expose the job-list document before its virtual cards finish
+                # rendering.  Treating that first empty read as authoritative makes the
+                # self-check return zero jobs and suppresses all safe fallbacks.  Re-resolve
+                # the document a few times so the same account's cards have a chance to settle.
+                expected_card_count = _document_job_card_count(open_job_doc)
+                if (
+                    (not found or (expected_card_count > len(found) and expected_card_count >= 2))
+                    and win is not None
+                    and backend is not None
+                ):
+                    for retry_no in range(3):
+                        self._sleep(0.25 + retry_no * 0.2)
+                        retry_docs = self.discover_documents(win.hwnd, timeout_s=0.35)
+                        if unsafe(retry_docs):
+                            return {"ok": False, "code": "boss_operation_blocked", "jobs": []}
+                        retry_doc = _find_job_list_doc(retry_docs)
+                        if retry_doc is None:
+                            continue
+                        job_list_page_seen = True
+                        job_list_has_known_cards = (
+                            job_list_has_known_cards or _document_has_job_cards(retry_doc)
+                        )
+                        if not include_closed:
+                            self._try_select_open_jobs_filter(retry_doc.element, walker=walker)
+                        found = read_cards(retry_doc)
+                        expected_card_count = max(expected_card_count, _document_job_card_count(retry_doc))
+                        if found and (
+                            expected_card_count <= len(found) or retry_no == 2
+                        ):
+                            open_job_doc = retry_doc
+                            break
                 if found:
                     job_list_items = found
                     sources_used.append("job_management")
@@ -10859,6 +11077,8 @@ class BossElectronAdapter:
                                 return {"ok": False, "code": "boss_operation_blocked", "jobs": []}
                             jdoc = _find_job_list_doc(nav_docs)
                             if jdoc is not None:
+                                job_list_page_seen = True
+                                job_list_has_known_cards = _document_has_job_cards(jdoc)
                                 if not include_closed:
                                     self._try_select_open_jobs_filter(jdoc.element, walker=walker)
                                 found = read_cards(jdoc)
@@ -10878,7 +11098,10 @@ class BossElectronAdapter:
                 if include_closed
                 else [j for j in job_list_items if is_open_boss_job(j)]
             )
-            if include_data_dropdown:
+            # Job Management is authoritative once it yielded usable cards.  The Data-Recruit
+            # selector may retain a different previously selected job and must not contaminate
+            # the account-wide published-job result.
+            if include_data_dropdown and not has_primary_jobs and not job_list_has_known_cards:
                 if win is not None and backend is not None and unsafe(self.discover_documents(win.hwnd, timeout_s=0.25)):
                     return {"ok": False, "code": "boss_operation_blocked", "jobs": []}
                 open_data_doc = self._find_doc_matching(
@@ -10938,21 +11161,14 @@ class BossElectronAdapter:
                     except Exception:
                         pass
 
-        # Read recommendation selector as a third cross-check source and merge all sources.
+        # Recommendation is a fallback only.  Its selector/header is conversation-scoped and
+        # can point at a single job unrelated to the account-wide list.
         recommend_items: list[dict[str, Any]] = []
-        rec_doc = layers.recommend_frame or layers.client_host
-        if rec_doc is not None and rec_doc.element is not None:
-            recommend_items = extract_published_jobs_from_document(
-                rec_doc.element, walker=walker, doc_url=rec_doc.url
-            )
-            if recommend_items:
-                sources_used.append("recommend_dropdown")
         extracted = merge_boss_published_jobs(job_list_items, data_dropdown_items)
-        extracted = merge_boss_published_jobs(extracted, recommend_items)
         source_used = sources_used[0] if sources_used else "none"
 
         # 3) Fallback: Recommend job selector dropdown or active recommend header
-        if not extracted:
+        if not extracted and not job_list_has_known_cards:
             rec_doc = layers.recommend_frame or layers.client_host
             if rec_doc is not None and rec_doc.element is not None:
                 found = extract_published_jobs_from_document(
@@ -10960,6 +11176,8 @@ class BossElectronAdapter:
                 )
                 if found:
                     extracted = found
+                    recommend_items = found
+                    sources_used.append("recommend_dropdown")
                     source_used = str(found[0].get("source") or "recommend_header")
                 elif allow_navigation:
                     hdr = extract_recommend_header(rec_doc.element, walker=walker)
@@ -11885,6 +12103,17 @@ class BossElectronAdapter:
         warnings: list[str] = []
         blocking_issues: list[str] = []
         docs = state_info.get("documents") or []
+        # The BOSS workbench can report ready before its resume/document tree is mounted.
+        # Give that tree up to ten seconds to appear, returning immediately once detected.
+        if state_info.get("state") == "workbench_ready" and not docs:
+            wait_deadline = time.monotonic() + 10.0
+            while not docs and time.monotonic() < wait_deadline:
+                time.sleep(0.5)
+                refreshed = self.detect_state()
+                if refreshed.get("state") != "workbench_ready":
+                    break
+                state_info = refreshed
+                docs = state_info.get("documents") or []
         layers_dict = state_info.get("document_layers") or DocumentLayers().to_dict()
         active_module = state_info.get("active_module") or "unknown"
 
@@ -11914,7 +12143,14 @@ class BossElectronAdapter:
 
         screenshot_result: dict[str, Any] | None = None
         if include_screenshot and state_info.get("window"):
+            # BOSS may still be painting the resume surface when startup check reaches
+            # the screenshot/readability step. Retry for up to ten seconds and continue
+            # as soon as a valid frame is available.
             cap = self.capture_window_frame(state_info["window"]["hwnd"])
+            wait_deadline = time.monotonic() + 10.0
+            while not cap.get("ok") and time.monotonic() < wait_deadline:
+                time.sleep(0.5)
+                cap = self.capture_window_frame(state_info["window"]["hwnd"])
             screenshot_result = {
                 "ok": cap["ok"],
                 "reason": cap["reason"],

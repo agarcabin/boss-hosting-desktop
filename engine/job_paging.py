@@ -16,6 +16,10 @@ disagree about how many jobs exist.
 from __future__ import annotations
 
 import time
+import subprocess
+import sys
+import json
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
@@ -26,7 +30,7 @@ class PagingConfig:
 
     max_pages: int = 80
     max_jobs: int = 300
-    total_budget_s: float = 90.0
+    total_budget_s: float = 60.0
     # Adaptive settle: poll until two consecutive reads agree (or the cap).
     settle_poll_s: float = 0.08
     settle_max_s: float = 1.2
@@ -214,3 +218,61 @@ def next_percent_step(current: float, view_size: float | None, *, minimum: float
     else:
         step = 15.0
     return min(100.0, current + step)
+
+
+def fetch_with_retries(fetch, *, confirm=False, on_retry=None):
+    """Serialize UI reads. Only commit one result, never combine two accounts."""
+    first = None
+    retries = 0
+    while True:
+        started = time.monotonic()
+        try:
+            result = dict(fetch())
+        except (TimeoutError, subprocess.TimeoutExpired):
+            result = {"code": "timeout"}
+        timed_out = (str(result.get("code", "")).endswith("timeout")
+                     or (result.get("paging") or {}).get("reason") == "time"
+                     or (time.monotonic() - started >= 60 and result.get("code") in ("ok", "fetch_failed", "no_jobs", "no_published_jobs_found", "")))
+        if timed_out:
+            if first is not None:
+                return first
+            if retries >= 3:
+                return {"ok": False, "jobs": [], "total_count": 0, "code": "fetch_timeout",
+                        "message": "岗位读取超时，已重试 3 次。请手动添加岗位或稍后重新拉取。"}
+            retries += 1
+            if on_retry:
+                on_retry(retries)
+            continue
+        if first is not None:
+            if (result.get("ok") and all(first.get(k) == result.get(k)
+                    for k in ("boss_account_id", "account_label"))
+                    and len(first.get("jobs") or []) > len(result.get("jobs") or [])):
+                return first
+            return result
+        if not confirm or retries or not isinstance(result.get("source_counts"), dict):
+            return result
+        first = result
+        time.sleep(0.6)
+
+
+def isolated_fetch(*, allow_navigation, include_closed):
+    # A blocked native UIA call cannot be cancelled by a thread timeout. run()
+    # kills and reaps only this reader before the next attempt gets the UI lock.
+    worker = """
+import sys, json
+sys.path.insert(0, sys.argv[1])
+from adapters.boss_electron import BossElectronAdapter
+jobs = BossElectronAdapter().fetch_published_jobs(**json.loads(sys.argv[2]))
+print(json.dumps(jobs, ensure_ascii=True))
+"""
+    root = str(Path(__file__).resolve().parent)
+    opts = dict(allow_navigation=allow_navigation, include_closed=include_closed)
+    child = subprocess.run(
+        [sys.executable, "-B", "-c", worker, root, json.dumps(opts)],
+        cwd=root, timeout=60, stdin=subprocess.DEVNULL, capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if child.returncode or not child.stdout.strip():
+        return {"ok": False, "code": "reader_failed", "jobs": [],
+                "message": "岗位读取进程异常退出，请重试或手动添加。"}
+    return json.loads(child.stdout.splitlines()[-1])

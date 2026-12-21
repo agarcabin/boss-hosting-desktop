@@ -28,7 +28,10 @@ function Invoke-Installer([string] $Path, [string] $Arguments) {
 }
 
 $artifactsRoot = (Resolve-Path -LiteralPath $Artifacts).ProviderPath
-$installer = Join-Path $artifactsRoot "BossHostingDesktop-Setup-$Version-x64.exe"
+$installer = Join-Path $artifactsRoot "招呼托管平台-Setup-$Version-x64.exe"
+if (-not (Test-Path -LiteralPath $installer -PathType Leaf)) {
+    $installer = Join-Path $artifactsRoot "BossHostingDesktop-Setup-$Version-x64.exe"
+}
 $zip = Join-Path $artifactsRoot "BossHostingDesktop-$Version-win64-portable.zip"
 $root = Join-Path $env:RUNNER_TEMP "boss-package-smoke-$([guid]::NewGuid().ToString('N'))"
 $portable = Join-Path $root 'portable'

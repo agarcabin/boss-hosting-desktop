@@ -377,9 +377,9 @@ class TestWheelFallbackPaging(unittest.TestCase):
 class TestPagingTimeoutBudgets(unittest.TestCase):
     def test_rust_and_ts_budgets_exceed_job_paging_needs(self) -> None:
         rs = (ROOT / "apps/desktop/src-tauri/src/sidecar.rs").read_text(encoding="utf-8-sig")
-        self.assertIn("JOB_PAGING_RPC_TIMEOUT_SECS: u64 = 240", rs)
+        self.assertIn("JOB_PAGING_RPC_TIMEOUT_SECS: u64 = 360", rs)
         ts = (ROOT / "apps/desktop/src/lib/ipc.ts").read_text(encoding="utf-8-sig")
-        self.assertIn("JOB_PAGING_RPC_TIMEOUT_MS = 240_000", ts)
+        self.assertIn("JOB_PAGING_RPC_TIMEOUT_MS = 360_000", ts)
         overlay = (ROOT / "apps/desktop/src-tauri/src/fetch_overlay.rs").read_text(encoding="utf-8-sig")
         self.assertIn("OVERLAY_SAFETY_TIMEOUT_MS: u64 = 180_000", overlay)
         self.assertGreater(be.BossElectronAdapter.fetch_published_jobs.__code__.co_argcount, 0)

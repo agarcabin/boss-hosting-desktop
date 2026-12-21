@@ -251,7 +251,7 @@ jobs:
           if (-not $nsisInstallers) {
             throw "Expected NSIS installer EXE in $nsisDir, found none."
           }
-          $installerName = "BossHostingDesktop-Setup-$version-x64.exe"
+          $installerName = "招呼托管平台-Setup-$version-x64.exe"
           $nsisInstallers | Select-Object -First 1 | ForEach-Object {
             $dest = Join-Path $releaseOut $installerName
             Copy-Item $_.FullName -Destination $dest -Force
@@ -276,7 +276,7 @@ jobs:
           Get-ChildItem -Path $releaseOut -File | ForEach-Object {
             $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             $hashes[$_.Name] = $hash
-            "$hash  $($_.Name)" | Out-File -FilePath "$($_.FullName).sha256" -Encoding ascii -NoNewline
+            "$hash  $($_.Name)" | Out-File -FilePath "$($_.FullName).sha256" -Encoding utf8NoBOM -NoNewline
           }
 
           # Emit epoch-2 release manifest for deterministic anti-rollback auto-updater

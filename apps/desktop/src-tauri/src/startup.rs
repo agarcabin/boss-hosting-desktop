@@ -19,6 +19,19 @@ pub(crate) fn executable_directory() -> Option<PathBuf> {
 pub(crate) fn is_development_output(root: &Path) -> bool {
     #[cfg(debug_assertions)]
     {
+        // Tauri's debug host runs from <workspace>/target/debug.  Relying only on OUT_DIR
+        // ancestry is brittle on Windows when Cargo uses a relocated or canonicalized target
+        // directory, and can incorrectly apply the installed-bundle digest check to dev runs.
+        if root
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("debug"))
+            && root
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|name| name.eq_ignore_ascii_case("target"))
+        {
+            return true;
+        }
         // Cargo's OUT_DIR is <profile>/build/<crate>/out. Moving a debug host to an
         // installation must not let it search the working directory for a different engine.
         let profile = Path::new(env!("OUT_DIR")).ancestors().nth(3);

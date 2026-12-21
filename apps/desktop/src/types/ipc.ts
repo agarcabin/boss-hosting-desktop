@@ -253,6 +253,8 @@ export interface JobConfigsSnapshot {
 }
 
 export interface BossPublishedJobsResult {
+  boss_account_id?: string | number | null;
+  observed_account_label?: string;
   ok: boolean;
   code: string;
   message: string;
@@ -352,6 +354,7 @@ export interface BehaviorConfig {
   human_mouse_trajectory: boolean;
   user_input_avoidance: boolean;
   boss_window_lost_check_enabled?: boolean;
+  exit_with_boss?: boolean;
   auto_start_tray: boolean;
   check_beta_updates?: boolean;
 }
@@ -785,7 +788,7 @@ export interface GreetingQuota {
 export interface HrSummaryRecordItem {
   id: string;
   kind: 'greeting' | 'reply';
-  type_label: '招呼' | '回复' | string;
+  type_label: '招呼' | '回复' | '主动招呼' | '牛人联系' | string;
   status_code: string;
   status_label: string;
   status_tone: 'sent' | 'review' | 'skipped' | string;

@@ -260,8 +260,8 @@ describe('0.3.1-beta.13 HUD auto-collapse hairline + 3-color status & reply UI u
         }),
       );
 
-      assert.match(html, /托管回复/);
-      assert.match(html, /人工回复/);
+      assert.doesNotMatch(html, /托管回复/);
+      assert.doesNotMatch(html, /人工回复/);
       assert.doesNotMatch(html, /自动\s*RAG/);
       assert.match(html, /微信: wx_demo_001/);
       assert.match(html, /手机: 138\*\*\*\*1234/);

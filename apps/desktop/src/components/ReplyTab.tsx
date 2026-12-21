@@ -216,7 +216,6 @@ export function ReplyTab({
           kind: 'text',
           content: rec.reply_text,
           reply_source: view.source.kind,
-          reply_source_label: view.source.label,
           timestamp: view.timeText,
           sent_at: rec.sent_at ?? null,
         });
@@ -975,12 +974,6 @@ export function ReplyTab({
                         <div className="record-card__top">
                           <div className="record-card__who">
                             <span className="decision-pill decision-pill--sent">已回复</span>
-                            <span
-                              className={`reply-source-pill ${view.source.pillClass}`}
-                              data-reply-source={view.source.kind}
-                            >
-                              {view.source.label}
-                            </span>
                             {view.exchanged.hasWechat && (
                               <span className="exchange-pill exchange-pill--wechat">已换微信</span>
                             )}
@@ -1051,7 +1044,6 @@ export function ReplyTab({
                           </button>
                           <details className="record-details">
                             <summary>查看本条问答</summary>
-                            <div className="record-card__job">回复来源：{view.source.label}</div>
                             <div className="record-card__job">
                               已交换信息：{view.exchanged.summaryText}
                             </div>

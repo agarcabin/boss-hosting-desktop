@@ -24,16 +24,16 @@ pub const MAX_RESTART_ATTEMPTS: u32 = 3;
 pub const RPC_TIMEOUT_SECS: u64 = 30;
 pub const LONG_RPC_TIMEOUT_SECS: u64 = 120;
 /// BOSS job reading pages through long lists (12–30+ jobs) and the one-click self-check embeds it,
-/// so both get an elastic 4-minute budget instead of a fixed 120s cut-off.
-pub const JOB_PAGING_RPC_TIMEOUT_SECS: u64 = 240;
+/// so both get an elastic 6-minute budget instead of a fixed 120s cut-off.
+pub const JOB_PAGING_RPC_TIMEOUT_SECS: u64 = 360;
 
 /// Resolve the RPC timeout for a given JSON-RPC method.
 /// UIA scraping, virtual display setup, and update downloads receive a 120s budget;
-/// the paged BOSS job read and the self-check receive 240s.
+/// the paged BOSS job read and the self-check receive 360s.
 /// Record reads surface queue or transport delays sooner.
 pub fn rpc_timeout_for_method(method: &str) -> Duration {
     match method {
-        "system.self_check" | "boss.fetch_published_jobs" => {
+        "system.self_check" | "boss.fetch_published_jobs" | "updater.download" => {
             Duration::from_secs(JOB_PAGING_RPC_TIMEOUT_SECS)
         }
         "boss.fetch_daily_performance"
@@ -44,7 +44,6 @@ pub fn rpc_timeout_for_method(method: &str) -> Duration {
         | "run.start"
         | "run.force_start_from_current_resume"
         | "reply.force_current_dialog"
-        | "updater.download"
         | "updater.check" => Duration::from_secs(LONG_RPC_TIMEOUT_SECS),
         "run.greeting_records" | "reply.records.list" => Duration::from_secs(12),
         _ => Duration::from_secs(RPC_TIMEOUT_SECS),
@@ -174,6 +173,25 @@ pub fn resolve_sidecar_paths() -> Option<(PathBuf, PathBuf)> {
         return (python.is_file() && script.is_file()).then_some((python, script));
     }
     let cwd = std::env::current_dir().ok();
+
+    // Development builds must use the checked-out workspace engine.  The Tauri process can
+    // inherit a different current directory when launched from a shortcut, so make the source
+    // tree path explicit instead of relying only on cwd ancestry.
+    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..\\..\\..");
+    let workspace_script = workspace_root.join("engine\\hosting_sidecar\\server.py");
+    if workspace_script.is_file() {
+        let python = std::env::var_os("BOSS_HOSTING_PYTHON")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                let known = PathBuf::from(
+                    r"C:\Users\Ivan\AppData\Local\Programs\Python\Python312\python.exe",
+                );
+                known.is_file().then_some(known)
+            })
+            .unwrap_or_else(|| PathBuf::from("python"));
+        return Some((python, workspace_script));
+    }
 
     let mut search_roots: Vec<PathBuf> = exe_dir.ancestors().take(4).map(PathBuf::from).collect();
     if let Some(d) = cwd {
@@ -848,7 +866,11 @@ mod win_pipe {
                         }
                     }
                     Ok(IncomingFrame::Notification { method, params }) => {
-                        if method == "event.boss_window" {
+                        if method == "event.boss_process_exited" {
+                            // Cleanup needs this reader to continue servicing RPC responses.
+                            let handle = app.clone();
+                            std::thread::spawn(move || crate::perform_safe_exit(&handle));
+                        } else if method == "event.boss_window" {
                             use tauri::Manager;
                             app.state::<crate::AppState>().dock.signal_reconcile();
                         } else {
@@ -969,11 +991,11 @@ mod tests {
 
     #[test]
     fn test_rpc_timeout_for_method_grants_two_minutes_to_long_running_rpcs() {
-        for paging_method in ["system.self_check", "boss.fetch_published_jobs"] {
+        for paging_method in ["system.self_check", "boss.fetch_published_jobs", "updater.download"] {
             assert_eq!(
                 rpc_timeout_for_method(paging_method),
-                Duration::from_secs(240),
-                "expected 240s timeout for {paging_method}"
+                Duration::from_secs(360),
+                "expected 360s timeout for {paging_method}"
             );
         }
         for long_method in [
@@ -985,7 +1007,6 @@ mod tests {
             "run.start",
             "run.force_start_from_current_resume",
             "reply.force_current_dialog",
-            "updater.download",
             "updater.check",
         ] {
             assert_eq!(

@@ -442,6 +442,15 @@ class BossJobScraperAndMetricsTests(unittest.TestCase):
         self.assertEqual(jobs[0]["status_label"], "开放中")
         self.assertEqual(jobs[1]["status_label"], "待开放")
 
+        # Current BOSS desktop builds expose the same authoritative list through an inner
+        # ``/web/frame/job_v2/list`` document. It must use the Job Management card parser too.
+        frame_jobs = be.extract_published_jobs_from_document(
+            doc,
+            walker=walker,
+            doc_url="https://www.zhipin.com/web/frame/job_v2/list?jobversion=12029&type=5",
+        )
+        self.assertEqual([j["title"] for j in frame_jobs], [j["title"] for j in jobs])
+
         # Merge with Position A (Data page「全部职位」dropdown): upgrades truncated title & adds missing job
         data_dropdown = [
             be.parse_boss_job_dropdown_option(

@@ -39,7 +39,7 @@ from zipfile import ZipFile
 
 import state_paths
 
-APP_VERSION = "1.6.1-beta.3"
+APP_VERSION = "1.6.6"
 DEFAULT_RELEASE_CHANNEL = "stable"
 DEFAULT_GITHUB_REPO = "agarcabin/boss-hosting-desktop"
 DEFAULT_UPDATE_TIMEOUT_SECONDS = 8.0
@@ -989,10 +989,13 @@ class DesktopUpdater:
         return data
 
     def _query_github_releases_fallback(self, requested_channel: str) -> dict[str, Any]:
-        url = f"{self.github_api_base}/repos/{self.github_repo}/releases?per_page=15"
+        stable = requested_channel == "stable"
+        url = f"{self.github_api_base}/repos/{self.github_repo}/releases" + ("/latest" if stable else "?per_page=15")
         headers = self._default_headers(auth=False)
         headers["Accept"] = "application/vnd.github+json"
         raw_list = self._http_get_json(url, headers, self.timeout_seconds)
+        if stable and isinstance(raw_list, dict) and raw_list.get("tag_name"):
+            raw_list = [raw_list]
         if not isinstance(raw_list, list):
             raise UpdateError("invalid_github_releases_response", code="invalid_response")
 
@@ -1011,7 +1014,10 @@ class DesktopUpdater:
             rel_channel = "beta" if prerelease else "stable"
             published_at = str(rel.get("published_at") or "").strip()
 
+            if requested_channel == "stable" and prerelease:
+                continue
             assets = rel.get("assets") if isinstance(rel.get("assets"), list) else []
+            installer_digest = ""
             installer_url = ""
             portable_url = ""
             installer_sha_url = ""
@@ -1026,18 +1032,19 @@ class DesktopUpdater:
                 low = aname.lower()
                 if low.endswith(".exe") and "setup" in low:
                     installer_url = aurl
+                    installer_digest = _extract_sha256_from_text(str(asset.get("digest") or "").removeprefix("sha256:"))
                 elif low.endswith(".exe.sha256") and "setup" in low:
                     installer_sha_url = aurl
                 elif low.endswith("portable.zip"):
                     portable_url = aurl
                 elif low.endswith("portable.zip.sha256"):
                     portable_sha_url = aurl
-                elif low == "release-manifest.json" and aurl:
+                elif low == "release-manifest.json" and aurl and not installer_digest and compare_versions(parsed.normalized, self.current_version) > 0:
                     try:
                         mdata = self._http_get_json(aurl, self._default_headers(auth=False), min(self.timeout_seconds, 4.0))
                         if isinstance(mdata, dict):
                             manifest_epoch = mdata.get("epoch")
-                            manifest_sha = str(mdata.get("portable_sha256") or mdata.get("installer_sha256") or "")
+                            manifest_sha = str(mdata.get("installer_sha256") or "")
                     except Exception:
                         pass
 
@@ -1068,7 +1075,7 @@ class DesktopUpdater:
                     "portable_url": portable_url,
                     "installer_sha256_url": installer_sha_url,
                     "portable_sha256_url": portable_sha_url,
-                    "sha256": manifest_sha,
+                    "sha256": installer_digest or manifest_sha,
                     "release_notes": str(rel.get("body") or ""),
                     "published_at": published_at,
                     "epoch": manifest_epoch,
@@ -1178,7 +1185,7 @@ class DesktopUpdater:
 
         # If platform API returned the legacy v0.1.0 archive or an empty-asset placeholder,
         # try GitHub Releases fallback in case a real installable build already exists.
-        if reason in ("ignored_legacy_v010", "no_installable_asset") and source == "platform_api":
+        if source == "platform_api" and (requested_channel == "stable" or reason in ("ignored_legacy_v010", "no_installable_asset")):
             try:
                 gh_raw = self._query_github_releases_fallback(requested_channel)
                 gh_dl = str(gh_raw.get("download_url") or "")
@@ -1186,6 +1193,7 @@ class DesktopUpdater:
                 if (
                     gh_raw.get("has_update")
                     and gh_raw.get("latest_version")
+                    and (not eligible or compare_versions(cand_ver, gh_raw["latest_version"]) < 0)
                     and (_has_valid_http_url(gh_dl) or _has_valid_http_url(gh_port))
                 ):
                     raw = gh_raw
@@ -1248,6 +1256,10 @@ class DesktopUpdater:
         return result
 
     def _resolve_expected_sha256(self, update_info: dict[str, Any], artifact_url: str, *, is_portable: bool) -> str:
+        if not is_portable and update_info.get("source") == "github_releases":
+            digest = _extract_sha256_from_text(str(update_info.get("sha256") or ""))
+            if digest:
+                return digest
         # 1) Try sidecar .sha256 URL matching the exact chosen artifact first
         sidecar_url = (
             str(update_info.get("portable_sha256_url") or "")
@@ -1339,11 +1351,11 @@ class DesktopUpdater:
         if pair_preflight:
             version_dir = Path(tempfile.mkdtemp(prefix="portable-", dir=version_dir))
         parsed_url = urllib.parse.urlparse(artifact_url)
-        filename = f"BossHostingDesktop-Setup-{safe_ver}-x64.exe"
+        filename = f"招呼托管平台-Setup-{safe_ver}-x64.exe"
         if is_portable_pkg:
             filename = f"BossHostingDesktop-{safe_ver}-win64-portable.zip"
         if not pair_preflight:
-            filename = Path(parsed_url.path).name or filename
+            filename = Path(urllib.parse.unquote(parsed_url.path)).name or filename
         dest_file = version_dir / filename
 
         def _emit_prog(stage: str, downloaded: int, total: int) -> None:
@@ -1363,30 +1375,33 @@ class DesktopUpdater:
                 except Exception:
                     pass
 
-        _emit_prog("downloading", 0, 0)
-        try:
-            self._http_download(
-                artifact_url,
-                dest_file,
-                self._default_headers(auth=False),
-                self.download_timeout_seconds,
-                lambda dl, tot: _emit_prog("downloading", dl, tot),
-            )
-        except Exception as exc:
-            _emit_prog("error", 0, 0)
-            raise UpdateError(f"下载更新包失败：{exc}", code="download_failed") from exc
-
-        _emit_prog("verifying", dest_file.stat().st_size, dest_file.stat().st_size)
+        # Only route public project assets through mirrors. The expected digest
+        # must come from the original feed, never from the mirror itself.
         expected_sha = official_sha or self._resolve_expected_sha256(info, artifact_url, is_portable=is_portable_pkg)
-        try:
-            verified_sha = verify_file_sha256(dest_file, expected_sha)
-        except UpdateError:
+        if not expected_sha:
+            raise UpdateError("缺少官方 SHA-256 校验值", code="missing_sha256")
+        urls = [artifact_url]
+        if artifact_url.startswith(f"https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/") and not parsed_url.query:
+            urls.extend(prefix + artifact_url for prefix in ("https://gh-proxy.com/", "https://ghfast.top/"))
+        for index, url in enumerate(urls):
+            _emit_prog("downloading", 0, 0)
             try:
-                dest_file.unlink()
-            except OSError:
-                pass
-            _emit_prog("error", 0, 0)
-            raise
+                self._http_download(
+                    url, dest_file, self._default_headers(auth=False),
+                    min(self.download_timeout_seconds, 20.0) if len(urls) > 1 else self.download_timeout_seconds,
+                    lambda dl, tot: _emit_prog("downloading", dl, tot),
+                )
+                _emit_prog("verifying", dest_file.stat().st_size, dest_file.stat().st_size)
+                verified_sha = verify_file_sha256(dest_file, expected_sha)
+                break
+            except Exception as exc:
+                dest_file.unlink(missing_ok=True)
+                if index + 1 < len(urls):
+                    continue
+                _emit_prog("error", 0, 0)
+                if isinstance(exc, UpdateError):
+                    raise
+                raise UpdateError(f"下载更新包失败：{exc}", code="download_failed") from exc
 
         staged_dir = ""
         apply_scripts: dict[str, str] = {}
@@ -1451,7 +1466,7 @@ class DesktopUpdater:
             installer_path = str(prepared.get("artifact_path") or "")
             if not installer_path or not Path(installer_path).is_file():
                 raise UpdateError("安装包文件缺失，请重新下载更新", code="missing_installer")
-            cmd = [installer_path]
+            cmd = [installer_path, "/UPDATE", "/P", "/R"]
 
         launched = False
         if launch:

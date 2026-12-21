@@ -224,6 +224,79 @@ class TestBeta20GreetingReceiptFix(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertTrue(any("greeting_receipt_confirmed_after_dispatch_error" in m for _, m in logs))
 
+    def test_slow_receipt_rechecks_incomplete_identity_without_dispatch(self):
+        from dataclasses import replace
+        original = be.ResumeOverlay(dialog_element=object(), dialog_automation_id="dialog",
+            dialog_bounds={}, native_account_id="a", native_geek_id="g")
+        partial = replace(original, native_geek_id="")
+        sent = replace(original, greeted=True, greeting_button_name="继续沟通")
+        loop = egl.ElectronGreetingLoop.__new__(egl.ElectronGreetingLoop)
+        loop.config = SimpleNamespace(receipt_timeout_s=18, poll_interval_s=.1, quota_store=object())
+        loop.boss = Mock()
+        loop.boss.extract_resume_overlay.side_effect = [partial, sent]
+        loop._monotonic = Mock(side_effect=[0, 6.75, 13.5, 14])
+        loop._pre_action_gate = loop._sleep = loop._emit_log = Mock()
+        self.assertEqual(loop._verify_greeting_receipt(original)[0], "sent")
+        loop.boss.dispatch_action.assert_not_called()
+        loop._monotonic = lambda: 0
+        loop.boss.extract_resume_overlay.side_effect = [replace(sent, native_geek_id="other")]
+        self.assertEqual(loop._verify_greeting_receipt(original)[0], "unknown")
+
+    def test_exit_event_only_for_real_exit_in_current_session(self):
+        from unittest.mock import patch
+        srv = SimpleNamespace(boss=Mock(), _presence_stop=Mock(), _exit_with_boss=True,
+                              emit_event=Mock(return_value=1))
+        srv._presence_stop.wait.side_effect = [False] * 6 + [True]
+        proc = SimpleNamespace(exe="boss-zhipin.exe", pid=42)
+        daemon = SimpleNamespace(exe="daemon.exe", pid=41)
+        srv.boss.backend.list_boss_processes.side_effect = [
+            [], [proc], OSError(), [daemon], [], []
+        ]
+        with patch("boss_install.same_session", return_value=True), patch.object(
+            sidecar_server.time, "monotonic", side_effect=[0, 2, 3, 7, 12, 13]
+        ):
+            sidecar_server.SidecarServer._watch_boss_exit(srv)
+        srv.emit_event.assert_called_once_with("event.boss_process_exited", {})
+
+    def test_slow_overlay_rechecks_before_background_close(self):
+        from dataclasses import replace
+        ov = be.ResumeOverlay(dialog_element=object(), dialog_automation_id="dialog",
+            dialog_bounds={"width": 500}, native_account_id="a", native_geek_id="g", close_button=object())
+        loop = egl.ElectronGreetingLoop.__new__(egl.ElectronGreetingLoop)
+        loop.config = SimpleNamespace(close_overlay_timeout_s=15, poll_interval_s=.2)
+        loop._pre_action_gate_recent = Mock()
+        loop.boss = Mock(spec=be.BossElectronAdapter)
+        loop.boss.dispatch_action_once.return_value = {"ok": True}
+        loop.boss.extract_resume_overlay.side_effect = [ov, ov, None]
+        loop._monotonic = Mock(side_effect=[0, 1, 7, 9])
+        self.assertTrue(loop._close_resume_overlay(ov))
+        loop.boss.dismiss_resume_overlay_fallback.assert_called_once_with(ov, prefer_render=True)
+        loop.boss.extract_resume_overlay.side_effect = [replace(ov, native_geek_id="other")]
+        loop._monotonic = lambda: 0
+        self.assertFalse(loop._close_resume_overlay(ov))
+        loop.boss.dispatch_action_once.assert_called_once()
+
+    def test_discover_custom_path(self):
+        from boss_install import executable_at, EXE
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root) / "custom directory"
+            folder.mkdir()
+            uninstall = f'"{folder / "Uninstall boss-zhipin.exe"}" /allusers'
+            self.assertIsNone(executable_at(uninstall))
+            (folder / EXE).touch()
+            self.assertEqual(executable_at(uninstall), folder / EXE)
+            self.assertEqual(executable_at(f'"{folder / EXE}",0'), folder / EXE)
+
+    def test_boss_exit_grace(self):
+        from boss_install import ExitWatch
+        w = ExitWatch()
+        for now, running in [(0, False), (10, True), (11, False), (15, True),
+                             (17, False), (22, None), (26, False)]:
+            self.assertFalse(w.poll(running, True, now))
+        self.assertTrue(w.poll(False, True, 32))
+        self.assertFalse(w.poll(False, False, 33))
+        self.assertFalse(w.poll(False, True, 40))
+
     def test_verify_greeting_receipt_confirms_via_unique_card_when_overlay_auto_closes(self):
         ov = be.ResumeOverlay(
             dialog_element=object(),
@@ -403,6 +476,12 @@ class TestBeta20BossWindowLostCheckToggle(unittest.TestCase):
             cfg0 = srv._rpc_config_get({})
             self.assertIs(cfg0["behavior"]["boss_window_lost_check_enabled"], True)
 
+            self.assertIs(cfg0["behavior"]["exit_with_boss"], True)
+            saved = srv._rpc_config_save({"behavior": {"exit_with_boss": False}})
+            self.assertIs(saved["behavior"]["exit_with_boss"], False)
+            self.assertIs(srv._exit_with_boss, False)
+            reloaded = cp.LocalDesktopConfigProvider(configs_root=tmp_path, settings_file=tmp_path / "settings.json")
+            self.assertIs(reloaded.get_settings()["settings"]["exit_with_boss"], False)
             # Trigger window_lost alert while enabled
             res1 = srv.anomaly_monitor.inspect_once(preflight=True)
             self.assertTrue(res1.anomaly_detected)
@@ -421,12 +500,12 @@ class TestBeta20BossWindowLostCheckToggle(unittest.TestCase):
 
 class TestBeta20VersionAlignment(unittest.TestCase):
     def test_beta_version_alignment(self):
-        expected = "1.6.1-beta.1"
-        expected_manifest = "1.6.1.1"
+        expected = "1.6.6"
+        expected_manifest = "1.6.6.0"
 
         ver_json = json.loads((REPO_ROOT / "engine" / "version.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_json["version"], expected)
-        self.assertEqual(ver_json["channel"], "beta")
+        self.assertEqual(ver_json["channel"], "stable")
         self.assertEqual(updater_mod.APP_VERSION, expected)
 
         pkg = json.loads((REPO_ROOT / "apps" / "desktop" / "package.json").read_text(encoding="utf-8"))

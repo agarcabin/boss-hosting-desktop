@@ -419,6 +419,7 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
                         "sync_performance": True,
                         "check_updates": True,
                         "auto_download_update": False,
+                        "check_beta_updates": True,
                     }
                 )
                 elapsed = time.monotonic() - t0

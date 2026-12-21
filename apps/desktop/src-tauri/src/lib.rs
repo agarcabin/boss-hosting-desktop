@@ -294,7 +294,23 @@ fn get_dock_status(state: State<'_, AppState>) -> Result<BossWindowEvent, String
 
 #[tauri::command]
 async fn wake_boss_client(app: AppHandle) -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().dock.wake_boss_client())
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.dock.wake_boss_client().or_else(|original| {
+            let info = state.sidecar.call_rpc("system.find_boss", serde_json::json!({}))?;
+            let path = std::path::Path::new(info["path"].as_str().unwrap_or(""));
+            if !path.is_absolute() || !path.is_file()
+                || !path.file_name().and_then(|n| n.to_str()).unwrap_or("").eq_ignore_ascii_case("boss-zhipin.exe")
+            {
+                return Err(original);
+            }
+            std::process::Command::new(path)
+                .current_dir(path.parent().ok_or(original)?)
+                .spawn().map_err(|err| err.to_string())?;
+            state.dock.signal_reconcile();
+            Ok(path.to_string_lossy().into_owned())
+        })
+    })
         .await
         .map_err(|e| format!("BOSS launch worker join error: {e}"))?
 }

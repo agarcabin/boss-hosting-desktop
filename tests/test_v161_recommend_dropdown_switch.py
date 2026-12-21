@@ -133,6 +133,89 @@ class _Harness:
 
 
 class RecommendDropdownSwitchTests(unittest.TestCase):
+    def test_wider_right_aligned_menu_and_text_only_rows(self):
+        for scale, origin in [(1, 0), (1.5, -3840), (2, 2560)]:
+            def box(x, y, w, h):
+                return (origin + round(x * scale), round(y * scale), round(w * scale), round(h * scale))
+            selector = _FakeEl(control_type=be.CT_GROUP, bounds=box(537, 46, 582, 67))
+            row = _FakeEl(control_type=be.CT_LIST_ITEM, default_action="点击",
+                          name=_job(1), bounds=box(116, 370, 985, 80))
+            search = _FakeEl(control_type=be.CT_TEXT, name="请输入职位名称", bounds=box(138, 136, 948, 63))
+            footer = _FakeEl(control_type=be.CT_TEXT, name="调整顺序", bounds=box(140, 636, 120, 32))
+            doc = _wire_tree(_FakeEl(control_type=be.CT_DOCUMENT, children=[selector, search, row, footer]))
+            walker = _FakeWalker()
+            choices = be.extract_recommend_job_dropdown_options(doc, walker=walker, job_selector=selector)
+            self.assertEqual([c["label"] for c in choices], [_job(1)])
+            row.CurrentControlType = be.CT_TEXT
+            row.CurrentBoundingRectangle = _FakeEl(control_type=be.CT_TEXT, bounds=box(138, 396, 710, 28)).CurrentBoundingRectangle
+            hint = be.detect_recommend_job_dropdown_open([doc], walker=walker)
+            choices = be.extract_open_dropdown_options_by_anchor([doc], hint, walker=walker, job_selector=selector)
+            self.assertEqual([c["label"] for c in choices], [_job(1)])
+
+    def test_silent_option_rebinds_anchor_before_background_click(self):
+        jobs = [_job(i) for i in range(3)]
+        h = _Harness(jobs, current=jobs[0], open_=True, item_width=300)
+        first = []
+        h.adapter.dispatch_action = lambda el: first.append(el)
+        def click(el, **kw):
+            self.assertTrue(kw["renderer_only"])
+            self.assertIsNot(el, first[0])
+            h._dispatch(el)
+            return True, "verified_renderer"
+        h.adapter._click_element_bounds_safe = click
+        res = h.adapter.select_recommend_job("合成岗位乙", wait_cards_timeout_s=3, max_attempts=1)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(h.current, jobs[1])
+
+    def test_disappeared_option_is_not_clicked_and_empty_header_is_not_success(self):
+        jobs = [_job(i) for i in range(3)]
+        h = _Harness(jobs, current=jobs[0], open_=True)
+        def disappear(el):
+            h.open = False
+            h.refresh()
+        h.adapter.dispatch_action = disappear
+        clicks = []
+        h.adapter._click_element_bounds_safe = lambda el, **_kw: (clicks.append(el), "stale")
+        result = h.adapter.select_recommend_job("合成岗位乙", wait_cards_timeout_s=2, max_attempts=1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(clicks, [])
+
+    def test_empty_header_cannot_confirm_a_switch(self):
+        h = _Harness([_job(0), _job(1)], current=_job(0), open_=True)
+        header = h.adapter._extract_live_recommend_header
+        def read_header(*args, **kwargs):
+            value = header(*args, **kwargs)
+            if h.option_clicks:
+                value["current_job_title"] = ""
+            return value
+        h.adapter._extract_live_recommend_header = read_header
+        result = h.adapter.select_recommend_job("合成岗位乙", wait_cards_timeout_s=2, max_attempts=1)
+        self.assertFalse(result["ok"])
+        self.assertIn("job_switch_not_confirmed", result["reason"])
+
+    def test_unavailable_renderer_never_falls_back_to_foreground_click(self):
+        h = _Harness([_job(0), _job(1)], current=_job(0), open_=True)
+        doc = h.adapter.bound_layers.recommend_frame.element
+        selector = be.extract_recommend_header(doc, walker=h.walker)["job_selector"]
+        clicks = []
+        h.adapter.backend.click_render_point_for_element = lambda *_a, **_kw: False
+        h.adapter.backend.click_element_point = lambda *_a, **_kw: clicks.append(1)
+        ok, reason = h.adapter._click_element_bounds_safe(selector, walker=h.walker, renderer_only=True)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "renderer_unavailable")
+        self.assertEqual(clicks, [])
+
+    def test_preserve_maximized_only_on_same_visible_window(self):
+        for before, after, count in [(True, False, 1), (False, False, 0), (True, None, 0), (True, True, 0)]:
+            h = _Harness([_job(0), _job(1)], current=_job(0), open_=True)
+            states = iter([before, after])
+            calls = []
+            h.adapter.backend.visible_zoom_state = lambda hwnd: next(states)
+            h.adapter.backend.maximize_window = calls.append
+            res = h.adapter.select_recommend_job("合成岗位乙", max_attempts=1)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(len(calls), count)
+
     def test_already_open_dropdown_is_used_without_toggling_it_closed(self) -> None:
         jobs = [_job(i) for i in range(6)]
         h = _Harness(jobs, current="已切走的旧岗位 _ 合成企业 _ 示例城 1000元/月", open_=True)

@@ -386,8 +386,8 @@ class LoopConfig:
     db_path: Path | None = None
     run_id: str | None = None
     open_overlay_timeout_s: float = 12.0
-    close_overlay_timeout_s: float = 4.0
-    receipt_timeout_s: float = 5.0
+    close_overlay_timeout_s: float = 15.0
+    receipt_timeout_s: float = 18.0
     poll_interval_s: float = 0.25
     focus_quiet_seconds: float = 3.0
     focus_timeout_seconds: float = 15.0
@@ -2476,7 +2476,10 @@ class ElectronGreetingLoop:
 
         self._pre_action_gate_recent()
         fallback = getattr(self.boss, "dismiss_resume_overlay_fallback", None)
-        fallback_ok = bool(callable(fallback) and fallback(unchanged))
+        if dispatched and isinstance(self.boss, be.BossElectronAdapter):
+            fallback_ok = fallback(unchanged, prefer_render=True)
+        else:
+            fallback_ok = bool(callable(fallback) and fallback(unchanged))
         if not fallback_ok:
             if not dispatched:
                 return False
@@ -2565,6 +2568,18 @@ class ElectronGreetingLoop:
             if refreshed is not None:
                 last_overlay_open = True
                 if not _confirmed_resume_identity(overlay, refreshed):
+                    # UIA can briefly expose an incomplete tree after dispatch. Only re-read.
+                    remaining = deadline - self._monotonic()
+                    conflict = overlay.native_identity_conflict or refreshed.native_identity_conflict or any(
+                        old and new and old != new for old, new in (
+                            (overlay.native_account_id, refreshed.native_account_id),
+                            (overlay.native_geek_id, refreshed.native_geek_id),
+                            (overlay.candidate_name, refreshed.candidate_name),
+                        )
+                    )
+                    if not conflict and polls < 5 and remaining > 0:
+                        self._sleep(min(remaining, max(0.4, self.config.poll_interval_s)))
+                        continue
                     _safe_log(
                         "warning",
                         f"greeting_receipt_identity_unconfirmed route={dispatch_route or 'uia'} "
@@ -4226,7 +4241,15 @@ class ElectronGreetingLoop:
                         "current_job_title": "",
                     }
                 ensure_fn = getattr(self.boss, "ensure_recommend_page", None)
-                if callable(ensure_fn):
+                # Do not re-click the left navigation when the failed switch is already on a
+                # live Recommend frame.  Re-navigation causes the dock/window synchronizer to
+                # observe a transient non-maximized frame and can restore a fullscreen BOSS
+                # window while the dropdown is open.
+                live_layers = getattr(self.boss, "bound_layers", None)
+                live_rec = getattr(live_layers, "recommend_frame", None) if live_layers is not None else None
+                state_module = str(state_now.get("active_module") or "")
+                need_recommend_refresh = state_module != "recommend" or live_rec is None
+                if callable(ensure_fn) and need_recommend_refresh:
                     try:
                         ensure_fn(
                             timeout_s=min(6.0, float(self.config.recommend_ready_timeout_s)),
