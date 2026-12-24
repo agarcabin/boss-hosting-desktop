@@ -172,6 +172,9 @@ describe('0.3.1-beta.13 HUD auto-collapse hairline + 3-color status & reply UI u
 
       // CSS guarantees red alert indicator, yellow paused indicator, green running indicator
       const cssText = fs.readFileSync(path.join(DESKTOP_ROOT, 'src', 'styles', 'app.css'), 'utf8');
+      assert.ok(cssText.includes('.hud-strip:has(.hud-strip__status[data-sweeping="true"])::after'));
+      assert.ok(cssText.includes('.hud-estimate .hosting-progress:has(.greeting-fill[data-sweeping="true"])::after'));
+      assert.ok(cssText.includes('animation: hud-greeting-sweep 10s linear infinite'));
       assert.match(cssText, /\.hud-strip\s*\{/);
       assert.match(cssText, /\.hud-strip__status--running\s*\{[^}]*#22c55e/i);
       assert.match(cssText, /\.hud-strip__status--paused\s*\{[^}]*#f59e0b/i);

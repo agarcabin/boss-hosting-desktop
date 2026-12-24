@@ -2794,7 +2794,7 @@ def extract_recommend_header(
                 probe_texts = ([own_nm] if own_nm else []) + child_texts
                 if filter_button is None or (explicit_click and not filter_button_explicit):
                     joined_filter = "".join(child_texts).strip()
-                    for candidate_lbl in (*probe_texts, joined_filter):
+                    for candidate_lbl in sorted((*probe_texts, joined_filter), key=lambda label: label == "筛选"):
                         fm = filter_label_re.match(candidate_lbl)
                         if fm:
                             filter_button = desc
@@ -9125,6 +9125,21 @@ class BossElectronAdapter:
         except TypeError:
             return self.extract_recommend_header(recommend_doc, walker=walker)
 
+    def recommend_filter_stamp(self):
+        """Read the live filter button, never a tab counter or a cached header."""
+        frame = getattr(self.bound_layers, "recommend_frame", None)
+        window = self.bound_window
+        if not window or not frame or frame.is_offscreen:
+            return None
+        header = self._extract_live_recommend_header(frame)
+        button = header.get("filter_button")
+        title = str(header.get("current_job_title") or "").strip()
+        count = header.get("filter_badge_count")
+        if (not header.get("found") or not title or not _is_live_element(button)
+                or _element_is_offscreen(button) or type(count) is not int or count < 0):
+            return None
+        return (window.pid, window.hwnd, title, count)
+
     def refresh_recommend_tab(self, target_job_title: str) -> bool:
         """Click only the 推荐 list item inside the live recommendation header."""
         layers = self.bound_layers
@@ -10239,6 +10254,110 @@ class BossElectronAdapter:
             "vip_popup_close": vip_popup_close,
         }
 
+    def _drag_custom_age(self, panel, norm, cleared, refresh, sleep_fn, poll_interval_s):
+        drag = getattr(self.backend, "drag_age_handle", None)
+        window = getattr(self, "bound_window", None)
+        labels = self._read_age_labels(panel)
+        if (not cleared or not labels or not callable(drag) or not window or panel["vip_popup_detected"]
+                or panel["age_handles"] or not panel["open"]
+                or labels[0][2] != 16 or labels[1][2] is not None):
+            return False, False
+        start, end = labels[0][0], labels[1][0]
+        row_y = labels[0][1]
+        if end - start < 120:
+            return False, False
+        goals = (norm["age_min"] or 16, norm["age_max"])
+        initial = (16, None)
+        touched = False
+        # Calibrate from the first displayed change, without assuming a fixed upper age.
+        scale = (end - start) / 46
+        for index in (0, 1):
+            goal = goals[index]
+            if goal == initial[index]:
+                continue
+            if goal <= 16:
+                return False, touched
+            # Track rounding can put a small correction back on the same tick.
+            # Bracket the requested value with observed drag destinations.
+            lower, upper = start, end
+            for _ in range(5):
+                labels = panel["age_labels"]
+                x, y, value, _top = labels[index]
+                if value == goal:
+                    break
+                if abs(y - row_y) > 3 or not start <= x <= end:
+                    return False, touched
+                target = round(start + (goal - 16) * scale)
+                if not lower < target < upper:
+                    target = round((lower + upper) / 2) if upper - lower < 3 * scale else (
+                        lower + round(scale * .65) if target <= lower else upper - round(scale * .65))
+                if not lower < target < upper or (index and target <= labels[0][0]):
+                    return False, touched
+                touched = True
+                if not drag(window.hwnd, panel["sections"]["age"]["node"], (x, y), target):
+                    return False, touched
+                sleep_fn(max(0.15, float(poll_interval_s)))
+                panel = refresh()
+                if not panel or not self._read_age_labels(panel):
+                    return False, touched
+                actual_x, _, actual, _ = panel["age_labels"][index]
+                if actual is None or actual <= 16:
+                    return False, touched
+                if actual < goal:
+                    lower = target
+                else:
+                    upper = target
+                scale = (actual_x - start) / (actual - 16)
+            if panel["age_labels"][index][2] != goal:
+                return False, touched
+        return tuple(item[2] for item in panel["age_labels"]) == goals, touched
+
+    def _read_age_labels(self, panel):
+        """Custom BOSS tracks may expose only the age heading, not the handles."""
+        if (not panel["open"] or panel["vip_popup_detected"] or panel.get("age_handles")
+                or "age" not in panel["sections"]):
+            return []
+        if panel.get("age_labels"):
+            return panel["age_labels"]
+        header = panel["sections"]["age"]
+        box = header["bounds"]
+        activity = panel["sections"].get("activity", {}).get("bounds")
+        if not activity or not _bounds_available(box) or abs(activity["x"] - box["x"]) > box["height"]:
+            return []
+        step = activity["y"] - box["y"]
+        if not 1.8 * box["height"] < step < 4.5 * box["height"]:
+            return []
+        # Crop the label band relative to the two live headers, in the current monitor's DPI.
+        area = dict(x=box["x"] + round(1.75 * step), y=box["y"] - round(.94 * step),
+                    width=round(10.6 * step), height=round(1.59 * step))
+        try:
+            import resume_ocr
+            frame = self.capture_region_frame(area)
+            if not frame.get("ok") or _element_bounds(header["node"]) != box:
+                return []
+            width, height = frame["width"], frame["height"]
+            result = resume_ocr.run_rapidocr_on_bgra(frame["bgra"], width, height)
+            labels = []
+            for item in result.get("boxes", []):
+                text = item["text"].strip()
+                if not re.fullmatch(r"(?:[1-9][0-9]岁?|不限)", text) or item["score"] < 0.92:
+                    continue
+                x1, y1, x2, y2 = item["box"]
+                x = area["x"] + round((x1 + x2) * area["width"] / (2 * width))
+                top = area["y"] + round((y1 + y2) * area["height"] / (2 * height))
+                if .15 * step < box["y"] - top < .85 * step:
+                    labels.append((x, box["y"] + box["height"] // 2,
+                                   None if text == "不限" else int(text.rstrip("岁")), top))
+            labels.sort(key=lambda entry: entry[0])
+            if len(labels) != 2 or abs(labels[0][3] - labels[1][3]) > step * .15:
+                return []
+            if labels[0][2] is None or not 16 <= labels[0][2] <= (labels[1][2] or 99):
+                return []
+            panel["age_labels"] = labels
+            return labels
+        except Exception:
+            return []
+
     @staticmethod
     def _age_range_controls(panel):
         if not panel["open"] or panel["vip_popup_detected"] or len(panel["age_handles"]) != 2:
@@ -10375,54 +10494,6 @@ class BossElectronAdapter:
                 panel = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
             return True
 
-        def drag_custom_age():
-            nonlocal panel
-            drag = getattr(self.backend, "drag_age_handle", None)
-            window = getattr(self, "bound_window", None)
-            labels = panel.get("age_labels")
-            if (not cleared or not labels or not callable(drag) or not window or panel["vip_popup_detected"]
-                    or panel["age_handles"] or not panel["open"]
-                    or labels[0][2] != 16 or labels[1][2] is not None):
-                return False, False
-            start, end = labels[0][0], labels[1][0]
-            row_y = labels[0][1]
-            if end - start < 120:
-                return False, False
-            goals = (norm["age_min"] or 16, norm["age_max"])
-            initial = (16, None)
-            touched = False
-            # Calibrate from the first displayed change, without assuming a fixed upper age.
-            scale = (end - start) / 45
-            for index in (0, 1):
-                goal = goals[index]
-                if goal == initial[index]:
-                    continue
-                if goal <= 16:
-                    return False, touched
-                for _ in range(4):
-                    labels = panel["age_labels"]
-                    x, y, value, _top = labels[index]
-                    if value == goal:
-                        break
-                    if abs(y - row_y) > 3 or not start <= x <= end:
-                        return False, touched
-                    target = round(start + (goal - 16) * scale)
-                    if not start < target < end or (index and target <= labels[0][0]):
-                        return False, touched
-                    touched = True
-                    if not drag(window.hwnd, panel["sections"]["age"]["node"], (x, y), target):
-                        return False, touched
-                    sleep_fn(max(0.15, float(poll_interval_s)))
-                    if _dismiss_vip_if_needed("age") or not panel["open"] or not panel["age_labels"]:
-                        return False, touched
-                    actual_x, _, actual, _ = panel["age_labels"][index]
-                    if actual is None or actual <= 16 or actual == value:
-                        return False, touched
-                    scale = (actual_x - start) / (actual - 16)
-                if panel["age_labels"][index][2] != goal:
-                    return False, touched
-            return tuple(item[2] for item in panel["age_labels"]) == goals, touched
-
         age_error = ""
         if norm["age_min"] is not None or norm["age_max"] is not None:
             controls = self._age_range_controls(panel)
@@ -10455,7 +10526,9 @@ class BossElectronAdapter:
                 else:
                     age_ok = (controls[0][3], controls[1][3]) == (lo, hi)
             else:
-                age_ok, touched = drag_custom_age()
+                def refresh_age():
+                    return None if _dismiss_vip_if_needed("age") else panel
+                age_ok, touched = self._drag_custom_age(panel, norm, cleared, refresh_age, sleep_fn, poll_interval_s)
             if age_ok:
                 selected["age"] = [norm["age_min"], norm["age_max"]]
             else:
@@ -10468,7 +10541,7 @@ class BossElectronAdapter:
                     panel = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
                     restored = self._age_range_controls(panel)
                     if not (restored and tuple(item[3] for item in restored) == initial_controls
-                            or tuple(item[2] for item in panel.get("age_labels", [])) == (16, None)):
+                            or tuple(item[2] for item in self._read_age_labels(panel)) == (16, None)):
                         cancel = getattr(self.backend, "send_escape_key_to_renderer", None)
                         if callable(cancel) and self.bound_window:
                             with contextlib.suppress(Exception):

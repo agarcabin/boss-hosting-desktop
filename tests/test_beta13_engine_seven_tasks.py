@@ -1396,6 +1396,61 @@ class TestTask6WordbookListFiltersTwoStage(unittest.TestCase):
         self.assertTrue(custom["ok"], custom)
         self.assertEqual([n.CurrentName for n in labels], ["24", "44"])
 
+    def test_age_custom_track_without_uia_labels(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        coords = [(3087, "16"), (3784, "不限")]
+        anchor = _MockUiaNode(be.CT_TEXT, name="年龄", bounds=dict(x=2858, y=420, width=53, height=29))
+        def panel():
+            return dict(open=True, vip_popup_detected=False, age_handles=[], age_labels=[], sections={
+                "age": dict(node=anchor, bounds=anchor.CurrentBoundingRectangle),
+                "activity": dict(bounds=dict(x=2858, y=505))})
+        def read(*args):
+            return {"boxes": [dict(text=value, score=.999, box=[x-3017, 35, x-2997, 59])
+                              for x, value in coords]}
+        def drag(hwnd, label, start, target):
+            i = next(i for i, (x, _) in enumerate(coords) if x == start[0])
+            value = round((target - 3087) / 15.15) + 16
+            if target == 3132:
+                value = 20
+            coords[i] = (round(3087 + (value-16)*15.15), str(value))
+            return True
+        adapter = be.BossElectronAdapter(backend=SimpleNamespace(drag_age_handle=drag))
+        adapter.bound_window = SimpleNamespace(hwnd=42)
+        adapter.capture_region_frame = lambda area: dict(ok=True, bgra=b"", width=901, height=135)
+        with patch("resume_ocr.run_rapidocr_on_bgra", side_effect=read):
+            result = adapter._drag_custom_age(panel(), {"age_min":19, "age_max":49}, True, panel, lambda _: None, .2)
+            self.assertEqual(result, (True, True))
+            self.assertEqual([v for _, v in coords], ["19", "49"])
+
+    def test_reply_return_reuses_only_matching_live_job_and_filter_count(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        import threading
+        loop = object.__new__(egl.ElectronGreetingLoop)
+        loop._ui_lock = loop._config_lock = threading.RLock()
+        loop._pre_action_gate = lambda: None
+        loop._emit_log = lambda *args: None
+        loop._current_display_info = lambda: ("", "")
+        loop.config = SimpleNamespace(recommend_ready_timeout_s=5, poll_interval_s=.1)
+        loop.boss_job_title = "装配工"
+        loop.job_cfg = {"list_filters": {"salary_range": "5-10K"}}
+        loop._pending_job_switch = loop._recommend_job_synced = loop._recommend_filters_synced = False
+        loop._applied_list_filters = loop._filter_stamp = None
+        stamp = Mock(return_value=(1, 2, "装配工", 4))
+        apply = Mock(return_value={"ok":True, "applied":True})
+        loop.boss = SimpleNamespace(recommend_filter_stamp=stamp, apply_recommend_filters=apply,
+            select_recommend_job=Mock(return_value={"ok":True, "switched":False}))
+        def sync():
+            return loop._ensure_recommend_ready({"active_module":"recommend"}, force_job_sync=True)
+        sync()
+        self.assertEqual(sync()["filter_sync"]["reason"], "filter_badge_unchanged")
+        self.assertEqual(apply.call_count, 1)
+        for changed in [(1,2,"装配工",3), (1,2,"其他岗位",3), None]:
+            stamp.return_value = changed
+            sync()
+        self.assertEqual(apply.call_count, 4)
+
     def test_all_failed_ranges_are_explained(self):
         result = hr_job.evaluate_card_list_filters(["47岁", "期望 10-12K"], {
             "age_min": 20, "age_max": 42, "expected_salary_min": 5, "expected_salary_max": 8,

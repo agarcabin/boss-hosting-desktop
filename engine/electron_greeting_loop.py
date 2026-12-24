@@ -981,6 +981,7 @@ class ElectronGreetingLoop:
         self._active_wordbook_meta: dict[str, Any] | None = None
         self.boss_job_title: str = str(config.boss_job_title or "").strip()
         self._recommend_job_synced: bool = False
+        self._filter_stamp = None
         self._recommend_filters_synced: bool = False
         self._applied_list_filters: dict[str, Any] | None = None
         self._vip_degraded_filter_fields: set[str] = set()
@@ -1116,6 +1117,7 @@ class ElectronGreetingLoop:
             self.position = new_position
             self.namespace = new_namespace
             new_lf = hr_job.normalize_list_filters(new_job_cfg.get("list_filters"))
+            self._filter_stamp = None
             if self._applied_list_filters != new_lf:
                 self._recommend_filters_synced = False
             if mapping is not None:
@@ -4235,18 +4237,38 @@ class ElectronGreetingLoop:
 
             # Stage 1: Sync wordbook list_filters onto BOSS Recommend top-right「筛选」panel
             sw_info = nav_result.get("job_switch") if isinstance(nav_result.get("job_switch"), dict) else {}
-            job_ok = (not target_boss_job) or self._recommend_job_synced or bool(sw_info.get("ok"))
+            job_ok = bool(sw_info.get("ok")) if sw_info else (not target_boss_job or self._recommend_job_synced)
+            if not job_ok:
+                self._filter_stamp = None
             if job_ok and callable(getattr(self.boss, "apply_recommend_filters", None)):
                 with self._config_lock:
                     desired_filters = hr_job.normalize_list_filters(self.job_cfg.get("list_filters"))
                 job_switched = bool(sw_info.get("switched"))
                 needs_filter_sync = (
-                    force_job_sync
+                    needs_nav
+                    or force_job_sync
                     or job_switched
                     or not self._recommend_filters_synced
                     or self._applied_list_filters != desired_filters
                 )
                 if needs_filter_sync:
+                    read_stamp = getattr(self.boss, "recommend_filter_stamp", None)
+
+                    def live_stamp():
+                        if callable(read_stamp):
+                            with contextlib.suppress(Exception):
+                                return read_stamp()
+                        return None
+
+                    previous, self._filter_stamp = self._filter_stamp, None
+                    if (previous is not None and not job_switched and not self._pending_job_switch
+                            and desired_filters == self._applied_list_filters and live_stamp() == previous):
+                        self._filter_stamp = previous
+                        self._recommend_filters_synced = True
+                        nav_result["filter_sync"] = {"ok": True, "applied": False,
+                                                     "reason": "filter_badge_unchanged", "count": previous[-1]}
+                        self._emit_log("info", f"筛选·{previous[-1]} 未变化，沿用当前岗位筛选条件")
+                        return nav_result
                     force_clear = bool(
                         job_switched
                         or (self._applied_list_filters is not None and self._applied_list_filters != desired_filters)
@@ -4268,6 +4290,9 @@ class ElectronGreetingLoop:
                     if flt_res.get("ok"):
                         self._recommend_filters_synced = True
                         self._applied_list_filters = dict(desired_filters)
+                        stamp = live_stamp()
+                        if stamp and (stamp[-1] > 0 or not hr_job.has_active_panel_list_filters(desired_filters)):
+                            self._filter_stamp = stamp
                         self._vip_degraded_filter_fields = {str(x) for x in (flt_res.get("vip_degraded") or ()) if x}
                         if self._vip_degraded_filter_fields:
                             zh_map = {"gender": "性别", "activity": "活跃度"}

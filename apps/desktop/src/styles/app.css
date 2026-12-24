@@ -4542,6 +4542,25 @@ body.is-hud-window #root {
   0%, 85% { transform: translateX(-100%); }
   100% { transform: translateX(100%); }
 }
+/* Sweep over the whole HUD track so the highlight remains visible even at 6%. */
+.hud-strip, .hud-estimate .hosting-progress { position: relative; }
+.hud-strip .hud-strip__status::after,
+.hud-estimate .greeting-fill::after { content: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .hud-strip:has(.hud-strip__status[data-sweeping="true"])::after,
+  .hud-estimate .hosting-progress:has(.greeting-fill[data-sweeping="true"])::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(110deg, transparent 35%, #88ffce55 44%, #fff 50%, #c2ffec88 54%, transparent 62%);
+    animation: hud-greeting-sweep 10s linear infinite;
+  }
+}
+@keyframes hud-greeting-sweep {
+  0% { transform: translateX(-70%); }
+  18%, 100% { transform: translateX(70%); }
+}
 .hud-strip__status {
   width: 56px;
   min-width: 24%;
