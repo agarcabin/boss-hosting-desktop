@@ -511,6 +511,27 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         self.assertEqual(resumed.dry_run_eligible, 1)
         self.assertEqual(clear_harness.open_clicks, 1)
 
+    def test_tail_refresh_keeps_seen_candidates_and_stops_after_unchanged_batch(self):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        harness = _MockBossHarness([
+            _CandidateFixture("first", ["装配 3年"], "装配"),
+            _CandidateFixture("next", ["检验 2年"], "检验"),
+        ])
+        cards = harness._cards[:]
+        harness._cards = cards[:1]
+        harness.scroll_into_view = Mock(return_value={"ok":True})
+        def refresh(_):
+            harness._cards = cards[:]
+            return True
+        harness.refresh_recommend_tab = Mock(side_effect=refresh)
+        loop = self._build_loop(profile, harness, dry_run=True)
+        loop._process_single_card = Mock(return_value="skipped")
+        result = loop.run()
+        self.assertEqual(result.stop_reason, "cards_exhausted")
+        self.assertEqual([c.args[0] for c in loop._process_single_card.call_args_list], cards)
+        self.assertEqual(harness.refresh_recommend_tab.call_count, 2)
+        self.assertEqual(harness.scroll_into_view.call_count, 3 * loop.config.max_scroll_rounds_without_new_cards)
+
     def test_viewed_card_is_skipped_before_dispatch_and_acquisition(self):
         profile = _write_job_md(self.tmp_dir, min_view_s=0)
         harness = _MockBossHarness([
@@ -597,11 +618,11 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         self.assertEqual(attempts[0][1], attempts[1][1])
         if fail_twice:
             self.assertEqual(tuple(attempts[1])[2:], ("failed", "open"))
-            self.assertEqual(result.review, 1)
+            self.assertEqual((result.skipped, result.review), (1, 0))
             loop._capture_and_ocr_resume.assert_not_called()
         elif change_identity:
             self.assertEqual(tuple(attempts[1])[2:], ("unknown", "identity"))
-            self.assertEqual((result.review, result.dry_run_eligible), (1, 0))
+            self.assertEqual((result.review, result.skipped, result.dry_run_eligible), (0, 1, 0))
             loop._capture_and_ocr_resume.assert_not_called()
             loop._score_and_ai_review.assert_not_called()
             loop._report_candidate_to_platform.assert_not_called()
@@ -905,11 +926,11 @@ class ElectronGreetingLoopTests(unittest.TestCase):
 
         self.assertEqual(summary.ai_reviews_run, 3)
         self.assertEqual(summary.sent, 1)
-        self.assertEqual(summary.skipped, 1)
-        self.assertEqual(summary.review, 1)
+        self.assertEqual(summary.skipped, 2)
+        self.assertEqual(summary.review, 0)
         self.assertEqual(harness.greet_clicks, 1)
         statuses = [item["status"] for item in summary.candidate_outcomes]
-        self.assertEqual(statuses, ["sent", "skipped", "review"])
+        self.assertEqual(statuses, ["sent", "skipped", "skipped"])
 
     def test_llm_auth_circuit_breaker_halts_and_records_review(self):
         profile = _write_job_md(self.tmp_dir, overall_review="开", overall_review_on_pass="关")
@@ -1013,7 +1034,7 @@ class ElectronGreetingLoopTests(unittest.TestCase):
             self.assertEqual(ledger.control_state(db, summary.run_id), "paused")
             self.assertEqual(ledger.pause_reason(db, summary.run_id), "human_verification_required")
 
-    def test_coworker_within_threshold_skips_and_unreadable_fails_closed_review(self):
+    def test_coworker_within_threshold_skips_and_unreadable_skips_without_greeting(self):
         profile = _write_job_md(self.tmp_dir, coworker_days=7)
         # Clock is 2026-12-10 12:00 UTC -> 2026-12-08 is 2 days ago (<= 7 days -> skip)
         harness = _MockBossHarness(
@@ -1045,11 +1066,11 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         summary = loop.run()
 
         self.assertEqual(summary.coworker_skipped, 1)
-        self.assertEqual(summary.review, 1)
+        self.assertEqual(summary.review, 0)
         self.assertEqual(summary.sent, 1)
         self.assertEqual(
             [o["status"] for o in summary.candidate_outcomes],
-            ["skipped", "review", "sent"],
+            ["skipped", "skipped", "sent"],
         )
 
     def test_greeting_receipt_verification_and_focus_guard_yield(self):
@@ -1141,6 +1162,47 @@ class ElectronGreetingLoopTests(unittest.TestCase):
 
         harness._build_overlay = identified_overlay
         return loop
+
+    def test_missing_target_skips_only_after_two_consistent_lists(self):
+        profile = _write_job_md(self.tmp_dir)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        for title in ("短期临时工年底结清", "望春操作普工"):
+            store.set_target("account-a", title, 5)
+        harness = _MockBossHarness([])
+        calls = []
+        def switch(title, **kwargs):
+            calls.append(title)
+            if title == "望春操作普工":
+                return {"ok": True, "already_selected": True}
+            return {"ok": False, "reason": "target_job_not_in_dropdown",
+                    "options_count": 2, "option_labels": ["装配普工", "望春操作普工"]}
+        harness.select_recommend_job = switch
+        loop = self._quota_loop(profile, harness, store, ["短期临时工年底结清", "望春操作普工"])
+        observed = []
+        harness.extract_recommend_cards = lambda: observed.append(loop.boss_job_title) or []
+        result = loop.run()
+        self.assertEqual(result.stop_reason, "job_quotas_finished")
+        self.assertNotIn("短期临时工年底结清", observed)
+        self.assertIn("望春操作普工", observed)
+        self.assertEqual(calls.count("短期临时工年底结清"), 3)
+        self.assertEqual(store.snapshot("account-a", "短期临时工年底结清")["remaining"], 5)
+
+    def test_empty_or_changing_dropdown_pauses_without_scanning(self):
+        profile = _write_job_md(self.tmp_dir)
+        store = egl.GreetingQuotas(self.tmp_dir / "quota.sqlite3")
+        store.set_target("account-a", "目标岗位", 1)
+        for responses in (([], [], []), (["甲岗位"], ["甲岗位"], ["乙岗位"])):
+            harness = _MockBossHarness([])
+            seq = iter(responses)
+            def switch(*args, **kwargs):
+                labels = next(seq)
+                return {"ok": False, "reason": "target_job_not_in_dropdown",
+                        "options_count": len(labels), "option_labels": labels}
+            harness.select_recommend_job = switch
+            harness.extract_recommend_cards = lambda: self.fail("must not scan the old job")
+            loop = self._quota_loop(profile, harness, store, ["目标岗位"])
+            result = loop.run()
+            self.assertEqual(result.stop_reason, "recommend_job_mapping_mismatch")
 
     def test_daily_quota_rotates_and_rechecks_zero_before_dispatch(self):
         profile = _write_job_md(self.tmp_dir)

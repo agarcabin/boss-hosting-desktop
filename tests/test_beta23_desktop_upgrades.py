@@ -173,7 +173,7 @@ class Beta23Req1PrimaryRecallAndD3DBorderTests(unittest.TestCase):
         self.assertNotEqual(flags & 0x0020, 0, "Must include SWP_FRAMECHANGED")
         user32.RedrawWindow.assert_called_once()
 
-    def test_switch_display_primary_unloads_active_virtual_display_resyncs_and_foregrounds(self) -> None:
+    def test_switch_display_primary_and_recall_keep_virtual_display_resync_and_foreground(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             srv = _make_server(Path(td))
             srv._display_side = "secondary"
@@ -208,14 +208,49 @@ class Beta23Req1PrimaryRecallAndD3DBorderTests(unittest.TestCase):
                 ) as close_vdd,
                 patch.object(sidecar_server.time, "sleep"),
             ):
-                res = srv._rpc_run_switch_display({"target": "primary"})
+                srv.boss.backend = Mock()
+                with patch("focus_guard.restore_foreground", return_value=True):
+                    res = srv._rpc_run_switch_display({"target": "primary"})
+                    srv.boss.recall_to_primary.assert_not_called()
+                    srv.boss.backend.sync_chromium_window_frame.assert_called_once_with(1117152)
+                    recalled = srv._rpc_system_recall_boss({})
 
             self.assertTrue(res["ok"])
             self.assertFalse(res["on_secondary_display"])
-            self.assertTrue(res["virtual_display_closed"])
-            self.assertTrue(res["brought_to_foreground"])
-            close_vdd.assert_called_once()
-            srv.boss.recall_to_primary.assert_called_once_with(1117152)
+            self.assertFalse(res["virtual_display_closed"])
+            self.assertTrue(recalled["ok"])
+            close_vdd.assert_not_called()
+            srv.boss.recall_to_primary.assert_called_once_with()
+
+
+    def test_repeat_switch_keeps_existing_virtual_display_until_exit(self):
+        import virtual_display as vdd_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            srv = _make_server(Path(td))
+            srv.boss.backend = Mock()
+            srv.boss.list_display_monitors = Mock(return_value=[
+                {"device": "primary", "is_primary": True},
+                {"device": "virtual", "is_primary": False},
+            ])
+            srv.boss.switch_display = Mock(side_effect=lambda target: {
+                "ok": True, "display_target": target, "on_secondary_display": target == "secondary",
+                "secondary_display_available": True,
+            })
+            with (
+                patch.object(srv, "_physical_secondary_monitors", return_value=[]),
+                patch.object(vdd_mod, "sync_virtual_display_to_primary", return_value={"changed": False}),
+                patch.object(vdd_mod, "is_virtual_active", return_value=True),
+                patch.object(vdd_mod, "activate_virtual_display") as activate,
+                patch.object(vdd_mod, "close_virtual_display_only") as close,
+            ):
+                for target in ("secondary", "primary", "secondary", "primary"):
+                    result = srv._rpc_run_switch_display({"target": target})
+                    self.assertTrue(result["ok"])
+                    self.assertEqual(result["display_target"], target)
+                    self.assertTrue(result["secondary_display_available"])
+                close.assert_not_called()
+                activate.assert_not_called()
 
 
 class Beta23Req2ZeroFocusReplyInputTests(unittest.TestCase):
@@ -511,6 +546,14 @@ class Beta23Req3And5MetricsAndHrFeedTests(unittest.TestCase):
                 self.assertLessEqual(m_sess[key], m_today[key])
                 self.assertLessEqual(m_today[key], m_total[key])
 
+            for scope, counts in (("recent", m_sess), ("today", m_today), ("all", m_total)):
+                for metric in ("judged", "viewed", "greeted", "skipped", "review"):
+                    page = srv._rpc_run_greeting_records(
+                        {"records_account": owner, "scope": scope, "dashboard_metric": metric})
+                    self.assertEqual(len(page["items"]), counts[metric], (scope, metric))
+            with self.assertRaises(sidecar_server.protocol.ProtocolError):
+                srv._rpc_run_greeting_records({"records_account": "another", "dashboard_metric": "judged"})
+
     def test_unified_10_item_hr_feed_merges_greeting_and_reply_records_and_pushes_on_reply_event(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             srv = _make_server(Path(td))
@@ -613,6 +656,22 @@ class Beta23Req3And5MetricsAndHrFeedTests(unittest.TestCase):
             self.assertIn("已换微信", feed[1]["exchange_badges"])
             self.assertIsNotNone(feed[0]["reply_record"])
             self.assertIsNotNone(feed[5]["greeting_record"])
+            page = srv._rpc_reply_records_list({
+                "records_account": owner, "dashboard_metric": "replied", "scope": "recent", "limit": 2, "offset": 3})
+            self.assertEqual(page["total"], 5)
+            self.assertEqual(len(page["sent_records"]), 2)
+            self.assertFalse(page["takeovers"])
+            now = srv._started_at + 100
+            with patch.object(srv, "_read_reply_takeovers", return_value={
+                "handoffs": [{"updated": now}, {"updated": now - 86400}],
+                "manual_conversations": [{"id": "not-a-handoff"}],
+            }):
+                for scope, expected in [("recent", 1), ("today", 1), ("all", 2)]:
+                    page = srv._rpc_reply_records_list({
+                        "records_account": owner, "dashboard_metric": "pending_takeover", "scope": scope})
+                    self.assertEqual(page["total"], expected)
+                    self.assertEqual(len(page["takeovers"]), expected)
+                    self.assertFalse(page["sent_records"])
 
 
 class Beta23Req6SequentialMultiJobAndOrderPersistenceTests(unittest.TestCase):
@@ -735,8 +794,8 @@ class Beta23Req6SequentialMultiJobAndOrderPersistenceTests(unittest.TestCase):
 
 class Beta23VersionAlignmentTests(unittest.TestCase):
     def test_beta23_version_alignment(self) -> None:
-        expected = "1.6.6"
-        expected_manifest = "1.6.6.0"
+        expected = "1.6.31"
+        expected_manifest = "1.6.31.0"
         self.assertEqual(updater_mod.APP_VERSION, expected)
         ver_json = json.loads((REPO_ROOT / "engine" / "version.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(ver_json["version"], expected)

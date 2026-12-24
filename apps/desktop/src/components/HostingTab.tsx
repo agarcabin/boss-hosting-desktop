@@ -1,3 +1,7 @@
+import { GreetingProgress } from './GreetingProgress';
+import { greetingEstimate } from '../lib/greetingEstimate';
+import { checkPresentation, reminderCheck } from '../lib/checkPresentation';
+import { useCheckVisibility } from './useCheckVisibility';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -6,6 +10,7 @@ import {
   BellOff,
   CheckCircle2,
   ChevronRight,
+  ChevronDown,
   ClipboardCheck,
   Clock,
   Download,
@@ -36,6 +41,7 @@ import type {
   HostingScheduleConfigResult,
   HostingScheduleSlot,
   HostingScheduleStatus,
+  ReplyScope,
   HrSummaryRecordItem,
   JobConfigItem,
   JobSummary,
@@ -51,6 +57,7 @@ import type {
   SelfCheckResult,
 } from '../types/ipc';
 import { ipc, normalizeRunStatus } from '../lib/ipc';
+import { HostingTour } from './HostingTour';
 import {
   computeLocalScheduleSummary,
   createDefaultScheduleSlot,
@@ -69,6 +76,7 @@ import {
   type SelfCheckVisualQueueState,
 } from '../lib/selfCheckQueue';
 import { describeActiveWordbookSource, resolveWordbookVersionText } from '../lib/wordbookNotice';
+import { DashboardDetails, METRICS, type MetricKey } from './DashboardDetails';
 import { BossJobMappingPanel } from './BossJobMappingPanel';
 import { CollapsibleCard } from './CollapsibleCard';
 import { FocusSafeInput } from './FocusSafeField';
@@ -91,7 +99,13 @@ const DASHBOARD_SCOPES: ReadonlyArray<{ key: DashboardScope; label: string }> = 
 // check marker here so switching tabs and remounting HostingTab cannot trigger another check.
 let startupSelfCheckStarted = false;
 
+// Per-job mappings select the actions. A time range only sets the hours.
+function scheduledSlot(slot: HostingScheduleSlot): HostingScheduleSlot {
+  return { ...slot, enabled: true, greet_enabled: true, reply_enabled: true };
+}
+
 export interface HostingTabProps {
+  enableTour?: boolean;
   recordsAccount: string;
   bossWindow: BossWindowEvent;
   runStatus: RunStatusResult;
@@ -188,6 +202,7 @@ export function resolveDashboardMetrics(
 }
 
 export function HostingTab({
+  enableTour = false,
   recordsAccount,
   runStatus,
   jobs,
@@ -253,10 +268,30 @@ export function HostingTab({
   const [step1Open, setStep1Open] = useState<boolean>(!isActiveRun && !initialAllGreen);
   const [step2Open, setStep2Open] = useState<boolean>(!isActiveRun && initialAllGreen);
   const [dashboardOpen, setDashboardOpen] = useState<boolean>(isActiveRun);
+  const startMapping = useRef<() => Promise<void>>(null);
+  const focusDashboard = () => {
+    setDashboardOpen(true);
+    requestAnimationFrame(async () => {
+      const card = document.querySelector<HTMLElement>('[data-testid="workbench-dashboard-card"]');
+      if (!card) return;
+      // The scroll height grows during expansion. Wait before aligning the card above the dock.
+      const transitions = card.querySelector('.collapsible-card__collapse')?.getAnimations() ?? [];
+      await Promise.allSettled(transitions.map(animation => animation.finished));
+      if (!card.isConnected || card.dataset.open !== 'true') return;
+      card.querySelector<HTMLButtonElement>('.collapsible-card__trigger')?.focus({ preventScroll: true });
+      card.scrollIntoView({ block: 'start', behavior: 'instant' });
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      card.animate(
+        [{ outline: '2px solid var(--brand)' }, { outline: '2px solid transparent' }],
+        { duration: 900, easing: reduced ? 'steps(1, end)' : 'ease-out' },
+      );
+    });
+  };
   const [outcomesOpen, setOutcomesOpen] = useState<boolean>(isActiveRun);
   const [offlineFallbackOpen, setOfflineFallbackOpen] = useState<boolean>(false);
 
   // Requirement 4: Dashboard 3-scope switch (本次 / 今日 / 累计)
+  const [openMetric, setOpenMetric] = useState<{ key: MetricKey; account: string } | null>(null);
   const [dashboardScope, setDashboardScope] = useState<DashboardScope>(initialDashboardScope);
   const [elapsedSec, setElapsedSec] = useState<number>(0);
 
@@ -264,6 +299,7 @@ export function HostingTab({
   const [scheduleEnabled, setScheduleEnabled] = useState<boolean>(
     Boolean(initialScheduleConfig?.enabled),
   );
+  const [replyScope, setReplyScope] = useState<ReplyScope>(initialScheduleConfig?.reply_scope ?? 'all_day');
   const [scheduleSlots, setScheduleSlots] = useState<HostingScheduleSlot[]>(
     () => initialScheduleConfig?.slots ?? [],
   );
@@ -271,6 +307,8 @@ export function HostingTab({
     () => initialScheduleConfig?.status ?? null,
   );
   const [scheduleError, setScheduleError] = useState<string | null>(null);
+  const scheduleWrites = useRef(Promise.resolve());
+  const scheduleRevision = useRef(0);
   const [scheduleSaving, setScheduleSaving] = useState<boolean>(false);
   const [clearingReminders, setClearingReminders] = useState<boolean>(false);
 
@@ -307,6 +345,7 @@ export function HostingTab({
   // Requirement 4: Reset dashboard scope to `本次` (`session`) whenever account changes
   useEffect(() => {
     setDashboardScope(initialDashboardScope);
+    setOpenMetric(null);
   }, [recordsAccount, outcomeAccount, initialDashboardScope]);
 
   useEffect(() => {
@@ -368,11 +407,13 @@ export function HostingTab({
     return () => window.clearInterval(id);
   }, [runStatus, isRunning, isPaused]);
 
+  const estimate = greetingEstimate(runStatus);
   const elapsedLabel = useMemo(() => {
     if (elapsedSec <= 0) return '00:00';
-    const mm = String(Math.floor(elapsedSec / 60)).padStart(2, '0');
+    const hours = Math.floor(elapsedSec / 3600);
+    const mm = String(Math.floor(elapsedSec / 60) % 60).padStart(2, '0');
     const ss = String(elapsedSec % 60).padStart(2, '0');
-    return `${mm}:${ss}`;
+    return (hours ? hours + ":" : '') + `${mm}:${ss}`;
   }, [elapsedSec]);
 
   const isOfflineMode = Boolean(platformStatus.offline_mode);
@@ -389,6 +430,66 @@ export function HostingTab({
       setPendingReceipts(runStatus.pending_receipts);
     }
   }, [runStatus.pending_receipts]);
+
+  const [keepAwake, setKeepAwake] = useState<boolean | null>(null);
+  const [savingPower, setSavingPower] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void ipc.configGet().then(cfg => {
+      if (live) setKeepAwake(cfg.behavior.keep_awake ?? true);
+    }).catch(() => { if (live) onNotify('无法读取防息屏设置', 'error'); });
+    return () => { live = false; };
+  }, [onNotify]);
+  const savePower = async (checked: boolean) => {
+    setSavingPower(true);
+    try {
+      const cfg = await ipc.configSave({ behavior: { keep_awake: checked } });
+      setKeepAwake(cfg.behavior.keep_awake ?? checked);
+    } catch { onNotify('防息屏设置未保存', 'error'); }
+    finally { setSavingPower(false); }
+  };
+
+  const reminderId = isPlatformOnline && !isGuestOnline ? platformStatus.user?.id : null;
+  const reminderAccount = reminderId ? JSON.stringify([platformStatus.base_url, reminderId]) : '';
+  const [checkResult, setCheckResult] = useState<{
+    account: string; data: Awaited<ReturnType<typeof ipc.xiaobaStatus>>;
+  } | null>(null);
+  const [reminderBusy, setReminderBusy] = useState(false);
+  const [reminderError, setReminderError] = useState('');
+  const reminderRequest = useRef(0);
+  const reminder = checkResult?.account === reminderAccount ? checkResult.data : null;
+  const checkReminder = useCallback(async (enabled?: boolean) => {
+    if (!reminderId) return;
+    const request = ++reminderRequest.current;
+    setReminderBusy(true);
+    setReminderError('');
+    try {
+      const data = await ipc.xiaobaStatus(reminderId, enabled);
+      if (request === reminderRequest.current) setCheckResult({ account: reminderAccount, data });
+    } catch (error) {
+      if (request === reminderRequest.current) {
+        setCheckResult(null);
+        setReminderError(String(error).includes('xiaoba_login_required')
+          ? '平台登录已过期，请重新登录后检查小八提醒'
+          : enabled === undefined ? '暂时无法检查企微连接' : '未能确认设置，请重新检查');
+      }
+    } finally {
+      if (request === reminderRequest.current) setReminderBusy(false);
+    }
+  }, [reminderAccount, reminderId]);
+
+  useEffect(() => {
+    setCheckResult(null);
+    setReminderError('');
+    void checkReminder();
+    return () => { reminderRequest.current++; };
+  }, [checkReminder]);
+
+  const reminderItem = reminderCheck(reminder);
+  const reminderRetry = (
+    <button type="button" className="btn btn-sm" disabled={reminderBusy}
+      onClick={() => void checkReminder()}>{reminderBusy ? '检查中' : '重新检查'}</button>
+  );
 
   const refreshPendingReceipts = useCallback(async () => {
     if (isGuestOnline) return;
@@ -600,7 +701,7 @@ export function HostingTab({
   // Dwell 700ms on the green "自检全部通过" banner before auto-collapsing Step 1 & expanding Step 2
   useEffect(() => {
     const latest = latestBackendSelfCheckRef.current ?? selfCheckProgress;
-    if (!visualQueue.visualAllPassed || visualQueue.animating) return;
+    if (!visualQueue.visualAllPassed || visualQueue.animating || reminderBusy) return;
     if (latest?.running) return;
     const key = `${latest?.checked_at ?? ''}:${visualQueue.backendItems.length}`;
     if (!key || autoTransitionedKeyRef.current === key) return;
@@ -614,12 +715,12 @@ export function HostingTab({
       setStep1Open(false);
       if (!isActiveRun) {
         setStep2Open(true);
-        setDashboardOpen(false);
+        // The user may already be reading dashboard details while the check finishes.
         setOutcomesOpen(false);
       }
       void hydrateCachedJobsAndConfigs(cached);
     }, SELF_CHECK_ALL_PASSED_DWELL_MS);
-  }, [visualQueue.visualAllPassed, visualQueue.animating, visualQueue.backendItems.length, selfCheckProgress, hydrateCachedJobsAndConfigs, isActiveRun]);
+  }, [reminderBusy, visualQueue.visualAllPassed, visualQueue.animating, visualQueue.backendItems.length, selfCheckProgress, hydrateCachedJobsAndConfigs, isActiveRun]);
 
   useEffect(() => {
     return () => {
@@ -664,11 +765,20 @@ export function HostingTab({
     return map;
   }, [selfCheck]);
 
-  const allSelfCheckPassed = isSelfCheckAllPassed(lightItems) && !visualQueue.animating;
   const isSelfCheckRunning =
     busyAction === 'check' || Boolean(selfCheckProgress?.running) || visualQueue.animating;
-  const selfCheckPassedCount = lightItems.filter((item) => item.status === 'passed').length;
-  const selfCheckTotalCount = lightItems.length;
+  const checks = lightItems.map(checkPresentation);
+  if (lightItems.length && reminderItem) {
+    if (!reminderBusy) checks.push(reminderItem);
+    else if (!checks.some(item => item.status === 'running' || item.status === 'pending')) {
+      checks.push(checkPresentation({ ...reminderItem, status: 'running', detail: '' }));
+    }
+  }
+  const allSelfCheckPassed = isSelfCheckAllPassed(checks) && !isSelfCheckRunning && !reminderBusy;
+  const selfCheckPassedCount = checks.filter(item => item.status === 'passed').length;
+  const selfCheckTotalCount = checks.length;
+  const currentCheck = checks.find(item => item.status === 'running') ?? checks.find(item => item.status === 'failed');
+  const checkListRef = useCheckVisibility(step1Open, isSelfCheckRunning, currentCheck?.id);
   const selfCheckSummaryText = `检测通过 ${selfCheckPassedCount}/${selfCheckTotalCount}`;
 
   const secondaryCheckItem = selfCheck?.items.find((item) => item.key === 'secondary_display');
@@ -746,8 +856,9 @@ export function HostingTab({
     }
   };
 
-  const handleSelfCheck = async () => {
+  const handleSelfCheck = async (startup = false) => {
     if (isRunning) return;
+    if (!reminderBusy && !startup) void checkReminder();
     if (collapseTimerRef.current !== null) {
       window.clearTimeout(collapseTimerRef.current);
       collapseTimerRef.current = null;
@@ -765,8 +876,10 @@ export function HostingTab({
     };
     try {
       const result = await ipc.systemSelfCheck({
+        startup,
         include_screenshot: true,
         fetch_jobs: true,
+        sync_performance: true,
         verify_display_switch: false,
         check_updates: false,
       });
@@ -837,7 +950,7 @@ export function HostingTab({
       } else {
         onNotify(
           allPassed
-            ? '一键自检全部通过，即将自动展开「岗位映射填写」'
+            ? '工作台检查完成，即将展开岗位映射'
             : '自检发现待处理项，请按下方红色异常提示处理',
           allPassed ? 'info' : 'warn',
         );
@@ -857,7 +970,7 @@ export function HostingTab({
     if (startupSelfCheckStarted) return;
     if (!isPlatformOnline || isGuestOnline || isRunning || busyAction !== null) return;
     startupSelfCheckStarted = true;
-    void handleSelfCheck();
+    void handleSelfCheck(true);
   }, [isPlatformOnline, isGuestOnline, isRunning, busyAction]);
 
   const handleDownloadUpdate = async () => {
@@ -1010,6 +1123,25 @@ export function HostingTab({
         onNotify(`检测到旧版程序冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
         return;
       }
+      // Yesterday's cards can remain on screen overnight, even though the engine expires them.
+      const cached = await ipc.bossCachedPublishedJobs();
+      const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
+      if (cached.fetched_date && cached.fetched_date !== today &&
+          configs.some(item => !item.boss_job_key?.startsWith('manual:'))) {
+        onNotify('已跨天，正在重新核对今天的在招岗位', 'info');
+        const { jobs, ...meta } = await ipc.bossFetchPublishedJobs({ allow_navigation: true, sync_performance: false });
+        if (!meta.ok || !jobs?.length) {
+          onNotify('未能确认今日岗位，已保留原配置，请重新拉取岗位', 'warn');
+          return;
+        }
+        onPublishedJobsChange(jobs, meta);
+        if ((accountLabel && meta.account_label && accountLabel !== meta.account_label) ||
+            configs.some(item => !item.boss_job_key?.startsWith('manual:') &&
+              !jobs.some(job => job.key && job.key === item.boss_job_key))) {
+          onNotify('今天的账号或岗位有变化，请核对映射后再启动', 'warn');
+          return;
+        }
+      }
       const savedSnap = await ipc.platformJobConfigsSave({
         boss_account_label: accountLabel,
         items: configs,
@@ -1019,9 +1151,12 @@ export function HostingTab({
       }
 
       if (scheduleEnabled) {
+        ++scheduleRevision.current;
         const schedRes = await ipc.scheduleConfigSave({
           enabled: true,
-          slots: scheduleSlots,
+          slots: scheduleSlots.map(scheduledSlot),
+          reply_scope: replyScope,
+          start_now: true,
         });
         if (schedRes?.ok) {
           setScheduleEnabled(Boolean(schedRes.enabled));
@@ -1029,42 +1164,12 @@ export function HostingTab({
           setScheduleStatus(schedRes.status ?? null);
           setScheduleError(null);
         }
-        const activeNow = Boolean(schedRes?.status?.active);
-        if (!activeNow) {
-          setStep1Open(false);
-          setStep2Open(false);
-          setDashboardOpen(true);
-          setOutcomesOpen(true);
-          const summaryMsg =
-            schedRes?.status?.summary_text || '将在设定时段到达时自动开始托管';
-          onNotify(`定时运行计划已开启：${summaryMsg}`, 'info');
-          return;
-        }
-        const slotMode = schedRes?.status?.mode;
-        const startOpts: Record<string, unknown> = {
-          start_mode: 'normal',
-          job_configs: configs,
-          boss_account_label: accountLabel,
-        };
-        if (slotMode === 'greeting_only') {
-          startOpts.auto_reply_enabled = false;
-        } else if (slotMode === 'combined' || slotMode === 'reply_only') {
-          startOpts.auto_reply_enabled = true;
-        }
-        const next = await ipc.runStart(undefined, undefined, startOpts);
-        const normalized = normalizeRunStatus(
-          next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
-          runStatus,
-        );
-        onRunStatusChange(normalized);
-        if (Array.isArray(normalized.job_configs) && normalized.job_configs.length > 0) {
-          setJobConfigs(normalized.job_configs);
-        }
+        // Only the scheduler may choose between greetings and reply-only.
         setStep1Open(false);
         setStep2Open(false);
         setDashboardOpen(true);
         setOutcomesOpen(true);
-        onNotify('定时运行计划已开启，当前处于设定时段内，已立即开始托管', 'info');
+        onNotify(schedRes?.status?.summary_text || '定时运行计划已开启', 'info');
         return;
       }
 
@@ -1144,6 +1249,7 @@ export function HostingTab({
   };
 
   const handleOfflineStart = async () => {
+    if (scheduleSaving) return;
     const jobId = resolveOfflineOrActiveJobId(false);
     if (!jobId) return;
     setBusyAction('start');
@@ -1166,9 +1272,12 @@ export function HostingTab({
           onNotify(validationError, 'warn');
           return;
         }
+        ++scheduleRevision.current;
         const schedRes = await ipc.scheduleConfigSave({
           enabled: true,
-          slots: scheduleSlots,
+          slots: scheduleSlots.map(scheduledSlot),
+          reply_scope: replyScope,
+          start_now: true,
         });
         if (schedRes?.ok) {
           setScheduleEnabled(Boolean(schedRes.enabled));
@@ -1176,17 +1285,13 @@ export function HostingTab({
           setScheduleStatus(schedRes.status ?? null);
           setScheduleError(null);
         }
-        if (!schedRes?.status?.active) {
-          setStep1Open(false);
-          setStep2Open(false);
-          setDashboardOpen(true);
-          setOutcomesOpen(true);
-          onNotify(
-            `定时运行计划已开启：${schedRes?.status?.summary_text || '将在设定时段到达时自动开始托管'}`,
-            'info',
-          );
-          return;
-        }
+        // Only the scheduler may choose between greetings and reply-only.
+        setStep1Open(false);
+        setStep2Open(false);
+        setDashboardOpen(true);
+        setOutcomesOpen(true);
+        onNotify(schedRes?.status?.summary_text || '定时运行计划已开启', 'info');
+        return;
       }
       const next = await ipc.runStart(jobId, undefined, {
         boss_published_title: quotaJobTitle || undefined,
@@ -1308,7 +1413,8 @@ export function HostingTab({
   const handleStop = async () => {
     setBusyAction('stop');
     try {
-      const next = await ipc.runStop();
+      const next = await ipc.runStop(true);
+      setScheduleStatus(null);
       onRunStatusChange(
         normalizeRunStatus(
           next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
@@ -1635,11 +1741,15 @@ export function HostingTab({
 
   useEffect(() => {
     let active = true;
+    const initialRevision = ++scheduleRevision.current;
+    setScheduleSaving(false);
     const loadSchedule = async () => {
       try {
+        await scheduleWrites.current;
         const res = await ipc.scheduleConfigGet();
-        if (!active || !res?.ok) return;
+        if (!active || initialRevision !== scheduleRevision.current || !res?.ok) return;
         setScheduleEnabled(Boolean(res.enabled));
+        setReplyScope(res.reply_scope ?? 'all_day');
         setScheduleSlots(Array.isArray(res.slots) ? res.slots : []);
         setScheduleStatus(res.status ?? null);
         setScheduleError(null);
@@ -1651,11 +1761,12 @@ export function HostingTab({
       void loadSchedule();
     }
     const timer = window.setInterval(() => {
+      const revision = scheduleRevision.current;
       void ipc
         .scheduleConfigGet()
         .then((res) => {
           if (!active || !res?.ok) return;
-          if (res.status) setScheduleStatus(res.status);
+          if (revision === scheduleRevision.current && res.status) setScheduleStatus(res.status);
         })
         .catch(() => {});
     }, 15000);
@@ -1666,33 +1777,38 @@ export function HostingTab({
   }, [outcomeAccount, initialScheduleConfig]);
 
   const persistSchedule = useCallback(
-    async (nextEnabled: boolean, nextSlots: HostingScheduleSlot[]) => {
+    async (nextEnabled: boolean, nextSlots: HostingScheduleSlot[], scope: ReplyScope = replyScope) => {
+      const revision = ++scheduleRevision.current;
       const validationError = validateScheduleSlots(nextSlots);
-      if (validationError) {
-        setScheduleError(validationError);
-        return;
-      }
-      setScheduleError(null);
+      setScheduleStatus(null);
+      setReplyScope(scope);
+      setScheduleError(validationError);
       setScheduleSaving(true);
-      try {
-        const res = await ipc.scheduleConfigSave({
-          enabled: nextEnabled,
-          slots: nextSlots,
-        });
-        if (res?.ok) {
-          setScheduleEnabled(Boolean(res.enabled));
-          setScheduleSlots(Array.isArray(res.slots) ? res.slots : nextSlots);
-          setScheduleStatus(res.status ?? null);
+      // Keep writes ordered even when a time input fires several changes rapidly.
+      // An incomplete input must also withdraw any previous active schedule.
+      const write = scheduleWrites.current.then(async () => {
+        if (revision !== scheduleRevision.current) return;
+        try {
+          const res = await ipc.scheduleConfigSave({
+            enabled: nextEnabled,
+            reply_scope: scope,
+            ...(validationError ? {} : { slots: nextSlots.map(scheduledSlot) }),
+            start_now: false,
+          });
+          if (revision === scheduleRevision.current && res?.ok) setScheduleStatus(res.status ?? null);
+        } catch (err) {
+          if (revision !== scheduleRevision.current) return;
+          const msg = '定时设置保存失败，请核对原计划：' + (err instanceof Error ? err.message : String(err));
+          setScheduleError(msg);
+          onNotify(msg, 'error');
+        } finally {
+          if (revision === scheduleRevision.current) setScheduleSaving(false);
         }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setScheduleError(msg);
-        onNotify(msg, 'error');
-      } finally {
-        setScheduleSaving(false);
-      }
+      });
+      scheduleWrites.current = write;
+      await write;
     },
-    [onNotify],
+    [onNotify, replyScope],
   );
 
   const handleToggleScheduleEnabled = (checked: boolean) => {
@@ -1718,10 +1834,6 @@ export function HostingTab({
     const current = scheduleSlots.find((s) => s.id === slotId);
     if (!current) return;
     const candidate: HostingScheduleSlot = { ...current, ...patch };
-    if (!candidate.greet_enabled && !candidate.reply_enabled) {
-      onNotify('每个时段请至少勾选「打招呼」或「回复」中的一项', 'warn');
-      return;
-    }
     const nextSlots = scheduleSlots.map((s) => (s.id === slotId ? candidate : s));
     setScheduleSlots(nextSlots);
     setScheduleStatus(null);
@@ -1760,13 +1872,46 @@ export function HostingTab({
   };
 
   const dashMetrics = resolveDashboardMetrics(runStatus, dashboardScope, takeoverCount);
+  const dashboardCount = (key: MetricKey) =>
+    key === 'pending_takeover' ? dashMetrics.pendingTakeover : dashMetrics[key];
+  const metricButton = (key: MetricKey, variant = '', wide = false) => {
+    const label = METRICS[key];
+    const count = dashboardCount(key);
+    return (
+      <button
+        type="button"
+        className={('stat-tile ' + variant).trim()}
+        aria-haspopup="dialog"
+        aria-label={label + ' ' + count + (wide ? ' 次' : '') + '，查看明细'}
+        title={'查看' + label + '明细'}
+        onClick={() => setOpenMetric({ key, account: recordsAccount })}
+      >
+        {wide && <span className="stat-lbl stat-lbl--wide">{label}</span>}
+        <span className="stat-val-line">
+          <span className="stat-val" data-metric={key}>{count}</span>
+          {wide && <span className="stat-unit">次</span>}
+        </span>
+        {!wide && <span className="stat-lbl">{label}</span>}
+      </button>
+    );
+  };
   const totalPendingManualReminders = dashMetrics.review + dashMetrics.pendingTakeover;
-  const scheduleSummaryLine = computeLocalScheduleSummary(
-    scheduleEnabled,
-    scheduleSlots,
-    scheduleStatus,
-  );
+  const scheduleLocked = isGuestOnline || isActiveRun || busyAction === 'start' || runStatus.phase === 'stopping';
+  const scheduleSummaryLine = !scheduleStatus?.enabled
+    ? '尚未启动，点击「开始托管」后生效'
+    : computeLocalScheduleSummary(scheduleEnabled, scheduleSlots, scheduleStatus, new Date(), replyScope);
   const formattedCurrentStep = formatPhaseStep(runStatus.current_step, runStatus.pause_reason);
+  const dashboardStatus = {
+    idle: '待机中',
+    running: runStatus.hosting_mode === 'reply_only' ? '纯自动回复挂机' : '托管中',
+    paused: '已暂停',
+    stopping: '停止中',
+    error: '运行异常',
+  }[runStatus.phase];
+  const dashboardDetail = formattedCurrentStep.replace(/^已暂停\s*·\s*/, '');
+  const showDashboardDetail = runStatus.phase !== 'idle' && dashboardDetail
+    && ![dashboardStatus, '待机', '待机中', '运行中', '托管中', '已暂停'].includes(dashboardDetail);
+  const dashboardJob = runStatus.active_job_title || activeMapping?.boss_published_title || '待选定';
 
   const schedulePanelNode = (
     <section className="schedule-panel" aria-label="定时运行设置" data-testid="hosting-schedule-panel">
@@ -1776,7 +1921,7 @@ export function HostingTab({
             type="checkbox"
             data-testid="schedule-enabled-toggle"
             checked={scheduleEnabled}
-            disabled={isGuestOnline || scheduleSaving}
+            disabled={scheduleLocked || scheduleSaving}
             onChange={(e) => handleToggleScheduleEnabled(e.target.checked)}
           />
           <Clock size={13} className="text-brand" />
@@ -1786,12 +1931,27 @@ export function HostingTab({
           type="button"
           className="btn btn-secondary btn-xs"
           data-testid="schedule-add-slot-btn"
-          disabled={isGuestOnline || scheduleSlots.length >= 24}
+          disabled={scheduleLocked || scheduleSlots.length >= 24}
           onClick={handleAddScheduleSlot}
         >
           <Plus size={11} />
           添加时段
         </button>
+      </div>
+
+      <div className="schedule-reply-scope">
+        <span>回复</span>
+        <div role="group" aria-label="自动回复时间">
+          {(['all_day', 'slots'] as const).map((scope) => (
+            <button type="button" key={scope} aria-pressed={replyScope === scope}
+              disabled={scheduleLocked || scheduleSaving}
+              onClick={() => {
+                if (scope !== replyScope) void persistSchedule(scheduleEnabled, scheduleSlots, scope);
+              }}>
+              {scope === 'all_day' ? '全天回复' : '时段内回复'}
+            </button>
+          ))}
+        </div>
       </div>
 
       {scheduleEnabled && (
@@ -1818,7 +1978,7 @@ export function HostingTab({
                     aria-label={`第 ${index + 1} 个时段开始时间`}
                     data-testid={`schedule-slot-start-${index}`}
                     value={slot.start_time}
-                    disabled={isGuestOnline}
+                    disabled={scheduleLocked}
                     onChange={(e) =>
                       handleUpdateScheduleSlot(slot.id, { start_time: e.target.value })
                     }
@@ -1830,7 +1990,7 @@ export function HostingTab({
                     aria-label={`第 ${index + 1} 个时段结束时间`}
                     data-testid={`schedule-slot-end-${index}`}
                     value={slot.end_time}
-                    disabled={isGuestOnline}
+                    disabled={scheduleLocked}
                     onChange={(e) =>
                       handleUpdateScheduleSlot(slot.id, { end_time: e.target.value })
                     }
@@ -1841,45 +2001,19 @@ export function HostingTab({
                   className="schedule-delete-btn"
                   aria-label={`删除第 ${index + 1} 个时段`}
                   data-testid={`schedule-slot-delete-${index}`}
-                  disabled={isGuestOnline}
+                  disabled={scheduleLocked}
                   title="删除时段"
                   onClick={() => handleRemoveScheduleSlot(slot.id)}
                 >
                   <Trash2 size={12} />
                 </button>
               </div>
-              <div className="schedule-slot-row__checks">
-                <label className="schedule-check-label">
-                  <input
-                    type="checkbox"
-                    data-testid={`schedule-slot-greet-${index}`}
-                    checked={slot.greet_enabled}
-                    disabled={isGuestOnline}
-                    onChange={(e) =>
-                      handleUpdateScheduleSlot(slot.id, { greet_enabled: e.target.checked })
-                    }
-                  />
-                  <span>打招呼</span>
-                </label>
-                <label className="schedule-check-label">
-                  <input
-                    type="checkbox"
-                    data-testid={`schedule-slot-reply-${index}`}
-                    checked={slot.reply_enabled}
-                    disabled={isGuestOnline}
-                    onChange={(e) =>
-                      handleUpdateScheduleSlot(slot.id, { reply_enabled: e.target.checked })
-                    }
-                  />
-                  <span>回复</span>
-                </label>
-              </div>
             </div>
           ))}
         </div>
       ) : (
         <div className="schedule-empty-hint">
-          勾选「定时运行」后可设置每日自动启停时段；不勾选时点击「开始托管」将立即开始。
+          请添加时段，再点击「开始托管」。
         </div>
       )}
     </section>
@@ -1902,13 +2036,20 @@ export function HostingTab({
       {/* Top-level pending greeting receipt confirmation card: always visible regardless of folded cards */}
       {pendingReceiptCardNode}
 
+      {enableTour && reminderId && (
+        <HostingTour key={reminderId} account={reminderId}
+          ready={!isSelfCheckRunning && busyAction === null && !hasPendingReceipt &&
+            !runStatus.active_alert && runStatus.phase === 'idle' && !scheduleStatus?.armed && !openMetric}
+          openMapping={setStep2Open} mappingOpen={step2Open} />
+      )}
+
       {/* Startup Check Card */}
       <CollapsibleCard
-        title="一键自检"
+        title="启动自检"
         icon={<ClipboardCheck size={15} className="text-brand" />}
         open={step1Open}
         onToggle={setStep1Open}
-        ariaLabel="一键自检"
+        ariaLabel="启动自检"
         testId="step1-self-check-card"
       >
         <div className="card-row">
@@ -1962,14 +2103,15 @@ export function HostingTab({
         )}
 
         {lightItems.length > 0 ? (
-          <div className="selfcheck-light-list" aria-label="一键自检逐项指示灯">
-            {lightItems.map((item) => {
+          <div className="selfcheck-light-list" aria-label="一键自检逐项指示灯" ref={checkListRef}>
+            {checks.map((item) => {
               const legacyItem = legacyActionByKey.get(item.id) ?? legacyActionByKey.get(item.key);
               return (
                 <div
                   key={item.id || item.key}
                   className={`selfcheck-light-row selfcheck-light-row--${item.status}`}
                   data-status={item.status}
+                  data-testid={item.id === 'xiaoba' ? 'xiaoba-check' : undefined}
                 >
                   <div className="selfcheck-light-row__top">
                     <span className="selfcheck-light-row__left">
@@ -1992,6 +2134,9 @@ export function HostingTab({
                       {item.detail}
                     </div>
                   )}
+                  {item.id === 'xiaoba' && item.status === 'failed' && (
+                    <div className="selfcheck-row__actions">{reminderRetry}</div>
+                  )}
                   {legacyItem?.action && (
                     <div className="selfcheck-row__actions">
                       {renderSelfCheckAction(legacyItem)}
@@ -2011,7 +2156,7 @@ export function HostingTab({
                   <span>全部自检项已通过</span>
                 </div>
                 <div className="selfcheck-all-passed-banner__sub">
-                  {lightItems.length} 项环境检查与在招岗位全部就绪
+                  {selfCheckTotalCount} 项检查已完成
                 </div>
               </div>
             )}
@@ -2035,12 +2180,39 @@ export function HostingTab({
           publishedJobsDisabled={isRunning}
           isHostingRunning={isRunning}
           startingHosting={busyAction === 'start'}
+          scheduleSaving={scheduleSaving}
           open={step2Open}
-          scheduleSection={schedulePanelNode}
+          contactReminder={(
+            <section className="xiaoba-preference" aria-label="其他">
+              <h4>其他</h4>
+              <label>
+                <input type="checkbox" checked={keepAwake ?? true}
+                  disabled={keepAwake === null || savingPower}
+                  onChange={event => void savePower(event.currentTarget.checked)} />
+                托管时禁止息屏
+              </label>
+              {reminderAccount && <label>
+                <input type="checkbox" checked={reminder?.enabled ?? true}
+                  disabled={reminderBusy || !reminder}
+                  onChange={event => void checkReminder(event.currentTarget.checked)} />
+                收到交换方式时提醒我
+              </label>}
+              {reminderAccount && reminderError && (
+                <div className="xiaoba-hint" role="status">{reminderError} {reminderRetry}</div>
+              )}
+            </section>
+          )}
+          scheduleSection={scheduleEnabled || scheduleError ? schedulePanelNode : (
+            <details className="boss-schedule">
+              <summary><Clock size={13} />定时运行<span>未开启</span><ChevronDown size={14} /></summary>
+              {schedulePanelNode}
+            </details>
+          )}
           onToggleOpen={setStep2Open}
           onFetchPublishedJobs={handleFetchPublishedJobs}
           onWakeBoss={handleWakeBoss}
           onRefreshCatalog={onRefreshSelectorCatalog}
+          startRef={startMapping}
           onStartHosting={handleStartHostingWithConfigs}
           onSaveJobOrder={handleSaveJobOrder}
           onNotify={onNotify}
@@ -2090,38 +2262,25 @@ export function HostingTab({
             onNotify={onNotify}
           />
           {schedulePanelNode}
-          <button
-            type="button"
-            className="btn btn-primary full-width"
-            disabled={busyAction !== null || isGuestOnline || isRunning}
-            onClick={() => void handleOfflineStart()}
-          >
-            <Play size={14} />
-            开始托管
-          </button>
         </CollapsibleCard>
       )}
 
       {/* Unified Run Dashboard (Dashboard + Run Controls merged into one card) */}
       <CollapsibleCard
         title="运行看板"
+        headerStatus={
+          <span className="phase-pill" data-phase={runStatus.phase} data-testid="dashboard-phase-pill">
+            <Activity size={12} aria-hidden="true" />
+            {dashboardStatus}
+          </span>
+        }
         icon={<BarChart3 size={15} className="text-brand" />}
         open={dashboardOpen}
         onToggle={setDashboardOpen}
         ariaLabel="运行看板"
         testId="workbench-dashboard-card"
       >
-        {/* Top Layer: Running Status + Scope Switcher + Current Job / Wordbook Summary */}
-        <div className="dashboard-top-status">
-          <div className="phase-pill" title={formattedCurrentStep} data-testid="dashboard-phase-pill">
-            <Activity size={12} />
-            <span>{formattedCurrentStep}</span>
-          </div>
-          {runStatus.hosting_mode === 'reply_only' && isActiveRun && (
-            <span className="cloud-pill cloud-pill--brand">纯自动回复挂机</span>
-          )}
-        </div>
-
+        {showDashboardDetail && <p className="dashboard-detail">{dashboardDetail}</p>}
         <div className="card-body-toolbar dashboard-toolbar">
           <div className="dashboard-scope-switch" role="group" aria-label="运行看板统计范围">
             {DASHBOARD_SCOPES.map((item) => (
@@ -2136,76 +2295,32 @@ export function HostingTab({
               </button>
             ))}
           </div>
-          <span
-            className={`collapsible-card__summary collapsible-card__summary--${isRunning ? 'ok' : 'neutral'}`}
-            data-testid="dashboard-summary-pill"
-          >
-            已招呼 {dashMetrics.greeted} · 已回复 {dashMetrics.replied}
-          </span>
+          {isActiveRun && (
+            <span className="dashboard-elapsed" role="timer">
+              <Clock size={12} aria-hidden="true" />已使用时长 <strong>{elapsedLabel}</strong>
+            </span>
+          )}
         </div>
 
         <div className="dashboard-meta-strip">
-          <span className="dashboard-meta-chip" title={runStatus.active_job_title || '未选定岗位'}>
-            岗位：{runStatus.active_job_title || activeMapping?.boss_published_title || '待选定'}
-          </span>
-          <span
-            className="dashboard-meta-chip"
-            title={
-              activeWordbook
-                ? `${describeActiveWordbookSource(activeWordbook, '云端词库')}`
-                : '尚未同步云端词库'
-            }
-          >
+          <span className="dashboard-job" title={dashboardJob}>岗位：{dashboardJob}</span>
+          <span title={activeWordbook ? describeActiveWordbookSource(activeWordbook, '云端词库') : '尚未同步云端词库'}>
             词库：{resolveWordbookVersionText(activeWordbook, '未同步')}
-          </span>
-          <span className="dashboard-meta-chip">
-            <Clock size={10} /> {isRunning || isPaused ? `运行 ${elapsedLabel}` : '待机'}
           </span>
         </div>
 
         {/* Middle Layer: Metrics + Pause Hints + Manual Reminder Bar */}
         <div className="stats-dashboard" data-scope={dashboardScope}>
           <div className="stats-grid stats-grid--primary">
-            <div className="stat-tile stat-tile--wide" aria-label={`列表判断 ${dashMetrics.judged} 次`}>
-              <span className="stat-lbl stat-lbl--wide">列表判断</span>
-              <span className="stat-val-line">
-                <span className="stat-val" data-metric="judged">{dashMetrics.judged}</span>
-                <span className="stat-unit">次</span>
-              </span>
-            </div>
-            <div
-              className="stat-tile stat-tile--wide stat-tile--views"
-              aria-label={`消耗查看次数 ${dashMetrics.viewed} 次`}
-            >
-              <span className="stat-lbl stat-lbl--wide">消耗查看次数</span>
-              <span className="stat-val-line">
-                <span className="stat-val" data-metric="viewed">{dashMetrics.viewed}</span>
-                <span className="stat-unit">次</span>
-              </span>
-            </div>
+            {metricButton('judged', 'stat-tile--wide', true)}
+            {metricButton('viewed', 'stat-tile--wide stat-tile--views', true)}
           </div>
-
           <div className="stats-grid stats-grid--secondary">
-            <div className="stat-tile stat-tile--accent">
-              <span className="stat-val" data-metric="greeted">{dashMetrics.greeted}</span>
-              <span className="stat-lbl">已招呼</span>
-            </div>
-            <div className="stat-tile">
-              <span className="stat-val" data-metric="skipped">{dashMetrics.skipped}</span>
-              <span className="stat-lbl">已跳过</span>
-            </div>
-            <div className="stat-tile stat-tile--warn">
-              <span className="stat-val" data-metric="review">{dashMetrics.review}</span>
-              <span className="stat-lbl">转人工</span>
-            </div>
-            <div className="stat-tile stat-tile--accent">
-              <span className="stat-val" data-metric="replied">{dashMetrics.replied}</span>
-              <span className="stat-lbl">已回复</span>
-            </div>
-            <div className="stat-tile">
-              <span className="stat-val" data-metric="pending_takeover">{dashMetrics.pendingTakeover}</span>
-              <span className="stat-lbl">待接管</span>
-            </div>
+            {metricButton('greeted', 'stat-tile--accent')}
+            {metricButton('skipped')}
+            {metricButton('review', 'stat-tile--warn')}
+            {metricButton('replied', 'stat-tile--accent')}
+            {metricButton('pending_takeover')}
           </div>
         </div>
 
@@ -2241,92 +2356,6 @@ export function HostingTab({
           </button>
         </div>
 
-        {/* Bottom Layer: Run Control Buttons */}
-        <div className="dashboard-controls-section" data-testid="dashboard-controls-section">
-          <div className="control-grid">
-            {!isRunning && !isPaused ? (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={busyAction !== null || isGuestOnline}
-                onClick={() => {
-                  if (isPlatformOnline) {
-                    setStep2Open(true);
-                  } else {
-                    void handleOfflineStart();
-                  }
-                }}
-              >
-                <Play size={14} />
-                {isPlatformOnline ? '去选岗位启动' : '开始托管'}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-warning"
-                disabled={busyAction !== null}
-                onClick={() => void handlePauseOrResume()}
-              >
-                {isPaused ? <Play size={14} /> : <Pause size={14} />}
-                {isPaused ? '继续托管' : '暂停托管'}
-              </button>
-            )}
-
-            <button
-              type="button"
-              className="btn btn-danger"
-              disabled={(!isRunning && !isPaused) || busyAction !== null}
-              onClick={() => void handleStop()}
-            >
-              <Square size={13} />
-              终止
-            </button>
-
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={busyAction !== null}
-              onClick={() => void handleSwitchDisplay()}
-              title={
-                isOnSecondaryDisplay
-                  ? '将 BOSS 窗口召回主屏并收起悬浮看板'
-                  : '优先切到外接副屏，需要时自动开启虚拟副屏'
-              }
-            >
-              <Monitor size={13} />
-              {busyAction === 'display'
-                ? '切换中...'
-                : isOnSecondaryDisplay
-                  ? '召回主屏'
-                  : '切换到副屏'}
-            </button>
-          </div>
-
-          <div className="force-action-row">
-            <button
-              type="button"
-              className="btn btn-sm full-width btn-force-outline"
-              disabled={isRunning || busyAction !== null || isGuestOnline}
-              title="清理已解决的提醒，不重置回推荐页顶部，直接从当前已打开的候选人简历开始评估打招呼"
-              onClick={() => void handleForceStartFromCurrentResume()}
-            >
-              <Zap size={13} />
-              {busyAction === 'force_start' ? '正在定位当前简历...' : '强制从当前开始打招呼'}
-            </button>
-          </div>
-
-          {onToggleHudBar && (
-            <button
-              type="button"
-              className={`btn btn-sm full-width hud-toggle-btn ${hudVisible ? 'btn-primary' : 'btn-secondary'}`}
-              disabled={busyAction !== null}
-              onClick={() => void onToggleHudBar(!hudVisible)}
-            >
-              <PanelTop size={13} />
-              {hudVisible ? '关闭悬浮看板' : '打开悬浮看板'}
-            </button>
-          )}
-
           {showVirtualDisplayInstall && (
             <div className="display-single-bar">
               <span className="display-single-hint">
@@ -2343,7 +2372,6 @@ export function HostingTab({
               </button>
             </div>
           )}
-        </div>
       </CollapsibleCard>
 
       {/* Workbench Card 3 (Bottom): Unified 10-Item HR Candidate Summary (Greeting + Reply) */}
@@ -2478,6 +2506,122 @@ export function HostingTab({
           </div>
         )}
       </CollapsibleCard>
+
+      {openMetric && openMetric.account === recordsAccount && (
+        <DashboardDetails
+          metric={openMetric.key}
+          scope={dashboardScope}
+          account={recordsAccount}
+          count={dashboardCount(openMetric.key)}
+          onBack={() => setOpenMetric(null)}
+        />
+      )}
+        {/* Bottom Layer: Run Control Buttons */}
+        <div className="dashboard-controls-section hosting-actions" role="group" aria-label="托管控制" data-testid="dashboard-controls-section">
+          <div className="hosting-time">
+            <span>剩余招呼 <strong>{estimate ? estimate.left + ' 人'
+              : isActiveRun && runStatus.hosting_mode === 'reply_only' ? '0 人' : '—'}</strong></span>
+            <span title="按本轮实际招呼速度估算">剩余时长 <strong>{!isActiveRun ? '—' : runStatus.hosting_mode === 'reply_only'
+              ? '仅回复' : estimate?.left === 0 ? '已完成' : estimate?.duration || '估算中'}</strong></span>
+          </div>
+          {estimate && (
+            <GreetingProgress estimate={estimate} />
+          )}
+          <div className="control-grid">
+            {!isRunning && !isPaused && scheduleStatus?.armed ? (
+              <button type="button" className="btn btn-primary" disabled><Clock size={14} />等待定时启动</button>
+            ) : !isRunning && !isPaused ? (
+              <button
+                type="button"
+                className="btn btn-primary step2-start-btn"
+                disabled={busyAction !== null || isGuestOnline || scheduleSaving || runStatus.phase === 'stopping'}
+                onClick={() => {
+                  if (isPlatformOnline) void startMapping.current?.();
+                  else void handleOfflineStart();
+                }}
+              >
+                <Play size={14} />
+                {busyAction === 'start' ? '启动中…' : '开始托管'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn btn-warning"
+                disabled={busyAction !== null}
+                onClick={() => void handlePauseOrResume()}
+              >
+                {isPaused ? <Play size={14} /> : <Pause size={14} />}
+                {isPaused ? '继续托管' : '暂停托管'}
+              </button>
+            )}
+
+            <button
+              type="button"
+              className="btn btn-danger"
+              disabled={(!isRunning && !isPaused && !scheduleStatus?.armed) || busyAction !== null || scheduleSaving}
+              onClick={() => void handleStop()}
+            >
+              <Square size={13} />
+              终止
+            </button>
+          </div>
+          <div className="hosting-tools">
+
+            <button
+              type="button"
+              className="btn btn-secondary"
+              disabled={busyAction !== null}
+              onClick={() => void handleSwitchDisplay()}
+              title={
+                isOnSecondaryDisplay
+                  ? '将 BOSS 窗口召回主屏并收起悬浮看板'
+                  : '优先切到外接副屏，需要时自动开启虚拟副屏'
+              }
+            >
+              <Monitor size={13} />
+              {busyAction === 'display'
+                ? '切换中...'
+                : isOnSecondaryDisplay
+                  ? '召回主屏'
+                  : '副屏运行'}
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={focusDashboard}
+              title="定位到运行看板"
+            >
+              <BarChart3 size={14} />
+              看板数据
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm full-width btn-force-outline"
+              disabled={isRunning || !!scheduleStatus?.armed || busyAction !== null || isGuestOnline}
+              aria-label="强制从当前开始打招呼"
+              title="强制从当前开始打招呼。清理已解决的提醒，不重置回推荐页顶部，直接从当前已打开的候选人简历开始评估打招呼"
+              onClick={() => void handleForceStartFromCurrentResume()}
+            >
+              <Zap size={13} />
+              {busyAction === 'force_start' ? '定位中…' : '强制继续'}
+            </button>
+
+          {onToggleHudBar && (
+            <button
+              type="button"
+              className={`btn btn-sm full-width hud-toggle-btn ${hudVisible ? 'btn-primary' : 'btn-secondary'}`}
+              disabled={busyAction !== null}
+              aria-label={hudVisible ? '关闭悬浮看板' : '打开悬浮看板'}
+              onClick={() => void onToggleHudBar(!hudVisible)}
+            >
+              <PanelTop size={13} />
+              {hudVisible ? '收起悬浮' : '悬浮看板'}
+            </button>
+          )}
+
+          </div>
+        </div>
 
       <ResumeScreenshotModal
         record={selectedResumeModal?.record ?? null}

@@ -19,10 +19,11 @@ export async function waitForBossWindow(
   });
   const wait = async () => {
     let dock = await host.getDockStatus();
-    if (!expired && autoLaunch && !(dock.boss_running && dock.boss_visible)) {
+    if (!expired && autoLaunch && !(dock.boss_running && dock.boss_visible && dock.is_foreground)) {
       try {
         await host.wakeBossClient();
       } catch {
+        if (dock.boss_running && dock.boss_visible) return dock;
         throw new Error('无法自动打开 BOSS。请确认客户端已安装，手动打开主窗口后重试。');
       }
     }

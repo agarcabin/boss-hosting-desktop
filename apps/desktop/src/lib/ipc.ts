@@ -37,6 +37,7 @@ import type {
   HealthAlertEvent,
   HostInfo,
   HostingScheduleConfigResult,
+  ReplyScope,
   HostingScheduleSlot,
   HudStateEvent,
   JobConfigItem,
@@ -412,7 +413,7 @@ const previewState: {
   previewHasSecondaryDisplay: boolean;
   previewSwitchVerified: boolean;
   takeovers: TakeoverItem[];
-  hostingSchedule: { enabled: boolean; slots: HostingScheduleSlot[] };
+  hostingSchedule: { reply_scope: ReplyScope; enabled: boolean; slots: HostingScheduleSlot[] };
   logs: LogEntry[];
   platformStatus: PlatformStatusResult;
   selectorCatalog: SelectorCatalogResult;
@@ -644,7 +645,7 @@ const previewState: {
     published_jobs: [],
   },
   takeovers: [],
-  hostingSchedule: { enabled: false, slots: [] },
+  hostingSchedule: { reply_scope: 'all_day', enabled: false, slots: [] },
   logs: [
     {
       id: 'preview-1',
@@ -851,9 +852,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'system.health':
       return {
         ok: true,
-        app_version: '1.6.6',
+        app_version: '1.6.31',
         release_channel: 'stable',
-        sidecar_version: '1.6.6',
+        sidecar_version: '1.6.31',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -2081,7 +2082,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '1.6.6',
+        current_version: '1.6.31',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -2105,18 +2106,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '1.6.6',
+        current_version: '1.6.31',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '1.6.6',
+        latest_version: '1.6.31',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v1.6.6（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v1.6.31（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -2124,12 +2125,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '1.6.6',
+        current_version: '1.6.31',
         current_channel: 'beta',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '1.6.6',
+        latest_version: '1.6.31',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -2139,7 +2140,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '1.6.6',
+        version: '1.6.31',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -2157,7 +2158,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '1.6.6',
+        app_version: '1.6.31',
         release_channel: 'stable',
         pending_count: 0,
         online_ready: true,
@@ -2203,11 +2204,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         },
       ];
       const scope = String(params.scope || 'all');
-      const filtered = dec === 'all' ? sample : sample.filter((x) => x.decision === dec);
+      const filtered = params.dashboard_metric === 'viewed' ? sample.slice(0, 1)
+        : dec === 'all' ? sample : sample.filter((x) => x.decision === dec);
       return {
         ok: true,
         items: filtered.slice(Number(params.offset || 0), Number(params.offset || 0) + Number(params.limit || 100)),
-        counts: { all: sample.length, sent: 1, skipped: 1, review: 0, unknown: 0 },
+        counts: { all: params.dashboard_metric ? filtered.length : sample.length, sent: 1, skipped: 1, review: 0, unknown: 0 },
         filter: dec,
         scope: scope === 'recent' || scope === 'today' ? scope : 'all',
         effective_scope: scope,
@@ -2311,6 +2313,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'schedule.config.get': {
       return {
         ok: true,
+        reply_scope: previewState.hostingSchedule.reply_scope,
         enabled: previewState.hostingSchedule.enabled,
         slots: structuredClone(previewState.hostingSchedule.slots),
       } satisfies HostingScheduleConfigResult as T;
@@ -2323,11 +2326,14 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ? (params.slots as HostingScheduleSlot[])
         : previewState.hostingSchedule.slots;
       previewState.hostingSchedule = {
+        reply_scope: params.reply_scope === 'slots' || params.reply_scope === 'all_day'
+          ? params.reply_scope : previewState.hostingSchedule.reply_scope,
         enabled,
         slots: structuredClone(slots),
       };
       return {
         ok: true,
+        reply_scope: previewState.hostingSchedule.reply_scope,
         enabled: previewState.hostingSchedule.enabled,
         slots: structuredClone(previewState.hostingSchedule.slots),
       } satisfies HostingScheduleConfigResult as T;
@@ -2485,8 +2491,13 @@ export const ipc = {
   systemHealth: () => rpcCall<SystemHealthResult>('system.health'),
   findBoss: () => rpcCall<{ found: boolean }>('system.find_boss'),
   systemWakeBoss: () => rpcCall<{ ok: boolean; message?: string }>('system.wake_boss'),
+  xiaobaStatus: (userId: number, enabled?: boolean) =>
+    rpcCall<{ enabled: boolean; bound: boolean; online: boolean; reachable: boolean; last_failed?: boolean }>(
+      'platform.xiaoba', { user_id: userId, enabled },
+    ),
   systemSelfCheckStatus: () => rpcCall<SelfCheckProgressEvent>('system.self_check_status'),
   systemSelfCheck: (options?: {
+    startup?: boolean;
     include_screenshot?: boolean;
     fetch_jobs?: boolean;
     sync_performance?: boolean;
@@ -2495,6 +2506,7 @@ export const ipc = {
     auto_download_update?: boolean;
   }) =>
     rpcCall<SelfCheckResult>('system.self_check', {
+      ...(options?.startup ? { startup: true } : {}),
       ...(options?.include_screenshot !== undefined
         ? { include_screenshot: options.include_screenshot }
         : {}),
@@ -2680,7 +2692,7 @@ export const ipc = {
     }),
   runPause: () => rpcCall<RunStatusResult>('run.pause'),
   runResume: () => rpcCall<RunStatusResult>('run.resume'),
-  runStop: () => rpcCall<RunStatusResult>('run.stop'),
+  runStop: (endSchedule = false) => rpcCall<RunStatusResult>('run.stop', { end_schedule: endSchedule }),
   runSwitchDisplay: async (target?: 'primary' | 'secondary') => {
     const res = await rpcCall<RunStatusResult>('run.switch_display', target ? { target } : {});
     if (
@@ -2696,6 +2708,7 @@ export const ipc = {
   runRecentOutcomeNames: (ids: string[], records_account: string, run_id?: string | null) =>
     rpcCall<Record<string, string>>('run.recent_outcome_names', { ids, records_account, run_id }),
   runGreetingRecords: (options?: {
+    dashboard_metric?: 'judged' | 'viewed' | 'greeted' | 'skipped' | 'review';
     records_account?: string;
     run_id?: string;
     decision?: string;
@@ -2708,7 +2721,7 @@ export const ipc = {
 
   // --- Multi-slot scheduled hosting & manual reminder clearing ---
   scheduleConfigGet: () => rpcCall<HostingScheduleConfigResult>('schedule.config.get'),
-  scheduleConfigSave: (payload: { enabled?: boolean; slots?: HostingScheduleSlot[] }) =>
+  scheduleConfigSave: (payload: { enabled?: boolean; slots?: HostingScheduleSlot[]; reply_scope?: ReplyScope; start_now?: boolean }) =>
     rpcCall<HostingScheduleConfigResult>('schedule.config.save', payload as Record<string, unknown>),
   remindersClearManual: (scope: ClearManualReminderScope = 'all', recordsAccount?: string) =>
     rpcCall<ClearManualRemindersResult>('reminders.clear_manual', {
@@ -2745,7 +2758,7 @@ export const ipc = {
     }),
   replyTakeoversList: (recordsAccount?: string) =>
     rpcCall<TakeoverItem[]>('reply.takeovers.list', recordsAccount === undefined ? {} : { records_account: recordsAccount }),
-  replyRecordsList: (options?: { records_account?: string; limit?: number; offset?: number; scope?: 'recent' | 'today' | 'all' }) =>
+  replyRecordsList: (options?: { dashboard_metric?: 'replied' | 'pending_takeover'; records_account?: string; limit?: number; offset?: number; scope?: 'recent' | 'today' | 'all' }) =>
     rpcCall<ReplyRecordsResult>('reply.records.list', options ?? {}),
   replyConversationDetail: (options: ReplyConversationDetailRequest) =>
     rpcCall<ReplyConversationDetailResult>('reply.conversation.detail', {
@@ -3194,7 +3207,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '1.6.6',
+      app_version: '1.6.31',
       release_channel: 'stable',
       sidecar_connected: true,
       legacy_conflicts: [],

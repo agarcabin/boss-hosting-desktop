@@ -450,6 +450,21 @@ class TestRecommendNavigationAndJobSwitch(unittest.TestCase):
         self.assertEqual(res["cards_count"], 2)
         self.assertEqual(backend.nav_recommend_clicks, 1)
 
+    def test_refresh_clicks_only_live_recommend_header_and_matching_job(self):
+        backend = FakeLiveBossBackend(initial_module="recommend")
+        adapter = be.BossElectronAdapter(backend=backend, sleep_fn=lambda _s: None)
+        adapter.detect_state()
+        header = adapter._extract_live_recommend_header(adapter.bound_layers.recommend_frame)
+        tabs = header["sub_tabs"]
+        title = header["current_job_title"]
+        self.assertTrue(title)
+        self.assertFalse(adapter.refresh_recommend_tab("完全不同的岗位"))
+        self.assertTrue(adapter.refresh_recommend_tab(title))
+        self.assertEqual([t["element"].action_count for t in tabs], [1,0,0])
+        self.assertEqual(backend.nav_recommend_clicks, 0)
+        tabs[0]["element"].CurrentIsOffscreen = 1
+        self.assertFalse(adapter.refresh_recommend_tab(title))
+
     def test_select_recommend_job_switches_dropdown_and_matches_prefix(self):
         self.assertGreater(
             be.match_recommend_job_title(
@@ -586,12 +601,12 @@ class TestDeepSeekModelsAndBetaVersion(unittest.TestCase):
         norm_pro = platform_client._normalize_ai_profile({"configured": True, "model": "deepseek-reasoner"})
         self.assertEqual(norm_pro["model"], "deepseek-v4-pro")
 
-    def test_beta_version_alignment(self):
-        expected = "1.6.1-beta.1"
+    def test_desktop_version_alignment(self):
+        expected = "1.6.31"
         self.assertEqual(updater.APP_VERSION, expected)
         ver_json = json.loads((ENGINE_DIR / "version.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(ver_json["version"], expected)
-        self.assertEqual(ver_json["channel"], "beta")
+        self.assertEqual(ver_json["channel"], "stable")
         self.assertEqual(ver_json["epoch"], 2)
 
         pkg_json = json.loads((ROOT / "apps" / "desktop" / "package.json").read_text(encoding="utf-8-sig"))
@@ -610,7 +625,7 @@ class TestDeepSeekModelsAndBetaVersion(unittest.TestCase):
         self.assertTrue(updater.requires_pair_preflight(expected))
         self.assertGreater(updater.compare_versions(expected, "0.0.2-beta.23"), 0)
         app_manifest = (ROOT / "apps" / "desktop" / "src-tauri" / "app.manifest").read_text(encoding="utf-8-sig")
-        self.assertIn('version="1.6.1.1"', app_manifest)
+        self.assertIn(f'version="{expected}.0"', app_manifest)
 
 
 if __name__ == "__main__":

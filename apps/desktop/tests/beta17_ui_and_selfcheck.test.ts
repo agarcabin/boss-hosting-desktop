@@ -6,6 +6,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 
+import { checkPresentation, reminderCheck } from '../src/lib/checkPresentation.ts';
 import { formatFriendlyError } from '../src/lib/friendlyError.ts';
 import {
   advanceVisualQueue,
@@ -172,18 +173,21 @@ describe('0.3.1-beta.17 UI consolidation, de-jargonizing, schedule placement & 1
       const dashIdx = hostingHtml.indexOf('data-testid="workbench-dashboard-card"');
       const dashControlsIdx = hostingHtml.indexOf('data-testid="dashboard-controls-section"');
       const outcomesIdx = hostingHtml.indexOf('data-testid="workbench-outcomes-card"');
-      assert.ok(dashIdx > 0 && dashControlsIdx > dashIdx && outcomesIdx > dashControlsIdx);
+      assert.ok(dashIdx > 0 && outcomesIdx > dashIdx && dashControlsIdx > outcomesIdx);
       assert.match(hostingHtml, /打开悬浮看板/);
+      assert.match(hostingHtml.slice(dashControlsIdx), /剩余招呼.*剩余时长.*开始托管.*终止.*副屏运行.*看板数据.*强制继续.*悬浮看板/s);
+      assert.equal(hostingHtml.match(/step2-start-btn/g)?.length, 1);
 
-      // Req 3: 定时运行 is inside 岗位映射 card directly above 开始托管 button
+      // The only start button lives in the sticky controls below the configuration.
       const mapIdx = hostingHtml.indexOf('data-testid="step2-job-mapping-card"');
       const schedIdx = hostingHtml.indexOf('data-testid="hosting-schedule-panel"');
       const startBtnIdx = hostingHtml.indexOf('step2-start-btn');
-      assert.ok(mapIdx > 0 && schedIdx > mapIdx && startBtnIdx > schedIdx && dashIdx > startBtnIdx);
+      assert.ok(mapIdx > 0 && schedIdx > mapIdx && startBtnIdx > schedIdx && startBtnIdx > dashControlsIdx);
 
-      // Req 6: Zero technical jargon in rendered HostingTab
+      // Diagnostic terms are intentional only in self-check subtitles.
+      const generalUI = hostingHtml.replace(/<div class="selfcheck-light-row__detail[^"]*">[^<]*<\/div>/g, '');
       for (const banned of ['已吸附', '全屏内嵌固定', '虚拟副屏驱动', 'Bug', 'RPC', 'IPC', 'Sidecar', '凭据', '缓存', '句柄']) {
-        assert.ok(!hostingHtml.includes(banned), `HostingTab must not contain "${banned}"`);
+        assert.ok(!generalUI.includes(banned), `HostingTab must not contain "${banned}"`);
       }
 
       // Req 6: SettingsTab contains standalone 问题反馈 section with natural Chinese
@@ -243,4 +247,46 @@ describe('0.3.1-beta.17 UI consolidation, de-jargonizing, schedule placement & 1
       await vite.close();
     }
   });
+});
+
+
+it('shows a verified WeCom chat only when notification status is available', () => {
+  const ready = {enabled: true, online: true, bound: true, reachable: true};
+  assert.equal(reminderCheck(ready)?.status, 'passed');
+  assert.equal(reminderCheck({...ready, last_failed:true})?.status, 'passed');
+  assert.equal(reminderCheck({...ready, enabled:false}), null);
+  assert.equal(reminderCheck(null), null);
+  for (const key of ['bound', 'online', 'reachable']) {
+    assert.equal(reminderCheck({...ready, [key]:false})?.status, 'failed');
+  }
+});
+
+it('keeps the instructions for failures, optional displays and dynamic job counts', () => {
+  const steps = createDefaultSelfCheckSteps();
+  const check = (id: string, detail: string, status: 'passed'|'failed' = 'passed') =>
+    checkPresentation({...steps.find(step => step.id === id)!, detail, status});
+  assert.equal(check('boss_login','请登录','failed').detail,'请登录');
+  assert.match(check('secondary_display','暂未安装虚拟副屏').detail,/暂未安装/);
+  assert.match(check('secondary_display','副屏环境正常（2 块屏幕）').detail,/准备就绪.*2/);
+  assert.equal(check('boss_published_jobs','已读取 6 个岗位').detail,'已读取 6 个岗位');
+  assert.match(check('boss_proc','').detail,/Electron/);
+  assert.doesNotMatch(check('boss_proc','').title,/Electron/);
+});
+
+it('shows measured diagnostics and preserves live status in the compact self-check', () => {
+  const steps = createDefaultSelfCheckSteps();
+  const detail = (id: string, text: string, status: 'passed'|'running' = 'passed') =>
+    checkPresentation({...steps.find(step => step.id === id)!, detail: text, status}).detail;
+  assert.doesNotMatch(detail('bootstrap_self_check', '自检程序已就绪'), /握手成功/);
+  assert.match(detail('bootstrap_self_check', '托管内核已连接，JSON-RPC 2.0 握手成功'), /JSON-RPC 2.0/);
+  assert.equal(detail('boss_proc', '已识别 Electron 主窗口，进程 PID 4040'), '已识别 Electron 主窗口，进程 PID 4040');
+  assert.doesNotMatch(detail('boss_proc', '正常'), /PID/);
+  assert.doesNotMatch(detail('screenshot', '正常'), /PrintWindow|×/);
+  assert.equal(detail('screenshot', 'PrintWindow 已捕获有效帧，1680 × 900'), 'PrintWindow 已捕获有效帧，1680 × 900');
+  assert.equal(detail('boss_login', '正常'), '登录会话有效，已识别 BOSS 工作台');
+  assert.equal(detail('config', '已挂载 Ds API 以及云端 RAG 授权'), '已挂载 Ds API 以及云端 RAG 授权');
+  assert.equal(detail('config', '已加载云端知识库授权'), '已加载云端知识库授权');
+  assert.match(detail('uia3', '正在检查页面内容读取...', 'running'), /UIA3/);
+  assert.equal(detail('boss_proc', '等待 BOSS 登录，登录后将自动继续…', 'running'), '等待 BOSS 登录，登录后将自动继续…');
+  assert.equal(detail('boss_published_jobs', '正在同步昨日及历史业绩…', 'running'), '正在同步昨日及历史业绩…');
 });

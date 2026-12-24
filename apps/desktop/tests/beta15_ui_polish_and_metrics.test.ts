@@ -377,7 +377,12 @@ describe('0.3.1-beta.15 UI polish, window_lost notifications, minimalist headers
       // Dock status omits DPI annotation; current_step renders clean Chinese without window_lost
       assert.doesNotMatch(hostingHtml, /跟随 BOSS 窗口 · 已固定/);
       assert.doesNotMatch(hostingHtml, /DPI\s*175%/i);
-      assert.match(hostingHtml, /已暂停 · 窗口失联/);
+      assert.match(hostingHtml, /data-phase="paused"[^>]*>[\s\S]*?已暂停<\/span>/);
+      assert.match(hostingHtml, /class="dashboard-detail">窗口失联<\/p>/);
+      const controlsIdx = hostingHtml.indexOf('data-testid="dashboard-controls-section"');
+      assert.match(hostingHtml.slice(0, controlsIdx), /class="dashboard-elapsed"[^>]*>[\s\S]*已使用时长/);
+      assert.match(hostingHtml.slice(controlsIdx), /剩余招呼[\s\S]*剩余时长/);
+      assert.doesNotMatch(hostingHtml.slice(controlsIdx), /已使用/);
       assert.doesNotMatch(hostingHtml, /已暂停\s*\(window_lost\)/);
 
       // Dashboard clearly renders 列表判断 9 次 and 消耗查看次数 3 次, with NO ambiguous bare 已判断 / 已查看

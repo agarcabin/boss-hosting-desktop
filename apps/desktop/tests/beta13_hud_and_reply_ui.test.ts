@@ -56,6 +56,52 @@ describe('0.3.1-beta.13 HUD auto-collapse hairline + 3-color status & reply UI u
         resolveHudStatus: typeof ResolveHudStatusFn;
       };
 
+      const { greetingEstimate } = await vite.ssrLoadModule('/src/lib/greetingEstimate.ts');
+      const run = { ...makeRun('running'), run_id: 'progress', target_count: 100 };
+      const start = greetingEstimate({ ...run, completed_count: 0 });
+      assert.equal(start.completed, 0);
+      assert.equal(start.percent, 6);
+      const halfway = greetingEstimate({ ...run, completed_count: 50 });
+      assert.equal(halfway.percent, 53);
+      assert.equal(halfway.percent, greetingEstimate({ ...run, completed_count: 50, active_seconds: 900,
+        greeting_eta_seconds: 10 }).percent);
+      assert.ok(greetingEstimate({ ...run, completed_count: 99 }).percent < 100);
+      const done = greetingEstimate({ ...run, completed_count: 100 });
+      assert.equal(done.percent, 100);
+      assert.equal(done.sweeping, false);
+      assert.equal(greetingEstimate({ ...run, phase: 'paused' }).sweeping, false);
+      assert.equal(greetingEstimate({ ...run, hosting_mode: 'reply_only' }), null);
+      for (const expanded of [false, true]) {
+        const html = renderToStaticMarkup(createElement(hudMod.HudBarApp, {
+          initialExpanded: expanded, initialRunStatus: { ...run, completed_count: 0 }, initialAlert: null,
+        }));
+        assert.match(html, /data-sweeping="true"/);
+        assert.match(html, /width:6%/);
+      }
+
+      const next = { start_time: '06:00', is_tomorrow: true, mode_label: '打招呼 + 回复' };
+      const plan = { enabled: true, active: false, next_slot: next, next_greet: next };
+      const renderPlan = (run: RunStatusResult, overrides: object = {}, alert: ActiveAlert | null = null) =>
+        renderToStaticMarkup(createElement(hudMod.HudBarApp, {
+          initialExpanded: true,
+          initialRunStatus: run,
+          initialAlert: alert,
+          initialScheduleStatus: { ...plan, ...overrides } as import('../src/types/ipc.ts').HostingScheduleStatus,
+        }));
+      const waiting = renderPlan(makeRun('idle'));
+      assert.match(waiting, /定时待机/);
+      assert.match(waiting, /明日 06:00 开始/);
+      assert.doesNotMatch(waiting, /未选定岗位|数控工/);
+      const replying = renderPlan({ ...makeRun('running'), hosting_mode: 'reply_only' },
+        { active: true, reply_scope: 'all_day' });
+      assert.match(replying, /全天回复中/);
+      assert.match(replying, /明日 06:00 打招呼/);
+      assert.match(renderPlan({ ...makeRun('running'), hosting_mode: 'combined' }), /招呼 \+ 回复/);
+      assert.match(renderPlan(makeRun('idle'), { manual_stopped_current: true }), /已手动停止/);
+      assert.match(renderPlan({ ...makeRun('paused'), pause_reason: 'login_expired' }), /登录失效/);
+      assert.match(renderPlan(makeRun('idle'), {}, makeAlert()), /异常告警/);
+      assert.doesNotMatch(renderPlan(makeRun('idle'), {}, makeAlert()), /定时待机/);
+
       // Green: running
       assert.deepEqual(hudMod.resolveHudStatus(makeRun('running'), null), {
         tone: 'running',

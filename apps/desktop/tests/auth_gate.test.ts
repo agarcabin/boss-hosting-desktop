@@ -139,6 +139,21 @@ describe('minimal standalone login gate and external register URL', () => {
     assert.match(app, /await waitForBossWindow[\s\S]*?setPlatformStatus\(next\)/);
   });
 
+  it('raises a covered BOSS window once only for automatic login', async () => {
+    for (const [autoLaunch, foreground, expected] of [
+      [true, false, 1], [true, true, 0], [false, false, 0],
+    ] as const) {
+      const dock = { boss_running: true, boss_visible: true, is_foreground: foreground } as BossWindowEvent;
+      let calls = 0;
+      const result = await waitForBossWindow({
+        getDockStatus: async () => dock,
+        wakeBossClient: async () => { calls += 1; return 'reused'; },
+      }, autoLaunch);
+      assert.equal(result, dock);
+      assert.equal(calls, expected);
+    }
+  });
+
   it('times out with guidance and honors the option to open BOSS manually', async () => {
     const hidden = { boss_running: true, boss_visible: false } as BossWindowEvent;
     let launches = 0;

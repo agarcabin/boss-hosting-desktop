@@ -462,6 +462,8 @@ class Beta19RecommendJobSwitchTests(unittest.TestCase):
                 boss_adapter=adapter,
                 on_log=logs.append,
                 sleep_fn=lambda _s: None,
+                # The synthetic clock must not race a real desktop IME.
+                composition_visible_fn=lambda: False,
                 monotonic_fn=_mono,
             )
             loop._ensure_recommend_ready({"state": "workbench_ready", "active_module": "recommend", "document_layers": {"layer2_recommend_frame": {"url": "x"}}})
@@ -492,8 +494,8 @@ class Beta19RecommendJobSwitchTests(unittest.TestCase):
         )
 
     def test_beta_version_alignment(self) -> None:
-        expected = "1.6.6"
-        expected_manifest = "1.6.6.0"
+        expected = "1.6.31"
+        expected_manifest = "1.6.31.0"
         self.assertEqual(updater.APP_VERSION, expected)
         pkg = json.loads((REPO_ROOT / "apps/desktop/package.json").read_text(encoding="utf-8"))
         tauri_conf = json.loads((REPO_ROOT / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))

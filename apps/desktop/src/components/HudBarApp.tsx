@@ -1,3 +1,5 @@
+import { GreetingProgress } from './GreetingProgress';
+import { greetingEstimate } from '../lib/greetingEstimate';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -7,10 +9,10 @@ import {
   Play,
   RotateCcw,
 } from 'lucide-react';
-import type { ActiveAlert, RunStatusResult } from '../types/ipc';
+import type { ActiveAlert, HostingScheduleStatus, RunStatusResult } from '../types/ipc';
 import { ipc, normalizeHealthAlert, normalizeRunStatus } from '../lib/ipc';
 import { resolveAlertAfterClearEvent } from '../lib/alertProtocol';
-import { formatPhaseStep } from '../lib/phaseLabel';
+import { formatPauseReason, formatPhaseStep } from '../lib/phaseLabel';
 
 const INITIAL_HUD_RUN: RunStatusResult = {
   phase: 'idle',
@@ -23,7 +25,7 @@ const INITIAL_HUD_RUN: RunStatusResult = {
   stats: { judged: 0, viewed: 0, greeted: 0, replied: 0, takeover: 0, skipped: 0, review: 0 },
 };
 
-export type HudStatusTone = 'running' | 'paused' | 'alert';
+export type HudStatusTone = 'running' | 'paused' | 'alert' | 'scheduled';
 
 export interface HudResolvedStatus {
   tone: HudStatusTone;
@@ -90,7 +92,46 @@ export function resolveHudStatus(
   };
 }
 
+export function describeHud(run: RunStatusResult, alert: ActiveAlert | null, schedule?: HostingScheduleStatus | null) {
+  const base = resolveHudStatus(run, alert);
+  const title = run.active_job_title?.trim() || '';
+  const step = formatPhaseStep(run.current_step, run.pause_reason);
+  const plan = schedule?.enabled ? schedule : null;
+  const upcoming = (slot: HostingScheduleStatus['next_slot'], verb: string) =>
+    slot ? (slot.is_tomorrow ? '明日 ' : '今日 ') + slot.start_time + ' ' + verb : '';
+  const next = upcoming(plan?.next_slot ?? null, '开始');
+  const nextGreet = upcoming(plan?.next_greet ?? null, '打招呼');
+  if (base.isCriticalAlert) return { ...base, detail: title || '需处理', ticker: alert?.title || '请召回主屏处理异常' };
+  if (run.phase === 'paused') {
+    const reason = formatPauseReason(run.pause_reason).replace(/^已暂停\s*·?\s*/, '');
+    return { ...base, detail: reason || title || '等待恢复', ticker: reason ? title : step };
+  }
+  if (run.phase === 'stopping') return { ...base, detail: title || '正在收尾', ticker: '' };
+  if (run.phase === 'running') {
+    if (run.hosting_mode === 'reply_only') {
+      const followup = run.current_step?.includes('跟进');
+      const allDay = plan?.reply_scope === 'all_day' && plan.active;
+      return { ...base, label: followup ? '回复跟进中' : allDay ? '全天回复中' : '仅回复中',
+        detail: plan?.notice || nextGreet || (plan?.active && plan.in_window ? plan.window_label : '等待新消息'),
+        ticker: followup ? title : '' };
+    }
+    const label = run.hosting_mode === 'combined' ? '招呼 + 回复'
+      : ['greeting_only', 'greeting'].includes(run.hosting_mode ?? '') ? '打招呼中' : base.label;
+    return { ...base, label, detail: title || '正在准备岗位', ticker: step };
+  }
+  if (plan) {
+    const waiting = { ...base, tone: 'scheduled' as const, ticker: '' };
+    if (plan.manual_stopped_current) return { ...waiting, label: '已手动停止', detail: next || '等待下个时段' };
+    if (plan.blocked_by_anomaly) return { ...waiting, tone: 'alert' as const, label: '定时暂停', detail: '请处理异常' };
+    if (plan.notice) return { ...waiting, label: '定时待机', detail: plan.notice };
+    if (plan.active) return { ...waiting, label: '准备启动', detail: plan.mode_label || '等待托管' };
+    return { ...waiting, label: '定时待机', detail: next || '请添加时段', ticker: plan.next_slot?.mode_label || '' };
+  }
+  return { ...base, detail: title || '等待开始托管', ticker: step };
+}
+
 export interface HudBarAppProps {
+  initialScheduleStatus?: HostingScheduleStatus | null;
   initialExpanded?: boolean;
   initialRunStatus?: RunStatusResult;
   initialAlert?: ActiveAlert | null;
@@ -98,6 +139,7 @@ export interface HudBarAppProps {
 }
 
 export function HudBarApp({
+  initialScheduleStatus = null,
   initialExpanded = false,
   initialRunStatus,
   initialAlert = null,
@@ -107,6 +149,7 @@ export function HudBarApp({
   const [activeAlert, setActiveAlert] = useState<ActiveAlert | null>(
     initialAlert ?? initialRunStatus?.active_alert ?? null,
   );
+  const [schedule, setSchedule] = useState(initialScheduleStatus);
   const [expanded, setExpanded] = useState<boolean>(initialExpanded);
   const [viewportHeight, setViewportHeight] = useState<number>(() => {
     if (typeof initialViewportHeight === 'number') return initialViewportHeight;
@@ -229,10 +272,32 @@ export function HudBarApp({
     };
   }, []);
 
-  const resolved = resolveHudStatus(runStatus, activeAlert);
+  useEffect(() => {
+    let active = true;
+    let pending = false;
+    const sync = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        const result = await ipc.scheduleConfigGet();
+        if (active) setSchedule(result?.status ?? null);
+      } catch {
+        if (active) setSchedule(null);
+      } finally {
+        pending = false;
+      }
+    };
+    void sync();
+    const timer = window.setInterval(sync, expanded ? 5000 : 15000);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [expanded, runStatus.phase]);
+
+  const resolved = describeHud(runStatus, activeAlert, schedule);
   const { tone: statusTone, label: statusText, isCriticalAlert } = resolved;
   const isRunning = runStatus.phase === 'running';
   const isPaused = runStatus.phase === 'paused';
+  const estimate = isCriticalAlert ? null : greetingEstimate(runStatus);
+  const timeHint = estimate ? ' · 剩余 ' + estimate.left + ' 人 · ' + estimate.label : '';
 
   // Trigger a brief non-blocking peek expansion once per distinct critical red alert,
   // after which Rust automatically re-collapses to the top-edge hairline strip.
@@ -327,10 +392,8 @@ export function HudBarApp({
 
   const reviewUnreadCount = runStatus.stats.review_unread ?? runStatus.stats.review ?? runStatus.stats.takeover;
   const totalManualReminders = reviewUnreadCount + (runStatus.stats.pending_takeover ?? 0);
-  const jobLabel = (runStatus.active_job_title || '').trim() || '未选定岗位';
-  const rawTickerText = isCriticalAlert
-    ? activeAlert?.title || '请召回主屏处理异常'
-    : formatPhaseStep(runStatus.current_step, runStatus.pause_reason);
+  const jobLabel = resolved.detail;
+  const rawTickerText = resolved.ticker;
   const normalizedStatusLabel = statusText.trim();
   const normalizedTicker = rawTickerText.trim();
   const showTicker = Boolean(
@@ -348,14 +411,16 @@ export function HudBarApp({
         data-hud-tone={statusTone}
         role="status"
         aria-live="polite"
-        aria-label={`${statusText} · ${jobLabel}（鼠标移入展开悬浮看板）`}
-        title={`${statusText} · ${jobLabel}（移入展开）`}
+        aria-label={`${statusText} · ${jobLabel}${timeHint}（鼠标移入展开悬浮看板）`}
+        title={`${statusText} · ${jobLabel}${timeHint}（移入展开）`}
         onMouseEnter={handlePointerEnter}
         onMouseLeave={handlePointerLeave}
       >
         <span
           className={`hud-strip__status hud-strip__status--${statusTone}`}
           data-testid="hud-strip-status-indicator"
+          data-sweeping={estimate?.sweeping}
+          style={estimate ? { width: estimate.percent + '%', minWidth: 0 } : undefined}
           aria-hidden="true"
         />
         <span className="hud-strip__body" aria-hidden="true">
@@ -406,7 +471,13 @@ export function HudBarApp({
         </span>
       </div>
 
-      {showTicker && (
+      {estimate && (
+        <div className="hud-estimate" title={normalizedTicker + timeHint}>
+          <span>{estimate.label}</span>
+          <GreetingProgress estimate={estimate} />
+        </div>
+      )}
+      {!estimate && showTicker && (
         <div className="hud-capsule__stage" title={normalizedTicker}>
           {isCriticalAlert && <AlertTriangle size={12} />}
           <span>{normalizedTicker}</span>

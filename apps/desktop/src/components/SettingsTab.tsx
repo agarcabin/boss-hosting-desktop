@@ -50,6 +50,7 @@ interface SettingsTabProps {
   onOpenAuthGate: () => void;
   onRefreshPermissions: () => Promise<PlatformStatusResult>;
   onLogout: () => void;
+  onResetTour?: () => void;
   onOpenErrorReport: () => void;
   onNotify: (msg: string, level?: 'info' | 'warn' | 'error') => void;
 }
@@ -71,6 +72,7 @@ export function SettingsTab({
   onOpenAuthGate,
   onRefreshPermissions,
   onLogout,
+  onResetTour,
   onOpenErrorReport,
   onNotify,
 }: SettingsTabProps): React.JSX.Element {
@@ -110,7 +112,7 @@ export function SettingsTab({
   const [busy, setBusy] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const appVersion = hostInfo?.app_version ?? '1.6.1-beta.1';
+  const appVersion = hostInfo?.app_version ?? '1.6.31';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -721,7 +723,7 @@ export function SettingsTab({
           <label className="switch-row switch-row--toggle">
             <span className="switch-label-group">
               <span className="switch-label">BOSS 退出时同步退出托管平台</span>
-              <span className="switch-sub-hint">BOSS 主进程退出 6 秒后安全退出。最小化或收起到托盘时保持运行。</span>
+              <span className="switch-sub-hint">确认 BOSS 进程退出后立即隐藏窗口，后台完成清理。最小化或收起到托盘时保持运行。</span>
             </span>
             <input type="checkbox" data-testid="exit-with-boss" checked={exitWithBoss}
               disabled={busy !== null} onChange={e => void toggleExitWithBoss(e.target.checked)} />
@@ -1179,6 +1181,11 @@ export function SettingsTab({
           <MessageSquareWarning size={13} />
           提交异常反馈
         </button>
+        {onResetTour && (
+          <button type="button" className="btn btn-secondary full-width" onClick={onResetTour}>
+            <RotateCcw size={15} /> 重置新手教程
+          </button>
+        )}
         {errorReportsPending > 0 && (
           <button
             type="button"

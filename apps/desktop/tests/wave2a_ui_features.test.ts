@@ -570,10 +570,10 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
           selectorCatalog: null,
           publishedJobs: [],
           publishedJobsMeta: null,
-          // Keep Step 1 open by passing running=true? No: test banner markup presence in source + settled check
+          // The completion banner is shown only after the backend finishes.
           initialSelfCheckProgress: {
             ok: true,
-            running: true,
+            running: false,
             checked_at: '19:00:00',
             items: all9,
           },

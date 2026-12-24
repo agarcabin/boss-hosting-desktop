@@ -307,7 +307,7 @@ async fn wake_boss_client(app: AppHandle) -> Result<String, String> {
             std::process::Command::new(path)
                 .current_dir(path.parent().ok_or(original)?)
                 .spawn().map_err(|err| err.to_string())?;
-            state.dock.signal_reconcile();
+            state.dock.request_boss_launch_focus();
             Ok(path.to_string_lossy().into_owned())
         })
     })
@@ -614,6 +614,10 @@ pub fn run_exit_cleanup<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
 
+    // Keep potentially slow display restoration and sidecar shutdown off screen.
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.hide();
+    }
     // Step 0: Hide any active BOSS fetch overlay and top floating HUD bar cleanly.
     state.fetch_overlay.force_hide();
     let _ = set_hud_bar_visible_inner(app, false);

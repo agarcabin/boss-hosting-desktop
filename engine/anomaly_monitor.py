@@ -134,6 +134,62 @@ _NOTICE_CLASSES = frozenset({"ui-message", "ui-toast", "ui-notification", "boss-
 _CONTENT_CLASSES = frozenset({"geek-item", "geek-item-wrap", "message-item", "chat-message-list", "item-friend", "item-myself", "recommend-list", "geek-card"})
 
 
+_CAP_DIALOG_CLASSES = {"boss-dialog", "boss-dialog__body", "boss-dialog__wrapper", "ui-dialog", "dialog-wrap",
+                       "dialog", "dialog-box", "dialog-body", "dialog-wrapper", "boss-popup__body",
+                       "dialog-container", "dialog-content", "boss-popup", "el-dialog", "modal"}
+_CAP_TEXT = re.compile(
+    r"(?:今日|今天|每日|当日)?(?:主动)?(?:打招呼|招呼|沟通|开聊)(?:的)?(?:次数|人数|数量|权益|额度|机会|名额|点数|牛人数|牛人人数)?"
+    r"(?:已)?(?:达(?:到)?(?:今日|每日)?上限|用完|用尽|耗尽|不足|上限已满)|"
+    r"(?:今日|今天)(?:已)?达(?:到)?(?:打招呼|沟通)上限|已达今日上限"
+)
+_CAP_PAY = re.compile(r"充值|购买|增购|立即开通|升级权益|获取更多(?:沟通|招呼)|加油包")
+_CAP_UNSAFE = re.compile(r"频繁|受限|限制沟通|异常|风控|验证|封禁|登录|安全检查|支付密码|确认支付")
+_CAP_CLOSE = {"关闭", "取消", "知道了", "我知道了", "暂不购买", "暂不充值", "暂不开通", "以后再说", "下次再说", "×", "✕", "✖"}
+
+
+def _greeting_cap_dialog(root, walker):
+    """Match quota and purchase evidence inside one visible modal, never a page-wide button."""
+    texts = []
+    buttons = []
+    pending = [(root, False)]
+    for _ in range(100):
+        if not pending:
+            break
+        node, parent_close = pending.pop()
+        if be._element_is_offscreen(node):
+            continue
+        ct = be._element_control_type(node)
+        classes = set(be._element_class_name(node).lower().split())
+        if (ct in (be.CT_DOCUMENT, be.CT_EDIT) or classes & _CONTENT_CLASSES
+                or classes & {"resume", "resume-content", "resume-detail", "resume-container", "geek-info"}
+                or (node is not root and be._element_automation_id(node).startswith(be.RESUME_DIALOG_AUTOMATION_ID_PREFIX))):
+            return None
+        name = be._element_name(node).strip()
+        if name:
+            texts.append(name)
+        close_icon = classes & {"close", "close-btn", "icon-close", "dialog-close",
+                                "boss-dialog__close", "boss-popup__close", "el-dialog__close"}
+        is_close = (ct in (be.CT_BUTTON, be.CT_HYPERLINK, be.CT_GROUP, be.CT_TEXT, be.CT_IMAGE)
+                    and (name in _CAP_CLOSE or (not name and close_icon))
+                    and be._element_prop(node, "CurrentIsEnabled", True))
+        if is_close and not parent_close:
+            buttons.append(node)
+        pending.extend((child, parent_close or is_close)
+                       for child in reversed(list(be.iter_raw_children(node, walker))))
+    text = re.sub(r"\s+", "", "".join(texts))
+    if pending or not (_CAP_TEXT.search(text) and _CAP_PAY.search(text)):
+        return None
+    if _CAP_UNSAFE.search(text):
+        return False
+    if len(buttons) > 1:
+        # A close icon and "暂不购买" often coexist. Prefer a single named dismiss button.
+        named = [b for b in buttons if be._element_control_type(b) == be.CT_BUTTON
+                 and be._element_name(b).strip() in _CAP_CLOSE]
+        if len(named) == 1:
+            return named[0]
+    return buttons[0] if len(buttons) == 1 else False
+
+
 def _utc_iso(ts: datetime | None = None) -> str:
     dt = ts or datetime.now(timezone.utc)
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -161,6 +217,7 @@ class BossSignalSnapshot:
     selector_check_ok: bool | None = None
     selector_mismatch_detail: str = ""
     login_document_urls: list[str] | None = None
+    cap_controls: list[Any] = field(default_factory=list, repr=False)
 
     def login_route_match(self) -> re.Match[str] | None:
         urls = self.document_urls if self.login_document_urls is None else self.login_document_urls
@@ -217,6 +274,7 @@ class InspectionResult:
     deduplicated: bool = False
     frozen: bool = False
     screen_clear: bool = False
+    cap_close: Any = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -502,7 +560,7 @@ class BossElectronSignalCollector:
                     break
         return samples
 
-    def _sample_platform_notices(self, root: Any, walker: Any) -> list[str]:
+    def _sample_platform_notices(self, root: Any, walker: Any, caps=None) -> list[str]:
         """Use visible alert/toast/dialog containers outside candidate content."""
         pending = deque([(root, False)])
         samples: list[str] = []
@@ -516,12 +574,19 @@ class BossElectronSignalCollector:
             aid = be._element_automation_id(node).lower()
             ct = be._element_control_type(node)
             if (classes & _CONTENT_CLASSES or aid in _CONTENT_CLASSES
-                    or aid.startswith(be.RESUME_DIALOG_AUTOMATION_ID_PREFIX)
                     or ct in (be.CT_LIST_ITEM, be.CT_EDIT)):
                 continue
             if ct == be.CT_DOCUMENT:
                 in_notice = False
             role = str(be._element_prop(node, "CurrentAriaRole", "") or "").lower()
+            if caps is not None and (classes & _CAP_DIALOG_CLASSES or role in ("dialog", "alertdialog")):
+                close = _greeting_cap_dialog(node, walker)
+                if close is not None:
+                    caps.append(close)
+                    if close is not False:
+                        continue
+            if aid.startswith(be.RESUME_DIALOG_AUTOMATION_ID_PREFIX):
+                continue
             in_notice = in_notice or bool(classes & _NOTICE_CLASSES) or role in ("alert", "alertdialog", "dialog")
             name = be._element_name(node).strip()
             if in_notice and name and len(name) <= MAX_TEXT_ITEM_CHARS:
@@ -551,6 +616,7 @@ class BossElectronSignalCollector:
         doc_titles: list[str] = []
         webview_texts: list[str] = []
         platform_notice_texts: list[str] = []
+        caps = []
         popup_windows: list[dict[str, Any]] = []
         # State detection returns the documents discovered for the selected window,
         # including its render children. Cached documents and popup routes still
@@ -575,15 +641,18 @@ class BossElectronSignalCollector:
             walker = self.boss._resolve_walker()
 
         bound_docs = list(getattr(self.boss, "bound_documents", None) or [])
-        for doc in bound_docs:
-            if doc.url and doc.url not in doc_urls:
-                doc_urls.append(doc.url)
-            if doc.name and doc.name not in doc_titles:
-                doc_titles.append(doc.name)
-            if doc.element is not None:
-                webview_texts.extend(self._sample_element_texts(doc.element, walker))
-                if (doc.source_hwnd, tuple(doc.runtime_id)) in document_ids and not doc.is_offscreen:
-                    platform_notice_texts.extend(self._sample_platform_notices(doc.element, walker))
+        # Text and notice classification must use the same frame. A new observation
+        # is built on every inspection, including the pre-resume safety check.
+        with be.uia_observation(self.boss):
+            for doc in bound_docs:
+                if doc.url and doc.url not in doc_urls:
+                    doc_urls.append(doc.url)
+                if doc.name and doc.name not in doc_titles:
+                    doc_titles.append(doc.name)
+                if doc.element is not None:
+                    webview_texts.extend(self._sample_element_texts(doc.element, walker))
+                    if (doc.source_hwnd, tuple(doc.runtime_id)) in document_ids and not doc.is_offscreen:
+                        platform_notice_texts.extend(self._sample_platform_notices(doc.element, walker, caps))
 
         # Inspect same-PID visible popup windows (e.g. verification/security modal windows)
         backend = getattr(self.boss, "backend", None)
@@ -609,7 +678,7 @@ class BossElectronSignalCollector:
                         if pd.element is not None:
                             popup_texts.extend(self._sample_element_texts(pd.element, walker))
                             if not pd.is_offscreen:
-                                platform_notice_texts.extend(self._sample_platform_notices(pd.element, walker))
+                                platform_notice_texts.extend(self._sample_platform_notices(pd.element, walker, caps))
                 except Exception:
                     pass
                 # Native Win32 dialogs (#32770) expose their message via child
@@ -679,6 +748,7 @@ class BossElectronSignalCollector:
             document_titles=doc_titles,
             webview_texts=webview_texts,
             platform_notice_texts=platform_notice_texts,
+            cap_controls=caps,
             popup_windows=popup_windows,
             boss_app_error=app_error,
             screenshot_result=screenshot_result,
@@ -798,6 +868,7 @@ class AnomalyMonitor:
         self._rate_lock = threading.RLock()
         self._rate_epoch = 0
         self._active_alert: AnomalyAlert | None = None
+        self.foreground_check = None
         self._alert_history: list[dict[str, Any]] = []
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -972,6 +1043,16 @@ class AnomalyMonitor:
             expect_authenticated=expect_authenticated,
             check_window_lost=check_window_lost,
         )
+        if snapshot.cap_controls and alert is None:
+            if (len(snapshot.cap_controls) == 1 and snapshot.cap_controls[0] is not False
+                    and not preflight and active_at_start and resolved_run_id
+                    and snapshot.boss_state == "workbench_ready" and self.active_alert is None):
+                # A background inspection is read-only. Only the greeting thread consumes
+                # the control from its own synchronous inspection on the same COM thread.
+                return InspectionResult(False, None, cap_close=snapshot.cap_controls[0])
+            alert = build_alert(AnomalyCode.RATE_LIMITED, "招呼额度已用完，请检查充值弹窗。",
+                                boss_on_secondary_display=snapshot.boss_on_secondary_display,
+                                source="platform_notice", matched_signal="招呼额度已用完", detected_at=now_iso)
         if snapshot.boss_state == "workbench_ready" and alert is None and snapshot.login_route_match() is None:
             with self._lock:
                 self._seen_workbench = True
@@ -1234,7 +1315,11 @@ class AnomalyMonitor:
     def _poll_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
-                self.inspect_once()
+                # During read-only job/report navigation the foreground reader
+                # checks routes and native errors before acting. Avoid racing
+                # its live document bindings with a second full-tree traversal.
+                if not (self.foreground_check and self.foreground_check()):
+                    self.inspect_once()
             except Exception:
                 # Never crash background watchdog thread on transient Win32/UIA glitches
                 pass

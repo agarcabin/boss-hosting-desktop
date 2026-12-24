@@ -218,12 +218,16 @@ class HostingScheduleStore:
         with self._lock:
             entry = self._data.get("accounts", {}).get(acct)
             if not isinstance(entry, dict):
-                return {"enabled": False, "slots": [], "updated_at": None}
+                return {"enabled": False, "armed": False, "reply_scope": "all_day", "slots": [], "updated_at": None}
             slots, err = validate_and_normalize_slots(entry.get("slots"))
             if err:
                 slots = []
             return {
                 "enabled": bool(entry.get("enabled", False)),
+                # Older plans have no proof of an explicit click on Start.
+                "armed": bool(entry.get("enabled") and entry.get("armed") is True),
+                # Do not extend an already enabled legacy plan beyond its saved hours.
+                "reply_scope": entry.get("reply_scope", "slots" if entry.get("enabled") else "all_day"),
                 "slots": slots,
                 "updated_at": entry.get("updated_at"),
             }
@@ -234,6 +238,8 @@ class HostingScheduleStore:
         *,
         enabled: bool,
         slots: Any,
+        reply_scope: str | None = None,
+        armed: bool = False,
     ) -> tuple[dict[str, Any] | None, str | None]:
         norm_slots, err = validate_and_normalize_slots(slots)
         if err is not None:
@@ -243,19 +249,30 @@ class HostingScheduleStore:
         with self._lock:
             accounts = self._data.setdefault("accounts", {})
             prev = accounts.get(acct) if isinstance(accounts.get(acct), dict) else {}
-            prev_enabled = bool(prev.get("enabled", False))
+            armed = bool(enabled and armed and any(slot["enabled"] for slot in norm_slots))
+            if reply_scope is None:
+                reply_scope = self.get_config(acct)["reply_scope"]
+            if reply_scope not in ("all_day", "slots"):
+                return None, "回复范围无效，请选择全天回复或时段内回复"
             accounts[acct] = {
+                "reply_scope": reply_scope,
                 "enabled": bool(enabled),
+                "armed": armed,
                 "slots": norm_slots,
                 "updated_at": now_iso,
             }
-            # Re-enabling master switch or editing slot times gives fresh control for new/edited slots
-            if bool(enabled) and not prev_enabled:
+            try:
+                self._save_locked()
+            except Exception:
+                accounts[acct] = prev
+                raise
+            if armed:
                 self._manual_aborted.pop(acct, None)
-            self._save_locked()
             return (
                 {
                     "enabled": bool(enabled),
+                    "armed": armed,
+                    "reply_scope": reply_scope,
                     "slots": [dict(s) for s in norm_slots],
                     "updated_at": now_iso,
                 },
@@ -268,9 +285,19 @@ class HostingScheduleStore:
             return set()
         today_str = now_dt.date().isoformat()
         yesterday_str = (now_dt.date() - timedelta(days=1)).isoformat()
-        kept = {k for k in aborted if k.startswith(today_str + "|") or k.startswith(yesterday_str + "|")}
+        tomorrow_str = (now_dt.date() + timedelta(days=1)).isoformat()
+        kept = {k for k in aborted if k.partition("|")[0] in (yesterday_str, today_str, tomorrow_str)}
         self._manual_aborted[acct] = kept
         return set(kept)
+
+    @staticmethod
+    def _gap_key(slots: list[dict[str, Any]], now: datetime) -> str:
+        # Tie a stop between windows to the next start, even across midnight.
+        upcoming = _find_next_slot(slots, now)
+        if not upcoming:
+            return ""
+        day = now.date() + timedelta(days=int(upcoming["is_tomorrow"]))
+        return f"{day}|gap|{upcoming['start_time']}"
 
     def mark_manual_stop(self, account_key: str | None, *, now: datetime | None = None) -> list[str]:
         """Mark all currently active slot instances as manually stopped for today."""
@@ -282,7 +309,7 @@ class HostingScheduleStore:
             now_dt = now_dt.astimezone(CN_TZ)
         with self._lock:
             cfg = self.get_config(acct)
-            if not cfg["enabled"]:
+            if not cfg["armed"]:
                 return []
             marked: list[str] = []
             aborted = self._manual_aborted.setdefault(acct, set())
@@ -291,6 +318,11 @@ class HostingScheduleStore:
                 if inst:
                     aborted.add(inst)
                     marked.append(inst)
+            if cfg["reply_scope"] == "all_day":
+                gap = self._gap_key(cfg["slots"], now_dt)
+                if gap:
+                    aborted.add(gap)
+                    marked.append(gap)
             self._prune_aborted_locked(acct, now_dt)
             return marked
 
@@ -320,7 +352,7 @@ class HostingScheduleStore:
             cfg = self.get_config(acct)
             aborted = self._prune_aborted_locked(acct, now_dt)
 
-        enabled = bool(cfg["enabled"])
+        enabled = cfg["armed"]
         slots: list[dict[str, Any]] = cfg["slots"]
         enabled_slots = [s for s in slots if s.get("enabled", True)]
 
@@ -335,16 +367,23 @@ class HostingScheduleStore:
         active_instances = [inst for _, inst in active_matches]
         unaborted_matches = [(s, inst) for s, inst in active_matches if inst not in aborted]
 
-        manual_stopped_current = bool(active_matches and not unaborted_matches)
+        all_day = enabled and bool(enabled_slots) and cfg["reply_scope"] == "all_day"
+        between = all_day and not active_matches
+        manual_stopped_current = bool(active_matches and not unaborted_matches) or (
+            between and self._gap_key(enabled_slots, now_dt) in aborted
+        )
+        active = bool(unaborted_matches) or (between and not manual_stopped_current)
 
         effective_slots = [s for s, _ in unaborted_matches] if unaborted_matches else active_slots
         greet_enabled = any(bool(s.get("greet_enabled")) for s in effective_slots) if effective_slots else False
-        reply_enabled = any(bool(s.get("reply_enabled")) for s in effective_slots) if effective_slots else False
-        mode = resolve_mode_key(greet_enabled, reply_enabled) if effective_slots else None
-        mode_label = format_mode_label(greet_enabled, reply_enabled) if effective_slots else ""
-        next_slot = _find_next_slot(enabled_slots, now_dt) if enabled else None
+        reply_enabled = all_day or any(s.get("reply_enabled") for s in effective_slots)
+        mode = resolve_mode_key(greet_enabled, reply_enabled)
+        mode_label = format_mode_label(greet_enabled, reply_enabled) if mode else ""
+        upcoming = [dict(s, reply_enabled=True) for s in enabled_slots] if all_day else enabled_slots
+        next_slot = _find_next_slot(upcoming, now_dt) if enabled else None
+        next_greet = _find_next_slot([s for s in upcoming if s["greet_enabled"]], now_dt) if enabled else None
 
-        window_label = ""
+        window_label = "全天回复" if between else ""
         if effective_slots:
             if len(effective_slots) == 1:
                 window_label = f"{effective_slots[0]['start_time']}–{effective_slots[0]['end_time']}"
@@ -352,11 +391,13 @@ class HostingScheduleStore:
                 ranges = " / ".join(f"{s['start_time']}–{s['end_time']}" for s in effective_slots[:2])
                 window_label = f"{ranges} 等 {len(effective_slots)} 个时段" if len(effective_slots) > 2 else ranges
 
-        if not enabled:
+        if cfg["enabled"] and not enabled:
+            summary_text = "尚未启动，点击「开始托管」后生效"
+        elif not enabled:
             summary_text = "定时运行未开启"
         elif not enabled_slots:
             summary_text = "已开启定时运行，请至少添加一个有效时段"
-        elif blocked_by_anomaly and active_matches:
+        elif blocked_by_anomaly and active:
             summary_text = "当前存在待处理异常告警，定时运行已暂停等待恢复"
         elif manual_stopped_current:
             if next_slot:
@@ -366,6 +407,11 @@ class HostingScheduleStore:
                 )
             else:
                 summary_text = "本时段已手动停止，将在下个时段自动恢复"
+        elif between:
+            summary_text = "全天回复中" if actual_running else "已开启全天回复"
+            if next_greet:
+                day_prefix = "明日 " if next_greet["is_tomorrow"] else ""
+                summary_text += f" · {day_prefix}{next_greet['start_time']} 开始打招呼"
         elif active_matches:
             if actual_running or managed_running:
                 summary_text = f"当前定时运行中：{window_label}（{mode_label}）"
@@ -379,14 +425,17 @@ class HostingScheduleStore:
 
         return {
             "enabled": enabled,
-            "active": bool(unaborted_matches),
+            "armed": enabled,
+            "reply_scope": cfg["reply_scope"],
+            "active": active,
             "in_window": bool(active_matches),
             "manual_stopped_current": manual_stopped_current,
             "blocked_by_anomaly": bool(blocked_by_anomaly),
             "managed_running": bool(managed_running),
             "greet_enabled": bool(greet_enabled) if unaborted_matches else False,
-            "reply_enabled": bool(reply_enabled) if unaborted_matches else False,
-            "mode": mode if unaborted_matches else None,
+            "reply_enabled": bool(reply_enabled) if active else False,
+            "mode": mode if active else None,
+            "next_greet": next_greet,
             "mode_label": mode_label,
             "window_label": window_label,
             "active_slots": [dict(s) for s in active_slots],

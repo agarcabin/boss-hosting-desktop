@@ -40,6 +40,9 @@ class _StubBossAdapter(be.BossElectronAdapter):
     def __init__(self) -> None:
         self.woke_calls = 0
 
+    def fetch_published_jobs(self, **kwargs):
+        return {"ok": True, "jobs": [{"title": "仓管", "status": "开放中"}], "source": "job_management"}
+
     def read_current_native_account_id(self):
         return "fixture-native"
 
@@ -550,8 +553,9 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
         self.assertTrue(h["boss_logged_in"])
         self.assertIsInstance(h["summary"], str)
 
-        # system.self_check
-        res, ev = _rpc_call(cli, "system.self_check", {}, req_id=3)
+        # Simulate an available cloud service without altering local config.get.
+        with patch.object(self.server.platform_client, "can_use_cloud_ai", return_value=True):
+            res, ev = _rpc_call(cli, "system.self_check", {}, req_id=3)
         all_events.extend(ev)
         sc = res["result"]
         self.assertTrue(sc["ok"])
@@ -1283,6 +1287,8 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
             loop_factory=lambda **kw: _FastCompleteLoop(**kw),
         )
         server.platform_client.candidate_name_scope = lambda: "fixture-platform"
+        # Isolate greeting completion from the independent post-greeting worker.
+        server.followup_controller.start = Mock(return_value={})
         srv_conn, cli = protocol.make_in_memory_pair()
         t = threading.Thread(target=server.serve_connection, args=(srv_conn,), daemon=True)
         t.start()
@@ -1367,7 +1373,7 @@ class SidecarProtocolAndRpcTests(unittest.TestCase):
             self.server.boss, "fetch_published_jobs", side_effect=fetch,
         ), patch.object(self.server.anomaly_monitor, "clear_if_resolved", return_value={}), patch.object(
             self.server, "_vdd_driver_status_safe", return_value={},
-        ), ThreadPoolExecutor(max_workers=2) as pool:
+        ), patch.object(self.server.platform_client, "can_use_cloud_ai", return_value=True), ThreadPoolExecutor(max_workers=2) as pool:
             check_result = pool.submit(self.server.dispatch, "system.self_check", {
                 "fetch_jobs": False, "sync_performance": False, "check_updates": False,
             })

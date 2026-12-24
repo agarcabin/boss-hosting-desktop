@@ -871,6 +871,12 @@ class PlatformClient:
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        self._xiaoba_seen: dict[str, float] = {}
+        self._renew_lock = threading.Lock()
+        self._login_time = time.monotonic()
+        self._logging_out = False
+        self._renew_after = 0.0
+        self.notice_log = None
         self._performance_ingest_lock = threading.Lock()
         self._performance_receipts: dict[str, None] = {}
         self.timeout_seconds = max(1.0, float(timeout_seconds))
@@ -1385,6 +1391,48 @@ class PlatformClient:
         }
         return mapping.get(code, f"平台返回错误（{code} / HTTP {status}）")
 
+    def maintain_session(self) -> None:
+        with self._lock:
+            if not self.is_authenticated or self._offline_mode or self._logging_out:
+                return
+            token, stamp = self._access_token, self.reply_session_stamp()
+            due = time.monotonic() - self._login_time >= 11 * 3600
+        # Validate before proactive renewal so revoked sessions stay revoked.
+        self._request_json("GET", "/auth/me", timeout_seconds=8)
+        if due:
+            self._renew_desktop(stamp, token)
+
+    def session_monitor(self, stop: threading.Event) -> None:
+        delay = backoff = 5
+        while not stop.wait(delay):
+            try:
+                self.maintain_session()
+            except PlatformClientError as exc:
+                if exc.retryable:
+                    delay = backoff
+                    backoff = min(120, backoff * 2)
+                    continue
+            except (OSError, ValueError):
+                delay = 60
+                continue
+            delay, backoff = 300, 5
+
+    def _open_request(self, req, timeout, token, stamp):
+        try:
+            return urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context)
+        except urllib.error.HTTPError as exc:
+            error = self._parse_http_error(exc)
+            if not token or error.status_code != 401 or error.code != "session_expired":
+                raise error from None
+        # Only explicit expiry before handling permits one replay, including uploads.
+        if not self._renew_desktop(stamp, token):
+            raise error
+        with self._lock:
+            if self._logging_out or stamp != self.reply_session_stamp():
+                raise error
+            req.add_header("Authorization", f"Bearer {self._access_token}")
+        return urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context)
+
     def _request_json(
         self,
         method: str,
@@ -1399,9 +1447,14 @@ class PlatformClient:
         telemetry_owner: str | None = None,
         candidate_owner: str | None = None,
         operation_person: tuple[str, int] | None = None,
+        renew_on_expiry: bool = True,
+        expected_revision: int | None = None,
     ) -> dict[str, Any]:
         headers: dict[str, str] = {"Accept": "application/json"}
         with self._lock:
+            stamp = self.reply_session_stamp()
+            if expected_revision is not None and stamp[1] != expected_revision:
+                raise PlatformClientError("session_changed", code="session_changed")
             self._check_candidate_owner(candidate_owner)
             if operation_person is not None and operation_person != self.operation_person_stamp():
                 raise PlatformClientError("operation_person_changed", code="operation_person_changed")
@@ -1431,7 +1484,8 @@ class PlatformClient:
         req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method.upper())
         timeout = float(timeout_seconds or self.timeout_seconds)
         try:
-            with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context) as resp:
+            retry_token = token if renew_on_expiry and api_path != "/auth/logout" and not base_url_override else ""
+            with self._open_request(req, timeout, retry_token, stamp) as resp:
                 raw = resp.read(5_000_001)
                 if len(raw) > 5_000_000:
                     raise PlatformClientError("平台响应体积超限", code="response_too_large")
@@ -1470,6 +1524,7 @@ class PlatformClient:
         with self._lock:
             self._check_candidate_owner(candidate_owner)
             url = self._build_url(api_path)
+            stamp = self.reply_session_stamp()
             token = self._access_token
         if not token:
             raise PlatformClientError(
@@ -1493,7 +1548,7 @@ class PlatformClient:
         req = urllib.request.Request(url, data=payload_bytes, headers=headers, method="POST")
         timeout = float(timeout_seconds or self.timeout_seconds)
         try:
-            with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_context) as resp:
+            with self._open_request(req, timeout, token, stamp) as resp:
                 raw = resp.read(2_000_001)
                 if not raw:
                     return {}
@@ -1584,6 +1639,9 @@ class PlatformClient:
             self._base_url_custom = target_base != DEFAULT_PLATFORM_BASE_URL
             self._reply_session_revision += 1
             self._access_token = token
+            self._logging_out = False
+            self._login_time = time.monotonic()
+            self._renew_after = 0.0
             self._user = user_obj
             self._ai_profile = ai_obj
             self._rag_profile = rag_obj
@@ -1674,6 +1732,9 @@ class PlatformClient:
             self._base_url_custom = target_base != DEFAULT_PLATFORM_BASE_URL
             self._reply_session_revision += 1
             self._access_token = token
+            self._logging_out = False
+            self._login_time = time.monotonic()
+            self._renew_after = 0.0
             self._user = user_obj
             self._ai_profile = ai_obj
             self._rag_profile = rag_obj
@@ -1724,13 +1785,19 @@ class PlatformClient:
             return self.status()
 
     def logout(self, *, revoke_remote: bool = True, clear_saved_password: bool = False) -> dict[str, Any]:
+        with self._lock:
+            self._logging_out = True
+            self._reply_session_revision += 1
+            revision = self._reply_session_revision
         if revoke_remote and self.is_authenticated:
             try:
-                self._request_json("POST", "/auth/logout", body={}, auth_required=True, timeout_seconds=5.0)
+                self._request_json("POST", "/auth/logout", body={}, auth_required=True, timeout_seconds=5.0,
+                                   expected_revision=revision)
             except PlatformClientError:
                 pass
         with self._lock:
-            self._reply_session_revision += 1
+            if self._reply_session_revision != revision and not self._logging_out:
+                return self.status()
             self._access_token = ""
             self._user = None
             self._ai_profile = None
@@ -3364,8 +3431,28 @@ class PlatformClient:
                 owner = archive_id("desktop-operation-person", self._base_url, str(user["id"]))
             return owner, self._reply_session_revision
 
+    def _performance_request(self, method, path, **kwargs):
+        # Keep the original person and telemetry guards on both attempts.
+        kwargs["renew_on_expiry"] = False
+        with self._lock:
+            stamp = self.reply_session_stamp()
+            token = self._access_token
+        try:
+            return self._request_json(method, path, **kwargs)
+        except PlatformClientError as exc:
+            if exc.status_code != 401 or exc.code != "session_expired":
+                raise
+            with self._lock:
+                renewed = stamp == self.reply_session_stamp() and token != self._access_token
+            if not renewed and not self._renew_desktop(stamp, token):
+                raise
+            with self._lock:
+                if self.reply_session_stamp() != stamp:
+                    raise
+            return self._request_json(method, path, **kwargs)
+
     def current_performance_request(self, person, method, path, body=None):
-        return self._request_json(method, "/performance/current-session/" + path, body=body,
+        return self._performance_request(method, "/performance/current-session/" + path, body=body,
                                   operation_person=person, timeout_seconds=3)
 
     def candidate_name_scope(self) -> str:
@@ -3374,6 +3461,124 @@ class PlatformClient:
             if self._access_token and not self._offline_mode and user.get("id") and user.get("role") != "guest":
                 return archive_id("platform-chat-owner", self._base_url, str(user["id"]))
             return ""
+
+    def _notice_event(self, reason: str) -> None:
+        if self.notice_log:
+            self.notice_log(reason)
+
+    def _renew_desktop(self, stamp, previous_token) -> bool:
+        # Renew a validated aging session or an explicit expiry. Logout, server
+        # change or change of account must never be undone by a background task.
+        with self._renew_lock:
+            with self._lock:
+                if self._logging_out or self.reply_session_stamp() != stamp or not stamp[0]:
+                    return False
+                if self._access_token != previous_token:
+                    return True
+                if (not self._user.get("is_active", True) or not self._remember_password or not self._saved_password
+                        or not self._saved_username or self._saved_username != self._user.get("username")
+                        or time.monotonic() < self._renew_after):
+                    return False
+                base, uid = self._base_url, self._user["id"]
+                credentials = dict(username=self._saved_username, password=self._saved_password, client_type="desktop")
+            try:
+                result = self._request_json("POST", "/auth/login", body=credentials,
+                                            auth_required=False, base_url_override=base, timeout_seconds=8)
+            except PlatformClientError as exc:
+                with self._lock:
+                    if self.reply_session_stamp() == stamp:
+                        self._renew_after = time.monotonic() + 5 if exc.retryable else float("inf")
+                raise
+            user = result.get("user") or {}
+            token = result.get("access_token") or result.get("token")
+            with self._lock:
+                if (self._logging_out or self.reply_session_stamp() != stamp or base != self._base_url
+                        or not self._remember_password or self._saved_password != credentials["password"]
+                        or not isinstance(user, dict) or not user.get("is_active", True)
+                        or user.get("id") != uid or user.get("username") != credentials["username"]
+                        or user.get("role") != self._user.get("role")
+                        or not isinstance(token, str) or not token.strip()):
+                    return False
+                self._access_token = token
+                self._login_time = time.monotonic()
+                self._renew_after = 0.0
+            self._notice_event("session_renewed")
+            return True
+
+    def hosting_request(self, method, path, *, candidate_owner, body=None, timeout_seconds=5):
+        with self._lock:
+            stamp = self.reply_session_stamp()
+            self._check_candidate_owner(candidate_owner)
+            token = self._access_token
+
+        def send():
+            return self._request_json(method, path, body=body, candidate_owner=candidate_owner, renew_on_expiry=False,
+                                      timeout_seconds=timeout_seconds)
+        try:
+            return send()
+        except PlatformClientError as exc:
+            if exc.status_code != 401 or exc.code != "session_expired":
+                raise
+            with self._lock:
+                already_renewed = self.reply_session_stamp() == stamp and token != self._access_token
+            if not already_renewed and not self._renew_desktop(stamp, token):
+                raise
+            return send()
+
+    def _send_notice(self, payload, owner):
+        result = self.hosting_request("POST", "/xiaoba/exchange", body=payload, candidate_owner=owner)
+        reason = result.get("reason")
+        if result.get("queued"):
+            self._notice_event("queued")
+            return True
+        self._notice_event(reason if reason in ("unbound", "disabled", "duplicate", "stale", "no_contact")
+                           else "rejected")
+        return reason == "duplicate"
+
+    def notify_xiaoba(self, dialog, details, *, candidate_owner: str) -> None:
+        import time
+        if not candidate_owner or candidate_owner != self.candidate_name_scope():
+            return
+        phone = str(details.get("exchanged_phone") or "").strip()[:64]
+        wechat = str(details.get("exchanged_wechat") or "").strip()[:128]
+        if not phone and not wechat:
+            return
+        payload = {
+            "candidate": str(dialog.get("source_candidate_name") or dialog.get("candidate_name") or "候选人")[:80],
+            "job": str(dialog.get("source_job_title") or dialog.get("job_title") or "")[:120],
+            "phone": phone, "wechat": wechat, "observed": int(time.time()),
+        }
+        recent = dialog.get("messages") or dialog.get("all_messages") or []
+        lines = [str(item.get("text") or "").strip() for item in recent if isinstance(item, dict)
+                 and item.get("role") == "candidate" and (item.get("kind") or "text") == "text"]
+        payload["note"] = "；".join(s[:90] for s in lines[-2:] if s)[:180]
+        stamp = time.monotonic()
+        key = hashlib.sha256(json.dumps([candidate_owner, phone, wechat]).encode()).hexdigest()
+        with self._lock:
+            self._xiaoba_seen = {k: t for k, t in self._xiaoba_seen.items() if stamp - t < 300}
+            if key in self._xiaoba_seen:
+                return
+            self._xiaoba_seen[key] = stamp
+
+        def deliver():
+            retained = False
+            try:
+                retained = self._send_notice(payload, candidate_owner)
+            except PlatformClientError as exc:
+                if exc.retryable or exc.status_code == 401:
+                    self._enqueue_retry("xiaoba", payload, "xiaoba_unavailable", candidate_owner=candidate_owner)
+                    retained = True
+                    self._notice_event("login_required" if exc.status_code == 401 else "retry_queued")
+                else:
+                    self._notice_event("request_rejected")
+            except Exception:
+                self._notice_event("request_error")
+            finally:
+                if not retained:
+                    with self._lock:
+                        self._xiaoba_seen.pop(key, None)
+
+        threading.Thread(target=deliver, daemon=True, name="xiaoba-contact").start()
 
     def chat_archive_scope(self) -> str:
         with self._lock:
@@ -3758,7 +3963,7 @@ class PlatformClient:
             return {"ok": False, "code": "performance_owner_changed"}
         payload = PlatformClient._normalize_boss_history_body(kind, body)
         try:
-            result = self._request_json(
+            result = self._performance_request(
                 "POST", f"/performance/boss/{kind}/ingest", body=payload,
                 telemetry_owner=owner, operation_person=expected_person, timeout_seconds=5,
             )
@@ -3939,7 +4144,7 @@ class PlatformClient:
         if extended and self._supports_performance_collection_status():
             if owner != self._performance_owner():
                 return {"ok": False, "queued": False, "code": "performance_owner_changed"}
-            response = self._request_json("POST", "/performance/daily/ingest", body=body, telemetry_owner=owner,
+            response = self._performance_request("POST", "/performance/daily/ingest", body=body, telemetry_owner=owner,
                                           operation_person=expected_person)
             results = response.get("results")
             if (response.get("ok") is False or not isinstance(results, list) or len(results) != len(records)
@@ -3974,7 +4179,7 @@ class PlatformClient:
         if not unsent:
             return {"ok": True, "queued": False, "ingested": 0, "skipped_duplicate": True,
                     "legacy_skipped_records": legacy_skipped}
-        response = self._request_json(
+        response = self._performance_request(
             "POST", "/performance/daily/ingest", body={**body, "records": list(unsent.values())},
             telemetry_owner=owner, operation_person=expected_person,
         )
@@ -4137,6 +4342,9 @@ class PlatformClient:
             entry["scheme"] = "dpapi-current-user"
             entry["payload_dpapi"] = encrypted_b64
         else:
+            if kind == "xiaoba":
+                entry["scheme"] = "memory-only"
+                return entry
             # Safe non-Windows fallback: never persist unredacted candidate chat PII in plaintext
             entry["scheme"] = "redacted-fallback"
             fallback_payload = _redact_retry_pii_fallback(disk_payload)
@@ -4152,6 +4360,8 @@ class PlatformClient:
             return None
 
         payload: Any = None
+        if kind == "xiaoba" and not raw.get("payload_dpapi"):
+            return None
         enc_b64 = raw.get("payload_dpapi")
         if isinstance(enc_b64, str) and enc_b64:
             if self._retry_cipher is None:
@@ -4332,7 +4542,11 @@ class PlatformClient:
                     dropped += 1
                     processed += 1
                     continue
-                if task.kind in ("candidates_batch", "candidate_asset", "chat_ingest", "unanswered_question"):
+                if task.kind == "xiaoba" and int(task.payload.get("observed") or 0) <= time.time() - 1800:
+                    self._notice_event("stale")
+                    dropped += 1
+                    continue
+                if task.kind in ("candidates_batch", "candidate_asset", "chat_ingest", "unanswered_question", "xiaoba"):
                     if not task.candidate_owner or task.candidate_owner != self.candidate_name_scope():
                         deferred_tasks.append(task)
                         deferred += 1
@@ -4363,6 +4577,8 @@ class PlatformClient:
                             enqueue_on_failure=False,
                             candidate_owner=task.candidate_owner,
                         )
+                    elif task.kind == "xiaoba":
+                        self._send_notice(task.payload, task.candidate_owner)
                     elif task.kind == "chat_ingest":
                         self._request_json("POST", "/chats/ingest", body=task.payload,
                                            auth_required=True, candidate_owner=task.candidate_owner)

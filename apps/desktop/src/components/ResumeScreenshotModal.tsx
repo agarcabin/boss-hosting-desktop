@@ -148,6 +148,8 @@ export interface ResumeScreenshotModalProps {
 
 function decisionMeta(decision: string): { label: string; cls: string } {
   switch (decision) {
+    case 'chat_resume':
+      return { label: '会话简历', cls: 'decision-pill--sent' };
     case 'sent':
       return { label: '已招呼', cls: 'decision-pill--sent' };
     case 'review':
@@ -296,7 +298,7 @@ export function ResumeScreenshotModal({
               <span className="resume-modal-name" title={displayName}>
                 {displayName}
               </span>
-              {record.score !== null && (
+              {record.score != null && (
                 <span className="record-card__score">{record.score}分</span>
               )}
             </div>
@@ -486,7 +488,9 @@ export function ResumeScreenshotModal({
                 <span>
                   {localLoadNote
                     ? `${localLoadNote}，且暂无云端截图链接，已自动展示结构化判定摘要。`
-                    : '该记录暂未保存本地或云端简历截图，已展示结构化电子简历与判定详情。'}
+                    : record.resume_summary
+                      ? '该记录未保存简历截图，以下为简历摘要与判定详情。'
+                      : '该记录未保存简历截图或摘要，仅显示已有判定信息。'}
                 </span>
               </div>
 

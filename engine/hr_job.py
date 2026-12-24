@@ -124,10 +124,11 @@ def extract_wordbook_list_filters(payload):
 
 
 def has_active_panel_list_filters(list_filters):
-    """Return True if any BOSS Stage-1 filter panel option (excluding age slider) is non-default."""
+    """Return True if any BOSS Stage-1 filter panel option is non-default."""
     norm = normalize_list_filters(list_filters)
     return bool(
-        norm['gender'] != '不限'
+        norm['age_min'] is not None or norm['age_max'] is not None
+        or norm['gender'] != '不限'
         or norm['activity'] != '不限'
         or bool(norm['education'])
         or norm['salary_range'] != '不限'
@@ -742,66 +743,40 @@ def evaluate_card_list_filters(card_texts, list_filters, *, enforce_gender=True)
     gender = parse_card_gender(card_texts)
     salary_parsed = parse_card_expected_salary_k(card_texts)
 
-    if enforce_gender and filters['gender'] in ('男', '女') and gender in ('男', '女'):
-        if gender != filters['gender']:
-            return {
-                'eligible': False,
-                'reason': 'list_filter_gender',
-                'detail_zh': f"列表卡片性别（{gender}）不符合岗位要求（{filters['gender']}），自动跳过",
-                'parsed_age': age,
-                'parsed_gender': gender,
-                'parsed_salary_k': salary_parsed[:2] if salary_parsed else None,
-            }
+    mismatches = []
 
-    age_min = filters['age_min']
-    age_max = filters['age_max']
+    def describe_range(low, high, unit):
+        if low is None:
+            return f"不高于{high}{unit}"
+        if high is None:
+            return f"不低于{low}{unit}"
+        return f"{low}–{high}{unit}" if low != high else f"{low}{unit}"
+
+    if enforce_gender and filters['gender'] in ('男', '女') and gender in ('男', '女') and gender != filters['gender']:
+        mismatches.append(('list_filter_gender', f"性别为{gender}，岗位要求{filters['gender']}"))
+
+    age_min, age_max = filters['age_min'], filters['age_max']
     if age is not None:
-        if age_min is not None and age < age_min:
-            return {
-                'eligible': False,
-                'reason': 'list_filter_age',
-                'detail_zh': f"列表卡片年龄（{age}岁）低于最低要求（{age_min}岁），自动跳过",
-                'parsed_age': age,
-                'parsed_gender': gender,
-                'parsed_salary_k': salary_parsed[:2] if salary_parsed else None,
-            }
-        if age_max is not None and age > age_max:
-            return {
-                'eligible': False,
-                'reason': 'list_filter_age',
-                'detail_zh': f"列表卡片年龄（{age}岁）超过最高上限（{age_max}岁），自动跳过",
-                'parsed_age': age,
-                'parsed_gender': gender,
-                'parsed_salary_k': salary_parsed[:2] if salary_parsed else None,
-            }
+        below = age_min is not None and age < age_min
+        above = age_max is not None and age > age_max
+        if below or above:
+            limit = "低于下限" if below else "高于上限"
+            mismatches.append(('list_filter_age', f"年龄{age}岁，岗位要求{describe_range(age_min, age_max, '岁')}，{limit}"))
 
-    sal_min = filters['expected_salary_min']
-    sal_max = filters['expected_salary_max']
-    if salary_parsed is not None and (sal_min is not None or sal_max is not None):
+    sal_min, sal_max = filters['expected_salary_min'], filters['expected_salary_max']
+    if salary_parsed is not None:
         cand_lo, cand_hi, raw_label = salary_parsed
-        if sal_min is not None and cand_hi < float(sal_min):
-            return {
-                'eligible': False,
-                'reason': 'list_filter_expected_salary',
-                'detail_zh': f"列表卡片期望薪资（{raw_label}）低于岗位下限（{sal_min}K），自动跳过",
-                'parsed_age': age,
-                'parsed_gender': gender,
-                'parsed_salary_k': (cand_lo, cand_hi),
-            }
-        if sal_max is not None and cand_lo > float(sal_max):
-            return {
-                'eligible': False,
-                'reason': 'list_filter_expected_salary',
-                'detail_zh': f"列表卡片期望薪资（{raw_label}）高于岗位上限（{sal_max}K），自动跳过",
-                'parsed_age': age,
-                'parsed_gender': gender,
-                'parsed_salary_k': (cand_lo, cand_hi),
-            }
+        below = sal_min is not None and cand_hi < sal_min
+        above = sal_max is not None and cand_lo > sal_max
+        if below or above:
+            limit = "低于下限" if below else "高于上限"
+            mismatches.append(('list_filter_expected_salary',
+                               f"期望薪资{raw_label}，岗位要求{describe_range(sal_min, sal_max, 'K/月')}，{limit}"))
 
     return {
-        'eligible': True,
-        'reason': 'ok',
-        'detail_zh': '',
+        'eligible': not mismatches,
+        'reason': mismatches[0][0] if mismatches else 'ok',
+        'detail_zh': '。'.join(msg for _, msg in mismatches) + '。自动跳过' if mismatches else '',
         'parsed_age': age,
         'parsed_gender': gender,
         'parsed_salary_k': salary_parsed[:2] if salary_parsed else None,

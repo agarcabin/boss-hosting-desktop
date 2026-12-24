@@ -705,12 +705,12 @@ class Beta22SkipDeliveredTests(unittest.TestCase):
 
 class Beta22VersionAlignmentTests(unittest.TestCase):
     def test_beta_version_alignment(self):
-        expected = "1.6.1-beta.1"
-        expected_manifest = "1.6.1.1"
+        expected = "1.6.31"
+        expected_manifest = "1.6.31.0"
         self.assertEqual(updater.APP_VERSION, expected)
         ver_json = json.loads((ROOT / "engine" / "version.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(ver_json["version"], expected)
-        self.assertEqual(ver_json["channel"], "beta")
+        self.assertEqual(ver_json["channel"], "stable")
         self.assertEqual(ver_json["epoch"], 2)
 
         pkg_json = json.loads((ROOT / "apps" / "desktop" / "package.json").read_text(encoding="utf-8-sig"))

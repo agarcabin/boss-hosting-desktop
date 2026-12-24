@@ -51,6 +51,7 @@ export function SearchableSelect({
   const [highlightIndex, setHighlightIndex] = useState(0);
   const [flipUp, setFlipUp] = useState(false);
 
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -81,8 +82,16 @@ export function SearchableSelect({
     if (disabled) return;
     if (rootRef.current) {
       const rect = rootRef.current.getBoundingClientRect();
-      const spaceBelow = window.innerHeight - rect.bottom;
-      setFlipUp(spaceBelow < 220 && rect.top > spaceBelow);
+      const panel = rootRef.current.closest('.collapsible-card');
+      const viewport = rootRef.current.closest('.drawer-body')?.getBoundingClientRect();
+      const footer = panel?.querySelector('.step2-start-footer')?.getBoundingClientRect();
+      const top = Math.max(0, viewport?.top ?? 0, panel?.getBoundingClientRect().top ?? 0);
+      const bottom = Math.min(window.innerHeight, viewport?.bottom ?? Infinity, footer?.top ?? Infinity);
+      const above = rect.top - top;
+      const below = bottom - rect.bottom;
+      const up = below < 248 && above > below;
+      setFlipUp(up);
+      rootRef.current.style.setProperty('--select-space', Math.max(90, (up ? above : below) - 10) + 'px');
     }
     setOpen(true);
     setQuery('');
@@ -90,6 +99,10 @@ export function SearchableSelect({
     setHighlightIndex(currentIdx >= 0 ? currentIdx : 0);
     void ipc.setInputFocusMode(true);
   }, [disabled, options, value]);
+
+  useEffect(() => {
+    if (open && disabled) closeDropdown();
+  }, [open, disabled, closeDropdown]);
 
   // Focus search input when opening
   useEffect(() => {
@@ -140,6 +153,7 @@ export function SearchableSelect({
       if (opt.disabled) return;
       onChange(opt.value);
       closeDropdown();
+      triggerRef.current?.focus({ preventScroll: true });
     },
     [onChange, closeDropdown],
   );
@@ -168,6 +182,7 @@ export function SearchableSelect({
   };
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       moveHighlight(1);
@@ -184,6 +199,7 @@ export function SearchableSelect({
     } else if (e.key === 'Escape') {
       e.preventDefault();
       closeDropdown();
+      triggerRef.current?.focus({ preventScroll: true });
     } else if (e.key === 'Tab') {
       closeDropdown();
     }
@@ -198,6 +214,7 @@ export function SearchableSelect({
     >
       <div className="sselect__trigger-wrap">
         <button
+          ref={triggerRef}
           id={id}
           type="button"
           role="combobox"
@@ -261,6 +278,8 @@ export function SearchableSelect({
               placeholder={searchPlaceholder}
               value={query}
               aria-label="搜索下拉选项"
+              aria-controls={listboxId}
+              aria-activedescendant={filtered[highlightIndex] ? listboxId + '-' + highlightIndex : undefined}
               autoComplete="off"
               onFocus={() => void ipc.setInputFocusMode(true)}
               onChange={(e) => {
@@ -302,6 +321,7 @@ export function SearchableSelect({
                     key={opt.value}
                     type="button"
                     role="option"
+                    id={listboxId + '-' + idx}
                     aria-selected={isSelected}
                     disabled={opt.disabled}
                     data-option-index={idx}

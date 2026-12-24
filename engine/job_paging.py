@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import time
 import subprocess
+import tempfile
 import sys
 import json
 from pathlib import Path
@@ -220,11 +221,26 @@ def next_percent_step(current: float, view_size: float | None, *, minimum: float
     return min(100.0, current + step)
 
 
-def fetch_with_retries(fetch, *, confirm=False, on_retry=None):
-    """Serialize UI reads. Only commit one result, never combine two accounts."""
-    first = None
+def _confirmed_job_set(result):
+    # Only the current account's management cards prove ownership and open status.
+    if result.get("source") != "job_management" or (result.get("paging") or {}).get("complete") is False:
+        return None
+    jobs = result.get("jobs") or []
+    signature = []
+    for job in jobs:
+        title = str(job.get("title") or "").strip()
+        if not title or title.endswith(("…", "...")):
+            return None
+        signature.append(tuple(str(job.get(k) or "").strip() for k in
+                               ("boss_job_id", "title", "company", "city", "salary", "status")))
+    return tuple(sorted(signature)) if signature else None
+
+
+def fetch_with_retries(fetch, *, confirm=False, on_retry=None, on_snapshot=None):
+    """Verify independent snapshots, ignoring order and volatile counters. Never union accounts."""
     retries = 0
-    while True:
+    previous = account = None
+    for attempt in range(4):
         started = time.monotonic()
         try:
             result = dict(fetch())
@@ -234,44 +250,67 @@ def fetch_with_retries(fetch, *, confirm=False, on_retry=None):
                      or (result.get("paging") or {}).get("reason") == "time"
                      or (time.monotonic() - started >= 60 and result.get("code") in ("ok", "fetch_failed", "no_jobs", "no_published_jobs_found", "")))
         if timed_out:
-            if first is not None:
-                return first
-            if retries >= 3:
+            if attempt == 3:
                 return {"ok": False, "jobs": [], "total_count": 0, "code": "fetch_timeout",
                         "message": "岗位读取超时，已重试 3 次。请手动添加岗位或稍后重新拉取。"}
+            previous = None
             retries += 1
             if on_retry:
                 on_retry(retries)
             continue
-        if first is not None:
-            if (result.get("ok") and all(first.get(k) == result.get(k)
-                    for k in ("boss_account_id", "account_label"))
-                    and len(first.get("jobs") or []) > len(result.get("jobs") or [])):
-                return first
+        if not confirm or not result.get("ok") or not isinstance(result.get("source_counts"), dict):
             return result
-        if not confirm or retries or not isinstance(result.get("source_counts"), dict):
+        identity = (result.get("boss_account_id"), result.get("observed_account_label", result.get("account_label")))
+        if account is not None and any(a and b and a != b for a, b in zip(account, identity)):
+            return {"ok": False, "jobs": [], "total_count": 0, "code": "boss_account_changed",
+                    "message": "两次读取的 BOSS 账号信息不同，请确认登录账号后重新拉取。"}
+        if account != identity:
+            previous = None
+        account = tuple(a or b for a, b in zip(account or identity, identity))
+        signature = _confirmed_job_set(result)
+        if signature is not None and (result.get("management_confirmed") is True or signature == previous):
             return result
-        first = result
-        time.sleep(0.6)
+        previous = signature
+        if attempt < 3:
+            if on_snapshot:
+                on_snapshot(signature is not None, int((time.monotonic() - started) * 1000))
+            time.sleep(0.6)
+    reason = (result.get("paging") or {}).get("reason")
+    detail = ("未读到当前账号的在招职位卡片" if not result.get("jobs") or result.get("source") != "job_management"
+              else "职位列表未加载完整" if (result.get("paging") or {}).get("complete") is False and reason != "unstable"
+              else "职位名称被截断" if signature is None and reason != "unstable" else "两次读取的岗位信息不一致")
+    return {"ok": False, "jobs": [], "total_count": 0, "code": "job_list_unverified",
+            "message": f"{detail}，请在 BOSS 职位管理中确认开放中的岗位后重试。"}
 
 
-def isolated_fetch(*, allow_navigation, include_closed):
+def isolated_fetch(*, allow_navigation, include_closed, on_trace=None):
     # A blocked native UIA call cannot be cancelled by a thread timeout. run()
     # kills and reaps only this reader before the next attempt gets the UI lock.
     worker = """
 import sys, json
 sys.path.insert(0, sys.argv[1])
 from adapters.boss_electron import BossElectronAdapter
-jobs = BossElectronAdapter().fetch_published_jobs(**json.loads(sys.argv[2]))
+def trace(line):
+    print("JOB_TRACE " + line, file=sys.stderr, flush=True)
+jobs = BossElectronAdapter().fetch_published_jobs(trace=trace, **json.loads(sys.argv[2]))
 print(json.dumps(jobs, ensure_ascii=True))
 """
     root = str(Path(__file__).resolve().parent)
-    opts = dict(allow_navigation=allow_navigation, include_closed=include_closed)
-    child = subprocess.run(
-        [sys.executable, "-B", "-c", worker, root, json.dumps(opts)],
-        cwd=root, timeout=60, stdin=subprocess.DEVNULL, capture_output=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    opts = dict(allow_navigation=allow_navigation, include_closed=include_closed, confirm_management=True)
+    # Flush milestones independently of stdout. A killed UIA worker never returns JSON.
+    with tempfile.TemporaryFile() as diagnostics:
+        try:
+            child = subprocess.run(
+                [sys.executable, "-B", "-c", worker, root, json.dumps(opts)],
+                cwd=root, timeout=60, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=diagnostics,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        finally:
+            if on_trace:
+                diagnostics.seek(0)
+                for line in diagnostics:
+                    if line.startswith(b"JOB_TRACE "):
+                        on_trace(line[10:330].decode("ascii", errors="replace").strip())
     if child.returncode or not child.stdout.strip():
         return {"ok": False, "code": "reader_failed", "jobs": [],
                 "message": "岗位读取进程异常退出，请重试或手动添加。"}

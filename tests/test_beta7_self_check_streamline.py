@@ -352,6 +352,8 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
             plat._access_token = "tok_synthetic"
             plat._base_url = "https://platform.example.invalid/platform"
             plat._ai_profile = {"configured": True, "provider": "deepseek", "model": "deepseek-flash"}
+            plat.can_use_cloud_rag = Mock(return_value=True)
+            plat.can_use_cloud_ai = Mock(return_value=True)
             plat.get_selector_catalog = Mock(
                 return_value={"items": [], "company_count": 2, "job_count": 5}
             )
@@ -373,7 +375,9 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
                     "main_process_count": 1,
                     "document_count": 3,
                     "blocking_issues": [],
-                    "screenshot_check": {"ok": True},
+                    "window": {"pid": 7491},
+                    "screenshot_check": {"ok": True, "backend": "PrintWindow(PW_RENDERFULLCONTENT=2)",
+                                         "width": 1460, "height": 940},
                     "monitors": [{"index": 0, "is_primary": True, "width": 1920, "height": 1080}],
                 }
             )
@@ -396,12 +400,16 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
                     ],
                 }
             )
-            server.boss.collect_daily_performance = Mock(
-                side_effect=AssertionError("yesterday_performance must not block system.self_check")
-            )
-            server.boss.collect_monthly_performance = Mock(
-                side_effect=AssertionError("monthly performance must not block system.self_check")
-            )
+            # Keep operation identity synthetic, too, so the test never probes a live workbench.
+            server.operation_counts.workbench = Mock(return_value=1)
+            # A failed foreground read must not cancel the rest of self-check.
+            server.current_performance.start_snapshot = Mock(return_value=None)
+            server.current_performance.awaiting_activation = Mock(return_value=False)
+            def unavailable(**kwargs):
+                self.assertTrue(server.is_self_check_running())
+                raise RuntimeError("synthetic collector unavailable")
+            server.boss.collect_daily_performance = Mock(side_effect=unavailable)
+            server.boss.collect_monthly_performance = Mock(return_value={})
 
             orig_emit = server.emit_event
 
@@ -431,6 +439,16 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
 
                 check_ids = [it["id"] for it in report["check_items"]]
                 self.assertEqual(check_ids, EXPECTED_9_SELF_CHECK_IDS)
+                details = {it["id"]: it["detail"] for it in report["check_items"]}
+                self.assertIn("JSON-RPC 2.0", details["bootstrap_self_check"])
+                self.assertIn("PID 7491", details["boss_proc"])
+                self.assertEqual(details["config"], "已挂载 Ds API 以及云端 RAG 授权")
+                self.assertIn("UIA3 已解析 3", details["uia3"])
+                self.assertEqual(details["screenshot"], "PrintWindow 已捕获有效帧，1460 × 940")
+                self.assertIn("/selector/catalog 返回 5", details["cloud_jobs"])
+                self.assertTrue(details["boss_published_jobs"].startswith("职位管理页已读取 1 个开放岗位"))
+                if not platform_client._china_today_iso().endswith("-01"):
+                    self.assertIn("月报同步未完成", details["boss_published_jobs"])
                 self.assertNotIn("yesterday_performance", check_ids)
                 self.assertNotIn("desktop_update", check_ids)
 
@@ -445,9 +463,9 @@ class TestBeta7SelfCheckStreamline(unittest.TestCase):
                 self.assertEqual(len(status["cached_open_jobs"]), 1)
                 self.assertEqual(status["cached_open_jobs"][0]["boss_published_title"], "质量工程师")
 
-                # Blocking performance collector was never called during self-check
-                server.boss.collect_daily_performance.assert_not_called()
-                server.boss.collect_monthly_performance.assert_not_called()
+                server.boss.collect_daily_performance.assert_called_once()
+                server.boss.collect_monthly_performance.assert_called_once()
+                self.assertEqual(report["performance_sync"]["code"], "RuntimeError")
 
                 # Release the slow background update check and verify async push event arrives
                 self.assertTrue(update_started.wait(timeout=2.0))

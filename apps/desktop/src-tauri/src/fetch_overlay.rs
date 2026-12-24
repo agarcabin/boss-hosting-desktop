@@ -7,16 +7,8 @@
 //!   so mouse clicks pass through, foreground focus is never stolen, the overlay never
 //!   appears in Alt+Tab/taskbar, and Sidecar UIA / `PrintWindow` are completely unaffected.
 //! - Uses premultiplied 32-bit BGRA DIB + `UpdateLayeredWindow` with DPI scaling.
-//! - Three-phase S-shaped adaptive progress bar (`slow -> accelerate -> slow`) driven by
-//!   `recommended_duration_ms` (default 4500ms):
-//!   - Startup (`0 .. min(1000ms, 25% of est)`): gentle low-speed rise `0% -> 13%` matching the
-//!     1.0s "启动自检程序" step.
-//!   - Middle acceleration (`startup_end .. 78% of est`): smooth S-curve surge `13% -> 81%` matching
-//!     the rapid sequential self-check steps.
-//!   - Tail crawl (`78% of est .. ∞`): smooth deceleration `81% -> 91%` at `est`, then gentle
-//!     asymptotic crawl toward `95.5%` while waiting for real completion, before sprinting to
-//!     `100%` and fading out over ~280ms on `phase: "finished"`.
-//! - Guaranteed cleanup on `finished`, 30s safety timeout, Sidecar disconnect, or app exit.
+//! - Progress interpolates between backend milestones using recent durations. Only successful completion animates to 100%.
+//! - Cleanup on finish, error, RPC safety timeout, sidecar disconnect, or app exit.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,10 +17,10 @@ use serde_json::Value;
 
 pub const DEFAULT_RECOMMENDED_DURATION_MS: u64 = 4_500;
 pub const MIN_RECOMMENDED_DURATION_MS: u64 = 1_200;
-pub const MAX_RECOMMENDED_DURATION_MS: u64 = 30_000;
-pub const OVERLAY_SAFETY_TIMEOUT_MS: u64 = 180_000;
+pub const MAX_RECOMMENDED_DURATION_MS: u64 = 300_000;
+pub const OVERLAY_SAFETY_TIMEOUT_MS: u64 = 360_000;
 pub const FINISH_ANIMATION_MS: u64 = 280;
-pub const OVERLAY_TITLE_ZH: &str = "正在读取数据中，请勿点击";
+pub const OVERLAY_TITLE_ZH: &str = "正在读取数据，请勿点击";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalRect {
@@ -46,6 +38,11 @@ impl PhysicalRect {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FetchOverlayCommand {
+    Progress {
+        fraction: f64,
+        label: String,
+        remaining_ms: Option<u64>,
+    },
     Start {
         boss_hwnd: isize,
         fallback_rect: Option<PhysicalRect>,
@@ -53,6 +50,7 @@ pub enum FetchOverlayCommand {
         preserve_progress: bool,
     },
     Finish,
+    Cancel,
 }
 
 /// Parse an `event.boss_jobs_fetch_state` JSON payload into an overlay command.
@@ -65,7 +63,23 @@ pub fn parse_fetch_state_event(
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_ascii_lowercase())?;
 
-    if phase == "finished" || phase == "stopped" || phase == "error" {
+    if phase == "progress" {
+        let fraction = params["progress"].as_f64()?;
+        if !(0.0..1.0).contains(&fraction) {
+            return None;
+        }
+        return Some(FetchOverlayCommand::Progress {
+            fraction,
+            label: params["stage_label"].as_str()?.chars().take(8).collect(),
+            remaining_ms: params["remaining_ms"].as_u64(),
+        });
+    }
+    if phase == "stopped" || phase == "error"
+        || (phase == "finished" && params["ok"].as_bool() == Some(false))
+    {
+        return Some(FetchOverlayCommand::Cancel);
+    }
+    if phase == "finished" {
         return Some(FetchOverlayCommand::Finish);
     }
 
@@ -144,51 +158,26 @@ fn parse_window_rect(win: &Value) -> Option<PhysicalRect> {
     None
 }
 
-/// Three-phase S-shaped adaptive progress curve (`slow -> accelerate -> slow`) in `[0.0, 0.955]`:
-/// - Phase 1 (Slow startup, `0 .. start_end`, where `start_end = min(1000ms, est * 0.25)`):
-///   low-speed smooth rise from `0.00` to `0.13` (matches the 1.0s "启动自检程序" step).
-/// - Phase 2 (Accelerated middle, `start_end .. est * 0.78`):
-///   smooth accelerated surge from `0.13` to `0.81` (matches rapid sequential check steps).
-/// - Phase 3 (Slow tail, `est * 0.78 .. est` then `> est`):
-///   gentle deceleration from `0.81` to `0.91`, then soft asymptotic crawl toward `0.955`
-///   without ever stalling backwards or reaching `1.0` before real completion.
-pub fn compute_adaptive_progress(elapsed_ms: f64, recommended_ms: f64) -> f64 {
-    if elapsed_ms <= 0.0 {
-        return 0.0;
+// After the estimate expires show elapsed time instead of a frozen countdown.
+fn overlay_caption(
+    stage: &str,
+    progress: f64,
+    elapsed_ms: u64,
+    estimate_ms: u64,
+    finishing: bool,
+    compact: bool,
+) -> String {
+    let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+    if finishing {
+        return format!("正在收尾 · {pct}%");
     }
-    let est = recommended_ms.clamp(
-        MIN_RECOMMENDED_DURATION_MS as f64,
-        MAX_RECOMMENDED_DURATION_MS as f64,
-    );
-    let start_end = (est * 0.22).max(260.0);
-    let mid_end = (est * 0.78).max(start_end + 300.0);
-
-    // Phase 1: Slow startup (0.00 -> 0.13)
-    if elapsed_ms <= start_end {
-        let u = (elapsed_ms / start_end).clamp(0.0, 1.0);
-        // Smooth ease-in blend: visibly moves from frame 1 while staying slow.
-        let eased = 0.40 * u + 0.60 * u * u;
-        return 0.13 * eased;
+    let remaining = estimate_ms.saturating_sub(elapsed_ms).div_ceil(1000);
+    let prefix = if compact { String::new() } else { format!("{stage} · ") };
+    if remaining > 0 {
+        format!("{prefix}{pct}% · 预计剩余 {remaining} 秒")
+    } else {
+        format!("{prefix}{pct}% · 已用 {} 秒", elapsed_ms / 1000)
     }
-
-    // Phase 2: Accelerated middle (0.13 -> 0.81)
-    if elapsed_ms <= mid_end {
-        let u = ((elapsed_ms - start_end) / (mid_end - start_end)).clamp(0.0, 1.0);
-        let smoothstep = u * u * (3.0 - 2.0 * u);
-        let eased = 0.20 * u + 0.80 * smoothstep;
-        return 0.13 + 0.68 * eased;
-    }
-
-    // Phase 3a: Tail deceleration (0.81 -> 0.91)
-    if elapsed_ms <= est {
-        let u = ((elapsed_ms - mid_end) / (est - mid_end)).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - u) * (1.0 - u);
-        return 0.81 + 0.10 * eased;
-    }
-
-    // Phase 3b: Overtime asymptotic crawl (0.91 -> 0.955 ceiling)
-    let over = (elapsed_ms - est) / est;
-    (0.91 + 0.045 * (1.0 - (-over * 0.85).exp())).clamp(0.91, 0.955)
 }
 
 /// Completion sprint & fade-out curve over `FINISH_ANIMATION_MS` (~280ms).
@@ -221,13 +210,64 @@ struct OverlaySharedState {
     generation: u64,
     active: bool,
     force_close: bool,
-    boss_hwnd: isize,
-    fallback_rect: Option<PhysicalRect>,
-    recommended_duration_ms: u64,
+    // Updated independently of the task lifetime by the dock window tracker.
+    target: Option<(isize, u32)>,
+    estimated_end_ms: u64,
+    reading_jobs: bool,
+    stage: String,
+    milestone: f64,
+    previous_progress: f64,
+    milestone_at: Instant,
     started_at: Instant,
     finished_at: Option<Instant>,
     finish_start_progress: f64,
     worker_running: bool,
+}
+
+impl OverlaySharedState {
+    // Meet real milestones gently, then interpolate into the remaining time budget.
+    // A slow preflight cannot consume the room reserved for reading the job list.
+    fn progress_at(&self, now: Instant) -> f64 {
+        let elapsed = now.saturating_duration_since(self.milestone_at).as_secs_f64();
+        let offset = self.milestone_at.saturating_duration_since(self.started_at).as_secs_f64();
+        let budget = (self.estimated_end_ms as f64 / 1000.0 - offset).max(1.2);
+        let t = elapsed / budget;
+        let travel = if t <= 1.0 {
+            0.8 * t
+        } else {
+            1.0 - 0.2 / (1.0 + 4.0 * (t - 1.0))
+        };
+        let anchor = self.milestone.max(self.previous_progress);
+        // Save room for a retry and the final sync even if the first scan overruns.
+        let ceiling = if !self.reading_jobs {
+            0.48_f64
+        } else if self.milestone >= 0.9 || self.stage.starts_with("重试") {
+            0.98
+        } else {
+            0.91
+        }.max(anchor);
+        let catch_up = 1.0 - (1.0 - (elapsed / 1.4).min(1.0)).powi(2);
+        (self.previous_progress + (anchor - self.previous_progress) * catch_up
+            + (ceiling - anchor) * travel).min(0.98)
+    }
+
+    fn advance(&mut self, fraction: f64, label: String, remaining_ms: Option<u64>, now: Instant) {
+        if !self.active || self.finished_at.is_some() || fraction < self.milestone {
+            return;
+        }
+        if fraction > self.milestone || remaining_ms.is_some() || self.stage != label {
+            // Sample under the old stage's cap before switching to retry mode.
+            self.previous_progress = self.progress_at(now);
+            self.milestone = fraction;
+            self.milestone_at = now;
+        }
+        self.stage = label;
+        if let Some(ms) = remaining_ms {
+            self.reading_jobs = true;
+            let elapsed = now.saturating_duration_since(self.started_at).as_millis() as u64;
+            self.estimated_end_ms = elapsed + ms.clamp(MIN_RECOMMENDED_DURATION_MS, MAX_RECOMMENDED_DURATION_MS);
+        }
+    }
 }
 
 impl Default for OverlaySharedState {
@@ -236,9 +276,13 @@ impl Default for OverlaySharedState {
             generation: 0,
             active: false,
             force_close: false,
-            boss_hwnd: 0,
-            fallback_rect: None,
-            recommended_duration_ms: DEFAULT_RECOMMENDED_DURATION_MS,
+            target: None,
+            estimated_end_ms: DEFAULT_RECOMMENDED_DURATION_MS,
+            reading_jobs: false,
+            stage: "准备读取".to_owned(),
+            milestone: 0.0,
+            previous_progress: 0.0,
+            milestone_at: Instant::now(),
             started_at: Instant::now(),
             finished_at: None,
             finish_start_progress: 0.0,
@@ -264,45 +308,40 @@ impl BossFetchOverlayManager {
             return;
         };
         match cmd {
+            FetchOverlayCommand::Progress { fraction, label, remaining_ms } => {
+                if let Ok(mut st) = self.shared.lock() {
+                    st.advance(fraction, label, remaining_ms, Instant::now());
+                }
+            }
             FetchOverlayCommand::Start {
                 boss_hwnd,
                 fallback_rect,
                 recommended_duration_ms,
                 preserve_progress,
             } => {
-                if preserve_progress {
-                    self.update_target_if_active(boss_hwnd, fallback_rect);
-                } else {
+                if !preserve_progress {
                     self.start_overlay(boss_hwnd, fallback_rect, recommended_duration_ms);
                 }
             }
+            FetchOverlayCommand::Cancel => self.force_hide(),
             FetchOverlayCommand::Finish => {
                 self.finish_overlay();
             }
         }
     }
 
-    pub fn update_target_if_active(
-        &self,
-        boss_hwnd: isize,
-        fallback_rect: Option<PhysicalRect>,
-    ) {
+    /// A hidden or replaced Electron surface must not cancel the underlying job.
+    /// Stale sidecar HWND/rect hints never override this live, process-checked target.
+    pub fn follow_window(&self, target: Option<(isize, u32)>) {
         if let Ok(mut st) = self.shared.lock() {
-            if st.active && st.finished_at.is_none() {
-                if boss_hwnd != 0 {
-                    st.boss_hwnd = boss_hwnd;
-                }
-                if fallback_rect.is_some() {
-                    st.fallback_rect = fallback_rect;
-                }
-            }
+            st.target = target;
         }
     }
 
     pub fn start_overlay(
         &self,
-        boss_hwnd: isize,
-        fallback_rect: Option<PhysicalRect>,
+        _boss_hwnd: isize,
+        _fallback_rect: Option<PhysicalRect>,
         recommended_duration_ms: u64,
     ) {
         let should_spawn = {
@@ -312,11 +351,14 @@ impl BossFetchOverlayManager {
             st.generation = st.generation.wrapping_add(1);
             st.active = true;
             st.force_close = false;
-            st.boss_hwnd = boss_hwnd;
-            st.fallback_rect = fallback_rect;
-            st.recommended_duration_ms =
+            st.estimated_end_ms =
                 recommended_duration_ms.clamp(MIN_RECOMMENDED_DURATION_MS, MAX_RECOMMENDED_DURATION_MS);
             st.started_at = Instant::now();
+            st.reading_jobs = false;
+            st.stage = "准备读取".to_owned();
+            st.milestone_at = st.started_at;
+            st.milestone = 0.0;
+            st.previous_progress = 0.0;
             st.finished_at = None;
             st.finish_start_progress = 0.0;
             if st.worker_running {
@@ -349,9 +391,7 @@ impl BossFetchOverlayManager {
     pub fn finish_overlay(&self) {
         if let Ok(mut st) = self.shared.lock() {
             if st.active && st.finished_at.is_none() {
-                let elapsed = st.started_at.elapsed().as_secs_f64() * 1000.0;
-                st.finish_start_progress =
-                    compute_adaptive_progress(elapsed, st.recommended_duration_ms as f64);
+                st.finish_start_progress = st.progress_at(Instant::now());
                 st.finished_at = Some(Instant::now());
             }
         }
@@ -375,7 +415,7 @@ mod win_overlay {
 
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
         GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, AC_SRC_ALPHA, AC_SRC_OVER,
@@ -390,8 +430,9 @@ mod win_overlay {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowRect,
         IsIconic, IsWindow, IsWindowVisible, PeekMessageW, RegisterClassExW, SetWindowPos,
         ShowWindow, TranslateMessage, UpdateLayeredWindow, HTTRANSPARENT,
-        HWND_TOPMOST, MA_NOACTIVATEANDEAT, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WINDOW_EX_STYLE, WM_MOUSEACTIVATE,
+        GetWindow, GetWindowLongW, GetWindowThreadProcessId, GWL_EXSTYLE, GW_HWNDPREV,
+        HWND_TOP, MA_NOACTIVATEANDEAT, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SWP_SHOWWINDOW, SW_HIDE, ULW_ALPHA, WINDOW_EX_STYLE, WM_MOUSEACTIVATE,
         WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
@@ -399,12 +440,11 @@ mod win_overlay {
     const OVERLAY_CLASS_NAME: &str = "BossHostingDesktopFetchOverlayWnd";
     static REGISTER_CLASS_ONCE: Once = Once::new();
 
-    /// Mandatory Win32 extended styles: layered, click-through, non-activating, toolwindow (+ topmost).
+    /// Mandatory Win32 extended styles: layered, click-through, non-activating, toolwindow.
     pub const REQUIRED_OVERLAY_EX_STYLE: u32 = WS_EX_LAYERED.0
         | WS_EX_NOACTIVATE.0
         | WS_EX_TRANSPARENT.0
-        | WS_EX_TOOLWINDOW.0
-        | WS_EX_TOPMOST.0;
+        | WS_EX_TOOLWINDOW.0;
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -438,48 +478,117 @@ mod win_overlay {
         });
     }
 
-    fn resolve_live_boss_rect(
-        boss_hwnd_raw: isize,
-        fallback: Option<PhysicalRect>,
-    ) -> Option<(PhysicalRect, f64)> {
+    fn visible_target((raw, pid): (isize, u32)) -> Option<HWND> {
+        let hwnd = HWND(raw as *mut c_void);
+        let mut actual_pid = 0;
+        let mut cloaked = 0u32;
         unsafe {
-            if boss_hwnd_raw != 0 {
-                let hwnd = HWND(boss_hwnd_raw as *mut c_void);
-                if IsWindow(hwnd).as_bool() {
-                    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
-                        return None;
-                    }
-                    let mut rect = RECT::default();
-                    let got_dwm = DwmGetWindowAttribute(
-                        hwnd,
-                        DWMWA_EXTENDED_FRAME_BOUNDS,
-                        &mut rect as *mut RECT as *mut c_void,
-                        std::mem::size_of::<RECT>() as u32,
-                    )
-                    .is_ok();
-                    if !got_dwm && GetWindowRect(hwnd, &mut rect).is_err() {
-                        return fallback.map(|r| (r, 1.0));
-                    }
-                    let phys = PhysicalRect {
-                        x: rect.left,
-                        y: rect.top,
-                        width: rect.right - rect.left,
-                        height: rect.bottom - rect.top,
-                    };
-                    if !phys.is_valid() {
-                        return None;
-                    }
-                    let dpi = GetDpiForWindow(hwnd);
-                    let scale = if dpi >= 72 {
-                        (dpi as f64) / 96.0
-                    } else {
-                        1.0
-                    };
-                    return Some((phys, scale.clamp(1.0, 3.0)));
-                }
+            if raw == 0 || pid == 0 || !IsWindow(hwnd).as_bool()
+                || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+                || GetWindowThreadProcessId(hwnd, Some(&mut actual_pid)) == 0 || actual_pid != pid
+            {
+                return None;
             }
+            // IsWindowVisible remains true on an inactive Windows virtual desktop.
+            let _ = DwmGetWindowAttribute(
+                hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
         }
-        fallback.filter(|r| r.is_valid()).map(|r| (r, 1.0))
+        (cloaked == 0).then_some(hwnd)
+    }
+
+    fn live_frame(target: (isize, u32)) -> Option<(PhysicalRect, f64)> {
+        let hwnd = visible_target(target)?;
+        let mut rect = RECT::default();
+        let dpi = unsafe {
+            if DwmGetWindowAttribute(
+                hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, (&mut rect as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            ).is_err() {
+                GetWindowRect(hwnd, &mut rect).ok()?;
+            }
+            GetDpiForWindow(hwnd)
+        };
+        let frame = PhysicalRect {
+            x: rect.left, y: rect.top,
+            width: rect.right - rect.left, height: rect.bottom - rect.top,
+        };
+        frame.is_valid().then_some((frame, (dpi as f64 / 96.0).clamp(1.0, 3.0)))
+    }
+
+    // Insert directly above BOSS, leaving any foreground application above the mask.
+    // Do not link input queues with the third-party window or activate either window.
+    fn place_above_boss(overlay: HWND, boss: HWND, shown: bool) -> bool {
+        unsafe {
+            let previous = GetWindow(boss, GW_HWNDPREV).unwrap_or_default();
+            if previous == overlay && shown {
+                return true;
+            }
+            let after = if previous == overlay || previous.0.is_null()
+                || GetWindowLongW(previous, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0
+            {
+                HWND_TOP
+            } else {
+                previous
+            };
+            let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            if previous == overlay {
+                flags |= windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
+            }
+            SetWindowPos(overlay, after, 0, 0, 0, 0, flags).is_ok()
+        }
+    }
+
+    #[test]
+    fn native_mask_follows_visibility_and_stays_below_other_apps() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SW_SHOWNA,
+        };
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) { unsafe { let _ = DestroyWindow(self.0); } }
+        }
+        ensure_window_class();
+        let create = || unsafe {
+            let class = to_wide_null(OVERLAY_CLASS_NAME);
+            let module = GetModuleHandleW(PCWSTR::null()).unwrap();
+            Window(CreateWindowExW(
+                WINDOW_EX_STYLE(REQUIRED_OVERLAY_EX_STYLE), PCWSTR(class.as_ptr()), PCWSTR::null(),
+                WS_POPUP, -14000, -14000, 300, 180, HWND::default(), None, module, None,
+            ).unwrap())
+        };
+        let target = create();
+        let mask = create();
+        let other = create();
+        let id = (target.0.0 as isize, std::process::id());
+        unsafe {
+            assert!(live_frame(id).is_none());
+            let _ = ShowWindow(target.0, SW_SHOWNOACTIVATE);
+            assert!(live_frame(id).is_some());
+            assert!(live_frame((id.0, id.1 + 1)).is_none());
+            let _ = ShowWindow(other.0, SW_SHOWNOACTIVATE);
+            SetWindowPos(other.0, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE).unwrap();
+            let _ = ShowWindow(mask.0, SW_SHOWNA);
+            SetWindowPos(mask.0, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE).unwrap();
+            assert!(place_above_boss(mask.0, target.0, true));
+            assert_eq!(GetWindow(target.0, GW_HWNDPREV).unwrap(), mask.0);
+            assert_ne!(GetForegroundWindow(), mask.0);
+            assert_eq!(GetWindowLongW(mask.0, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0, 0);
+            // The separate popup overlapping BOSS must stay above the mask.
+            let mut prev = GetWindow(mask.0, GW_HWNDPREV).unwrap();
+            while prev != other.0 {
+                prev = GetWindow(prev, GW_HWNDPREV).expect("other app must remain above mask");
+            }
+            let _ = ShowWindow(target.0, SW_SHOWMINNOACTIVE);
+            assert!(live_frame(id).is_none());
+            let _ = ShowWindow(target.0, SW_SHOWNOACTIVATE);
+            assert!(live_frame(id).is_some());
+            let _ = ShowWindow(target.0, SW_HIDE);
+            assert!(live_frame(id).is_none());
+        }
+        drop(target);
+        assert!(live_frame(id).is_none());
     }
 
     pub fn run_overlay_loop(shared: Arc<Mutex<OverlaySharedState>>) {
@@ -549,7 +658,7 @@ mod win_overlay {
                 compute_finish_sprint(f_ms, snap.finish_start_progress)
             } else {
                 let e_ms = snap.started_at.elapsed().as_secs_f64() * 1000.0;
-                let p = compute_adaptive_progress(e_ms, snap.recommended_duration_ms as f64);
+                let p = snap.progress_at(Instant::now());
                 let fade_in = (e_ms / 120.0).clamp(0.0, 1.0);
                 (p, fade_in, false)
             };
@@ -569,31 +678,24 @@ mod win_overlay {
                 continue;
             }
 
-            if let Some((rect, dpi_scale)) =
-                resolve_live_boss_rect(snap.boss_hwnd, snap.fallback_rect)
-            {
-                render_layered_frame(hwnd, rect, dpi_scale, progress, opacity);
-                if !shown {
-                    unsafe {
-                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                        let _ = SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                        );
+            let mut visible = false;
+            if let Some(target) = snap.target.filter(|_| shown || snap.finished_at.is_none()) {
+                if let Some((rect, dpi_scale)) = live_frame(target) {
+                    render_layered_frame(hwnd, rect, dpi_scale, progress, opacity, &snap);
+                    // Rendering a large screen can span a minimize, exit or rebind.
+                    let current = shared.lock().is_ok_and(|st| st.active && !st.force_close
+                        && st.generation == snap.generation && st.target == Some(target));
+                    if current {
+                        if let Some(boss) = visible_target(target) {
+                            visible = place_above_boss(hwnd, boss, shown);
+                        }
                     }
-                    shown = true;
                 }
-            } else if shown {
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                }
-                shown = false;
             }
+            if !visible && shown {
+                unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+            }
+            shown = visible;
 
             std::thread::sleep(Duration::from_millis(16));
         }
@@ -602,12 +704,8 @@ mod win_overlay {
             let _ = ShowWindow(hwnd, SW_HIDE);
             let _ = DestroyWindow(hwnd);
         }
-        if let Ok(mut st) = shared.lock() {
-            st.worker_running = false;
-            if st.force_close {
-                st.active = false;
-            }
-        }
+        // The exit decision already released worker_running under the generation
+        // lock. A new task may have started while DestroyWindow was running.
     }
 
     #[inline]
@@ -863,6 +961,7 @@ mod win_overlay {
         dpi_scale: f64,
         progress: f64,
         opacity: f64,
+        snap: &OverlaySharedState,
     ) {
         let w = rect.width.clamp(120, 4096);
         let h = rect.height.clamp(80, 2560);
@@ -925,10 +1024,15 @@ mod win_overlay {
                 Some((255, 255, 255, border_a)),
             );
 
-            // 3) Main prompt text: 「正在读取数据中，请勿点击」
+            // 3) Main prompt text: 「正在读取数据，请勿点击」
             let title_h = (32.0 * scale).round() as i32;
             let title_y = card_y + (20.0 * scale).round() as i32;
             let title_font_px = (18.0 * scale).round() as i32;
+            let title = if (card_w as f32) < 246.0 * scale {
+                "读取中，请勿点击"
+            } else {
+                OVERLAY_TITLE_ZH
+            };
             composite_gdi_text(
                 pixels,
                 uw,
@@ -937,7 +1041,7 @@ mod win_overlay {
                 title_y,
                 card_w - (32.0 * scale).round() as i32,
                 title_h,
-                OVERLAY_TITLE_ZH,
+                title,
                 title_font_px,
                 true,
                 (248, 250, 252),
@@ -945,7 +1049,7 @@ mod win_overlay {
                 card_a,
             );
 
-            // 4) Adaptive progress bar track + teal fill
+            // 4) Milestone progress bar track + teal fill
             let bar_margin = (28.0 * scale).round() as i32;
             let bar_w = (card_w - bar_margin * 2).max(80);
             let bar_h = (10.0 * scale).round() as i32;
@@ -984,8 +1088,14 @@ mod win_overlay {
             }
 
             // 5) Percentage label below progress bar
-            let pct = (progress.clamp(0.0, 1.0) * 100.0).round() as i32;
-            let pct_text = format!("正在执行自检并同步 BOSS 数据 · {pct}%");
+            let pct_text = overlay_caption(
+                &snap.stage,
+                progress,
+                snap.started_at.elapsed().as_millis() as u64,
+                snap.estimated_end_ms,
+                snap.finished_at.is_some(),
+                (card_w as f32) < 320.0 * scale,
+            );
             let sub_y = bar_y + bar_h + (8.0 * scale).round() as i32;
             let sub_h = (22.0 * scale).round() as i32;
             let sub_font_px = (12.5 * scale).round() as i32;
@@ -1000,7 +1110,7 @@ mod win_overlay {
                 &pct_text,
                 sub_font_px,
                 false,
-                (148, 163, 184),
+                (190, 203, 219),
                 card_bg,
                 card_a,
             );
@@ -1040,56 +1150,76 @@ mod win_overlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tray_and_replacement_keep_progress_but_never_resurrect_a_finished_job() {
+        let manager = BossFetchOverlayManager::new();
+        // Keep the test deterministic without opening the real worker.
+        manager.shared.lock().unwrap().worker_running = true;
+        manager.follow_window(Some((41, 12)));
+        manager.start_overlay(41, None, 6000);
+        let generation = manager.shared.lock().unwrap().generation;
+        manager.follow_window(None);
+        {
+            let mut st = manager.shared.lock().unwrap();
+            assert!(st.active && st.target.is_none());
+            st.advance(0.65, "读取岗位".to_string(), None, Instant::now());
+        }
+        manager.follow_window(Some((42, 12)));
+        manager.handle_event(&serde_json::json!({"phase":"update_target", "boss_window":{"hwnd":41}}), 41);
+        {
+            let st = manager.shared.lock().unwrap();
+            assert_eq!(st.target, Some((42, 12)));
+            assert_eq!(st.generation, generation);
+            assert_eq!(st.stage, "读取岗位");
+        }
+        manager.follow_window(None);
+        manager.finish_overlay();
+        manager.follow_window(Some((43, 12)));
+        assert!(manager.shared.lock().unwrap().finished_at.is_some());
+        manager.force_hide();
+        manager.follow_window(Some((44, 12)));
+        assert!(!manager.shared.lock().unwrap().active);
+    }
+
+    #[test]
+    fn caption_rounds_up_and_handles_overruns_and_completion() {
+        let est = DEFAULT_RECOMMENDED_DURATION_MS;
+        let label = |elapsed| overlay_caption("读取岗位", 0.84, elapsed, est, false, false);
+        assert!(label(est - 1001).ends_with("84% · 预计剩余 2 秒"));
+        assert!(label(est - 1).ends_with("预计剩余 1 秒"));
+        assert!(label(est).contains("已用"));
+        assert!(!label(est + 3000).contains("剩余"));
+        assert_eq!(overlay_caption("读取岗位", 0.9, est - 1, est, false, true), "90% · 预计剩余 1 秒");
+        assert_eq!(overlay_caption("读取岗位", 1.0, 0, est, true, true), "正在收尾 · 100%");
+    }
     use serde_json::json;
 
     #[test]
-    fn test_adaptive_progress_is_slow_accelerate_slow_monotonic_and_capped() {
-        for est in [1200.0_f64, 4500.0, 10000.0, 30000.0] {
-            let start_end = (est * 0.22).max(260.0);
-            let mid_end = (est * 0.78).max(start_end + 300.0);
-
-            let p0 = compute_adaptive_progress(0.0, est);
-            let p_start = compute_adaptive_progress(start_end, est);
-            let p_mid = compute_adaptive_progress(mid_end, est);
-            let p_est = compute_adaptive_progress(est, est);
-            let p_over = compute_adaptive_progress(est * 3.0, est);
-            let p_long = compute_adaptive_progress(est * 20.0, est);
-
-            assert_eq!(p0, 0.0);
-            assert!((p_start - 0.13).abs() < 1e-6, "est={est} p_start={p_start}");
-            assert!((p_mid - 0.81).abs() < 1e-6, "est={est} p_mid={p_mid}");
-            assert!((p_est - 0.91).abs() < 1e-6, "est={est} p_est={p_est}");
-            assert!(p_over > 0.91 && p_over <= 0.955, "est={est} p_over={p_over}");
-            assert!(
-                p_long <= 0.955,
-                "must never exceed 95.5% before finish: est={est} p_long={p_long}"
-            );
-
-            // Verify 3-segment velocity profile: Phase 1 (slow) < Phase 2 (fast) > Phase 3 (slow)
-            let v_phase1 = (p_start - p0) / start_end;
-            let v_phase2 = (p_mid - p_start) / (mid_end - start_end);
-            let v_phase3 = (p_est - p_mid) / (est - mid_end);
-            assert!(
-                v_phase1 < v_phase2,
-                "Phase 1 must be slower than Phase 2: est={est} v1={v_phase1} v2={v_phase2}"
-            );
-            assert!(
-                v_phase3 < v_phase2,
-                "Phase 3 must be slower than Phase 2: est={est} v3={v_phase3} v2={v_phase2}"
-            );
-
-            // Verify strict monotonic non-decreasing across dense samples (0 .. 2.5 * est)
-            let mut prev = 0.0;
-            for step in 1..=250 {
-                let t = est * 2.5 * (step as f64) / 250.0;
-                let val = compute_adaptive_progress(t, est);
-                assert!(
-                    val >= prev,
-                    "progress regressed at est={est} t={t}: {val} < {prev}"
-                );
-                prev = val;
-            }
-        }
+    fn progress_interpolates_without_regressing_on_retry_or_finishing_early() {
+        let mut st = OverlaySharedState { active: true, ..Default::default() };
+        let start = st.started_at;
+        let later = start + Duration::from_secs(90);
+        assert!(st.progress_at(later) <= 0.48);
+        st.advance(0.36, "读取岗位".into(), Some(15_000), start);
+        let at = |seconds| st.progress_at(start + Duration::from_secs(seconds));
+        assert!(at(2) > 0.35 && at(2) < 0.5);
+        assert!(at(2) < at(8) && at(8) < at(15) && at(15) < 0.9);
+        let before = st.progress_at(later);
+        assert!(before <= 0.91);
+        st.advance(0.36, "重试 1/3".into(), Some(35_000), later);
+        assert_eq!(st.estimated_end_ms, 125_000);
+        assert_eq!(st.progress_at(later), before);
+        st.advance(0.2, "过期事件".into(), None, later);
+        assert_eq!(st.stage, "重试 1/3");
+        let late = st.progress_at(later + Duration::from_secs(300));
+        assert!(late >= before && late <= 0.98);
+        assert!(parse_fetch_state_event(&json!({"phase":"progress","progress":1.0,"stage_label":"x"}), 0).is_none());
+        assert_eq!(
+            parse_fetch_state_event(&json!({"phase":"progress","progress":0.95,
+                "stage_label":"核对岗位","remaining_ms":8000}), 0),
+            Some(FetchOverlayCommand::Progress { fraction: 0.95, label: "核对岗位".into(), remaining_ms: Some(8000) })
+        );
     }
 
     #[test]
@@ -1169,6 +1299,10 @@ mod tests {
         );
 
         assert_eq!(
+            parse_fetch_state_event(&json!({ "phase": "finished", "ok": false }), 0),
+            Some(FetchOverlayCommand::Cancel)
+        );
+        assert_eq!(
             parse_fetch_state_event(&json!({ "phase": "finished" }), 0),
             Some(FetchOverlayCommand::Finish)
         );
@@ -1181,6 +1315,7 @@ mod tests {
             WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
         };
         let style = win_overlay::REQUIRED_OVERLAY_EX_STYLE;
+        assert_eq!(style & windows::Win32::UI::WindowsAndMessaging::WS_EX_TOPMOST.0, 0);
         assert_ne!(style & WS_EX_LAYERED.0, 0);
         assert_ne!(style & WS_EX_NOACTIVATE.0, 0);
         assert_ne!(style & WS_EX_TRANSPARENT.0, 0);

@@ -160,8 +160,8 @@ class Beta4CanvasGreetingRegressionTests(unittest.TestCase):
                 card_text="\n".join(card.texts),
                 close_when_done=True,
             )
-            self.assertEqual(outcome_bad, "review")
-            self.assertEqual(summary.review, 1)
+            self.assertEqual(outcome_bad, "skipped")
+            self.assertEqual((summary.skipped, summary.review), (1, 0))
             self.assertIn(close_group, closed_calls)
 
     def test_canvas_resume_parser_handles_leading_toc_and_interleaved_sections(self):
@@ -329,12 +329,24 @@ class Beta4PerformanceAndWorkbenchSessionTests(unittest.TestCase):
 
         tbl, parsed_headers, parsed_rows = be._monthly_visible_table(doc, walker)
         self.assertIs(tbl, table_body)
+        # The unsplit layout marks only the lower rows offscreen.
+        combined = _MockUiaNode(50036, children=[header_row, row16, row17])
+        single = _MockUiaNode(be.CT_DOCUMENT, children=[combined])
+        self.assertEqual(be._monthly_visible_table(single, walker)[1:], (parsed_headers, parsed_rows))
         self.assertEqual(len(parsed_headers), 11)
         self.assertEqual(len(parsed_rows), 2)
 
         rows = be.parse_monthly_performance_rows(parsed_headers, parsed_rows, month="2026-12", today="2026-12-18")
         self.assertEqual([r["stat_date"] for r in rows], ["2026-12-16", "2026-12-17"])
         self.assertEqual(rows[1]["viewed_me"], 59)
+        # 获取简历 is independent of 获得简历联系方式, including genuine zero.
+        self.assertEqual(rows[1]["resumes_received"], 0)
+        changed = [*parsed_rows[1]]
+        changed[9] = "4"
+        self.assertEqual(be.parse_monthly_performance_rows(
+            parsed_headers, [changed], month="2026-12", today="2026-12-18")[0]["resumes_received"], 4)
+        self.assertEqual(be.parse_monthly_performance_rows(
+            parsed_headers[:9], [changed[:9]], month="2026-12", today="2026-12-18"), [])
         self.assertEqual(rows[1]["exchanged_phone"], 2)
         self.assertEqual(rows[1]["exchanged_wechat"], 3)
         self.assertEqual(rows[1]["interview_accepted"], 1)

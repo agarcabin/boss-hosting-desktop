@@ -252,9 +252,9 @@ class TestBeta20GreetingReceiptFix(unittest.TestCase):
         srv.boss.backend.list_boss_processes.side_effect = [
             [], [proc], OSError(), [daemon], [], []
         ]
-        with patch("boss_install.same_session", return_value=True), patch.object(
-            sidecar_server.time, "monotonic", side_effect=[0, 2, 3, 7, 12, 13]
-        ):
+        with patch("boss_install.same_session", return_value=True), patch(
+            "boss_install.wait_for_processes", return_value=True
+        ), patch.object(sidecar_server.time, "monotonic", side_effect=[0, 2, 3, 7, 7.1, 7.21]):
             sidecar_server.SidecarServer._watch_boss_exit(srv)
         srv.emit_event.assert_called_once_with("event.boss_process_exited", {})
 
@@ -286,6 +286,16 @@ class TestBeta20GreetingReceiptFix(unittest.TestCase):
             (folder / EXE).touch()
             self.assertEqual(executable_at(uninstall), folder / EXE)
             self.assertEqual(executable_at(f'"{folder / EXE}",0'), folder / EXE)
+
+    def test_relaunch_or_unknown_session_cancels_pending_exit(self):
+        from boss_install import ExitWatch
+        watch = ExitWatch()
+        for now, running in [(0, True), (1, False), (1.12, True), (2, False),
+                             (2.18, None), (2.4, False), (2.59, False)]:
+            self.assertFalse(watch.poll(running, True, now))
+        self.assertTrue(watch.poll(False, True, 2.61))
+        self.assertFalse(watch.poll(False, False, 3))
+        self.assertFalse(watch.poll(False, True, 4))
 
     def test_boss_exit_grace(self):
         from boss_install import ExitWatch
@@ -500,8 +510,8 @@ class TestBeta20BossWindowLostCheckToggle(unittest.TestCase):
 
 class TestBeta20VersionAlignment(unittest.TestCase):
     def test_beta_version_alignment(self):
-        expected = "1.6.6"
-        expected_manifest = "1.6.6.0"
+        expected = "1.6.31"
+        expected_manifest = "1.6.31.0"
 
         ver_json = json.loads((REPO_ROOT / "engine" / "version.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_json["version"], expected)

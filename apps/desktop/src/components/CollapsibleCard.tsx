@@ -6,6 +6,7 @@ export type CollapsibleSummaryTone = 'neutral' | 'ok' | 'warn' | 'err' | 'brand'
 export interface CollapsibleCardProps {
   title: string;
   stepBadge?: string;
+  headerStatus?: React.ReactNode;
   icon?: React.ReactNode;
   summary?: React.ReactNode;
   summaryTone?: CollapsibleSummaryTone;
@@ -28,6 +29,7 @@ export interface CollapsibleCardProps {
 export function CollapsibleCard({
   title,
   stepBadge,
+  headerStatus,
   icon,
   summary,
   summaryTone = 'neutral',
@@ -78,6 +80,7 @@ export function CollapsibleCard({
             <span className="collapsible-card__title" title={title}>{title}</span>
           </span>
           <span className="collapsible-card__meta">
+            {headerStatus}
             <ChevronDown
               size={16}
               className={`collapsible-card__chevron ${isOpen ? 'is-open' : ''}`}
@@ -89,6 +92,7 @@ export function CollapsibleCard({
       <div
         className={`collapsible-card__collapse ${isOpen ? 'is-open' : 'is-collapsed'}`}
         aria-hidden={!isOpen}
+        inert={!isOpen}
         data-collapsed={isOpen ? 'false' : 'true'}
       >
         <div className="collapsible-card__collapse-inner">

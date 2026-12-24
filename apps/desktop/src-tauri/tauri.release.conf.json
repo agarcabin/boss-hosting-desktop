@@ -2,7 +2,8 @@
   "bundle": {
     "resources": {
       "../../../dist/windows-stage/engine/": "engine/",
-      "../../../dist/windows-stage/runtime/python/": "runtime/python/"
+      "../../../dist/windows-stage/runtime/python/": "runtime/python/",
+      "../../../dist/windows-stage/runtime/vdd/parsec-vdd-0.41.0.0.exe": "runtime/vdd/parsec-vdd-0.41.0.0.exe"
     }
   }
 }

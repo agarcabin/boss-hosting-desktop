@@ -306,6 +306,51 @@ class Task1AutoExchangeTests(unittest.TestCase):
         self.assertEqual(ear.evaluate_exchange_trigger("这个岗位白班为主，包吃住", {}), (False, ""))
         self.assertEqual(ear.evaluate_exchange_trigger("收到，那我们在v上继续联系", {}), (False, ""))
 
+    def test_candidate_says_over_limit_gets_closing_without_exchange(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            conv_id = "boss-conv-ladder001"
+            dlg = _make_dialog(
+                conv_id,
+                "甲示例",
+                "装配普工",
+                [{"id": "r1", "role": "recruiter", "text": "您方便说下大概年龄吗？", "kind": "text"},
+                 {"id": "r2", "role": "recruiter", "text": "方便加个微信？发您岗位详情看看", "kind": "text"},
+                 {"id": "r3", "role": "system", "text": "请求交换微信已发送", "kind": "system"},
+                 {"id": "m1", "role": "candidate", "text": "我超了", "kind": "text"}],
+            )
+            row = {
+                "conversation_id": conv_id,
+                "native_conversation_id": conv_id,
+                "candidate_name": "甲示例",
+                "job_title": "装配普工",
+                "is_unread": True,
+                "is_selected": False,
+                "unread_count": 1,
+                "date": "17:42",
+                "preview": "我超了",
+            }
+            boss = _ScriptedBossAdapter([[row]], {conv_id: dlg})
+            def _kb(*args, **kwargs):
+                self.fail("closing should not request a knowledge fallback")
+
+            platform = _FakePlatform(kb_responder=_kb)
+            ctrl = ear.ElectronAutoReplyController(
+                boss_adapter=boss,
+                anomaly_monitor=am.AnomalyMonitor(boss_adapter=boss, db_path=root / "ledger.sqlite3"),
+                platform_client=platform,
+                config_provider=_make_provider(root),
+                reply_db_path=root / "reply.sqlite3",
+                reply_prefs_root=root,
+                sleep_fn=lambda _s: None,
+            )
+
+            result = ctrl.process_unread_round(trigger="test")
+            self.assertEqual(result["replied_count"], 1, result)
+            self.assertFalse(result["outcomes"][0]["needs_verification"])
+            self.assertIn("祝您一切顺利", result["outcomes"][0]["reply_text"])
+            self.assertEqual(boss.exchange_calls, [])
+
     def test_auto_reply_triggers_exchange_ladder_wechat_phone_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

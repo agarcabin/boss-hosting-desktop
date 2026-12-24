@@ -183,12 +183,26 @@ describe('0.3.1-beta.16 multi-slot schedule, clear manual reminders, and UI guar
       };
 
       const hostingHtml = renderToStaticMarkup(createElement(Hosting, hostingProps));
+      const draftHtml = renderToStaticMarkup(createElement(Hosting, {
+        ...hostingProps,
+        initialScheduleConfig: { ...hostingProps.initialScheduleConfig!, reply_scope: 'slots', status: undefined },
+      }));
+      assert.match(draftHtml, /尚未启动，点击「开始托管」后生效/);
+      assert.doesNotMatch(draftHtml, /schedule-slot-(greet|reply)-|等待下个时段|当前定时运行中/);
+      const footer = draftHtml.slice(draftHtml.indexOf('step2-start-footer'), draftHtml.indexOf('step2-start-btn'));
+      const other = draftHtml.slice(draftHtml.indexOf('hosting-schedule-panel'), draftHtml.indexOf('step2-start-footer'));
+      assert.match(other, /其他.*托管时禁止息屏.*收到交换方式时提醒我/s);
+      assert.doesNotMatch(footer, /收到交换方式时提醒我|托管时禁止息屏/);
+      assert.doesNotMatch(footer, /xiaoba-hint|重新检查/);
       // Schedule panel appears inside 岗位映射 directly above 开始托管 button (beta.17 Req 3)
       const schedIdx = hostingHtml.indexOf('data-testid="hosting-schedule-panel"');
       const startBtnIdx = hostingHtml.indexOf('step2-start-btn');
       assert.ok(schedIdx > 0 && startBtnIdx > schedIdx, 'schedule panel must render above step2-start-btn');
       assert.match(hostingHtml, /定时运行/);
       assert.match(hostingHtml, /添加时段/);
+      assert.doesNotMatch(hostingHtml, /schedule-slot-(greet|reply)-|schedule-slot-row__checks/);
+      assert.match(hostingHtml, /aria-pressed="true"[^>]*>全天回复/);
+      assert.match(hostingHtml, /时段内回复/);
       assert.match(hostingHtml, /当前定时运行中：09:00–12:00（打招呼 \+ 回复）/);
       assert.match(hostingHtml, /data-testid="hosting-clear-reminders-btn"/);
       assert.match(hostingHtml, /清空提醒/);
@@ -258,7 +272,10 @@ describe('0.3.1-beta.16 multi-slot schedule, clear manual reminders, and UI guar
     assert.equal(saved.enabled, true);
     assert.equal(saved.slots.length, 1);
 
+    assert.equal(saved.reply_scope, 'all_day');
+    await ipc.scheduleConfigSave({ reply_scope: 'slots' });
     const loaded = await ipc.scheduleConfigGet();
+    assert.equal(loaded.reply_scope, 'slots');
     assert.equal(loaded.enabled, true);
     assert.equal(loaded.slots[0]?.start_time, '09:00');
 
@@ -268,6 +285,7 @@ describe('0.3.1-beta.16 multi-slot schedule, clear manual reminders, and UI guar
     assert.equal(cleared.remaining_reply_takeovers, 0);
 
     const css = readFileSync(resolve(DESKTOP_ROOT, 'src/styles/app.css'), 'utf8');
+    assert.doesNotMatch(css.match(/\.step2-start-footer\s*\{[^}]*\}/)?.[0] ?? '', /position:\s*(sticky|fixed)/);
     assert.doesNotMatch(css, /transition\s*:\s*all\b/i, 'app.css must not use transition: all');
   });
 });

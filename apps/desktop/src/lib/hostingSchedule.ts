@@ -63,12 +63,14 @@ export function computeLocalScheduleSummary(
   slots: HostingScheduleSlot[],
   serverStatus?: HostingScheduleStatus | null,
   now: Date = new Date(),
+  scope: 'all_day' | 'slots' = 'slots',
 ): string {
   if (!enabled) return '定时运行未开启';
   if (serverStatus?.summary_text && serverStatus.enabled === enabled) {
     return serverStatus.summary_text;
   }
-  const activeEnabledSlots = slots.filter((s) => s.enabled !== false && validateScheduleSlot(s) === null);
+  const effective = scope === 'all_day' ? slots.map((slot) => ({ ...slot, reply_enabled: true })) : slots;
+  const activeEnabledSlots = effective.filter((s) => s.enabled !== false && validateScheduleSlot(s) === null);
   if (activeEnabledSlots.length === 0) {
     return '已开启定时运行，请至少添加一个有效时段';
   }
@@ -88,6 +90,7 @@ export function computeLocalScheduleSummary(
         : `${matched[0].start_time}–${matched[0].end_time} 等 ${matched.length} 个时段`;
     return `当前定时运行中：${label}（${formatScheduleModeLabel(greet, reply)}）`;
   }
+  if (scope === 'all_day') return '全天回复 · 仅在勾选的时段内打招呼';
   let bestDelta = Infinity;
   let bestSlot: HostingScheduleSlot | null = null;
   let bestTomorrow = false;

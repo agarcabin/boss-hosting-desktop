@@ -356,7 +356,33 @@ class AutoReplyIdentityTests(unittest.TestCase):
             self.assertTrue(all(d["ok"] and d["title_state"] == "present" for d in row_logs))
             self.assertEqual({d["identity_source"] for d in row_logs}, {"composite_position"})
 
-    def test_missing_title_hands_off_with_diagnosable_parser_fields(self):
+    def test_recalled_message_skips_only_one_conversation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            boss = _IdentityReplyBoss([
+                _row_item(conversation_id="conv-demo-1-r01", identity_source="composite_position",
+                          identity_conflict_source="shared_composite_key", identity_slot=1,
+                          bounds={"x": 60, "y": 100, "width": 300, "height": 60}),
+                _row_item(conversation_id="conv-demo-1-r02", identity_source="composite_position",
+                          identity_conflict_source="shared_composite_key", identity_slot=2,
+                          bounds={"x": 60, "y": 180, "width": 300, "height": 60}),
+            ])
+            opened = boss.open_chat_conversation
+            def recall(item, **kw):
+                dialog = opened(item, **kw)
+                if item["identity_slot"] == 1:
+                    dialog["all_messages"] = dialog["messages"] + [{"role": "system", "text": "你撤回了一条消息"}]
+                return dialog
+            boss.open_chat_conversation = recall
+            controller, platform = self._controller(boss, tmp, [])
+            result = controller.process_unread_round(trigger="test_poll")
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["outcomes"][0]["reason"], "message_recalled")
+            self.assertEqual(result["replied_count"], 1)
+            self.assertEqual(len(platform.kb_queries), 1)
+            self.assertEqual(len(boss.sent_batches), 1)
+            self.assertEqual(controller._stats["handoffs"], 0)
+
+    def test_missing_title_skips_with_diagnosable_parser_fields(self):
         with tempfile.TemporaryDirectory() as tmp:
             boss = _IdentityReplyBoss([
                 _row_item(
@@ -374,7 +400,7 @@ class AutoReplyIdentityTests(unittest.TestCase):
             logs: list[str] = []
             controller, platform = self._controller(boss, tmp, logs)
             result = controller.process_unread_round(trigger="test_poll")
-            self.assertEqual([(o["action"], o["reason"]) for o in result["outcomes"]], [("manual", "missing_job_title")])
+            self.assertEqual([(o["action"], o["reason"]) for o in result["outcomes"]], [("skipped", "missing_job_title")])
             self.assertEqual(platform.kb_queries, [])
             self.assertEqual(boss.sent_batches, [])
             diagnostics = diagnostics_from(logs)

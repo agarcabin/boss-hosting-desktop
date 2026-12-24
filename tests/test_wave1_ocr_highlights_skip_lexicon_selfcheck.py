@@ -278,6 +278,15 @@ class TestResumeHighlightsAndCosUpload(unittest.TestCase):
             item = res["items"][0]
             self.assertEqual(item["resume_image_path"], img_path)
             self.assertEqual(item["resume_highlights"], hl)
+            filtered = hr_job.evaluate_card_list_filters(["期望 10-12K"], {
+                "expected_salary_min": 5, "expected_salary_max": 8,
+            })
+            loop._ledger_record_candidate(
+                "cand-filter", status="skipped", reason=filtered["reason"],
+                filter_detail=filtered["detail_zh"], duration_seconds=0.0,
+            )
+            records = server._rpc_run_greeting_records({"scope": "all"})["items"]
+            self.assertIn(filtered["detail_zh"], [r["reason_zh"] for r in records])
             server.stop_retry_flush_worker()
 
 
@@ -509,7 +518,8 @@ class TestSelfCheckOrderAndFetchTimingBaseline(unittest.TestCase):
             server.boss.fetch_published_jobs = Mock(return_value={
                 "ok": True,
                 "code": "ok",
-                "source": "job_management",
+                # Exclude the synthetic fetch from the manual-fetch samples asserted below.
+                "source": "mock",
                 "sources": ["job_management"],
                 "account_label": "测试账号",
                 "jobs": [{
@@ -569,6 +579,29 @@ class TestSelfCheckOrderAndFetchTimingBaseline(unittest.TestCase):
             self.assertFalse(fetch_events[-1]["active"])
             self.assertTrue(any((e.get("boss_window") or {}).get("hwnd") == 0x12345 for e in fetch_events))
             self.assertIn("recommended_duration_ms", fetch_events[0]["timing_baseline"])
+            steps = [e for e in fetch_events if e["phase"] == "progress"]
+            self.assertTrue(0 < steps[0]["progress"] <= 0.05)
+            self.assertEqual([e["progress"] for e in steps], sorted(e["progress"] for e in steps))
+            self.assertTrue(all(0 <= e["progress"] < 1 for e in steps))
+            self.assertTrue(all(e["progress"] < 0.5 for e in steps if e["stage_label"] == "读取岗位"))
+            self.assertGreaterEqual(steps[-1]["progress"], 0.9)
+            self.assertTrue(report["ok"], report["check_items"])
+            self.assertEqual(server._self_check_durations_ms, [fetch_events[-1]["duration_ms"]])
+
+            # A failed startup check must not animate to success or skew future estimates.
+            events.clear()
+            server.boss.fetch_published_jobs.return_value = {"ok": False, "jobs": [], "source": "mock"}
+            def ready():
+                self.assertFalse(any(m == "event.boss_jobs_fetch_state" for m, _ in events))
+                return True
+            with patch.object(server, "emit_event", side_effect=_cap), \
+                    patch.object(server, "_wait_startup_workbench", side_effect=ready) as wait:
+                failed = server._rpc_system_self_check({"startup": True, "check_updates": False})
+            wait.assert_called_once()
+            self.assertFalse(failed["ok"])
+            self.assertFalse(server._rpc_system_self_check_status({})["ok"])
+            self.assertFalse([p for m, p in events if m == "event.boss_jobs_fetch_state"][-1]["ok"])
+            self.assertEqual(server._self_check_durations_ms, [fetch_events[-1]["duration_ms"]])
 
             # Verify moving-average timing persistence across restarts
             stats1 = server._record_fetch_jobs_timing(3200, ok=True)
@@ -579,7 +612,7 @@ class TestSelfCheckOrderAndFetchTimingBaseline(unittest.TestCase):
             self.assertEqual(stats3["sample_count"], 3)
             self.assertEqual(stats3["avg_ms"], 4000)
             self.assertEqual(stats3["median_ms"], 4000)
-            self.assertEqual(stats3["recommended_duration_ms"], 4600)
+            self.assertEqual(stats3["recommended_duration_ms"], 4133)
 
             server2 = SidecarServer(
                 bearer_token="e" * 64,
@@ -590,6 +623,7 @@ class TestSelfCheckOrderAndFetchTimingBaseline(unittest.TestCase):
                 auto_start_monitor=False,
             )
             reloaded = server2._fetch_jobs_timing_stats()
+            self.assertEqual(server2._self_check_durations_ms, [fetch_events[-1]["duration_ms"]])
             self.assertEqual(reloaded["sample_count"], 3)
             self.assertEqual(reloaded["avg_ms"], 4000)
             server.stop_retry_flush_worker()

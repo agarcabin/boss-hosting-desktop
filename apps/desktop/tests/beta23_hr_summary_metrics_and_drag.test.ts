@@ -482,9 +482,20 @@ describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics 
           onNotify: () => {},
         }),
       );
-      assert.match(panelHtml, /可拖拽调整打招呼顺序，将按从上往下依次打满目标后再切下一岗/);
+      assert.match(panelHtml, /拖动卡片顶部调整打招呼顺序/);
+      assert.doesNotMatch(panelHtml, /本机企业/);
+      assert.equal((panelHtml.match(/本机岗位/g) ?? []).length, 4);
+      assert.equal((panelHtml.match(/映射岗位/g) ?? []).length, 4);
+      assert.ok(panelHtml.indexOf('本机岗位') < panelHtml.indexOf('映射岗位'));
+      assert.ok(panelHtml.indexOf('映射岗位') < panelHtml.indexOf('class="boss-map-row__field-lbl">云端企业'));
       assert.equal((panelHtml.match(/class="boss-map-drag-handle"/g) ?? []).length, 4);
       assert.match(panelHtml, /⋮⋮/);
+      const selectors = panelHtml.match(/<button[^>]*role="combobox"[^>]*>/g) ?? [];
+      assert.equal(selectors.length, 8);
+      for (const [index, trigger] of selectors.entries()) {
+        assert.match(trigger, /aria-haspopup="listbox"/);
+        assert.match(trigger, index % 2 === 0 ? /选择云端企业/ : /选择云端岗位/);
+      }
     } finally {
       await vite.close();
     }

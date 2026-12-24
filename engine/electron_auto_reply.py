@@ -450,7 +450,7 @@ _CHAT_DIAGNOSTIC_REASONS = frozenset({
     "conversation_id_mismatch", "missing_candidate_identity", "missing_job_identity",
     "missing_conversation_id", "anomaly:human_verification_required", "anomaly:login_expired",
     "boss_app_error", "anomaly:boss_app_error", "boss_error_dialog_blocks_chat_pane",
-    "send_receipt_unconfirmed", "conversation_changed_during_send",
+    "message_recalled", "send_receipt_unconfirmed", "conversation_changed_during_send",
     "conversation_changed_before_send", "conversation_changed_before_submit",
     "chat_editor_write_failed", "chat_submit_unavailable",
     "chat_editor_not_found", "chat_send_button_not_found",
@@ -646,6 +646,7 @@ class ElectronAutoReplyController:
         self._pending_retry_max_attempts: int = 3
         self._failed_conversation_cooldowns: dict[str, dict[str, Any]] = {}
         self._failed_conversation_cooldown_s: float = 75.0
+        self.last_empty_poll = None
         self._exchange_counts_cache: dict[str, dict[str, int]] = {}
         self._stats: dict[str, int] = {
             "scanned_rounds": 0,
@@ -1799,6 +1800,13 @@ class ElectronAutoReplyController:
             exchange_result=exchange_result,
             existing=exchange_flags,
         )
+        # A successful exchange can become visible only after the reply.
+        # Re-extract from the live receipt without reusing cached flags.
+        if name_owner and name_source and name_source.get("ok") and not name_source.get("native_identity_conflict"):
+            with contextlib.suppress(Exception):
+                live = extract_dialog_exchange_details(name_source, exchange_result=exchange_result)
+                if live.get("exchanged_phone") or live.get("exchanged_wechat"):
+                    self.platform_client.notify_xiaoba(name_source, live, candidate_owner=name_owner)
         norm_reply_source = record_linking.normalize_reply_source(
             reply_source,
             question_summary=question_summary,
@@ -2304,6 +2312,10 @@ class ElectronAutoReplyController:
         }
         with contextlib.suppress(Exception):
             obs_details = extract_dialog_exchange_details(dialog)
+            # Use only evidence on the live conversation, never the historical contact cache.
+            if eff_name_owner and (obs_details.get("exchanged_phone") or obs_details.get("exchanged_wechat")):
+                with contextlib.suppress(Exception):
+                    self.platform_client.notify_xiaoba(dialog, obs_details, candidate_owner=eff_name_owner)
             if any(
                 bool(obs_details.get(k))
                 for k in (
@@ -3378,6 +3390,16 @@ class ElectronAutoReplyController:
         with self._state_lock:
             self._failed_conversation_cooldowns.pop(cid, None)
 
+    def _skip_technical(self, reason, *ids):
+        for cid in set(ids):
+            if cid:
+                self._clear_pending_retry_conversation(cid)
+                self._record_failed_conversation_cooldown(cid, reason=reason)
+        with self._state_lock:
+            self._stats["skipped"] += 1
+        self._log("warning", f"已跳过当前会话，继续托管 skip_issue={reason}")
+        return {"ok": False, "action": "skipped", "reason": reason, "technical_skip": True}
+
     def _execute_dialog_reply(
         self,
         dialog: dict[str, Any],
@@ -3480,7 +3502,12 @@ class ElectronAutoReplyController:
             self._log("warning", msg)
             return {"ok": False, "action": "skipped", "reason": "conversation_closed", "message": msg}
 
+        if not preview_only and not force and be.latest_turn_recalled(dialog):
+            return self._skip_technical("message_recalled", conv_id)
+
         if draft and not preview_only:
+            if not force:
+                return self._skip_technical("human_draft_present", conv_id)
             log_request(ok=False, reason="human_draft_present")
             msg = f"检测到聊天输入框内已有人工草稿（{alias}），为避免误发已保留草稿"
             self._log("warning", msg)
@@ -3811,6 +3838,8 @@ class ElectronAutoReplyController:
                 }
 
             if current is not None:
+                if not preview_only and not force and be.latest_turn_recalled(current):
+                    return self._skip_technical("message_recalled", conv_id)
                 matched, reason = be._chat_dialog_matches_expected(
                     current, expected_name=candidate_name, expected_job=job_title,
                     expected_conv_id=pane_conversation_id, require_native_ids=True, **native_identity,
@@ -3818,6 +3847,8 @@ class ElectronAutoReplyController:
                 if target_row and be._chat_native_conflict(target_row, current):
                     matched, reason = False, "conversation_id_mismatch"
                 if not current.get("ok") or not matched:
+                    if not preview_only and not force and current.get("ok"):
+                        return self._skip_technical("conversation_mismatch", conv_id)
                     return {
                         "ok": False,
                         "action": "manual",
@@ -3967,16 +3998,20 @@ class ElectronAutoReplyController:
                             "sent_texts": partial_sent,
                             "recorded_at": self._monotonic(),
                         }
-                        self._stats["handoffs"] += 1
-                    self._persist_handoff(
-                        conversation_id=conv_id,
-                        candidate_alias=alias,
-                        job_title=job_title,
-                        question_summary=question,
-                        reason=f"发送回执待人工核对（{err_reason}），已锁定该轮防重避免重复发信",
-                        name_source=dialog,
-                        name_owner=name_owner,
-                    )
+                    if not force:
+                        self._skip_technical("reply_receipt_unconfirmed", conv_id)
+                    else:
+                        with self._state_lock:
+                            self._stats["handoffs"] += 1
+                        self._persist_handoff(
+                            conversation_id=conv_id,
+                            candidate_alias=alias,
+                            job_title=job_title,
+                            question_summary=question,
+                            reason=f"发送回执待人工核对（{err_reason}），已锁定该轮防重避免重复发信",
+                            name_source=dialog,
+                            name_owner=name_owner,
+                        )
                 if send_res.get("frozen") or err_reason.startswith("anomaly:"):
                     active_al = send_res.get("active_alert") or self.anomaly_monitor.active_alert_dict()
                     msg = f"分段发送期间检测到异常/人机验证（{err_reason}），已立即阻断后续发送并冻结"
@@ -4007,6 +4042,8 @@ class ElectronAutoReplyController:
                         "question_summary": llm_client.redact_pii(question)[:160],
                         "message": msg,
                     }
+                if not pending_verification and not force and err_reason == "message_recalled":
+                    return self._skip_technical("message_recalled", conv_id)
                 if not pending_verification and err_reason in (
                     "conversation_changed_before_send", "conversation_changed_before_submit",
                     "conversation_selection_mismatch", "conversation_account_mismatch",
@@ -4014,6 +4051,8 @@ class ElectronAutoReplyController:
                 ):
                     detail = _chat_diagnostic_reason(send_res.get("detail_reason") or err_reason)
                     self._log_job_diagnostic(trace_id, "before_send", ok=False, reason=detail)
+                    if not force:
+                        return self._skip_technical("conversation_mismatch", conv_id)
                     msg = "发送前无法重新确认会话身份，已转人工处理"
                     self._log("warning", msg)
                     with self._state_lock:
@@ -4170,6 +4209,8 @@ class ElectronAutoReplyController:
     ) -> dict[str, Any]:
         """Scan BOSS「消息」unread conversations and reply to all eligible threads in one round."""
         with self.ui_lock:
+            if trigger == "standalone_poll":
+                self.last_empty_poll = None
             if cancel_check_fn is not None:
                 creason = cancel_check_fn()
                 if creason:
@@ -4364,9 +4405,7 @@ class ElectronAutoReplyController:
                     parser=diagnostics,
                 )
                 if not identity_ok:
-                    msg = f"会话列表项缺少稳定身份标识（{alias}），已转人工处理"
-                    self._log("warning", msg)
-                    outcomes.append({"ok": False, "action": "manual", "reason": "conversation_identity_incomplete", "message": msg})
+                    outcomes.append(self._skip_technical("conversation_identity_incomplete", row_conv_id))
                     continue
 
                 self._observe_chat_name(name_owner, item)
@@ -4400,20 +4439,7 @@ class ElectronAutoReplyController:
                         has_preview=bool(str(item.get("preview") or "").strip()),
                     )
                     self._clear_pending_retry_conversation(row_conv_id)
-                    with self._state_lock:
-                        self._stats["handoffs"] += 1
-                    msg = "会话缺少职位标题，禁止静默回退其他岗位映射，已转人工处理"
-                    self._persist_handoff(
-                        conversation_id=row_conv_id,
-                        candidate_alias=alias,
-                        job_title="未识别岗位",
-                        question_summary=str(item.get("preview") or item.get("snippet") or "")[:160],
-                        reason="会话缺少岗位标题，禁止串岗自动回复",
-                        name_source=item,
-                        name_owner=name_owner,
-                    )
-                    self._log("warning", msg)
-                    outcomes.append({"ok": False, "action": "manual", "reason": "missing_job_title", "candidate_alias": alias, "message": msg})
+                    outcomes.append(self._skip_technical("missing_job_title", row_conv_id))
                     continue
 
                 mapping_info = self._resolve_job_mapping(
@@ -4424,20 +4450,7 @@ class ElectronAutoReplyController:
                     if mapping_info.get("unmapped_reason") == "job_closed":
                         self._log("info", f"跳过已下架岗位会话：{alias}（{row_job}）")
                         continue
-                    with self._state_lock:
-                        self._stats["handoffs"] += 1
-                    msg = f"会话 {alias}（{row_job}）未匹配到明确云端岗位映射，禁止回退默认岗位，已转人工处理"
-                    self._persist_handoff(
-                        conversation_id=row_conv_id,
-                        candidate_alias=alias,
-                        job_title=row_job,
-                        question_summary=str(item.get("preview") or item.get("snippet") or "")[:160],
-                        reason=f"岗位「{row_job}」未绑定云端映射，禁止串岗自动回复",
-                        name_source=item,
-                        name_owner=name_owner,
-                    )
-                    self._log("warning", msg)
-                    outcomes.append({"ok": False, "action": "manual", "reason": "job_not_mapped", "candidate_alias": alias, "job_title": row_job, "message": msg})
+                    outcomes.append(self._skip_technical("job_not_mapped", row_conv_id))
                     continue
 
                 if not mapping_info.get("reply_enabled"):
@@ -4499,17 +4512,7 @@ class ElectronAutoReplyController:
                             "candidate_alias": alias, "job_title": row_job, "active_alert": alert, "message": msg,
                         })
                         break
-                    self._record_failed_conversation_cooldown(row_conv_id, reason=open_reason)
-                    self._log("warning", f"未能打开目标会话 {alias}（已拦截防错发）：{_chat_diagnostic_reason(open_reason)}")
-                    outcomes.append(
-                        {
-                            "ok": False,
-                            "action": "manual",
-                            "reason": open_reason,
-                            "candidate_alias": alias,
-                            "job_title": row_job,
-                        }
-                    )
+                    outcomes.append(self._skip_technical("conversation_open_failed", row_conv_id))
                     continue
 
                 # Strict post-open identity verification: dialog MUST match the clicked row item!
@@ -4535,19 +4538,7 @@ class ElectronAutoReplyController:
                             cancel_check_fn=cancel_check_fn,
                             trigger="opened_mismatch",
                         )
-                    msg = f"打开会话后右侧窗口身份与目标不一致（{alias}：{mismatch_reason}），已立即中止发送"
-                    self._log("warning", msg)
-                    outcomes.append(
-                        {
-                            "ok": False,
-                            "action": "manual",
-                            "reason": "conversation_mismatch",
-                            "detail_reason": mismatch_reason,
-                            "candidate_alias": alias,
-                            "job_title": row_job,
-                            "message": msg,
-                        }
-                    )
+                    outcomes.append(self._skip_technical("conversation_mismatch", row_conv_id))
                     continue
 
                 dlg_conv_id = str(dialog.get("conversation_id") or row_conv_id).strip()
@@ -4563,18 +4554,7 @@ class ElectronAutoReplyController:
                 if not dlg_job or dlg_job in be._PLACEHOLDER_CHAT_JOB_TITLES:
                     self._clear_pending_retry_conversation(row_conv_id)
                     self._clear_pending_retry_conversation(dlg_conv_id)
-                    with self._state_lock:
-                        self._stats["handoffs"] += 1
-                    self._persist_handoff(
-                        conversation_id=dlg_conv_id,
-                        candidate_alias=alias,
-                        job_title=row_job,
-                        question_summary="",
-                        reason="右侧对话窗口缺少明确职位标识，已转人工处理",
-                        name_source=dialog,
-                        name_owner=name_owner,
-                    )
-                    outcomes.append({"ok": False, "action": "manual", "reason": "missing_job_identity", "candidate_alias": alias})
+                    outcomes.append(self._skip_technical("missing_job_identity", row_conv_id, dlg_conv_id))
                     continue
 
                 # Re-resolve mapping if dialog header revealed full (untruncated) job title; NEVER keep stale mapping on miss!
@@ -4588,20 +4568,7 @@ class ElectronAutoReplyController:
                         if mapping_info.get("unmapped_reason") == "job_closed":
                             self._log("info", f"跳过已下架岗位会话：{alias}（{dlg_job}）")
                             continue
-                        with self._state_lock:
-                            self._stats["handoffs"] += 1
-                        msg = f"会话右侧完整岗位「{dlg_job}」未绑定云端映射，已转人工处理防止串岗"
-                        self._persist_handoff(
-                            conversation_id=dlg_conv_id,
-                            candidate_alias=alias,
-                            job_title=dlg_job,
-                            question_summary="",
-                            reason=msg,
-                            name_source=dialog,
-                            name_owner=name_owner,
-                        )
-                        self._log("warning", msg)
-                        outcomes.append({"ok": False, "action": "manual", "reason": "job_not_mapped", "candidate_alias": alias, "job_title": dlg_job, "message": msg})
+                        outcomes.append(self._skip_technical("job_not_mapped", row_conv_id, dlg_conv_id))
                         continue
                     if not mapping_info.get("reply_enabled"):
                         self._clear_pending_retry_conversation(row_conv_id)
@@ -4633,7 +4600,7 @@ class ElectronAutoReplyController:
                 elif res.get("action") in ("skipped", "manual", "unconfirmed") or res.get("pending_verification"):
                     self._clear_pending_retry_conversation(row_conv_id)
                     self._clear_pending_retry_conversation(dlg_conv_id)
-                    if res.get("action") == "skipped":
+                    if res.get("action") == "skipped" and not res.get("technical_skip"):
                         self._clear_failed_conversation_cooldown(row_conv_id)
                         self._clear_failed_conversation_cooldown(dlg_conv_id)
                 elif was_unread_or_retry and not res.get("sent_texts"):
@@ -4940,6 +4907,8 @@ class ElectronAutoReplyController:
                     )
                     if run_cancel.is_set():
                         break
+                    if res.get("ok") and res.get("badge_count") == 0 and res.get("unread_count") == 0 and not res.get("outcomes"):
+                        self.last_empty_poll = time.monotonic()
                     if str(res.get("reason") or "").startswith("anomaly:"):
                         with self._state_lock:
                             if not run_cancel.is_set() and self._thread is current:

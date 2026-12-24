@@ -359,6 +359,7 @@ class Beta5BossHistoryDiagnosticsAndFlushTests(unittest.TestCase):
         client._performance_owner.return_value = "owner-1"
         person = ("owner-1", 1)
         client.operation_person_stamp.return_value = person
+        client._performance_request = client._request_json
         client._request_json.side_effect = PlatformClientError(
             "平台返回错误（organization_assignment_required / HTTP 403）",
             status_code=403,

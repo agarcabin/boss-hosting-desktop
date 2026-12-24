@@ -33,6 +33,8 @@ import config_provider as cp  # noqa: E402
 import electron_auto_reply as ear  # noqa: E402
 import hosting_schedule as hs  # noqa: E402
 import ledger  # noqa: E402
+from hosting_sidecar import protocol
+import platform_client as platform_mod
 import manual_reminders as mr  # noqa: E402
 import run_admission  # noqa: E402
 import secrets_dpapi  # noqa: E402
@@ -177,6 +179,194 @@ class FakeWalker:
 
 
 class TestHostingScheduleEngine(unittest.TestCase):
+    def test_edit_is_draft_until_explicit_start_in_both_reply_modes(self):
+        for scope in ("slots", "all_day"):
+            with self.subTest(scope=scope), tempfile.TemporaryDirectory() as td:
+                srv = _make_server(Path(td))
+                srv._schedule_can_operate_account = lambda: True
+                srv._has_blocking_anomaly_for_schedule = lambda: False
+                srv._current_hosting_runtime_state = lambda: ("idle", None)
+                srv._schedule_prepare_jobs = MagicMock(return_value=None)
+                srv._schedule_start_mode = MagicMock()
+                def tick(hour):
+                    return srv.check_hosting_schedule_tick(now=datetime(2026,12,23,hour,30,tzinfo=CN_TZ))
+                cfg = dict(enabled=True, reply_scope=scope, slots=[dict(id="am",start_time="09:00",end_time="11:00")])
+                draft = srv._rpc_schedule_config_save(cfg)
+                self.assertTrue(draft["enabled"])
+                self.assertFalse(draft["status"]["armed"])
+                self.assertFalse(draft["status"]["active"])
+                self.assertIsNone(draft["status"]["next_slot"])
+                for hour in (8,9,10,12):
+                    self.assertEqual(tick(hour)["action"], "disabled")
+                srv._schedule_prepare_jobs.assert_not_called()
+                srv._schedule_start_mode.assert_not_called()
+                self.assertTrue(srv._rpc_schedule_config_save(dict(cfg, start_now=True))["status"]["armed"])
+                tick(8)
+                if scope == "slots":
+                    srv._schedule_start_mode.assert_not_called()
+                else:
+                    self.assertEqual(srv._schedule_start_mode.call_args.args[0], "reply_only")
+                tick(10)
+                self.assertEqual(srv._schedule_start_mode.call_args.args[0], "combined")
+                cfg["slots"][0]["start_time"] = "08:00"
+                srv._rpc_schedule_config_save(cfg)
+                self.assertEqual(tick(10)["action"], "disabled")
+
+    def test_cold_schedule_waits_for_check_then_rechecks_end_time_after_refresh(self):
+        with tempfile.TemporaryDirectory() as td:
+            server = _make_server(Path(td))
+            server.anomaly_monitor.active_alert_dict = lambda: None
+            server._rpc_schedule_config_save(dict(enabled=True, start_now=True, reply_scope="slots",
+                slots=[dict(id="am", start_time="06:00", end_time="09:00")]))
+            server._schedule_start_mode = MagicMock()
+            def fetch(params):
+                server._published_jobs = [{"title": "示例岗位", "status": "active"}]
+                server._published_jobs_date = platform_mod._china_today_iso()
+                return {"ok": True}
+            server._rpc_boss_fetch_published_jobs = MagicMock(side_effect=fetch)
+            before = datetime(2026, 12, 23, 8, 59, 57, tzinfo=CN_TZ)
+            server.is_self_check_running = lambda: True
+            self.assertEqual(server.check_hosting_schedule_tick(now=before)["action"], "self_check_pending")
+            server._rpc_boss_fetch_published_jobs.assert_not_called()
+            server.is_self_check_running = lambda: False
+            self.assertEqual(server.check_hosting_schedule_tick(now=before)["action"], "refresh_jobs")
+            server._rpc_boss_fetch_published_jobs.assert_called_once()
+            self.assertEqual(server.check_hosting_schedule_tick(now=before+timedelta(seconds=5))["action"], "idle")
+            server._schedule_start_mode.assert_not_called()
+
+    def test_schedule_failed_fetch_backoff_and_specific_private_diagnostics(self):
+        with tempfile.TemporaryDirectory() as td:
+            server = _make_server(Path(td))
+            server.anomaly_monitor.active_alert_dict = lambda: None
+            server._rpc_schedule_config_save(dict(enabled=True, start_now=True, reply_scope="slots",
+                slots=[dict(id="am", start_time="06:00", end_time="09:00")]))
+            server._rpc_boss_fetch_published_jobs = MagicMock(return_value={"ok":False})
+            before = datetime(2026, 12, 23, 8, 59, 57, tzinfo=CN_TZ)
+            tick = lambda: server.check_hosting_schedule_tick(now=before)
+            self.assertEqual(tick()["reason"], "schedule_fetch_failed")
+            self.assertEqual(tick()["action"], "refresh_pending")
+            server._rpc_boss_fetch_published_jobs.assert_called_once()
+            server._published_jobs = [{"title":"sensitive-title"}]
+            server._published_jobs_date = platform_mod._china_today_iso()
+            server._schedule_start_mode = MagicMock(side_effect=protocol.ProtocolError(
+                protocol.FAILED_PRECONDITION, "no_hosting_action_selected", {"message":"sensitive-payload"}))
+            self.assertEqual(tick()["reason"], "no_hosting_action_selected")
+            self.assertIn("招呼目标", tick()["status"]["notice"])
+            server._schedule_start_mode.side_effect = protocol.ProtocolError(
+                protocol.FAILED_PRECONDITION, "sensitive-internal-error")
+            tick()
+            lines = [e["message"] for e in server._snapshot_logs() if e["component"] == "schedule"]
+            self.assertEqual(sum("reason=no_hosting_action_selected" in line for line in lines), 1)
+            self.assertIn("code=-32020", str(lines))
+            self.assertNotIn("sensitive", str(lines))
+
+    def test_all_day_reply_boundaries_and_manual_stop_across_midnight(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "schedule.json"
+            store = hs.HostingScheduleStore(path)
+            slot = dict(id="am", start_time="06:00", end_time="09:00",
+                        greet_enabled=True, reply_enabled=False)
+            self.assertEqual(store.get_config("new")["reply_scope"], "all_day")
+            saved, err = store.save_config("new", enabled=True, armed=True, slots=[slot])
+            self.assertIsNone(err)
+            self.assertEqual(saved["reply_scope"], "all_day")
+            store = hs.HostingScheduleStore(path)
+
+            def at(day, h, m=0):
+                return datetime(2026, 12, day, h, m, tzinfo=CN_TZ)
+
+            def status(day, h, m=0):
+                return store.evaluate("new", now=at(day, h, m))
+
+            self.assertEqual(status(22, 23)["mode"], "reply_only")
+            self.assertFalse(status(22, 23)["in_window"])
+            self.assertTrue(status(22, 23)["next_greet"]["is_tomorrow"])
+            self.assertEqual(status(23, 5, 59)["mode"], "reply_only")
+            self.assertEqual(status(23, 6)["mode"], "combined")
+            self.assertEqual(status(23, 8, 59)["mode"], "combined")
+            self.assertEqual(status(23, 9)["mode"], "reply_only")
+            store.mark_manual_stop("new", now=at(23, 18))
+            self.assertTrue(status(24, 0)["manual_stopped_current"])
+            self.assertFalse(status(24, 5, 59)["active"])
+            self.assertEqual(status(24, 6)["mode"], "combined")
+            store.mark_manual_stop("new", now=at(24, 7))
+            self.assertFalse(status(24, 9)["active"])
+            self.assertEqual(status(25, 6)["mode"], "combined")
+            store.save_config("new", enabled=True, armed=True, slots=[slot], reply_scope="slots")
+            self.assertEqual(status(25, 6)["mode"], "greeting_only")
+            self.assertFalse(status(25, 9)["active"])
+            self.assertFalse(store.get_config("new")["slots"][0]["reply_enabled"])
+            self.assertIsNotNone(store.save_config("new", enabled=True, armed=True, slots=[], reply_scope="bad")[1])
+
+    def test_legacy_enabled_plan_is_not_silently_extended(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "schedule.json"
+            slot = dict(start_time="22:00", end_time="02:00")
+            path.write_text(json.dumps({"accounts": {"old": {"enabled": True, "slots": [slot]}}}))
+            store = hs.HostingScheduleStore(path)
+            self.assertEqual(store.get_config("old")["reply_scope"], "slots")
+            self.assertEqual(store.get_config("other")["reply_scope"], "all_day")
+            self.assertFalse(store.evaluate("old", now=datetime(2026, 12, 23, 2))["active"])
+            self.assertFalse(store.evaluate("old", now=datetime(2026, 12, 23, 1))["active"])
+
+    def test_all_day_scheduler_switches_and_respects_handoff_and_disable(self):
+        with tempfile.TemporaryDirectory() as td:
+            server = _make_server(Path(td))
+            server._published_jobs_date = platform_mod._china_today_iso()
+            server._published_jobs = [{"title": "示例岗位"}]
+            state = ["idle", None]
+            events = []
+            def start(mode, **kwargs):
+                events.append(mode)
+                state[:] = ["running", mode]
+                server._schedule_managed_mode = mode
+                server._schedule_managed_run = True
+            def stop(**kwargs):
+                events.append("stop")
+                state[:] = ["idle", None]
+            server._current_hosting_runtime_state = lambda: tuple(state)
+            server._schedule_start_mode = start
+            server._schedule_stop_current_hosting = stop
+            server.anomaly_monitor.active_alert_dict = lambda: None
+            def tick(hour, minute=0):
+                return server.check_hosting_schedule_tick(now=datetime(2026, 12, 23, hour, minute, tzinfo=CN_TZ))
+            payload = dict(enabled=True, start_now=True, reply_scope="all_day",
+                           slots=[dict(id="am", start_time="06:00", end_time="09:00")])
+            self.assertEqual(server._rpc_schedule_config_save(payload)["reply_scope"], "all_day")
+            self.assertEqual(tick(5, 59)["mode"], "reply_only")
+            self.assertEqual(tick(6)["mode"], "combined")
+            self.assertEqual(tick(9)["mode"], "reply_only")
+            self.assertEqual(events, ["reply_only", "stop", "combined", "stop", "reply_only"])
+            server._rpc_schedule_config_save({"enabled": False})
+            tick(10)
+            self.assertEqual(events[-1], "stop")
+            server._rpc_schedule_config_save(payload)
+            tick(6)
+            state[:] = ["running", "reply_only"]
+            self.assertEqual(tick(7)["action"], "already_running")
+            self.assertEqual(events[-1], "combined")
+
+    def test_next_day_refresh_finishes_before_any_greeting(self):
+        with tempfile.TemporaryDirectory() as td:
+            server = _make_server(Path(td))
+            server.anomaly_monitor.active_alert_dict = lambda: None
+            server._published_jobs_date = "2020-01-01"
+            server._rpc_schedule_config_save(dict(enabled=True, start_now=True, reply_scope="all_day",
+                slots=[dict(id="am", start_time="06:00", end_time="09:00")]))
+            called = []
+            def fetch(params):
+                called.append("fetch")
+                server._published_jobs_date = platform_mod._china_today_iso()
+                server._published_jobs = [{"title": "示例岗位"}]
+                return {"ok": True}
+            server._rpc_boss_fetch_published_jobs = fetch
+            server._schedule_start_mode = lambda mode, **kwargs: called.append(mode)
+            tick = server.check_hosting_schedule_tick(now=datetime(2026, 12, 23, 6, tzinfo=CN_TZ))
+            self.assertEqual(tick["action"], "refresh_jobs")
+            self.assertEqual(called, ["fetch"])
+            self.assertTrue(server._hosting_sched_wake.is_set())
+
+
     def test_validation_persistence_and_overlapping_mode_merge(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "hosting_schedule.json"
@@ -203,7 +393,8 @@ class TestHostingScheduleEngine(unittest.TestCase):
             # Valid overlapping slots: slot1 (09:00-12:00 greet only) + slot2 (10:00-11:00 reply only)
             saved, err = store.save_config(
                 "acct-1",
-                enabled=True,
+                enabled=True, armed=True,
+                reply_scope="slots",
                 slots=[
                     {"id": "s1", "enabled": True, "start_time": "09:00", "end_time": "12:00", "greet_enabled": True, "reply_enabled": False},
                     {"id": "s2", "enabled": True, "start_time": "10:00", "end_time": "11:00", "greet_enabled": False, "reply_enabled": True},
@@ -239,6 +430,8 @@ class TestHostingScheduleEngine(unittest.TestCase):
     def test_scheduler_transitions_manual_stop_and_anomaly_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             server = _make_server(Path(td))
+            server._published_jobs_date = platform_mod._china_today_iso()
+            server._published_jobs = [{"title": "示例岗位"}]
             started_modes: list[str] = []
             stopped_reasons: list[str] = []
             runtime = {"phase": "idle", "mode": None}
@@ -266,6 +459,8 @@ class TestHostingScheduleEngine(unittest.TestCase):
             res = server._rpc_schedule_config_save(
                 {
                     "enabled": True,
+                    "start_now": True,
+                    "reply_scope": "slots",
                     "slots": [
                         {"id": "am", "enabled": True, "start_time": "09:00", "end_time": "11:00", "greet_enabled": True, "reply_enabled": True},
                         {"id": "pm", "enabled": True, "start_time": "11:00", "end_time": "12:00", "greet_enabled": False, "reply_enabled": True},

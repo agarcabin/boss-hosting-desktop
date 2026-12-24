@@ -104,6 +104,40 @@ def same_session(pid):
     return session(pid) == session(os.getpid())
 
 
+# Let a relaunch replace a process without treating a transient empty snapshot as exit.
+EXIT_CONFIRM_SECONDS = 0.20
+
+
+def wait_for_processes(pids, timeout_ms=1500):
+    """Sleep until all observed Electron processes end or it is time to rescan.
+
+    Return False on a handle race or access failure so the caller falls back to
+    polling. A signalled handle is a wakeup, never proof of an empty session.
+    """
+    if os.name != "nt" or not 1 <= len(pids) <= 64:
+        return False
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    wait = kernel.WaitForMultipleObjects
+    wait.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL, wintypes.DWORD]
+    wait.restype = wintypes.DWORD
+    handles = []
+    try:
+        for pid in pids:
+            handle = kernel.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE only
+            if not handle:
+                return False
+            handles.append(handle)
+        array = (wintypes.HANDLE * len(handles))(*handles)
+        return wait(len(handles), array, True, timeout_ms) in (0, 0x102)  # signalled or timeout
+    finally:
+        for handle in handles:
+            kernel.CloseHandle(handle)
+
+
 class ExitWatch:
     def __init__(self):
         self.seen = False
@@ -118,5 +152,5 @@ class ExitWatch:
         elif self.seen:
             if self.missing_since is None:
                 self.missing_since = now
-            return now - self.missing_since >= 6
+            return now >= self.missing_since + EXIT_CONFIRM_SECONDS
         return False

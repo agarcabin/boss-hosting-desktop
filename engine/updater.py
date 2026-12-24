@@ -39,7 +39,7 @@ from zipfile import ZipFile
 
 import state_paths
 
-APP_VERSION = "1.6.6"
+APP_VERSION = "1.6.31"
 DEFAULT_RELEASE_CHANNEL = "stable"
 DEFAULT_GITHUB_REPO = "agarcabin/boss-hosting-desktop"
 DEFAULT_UPDATE_TIMEOUT_SECONDS = 8.0

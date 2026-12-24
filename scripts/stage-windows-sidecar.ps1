@@ -7,6 +7,17 @@ param(
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot -Parent
 $stage = Join-Path $repo 'dist/windows-stage'
+# Keep the redistributable out of the portable runtime and the installed payload.
+$prereqs = Join-Path $repo 'dist/windows-prereqs'
+New-Item -ItemType Directory -Force -Path $prereqs | Out-Null
+$vc = Join-Path $prereqs 'vc_redist.x64.exe'
+if (-not (Test-Path -LiteralPath $vc -PathType Leaf)) {
+    Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vc_redist.x64.exe' -OutFile $vc -UseBasicParsing
+}
+$signature = Get-AuthenticodeSignature -LiteralPath $vc
+if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )O=Microsoft Corporation(,|$)') {
+    throw 'Invalid Microsoft Visual C++ redistributable signature'
+}
 $engine = Join-Path $stage 'engine'
 $runtime = Join-Path $stage 'runtime'
 $pythonStage = Join-Path $runtime 'python'
@@ -35,6 +46,8 @@ $info | ConvertTo-Json | Set-Content -LiteralPath $versionPath -Encoding utf8
 if ($LASTEXITCODE -ne 0) { throw 'Staged engine failed the privacy gate' }
 
 New-Item -ItemType Directory -Path $runtime | Out-Null
+& $Python -B (Join-Path $repo 'scripts/stage_vdd.py')
+if ($LASTEXITCODE -ne 0) { throw 'Cannot stage verified virtual display installer' }
 Copy-Item -LiteralPath $pythonRoot -Destination $pythonStage -Recurse
 $bundledPython = Join-Path $pythonStage 'python.exe'
 & $bundledPython -I -m pip --isolated install --disable-pip-version-check --no-cache-dir --no-compile -r (Join-Path $engine 'requirements.txt') comtypes

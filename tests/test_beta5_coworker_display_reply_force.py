@@ -548,10 +548,10 @@ class TestBeta5SecondaryDisplayDpiAndAntiStuck(unittest.TestCase):
             self.assertLessEqual(summary.skipped, 1)
             joined_logs = "\n".join(str(e.get("message") or "") for e in logs)
             self.assertIn("[副屏]", joined_logs)
-            self.assertIn("张**", joined_logs)
-            self.assertNotIn("李**", joined_logs)
+            self.assertIn("张先生", joined_logs)
+            self.assertNotIn("李先生", joined_logs)
             self.assertEqual(summary.viewed, 1)
-            self.assertEqual(summary.review, 1)
+            self.assertEqual((summary.review, summary.skipped), (0, 1))
 
     def test_close_acknowledgment_requires_observed_close_before_proceeding(self):
         from dataclasses import replace
@@ -1086,6 +1086,8 @@ class TestBeta5AutoReplyClosedLoopAndForceControls(unittest.TestCase):
                 auto_run_loop=True,
             )
 
+            from unittest.mock import Mock
+            server.followup_controller.start = Mock(return_value={})
             # --- A. Force reply current dialog clears stale `window_lost` & replies even to "您好" without unread badge ---
             boss.unread_badge = 0
             boss.conversations[0]["is_unread"] = False
@@ -1197,6 +1199,7 @@ class TestBeta5AutoReplyClosedLoopAndForceControls(unittest.TestCase):
                 self.assertFalse(server.has_active_loop())
             finally:
                 server._build_greeting_loop = orig_build  # type: ignore[assignment]
+                server.shutdown()
 
             # `ensure_recommend_page` must NOT have been called because both candidates were greeted straight from
             # the open resume overlay (`当前周先生` -> `下一位` `孙先生`) without resetting back to recommend top!

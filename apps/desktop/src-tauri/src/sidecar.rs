@@ -870,6 +870,11 @@ mod win_pipe {
                             // Cleanup needs this reader to continue servicing RPC responses.
                             let handle = app.clone();
                             std::thread::spawn(move || crate::perform_safe_exit(&handle));
+                        } else if method == "event.boss_workbench_ready" {
+                            use tauri::Manager;
+                            if let (Some(pid), Some(hwnd)) = (params["pid"].as_u64(), params["hwnd"].as_i64()) {
+                                app.state::<crate::AppState>().dock.startup_workbench_ready(pid as u32, hwnd as isize);
+                            }
                         } else if method == "event.boss_window" {
                             use tauri::Manager;
                             app.state::<crate::AppState>().dock.signal_reconcile();
@@ -883,6 +888,9 @@ mod win_pipe {
                                 let app_state = app.state::<crate::AppState>();
                                 let fallback_hwnd = app_state.dock.current_boss_hwnd();
                                 app_state.fetch_overlay.handle_event(&params, fallback_hwnd);
+                                if matches!(params["phase"].as_str(), Some("started" | "update_target")) {
+                                    app_state.dock.signal_reconcile();
+                                }
                             }
                         }
                     }

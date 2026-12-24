@@ -132,6 +132,7 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
       assert.match(collapsedHtml, /已通过/);
       assert.match(collapsedHtml, /collapsible-card__collapse is-collapsed/);
       assert.match(collapsedHtml, /aria-hidden="true"/);
+      assert.match(collapsedHtml, /\binert=""/);
       assert.match(cssSrc, /\.collapsible-card__collapse\s*\{[^}]*grid-template-rows:\s*0fr/i);
       assert.match(cssSrc, /\.collapsible-card__collapse\.is-open\s*\{[^}]*grid-template-rows:\s*1fr/i);
     } finally {
@@ -338,7 +339,9 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
         }),
       );
       assert.match(allGreenHtml, /data-testid="step1-self-check-card"[^>]*data-open="false"/);
-      assert.match(allGreenHtml, /已通过/);
+      // Render before the separate account-bound network check returns.
+      assert.doesNotMatch(allGreenHtml, /data-testid="xiaoba-check"/);
+      assert.match(allGreenHtml, /已检测到 BOSS Electron 客户端进程/);
       assert.match(allGreenHtml, /data-testid="step2-job-mapping-card"[^>]*data-open="true"/);
 
       // 3) Unified workbench 2-card top-to-bottom order (beta.17 Req 2): 运行看板 (merged controls) -> 候选人判断摘要
@@ -346,7 +349,17 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
       const idxControlsSection = allGreenHtml.indexOf('data-testid="dashboard-controls-section"');
       const idxOutcomes = allGreenHtml.indexOf('data-testid="workbench-outcomes-card"');
       assert.equal(allGreenHtml.indexOf('data-testid="workbench-controls-card"'), -1);
-      assert.ok(idxDashboard > 0 && idxControlsSection > idxDashboard && idxOutcomes > idxControlsSection);
+      assert.ok(idxDashboard > 0 && idxOutcomes > idxDashboard && idxControlsSection > idxOutcomes);
+      const footer = allGreenHtml.slice(idxControlsSection);
+      assert.match(footer, /control-grid[\s\S]*终止[\s\S]*hosting-tools[\s\S]*副屏运行[\s\S]*看板数据[\s\S]*强制继续/);
+      const idleDashboard = allGreenHtml.slice(idxDashboard, idxOutcomes);
+      assert.equal((idleDashboard.match(/待机/g) ?? []).length, 1);
+      assert.doesNotMatch(idleDashboard, /dashboard-elapsed|dashboard-summary-pill/);
+      assert.equal((idleDashboard.match(/data-metric="(?:greeted|replied)"/g) ?? []).length, 2);
+      const detailButtons = idleDashboard.match(/<button[^>]+aria-haspopup="dialog"[^>]*>[\s\S]*?<\/button>/g) ?? [];
+      assert.deepEqual(detailButtons.map(b => b.match(/data-metric="([^"]+)"/)?.[1]),
+        ['judged', 'viewed', 'greeted', 'skipped', 'review', 'replied', 'pending_takeover']);
+      assert.ok(detailButtons.every(b => b.includes('查看明细')));
 
       // 4) Zero 8-metric yesterday performance card; exact candidate names shown; no 来源已脱敏
       assert.doesNotMatch(allGreenHtml, /当前 BOSS 会话 · 昨日业绩/);
@@ -489,7 +502,7 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
           onNotify: () => {},
         }),
       );
-      assert.match(html, /招呼目标数量：/);
+      assert.match(html, /剩余目标/);
       assert.match(html, /▲/);
       assert.match(html, /▼/);
       // When auto_greet is unchecked by default on SSR initial state, numeric input and stepper buttons are disabled

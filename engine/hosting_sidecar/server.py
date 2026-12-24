@@ -30,6 +30,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import subprocess
 import stat
 import sys
 import tempfile
@@ -68,6 +69,7 @@ import manual_reminders  # noqa: E402
 from greeting_quotas import GreetingQuotas, account_key  # noqa: E402
 from operation_counts import OperationCounts
 from current_performance import CurrentPerformancePublisher
+from keep_awake import KeepAwake
 from candidate_names import candidate_name_reader, full_name
 from chat_archive import chat_archive_keys
 import llm_client  # noqa: E402
@@ -85,6 +87,7 @@ PUSH_EVENT_METHODS = frozenset({
     "event.reply_queue",
     "event.followup_progress",
     "event.boss_process_exited",
+    "event.boss_workbench_ready",
     "event.boss_window",
     "event.log",
     "event.health_alert",
@@ -229,6 +232,7 @@ class SidecarServer:
         self._session_run_ids: set[str] = set()
         self._reply_only_hosting_active: bool = False
         self._self_check_in_progress = 0
+        self._check_overlay_active = False
         self._self_check_state: dict[str, Any] = {
             "running": False,
             "ok": None,
@@ -249,7 +253,9 @@ class SidecarServer:
             if db_path is not None
             else state_paths.boss_jobs_fetch_timings_path()
         )
-        self._fetch_jobs_durations_ms: list[int] = self._load_fetch_jobs_timings()
+        self._fetch_jobs_durations_ms: list[int] = self._load_timings(self._fetch_jobs_timings_path)
+        self._self_check_timings_path = self._fetch_jobs_timings_path.with_name("boss_self_check_timings.json")
+        self._self_check_durations_ms = self._load_timings(self._self_check_timings_path)[-5:]
         self._performance_request_seq = 0
         self._performance_sync_origin = None
         self._last_performance = None
@@ -258,6 +264,10 @@ class SidecarServer:
             self.platform_client, self.operation_counts.observe, self._clear_performance_snapshot,
         )
         self._presence_stop = threading.Event()
+        self._hosting_monitor = None
+        self._last_notice_problem = ""
+        if isinstance(self.platform_client, platform_mod.PlatformClient):
+            self.platform_client.notice_log = self._notice_log
         self._presence_wake = threading.Event()
         self._presence_thread: threading.Thread | None = None
         self._secondary_switch_verified: bool = False
@@ -279,6 +289,11 @@ class SidecarServer:
         self._rpc_async_sem = threading.BoundedSemaphore(8)
         self._schedule_managed_run: bool = False
         self._schedule_managed_mode: str | None = None
+        self._schedule_window: tuple[str, ...] = ()
+        self._schedule_notice = ""
+        self._schedule_refresh_after = 0.0
+        self._schedule_failure_key = ""
+        self._schedule_failure_logged = 0.0
         self._active_loop_review_cleared_baseline: tuple[str, int] | None = None
         self._last_pushed_reply_sig: tuple[int, int] | None = None
         self._last_pushed_followup_sig: tuple[int, int, int] | None = None
@@ -289,11 +304,8 @@ class SidecarServer:
             self.db_path.with_name("manual_reminders_state.json")
         )
         self._bg_perf_stop = threading.Event()
-        self._bg_perf_thread: threading.Thread | None = None
-        self._bg_perf_last_attempt_at: float = 0.0
-        self._bg_perf_delay_seconds: float = 15.0
-        self._bg_perf_cooldown_seconds: float = 600.0
-        self._bg_perf_auto_schedule: bool = False
+        self._keep_awake = bool((self.provider.get_settings().get("settings") or {}).get("keep_awake", True))
+        self._skip_report_at: dict[str, float] = {}
         self._bg_update_thread: threading.Thread | None = None
         self._bg_flush_thread: threading.Thread | None = None
         self._resume_cache_cleanup_day: str | None = None
@@ -344,6 +356,9 @@ class SidecarServer:
                 on_clear=self._on_anomaly_cleared,
             )
 
+        if isinstance(self.anomaly_monitor, anomaly_mod.AnomalyMonitor):
+            self.anomaly_monitor.foreground_check = self._foreground_inspecting
+
         self.auto_reply_controller = electron_auto_reply.ElectronAutoReplyController(
             operation_counts=self.operation_counts,
             boss_adapter=self.boss,
@@ -388,6 +403,7 @@ class SidecarServer:
             "system.wake_boss": self._rpc_system_wake_boss,
             "system.self_check": self._rpc_system_self_check,
             "system.self_check_status": self._rpc_system_self_check_status,
+            "platform.xiaoba": self._rpc_xiaoba,
             "system.recall_boss": self._rpc_system_recall_boss,
             "system.prepare_exit": self._rpc_system_prepare_exit,
             "boss.fetch_published_jobs": self._rpc_boss_fetch_published_jobs,
@@ -481,14 +497,99 @@ class SidecarServer:
                 self._presence_thread = threading.Thread(target=self._maintain_presence, daemon=True,
                                                          name="performance-presence")
                 self._presence_thread.start()
+                self._hosting_monitor = threading.Thread(target=self._watch_hosting,
+                                                         name="hosting-power", daemon=True)
+                self._hosting_monitor.start()
                 if self._use_job_worker:
                     self._exit_with_boss = bool((self.provider.get_settings().get("settings") or {}).get("exit_with_boss", True))
                     threading.Thread(target=self._watch_boss_exit, daemon=True, name="boss-exit").start()
 
+    def _notice_log(self, reason):
+        message = {
+            "queued": "通知已入队，等待小八领取", "retry_queued": "暂时无法上报，已加入重试队列",
+            "login_required": "云端登录已失效，请重新登录。未过期的提醒将在同账号登录后重试",
+            "session_renewed": "已恢复同账号登录", "unbound": "请在成员与信息映射中绑定企微单聊",
+            "no_contact": "未识别到有效联系方式", "disabled": "已关闭提醒或消息早于启用时间",
+            "stale": "联系方式提醒已过期", "duplicate": "已跳过重复提醒",
+        }.get(reason, "通知上报未成功")
+        level = "info" if reason in ("queued", "duplicate", "disabled", "session_renewed") else "warning"
+        self.log(level, "xiaoba", f"{reason} {message}")
+
+    def _hosting_snapshot(self):
+        phase, mode = self._current_hosting_runtime_state()
+        plan = self.schedule_store.evaluate(self._schedule_account_key())
+        armed = bool(plan.get("armed"))
+        engaged = armed or phase in ("running", "paused") or self._loop_starting
+        upcoming = plan.get("next_greet") or plan.get("next_slot") or {}
+        if engaged and self._has_blocking_anomaly_for_schedule():
+            state = "alert"
+        elif phase == "paused":
+            state = "paused"
+        elif phase == "running":
+            state = mode or "greeting_only"
+        elif self._loop_starting:
+            state = "starting"
+        elif armed and plan.get("active"):
+            state = "retrying" if self._schedule_notice else "starting"
+        else:
+            state = "waiting" if armed else "idle"
+        start = upcoming.get("start_time") if state in ("waiting", "reply_only") else None
+        return engaged, {"state": state, "next_start": start,
+                         "tomorrow": bool(start and upcoming.get("is_tomorrow"))}
+
+    def _watch_hosting(self):
+        # Windows execution state is thread-local. Keep network waits off this thread.
+        wake = KeepAwake()
+        last, due, sender = None, 0.0, None
+        try:
+            while not self._presence_stop.is_set():
+                try:
+                    owner = self.platform_client.candidate_name_scope()
+                    engaged, body = self._hosting_snapshot()
+                    try:
+                        wake.set_running(engaged and getattr(self, "_keep_awake", True))
+                    except OSError:
+                        if not getattr(self, "_power_error", False):
+                            self.log("warning", "hosting", "防息屏请求失败")
+                        self._power_error = True
+                    now = time.monotonic()
+                    if (owner and (last != (owner, body) or now >= due)
+                            and not (sender and sender.is_alive())):
+                        sender = threading.Thread(target=self._send_hosting_presence, args=(owner, body),
+                                                  name="hosting-heartbeat", daemon=True)
+                        sender.start()
+                        last, due = (owner, body), now + 20
+                except Exception as exc:
+                    if not getattr(self, "_watch_error", False):
+                        self.log("warning", "hosting", "status_check_failed " + type(exc).__name__)
+                    self._watch_error = True
+                self._presence_stop.wait(1)
+        finally:
+            with contextlib.suppress(OSError):
+                wake.close()
+
+    def _send_hosting_presence(self, owner, body):
+        try:
+            self.platform_client.hosting_request("POST", "/telemetry/hosting", body=body,
+                                                 candidate_owner=owner)
+            self._last_notice_problem = ""
+        except Exception as exc:
+            reason = "login_required" if getattr(exc, "status_code", 0) == 401 else "hosting_status_unavailable"
+            if reason != self._last_notice_problem:
+                if reason == "login_required":
+                    self._notice_log(reason)
+                else:
+                    self.log("warning", "hosting", reason)
+                self._last_notice_problem = reason
+
     def _maintain_presence(self):
         while not self._presence_stop.is_set():
             try:
-                self.current_performance.maintain()
+                # Foreground sync independently checks ownership at every commit.
+                # Keep the lease heartbeat on schedule without racing UIA every two seconds.
+                live = self.current_performance
+                if not self.is_self_check_running() or live.lease is None or live.clock() >= live.next_heartbeat:
+                    live.maintain()
             except Exception:
                 self.log("warning", "platform", "performance_presence_unavailable")
             self._presence_wake.wait(2)
@@ -546,12 +647,16 @@ class SidecarServer:
                 break
             if woke:
                 self._hosting_sched_wake.clear()
-            with contextlib.suppress(Exception):
+            try:
                 self.check_hosting_schedule_tick()
+            except Exception as exc:
+                self._schedule_failure("tick_failed", exc, {})
 
     def stop_retry_flush_worker(self, timeout_seconds: float = 1.0) -> None:
         self._presence_stop.set()
         self._presence_wake.set()
+        if self._hosting_monitor and self._hosting_monitor is not threading.current_thread():
+            self._hosting_monitor.join(timeout=timeout_seconds)
         self._retry_flush_stop.set()
         self._followup_sched_stop.set()
         self._hosting_sched_stop.set()
@@ -657,6 +762,43 @@ class SidecarServer:
         with self._lock:
             return bool(self._loop_starting or (self._loop_thread is not None and self._loop_thread.is_alive()))
 
+    def _foreground_inspecting(self) -> bool:
+        if not self.is_self_check_running() or self.has_active_loop() or self._active_run_id:
+            return False
+        if self._boss_ui_lock.acquire(blocking=False):
+            self._boss_ui_lock.release()
+            return False
+        # Another thread is already reading the workbench. Keep the watchdog's
+        # independent route, window and popup checks without rebinding its UIA tree.
+        win = getattr(self.boss, "bound_window", None)
+        if not win or self.anomaly_monitor.active_alert is not None:
+            return False
+        try:
+            docs = self.boss.discover_documents(win.hwnd, timeout_s=0.1)
+            if not docs or self.boss.detect_boss_app_error_window():
+                return False
+            if any(w.is_visible and w.hwnd != win.hwnd and w.width > 0 and w.height > 0
+                   and anomaly_mod.HUMAN_VERIFICATION_TEXT_RE.search(w.title or "")
+                   for w in self.boss.backend.list_top_windows({win.pid})):
+                return False
+            # Inspect the visible business frame as well as routes: a verification
+            # dialog may be rendered inline without changing the URL.
+            collector = self.anomaly_monitor.collector
+            walker = self.boss._resolve_walker()
+            with anomaly_mod.be.uia_observation(self.boss):
+                for d in docs:
+                    if d.is_offscreen or d.element is None or d.url.startswith("file:"):
+                        continue
+                    if any(anomaly_mod.HUMAN_VERIFICATION_TEXT_RE.search(text)
+                           for text in collector._sample_element_texts(d.element, walker)):
+                        return False
+            return all(not (anomaly_mod.HUMAN_VERIFICATION_URL_RE.search(d.url or "")
+                            or anomaly_mod.LOGIN_EXPIRED_URL_RE.search(d.url or "")
+                            or anomaly_mod.HUMAN_VERIFICATION_TEXT_RE.search(d.name or ""))
+                       for d in docs)
+        except Exception:
+            return False
+
     def is_self_check_running(self) -> bool:
         with self._lock:
             return bool(
@@ -665,15 +807,13 @@ class SidecarServer:
             )
 
     def is_idle_for_background_boss_ui(self) -> bool:
-        return (
-            not self.has_active_loop()
-            and not self.is_hosting_active()
-            and not self.is_self_check_running()
-            and not (
-                getattr(self, "followup_controller", None) is not None
-                and self.followup_controller.is_running()
-            )
-        )
+        if self.has_active_loop() or self.is_self_check_running() or self._active_run_id:
+            return False
+        if self.followup_controller is not None and self.followup_controller.is_running():
+            return False
+        if self.auto_reply_controller.status(combined_active=False).get("standalone_state") == "paused":
+            return False
+        return not self.is_hosting_active()
 
     def _is_yesterday_performance_synced_today(self) -> bool:
         today_iso = platform_mod._china_today_iso()
@@ -714,8 +854,6 @@ class SidecarServer:
             }
         if not force and self._is_yesterday_performance_synced_today():
             return {"ok": True, "skipped": True, "skipped_cached": True, "code": "already_synced"}
-        with self._lock:
-            self._bg_perf_last_attempt_at = time.monotonic()
         try:
             return self._sync_yesterday_performance(
                 force=force,
@@ -734,8 +872,28 @@ class SidecarServer:
         delay_seconds: float | None = None,
         force: bool = False,
     ) -> bool:
-        """Idle/background automatic daily performance scraping has been disabled (manual RPC only)."""
+        # Compatibility entry point. Presence heartbeats must never navigate BOSS.
         return False
+
+    def _bg_perf_interrupted(self):
+        return (self._bg_perf_stop.is_set() or self._has_blocking_anomaly_for_schedule()
+                or not self.is_idle_for_background_boss_ui())
+
+    def _sync_self_check_history(self):
+        """Only a foreground self-check may automatically navigate to the data page."""
+        client = self.platform_client
+        if (not self.is_self_check_running() or not client.is_authenticated or client.offline_mode
+                or client.is_guest or self.has_active_loop() or self.is_hosting_active()
+                or self._active_run_id or self._bg_perf_stop.is_set()
+                or self.auto_reply_controller.status(combined_active=False).get("standalone_state") == "paused"):
+            return {"ok": False, "skipped": True, "code": "unavailable"}
+        request = self._begin_performance_request()
+        if not request[1] or not request[1].person[0]:
+            return self._performance_unavailable()
+        return self._sync_yesterday_performance(
+            force=True, request=request, allow_navigation=True, backfill_monthly=True,
+            non_blocking_ui_lock=True,
+        )
 
     def _schedule_background_update_check(
         self,
@@ -1005,8 +1163,15 @@ class SidecarServer:
             self.emit_event("event.run_state", summary)
         except Exception:
             pass
-        self.log("warning", "anomaly_monitor", f"run_frozen code={alert.get('code')} run_id={run_id}")
         code_val = str(alert.get("code") or "")
+        detail = ""
+        if code_val == "capture_black_frame":
+            reason = str(alert.get("matched_signal") or "").partition(":")[0]
+            if reason not in {"blank_or_flat_frame", "capture_error", "invalid_crop_bounds",
+                              "ambiguous_dpi_crop_bounds", "boss_window_not_bound"}:
+                reason = "other"
+            detail = f" capture_reason={reason} on_secondary={alert.get('boss_on_secondary_display')}"
+        self.log("warning", "anomaly_monitor", f"run_frozen code={code_val} run_id={run_id}{detail}")
         if code_val == "human_verification_required" or str(alert.get("severity") or "") == "critical":
             # BOSS's own crash dialog is reported under the existing boss_ui_error
             # category so the platform schema stays unchanged; the structured code
@@ -1034,9 +1199,11 @@ class SidecarServer:
         message: str = "",
         stack_trace: str = "",
         context_json: dict[str, Any] | None = None,
+        include_recent_logs: bool = True,
     ) -> None:
         try:
             self.error_reporter.submit_report(
+                include_recent_logs=include_recent_logs,
                 title=title,
                 trigger_stage=trigger_stage,
                 error_type=error_type,
@@ -1089,7 +1256,34 @@ class SidecarServer:
             }
             self._logs.append(entry)
         self.emit_event("event.log", entry)
+        if comp in ("auto_reply", "electron_greeting_loop") and " skip_issue=" in redacted_msg:
+            self._report_skipped_item(comp, redacted_msg.rsplit(" skip_issue=", 1)[1])
         return entry
+
+    def _report_skipped_item(self, component, code):
+        labels = {
+            "message_recalled": "消息已撤回", "human_draft_present": "保留人工草稿",
+            "conversation_mismatch": "会话发生变化", "conversation_identity_incomplete": "会话身份不完整",
+            "conversation_open_failed": "打开会话失败", "missing_job_title": "会话缺少职位",
+            "missing_job_identity": "对话未能确认职位", "job_not_mapped": "岗位未映射",
+            "reply_receipt_unconfirmed": "回复回执未确认，已锁定防重",
+            "resume_identity": "简历身份未确认", "coworker_incomplete": "同事沟通记录不完整",
+            "resume_unreadable": "简历读取不完整", "decision_uncertain": "筛选复核结果不确定",
+            "greet_button_missing": "招呼按钮不可用", "resume_open_failed": "打开简历失败",
+        }
+        if code not in labels:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if now - self._skip_report_at.get(code, -600.0) < 600:
+                return
+            self._skip_report_at[code] = now
+        threading.Thread(target=self._safe_auto_report, kwargs={
+            "trigger_stage": "auto_reply" if component == "auto_reply" else "auto_greet",
+            "error_type": "boss_ui_error", "severity": "warning",
+            "title": "托管已跳过单条任务 · " + labels[code], "include_recent_logs": False,
+            "message": "仅跳过当前项，继续处理其他任务", "context_json": {"code": code},
+        }, name="hosting-skip-report", daemon=True).start()
 
     def emit_event(self, method: str, params: dict[str, Any]) -> int:
         """Broadcast an asynchronous JSON-RPC 2.0 notification to authenticated clients."""
@@ -1422,6 +1616,25 @@ class SidecarServer:
         }
         return mapping.get(state, f"BOSS 客户端状态：{state}")
 
+    def _rpc_xiaoba(self, params):
+        pc = self.platform_client
+        owner = pc.candidate_name_scope()
+        if not owner or str((pc.user or {}).get("id")) != str(params.get("user_id")):
+            raise ValueError("xiaoba_account_changed")
+        enabled = params.get("enabled")
+        if enabled is not None and type(enabled) is not bool:
+            raise ValueError("xiaoba_invalid_setting")
+        try:
+            return pc.hosting_request(
+                "GET" if enabled is None else "PATCH", "/xiaoba/me",
+                body=None if enabled is None else {"enabled": enabled},
+                candidate_owner=owner, timeout_seconds=6,
+            )
+        except platform_mod.PlatformClientError as exc:
+            if exc.status_code == 401:
+                raise ValueError("xiaoba_login_required") from None
+            raise
+
     def _rpc_system_health(self, _params: dict[str, Any]) -> dict[str, Any]:
         boss_state = self.boss.detect_state(ax_timeout_s=0.1)
         state_name = str(boss_state.get("state") or "not_running")
@@ -1461,20 +1674,29 @@ class SidecarServer:
         return {"found": bool(path and path.is_file()), "path": str(path or "")}
 
     def _watch_boss_exit(self):
-        from boss_install import ExitWatch, EXE, same_session
+        from boss_install import EXIT_CONFIRM_SECONDS, ExitWatch, EXE, same_session, wait_for_processes
         watch = ExitWatch()
-        while not self._presence_stop.wait(1.5):
+        delay = 0.0
+        while not self._presence_stop.wait(delay):
+            delay = 0.25  # fallback for a failed process query or inaccessible handle
             try:
-                running = any(
-                    p.exe.lower() == EXE and same_session(p.pid)
-                    for p in self.boss.backend.list_boss_processes(strict=True)
-                )
-                enabled = self._exit_with_boss
-                if watch.poll(running, enabled, time.monotonic()):
+                if not self._exit_with_boss:
+                    watch.poll(None, False, time.monotonic())
+                    delay = 0.75
+                    continue
+                pids = {p.pid for p in self.boss.backend.list_boss_processes(strict=True)
+                        if p.exe.lower() == EXE and same_session(p.pid)}
+                if watch.poll(bool(pids), self._exit_with_boss, time.monotonic()):
                     if self.emit_event("event.boss_process_exited", {}):
                         return
+                elif pids:
+                    if wait_for_processes(pids):
+                        delay = 0.0  # rescan immediately, including any new BOSS instance
+                else:
+                    delay = EXIT_CONFIRM_SECONDS if watch.seen else 0.75
             except Exception:
-                watch.poll(None, True, time.monotonic())
+                # Failed enumeration is not evidence of a process exit.
+                watch.poll(None, self._exit_with_boss, time.monotonic())
 
     def _rpc_system_wake_boss(self, params: dict[str, Any]) -> dict[str, Any]:
         timeout_s = float(params.get("timeout_seconds", 5.0))
@@ -1501,48 +1723,31 @@ class SidecarServer:
         return result
 
     def _finalize_primary_display_return(self, *, hwnd_hint: int = 0) -> dict[str, Any]:
-        """Unload active Parsec VDD virtual display (never physical monitors), settle WM_DISPLAYCHANGE,
-        realign BOSS Chromium D3D surfaces to eliminate black borders, and bring BOSS to foreground."""
-        vdd_closed = False
-        try:
-            import virtual_display as vdd_mod
-
-            if vdd_mod.is_virtual_active():
-                close_res = vdd_mod.close_virtual_display_only()
-                vdd_closed = bool(close_res.get("virtual_display_closed"))
-                if vdd_closed:
-                    time.sleep(0.18)
-        except Exception as exc:
-            self.log("warn", "boss_electron", f"primary_return_vdd_close_warn={type(exc).__name__}:{exc}")
-
+        """Switch only the BOSS window. Virtual display teardown belongs to prepare_exit."""
         recalled: dict[str, Any] = {}
         acquired = self._boss_ui_lock.acquire(timeout=2.0)
         try:
-            recall_fn = getattr(self.boss, "recall_to_primary", None)
-            if vdd_closed and callable(recall_fn):
-                recalled = dict(recall_fn(hwnd_hint or None))
-            else:
-                target_hwnd = int(
-                    hwnd_hint
-                    or getattr(getattr(self.boss, "bound_window", None), "hwnd", 0)
-                    or 0
-                )
-                backend = getattr(self.boss, "backend", None)
-                sync_fn = getattr(backend, "sync_chromium_window_frame", None)
-                if target_hwnd and callable(sync_fn):
-                    recalled["frame_sync"] = sync_fn(target_hwnd)
-                if target_hwnd and os.name == "nt" and hasattr(backend, "recall_window_to_primary"):
-                    import focus_guard
+            target_hwnd = int(
+                hwnd_hint
+                or getattr(getattr(self.boss, "bound_window", None), "hwnd", 0)
+                or 0
+            )
+            backend = getattr(self.boss, "backend", None)
+            sync_fn = getattr(backend, "sync_chromium_window_frame", None)
+            if target_hwnd and callable(sync_fn):
+                recalled["frame_sync"] = sync_fn(target_hwnd)
+            if target_hwnd and os.name == "nt" and hasattr(backend, "recall_window_to_primary"):
+                import focus_guard
 
-                    recalled["brought_to_foreground"] = bool(
-                        focus_guard.restore_foreground(target_hwnd, timeout_seconds=0.3)
-                    )
+                recalled["brought_to_foreground"] = bool(
+                    focus_guard.restore_foreground(target_hwnd, timeout_seconds=0.3)
+                )
         except Exception as exc:
             self.log("warn", "boss_electron", f"primary_return_sync_warn={type(exc).__name__}:{exc}")
         finally:
             if acquired:
                 self._boss_ui_lock.release()
-        return {"virtual_display_closed": vdd_closed, **recalled}
+        return {"virtual_display_closed": False, **recalled}
 
     def _rpc_system_recall_boss(self, _params: dict[str, Any]) -> dict[str, Any]:
         """Recall BOSS window from secondary/virtual/offscreen display back to primary and refresh window_lost."""
@@ -1557,8 +1762,7 @@ class SidecarServer:
                     self._boss_ui_lock.release()
             if result.get("ok"):
                 post = self._finalize_primary_display_return(hwnd_hint=int(result.get("hwnd") or 0))
-                if post.get("virtual_display_closed"):
-                    result["virtual_display_closed"] = True
+                result["virtual_display_closed"] = False
                 if "brought_to_foreground" in post:
                     result["brought_to_foreground"] = bool(
                         result.get("brought_to_foreground") or post["brought_to_foreground"]
@@ -1814,7 +2018,7 @@ class SidecarServer:
         non_blocking_ui_lock: bool = False,
     ) -> dict[str, Any]:
         if require_idle:
-            if self.has_active_loop() or self.is_hosting_active():
+            if not self.is_idle_for_background_boss_ui():
                 return {**self._performance_unavailable(), **self._boss_ui_hosting_busy()}
             if self.is_self_check_running():
                 return {
@@ -1914,7 +2118,32 @@ class SidecarServer:
         verified = False
         monthly = {}
         monthly_yesterday = {}
+        history_days = 0
+        history_complete = False
+        month_started = time.monotonic()
+        monthly_ms = 0
         monthly_fn = getattr(self.boss, "collect_monthly_performance", None)
+        in_check = backfill_monthly and not require_idle
+        deadline = time.monotonic() + 60
+
+        def report_job(index, total):
+            self._update_self_check_step(
+                "boss_published_jobs", status="running",
+                detail=f"正在核对月报，岗位 {index}/{total}…",
+            )
+            self._overlay_progress("self_check", f"月报 {index}/{total}",
+                                   fraction=0.63 + 0.29 * (index - 1) / total,
+                                   remaining_ms=max(1800, (total - index + 1) * 2300))
+
+        def cancel_read():
+            if require_idle:
+                return self._bg_perf_interrupted()
+            return in_check and (self._bg_perf_stop.is_set() or time.monotonic() >= deadline
+                                 or self.anomaly_monitor.active_alert is not None
+                                 or self.has_active_loop() or self.is_hosting_active()
+                                 or not self.is_self_check_running()
+                                 or self.platform_client.operation_person_stamp() != origin.person)
+
         for attempt in range(2):
             if attempt:
                 # A verification failure or a midnight rollover changes what "yesterday" means:
@@ -1931,7 +2160,7 @@ class SidecarServer:
                 }
             try:
                 if require_idle:
-                    if self.has_active_loop() or self.is_hosting_active():
+                    if not self.is_idle_for_background_boss_ui():
                         return {**self._performance_unavailable(), **self._boss_ui_hosting_busy()}
                     if self.is_self_check_running():
                         return {
@@ -1939,9 +2168,9 @@ class SidecarServer:
                             "code": "self_check_active",
                             "message": "一键自检进行中，已延后昨日业绩采集",
                         }
-                if not collection_current():
+                if not collection_current() or cancel_read():
                     return self._performance_unavailable()
-                if (attempt == 0 and backfill_monthly and require_idle and allow_navigation
+                if (attempt == 0 and backfill_monthly and allow_navigation
                         and target_date == yesterday and callable(monthly_fn)):
                     with self._lock:
                         jobs = list(self._published_jobs) if self._published_jobs_date == today_iso else []
@@ -1953,27 +2182,32 @@ class SidecarServer:
                             "allow_navigation": allow_navigation,
                             "job_account": (meta.get("boss_account_id") or "", meta.get("observed_account_label") or ""),
                         }
+                        if getattr(monthly_fn, "__func__", None) is BossElectronAdapter.collect_monthly_performance:
+                            kwargs_monthly["cancel"] = cancel_read
+                            if in_check:
+                                kwargs_monthly["progress"] = report_job
+                                kwargs_monthly["jobs_deadline"] = deadline - 10
                         if collect_per_job and not has_job_list:
                             kwargs_monthly["discover_jobs"] = True
                         try:
+                            month_started = time.monotonic()
                             monthly = monthly_fn(jobs if has_job_list else [], **kwargs_monthly)
-                        except TypeError:
+                            monthly_ms = round(1000 * (time.monotonic() - month_started))
+                        except TypeError as exc:
+                            if "discover_jobs" not in kwargs_monthly or "discover_jobs" not in str(exc):
+                                raise
                             kwargs_monthly.pop("discover_jobs", None)
                             monthly = monthly_fn(jobs if has_job_list else [], **kwargs_monthly)
                     except Exception as exc:
                         self.log("warn", "boss_electron", f"boss_monthly_collect_failed type={type(exc).__name__}")
+                if cancel_read():
+                    return {"ok": False, "skipped": True, "code": "busy_deferred"}
                 from_monthly = self._monthly_legacy_snapshot(monthly, target_date)
-                collected = from_monthly if from_monthly else dict(
-                    collect_fn(
-                        stat_date=target_date,
-                        collect_per_job=collect_per_job,
-                        allow_navigation=allow_navigation,
-                    )
-                )
             finally:
                 self._boss_ui_lock.release()
-            if not collection_current():
+            if cancel_read() or not collection_current():
                 return self._performance_unavailable()
+            # Persist verified monthly data before the separate daily fallback can time out.
             if monthly and platform_mod._china_today_iso() == today_iso:
                 monthly_yesterday = next(
                     ({key: row[key] for key in MONTHLY_METRIC_COLUMNS.values()}
@@ -1981,8 +2215,33 @@ class SidecarServer:
                      for row in scope["items"] if row["stat_date"] == target_date),
                     {},
                 )
-                self._save_monthly_backfill(monthly, origin.person, today_iso)
+                history_days = len({row["stat_date"] for scope in monthly.get("scopes", [])
+                                    if not scope.get("boss_job_title") for row in scope["items"]
+                                    if today_iso[:7] == row["stat_date"][:7] and row["stat_date"] < today_iso})
+                if in_check:
+                    self._overlay_progress("self_check", "同步月报", fraction=0.93, remaining_ms=2500)
+                history_complete = self._save_monthly_backfill(monthly, origin.person, today_iso)
                 monthly = {}
+            collected = from_monthly
+            if not collected:
+                if not self._boss_ui_lock.acquire(blocking=not non_blocking_ui_lock):
+                    return {**self._performance_unavailable(), "code": "boss_ui_busy"}
+                try:
+                    if cancel_read() or not collection_current() or (require_idle and self.is_self_check_running()):
+                        return self._performance_unavailable()
+                    collected = dict(collect_fn(
+                        stat_date=target_date,
+                        collect_per_job=collect_per_job,
+                        allow_navigation=allow_navigation,
+                        **({"cancel": cancel_read} if (require_idle or in_check) and
+                           getattr(collect_fn, "__func__", None) is BossElectronAdapter.collect_daily_performance else {}),
+                    ))
+                finally:
+                    self._boss_ui_lock.release()
+            if cancel_read():
+                return {"ok": False, "skipped": True, "code": "busy_deferred"}
+            if not collection_current():
+                return self._performance_unavailable()
             captured_date = collected.get("captured_stat_date")
             day_changed = platform_mod._china_today_iso() != today_iso
             verified = (
@@ -2053,7 +2312,7 @@ class SidecarServer:
                     upload_error = str(ingest_res.get("error") or ingest_res.get("code") or "")
             except Exception as exc:
                 upload_error = str(exc)
-                self.log("warning", "platform", f"performance_daily_ingest_failed err={type(exc).__name__}: {exc}")
+                self.log("warning", "platform", f"performance_daily_ingest_failed err={type(exc).__name__}")
 
         if not current():
             return self._performance_unavailable()
@@ -2090,6 +2349,9 @@ class SidecarServer:
             "per_job_count": int(collected.get("per_job_count") or 0),
             "all_jobs_metrics": metrics,
             "monthly_yesterday_metrics": monthly_yesterday,
+            "monthly_ms": monthly_ms,
+            "history_days": history_days,
+            "history_complete": history_complete,
             "dashboard_uploaded": dashboard_result == "applied",
             "dashboard_result": dashboard_result,
             "owner": origin.person[0],
@@ -2251,7 +2513,9 @@ class SidecarServer:
             except OSError as exc:
                 self.log("warn", "boss_electron", f"boss_history_cache_failed type={type(exc).__name__}")
                 return
-            upload = self.platform_client.ingest_boss_history(kind, body, expected_person=person)
+            # A previous offline batch may contain dates no longer visible today.
+            payload = merged_body if kind == "monthly" and pending_path.exists() else body
+            upload = self.platform_client.ingest_boss_history(kind, payload, expected_person=person)
             if upload.get("ok"):
                 with contextlib.suppress(OSError):
                     pending_path.unlink(missing_ok=True)
@@ -2273,6 +2537,7 @@ class SidecarServer:
                 "platform",
                 f"boss_history_{kind} cached {self._format_boss_history_upload_diag(upload)}",
             )
+        return bool(upload.get("ok"))
 
     def _get_boss_history_backoff(self) -> dict[str, Any]:
         state = getattr(self, "_boss_history_backoff", None)
@@ -2419,6 +2684,9 @@ class SidecarServer:
             self.log("warn", "boss_electron", f"boss_monthly_jobs_skipped count={monthly['skipped_count']}")
         label = self._effective_boss_account_label(str(monthly.get("boss_account_label") or ""))
         account = monthly.get("boss_account_id")
+        saved = True
+        days = set()
+        yesterday = (datetime.fromisoformat(today).date() - timedelta(days=1)).isoformat()
         for scope in monthly.get("scopes", []):
             body: dict[str, Any] = {"boss_account_label": label}
             if account:
@@ -2430,32 +2698,42 @@ class SidecarServer:
             body["items"] = [
                 {key: row[key] for key in ("stat_date", *MONTHLY_METRIC_COLUMNS.values())}
                 for row in scope["items"]
+                if isinstance(row.get("stat_date"), str) and row["stat_date"] < today
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", row["stat_date"])
             ]
-            self._save_boss_history("monthly", body, person, today[:7])
+            if not body["items"]:
+                continue
+            if not scope.get("boss_job_title"):
+                days.update(row["stat_date"] for row in body["items"])
+            if not self._save_boss_history("monthly", body, person, today[:7]):
+                saved = False
+        self.log("info", "performance", f"月报有效日期数={len(days)} scopes={len(monthly.get('scopes', []))} uploaded={saved and bool(days)}")
+        expected = {f"{today[:8]}{day:02d}" for day in range(1, int(today[-2:]))}
+        return saved and yesterday in days and expected.issubset(days) and not monthly.get("skipped_count")
 
-    def _load_fetch_jobs_timings(self) -> list[int]:
+    def _load_timings(self, path: Path) -> list[int]:
         try:
-            if not self._fetch_jobs_timings_path.is_file():
+            if not path.is_file():
                 return []
-            raw = json.loads(self._fetch_jobs_timings_path.read_text(encoding="utf-8"))
+            raw = json.loads(path.read_text(encoding="utf-8"))
             samples = raw.get("samples_ms") if isinstance(raw, dict) else raw
             if not isinstance(samples, list):
                 return []
-            cleaned = [int(v) for v in samples if isinstance(v, (int, float)) and 0 < int(v) <= 240000]
+            cleaned = [int(v) for v in samples if isinstance(v, (int, float)) and 0 < int(v) <= 360000]
             return cleaned[-_MAX_BOSS_JOBS_FETCH_TIMING_SAMPLES:]
         except Exception:
             return []
 
-    def _save_fetch_jobs_timings(self, samples: list[int]) -> None:
+    def _save_timings(self, path: Path, samples: list[int]) -> None:
         try:
-            self._fetch_jobs_timings_path.parent.mkdir(parents=True, exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "samples_ms": samples[-_MAX_BOSS_JOBS_FETCH_TIMING_SAMPLES:],
                 "updated_at": datetime.now(timezone.utc).isoformat(),
             }
-            tmp = self._fetch_jobs_timings_path.with_suffix(".json.tmp")
+            tmp = path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self._fetch_jobs_timings_path)
+            os.replace(tmp, path)
         except Exception:
             pass
 
@@ -2478,7 +2756,13 @@ class SidecarServer:
         median_ms = ordered[mid] if n % 2 == 1 else int(round((ordered[mid - 1] + ordered[mid]) / 2.0))
         p90_idx = min(n - 1, max(0, int(round(0.9 * (n - 1)))))
         p90_ms = ordered[p90_idx]
-        recommended_ms = max(1200, min(30000, int(round(avg_ms * 1.15))))
+        # Keep aggregate stats for diagnostics, but predict from the last five successes.
+        recent = samples[-5:]
+        middle = sorted(recent)
+        center = (middle[len(recent) // 2] + middle[(len(recent) - 1) // 2]) / 2
+        weighted = sum(i * min(center * 1.8, max(center * 0.5, ms))
+                       for i, ms in enumerate(recent, 1))
+        recommended_ms = max(1200, min(300000, round(weighted / sum(range(1, len(recent) + 1)))))
         return {
             "sample_count": n,
             "avg_ms": avg_ms,
@@ -2487,8 +2771,28 @@ class SidecarServer:
             "last_ms": samples[-1],
             "recommended_duration_ms": recommended_ms,
             "recent_samples_ms": list(samples[-10:]),
-            "source": "moving_average",
+            "source": "recent_weighted",
         }
+
+    def _self_check_timing_stats(self) -> dict[str, Any]:
+        # Only use job fetches to bootstrap machines with no completed full check.
+        with self._lock:
+            checks = self._self_check_durations_ms[-5:]
+            samples = checks or self._fetch_jobs_durations_ms[-3:]
+        stats = self._compute_fetch_jobs_timing_stats(samples)
+        estimate = stats["recommended_duration_ms"]
+        if not checks:
+            estimate += 5000
+        stats["source"] = "recent_self_checks" if checks else "fetch_plus_preflight"
+        stats["recommended_duration_ms"] = max(1200, min(300000, round(estimate)))
+        return stats
+
+    def _record_self_check_timing(self, duration_ms: int) -> None:
+        if 0 < duration_ms <= 360000:
+            with self._lock:
+                samples = (self._self_check_durations_ms + [duration_ms])[-5:]
+                self._self_check_durations_ms = samples
+            self._save_timings(self._self_check_timings_path, samples)
 
     def _fetch_jobs_timing_stats(self) -> dict[str, Any]:
         with self._lock:
@@ -2506,7 +2810,7 @@ class SidecarServer:
             else:
                 to_save = None
         if to_save is not None:
-            self._save_fetch_jobs_timings(to_save)
+            self._save_timings(self._fetch_jobs_timings_path, to_save)
         return self._compute_fetch_jobs_timing_stats(samples)
 
     def _resolve_boss_window_rect(self, window_hint: Any = None) -> dict[str, Any] | None:
@@ -2554,10 +2858,40 @@ class SidecarServer:
             "rect": [x, y, x + w, y + h],
         }
 
+    def _overlay_progress(self, source: str, label: str, *, fraction: float = 0.0,
+                          remaining_ms: int | None = None) -> None:
+        # Jobs are one check. Subdivide it into preparation, read, verification and save.
+        if source == "self_check":
+            with self._lock:
+                if not self._check_overlay_active:
+                    return
+                items = self._self_check_state.get("items") or []
+                passed = sum(item.get("status") == "passed" for item in items)
+                # Keep the checklist literal, but weight the overlay by time. Reading
+                # and verifying jobs usually takes longer than all earlier checks.
+                if items and items[-1].get("id") == "boss_published_jobs":
+                    if getattr(self, "_check_expects_history", False) and (
+                        label in {"准备读取", "读取岗位", "核对岗位", "重新读取", "同步岗位"}
+                        or label.startswith("重试")
+                    ):
+                        fraction *= 0.6
+                        if remaining_ms is not None:
+                            remaining_ms += 12000
+                    share = self._check_preflight_share
+                    before_jobs = max(1, len(items) - 1)
+                    fraction = (share * passed / before_jobs if passed < before_jobs
+                                else share + (1.0 - share) * fraction)
+                else:
+                    fraction = (passed + fraction) / max(1, len(items))
+        event = {"phase": "progress", "source": source, "active": True,
+                 "stage_label": label, "progress": min(0.99, fraction)}
+        if remaining_ms is not None:
+            event["remaining_ms"] = remaining_ms
+        self.emit_event("event.boss_jobs_fetch_state", event)
+
     def _rpc_boss_fetch_published_jobs(self, params: dict[str, Any]) -> dict[str, Any]:
         if self.has_active_loop():
             return {**self._boss_ui_hosting_busy(), "jobs": [], "total_count": 0}
-        perf_request = self._begin_performance_request() if params.get("sync_performance") else None
         allow_nav = bool(params.get("allow_navigation", True))
         include_closed = bool(params.get("include_closed", False))
         trigger_source = str(params.get("_trigger_source") or "manual")
@@ -2577,6 +2911,26 @@ class SidecarServer:
                     "timing_baseline": baseline_before,
                 },
             )
+        estimate = baseline_before["recommended_duration_ms"]
+        snapshot_seen = False
+
+        def on_snapshot(valid: bool, elapsed_ms: int) -> None:
+            nonlocal snapshot_seen
+            snapshot_seen |= valid
+            # An independent confirmation usually takes another read plus the settle delay.
+            # Blend observed speed with history. Incomplete reads still need two good reads.
+            remaining = (estimate // 2 + elapsed_ms) // 2 + 600 if baseline_before["sample_count"] else elapsed_ms + 600
+            self._overlay_progress(trigger_source, "核对岗位" if valid else "重新读取",
+                                   fraction=0.5 if snapshot_seen else 0.08,
+                                   remaining_ms=max(1200, remaining * (1 if valid else 2)))
+
+        def on_retry(n: int) -> None:
+            self.log("warn", "boss_electron", f"岗位读取超时，重试 {n}/3")
+            self._overlay_progress(trigger_source, f"重试 {n}/3", fraction=0.5 if snapshot_seen else 0.08,
+                                   remaining_ms=estimate // 2 if snapshot_seen else estimate)
+
+        self._overlay_progress(trigger_source, "准备读取",
+                               remaining_ms=estimate if baseline_before["sample_count"] else 15000)
         result: dict[str, Any] = {
             "ok": False,
             "code": "fetch_failed",
@@ -2598,12 +2952,31 @@ class SidecarServer:
                         time.sleep(0.6)
                     person = self.platform_client.operation_person_stamp()
                     from job_paging import fetch_with_retries, isolated_fetch
-                    if self._use_job_worker and getattr(fetch_fn, "__func__", None) is BossElectronAdapter.fetch_published_jobs:
-                        fetch_fn = isolated_fetch
+                    use_worker = self._use_job_worker and getattr(fetch_fn, "__func__", None) is BossElectronAdapter.fetch_published_jobs
+                    attempt = 0
+
+                    def fetch_once():
+                        nonlocal attempt
+                        attempt += 1
+                        prefix = f"{trigger_source} attempt={attempt}/4"
+                        started = time.monotonic()
+                        self.log("info", "boss_jobs", f"{prefix} begin worker={use_worker} limit_s=60")
+                        options = dict(allow_navigation=allow_nav, include_closed=include_closed)
+                        if not use_worker:
+                            return fetch_fn(**options)
+                        try:
+                            return isolated_fetch(**options, on_trace=lambda line: self.log(
+                                "info", "boss_jobs", f"{prefix} {line}"))
+                        except (TimeoutError, subprocess.TimeoutExpired):
+                            self.log("warn", "boss_jobs", f"{prefix} worker_timeout elapsed_ms={int((time.monotonic()-started)*1000)}")
+                            raise
+
+                    self._overlay_progress(trigger_source, "读取岗位", fraction=0.08)
                     result = fetch_with_retries(
-                        lambda: fetch_fn(allow_navigation=allow_nav, include_closed=include_closed),
-                        confirm=trigger_source == "self_check",
-                        on_retry=lambda n: self.log("warn", "boss_electron", f"岗位读取超时，重试 {n}/3"),
+                        fetch_once,
+                        confirm=True,
+                        on_retry=on_retry,
+                        on_snapshot=on_snapshot,
                     )
             else:
                 result = {
@@ -2619,6 +2992,9 @@ class SidecarServer:
                     "closed_count": 0,
                     "fetched_at": time.strftime("%H:%M:%S"),
                 }
+            if result.get("ok"):
+                self._overlay_progress(trigger_source, "同步岗位", fraction=0.9,
+                                       remaining_ms=max(1200, min(5000, estimate // 10)))
             if isinstance(result.get("jobs"), list):
                 raw_jobs = list(result.get("jobs") or [])
                 unique_jobs = merge_boss_published_jobs([j for j in raw_jobs if isinstance(j, dict)], [])
@@ -2664,14 +3040,6 @@ class SidecarServer:
                 )
                 if batch_res is not None:
                     result["mappings_metrics_synced"] = int(batch_res.get("count") or 0)
-            if perf_request is not None and result.get("ok"):
-                result["performance_sync"] = self._sync_yesterday_performance(
-                    request=perf_request,
-                    force=bool(params.get("force_performance", False)),
-                    allow_navigation=allow_nav,
-                    require_idle=True,
-                    backfill_monthly=True,
-                )
             duration_ms = max(0, int(round((time.monotonic() - t_fetch) * 1000)))
             result["duration_ms"] = duration_ms
             record_ms = duration_ms if (result.get("source") != "mock" and duration_ms > 0) else 0
@@ -2680,7 +3048,8 @@ class SidecarServer:
             self.log(
                 "info" if result.get("ok") else "warn",
                 "boss_electron",
-                f"fetch_published_jobs ok={result.get('ok')} count={result.get('total_count', 0)} source={result.get('source', '')} duration_ms={duration_ms}",
+                f"fetch_published_jobs ok={result.get('ok')} count={result.get('total_count', 0)} source={result.get('source', '')} duration_ms={duration_ms} "
+                f"code={result.get('code', '')} same_page_confirmed={bool(result.get('management_confirmed'))}",
             )
             if not result.get("ok") and str(result.get("code") or "") not in (
                 "boss_not_running",
@@ -2907,7 +3276,7 @@ class SidecarServer:
                 )
         elif report.get("vdd_driver_installed"):
             display_status = "pass"
-            display_detail = "副屏环境正常，切换副屏时将自动开启虚拟副屏"
+            display_detail = "副屏环境正常，切换副屏时将自动启用虚拟副屏"
         else:
             display_status = "warn"
             display_detail = "虚拟副屏未安装（可选），安装后即可切换至副屏后台运行"
@@ -3124,6 +3493,68 @@ class SidecarServer:
                 state["checked_at"] = time.strftime("%H:%M:%S")
             state["cached_open_jobs"] = self._cached_open_jobs_list()
         self.emit_event("event.self_check_progress", self._rpc_system_self_check_status({}))
+        if status == "running" and self._check_overlay_active:
+            self._overlay_progress("self_check", {
+                "boss_login": "检查登录", "uia3": "读取页面", "screenshot": "读取简历",
+                "anomaly": "检查页面", "secondary_display": "检查副屏", "config": "检查服务",
+                "cloud_jobs": "同步云端", "boss_published_jobs": "读取岗位",
+            }.get(step_id, "检查客户端"))
+
+    def _wait_startup_workbench(self) -> bool:
+        """Wait for the business page, not just Electron's outer shell. Never hold UIA while sleeping."""
+        start = time.monotonic()
+        deadline = start + 60.0
+        previous = None
+        notified = set()
+        last_detail = ""
+        woke = False
+        seen_process = False
+        while time.monotonic() < deadline and not self._presence_stop.is_set():
+            if self.has_active_loop():
+                return False
+            try:
+                with self._boss_ui_lock:
+                    info = self.boss.detect_state(ax_timeout_s=0.45)
+                    if (info.get("state") == "tray_hidden" and not woke
+                            and info.get("window_unavailable_reason") == "hidden"
+                            and time.monotonic() - start >= 2):
+                        woke = True
+                        self.boss.wake_from_tray(timeout_s=5.0)
+            except Exception:
+                # The login HWND may vanish during enumeration.
+                info = {}
+            state = info.get("state")
+            window = info.get("window") or {}
+            if state and state != "not_running":
+                seen_process = True
+            if state == "not_running" and not seen_process and time.monotonic() - start >= 4:
+                return False
+            key = (window.get("pid"), window.get("hwnd"))
+            layers = info.get("document_layers") or {}
+            module = info.get("active_module") or "unknown"
+            visible = any(not doc.get("is_offscreen") for doc in info.get("documents") or [])
+            frames = [layers.get("layer1_client_host"), layers.get("layer2_recommend_frame"),
+                      *(layers.get("other_frames") or [])]
+            content = any(frame and not frame.get("is_offscreen") for frame in frames)
+            if (state == "workbench_ready" and all(key) and not window.get("is_iconic")
+                    and visible and content):
+                if key not in notified:
+                    self.emit_event("event.boss_workbench_ready", {"pid": key[0], "hwnd": key[1]})
+                    notified.add(key)
+                # Require the same window and bounds after Electron/Win32 finish resizing.
+                current = (key, window.get("rect"), module)
+                if previous == current:
+                    return True
+                previous = current
+                detail = "正在等待 BOSS 工作台画面稳定…"
+            else:
+                previous = None
+                detail = "等待 BOSS 登录，登录后将自动继续…" if state == "login_page" else "正在等待 BOSS 工作台加载…"
+            if detail != last_detail:
+                self._update_self_check_step("boss_proc", status="running", detail=detail)
+                last_detail = detail
+            self._presence_stop.wait(min(1.0 if previous else 0.5, max(0, deadline - time.monotonic())))
+        return False
 
     def _rpc_system_self_check(self, params: dict[str, Any]) -> dict[str, Any]:
         if self.has_active_loop():
@@ -3141,8 +3572,20 @@ class SidecarServer:
         else:
             should_check_updates = True
 
+        startup = bool(params.get("startup"))
+        check_baseline = self._self_check_timing_stats()
+        jobs_baseline = self._fetch_jobs_timing_stats()
+        preflight_share = (
+            min(0.44, max(0.22, 1 - jobs_baseline["recommended_duration_ms"] /
+                           max(1, check_baseline["recommended_duration_ms"])))
+            if jobs_baseline["sample_count"] else 0.32
+        )
         with self._lock:
+            if self._self_check_in_progress:
+                raise RuntimeError("自检正在进行中，请等待本次检查完成")
             self._self_check_in_progress += 1
+            self._check_preflight_share = preflight_share
+            self._check_expects_history = sync_perf_flag and allow_nav
         overlay_started = False
         self_check_boss_window: dict[str, Any] | None = None
         self_check_ok = False
@@ -3153,7 +3596,6 @@ class SidecarServer:
                 fetch_jobs_flag=fetch_jobs_flag,
                 allow_navigation=allow_nav,
             )
-            t0 = time.monotonic()
             self_check_boss_window = self._resolve_boss_window_rect(None)
             self._update_self_check_step(
                 "bootstrap_self_check",
@@ -3164,7 +3606,7 @@ class SidecarServer:
             self._update_self_check_step(
                 "bootstrap_self_check",
                 status="passed",
-                detail="自检程序已就绪",
+                detail="托管内核已连接，JSON-RPC 2.0 握手成功",
                 duration_ms=0,
                 boss_window=self_check_boss_window,
             )
@@ -3174,34 +3616,40 @@ class SidecarServer:
                 detail="正在检测 BOSS 客户端状态...",
                 boss_window=self_check_boss_window,
             )
-            # Start BOSS native fetch overlay immediately when self-check begins
-            # and keep it covering BOSS seamlessly until self-check finishes/fails/cancels.
-            self.emit_event(
-                "event.boss_jobs_fetch_state",
-                {
-                    "phase": "started",
-                    "active": True,
-                    "source": "self_check",
-                    "step_id": "boss_proc",
-                    "boss_window": self_check_boss_window,
-                    "timing_baseline": self._fetch_jobs_timing_stats(),
-                },
-            )
-            overlay_started = True
+            # Keep the QR/login surface clear. The overlay clock excludes time spent signing in.
+            ready = not startup or self._wait_startup_workbench()
+            if self.has_active_loop():
+                return self._self_check_hosting_busy()
+            t_sc_total = time.monotonic()
+            t0 = t_sc_total
+            if ready:
+                self_check_boss_window = self._resolve_boss_window_rect(None)
+                self.emit_event(
+                    "event.boss_jobs_fetch_state",
+                    {
+                        "phase": "started",
+                        "active": True,
+                        "source": "self_check",
+                        "step_id": "boss_proc",
+                        "boss_window": self_check_boss_window,
+                        "timing_baseline": check_baseline,
+                    },
+                )
+                overlay_started = True
+                self._check_overlay_active = True
+                self._overlay_progress("self_check", "检查客户端")
             with self._boss_ui_lock:
                 if self.has_active_loop():
                     return self._self_check_hosting_busy()
                 report = dict(self.boss.self_check(include_screenshot=include_screenshot))
-                # A minimized BOSS window otherwise makes the preflight return zero jobs.
-                # Wake only after the normal read reports tray_hidden, keeping the fast path
-                # unchanged and avoiding an extra UIA scan on every startup check.
-                if str(report.get("state") or "") == "tray_hidden":
+                # Only a manual check should restore a window the user minimized.
+                if not startup and str(report.get("state") or "") == "tray_hidden":
                     with contextlib.suppress(Exception):
                         self.boss.wake_from_tray(timeout_s=5.0)
                         report = dict(self.boss.self_check(include_screenshot=include_screenshot))
                 dt_base_ms = int((time.monotonic() - t0) * 1000)
                 boss_win_rect = self._resolve_boss_window_rect(report.get("window"))
-                if boss_win_rect is not None:
+                if overlay_started and boss_win_rect is not None:
                     self_check_boss_window = boss_win_rect
                     self.emit_event(
                         "event.boss_jobs_fetch_state",
@@ -3212,16 +3660,20 @@ class SidecarServer:
                             "source": "self_check",
                             "step_id": "boss_proc",
                             "boss_window": boss_win_rect,
-                            "timing_baseline": self._fetch_jobs_timing_stats(),
+                            "timing_baseline": check_baseline,
                         },
                     )
                 state_name_now = str(report.get("state") or "not_running")
                 doc_count_now = int(report.get("document_count") or 0)
+                window_pid = (report.get("window") or {}).get("pid")
+                process_detail = "已检测到 BOSS Electron 客户端进程"
+                if isinstance(window_pid, int) and window_pid > 0:
+                    process_detail = f"已识别 Electron 主窗口，进程 PID {window_pid}"
                 self._update_self_check_step(
                     "boss_proc",
                     status="passed" if state_name_now != "not_running" else "failed",
                     detail=(
-                        "BOSS 客户端已启动"
+                        process_detail
                         if state_name_now != "not_running"
                         else "未检测到运行中的客户端，请点击「打开boss」"
                     ),
@@ -3240,17 +3692,22 @@ class SidecarServer:
                 self._update_self_check_step(
                     "uia3",
                     status="passed" if doc_count_now > 0 else "failed",
-                    detail="页面内容读取正常" if doc_count_now > 0 else "暂未读取到工作台页面",
+                    detail=f"UIA3 已解析 {doc_count_now} 个工作台文档节点" if doc_count_now > 0 else "UIA3 未读到文档节点，请等待工作台加载后重试。",
                     duration_ms=dt_base_ms,
                     boss_window=boss_win_rect,
                 )
                 if include_screenshot:
                     self._update_self_check_step("screenshot", status="running", detail="正在检查简历画面读取...", boss_window=boss_win_rect)
                     shot_now = report.get("screenshot_check") or {}
+                    capture = "PrintWindow" if str(shot_now.get("backend") or "").startswith("PrintWindow") else "窗口截图"
+                    frame_detail = f"{capture} 已捕获有效帧"
+                    width, height = shot_now.get("width"), shot_now.get("height")
+                    if all(isinstance(n, int) and n > 0 for n in (width, height)):
+                        frame_detail += f"，{width} × {height}"
                     self._update_self_check_step(
                         "screenshot",
                         status="passed" if shot_now.get("ok") else "failed",
-                        detail="简历画面读取正常" if shot_now.get("ok") else "简历画面读取异常，请确认 BOSS 窗口未被遮挡或最小化",
+                        detail=frame_detail if shot_now.get("ok") else "窗口截图未通过有效帧校验，请恢复 BOSS 窗口后重试。",
                         duration_ms=dt_base_ms,
                         boss_window=boss_win_rect,
                     )
@@ -3357,7 +3814,7 @@ class SidecarServer:
                 else:
                     sec_step_detail = f"副屏环境正常（已检测到 {len(monitors)} 块屏幕）"
             elif report["vdd_driver_installed"]:
-                sec_step_detail = "副屏环境正常，切换副屏时将自动开启虚拟副屏"
+                sec_step_detail = "副屏环境正常，切换副屏时将自动启用虚拟副屏"
             else:
                 sec_step_detail = "暂未安装虚拟副屏（可选，不影响主屏托管）"
             self._update_self_check_step(
@@ -3372,11 +3829,22 @@ class SidecarServer:
             t_cfg = time.monotonic()
             self._update_self_check_step("config", status="running", detail="正在检查云端服务状态...", boss_window=boss_win_rect)
             cfg_view_now = self._format_config_response(self.provider.get_settings(), platform_client=self.platform_client)
-            ai_ok_now = bool(cfg_view_now["configured"] or self.platform_client.can_use_cloud_ai() or self.platform_client.can_use_cloud_rag())
+            services = []
+            if self.platform_client.can_use_cloud_ai():
+                profile = getattr(self.platform_client, "ai_profile", None)
+                deepseek = isinstance(profile, dict) and str(profile.get("provider")).lower() == "deepseek"
+                services.append("DeepSeek 配置" if deepseek else "云端 AI 配置")
+            elif cfg_view_now["configured"]:
+                services.append("AI 配置")
+            if self.platform_client.can_use_cloud_rag():
+                services.append("云端知识库授权")
+            ai_ok_now = bool(services)
             self._update_self_check_step(
                 "config",
                 status="passed" if ai_ok_now else "failed",
-                detail="云端服务已就绪" if ai_ok_now else "尚未登录云端账号或完成服务配置",
+                detail=("已挂载 Ds API 以及云端 RAG 授权" if services == ["DeepSeek 配置", "云端知识库授权"]
+                        else "已加载" + "与".join(services) if ai_ok_now
+                        else "未获取到 AI 服务或知识库授权，请检查账号配置。"),
                 duration_ms=int((time.monotonic() - t_cfg) * 1000),
                 boss_window=boss_win_rect,
             )
@@ -3397,7 +3865,7 @@ class SidecarServer:
                     cat = self.platform_client.get_selector_catalog(active_only=True)
                     cloud_company_count = int(cat.get("company_count") or len(cat.get("items") or []))
                     cloud_job_count = int(cat.get("job_count") or 0)
-                    cloud_detail = f"云端岗位已同步（{cloud_job_count} 个）"
+                    cloud_detail = f"GET /selector/catalog 返回 {cloud_job_count} 个有效岗位"
                 except Exception as exc:
                     cloud_ok = False
                     cloud_detail = "云端岗位同步暂未成功，请稍后重试"
@@ -3427,7 +3895,12 @@ class SidecarServer:
                     detail="正在读取 BOSS 已上架在招岗位...",
                     boss_window=boss_win_rect,
                 )
-                if hasattr(self.boss, "fetch_published_jobs"):
+                if startup and (not ready or state_name_now != "workbench_ready" or not doc_count_now or active_alert):
+                    report["published_jobs"] = []
+                    report["published_jobs_meta"] = {
+                        "ok": False, "message": "工作台尚未就绪，请完成 BOSS 登录后点击「一键自检」",
+                    }
+                elif hasattr(self.boss, "fetch_published_jobs"):
                     fetch_params = {
                         "allow_navigation": allow_nav,
                         "include_closed": False,
@@ -3444,23 +3917,45 @@ class SidecarServer:
                     report["published_jobs"] = list(self._published_jobs)
                     report["published_jobs_meta"] = dict(self._published_jobs_meta)
                 pub_cnt = len(report.get("published_jobs") or [])
+                job_source = (report.get("published_jobs_meta") or {}).get("source")
+                pub_detail = (f"职位管理页已读取 {pub_cnt} 个开放岗位" if job_source == "job_management"
+                              else f"当前账号已读取 {pub_cnt} 个在招岗位")
                 pub_ok = bool((report.get("published_jobs_meta") or {}).get("ok", True)) and (
                     pub_cnt > 0 or str(report.get("state") or "") == "workbench_ready"
                 )
+                # Keep the overlay and self-check lock until the last UI read completes.
+                # History is optional and must not invalidate otherwise usable job mappings.
+                if (sync_perf_flag and allow_nav and pub_ok and report.get("state") == "workbench_ready"
+                        and not report.get("blocking_issues") and not active_alert
+                        and self.platform_client.is_authenticated and not self.platform_client.offline_mode
+                        and not self.platform_client.is_guest):
+                    self._update_self_check_step(
+                        "boss_published_jobs", status="running",
+                        detail="正在同步昨日及历史业绩…", boss_window=boss_win_rect,
+                    )
+                    try:
+                        self._overlay_progress("self_check", "读取月报", fraction=0.56, remaining_ms=12000)
+                        perf = self._sync_self_check_history()
+                    except Exception as exc:
+                        perf = {"ok": False, "code": type(exc).__name__}
+                    report["performance_sync"] = perf
+                    if not platform_mod._china_today_iso().endswith("-01"):
+                        pub_detail += (f"，月报已同步 {perf['history_days']} 天" if perf.get("history_complete")
+                                       else "，月报同步未完成")
+                    self.log("info" if perf.get("uploaded") else "warning", "performance",
+                             f"self_check_history code={perf.get('code')} uploaded={bool(perf.get('uploaded'))}")
                 self._update_self_check_step(
                     "boss_published_jobs",
-                    status="passed" if (pub_cnt > 0 or not hasattr(self.boss, "fetch_published_jobs")) else ("passed" if pub_ok else "failed"),
+                    status="passed" if pub_ok or not hasattr(self.boss, "fetch_published_jobs") else "failed",
                     detail=(
-                        f"BOSS 在招岗位已读取（{pub_cnt} 个）"
-                        if pub_cnt > 0
+                        pub_detail
+                        if pub_ok and (pub_cnt > 0 or job_source == "job_management")
                         else str((report.get("published_jobs_meta") or {}).get("message") or "当前暂未读取到在招岗位")
                     ),
                     duration_ms=int((time.monotonic() - t_jobs) * 1000),
                     boss_window=boss_win_rect,
                 )
 
-            report["ok"] = bool(report.get("healthy"))
-            self_check_ok = bool(report["ok"])
             report["checked_at"] = time.strftime("%H:%M:%S")
             report["boss_window"] = boss_win_rect
             report["boss_jobs_fetch_timing"] = self._fetch_jobs_timing_stats()
@@ -3480,10 +3975,14 @@ class SidecarServer:
             report["items"] = legacy_items
             with self._lock:
                 self._self_check_state["running"] = False
-                self._self_check_state["ok"] = bool(report.get("healthy"))
                 self._self_check_state["checked_at"] = report["checked_at"]
                 self._self_check_state["cached_open_jobs"] = open_jobs_cached
                 progress_items = [dict(it) for it in self._self_check_state.get("items", [])]
+                self_check_ok = bool(report.get("healthy")) and all(
+                    item.get("status") == "passed" for item in progress_items
+                )
+                self._self_check_state["ok"] = self_check_ok
+            report["ok"] = self_check_ok
             report["check_items"] = progress_items
             self.emit_event("event.self_check_progress", self._rpc_system_self_check_status({}))
             self.emit_event("event.boss_window", {"state": report["state"], "window": report.get("window")})
@@ -3498,6 +3997,23 @@ class SidecarServer:
                 )
         finally:
             if overlay_started:
+                self._check_overlay_active = False
+                duration_ms = max(0, int(round((time.monotonic() - t_sc_total) * 1000)))
+                if self_check_ok and include_screenshot and fetch_jobs_flag and allow_nav:
+                    self._record_self_check_timing(duration_ms)
+                    with contextlib.suppress(Exception):
+                        perf = report.get("performance_sync") or {}
+                        stats = {
+                            "duration_ms": duration_ms,
+                            "steps_ms": {step["id"]: step.get("duration_ms") for step in progress_items},
+                            "monthly_ms": perf.get("monthly_ms"),
+                            "history_days": perf.get("history_days"),
+                            "history_complete": perf.get("history_complete"),
+                            "daily_uploaded": perf.get("uploaded"),
+                            "jobs": len(report.get("published_jobs") or []),
+                        }
+                        summary = self._self_check_timings_path.with_name("last_check_metrics.json")
+                        summary.write_text(json.dumps(stats), encoding="utf-8")
                 self.emit_event(
                     "event.boss_jobs_fetch_state",
                     {
@@ -3506,9 +4022,9 @@ class SidecarServer:
                         "source": "self_check",
                         "step_id": "boss_published_jobs",
                         "ok": self_check_ok,
-                        "duration_ms": max(0, int(round((time.monotonic() - t_sc_total) * 1000))),
+                        "duration_ms": duration_ms,
                         "boss_window": self_check_boss_window,
-                        "timing_baseline": self._fetch_jobs_timing_stats(),
+                        "timing_baseline": check_baseline,
                     },
                 )
             with self._lock:
@@ -3597,6 +4113,7 @@ class SidecarServer:
             "human_mouse_trajectory": bool(st.get("mouse_trajectory_enabled", False)),
             "user_input_avoidance": bool(st.get("input_avoidance_enabled", True)),
             "exit_with_boss": bool(st.get("exit_with_boss", True)),
+            "keep_awake": bool(st.get("keep_awake", True)),
             "boss_window_lost_check_enabled": bool(st.get("boss_window_lost_check_enabled", True)),
             "auto_start_tray": bool(st.get("auto_start_tray", False)),
             "check_beta_updates": bool(st.get("check_beta_updates", False)),
@@ -3685,6 +4202,8 @@ class SidecarServer:
                     settings_patch["mouse_trajectory_enabled"] = bool(behavior_obj["human_mouse_trajectory"])
                 if "user_input_avoidance" in behavior_obj:
                     settings_patch["input_avoidance_enabled"] = bool(behavior_obj["user_input_avoidance"])
+                if "keep_awake" in behavior_obj:
+                    settings_patch["keep_awake"] = bool(behavior_obj["keep_awake"])
                 if "exit_with_boss" in behavior_obj:
                     settings_patch["exit_with_boss"] = bool(behavior_obj["exit_with_boss"])
                 if "boss_window_lost_check_enabled" in behavior_obj:
@@ -3700,6 +4219,8 @@ class SidecarServer:
                 # Allow flat payload convenience
                 settings_patch = params
         updated = self.provider.save_settings(settings_patch=settings_patch, secrets_patch=secrets_patch)
+        if settings_patch and "keep_awake" in settings_patch:
+            self._keep_awake = bool(settings_patch["keep_awake"])
         if settings_patch and "exit_with_boss" in settings_patch:
             self._exit_with_boss = settings_patch["exit_with_boss"]
         if not self.is_window_lost_check_enabled():
@@ -4071,6 +4592,7 @@ class SidecarServer:
                 "window_lost": "已暂停 · 窗口失联",
                 "login_expired": "已暂停 · 登录失效",
                 "rate_limited": "已暂停 · 触发频控上限",
+                "greeting_cap_dialog_stuck": "已暂停 · 请手动关闭 BOSS 充值弹窗",
                 "capture_black_frame": "已暂停 · 页面画面异常",
                 "selector_mismatch": "已暂停 · 页面结构变化",
                 "overlay_stuck_same_candidate": "已暂停 · 上一张简历未关闭",
@@ -4131,6 +4653,10 @@ class SidecarServer:
         if stage == "resumed":
             return "已恢复托管运行"
         if stage == "finished":
+            if detail == "job_quotas_finished":
+                return "本轮可招呼岗位已处理完毕"
+            if detail == "greeting_cap_reached":
+                return "BOSS 招呼额度已用完，本轮已停止招呼"
             if detail == "target_reached":
                 return f"已完成打招呼目标（{sent}/{target}）"
             if control == "paused":
@@ -4285,6 +4811,9 @@ class SidecarServer:
             "target_count": target_val,
             "completed_count": sent,
             "remaining_count": max(0, target_val - sent),
+            "greeting_eta_seconds": (loop.greeting_eta(target_val - sent)
+                                     if is_active and isinstance(loop, electron_greeting_loop.ElectronGreetingLoop)
+                                     else None),
             "current_step": current_step,
             "on_secondary_display": self._display_side == "secondary",
             "display_target": self._display_side,
@@ -4525,6 +5054,27 @@ class SidecarServer:
             thread.start()
         return thread
 
+    def _start_reply_after_greeting(self, run_id, loop, reason):
+        if not getattr(getattr(loop, "config", None), "auto_reply_enabled", False):
+            return False
+        with self.anomaly_monitor.hosting_transition():
+            with self._lock:
+                if (self._active_run_id or run_id in self._stopping_run_ids
+                        or loop._stop_event.is_set() or loop._pause_event.is_set()
+                        or self.anomaly_monitor.active_alert_dict()):
+                    return False
+            status = self.auto_reply_controller.start_standalone()
+            if status.get("standalone_state") != "running":
+                self.log("warning", "run", "本轮招呼结束，自动回复未能启动，请检查托管状态")
+                return False
+            with self._lock:
+                self._reply_only_hosting_active = True
+        payload = self._idle_run_status()
+        payload["detail"] = reason
+        self.emit_event("event.run_state", payload)
+        self.log("info", "run", f"本轮招呼结束，已切换为仅自动回复挂机 reason={reason}")
+        return True
+
     def _run_loop_worker(self, run_id: str, loop: Any) -> None:
         current = threading.current_thread()
         try:
@@ -4619,11 +5169,18 @@ class SidecarServer:
                     self._active_step = None
                     self._active_loop_stats = None
                     self._active_loop_config = None
+            if stop_reason == "greeting_cap_reached" and loop_state == "completed":
+                if self._start_reply_after_greeting(run_id, loop, stop_reason):
+                    return
+                self.emit_event("event.run_state", summary)
+                return
             self.emit_event("event.run_state", summary)
             self.log("info", "run", f"run_finished run_id={run_id} state={loop_state} reason={stop_reason}")
             cfg = getattr(loop, "config", None)
             want_standalone_reply = bool(
-                stop_reason == "job_quotas_finished" and cfg is not None and cfg.auto_reply_enabled
+                loop_state == "completed" and stop_reason in (
+                    "job_quotas_finished", "cards_exhausted", "no_recommend_cards", "target_reached"
+                ) and cfg is not None and cfg.auto_reply_enabled
             )
             normal_greeting_completed = (
                 loop_state == "completed"
@@ -4650,8 +5207,7 @@ class SidecarServer:
                 def _after_followup_done(res: dict[str, Any]) -> None:
                     if want_standalone_reply and res.get("state") == "completed":
                         if not self.auto_reply_controller.is_standalone_active_or_stopping():
-                            with contextlib.suppress(Exception):
-                                self.auto_reply_controller.start_standalone()
+                            self._start_reply_after_greeting(run_id, loop, stop_reason)
 
                 self.log("info", "followup", f"greeting_completed_trigger_followup run_id={run_id} reason={stop_reason}")
                 with contextlib.suppress(Exception):
@@ -4661,8 +5217,7 @@ class SidecarServer:
                     )
             else:
                 if want_standalone_reply and not self.auto_reply_controller.is_standalone_active_or_stopping():
-                    with contextlib.suppress(Exception):
-                        self.auto_reply_controller.start_standalone()
+                    self._start_reply_after_greeting(run_id, loop, stop_reason)
                 with contextlib.suppress(Exception):
                     self.followup_controller.on_hosting_idle_boundary()
         except Exception as exc:
@@ -5015,6 +5570,81 @@ class SidecarServer:
                 "total": self._empty_scope_metrics(),
             }
 
+    _LIST_ONLY_SKIP_REASONS = frozenset({
+        "already_greeted",
+        "already_viewed",
+        "list_veto",
+        "list_prefilter_miss",
+        "list_filter_age",
+        "list_filter_salary",
+        "list_filter_gender",
+        "resume_overlay_not_opened",
+        "resume_open_target_unavailable",
+        "resume_open_dispatch_failed",
+        "resume_overlay_open_timeout",
+        "resume_card_reacquire_unverified",
+    })
+
+    @classmethod
+    def _resume_view_counted(cls, decision, opened, evidence):
+        if not int(opened or 0):
+            return False
+        if decision == "skipped" and isinstance(evidence, str) and evidence.strip().startswith("{"):
+            try:
+                reason = json.loads(evidence).get("reason_code")
+                return str(reason or "").strip() not in cls._LIST_ONLY_SKIP_REASONS
+            except ValueError:
+                pass
+        return True
+
+    def _dashboard_session_filter(self):
+        # "本次" spans the whole process lifetime, including runs that already finished.
+        runs = set(self._session_run_ids)
+        if self._active_run_id:
+            runs.add(self._active_run_id)
+        start = self._started_at - 1.0
+
+        def matches(run, stamp):
+            dt = self._record_timestamp(str(stamp or ""))
+            return str(run or "") in runs or (dt is not None and dt.timestamp() >= start)
+        return matches
+
+    def _dashboard_greeting_source(self, db, source, metric, scope, cleared):
+        # Use the same ownership and NOT EXISTS rules as _compute_metrics_by_scope.
+        # A candidate being evaluated counts as judged before their assessment is stored.
+        has_progress = db.execute("""
+            SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+            AND name IN ('assessments', 'candidate_progress')
+        """).fetchone()[0] == 2
+        if has_progress and metric in ("judged", "viewed"):
+            source += """
+                UNION ALL
+                SELECT cp.run_id, cp.candidate_hash, '', COALESCE(cp.electronic_opened_at, cp.started_at),
+                       cp.started_at, NULL, NULL, 'pending', NULL, NULL, NULL, NULL, ri.position,
+                       NULL, NULL, cp.ordinal, gro.owner, cp.electronic_opened_at IS NOT NULL
+                FROM candidate_progress cp JOIN greeting_record_owners gro
+                  ON gro.run_id = cp.run_id AND gro.record_key = ''
+                LEFT JOIN run_identity ri ON ri.run_id = cp.run_id
+                WHERE NOT EXISTS (SELECT 1 FROM assessments a
+                    WHERE a.run_id = cp.run_id AND a.candidate_hash = cp.candidate_hash)
+            """
+        conditions = []
+        if metric == "viewed":
+            db.create_function("dashboard_view", 3, self._resume_view_counted)
+            conditions.append("dashboard_view(decision, electronic_opened, electronic_evidence)")
+        elif metric == "review" and cleared > 0:
+            def unread(raw):
+                dt = self._record_timestamp(str(raw or ""))
+                return dt is not None and dt.timestamp() > cleared
+            db.create_function("dashboard_unread", 1, unread)
+            conditions.append("dashboard_unread(assessed_at)")
+        if scope == "recent":
+            db.create_function("dashboard_session", 2, self._dashboard_session_filter())
+            conditions.append("dashboard_session(run_id, assessed_at)")
+        if conditions:
+            return f"SELECT * FROM ({source}) WHERE " + " AND ".join(conditions)
+        return source
+
     def _compute_metrics_by_scope(
         self,
         db: sqlite3.Connection,
@@ -5062,20 +5692,6 @@ class SidecarServer:
             else:
                 owner_clause = "WHERE 0"
                 owner_args = ()
-            _list_only_skip_reasons = {
-                "already_greeted",
-                "already_viewed",
-                "list_veto",
-                "list_prefilter_miss",
-                "list_filter_age",
-                "list_filter_salary",
-                "list_filter_gender",
-                "resume_overlay_not_opened",
-                "resume_open_target_unavailable",
-                "resume_open_dispatch_failed",
-                "resume_overlay_open_timeout",
-                "resume_card_reacquire_unverified",
-            }
             for r_run, r_dec, r_at, r_elec_opened, r_ev in db.execute(
                 f"SELECT run_id, decision, assessed_at, electronic_opened, electronic_evidence FROM ({source}) {owner_clause}",
                 owner_args,
@@ -5088,14 +5704,7 @@ class SidecarServer:
                 in_session = (r_run_s in session_runs) or (
                     dt_obj is not None and dt_obj.timestamp() >= (session_start - 1.0)
                 )
-                is_resume_opened = bool(int(r_elec_opened or 0))
-                if is_resume_opened and dec == "skipped" and isinstance(r_ev, str) and r_ev.strip().startswith("{"):
-                    try:
-                        parsed_ev = json.loads(r_ev)
-                        if str(parsed_ev.get("reason_code") or "").strip() in _list_only_skip_reasons:
-                            is_resume_opened = False
-                    except ValueError:
-                        pass
+                is_resume_opened = self._resume_view_counted(dec, r_elec_opened, r_ev)
                 rev_counted = bucket == "review" and (
                     review_cleared_at <= 0.0 or (dt_obj is not None and dt_obj.timestamp() > review_cleared_at)
                 )
@@ -5468,7 +6077,63 @@ class SidecarServer:
         self._clear_pending_receipt_pause_state(clear_pause_reason=(len(remaining) == 0))
         return {"ok": True, "pending_count": len(remaining)}
 
-    def _quota_rotation_jobs(self, account, job, boss_title):
+    def _selected_hosting_jobs(self, submitted=None):
+        """Restrict rotation to this run's rows. History can supply bindings, never membership."""
+        with self._lock:
+            meta = dict(self._published_jobs_meta or {})
+            fresh = self._published_jobs_date in (None, platform_mod._china_today_iso())
+            published = list(self._published_jobs) if fresh and meta.get("ok") is not False else []
+        label = str(meta.get("account_label") or "").strip()
+        expected_id = str(meta.get("boss_account_id") or "").strip()
+        if expected_id:
+            observed_id = self._native_record_account()
+            if observed_id and observed_id != expected_id:
+                raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "boss_account_changed",
+                                             {"message": "BOSS 账号已切换，请重新拉取岗位后再启动托管。"})
+        active = [row for row in published if row.get("status", "active") == "active"]
+        if submitted is None:
+            # Scheduled starts have no UI payload. Intersect saved selections with
+            # the current account's open list, even if the snapshot fell back to history.
+            submitted = self._build_job_configs_snapshot()["items"] if active else []
+            allow_manual = False
+        else:
+            allow_manual = True
+        selected = []
+        excluded = {"invalid": 0, "account": 0, "manual": 0, "unmatched": 0, "ambiguous": 0}
+        for row in submitted:
+            if not isinstance(row, dict):
+                excluded["invalid"] += 1
+                continue
+            title = str(row.get("boss_published_title") or row.get("title") or "").strip()
+            key = str(row.get("boss_job_key") or "").strip()
+            native = str(row.get("boss_job_id") or "").strip()
+            owner = str(row.get("boss_account_label") or "").strip()
+            if not title or (label and owner and owner != label):
+                excluded["account" if title else "invalid"] += 1
+                continue
+            if key.startswith("manual:"):
+                if not allow_manual or native:
+                    excluded["manual"] += 1
+                    continue
+            else:
+                matches = [
+                    job for job in active
+                    if (not native or native == str(job.get("boss_job_id") or ""))
+                    and (title in self._published_job_titles(job)
+                         or (allow_manual and key and key == job.get("key")))
+                ]
+                if len(matches) != 1:
+                    excluded["ambiguous" if matches else "unmatched"] += 1
+                    continue
+            cid = row.get("cloud_job_id") if row.get("cloud_job_id") is not None else row.get("job_id")
+            selected.append({**row, "boss_published_title": title, "cloud_job_id": cid,
+                             "auto_reply": row.get("auto_reply", row.get("reply_enabled", False))})
+        if len(selected) != len(submitted):
+            self.log("info", "run", f"岗位核对：本次保留 {len(selected)} 岗，排除 {len(submitted) - len(selected)} 个失效或不匹配的配置 "
+                     f"open_jobs={len(active)} excluded={excluded}")
+        return selected
+
+    def _quota_rotation_jobs(self, account, job, boss_title, *, selected=None):
         ref = str(job["project_id"])
         primary = self._quota_job(account, ref, boss_title)
         cloud = ref.startswith("cloud:")
@@ -5476,36 +6141,20 @@ class SidecarServer:
         jobs = [(primary, Path(job["profile"]), mapping)]
         seen = {primary}
         if cloud:
-            cfg_items = []
-            with contextlib.suppress(Exception):
-                cfg_items = list(self._build_job_configs_snapshot().get("items") or [])
-            cfg_rank: dict[tuple[Any, str], int] = {}
-            for r_idx, c_it in enumerate(cfg_items):
-                c_title = str(c_it.get("boss_published_title") or "").strip()
-                c_jid = c_it.get("cloud_job_id") if c_it.get("cloud_job_id") is not None else c_it.get("job_id")
-                if c_title and c_jid is not None and (int(c_jid), c_title) not in cfg_rank:
-                    cfg_rank[(int(c_jid), c_title)] = r_idx
-            daily_items = list(self.platform_client.daily_mappings_list() or [])
-            daily_indexed = list(enumerate(daily_items))
-            daily_indexed.sort(
-                key=lambda pair: (
-                    cfg_rank.get(
-                        (
-                            int(pair[1]["job_id"]) if pair[1].get("job_id") is not None else -1,
-                            str(pair[1].get("boss_published_title") or "").strip(),
-                        ),
-                        10_000 + pair[0],
-                    ),
-                    pair[0],
-                )
-            )
-            for _, item in daily_indexed:
-                title = str(item.get("boss_published_title") or "")
-                if not title or item.get("boss_account_label") != mapping.get("boss_account_label"):
+            if selected is None:
+                selected = self._selected_hosting_jobs()
+            for row in selected:
+                title = row["boss_published_title"]
+                cid = row.get("cloud_job_id")
+                if not row.get("auto_greet") or cid is None or title == boss_title:
                     continue
-                if self._boss_job_recruiting_status(title) is False:
+                try:
+                    item = self._quota_mapping(f"cloud:{cid}", title)
+                except protocol.ProtocolError:
                     continue
-                if item.get("auto_greet") is False:
+                if item.get("boss_account_label") != mapping.get("boss_account_label"):
+                    continue
+                if not item.get("auto_greet"):
                     continue
                 try:
                     key = self._quota_job(account, f"cloud:{item.get('job_id')}", title)
@@ -5739,9 +6388,14 @@ class SidecarServer:
             start_mode = "normal"
         inline_job_configs = params.get("job_configs")
         multi_job_mode = isinstance(inline_job_configs, list) or bool(params.get("multi_job"))
+        selected = None
         if isinstance(inline_job_configs, list):
+            selected = self._selected_hosting_jobs(inline_job_configs)
+            if inline_job_configs and not selected:
+                raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "boss_job_list_changed",
+                                             {"message": "本次勾选的岗位与当前账号不匹配，请重新拉取岗位后再启动。"})
             self._save_job_configs_internal(
-                inline_job_configs,
+                selected,
                 boss_account_label=str(params.get("boss_account_label") or "").strip(),
                 mapping_date=str(params.get("mapping_date") or "").strip() or None,
             )
@@ -5791,13 +6445,14 @@ class SidecarServer:
 
         # Step 2: Resolve job target & verify BOSS Recommend current job alignment BEFORE killing any paused run
         if multi_job_mode and not (params.get("job_id") or params.get("profile")):
-            cfg_snap = self._build_job_configs_snapshot()
+            if selected is None:
+                selected = self._selected_hosting_jobs()
             greet_candidates = [
-                it for it in cfg_snap["items"]
+                it for it in selected
                 if it.get("auto_greet") and it.get("cloud_job_id") is not None and int(it.get("greet_target") or 0) > 0
             ]
             reply_candidates = [
-                it for it in cfg_snap["items"]
+                it for it in selected
                 if it.get("auto_reply") and it.get("cloud_job_id") is not None
             ]
             explicit_auto_reply = (
@@ -6077,7 +6732,7 @@ class SidecarServer:
                     catalog = self.provider.list_jobs()
                     if sum(item.get("position") == boss_published_title for item in catalog.get("jobs", [])) != 1:
                         raise protocol.ProtocolError(protocol.CONFLICT, "ambiguous_boss_job_title")
-                quota_jobs = self._quota_rotation_jobs(quota_account, job, boss_published_title)
+                quota_jobs = self._quota_rotation_jobs(quota_account, job, boss_published_title, selected=selected)
                 quotas = [self.greeting_quotas.snapshot(quota_account, entry[0]) for entry in quota_jobs]
                 if quotas[0]["pending"]:
                     pending_list = self._pending_receipts_for_current_account()
@@ -6095,6 +6750,8 @@ class SidecarServer:
                     if self._default_auto_reply_enabled(params):
                         if not self.auto_reply_controller.is_standalone_active_or_stopping():
                             self.auto_reply_controller.start_standalone()
+                        with self._lock:
+                            self._reply_only_hosting_active = True
                     return {**self._idle_run_status(), "detail": "job_quotas_finished", "target_count": 0}
                 if start_mode == "force_current_resume" and not quotas[0]["remaining"]:
                     raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "job_quota_reached")
@@ -6340,9 +6997,28 @@ class SidecarServer:
                         "pending_count": len(pending_list),
                     },
                 )
-        return self._control_run(params, "resume")
+        result = self._control_run(params, "resume")
+        acct = self._schedule_account_key()
+        if self.schedule_store.get_config(acct)["armed"]:
+            self.schedule_store.clear_manual_stop(acct)
+            with self._lock:
+                self._schedule_managed_run = True
+            self._hosting_sched_wake.set()
+        return result
 
     def _rpc_run_stop(self, params: dict[str, Any]) -> dict[str, Any]:
+        if (params or {}).get("end_schedule") is True:
+            acct = self._schedule_account_key()
+            cfg = self.schedule_store.get_config(acct)
+            if cfg.get("armed"):
+                # Disarm before stopping so an in-flight scheduled start sees the change.
+                self._rpc_schedule_config_save({"enabled": cfg["enabled"], "start_now": False})
+                with self._lock:
+                    self._schedule_managed_run = False
+                    self._schedule_managed_mode = None
+                self._schedule_stop_current_hosting(reason="manual_stop")
+                self.log("info", "schedule", "已终止定时托管，保留时段设置")
+                return self._idle_run_status()
         if not bool((params or {}).get("_from_scheduler")):
             self._mark_schedule_manual_stop()
         return self._control_run(params, "stop")
@@ -6515,15 +7191,7 @@ class SidecarServer:
             self.anomaly_monitor.update_boss_display_side(self._display_side == "secondary")
             if self._display_side == "primary":
                 post = self._finalize_primary_display_return(hwnd_hint=int(result.get("hwnd") or 0))
-                if post.get("virtual_display_closed"):
-                    result["virtual_display_closed"] = True
-                    result["secondary_display_available"] = bool(
-                        self._physical_secondary_monitors(
-                            list(self.boss.list_display_monitors())
-                            if callable(getattr(self.boss, "list_display_monitors", None))
-                            else []
-                        )
-                    )
+                result["virtual_display_closed"] = False
                 if "brought_to_foreground" in post:
                     result["brought_to_foreground"] = bool(
                         result.get("brought_to_foreground") or post["brought_to_foreground"]
@@ -6656,6 +7324,8 @@ class SidecarServer:
                     except ValueError:
                         pass
                 dec = str(r["decision"] or ev.get("decision") or "review")
+                if dec == "pending":
+                    ev["reason_zh"] = "已打开简历，暂无最终判断" if r["electronic_opened"] else "已读取列表，暂无最终判断"
                 reason_code = str(ev.get("reason_code") or "")
                 hits = ev.get("hits") if isinstance(ev.get("hits"), list) else (
                     [x.strip() for x in str(r["pros"] or "").split("、") if x.strip()]
@@ -7264,6 +7934,14 @@ class SidecarServer:
             db.create_function("record_business_date", 1, self._timestamp_to_cn_date)
             db.execute("BEGIN")
             source = self._greeting_record_source(db)
+            metric = params.get("dashboard_metric")
+            if metric:
+                filters = {"judged": "all", "viewed": "all", "greeted": "sent",
+                           "skipped": "skipped", "review": "review"}
+                if metric not in filters or requested_run or not requested_account:
+                    raise protocol.ProtocolError(protocol.INVALID_PARAMS, "invalid_dashboard_filter")
+                decision = filters[metric]
+                source = self._dashboard_greeting_source(db, source, metric, scope, review_cleared_at)
             recent_nonempty = db.execute(
                 f"""SELECT run_id FROM ({source})
                     WHERE record_owner = ? AND record_owner <> '' AND run_id IS NOT NULL AND run_id <> ''
@@ -7286,9 +7964,9 @@ class SidecarServer:
                 ).fetchone()
             )
             latest_run_id = active_run if active_has_records else (recent[0] if recent else None)
-            run_id = requested_run or (latest_run_id if scope == "recent" else None)
+            run_id = requested_run or (latest_run_id if scope == "recent" and not metric else None)
             day = self._records_today() if scope == "today" and not requested_run else None
-            empty = scope == "recent" and not run_id
+            empty = scope == "recent" and not run_id and not metric
             where, args = self._greeting_scope_filter(run_id, day)
             where += " AND record_owner = ? AND record_owner <> ''"
             args.append(account_key)
@@ -7402,6 +8080,41 @@ class SidecarServer:
             return row.get("record_owner") == account_key
         return row.get("account_key") == account_key
 
+    def _attach_dashboard_cached_resumes(self, rows: list[dict[str, Any]], account: str) -> None:
+        """The reply worker keys a cached resume by native UID, falling back to conversation ID."""
+        path = getattr(self.auto_reply_controller, "reply_db_path", None)
+        if not rows or not account or not path or not Path(path).is_file():
+            return
+        with contextlib.suppress(sqlite3.Error), contextlib.closing(
+            sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True, timeout=1.0)
+        ) as db:
+            for item in rows:
+                linked = item.get("resume_record") or {}
+                if linked.get("resume_image_path") or linked.get("resume_image_url"):
+                    continue
+                uid = str(item.get("candidate_uid") or item.get("conversation_id")
+                          or item.get("conversation_key") or "").removeprefix("chat:").strip()
+                if not record_linking.extract_primary_candidate_uids({"candidate_uid": uid}):
+                    continue
+                cached = db.execute(
+                    "SELECT resume_image_url, job_title FROM resume_backfill_cache "
+                    "WHERE record_owner = ? AND candidate_uid = ? AND resume_image_url <> '' "
+                    "ORDER BY updated_at DESC LIMIT 1", (account, uid),
+                ).fetchone()
+                if not cached:
+                    continue
+                source = str(cached[0]).strip()
+                remote = source.lower().startswith(("https://", "http://"))
+                item["resume_record"] = {
+                    "id": item["id"], "run_id": "", "timestamp": item.get("timestamp") or item.get("created_at") or "",
+                    "candidate_alias": item.get("candidate_alias") or "候选人",
+                    "job_title": cached[1] or item.get("job_title") or "",
+                    "decision": "chat_resume", "score": None, "hits": [], "negative_hits": [],
+                    "reason_code": "chat_resume_backfill", "reason_zh": "关联自当前会话的电子简历",
+                    "duration_seconds": None, "ai_decision": "",
+                    "resume_image_path": None if remote else source, "resume_image_url": source if remote else None,
+                }
+
     def _rpc_reply_records_list(self, params: dict[str, Any]) -> dict[str, Any]:
         """Return sent auto-reply records + quiet queue + handoff takeovers for the Reply Records view."""
         limit = max(1, min(200, int(params.get("limit") or 80)))
@@ -7412,6 +8125,9 @@ class SidecarServer:
         requested_account = str(params.get("records_account") or "").strip()
         if requested_account and requested_account != account_key:
             raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
+        metric = params.get("dashboard_metric")
+        if metric and (metric not in ("replied", "pending_takeover") or not requested_account):
+            raise protocol.ProtocolError(protocol.INVALID_PARAMS, "invalid_dashboard_filter")
         status = self.auto_reply_controller.status(combined_active=self._is_combined_reply_active())
         recent_run_id = getattr(self, "_active_run_id", None) if status.get("combined_active") else status.get("latest_run_id")
         # These fields describe live controller state and are not scoped record data.
@@ -7472,8 +8188,14 @@ class SidecarServer:
                         effective_recent_run_id = rid_cand
                         break
             rows = []
+            in_session = self._dashboard_session_filter() if metric and scope == "recent" else None
             for ts_val, record_id, row, dt in all_owned_rows:
-                if scope == "recent":
+                if metric == "pending_takeover":
+                    break
+                if in_session:
+                    if not in_session(row.get("run_id"), row.get("sent_at") or row.get("timestamp")):
+                        continue
+                elif scope == "recent":
                     if effective_recent_run_id:
                         if row.get("run_id") != effective_recent_run_id:
                             continue
@@ -7503,8 +8225,8 @@ class SidecarServer:
                 resolved_conv_id = (
                     str(row.get("conversation_id") or "").strip()
                     or str(row.get("conversation_key") or "").strip()
-                    or (conv_id_map.get((name, row_job)) if name else "")
-                    or (conv_id_map.get((name, "")) if name else "")
+                    or (conv_id_map.get((name, row_job)) if name and not metric else "")
+                    or (conv_id_map.get((name, "")) if name and not metric else "")
                     or ""
                 )
                 sent_records.append(
@@ -7560,18 +8282,43 @@ class SidecarServer:
                 inline = observations.get(evidence_key, {}).get("name", "")
                 return reader.resolve(key, source_name=inline)[0] or None
 
+            if metric == "pending_takeover":
+                # Count only unresolved handoffs, not the separate manual-conversations list.
+                handoffs = []
+                for row in takeovers_data.get("handoffs") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    try:
+                        stamp = float(row.get("updated") or row.get("created") or 0)
+                    except (TypeError, ValueError):
+                        stamp = 0
+                    if scope == "recent" and stamp < self._started_at - 1:
+                        continue
+                    if scope == "today" and (stamp <= 0 or datetime.fromtimestamp(
+                            stamp, tz=timezone(timedelta(hours=8))).date().isoformat() != today):
+                        continue
+                    handoffs.append((stamp, row))
+                handoffs.sort(key=lambda pair: pair[0], reverse=True)
+                total = len(handoffs)
+                takeovers_data = {"handoffs": [row for _, row in handoffs[offset:offset + limit]]}
+            elif metric == "replied":
+                takeovers_data = {}
             takeovers = self._flatten_takeovers(takeovers_data, handoff_name=handoff_name)
         try:
+            collisions: set[str] = set()
             with contextlib.closing(self._open_ledger()) as db:
                 greeting_items = self._query_greeting_records(
                     db,
                     limit=600,
+                    ambiguous_ids=collisions if metric else None,
                     record_owner=account_key,
                     business_names=True,
                 )
             with candidate_name_reader(name_store, owner, account_key) as g_reader:
                 if g_reader:
                     for g_item in greeting_items:
+                        if g_item["id"] in collisions:
+                            continue
                         g_name, g_conv = g_reader.resolve(
                             g_item["id"],
                             source_name=g_item.get("candidate_name") or "",
@@ -7581,6 +8328,16 @@ class SidecarServer:
                             g_item.update(candidate_name=g_name, candidate_display_name=g_name, candidate_alias=g_name)
                         if g_conv:
                             g_item["conversation_key"] = g_conv
+            if metric:
+                verified_rows = []
+                for item in sent_records + takeovers:
+                    chat = str(item.get("conversation_key") or item.get("conversation_id") or "").removeprefix("chat:")
+                    if ("chat", chat) in ambiguous or ("record", item["id"]) in ambiguous:
+                        continue
+                    item["candidate_uid"] = item.get("candidate_uid") or observations.get(("chat", chat), {}).get("candidate_uid")
+                    item["resume_record"] = record_linking.dashboard_resume(item, greeting_items)
+                    verified_rows.append(item)
+                self._attach_dashboard_cached_resumes(verified_rows, account_key)
             reply_links, _ = record_linking.link_greetings_and_replies(
                 greeting_items,
                 sent_records,
@@ -8508,6 +9265,12 @@ class SidecarServer:
 
     def _schedule_start_mode(self, mode: str, *, window_label: str, mode_label: str) -> bool:
         if mode == "reply_only":
+            if not getattr(self.platform_client, "offline_mode", False):
+                # Never start an unattended worker just because a time was
+                # saved. Require an explicitly enabled mapping for replies.
+                if not any(row.get("auto_reply") and row.get("cloud_job_id") is not None
+                           for row in self._selected_hosting_jobs()):
+                    raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "no_reply_mapping")
             self.auto_reply_controller.start_standalone()
             with self._lock:
                 self._reply_only_hosting_active = True
@@ -8542,6 +9305,78 @@ class SidecarServer:
         self.log("info", "schedule", f"定时运行已自动启动：{window_label}（{mode_label}）")
         return True
 
+    def _schedule_failure(self, action: str, exc: Exception, status: dict[str, Any]) -> dict[str, Any]:
+        # ProtocolError.data and arbitrary exception strings may contain personal data.
+        # Expose only known machine codes and locally authored remediation text.
+        reasons = {
+            "no_hosting_action_selected": "请检查在招岗位映射、招呼目标和自动回复开关",
+            "no_reply_mapping": "请为当前在招岗位绑定云端岗位并启用自动回复",
+            "boss_account_changed": "BOSS 账号已切换，请重新拉取岗位",
+            "boss_job_list_changed": "在招岗位已变化，请重新拉取并确认映射",
+            "ambiguous_boss_job_title": "存在同名岗位，请确认映射",
+            "recommend_job_mapping_mismatch": "推荐页切岗未成功，请检查当前岗位",
+            "greeting_receipt_pending": "有待确认的招呼回执，请先处理",
+            "job_quota_reached": "当前岗位已达到招呼目标",
+            "run_already_active": "已有托管任务正在运行",
+            "auto_reply_worker_still_stopping": "正在等待上一个回复任务停止",
+            "guest_role_not_permitted": "当前账号没有托管权限",
+            "anomaly_still_active": "请处理异常后恢复托管",
+            "schedule_jobs_empty": "未读到在招岗位，请检查职位管理，稍后自动重试",
+            "schedule_fetch_failed": "岗位核对未通过，稍后自动重试",
+        }
+        rpc = isinstance(exc, protocol.ProtocolError)
+        key = exc.message.partition(":")[0] if rpc else ""
+        reason = key if key in reasons else type(exc).__name__
+        notice = reasons.get(reason, "请检查登录状态及岗位映射")
+        if rpc and exc.code in (protocol.AUTH_REQUIRED, protocol.AUTH_FAILED):
+            notice = "平台登录已失效，请重新登录"
+        self._schedule_notice = notice
+        status.update(notice=notice, summary_text=notice)
+        stage = {"start_failed": "自动启动", "switch_failed": "切换模式",
+                 "refresh_jobs": "核对岗位", "tick_failed": "调度检查"}[action]
+        line = (f"定时运行{stage}未就绪：{notice} reason={reason} "
+                f"code={exc.code if rpc else '-'} mode={status.get('mode') or '-'} "
+                f"window={status.get('window_label') or '-'} "
+                f"jobs_date={self._published_jobs_date or '-'} open_jobs={len(self._cached_open_jobs_list())}")
+        now = time.monotonic()
+        if line != self._schedule_failure_key or now - self._schedule_failure_logged >= 120:
+            self.log("warning", "schedule", line)
+            self._schedule_failure_key = line
+            self._schedule_failure_logged = now
+        return {"ok": False, "action": action, "reason": reason, "status": status}
+
+    def _schedule_prepare_jobs(self, status: dict[str, Any]) -> dict[str, Any] | None:
+        today = platform_mod._china_today_iso()
+        with self._lock:
+            date = self._published_jobs_date
+            valid = date == today and self._published_jobs_meta.get("ok") is not False
+        if self.is_self_check_running():
+            self._schedule_notice = "正在等待自检完成"
+            return {"ok": True, "action": "self_check_pending", "status": status}
+        if valid and self._cached_open_jobs_list():
+            self._schedule_refresh_after = 0
+            return None
+        if time.monotonic() < self._schedule_refresh_after:
+            return {"ok": False, "action": "refresh_pending", "status": status}
+        self._schedule_notice = "正在核对今日岗位"
+        self.log("info", "schedule", f"核对在招岗位 jobs_date={date or '-'} today={today} mode={status['mode']}")
+        try:
+            jobs = self._rpc_boss_fetch_published_jobs({"_trigger_source": "schedule"})
+            if not jobs.get("ok"):
+                raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "schedule_fetch_failed")
+            count = len(self._cached_open_jobs_list())
+            if not count or self._published_jobs_date != platform_mod._china_today_iso():
+                raise protocol.ProtocolError(protocol.FAILED_PRECONDITION, "schedule_jobs_empty")
+        except Exception as exc:
+            self._schedule_refresh_after = time.monotonic() + 90
+            return self._schedule_failure("refresh_jobs", exc, status)
+        self._schedule_refresh_after = 0
+        self._schedule_notice = ""
+        self.log("info", "schedule", f"岗位核对完成 open_jobs={count}，重新检查当前时段")
+        # Fetch may span a window boundary. Never start using the previous tick.
+        self._hosting_sched_wake.set()
+        return {"ok": True, "action": "refresh_jobs", "status": status}
+
     def check_hosting_schedule_tick(self, *, now: datetime | None = None) -> dict[str, Any]:
         """Evaluate multi-slot hosting schedule and apply safe start/mode-switch/stop transitions."""
         if not self._hosting_sched_lock.acquire(blocking=False):
@@ -8563,6 +9398,12 @@ class SidecarServer:
             )
 
             if not eval_state["enabled"]:
+                if managed_running:
+                    self._schedule_stop_current_hosting(reason="schedule_disabled")
+                    with self._lock:
+                        self._schedule_managed_run = False
+                        self._schedule_managed_mode = None
+                self._schedule_notice = ""
                 return {"ok": True, "action": "disabled", "status": eval_state}
             if not can_operate:
                 return {"ok": True, "action": "not_authenticated", "status": eval_state}
@@ -8579,13 +9420,31 @@ class SidecarServer:
                 if phase == "paused":
                     # Never fight a manually paused or anomaly-paused run
                     return {"ok": True, "action": "respect_paused", "status": eval_state}
+                window = tuple(eval_state["active_instances"])
+                # The greeting loop hands off to replies when its target is met.
+                # Do not restart the same batch at every scheduler tick.
+                if (current_mode == "reply_only" and desired_mode == "combined" and managed_running
+                        and self._schedule_managed_mode == desired_mode and self._schedule_window == window):
+                    return {"ok": True, "action": "already_running", "status": eval_state}
+
+                # A cold start or failed self-check leaves no fetch date. Do
+                # not treat that as a verified empty list or reuse old mappings.
+                if (not getattr(self.platform_client, "offline_mode", False)
+                        and desired_mode != current_mode and current_mode in (None, "reply_only")):
+                    refresh = self._schedule_prepare_jobs(eval_state)
+                    if refresh is not None:
+                        return refresh
+                # Job inspection may have taken seconds. Ignore a superseded plan.
+                if acct != self._schedule_account_key() or self.schedule_store.evaluate(acct, now=now)["mode"] != desired_mode:
+                    return {"ok": True, "action": "schedule_changed", "status": eval_state}
+                self._schedule_notice = ""
                 if phase == "idle":
                     try:
                         self._schedule_start_mode(desired_mode, window_label=window_label, mode_label=mode_label)
+                        self._schedule_window = window
                         return {"ok": True, "action": "started", "mode": desired_mode, "status": eval_state}
                     except Exception as exc:
-                        self.log("warning", "schedule", f"定时运行自动启动未就绪：{type(exc).__name__}")
-                        return {"ok": False, "action": "start_failed", "reason": type(exc).__name__, "status": eval_state}
+                        return self._schedule_failure("start_failed", exc, eval_state)
                 if phase == "running" and current_mode != desired_mode:
                     # Smooth mode transition
                     old_label = hosting_schedule.format_mode_label(
@@ -8605,18 +9464,24 @@ class SidecarServer:
                             with contextlib.closing(self._open_ledger()) as db:
                                 summary = self._run_summary(db, str(run_id))
                             self.emit_event("event.run_state", summary)
+                        self._schedule_window = window
                         self.log("info", "schedule", f"定时运行已平滑切换模式：{old_label} → {mode_label}")
                         return {"ok": True, "action": "switched_mode", "mode": desired_mode, "status": eval_state}
                     try:
                         self._schedule_stop_current_hosting(reason="schedule_mode_switch")
+                        if (acct != self._schedule_account_key() or
+                                self.schedule_store.evaluate(acct, now=now)["mode"] != desired_mode):
+                            self._hosting_sched_wake.set()
+                            return {"ok": True, "action": "schedule_changed", "status": eval_state}
                         self._schedule_start_mode(desired_mode, window_label=window_label, mode_label=mode_label)
+                        self._schedule_window = window
                         self.log("info", "schedule", f"定时运行已平滑切换模式：{old_label} → {mode_label}")
                         return {"ok": True, "action": "switched_mode", "mode": desired_mode, "status": eval_state}
                     except Exception as exc:
-                        self.log("warning", "schedule", f"定时运行切换模式未就绪：{type(exc).__name__}")
-                        return {"ok": False, "action": "switch_failed", "reason": type(exc).__name__, "status": eval_state}
+                        return self._schedule_failure("switch_failed", exc, eval_state)
                 return {"ok": True, "action": "already_running", "mode": current_mode, "status": eval_state}
 
+            self._schedule_notice = ""
             # Case 2: Outside all active windows (or manually stopped)
             if not eval_state["in_window"] and managed_running:
                 if phase in ("running", "paused"):
@@ -8647,9 +9512,13 @@ class SidecarServer:
             actual_running=(phase == "running"),
             blocked_by_anomaly=self._has_blocking_anomaly_for_schedule(),
         )
+        if status["active"] and self._schedule_notice and not status["blocked_by_anomaly"]:
+            status["notice"] = self._schedule_notice
+            status["summary_text"] = self._schedule_notice
         return {
             "ok": True,
             "enabled": cfg["enabled"],
+            "reply_scope": cfg["reply_scope"],
             "slots": cfg["slots"],
             "updated_at": cfg.get("updated_at"),
             "status": status,
@@ -8665,24 +9534,22 @@ class SidecarServer:
         current = self.schedule_store.get_config(acct)
         enabled = bool(p["enabled"]) if "enabled" in p and p.get("enabled") is not None else bool(current["enabled"])
         slots = p["slots"] if "slots" in p else current["slots"]
-        saved, err = self.schedule_store.save_config(acct, enabled=enabled, slots=slots)
+        saved, err = self.schedule_store.save_config(
+            acct, enabled=enabled, slots=slots, reply_scope=p.get("reply_scope", current["reply_scope"]),
+            armed=p.get("start_now") is True,
+        )
         if err is not None or saved is None:
             raise protocol.ProtocolError(
                 protocol.INVALID_PARAMS,
                 "invalid_schedule_config",
                 {"message": err or "定时运行配置无效"},
             )
-        if not enabled:
-            with self._lock:
-                self._schedule_managed_run = False
-                self._schedule_managed_mode = None
-        if enabled:
-            # Wake background scheduler thread without blocking the RPC response
-            # (running `check_hosting_schedule_tick()` synchronously here can invoke
-            # `_rpc_run_start()` -> `_boss_ui_lock` and stall or time out `schedule.config.save`).
-            wake = getattr(self, "_hosting_sched_wake", None)
-            if wake is not None:
-                wake.set()
+        if saved["armed"]:
+            self._schedule_refresh_after = 0
+        self._schedule_notice = ""
+        # Only the background scheduler starts/stops workers. Saving the
+        # schedule must never wait on BOSS UI automation.
+        self._hosting_sched_wake.set()
         return self._schedule_status_payload()
 
     def _clear_reply_handoffs_in_db(self, account_key: str, *, cleared_at_ts: float) -> int:
@@ -10333,6 +11200,11 @@ def main(*, server_factory: Callable[..., SidecarServer] = SidecarServer) -> Non
         except Exception as exc:
             server.log("warning", "resume_ocr", f"rapidocr_warmup_launch_failed:{type(exc).__name__}")
 
+    stop_session_monitor = threading.Event()
+    monitor = getattr(getattr(server, "platform_client", None), "session_monitor", None)
+    if monitor:
+        threading.Thread(target=monitor, args=(stop_session_monitor,),
+                         name="platform-session", daemon=True).start()
     try:
         if args.mode == "server":
             server.start_anomaly_monitor()
@@ -10344,6 +11216,7 @@ def main(*, server_factory: Callable[..., SidecarServer] = SidecarServer) -> Non
             _start_rapidocr_resident()
             server.serve_connection(conn)
     finally:
+        stop_session_monitor.set()
         server.shutdown()
 
 

@@ -113,7 +113,10 @@ export interface BossJobsFetchTimingBaseline {
 }
 
 export interface BossJobsFetchStateEvent {
-  phase: 'started' | 'finished';
+  phase: 'started' | 'progress' | 'update_target' | 'finished';
+  progress?: number;
+  stage_label?: string;
+  remaining_ms?: number;
   active: boolean;
   source?: string;
   step_id?: string;
@@ -355,6 +358,7 @@ export interface BehaviorConfig {
   user_input_avoidance: boolean;
   boss_window_lost_check_enabled?: boolean;
   exit_with_boss?: boolean;
+  keep_awake?: boolean;
   auto_start_tray: boolean;
   check_beta_updates?: boolean;
 }
@@ -605,6 +609,7 @@ export interface GreetingRecordsResult {
 }
 
 export interface SentReplyRecordItem {
+  resume_record?: GreetingRecordItem | null;
   run_id?: string | null;
   id: string;
   timestamp: string;
@@ -821,6 +826,7 @@ export interface RunStatusResult {
   target_count: number;
   completed_count: number;
   remaining_count?: number;
+  greeting_eta_seconds?: number | null;
   total_greet_target?: number;
   current_step: string;
   on_secondary_display: boolean;
@@ -854,6 +860,7 @@ export interface ReplyQueueEvent {
 }
 
 export interface TakeoverItem {
+  resume_record?: GreetingRecordItem | null;
   id: string;
   conversation_id?: string | null;
   candidate_alias: string;
@@ -1376,7 +1383,13 @@ export interface HostingScheduleNextSlot {
   starts_in_minutes: number;
 }
 
+export type ReplyScope = 'all_day' | 'slots';
+
 export interface HostingScheduleStatus {
+  armed?: boolean;
+  reply_scope?: ReplyScope;
+  next_greet?: HostingScheduleNextSlot | null;
+  notice?: string;
   enabled: boolean;
   active: boolean;
   in_window: boolean;
@@ -1394,6 +1407,7 @@ export interface HostingScheduleStatus {
 }
 
 export interface HostingScheduleConfigResult {
+  reply_scope?: ReplyScope;
   ok: boolean;
   enabled: boolean;
   slots: HostingScheduleSlot[];

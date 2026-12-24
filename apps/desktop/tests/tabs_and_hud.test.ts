@@ -49,7 +49,7 @@ describe('0.0.1-beta.3 four-tab layout and top floating HUD bar contract', () =>
     const conf = JSON.parse(
       fs.readFileSync(path.join(DESKTOP_ROOT, 'src-tauri', 'tauri.conf.json'), 'utf8'),
     );
-    assert.equal(conf.version, '1.6.6');
+    assert.equal(conf.version, '1.6.31');
     const hudWin = conf.app.windows.find((w: { label?: string }) => w.label === 'hud_bar');
     assert.ok(hudWin, 'tauri.conf.json must define hud_bar window');
     assert.equal(hudWin.alwaysOnTop, true);
@@ -86,4 +86,11 @@ describe('0.0.1-beta.3 four-tab layout and top floating HUD bar contract', () =>
     assert.match(metaSrc, /人工回复/);
     assert.match(metaSrc, /resolveExchangedInfo/);
   });
+});
+
+it('keeps tutorial reset directly below feedback in the same settings card', () => {
+  const settings = fs.readFileSync(path.join(DESKTOP_ROOT, 'src/components/SettingsTab.tsx'), 'utf8');
+  const feedback = settings.split('提交异常反馈')[1].split('</CollapsibleCard>')[0];
+  assert.match(feedback, /<\/button>\s*\{onResetTour && \(\s*<button[^>]+onClick=\{onResetTour\}[^>]*>[^]*?重置新手教程/);
+  assert.equal(settings.split('重置新手教程').length, 2);
 });

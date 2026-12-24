@@ -353,7 +353,10 @@ class TestWheelFallbackPaging(unittest.TestCase):
         meta: dict = {}
         with patch.object(be, "extract_published_jobs_from_document", fake_extract), \
                 patch.object(be, "_performance_scroller", lambda *_a: None), \
-                patch.object(be, "_element_bounds", lambda _n: {"x": 10, "y": 200, "width": 300, "height": 90}), \
+                patch.object(be, "_element_bounds", lambda node: {
+                    "x": 10, "y": 200, "width": 300,
+                    "height": 90 * (1 + view - min(total, view)) if node is doc.element else 90,
+                }), \
                 patch.object(be, "uia_observation", lambda _b: contextlib.nullcontext()):
             jobs = adapter._read_job_list_paged(
                 doc, walker=None, win=Mock(hwnd=1), allow_navigation=True, is_unsafe=lambda _d: False, paging_meta=meta,
@@ -365,6 +368,13 @@ class TestWheelFallbackPaging(unittest.TestCase):
         self.assertEqual([j["title"] for j in jobs], [_job(i)["title"] for i in range(14)])
         self.assertTrue(meta["complete"])
         self.assertLess(sum(clock.sleeps), 20.0)
+
+    def test_small_viewport_never_skips_a_card(self) -> None:
+        for view in (1, 2, 3):
+            jobs, meta, state, _ = self._read(total=6, view=view)
+            self.assertEqual([j["title"] for j in jobs], [_job(i)["title"] for i in range(6)])
+            self.assertTrue(meta["complete"])
+            self.assertGreater(state["calls"], 0)
 
     def test_short_visible_list_never_touches_the_wheel(self) -> None:
         jobs, meta, state, clock = self._read(total=3, view=5)
@@ -381,11 +391,14 @@ class TestPagingTimeoutBudgets(unittest.TestCase):
         ts = (ROOT / "apps/desktop/src/lib/ipc.ts").read_text(encoding="utf-8-sig")
         self.assertIn("JOB_PAGING_RPC_TIMEOUT_MS = 360_000", ts)
         overlay = (ROOT / "apps/desktop/src-tauri/src/fetch_overlay.rs").read_text(encoding="utf-8-sig")
-        self.assertIn("OVERLAY_SAFETY_TIMEOUT_MS: u64 = 180_000", overlay)
+        self.assertIn("OVERLAY_SAFETY_TIMEOUT_MS: u64 = 360_000", overlay)
         self.assertGreater(be.BossElectronAdapter.fetch_published_jobs.__code__.co_argcount, 0)
         # Both entry points funnel through the same adapter method (no second job reader).
         server = (ENGINE / "hosting_sidecar/server.py").read_text(encoding="utf-8-sig")
-        self.assertEqual(server.count("fetch_fn(allow_navigation=allow_nav, include_closed=include_closed)"), 1)
+        self.assertEqual(server.count("options = dict(allow_navigation=allow_nav, include_closed=include_closed)"), 1)
+        self.assertEqual(server.count("return fetch_fn(**options)"), 1)
+        self.assertEqual(server.count("return isolated_fetch(**options, on_trace="), 1)
+        self.assertIn("result = fetch_with_retries(\n                        fetch_once,", server)
         self.assertIn("self._rpc_boss_fetch_published_jobs(", server)
 
 

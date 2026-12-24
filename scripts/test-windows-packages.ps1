@@ -53,7 +53,9 @@ $baselineHash = 'e314c97f15a23a6ab2a3998930bb1e7cb37403fb564464bced1b10ec27154ab
 if ((Get-FileHash -LiteralPath $baseline).Hash -ne $baselineHash) { throw 'beta.18 setup digest mismatch' }
 
 function Assert-BundleParity([string] $Install) {
-    foreach ($file in @('engine/version.json', 'engine/hosting_sidecar/server.py', 'runtime/python/python.exe')) {
+    & (Join-Path $Install 'runtime/python/python.exe') -IB (Join-Path $PSScriptRoot 'test_bundled_vdd.py') $Install
+    if ($LASTEXITCODE -ne 0) { throw 'Bundled virtual display verification failed' }
+    foreach ($file in @('engine/version.json', 'engine/hosting_sidecar/server.py', 'runtime/python/python.exe', 'runtime/vdd/parsec-vdd-0.41.0.0.exe')) {
         $actual = (Get-FileHash -LiteralPath (Join-Path $Install $file)).Hash
         $expected = (Get-FileHash -LiteralPath (Join-Path $portable $file)).Hash
         if ($actual -ne $expected) { throw "NSIS and portable ZIP differ for $file" }

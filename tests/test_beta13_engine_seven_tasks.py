@@ -16,7 +16,7 @@ Covers:
    wordbook red/green highlights, upload, local SQLite cache, and guaranteed `finally` modal close.
 6. Task 6 (Req #6): Wordbook `list_filters` two-stage filtering:
    - Stage 1: Recommend top-right「筛选」panel (`清除` -> `性别`/`活跃度`/`学历要求`/`薪资待遇` -> `确定`,
-     strictly skips `年龄` slider, safe VIP popup/lock degradation to Stage 2);
+     verifies both age handles, safe VIP popup/lock degradation to Stage 2);
    - Stage 2: Recommend card age, expected salary (K/month, hourly noise stripped, `面议` pass-through),
      and VIP-degraded gender check before opening resume overlay.
 7. Task 7 (Req #8): Secondary display 30s `overlay_stuck_same_candidate` root fix
@@ -1187,7 +1187,7 @@ class TestTask6WordbookListFiltersTwoStage(unittest.TestCase):
         self.assertEqual(parsed["list_filters"]["education"], ["高中", "大专"])
         self.assertEqual(parsed["list_filters"]["salary_range"], "5-10K")
 
-    def test_stage1_apply_recommend_filters_clears_first_skips_age_slider_and_degrades_vip(self):
+    def test_stage1_apply_recommend_filters_clears_first_sets_age_slider_and_degrades_vip(self):
         walker = _MockWalker()
         clicked_labels: list[str] = []
         panel_state = {"open": False, "vip_open": False}
@@ -1216,6 +1216,21 @@ class TestTask6WordbookListFiltersTwoStage(unittest.TestCase):
             bounds={"x": 850, "y": 235, "width": 260, "height": 24},
             supports_invoke=True,
         )
+        class Handle:
+            CurrentMinimum = 16
+            CurrentMaximum = 61
+            CurrentIsReadOnly = False
+
+            def __init__(self, value):
+                self.CurrentValue = value
+
+            def SetValue(self, value):
+                self.CurrentValue = value
+
+        low, high = Handle(16), Handle(61)
+        age_max = _MockUiaNode(be.CT_SLIDER, bounds={"x": 1120, "y": 235, "width": 24, "height": 24})
+        age_slider.GetCurrentPattern = lambda pid: low if pid == 10003 else None
+        age_max.GetCurrentPattern = lambda pid: high if pid == 10003 else None
         clear_btn = _MockUiaNode(be.CT_BUTTON, name="清除", bounds={"x": 850, "y": 540, "width": 72, "height": 32}, supports_invoke=True)
         confirm_btn = _MockUiaNode(be.CT_BUTTON, name="确定", bounds={"x": 960, "y": 540, "width": 72, "height": 32}, supports_invoke=True)
         gender_male = _MockUiaNode(be.CT_BUTTON, name="男", bounds={"x": 850, "y": 175, "width": 64, "height": 28}, supports_invoke=True)
@@ -1234,7 +1249,7 @@ class TestTask6WordbookListFiltersTwoStage(unittest.TestCase):
                 _MockUiaNode(be.CT_TEXT, name="性别", bounds={"x": 830, "y": 145, "width": 80, "height": 22}),
                 gender_male,
                 _MockUiaNode(be.CT_TEXT, name="年龄", bounds={"x": 830, "y": 205, "width": 80, "height": 22}),
-                age_slider,
+                age_slider, age_max,
                 _MockUiaNode(be.CT_TEXT, name="活跃度[单选]", bounds={"x": 830, "y": 265, "width": 120, "height": 22}),
                 act_3d,
                 _MockUiaNode(be.CT_TEXT, name="学历要求", bounds={"x": 830, "y": 325, "width": 100, "height": 22}),
@@ -1273,13 +1288,15 @@ class TestTask6WordbookListFiltersTwoStage(unittest.TestCase):
 
         def _fake_dispatch(element):
             if element is age_slider:
-                raise AssertionError("IRONCLAD VIOLATION: must NEVER interact with BOSS 年龄 slider!")
+                raise AssertionError("Age handles must not receive a generic option click")
             nm = element.CurrentName
             clicked_labels.append(nm)
             if element is filter_btn:
                 if panel_box not in rec_root.raw_children:
                     rec_root.add_child(panel_box)
                 panel_state["open"] = True
+            elif element is clear_btn:
+                low.CurrentValue, high.CurrentValue = 16, 61
             elif element is gender_male:
                 # Simulate non-VIP account triggering VIP paywall popup on Gender click
                 if vip_modal not in rec_root.raw_children:
@@ -1289,6 +1306,9 @@ class TestTask6WordbookListFiltersTwoStage(unittest.TestCase):
                 if vip_modal in rec_root.raw_children:
                     rec_root.raw_children.remove(vip_modal)
                 panel_state["vip_open"] = False
+            elif element is sal_5_10:
+                self.assertFalse(sal_5_10.CurrentIsOffscreen)
+                sal_5_10.CurrentClassName = "active"
             elif element is confirm_btn:
                 if panel_box in rec_root.raw_children:
                     rec_root.raw_children.remove(panel_box)
@@ -1297,6 +1317,14 @@ class TestTask6WordbookListFiltersTwoStage(unittest.TestCase):
 
         adapter.dispatch_action = _fake_dispatch  # type: ignore[assignment]
 
+        salary_header = next(n for n in panel_box.raw_children if n.CurrentName.startswith("薪资待遇"))
+        salary_header.CurrentIsOffscreen = sal_5_10.CurrentIsOffscreen = True
+
+        class ScrollItem:
+            def ScrollIntoView(self):
+                salary_header.CurrentIsOffscreen = sal_5_10.CurrentIsOffscreen = False
+
+        sal_5_10.GetCurrentPattern = lambda pid: ScrollItem() if pid == be.PAT_SCROLL_ITEM else None
         res = adapter.apply_recommend_filters(
             {
                 "gender": "男",
@@ -1316,11 +1344,65 @@ class TestTask6WordbookListFiltersTwoStage(unittest.TestCase):
         self.assertEqual(res["selected"]["activity"], "3日内活跃")
         self.assertEqual(res["selected"]["education"], ["中专/中技", "高中"])
         self.assertEqual(res["selected"]["salary_range"], "5-10K")
+        self.assertEqual(res["selected"]["age"], [20, 42])
+        self.assertEqual((low.CurrentValue, high.CurrentValue), (20, 42))
         self.assertNotIn("年龄滑块", clicked_labels)
         self.assertEqual(
             clicked_labels,
             ["筛选·1", "清除", "男", "关闭", "3日内活跃", "中专/中技", "高中", "5-10K", "确定"],
         )
+
+        # A successful Invoke alone does not prove the selection changed.
+        sal_5_10.CurrentClassName = ""
+        def ignore_salary(element):
+            if element is sal_5_10:
+                return {"ok": True}
+            return _fake_dispatch(element)
+
+        adapter.dispatch_action = ignore_salary
+        failed = adapter.apply_recommend_filters({"salary_range": "5-10K"}, force_clear=True)
+        self.assertFalse(failed["ok"])
+        self.assertNotIn("salary_range", failed["selected"])
+        self.assertIn("未能确认", failed["reason"])
+
+        self.assertTrue(hr_job.has_active_panel_list_filters({"age_min": 19}))
+        only_min = adapter.apply_recommend_filters({"age_min": 19})
+        self.assertTrue(only_min["ok"])
+        self.assertEqual((low.CurrentValue, high.CurrentValue), (19, 61))
+        high.SetValue = lambda value: None
+        unchanged = adapter.apply_recommend_filters({"age_max": 40})
+        self.assertFalse(unchanged["ok"])
+        self.assertNotIn("age", unchanged["selected"])
+
+        # Custom track with 10 px/year, different from the initial estimate.
+        panel_box.raw_children.remove(age_slider)
+        panel_box.raw_children.remove(age_max)
+        labels = [_MockUiaNode(be.CT_TEXT, name=name,
+                               bounds={"x": x - 10, "y": 178, "width": 20, "height": 16})
+                  for x, name in ((940, "16"), (1340, "不限"))]
+        for label in labels:
+            panel_box.add_child(label)
+
+        class CustomTrack:
+            def drag_age_handle(self, hwnd, anchor, start, end_x):
+                label = next(n for n in labels if n.CurrentBoundingRectangle["x"] + 10 == start[0])
+                age = round((end_x - 940) / 10)
+                label.CurrentName = str(age + 16)
+                label.CurrentBoundingRectangle["x"] = 930 + 10 * age
+                return True
+
+        adapter.backend = CustomTrack()
+        custom = adapter.apply_recommend_filters({"age_min": 24, "age_max": 44})
+        self.assertTrue(custom["ok"], custom)
+        self.assertEqual([n.CurrentName for n in labels], ["24", "44"])
+
+    def test_all_failed_ranges_are_explained(self):
+        result = hr_job.evaluate_card_list_filters(["47岁", "期望 10-12K"], {
+            "age_min": 20, "age_max": 42, "expected_salary_min": 5, "expected_salary_max": 8,
+        })
+        self.assertEqual(result["reason"], "list_filter_age")
+        for value in ("47岁", "20–42岁", "10-12K", "5–8K/月", "高于上限"):
+            self.assertIn(value, result["detail_zh"])
 
     def test_stage2_card_age_expected_salary_hourly_noise_and_vip_gender_rules(self):
         filters = {

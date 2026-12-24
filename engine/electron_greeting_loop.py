@@ -249,6 +249,10 @@ def format_decision_reason_zh(
         if isinstance(score_num, (int, float)) and isinstance(qual_num, (int, float)):
             prefix = "命中减分词后低于合格线" if head == "negative_below_threshold" else "电子简历规则分值低于岗位合格线"
             return _with_coworker_pass(f"{prefix}（{int(round(score_num))}分 < {int(round(qual_num))}分），自动跳过")
+    if norm_status == "skipped" and head in exact_map and "转人工" in exact_map[head]:
+        return _with_coworker_pass(exact_map[head].split("转人工")[0].rstrip("，") + "，已跳过")
+    if norm_status == "skipped" and head.startswith(("ai_overall_review_fail", "ai_overall_review_validation", "ai_overall_review_exception", "resume_ocr_failed:")):
+        return _with_coworker_pass("识别或复盘结果不完整，已跳过")
     if head in exact_map:
         return _enforce_non_sent_invariant(_with_coworker_pass(exact_map[head]))
     if head.startswith("coworker_within_or_exactly_"):
@@ -1034,6 +1038,25 @@ class ElectronGreetingLoop:
     def run_id(self) -> str:
         return self._run_id
 
+    def _record_greet_speed(self) -> None:
+        # Sample confirmed greetings only. Active time excludes explicit pauses.
+        now = self.active_seconds()
+        last, pace = getattr(self, "_greet_speed", (0, 0.0))
+        interval = now - last
+        if interval > 0:
+            self._greet_speed = (now, interval if not pace else 0.7 * pace + 0.3 * interval)
+
+    def greeting_eta(self, remaining: int) -> int | None:
+        last, pace = getattr(self, "_greet_speed", (0, 0.0))
+        if remaining <= 0:
+            return 0
+        if pace <= 0:
+            return None
+        elapsed = max(0, self.active_seconds() - last)
+        # Slow scans extend the estimate. Don't count down to zero before a receipt.
+        adjusted = pace + max(0, elapsed - pace) * 0.3
+        return max(1, round((remaining - 1) * adjusted + max(0.15 * pace, pace - elapsed)))
+
     def request_pause(self, reason: str = "manual_pause") -> None:
         self._pause_event.set()
         self._pause_generation += 1
@@ -1185,6 +1208,23 @@ class ElectronGreetingLoop:
                 self._quota_job_index = index
             return self._quota_seen.setdefault(job, set())
         raise _LoopHalt("job_quotas_finished", state="completed")
+
+    def _skip_unavailable_job(self, target: str, result: dict[str, Any]) -> bool:
+        """Skip only this round, never decrement quota or dispatch on the previous job."""
+        if self.config.quota_store is None or not result.get("confirmed_absent"):
+            return False
+        self._pre_action_gate()
+        _, _, key = self._quota_context()
+        with self._config_lock:
+            if (self.boss_job_title != target
+                    or self.config.quota_jobs[self._quota_job_index][2].get("boss_published_title") != target):
+                return False
+            self._quota_exhausted.add(key)
+            self._quota_rotate = True
+            self._pending_job_switch = False
+            self._recommend_job_synced = False
+        self._emit_log("warning", f"多次核对推荐页岗位列表，未找到「{target}」，本轮跳过，保留剩余目标")
+        return True
 
     def _exhaust_quota_job(self) -> bool:
         if self.config.quota_store is None:
@@ -1493,6 +1533,7 @@ class ElectronGreetingLoop:
         *,
         status: str,
         electronic_opened: bool = False,
+        filter_detail: str = "",
         reason: str = "",
         card: be.RecommendCard | None = None,
         overlay: be.ResumeOverlay | None = None,
@@ -1507,7 +1548,8 @@ class ElectronGreetingLoop:
             status = "review"
         stamp = ledger.iso(self._clock())
         reason_clean = llm_client.redact_pii(str(reason or ""))[:240]
-        reason_zh = format_decision_reason_zh(reason_clean, status, score_detail=score_detail)
+        reason_zh = (llm_client.redact_pii(filter_detail)[:200] if filter_detail and reason_clean.startswith("list_filter_")
+                     else format_decision_reason_zh(reason_clean, status, score_detail=score_detail))
         exact_boss_name = _extract_boss_candidate_name(card=card, overlay=overlay, ocr_text=ocr_text)
         alias = exact_boss_name or _extract_candidate_alias(card, candidate_id, overlay=overlay, ocr_text=ocr_text)
         account = self._read_display_name_account()
@@ -1825,6 +1867,27 @@ class ElectronGreetingLoop:
                 return True
         return True
 
+    def _finish_at_greeting_cap(self, close):
+        # Never press Enter, Escape, or click a coordinate on a payment surface.
+        try:
+            self.boss.dispatch_action_once(close)
+        except be.BossElectronError:
+            pass  # A stale UIA element can also mean the click already took effect.
+        for _ in range(3):
+            self._sleep(0.35)
+            if self._stop_event.is_set() or self._ledger_control_state() == "stopped":
+                raise _LoopHalt("manual_stop", state="stopped")
+            if self._pause_event.is_set() or self._ledger_control_state() != "running":
+                raise _LoopHalt("manual_pause")
+            check = self.anomaly_monitor.inspect_once(run_id=self._run_id)
+            if check.anomaly_detected or self.anomaly_monitor.active_alert_dict():
+                raise _LoopHalt("anomaly:" + (check.alert.code.value if check.alert else "active"))
+            if check.cap_close is None and check.screen_clear:
+                self._emit_log("info", "BOSS 招呼额度已用完，充值弹窗已关闭，本轮不再打招呼")
+                raise _LoopHalt("greeting_cap_reached", state="completed")
+        self._freeze_run_with_reason("greeting_cap_dialog_stuck")
+        raise _LoopHalt("greeting_cap_dialog_stuck")
+
     def _pre_action_gate(self, *, check_screenshot: bool = False, allow_recent_scan: bool = False) -> None:
         """Mandatory pre-step safety check executed before EVERY UI action."""
         if self._stop_event.is_set():
@@ -1895,6 +1958,8 @@ class ElectronGreetingLoop:
         if self._pause_event.is_set() or self._ledger_control_state() in ("paused", "login_required"):
             raise _LoopHalt("manual_pause", state="paused")
         if not skip_heavy:
+            if isinstance(inspection, anomaly_mod.InspectionResult) and inspection.cap_close is not None:
+                self._finish_at_greeting_cap(inspection.cap_close)
             reason_prompt = getattr(self.boss, "has_resume_rejection_prompt", None)
             if callable(reason_prompt) and reason_prompt():
                 self._freeze_run_with_reason("resume_rejection_prompt")
@@ -2552,8 +2617,14 @@ class ElectronGreetingLoop:
         polls = 0
         while True:
             polls += 1
-            # Check anomaly monitor first (clicking greet may trigger daily limit / CAPTCHA!)
-            self._pre_action_gate()
+            # A cap may appear after the last successful dispatch. Preserve any
+            # unresolved reservation; the paywall alone is not a delivery receipt.
+            try:
+                self._pre_action_gate()
+            except _LoopHalt as halt:
+                if halt.reason != "greeting_cap_reached":
+                    raise
+                return "unknown", halt.reason
             # Check original button object first (if live UIA node updated CurrentName in place)
             btn_name = be._element_name(overlay.greeting_button).strip() if overlay.greeting_button is not None else ""
             if btn_name:
@@ -2767,15 +2838,16 @@ class ElectronGreetingLoop:
         self._record_resume_attempt(
             candidate_id, attempt_id, resume_acquisition.Evidence("unknown", "identity", reason)
         )
-        summary.review += 1
+        self._emit_log("warning", "已跳过当前候选人，继续托管 skip_issue=resume_identity")
+        summary.skipped += 1
         self._ledger_record_candidate(
-            candidate_id, status="review", reason=reason, card=card,
+            candidate_id, status="skipped", reason=reason, card=card,
             duration_seconds=self._monotonic() - opened_at,
         )
         summary.candidate_outcomes.append(
-            {"candidate_id": candidate_id, "status": "review", "reason": reason}
+            {"candidate_id": candidate_id, "status": "skipped", "reason": reason}
         )
-        return "review"
+        return "skipped"
 
     def _capture_and_ocr_resume(
         self,
@@ -3249,10 +3321,11 @@ class ElectronGreetingLoop:
             self._record_resume_attempt(
                 candidate_id, attempt_id, resume_acquisition.Evidence("unknown", reason="coworker_review_before_read"),
             )
-            summary.review += 1
+            self._emit_log("warning", "已跳过当前候选人，继续托管 skip_issue=coworker_incomplete")
+            summary.skipped += 1
             self._ledger_record_candidate(
                 candidate_id,
-                status="review",
+                status="skipped",
                 electronic_opened=True,
                 reason=reason,
                 card=card,
@@ -3260,14 +3333,14 @@ class ElectronGreetingLoop:
                 duration_seconds=self._monotonic() - opened_at,
             )
             summary.candidate_outcomes.append(
-                {"candidate_id": candidate_id, "status": "review", "reason": reason}
+                {"candidate_id": candidate_id, "status": "skipped", "reason": reason}
             )
             self._report_candidate_to_platform(
                 card=card,
                 overlay=overlay,
                 candidate_id=candidate_id,
                 card_decision=card_decision,
-                final_status="review",
+                final_status="skipped",
                 resume_view_seconds=self._monotonic() - opened_at,
                 score_detail=None,
                 coworker_checked=True,
@@ -3278,7 +3351,7 @@ class ElectronGreetingLoop:
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
-            return "review"
+            return "skipped"
 
         coworker_pass_note = str(coworker_res.get("pass_note") or "").strip()
         if coworker_pass_note:
@@ -3334,10 +3407,11 @@ class ElectronGreetingLoop:
         if evidence.status != "complete":
             self._record_resume_attempt(candidate_id, attempt_id, evidence)
             ocr_reason = evidence.reason
-            summary.review += 1
+            self._emit_log("warning", "已跳过当前候选人，继续托管 skip_issue=resume_unreadable")
+            summary.skipped += 1
             self._ledger_record_candidate(
                 candidate_id,
-                status="review",
+                status="skipped",
                 electronic_opened=True,
                 reason=_with_pass_note(ocr_reason),
                 card=card,
@@ -3347,14 +3421,14 @@ class ElectronGreetingLoop:
                 resume_image_path=cached_resume_image_path,
             )
             summary.candidate_outcomes.append(
-                {"candidate_id": candidate_id, "status": "review", "reason": ocr_reason}
+                {"candidate_id": candidate_id, "status": "skipped", "reason": ocr_reason}
             )
             self._report_candidate_to_platform(
                 card=card,
                 overlay=overlay,
                 candidate_id=candidate_id,
                 card_decision=card_decision,
-                final_status="review",
+                final_status="skipped",
                 resume_view_seconds=self._monotonic() - opened_at,
                 score_detail=None,
                 coworker_checked=coworker_checked,
@@ -3367,7 +3441,7 @@ class ElectronGreetingLoop:
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
-            return "review"
+            return "skipped"
 
         # 6. Job rule scoring + conditional DeepSeek AI overall review
         try:
@@ -3446,10 +3520,11 @@ class ElectronGreetingLoop:
             self._record_resume_attempt(candidate_id, attempt_id, evidence)
 
         if decision == "review":
-            summary.review += 1
+            self._emit_log("warning", "已跳过当前候选人，继续托管 skip_issue=decision_uncertain")
+            summary.skipped += 1
             self._ledger_record_candidate(
                 candidate_id,
-                status="review",
+                status="skipped",
                 electronic_opened=True,
                 reason=_with_pass_note(reason),
                 card=card,
@@ -3464,7 +3539,7 @@ class ElectronGreetingLoop:
             summary.candidate_outcomes.append(
                 {
                     "candidate_id": candidate_id,
-                    "status": "review",
+                    "status": "skipped",
                     "reason": reason,
                     "score": score_detail.get("score"),
                 }
@@ -3474,7 +3549,7 @@ class ElectronGreetingLoop:
                 overlay=overlay,
                 candidate_id=candidate_id,
                 card_decision=card_decision,
-                final_status="review",
+                final_status="skipped",
                 resume_view_seconds=self._monotonic() - opened_at,
                 score_detail=score_detail,
                 coworker_checked=coworker_checked,
@@ -3489,7 +3564,7 @@ class ElectronGreetingLoop:
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
-            return "review"
+            return "skipped"
 
         if decision != "greet":
             summary.skipped += 1
@@ -3585,10 +3660,11 @@ class ElectronGreetingLoop:
             return "dry_run_eligible"
 
         if overlay.greeting_button is None or overlay.greeting_button_name != "打招呼":
-            summary.review += 1
+            self._emit_log("warning", "已跳过当前候选人，继续托管 skip_issue=greet_button_missing")
+            summary.skipped += 1
             self._ledger_record_candidate(
                 candidate_id,
-                status="review",
+                status="skipped",
                 electronic_opened=True,
                 reason=_with_pass_note("greeting_button_unavailable"),
                 card=card,
@@ -3601,14 +3677,14 @@ class ElectronGreetingLoop:
                 resume_highlights=resume_highlights,
             )
             summary.candidate_outcomes.append(
-                {"candidate_id": candidate_id, "status": "review", "reason": "greeting_button_unavailable"}
+                {"candidate_id": candidate_id, "status": "skipped", "reason": "greeting_button_unavailable"}
             )
             self._report_candidate_to_platform(
                 card=card,
                 overlay=overlay,
                 candidate_id=candidate_id,
                 card_decision=card_decision,
-                final_status="review",
+                final_status="skipped",
                 resume_view_seconds=self._monotonic() - opened_at,
                 score_detail=score_detail,
                 coworker_checked=coworker_checked,
@@ -3623,7 +3699,7 @@ class ElectronGreetingLoop:
             )
             if close_when_done:
                 self._close_resume_overlay(overlay)
-            return "review"
+            return "skipped"
 
         fresh = self._refresh_resume_identity(overlay)
         if fresh is None or fresh.greeting_button is None or fresh.greeting_button_name != "打招呼":
@@ -3686,6 +3762,8 @@ class ElectronGreetingLoop:
                                 "已跳过旧岗候选人并重新扫描目标岗位列表"
                             ),
                         )
+                        return "job_resynced"
+                    if self._skip_unavailable_job(expected_boss_job, rec_res):
                         return "job_resynced"
                     fail_reason = str(rec_res.get("reason") or "recommend_job_mapping_mismatch")
                     self._emit_log(
@@ -3808,6 +3886,7 @@ class ElectronGreetingLoop:
         )
         if final_status == "sent":
             summary.sent += 1
+            self._record_greet_speed()
             if counts:
                 counts.confirm(operation_session, "greeted", attempt_id)
         else:
@@ -3853,6 +3932,9 @@ class ElectronGreetingLoop:
             capture_frame=evidence.capture_frame,
             resume_highlights=resume_highlights,
         )
+        if receipt_reason == "greeting_cap_reached":
+            self._close_resume_overlay(overlay)
+            raise _LoopHalt(receipt_reason, state="completed")
         if token and final_status not in ("sent", "not-sent"):
             raise _LoopHalt("greeting_receipt_pending")
         if close_when_done:
@@ -3924,7 +4006,7 @@ class ElectronGreetingLoop:
             summary.skipped += 1
             summary.list_skipped += 1
             self._ledger_record_candidate(
-                candidate_id, status="skipped", reason=reason, card=card, duration_seconds=0.0
+                candidate_id, status="skipped", filter_detail=detail_zh, reason=reason, card=card, duration_seconds=0.0
             )
             summary.candidate_outcomes.append(
                 {"candidate_id": candidate_id, "status": "skipped", "reason": reason, "detail_zh": detail_zh}
@@ -4016,22 +4098,23 @@ class ElectronGreetingLoop:
             self._make_stage_timing(candidate_id, "open_resume", opened_at, open_started_dt)
         )
         if overlay is None:
-            summary.review += 1
+            self._emit_log("warning", "已跳过当前候选人，继续托管 skip_issue=resume_open_failed")
+            summary.skipped += 1
             self._ledger_record_candidate(
                 candidate_id,
-                status="review",
+                status="skipped",
                 reason=fail_reason,
                 card=card,
                 duration_seconds=self._monotonic() - opened_at,
             )
             summary.candidate_outcomes.append(
-                {"candidate_id": candidate_id, "status": "review", "reason": fail_reason}
+                {"candidate_id": candidate_id, "status": "skipped", "reason": fail_reason}
             )
             self._report_candidate_to_platform(
                 card=card,
                 candidate_id=candidate_id,
                 card_decision=card_decision,
-                final_status="review",
+                final_status="skipped",
                 resume_view_seconds=self._monotonic() - opened_at,
                 score_detail=None,
                 coworker_checked=False,
@@ -4044,7 +4127,7 @@ class ElectronGreetingLoop:
                 # pause immediately instead of wasting subsequent cards in a stuck loop!
                 self._freeze_run_with_reason("overlay_stuck_same_candidate")
                 raise _LoopHalt("overlay_stuck_same_candidate", state="paused")
-            return "review"
+            return "skipped"
 
         return self._evaluate_open_overlay(
             overlay,
@@ -4199,6 +4282,7 @@ class ElectronGreetingLoop:
                                 f"[{disp_zh}] 已同步推荐页「筛选」面板条件：{flt_res.get('selected') or '清除重置为不限'}",
                             )
                     else:
+                        self._recommend_filters_synced = False
                         self._emit_log(
                             "warning",
                             f"[{disp_zh}] 推荐页「筛选」面板同步未完成（{flt_res.get('reason')}），将由列表卡片兜底年龄/薪资/性别判断",
@@ -4224,6 +4308,7 @@ class ElectronGreetingLoop:
 
         last_res: dict[str, Any] = dict(initial_result or {"ok": False, "reason": "recommend_job_sync_failed"})
         rounds = max(1, int(max_outer_rounds))
+        missing_options = []
 
         for round_idx in range(1, rounds + 1):
             self._pre_action_gate()
@@ -4311,6 +4396,14 @@ class ElectronGreetingLoop:
                 with self._ui_lock:
                     ok, res = _do_round()
             last_res = res
+            labels = tuple(sorted(str(label).strip() for label in res.get("option_labels") or ()
+                                  if str(label or "").strip()))
+            if (res.get("reason") == "target_job_not_in_dropdown" and labels
+                    and len(labels) == res.get("options_count")
+                    and not any(be.match_recommend_job_title(label, target) for label in labels)):
+                missing_options.append(labels)
+            else:
+                missing_options.clear()
             if ok:
                 self._recommend_job_synced = True
                 return True, res
@@ -4318,7 +4411,34 @@ class ElectronGreetingLoop:
                 break
 
         self._recommend_job_synced = False
+        if len(missing_options) >= 2 and missing_options[-1] == missing_options[-2]:
+            last_res = {**last_res, "confirmed_absent": True}
         return False, last_res
+
+    def _refresh_exhausted_recommendations(self) -> bool:
+        refresh = getattr(self.boss, "refresh_recommend_tab", None)
+        if not callable(refresh):
+            return False
+        with self._ui_lock:
+            self._pre_action_gate()
+            with self._config_lock:
+                target = self.boss_job_title
+                if self._pending_job_switch:
+                    return False
+            try:
+                if not refresh(target):
+                    self._emit_log("info", "recommend_tail_refresh skipped=tab_or_job_unavailable")
+                    return False
+            except be.BossElectronError as exc:
+                self._emit_log("warning", f"recommend_tail_refresh failed={type(exc).__name__}")
+                return False
+            # Discard stale handles. Re-enter the normal job and filter checks before processing.
+            self._recommend_job_synced = False
+            self._recommend_filters_synced = False
+            self._fresh_batch_cards_mono = -999.0
+        self._emit_log("info", "推荐列表已到底，已点击顶部「推荐」，等待新候选人")
+        self._interruptible_sleep(1.2)
+        return True
 
     def _emit_no_cards_diagnostic(self, state_info: dict[str, Any]) -> None:
         """Emit rich read-only diagnostics whenever recommend cards are genuinely empty."""
@@ -4683,6 +4803,7 @@ class ElectronGreetingLoop:
             else float(self.job_cfg.get("rest_seconds", 30.0))
         )
         empty_scroll_rounds = 0
+        refreshed_without_progress = False
         force_entry_pending = str(self.config.start_mode or "normal") == "force_current_resume"
 
         self._emit_log(
@@ -4789,6 +4910,7 @@ class ElectronGreetingLoop:
                                 failed_sync_target = target_boss_job_now
                                 failed_sync_pending_switch = pending_switch
                             elif pending_switch:
+                                refreshed_without_progress = False
                                 with self._config_lock:
                                     self._pending_job_switch = False
                                 if self.config.quota_store is None:
@@ -4819,6 +4941,7 @@ class ElectronGreetingLoop:
                     )
                     if recovered:
                         if failed_sync_pending_switch:
+                            refreshed_without_progress = False
                             with self._config_lock:
                                 self._pending_job_switch = False
                             if self.config.quota_store is None:
@@ -4831,6 +4954,9 @@ class ElectronGreetingLoop:
                                 f"当前岗位「{rec_res.get('current_job_title') or failed_sync_target}」），开始扫描新岗推荐列表"
                             ),
                         )
+                        continue
+                    if self._skip_unavailable_job(failed_sync_target, rec_res):
+                        empty_scroll_rounds = 0
                         continue
                     fail_reason = str(rec_res.get("reason") or (failed_sync_res or {}).get("reason") or "recommend_job_sync_failed")
                     self._emit_log(
@@ -4891,6 +5017,11 @@ class ElectronGreetingLoop:
                         break
                     empty_scroll_rounds += 1
                     if empty_scroll_rounds > self.config.max_scroll_rounds_without_new_cards:
+                        # Never clear seen_candidates on refresh. An unchanged batch must terminate.
+                        if not refreshed_without_progress and self._refresh_exhausted_recommendations():
+                            refreshed_without_progress = True
+                            empty_scroll_rounds = 0
+                            continue
                         summary.state = "completed"
                         summary.stop_reason = "cards_exhausted"
                         if self._exhaust_quota_job():
@@ -4913,6 +5044,7 @@ class ElectronGreetingLoop:
                     continue
 
                 empty_scroll_rounds = 0
+                refreshed_without_progress = False
                 for card, visit_key in unseen:
                     if visit_key in seen_candidates:
                         continue

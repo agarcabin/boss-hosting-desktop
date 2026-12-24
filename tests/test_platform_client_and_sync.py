@@ -19,6 +19,8 @@ import threading
 import time
 from typing import Any
 import unittest
+from unittest.mock import patch
+from concurrent.futures import ThreadPoolExecutor
 import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -88,6 +90,7 @@ class MockPlatformState:
             },
         }
         self.tokens: dict[str, str] = {}
+        self.expired_tokens: set[str] = set()
         self.revoked_tokens: set[str] = set()
         self.ai_calls: list[dict[str, Any]] = []
         self.knowledge_calls: list[dict[str, Any]] = []
@@ -235,6 +238,9 @@ def start_mock_platform_server(state: MockPlatformState) -> tuple[ThreadingHTTPS
                 uname = state.tokens.get(tok)
                 if not uname or tok in state.revoked_tokens:
                     self._send_json(401, {"detail": "invalid_session"})
+                    return None
+                if tok in state.expired_tokens:
+                    self._send_json(401, {"detail": "session_expired"})
                     return None
                 return state.users[uname]
 
@@ -938,6 +944,99 @@ class PlatformClientAndSyncTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.httpd.shutdown()
         self.httpd.server_close()
+
+    def _signed_in(self):
+        client = pc.PlatformClient(self.base_url, in_memory=True)
+        client.login("demo_lead", self.state.users["demo_lead"]["password"])
+        return client
+
+    def test_proactive_renewal_keeps_session_in_memory(self):
+        client = self._signed_in()
+        old = client.access_token
+        client.maintain_session()
+        self.assertEqual(old, client.access_token)
+        client._login_time -= 11 * 3600
+        client.maintain_session()
+        self.assertNotEqual(old, client.access_token)
+        restored = pc.PlatformClient(secrets_store=client._store)
+        restored.maintain_session()
+        self.assertFalse(restored.is_authenticated)
+        self.assertEqual(len(self.state.tokens), 2)
+
+    def test_expiry_single_login_for_concurrent_requests(self):
+        client = self._signed_in()
+        self.state.expired_tokens.add(client.access_token)
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            results = list(pool.map(lambda _: client.me(), range(5)))
+        self.assertTrue(all(item["authenticated"] for item in results))
+        self.assertEqual(len(self.state.tokens), 2)
+
+    def test_no_renewal_when_disabled_offline_revoked_or_logged_out(self):
+        client = self._signed_in()
+        client._login_time -= 11 * 3600
+        client.set_offline_mode(True)
+        with patch.object(client, "_request_json") as request:
+            client.maintain_session()
+            request.assert_not_called()
+        client.set_offline_mode(False)
+        client.update_login_prefs(remember_password=False)
+        self.state.expired_tokens.add(client.access_token)
+        with self.assertRaises(pc.PlatformClientError):
+            client.maintain_session()
+        client = self._signed_in()
+        self.state.revoked_tokens.add(client.access_token)
+        with self.assertRaises(pc.PlatformClientError):
+            client.maintain_session()
+        client.logout()
+        client.maintain_session()
+        self.assertFalse(client.is_authenticated)
+        self.assertEqual(len(self.state.tokens), 2)
+
+    def test_logout_during_renewal_discards_response(self):
+        client = self._signed_in()
+        client._login_time -= 11 * 3600
+        send = client._request_json
+
+        def interrupt(method, path, **kwargs):
+            result = send(method, path, **kwargs)
+            if path == "/auth/login":
+                client.logout(revoke_remote=False)
+            return result
+
+        with patch.object(client, "_request_json", side_effect=interrupt):
+            client.maintain_session()
+        self.assertFalse(client.is_authenticated)
+        self.assertFalse(pc.PlatformClient(secrets_store=client._store).is_authenticated)
+
+    def test_expired_upload_retries_once(self):
+        client = self._signed_in()
+        self.state.expired_tokens.add(client.access_token)
+        client._request_multipart("/candidates/demo/assets", fields={}, file_field="file",
+                                  filename="a.txt", content_type="text/plain", file_bytes=b"sample")
+        self.assertEqual(len(self.state.assets), 1)
+        self.assertEqual(self.state.assets[0]["size"], 6)
+        self.assertEqual(len(self.state.tokens), 2)
+
+    def test_monitor_recovers_after_network_outage(self):
+        client = self._signed_in()
+        self.state.expired_tokens.add(client.access_token)
+        stop = threading.Event()
+        send = pc.urllib.request.urlopen
+        calls = 0
+
+        def flaky(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls <= 2:
+                raise TimeoutError()
+            return send(*args, **kwargs)
+
+        with patch.object(stop, "wait", side_effect=[False, False, False, True]) as wait, \
+             patch.object(pc.urllib.request, "urlopen", side_effect=flaky):
+            client.session_monitor(stop)
+        self.assertEqual([call.args[0] for call in wait.call_args_list], [5, 5, 10, 300])
+        self.assertNotIn(client.access_token, self.state.expired_tokens)
+        self.assertTrue(client.me()["authenticated"])
 
     def test_url_normalization_supports_subpaths_and_rejects_bad_schemes(self) -> None:
         self.assertEqual(pc.normalize_base_url("http://127.0.0.1:8095/"), "http://127.0.0.1:8095")
@@ -2084,7 +2183,11 @@ class PlatformClientAndSyncTests(unittest.TestCase):
         self.assertEqual(len(self.state.chats), 1)
         self.assertEqual(self.state.chats[0]["job_id"], 101)
         self.assertEqual(self.state.chats[0]["candidate_name"], "示例求职者甲")
-        self.assertEqual([m["source"] for m in self.state.chats[0]["messages"]], ["manual", "auto_rag"])
+        messages = self.state.chats[0]["messages"]
+        # The platform stores one outgoing message for each generated segment.
+        self.assertTrue(res_ok["segments"])
+        self.assertEqual([m["source"] for m in messages], ["manual"] + ["auto_rag"] * len(res_ok["segments"]))
+        self.assertEqual([m["content"] for m in messages[1:]], res_ok["segments"])
         self.assertEqual(len(self.state.unanswered), 0)
 
         # 2. Uncovered question (needs_verification=True) -> fallback reply + reports /api/v1/unanswered-questions + ingests chat

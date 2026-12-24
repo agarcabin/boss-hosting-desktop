@@ -1,3 +1,4 @@
+import { resetTour } from './components/HostingTour';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -1005,7 +1006,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '1.6.6';
+  const appVersion = hostInfo?.app_version ?? '1.6.31';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
@@ -1201,6 +1202,7 @@ export function App(): React.JSX.Element {
         <button
           type="button"
           className={`tab-btn ${activeTab === 'hosting' ? 'is-active' : ''}`}
+          aria-pressed={activeTab === 'hosting'}
           onClick={() => setActiveTab('hosting')}
         >
           <Activity size={13} />
@@ -1209,6 +1211,7 @@ export function App(): React.JSX.Element {
         <button
           type="button"
           className={`tab-btn ${activeTab === 'greeting' ? 'is-active' : ''}`}
+          aria-pressed={activeTab === 'greeting'}
           onClick={() => setActiveTab('greeting')}
         >
           <Hand size={13} />
@@ -1222,6 +1225,7 @@ export function App(): React.JSX.Element {
         <button
           type="button"
           className={`tab-btn ${activeTab === 'reply' ? 'is-active' : ''}`}
+          aria-pressed={activeTab === 'reply'}
           onClick={() => setActiveTab('reply')}
         >
           <MessageSquareText size={13} />
@@ -1235,6 +1239,7 @@ export function App(): React.JSX.Element {
         <button
           type="button"
           className={`tab-btn ${activeTab === 'settings' ? 'is-active' : ''}`}
+          aria-pressed={activeTab === 'settings'}
           onClick={() => setActiveTab('settings')}
         >
           <Settings size={13} />
@@ -1251,6 +1256,7 @@ export function App(): React.JSX.Element {
 
         {activeTab === 'hosting' && (
           <HostingTab
+            enableTour={isTauriRuntime() && !activeAlert}
             recordsAccount={recordsNative}
             bossWindow={bossWindow}
             runStatus={runStatus}
@@ -1319,6 +1325,16 @@ export function App(): React.JSX.Element {
 
         {activeTab === 'settings' && (
           <SettingsTab
+            onResetTour={platformStatus.user?.id && !isGuestOnline && !platformStatus.offline_mode ? () => {
+              const id = platformStatus.user?.id;
+              if (!id) return;
+              resetTour(id);
+              if (runStatus.phase !== 'idle' || activeAlert) {
+                notify('已重置，托管结束且异常解除后，回到托管页即可查看教程', 'info');
+              } else {
+                setActiveTab('hosting');
+              }
+            } : undefined}
             config={config}
             logs={logs}
             platformStatus={platformStatus}

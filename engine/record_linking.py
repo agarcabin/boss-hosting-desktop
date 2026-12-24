@@ -327,6 +327,34 @@ def _build_greet_summary_snapshot(greet: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def dashboard_resume(row: dict[str, Any], greetings: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Match only within an owner-scoped page. Never use a display name as a resume key."""
+    uids = extract_primary_candidate_uids(row)
+    chat = _valid_uid(str(row.get("conversation_key") or row.get("conversation_id") or "").removeprefix("chat:"))
+    if not uids and not chat:
+        return None
+    matches = []
+    identities = set()
+    for item in greetings:
+        other = extract_primary_candidate_uids(item)
+        same_uid = bool(uids & other)
+        same_chat = chat and chat == str(item.get("conversation_key") or "").removeprefix("chat:")
+        if not same_uid and (not same_chat or (uids and other)):
+            continue
+        if not uids and other:
+            identities.add(frozenset(other))
+        if item.get("resume_image_path") or item.get("resume_image_url") or item.get("resume_summary"):
+            matches.append(item)
+    if len(identities) > 1:
+        return None
+    # Input is newest first. Prefer this job, then a saved screenshot over a summary.
+    job = normalize_job_title(row.get("job_title"))
+    return max(matches, key=lambda item: (
+        bool(job and job == normalize_job_title(item.get("job_title"))),
+        bool(item.get("resume_image_path") or item.get("resume_image_url")),
+    ), default=None)
+
+
 def link_greetings_and_replies(
     greetings: list[dict[str, Any]],
     replies: list[dict[str, Any]],

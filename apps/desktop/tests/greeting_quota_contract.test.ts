@@ -85,7 +85,7 @@ describe('per-job daily greeting quota contracts', () => {
     const mappingSrc = readFileSync(resolve(process.cwd(), 'src/components/BossJobMappingPanel.tsx'), 'utf-8');
     assert.ok(mappingSrc.includes('自动回复'));
     assert.ok(mappingSrc.includes('自动招呼'));
-    assert.ok(mappingSrc.includes('招呼目标数量：'));
+    assert.ok(mappingSrc.includes('剩余目标'));
   });
 
   it('wires the greeting quota RPCs and exposes the read-only preview shape', async () => {
@@ -135,8 +135,8 @@ describe('per-job daily greeting quota contracts', () => {
       const rendered = render({ publishedJobs });
       assert.match(rendered, /自动回复/);
       assert.match(rendered, /自动招呼/);
-      assert.match(rendered, /招呼目标数量：/);
-      assert.match(rendered, /开始托管/);
+      assert.match(rendered, /剩余目标/);
+      assert.doesNotMatch(rendered, /开始托管/); // Single shared button in HostingTab.
       assert.doesNotMatch(rendered, /昨日业绩/);
 
       const ambiguous = render({

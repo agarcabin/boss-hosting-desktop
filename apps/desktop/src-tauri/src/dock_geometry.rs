@@ -52,9 +52,9 @@ pub const PSEUDO_FULLSCREEN_DETACH_LOGICAL_TOLERANCE: u32 = 36;
 /// Default hover-leave delay (ms) before an unpinned external drawer auto-collapses to the 10px strip.
 pub const AUTO_COLLAPSE_LEAVE_DELAY_MS: u64 = 350;
 /// Logical width (in 96-DPI DIPs) of the centered standalone login/registration window.
-pub const STANDALONE_AUTH_LOGICAL_WIDTH: u32 = 436;
+pub const STANDALONE_AUTH_LOGICAL_WIDTH: u32 = 436 + 2 * 18; // card + transparent shadow gutters
 /// Default compact logical height (in 96-DPI DIPs) of the minimal standalone login window.
-pub const STANDALONE_AUTH_LOGICAL_HEIGHT: u32 = 340;
+pub const STANDALONE_AUTH_LOGICAL_HEIGHT: u32 = 340 + 14 + 22;
 /// Minimum dynamic logical height (in 96-DPI DIPs) of the standalone login/guest window.
 pub const STANDALONE_AUTH_MIN_LOGICAL_HEIGHT: u32 = 240;
 /// Maximum dynamic logical height (in 96-DPI DIPs) of the standalone login/registration window.
@@ -673,6 +673,28 @@ impl FrameInsets {
         }
     }
 
+    /// Electron can draw the login window inside a transparent, frameless surface.
+    /// Prefer measured client bounds. Only infer a 5 DIP gutter for a borderless
+    /// layered window when Windows reports no native resize border at all.
+    pub fn maximized_content(outer: Rect, visible: Rect, client: Rect, dpi: u32, layered: bool) -> Rect {
+        let border = (5 * dpi.clamp(96, 480) as i32 + 48) / 96;
+        if layered && client == outer && outer == visible && outer.width() > 2 * border
+            && outer.height() > 2 * border
+        {
+            return Rect::new(visible.left + border, visible.top + border,
+                             visible.right - border, visible.bottom - border);
+        }
+        let gaps = [client.left - visible.left, client.top - visible.top,
+                    visible.right - client.right, visible.bottom - client.bottom];
+        if client.is_valid() && gaps.iter().all(|&v| (0..=2 * border).contains(&v))
+            && gaps.iter().all(|&v| (v - gaps[0]).abs() <= 2)
+        {
+            client
+        } else {
+            visible
+        }
+    }
+
     /// Expand a desired visible-frame rectangle into the outer `SetWindowPos` rectangle
     /// that compensates for Win11 invisible DWM borders.
     pub fn expand_visible_rect(self, visible_rect: Rect) -> Rect {
@@ -875,13 +897,18 @@ pub struct FirstLaunchDirective {
 #[derive(Debug, Clone, Default)]
 pub struct BossFirstLaunchGuard {
     phase: FirstLaunchPhase,
+    // A login and its workbench may share both PID and HWND. Only a verified
+    // startup workbench can re-arm the guard for an already settled process.
+    workbench: Option<(u32, isize, Instant)>,
 }
 
 impl BossFirstLaunchGuard {
     pub fn new() -> Self {
-        Self {
-            phase: FirstLaunchPhase::Idle,
-        }
+        Self::default()
+    }
+
+    pub fn workbench_ready(&mut self, pid: u32, hwnd: isize, now: Instant) {
+        self.workbench = Some((pid, hwnd, now));
     }
 
     pub fn phase(&self) -> FirstLaunchPhase {
@@ -890,12 +917,13 @@ impl BossFirstLaunchGuard {
 
     /// Reset onboarding memory (e.g. when returning to standalone login screen).
     pub fn reset(&mut self) {
-        self.phase = FirstLaunchPhase::Idle;
+        *self = Self::default();
     }
 
     /// Immediately yield control for the active PID when the user explicitly unpins, collapses,
     /// or hides the sidebar so we never fight manual user operations.
     pub fn mark_user_override(&mut self) {
+        self.workbench = None;
         if let FirstLaunchPhase::Stabilizing { pid, .. } = self.phase {
             self.phase = FirstLaunchPhase::Settled { pid };
         }
@@ -910,7 +938,7 @@ impl BossFirstLaunchGuard {
         user_interactive_gesture: bool,
     ) -> FirstLaunchDirective {
         if !boss_running {
-            self.phase = FirstLaunchPhase::Idle;
+            *self = Self::default();
             return FirstLaunchDirective::default();
         }
         if !logged_in {
@@ -942,7 +970,18 @@ impl BossFirstLaunchGuard {
             FirstLaunchPhase::Stabilizing { pid, .. } => pid != snap.pid,
         };
 
-        if is_new_pid {
+        let workbench_ready = self.workbench.is_some_and(|(pid, hwnd, at)| {
+            (pid, hwnd) == (snap.pid, snap.hwnd)
+                && now.saturating_duration_since(at) < FIRST_LAUNCH_STABILIZE_WINDOW
+        });
+        if workbench_ready {
+            self.workbench = None;
+            if snap.is_iconic || user_interactive_gesture {
+                self.phase = FirstLaunchPhase::Settled { pid: snap.pid };
+                return FirstLaunchDirective::default();
+            }
+        }
+        if is_new_pid || workbench_ready {
             let needs_max = snap.is_iconic || !snap.is_zoomed;
             self.phase = FirstLaunchPhase::Stabilizing {
                 pid: snap.pid,
@@ -956,7 +995,7 @@ impl BossFirstLaunchGuard {
             return FirstLaunchDirective {
                 maximize_boss: needs_max,
                 restore_first: snap.is_iconic,
-                force_pin_expanded: true,
+                force_pin_expanded: is_new_pid,
                 keep_watching: true,
             };
         }
@@ -1036,7 +1075,7 @@ impl BossFirstLaunchGuard {
             FirstLaunchDirective {
                 maximize_boss: true,
                 restore_first: snap.is_iconic,
-                force_pin_expanded: true,
+                force_pin_expanded: is_new_pid,
                 keep_watching: true,
             }
         } else {
@@ -2011,6 +2050,21 @@ mod tests {
         let drawer_at_edge = compute_drawer_placement(&at_edge);
         assert_eq!(drawer_at_edge.sidebar_rect, Some(Rect::new(2560, 120, 3225, 1380)));
         assert_eq!(drawer_at_edge.sidebar_rect.unwrap().left, at_edge.frame_rect.right);
+    }
+
+    #[test]
+    fn maximized_login_and_workbench_have_different_frame_padding() {
+        let target = Rect::new(0, 0, 1895, 1516);
+        let login = FrameInsets::maximized_content(target, target, target, 168, true);
+        let expanded = FrameInsets::from_window_and_visible(target, login).expand_visible_rect(target);
+        assert_eq!(expanded, Rect::new(-9, -9, 1904, 1525));
+        assert_eq!(FrameInsets::maximized_content(expanded, expanded, expanded, 168, true), target);
+        assert_eq!(FrameInsets::maximized_content(expanded, expanded, target, 168, false), target);
+        let workbench = Rect::new(-12, -12, 1907, 1528);
+        assert_eq!(FrameInsets::maximized_content(workbench, target, target, 168, true), target);
+        assert_eq!(FrameInsets::maximized_content(target, target, target, 168, false), target);
+        let caption = Rect::new(0, 56, 1895, 1516);
+        assert_eq!(FrameInsets::maximized_content(target, target, caption, 168, false), target);
     }
 
     #[test]
@@ -3512,6 +3566,31 @@ mod tests {
         assert!(d_restart.maximize_boss);
         assert!(d_restart.force_pin_expanded);
         assert!(d_restart.keep_watching);
+    }
+
+    #[test]
+    fn verified_workbench_rearms_only_for_matching_window_and_yields_to_resize() {
+        for hwnd in [42, 43] {
+            let mut guard = BossFirstLaunchGuard::new();
+            let mut boss = make_boss(42, Rect::new(0, 0, 1300, 900), gate0_175_monitor());
+            let now = Instant::now();
+            guard.evaluate(true, true, Some(&boss), now, false);
+            guard.mark_user_override();
+            let login = now + Duration::from_secs(20);
+            guard.workbench_ready(boss.pid, hwnd, login);
+            boss.hwnd = 99;
+            assert!(!guard.evaluate(true, true, Some(&boss), login, false).maximize_boss);
+            boss.hwnd = hwnd;
+            let action = guard.evaluate(true, true, Some(&boss), login, false);
+            assert!(action.maximize_boss && !action.force_pin_expanded);
+            assert!(!guard.evaluate(true, true, Some(&boss), login, true).maximize_boss);
+            assert!(!guard.evaluate(true, true, Some(&boss), login, false).maximize_boss);
+            guard.workbench_ready(boss.pid, hwnd, login);
+            boss.is_iconic = true;
+            assert_eq!(guard.evaluate(true, true, Some(&boss), login, false), FirstLaunchDirective::default());
+            boss.is_iconic = false;
+            assert!(!guard.evaluate(true, true, Some(&boss), login, false).maximize_boss);
+        }
     }
 
     #[test]

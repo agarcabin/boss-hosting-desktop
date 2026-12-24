@@ -1,0 +1,152 @@
+"""Synthetic hosting regressions. Never use a live BOSS window or real messages."""
+import threading
+import time
+import unittest
+from datetime import date, timedelta
+from unittest.mock import Mock, patch
+
+from adapters import boss_electron as be
+from electron_greeting_loop import ElectronGreetingLoop
+from hosting_sidecar.server import SidecarServer
+from operation_counts import OperationSession
+from platform_client import PlatformClient, PlatformClientError, _china_today_iso
+import test_sidecar_rpc as fixture
+
+
+class HostingImprovements(unittest.TestCase):
+    def server(self):
+        test = fixture.SidecarProtocolAndRpcTests()
+        test.setUp()
+        self.addCleanup(test.doCleanups)
+        srv = test.server
+        self.addCleanup(srv.shutdown)
+        return srv
+
+    def test_eta_samples_receipts_and_excludes_pauses(self):
+        loop = object.__new__(ElectronGreetingLoop)
+        loop.active_seconds = Mock(return_value=60)
+        self.assertIsNone(loop.greeting_eta(10))
+        loop._record_greet_speed()
+        self.assertEqual(loop.greeting_eta(9), 540)
+        loop.active_seconds.return_value = 75
+        self.assertEqual(loop.greeting_eta(9), 525)
+        self.assertEqual(loop.greeting_eta(9), 525)
+        loop.active_seconds.return_value = 100
+        loop._record_greet_speed()
+        self.assertEqual(loop.greeting_eta(8), 432)
+        self.assertEqual(loop.greeting_eta(0), 0)
+
+    def test_config_persists_and_applies_without_restart(self):
+        srv = self.server()
+        self.assertTrue(srv._keep_awake)
+        srv._rpc_config_save({"behavior": {"keep_awake": False}})
+        self.assertFalse(srv._keep_awake)
+        self.assertFalse(srv._rpc_config_get({})["behavior"]["keep_awake"])
+
+    def test_recall_does_not_suppress_new_turn(self):
+        notice = {"role": "system", "text": "对方撤回了一条消息"}
+        item = {"role": "candidate", "text": "新提问"}
+        self.assertTrue(be.latest_turn_recalled({"all_messages": [item, notice]}))
+        self.assertFalse(be.latest_turn_recalled({"all_messages": [notice, item]}))
+        self.assertFalse(be.latest_turn_recalled({"messages": [dict(notice, role="candidate")]}))
+
+    def test_renew_only_expired_same_person(self):
+        pc = PlatformClient(in_memory=True)
+        pc._user = dict(id=101, username="synthetic", role="recruiter")
+        pc._access_token = "stale"
+        pc._saved_username, pc._saved_password = "synthetic", "synthetic"
+        pc._remember_password = True
+        person = pc.operation_person_stamp()
+        pc._request_json = Mock(side_effect=[
+            PlatformClientError("expired", status_code=401, code="session_expired"),
+            {"access_token": "fresh", "user": pc._user},
+            {"ok": True},
+        ])
+        self.assertTrue(pc.current_performance_request(person, "GET", "status")["ok"])
+        self.assertEqual(pc._request_json.call_args_list[-1].kwargs["operation_person"], person)
+        pc._request_json = Mock(side_effect=PlatformClientError("revoked", status_code=401, code="revoked"))
+        with self.assertRaises(PlatformClientError):
+            pc.current_performance_request(person, "GET", "status")
+        pc._request_json.assert_called_once()
+
+    def test_only_self_check_can_autosync_and_backfill_prior_dates(self):
+        srv = self.server()
+        client = srv.platform_client
+        client._user = dict(id=101, username="synthetic", role="recruiter")
+        client._access_token = "fake"
+        client._offline_mode = False
+        today = _china_today_iso()
+        yesterday = (date.fromisoformat(today)-timedelta(days=1)).isoformat()
+        origin = OperationSession(client.operation_person_stamp(), 1)
+        srv.operation_counts.observe = Mock(return_value=origin)
+        srv.current_performance.start_snapshot = Mock(return_value=None)
+        srv.current_performance.awaiting_activation = Mock(return_value=False)
+        srv.current_performance.publish_result = Mock(return_value="applied")
+        def row(day):
+            return dict(stat_date=day, interview_accepted=2, **dict.fromkeys(be.MONTHLY_METRIC_COLUMNS.values(), 4))
+        days = [yesterday, (date.fromisoformat(yesterday)-timedelta(days=1)).isoformat()]
+        srv.boss.collect_monthly_performance = Mock(return_value={
+            "boss_account_label": "synthetic", "scopes": [{"items": [row(day) for day in [today, *days, "2099-01-01"]]}]})
+        srv.boss.collect_daily_performance = Mock(side_effect=AssertionError("unnecessary daily navigation"))
+        client.ingest_daily_performance = Mock(return_value={"ok": True})
+        client.ingest_boss_history = Mock(return_value={"ok": True})
+        self.assertFalse(srv.schedule_background_yesterday_performance_sync(delay_seconds=0, force=True))
+        self.assertTrue(srv._sync_self_check_history()["skipped"])
+        srv.boss.collect_monthly_performance.assert_not_called()
+        srv._self_check_in_progress = 1
+        result = srv._sync_self_check_history()
+        self.assertTrue(result["uploaded"], result)
+        srv._self_check_in_progress = 0
+        self.assertEqual(client.ingest_daily_performance.call_args.kwargs["stat_date"], yesterday)
+        self.assertEqual([r["stat_date"] for r in client.ingest_boss_history.call_args.args[1]["items"]], days)
+        self.assertFalse(srv.schedule_background_yesterday_performance_sync(delay_seconds=0))
+        srv.boss.collect_monthly_performance.assert_called_once()
+
+    def test_no_perf_navigation_during_quiet_reply_window(self):
+        srv = self.server()
+        ctrl = srv.auto_reply_controller
+        ctrl.status = Mock(return_value={"standalone_state":"running"})
+        self.assertFalse(srv.is_idle_for_background_boss_ui())
+        ctrl.last_empty_poll = time.monotonic()
+        self.assertFalse(srv.is_idle_for_background_boss_ui())
+        self.assertFalse(srv.schedule_background_yesterday_performance_sync(force=True))
+        ctrl.status.return_value = {"standalone_state":"paused"}
+        self.assertFalse(srv.is_idle_for_background_boss_ui())
+
+    def test_explicit_closing_without_fallback_or_exchange(self):
+        from cloud import Cloud, candidate_declined
+        from followup_reply import is_recruiter_closing_message
+        from electron_auto_reply import evaluate_exchange_trigger
+        def dialog(answer, prompt="请问您大概多大了？"):
+            return {"messages": [
+                {"role": "recruiter", "text": prompt},
+                {"role": "recruiter", "text": "方便加个微信？发您岗位详情看看"},
+                {"role": "system", "text": "请求交换微信已发送"},
+                {"role": "candidate", "text": answer},
+            ]}
+        for answer in ("我超了", "我年龄超了", "不合适", "不了，谢谢", "不考虑了"):
+            snapshot = dialog(answer)
+            result = Cloud.generate(Mock(), {"snapshot":snapshot})
+            self.assertEqual(result["action"], "reply", answer)
+            self.assertIn("祝您一切顺利", result["text"])
+            self.assertTrue(is_recruiter_closing_message(result["text"]))
+            self.assertFalse(result.get("needs_verification"))
+            self.assertFalse(evaluate_exchange_trigger(result["text"], result)[0])
+            snapshot["messages"] += [{"role":"recruiter","text":result["text"]},
+                                     {"role":"candidate","text":"不了，谢谢"}]
+            self.assertEqual(Cloud.generate(Mock(), {"snapshot":snapshot})["action"], "skip")
+        for answer in ("我超了还能做吗", "我超了？", "我超了，还有别的吗", "我48岁", "不是不合适"):
+            self.assertFalse(candidate_declined(dialog(answer), [answer]))
+        self.assertFalse(candidate_declined(dialog("我超了", "您之前有做过吗"), ["我超了"]))
+        self.assertFalse(candidate_declined(dialog("我超了"), ["我超了", "还有其他岗位吗"]))
+
+    def test_skip_report_safe_fields_only_and_rate_limited(self):
+        srv = self.server()
+        called = threading.Event()
+        srv._safe_auto_report = Mock(side_effect=lambda **kw: called.set())
+        srv.log("warning", "auto_reply", "已跳过 skip_issue=message_recalled")
+        self.assertTrue(called.wait(2))
+        srv.log("warning", "auto_reply", "已跳过 skip_issue=message_recalled")
+        srv.log("warning", "auto_reply", "已跳过 skip_issue=untrusted")
+        srv._safe_auto_report.assert_called_once()
+        self.assertFalse(srv._safe_auto_report.call_args.kwargs["include_recent_logs"])

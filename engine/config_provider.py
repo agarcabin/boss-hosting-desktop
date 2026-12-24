@@ -98,6 +98,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "input_avoidance_enabled": True,
     "boss_window_lost_check_enabled": True,
     "exit_with_boss": True,
+    "keep_awake": True,
     "auto_start_tray": False,
     "check_beta_updates": False,
     "reply_style": "自然亲切",
@@ -498,6 +499,7 @@ class LocalDesktopConfigProvider(ConfigProvider):
             elif key in (
                 "boss_window_lost_check_enabled",
                 "exit_with_boss",
+                "keep_awake",
                 "followup_reply_peer_read_unreplied",
                 "followup_reply_we_unreplied",
                 "followup_after_greeting",

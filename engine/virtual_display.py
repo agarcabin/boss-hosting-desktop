@@ -1188,6 +1188,8 @@ class _Session:
         self.index = None
         self.device = ""
         self.mode = "fast"
+        # A desktop display spans runs, including gaps between scheduled slots.
+        self.desktop_owned = False
         self.startup_ms = None
         self.last_used = time.monotonic()
         self.stop = threading.Event()
@@ -1207,7 +1209,7 @@ class _Session:
     def _watch(self):
         while not self.stop.is_set():
             self.stop.wait(5)
-            if self.stop.is_set() or self.index is None or self.mode == "fast":
+            if self.stop.is_set() or self.index is None or self.mode == "fast" or self.desktop_owned:
                 continue
             idle = SESSION_IDLE_SECONDS if self.mode == "session" else PERSISTENT_IDLE_SECONDS
             if time.monotonic() - self.last_used < idle:
@@ -1215,7 +1217,10 @@ class _Session:
             try:
                 primary = _primary(self.native.monitors())
                 if self.native.monitor_for_window(self.hwnd) == primary["handle"]:
-                    self.release()
+                    with _session_lock:
+                        if self.desktop_owned or self.stop.is_set():
+                            return
+                        self.release()
             except (OSError, ValueError):
                 continue
             return
@@ -1385,6 +1390,13 @@ def ensure(db, run_id, hwnd, native=None):
         if _session is None:
             _ensure_driver()
             _session = _Session(native, hwnd)
+        if _session.desktop_owned:
+            # Legacy callers must not benchmark (remove/recreate) an active desktop screen.
+            result = _session.start()
+            current = native.monitors()
+            result["monitor"] = next(item for item in current if item["device"] == _session.device)
+            result["primary"] = _primary(current)
+            return result
         stored = _stored_startup(db)
         if stored is None:
             _session.start()
@@ -1492,6 +1504,7 @@ def activate_virtual_display(*, hwnd: int = 0, native=None) -> dict:
         if _session is None:
             _session = _Session(native, hwnd)
 
+        _session.desktop_owned = True
         _session.mode = "persistent"
         _session.touch()
         # Leave time for the adapter move and response within the switch RPC deadline.
@@ -1614,8 +1627,9 @@ def close_virtual_display_only(*, native=None) -> dict:
 
 
 def release_all():
+    """Release run-owned displays. Only close_virtual_display_only ends desktop ownership."""
     global _session
     with _session_lock:
-        if _session is not None:
+        if _session is not None and not _session.desktop_owned:
             _session.release()
             _session = None

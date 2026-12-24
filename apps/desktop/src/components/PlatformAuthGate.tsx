@@ -59,7 +59,7 @@ export function PlatformAuthGate({
   status,
   standalone = false,
   connectionPending = false,
-  appVersion = '1.6.1-beta.1',
+  appVersion = '1.6.31',
   releaseChannel = appVersion.includes('-beta') ? 'beta' : 'stable',
   onAuthenticated,
   onEnterOffline,
@@ -174,7 +174,11 @@ export function PlatformAuthGate({
         (parseFloat(winStyle?.borderTopWidth || '1') || 0) +
         (parseFloat(winStyle?.borderBottomWidth || '1') || 0);
       // +22px safety buffer guarantees footer never clips and scrollbar never appears across 100%~200% DPI.
-      const rawDesired = Math.ceil(titleH + gateNaturalH + borderY + 22);
+      const shell = windowRef.current?.parentElement;
+      const style = shell ? window.getComputedStyle(shell) : null;
+      const shadowGutters = (parseFloat(style?.paddingTop || '0') || 0)
+        + (parseFloat(style?.paddingBottom || '0') || 0);
+      const rawDesired = Math.ceil(titleH + gateNaturalH + borderY + shadowGutters + 22);
       if (!Number.isFinite(rawDesired) || rawDesired < 200) return;
 
       const screenAvailH =

@@ -1735,10 +1735,40 @@ def first_greeting(snapshot):
     return '你好，' + surname + suffix
 
 
+def candidate_declined(snapshot, burst):
+    """Use only an explicit decline or a contextual answer, never infer from a numeric age."""
+    text = re.sub(r'[。！!~～，,、\s]+', '', ''.join(burst))
+    text = re.sub(r'^(?:好的?|嗯嗯?|那|算了|不好意思|谢谢你?)', '', text)
+    text = re.sub(r'(?:谢谢(?:您|你)?了?|感谢|不好意思|再见)$', '', text)
+    if re.fullmatch(r'(?:我|我就|那我)?(?:不[去做用]了|不了|不考虑了?|暂时不考虑|不感兴趣|不想做了|不太?合适|不符合要求|不合适了)', text):
+        return True
+    if re.fullmatch(r'(?:我(?:的)?)?(?:年龄|年纪|岁数)(?:已[经]?|有点)?(?:超(?:过)?了|大了|不符(?:合)?|不够|超标了?)|我?超龄了?', text):
+        return True
+    if not re.fullmatch(r'(?:我|那我)?(?:已经|已)?超(?:过)?了(?:啊|哦|呀|吧)?', text):
+        return False
+    # Ignore exchange cards. A terse "我超了" needs the immediately preceding recruiter turn.
+    indices = _burst_indices(snapshot)
+    if not indices:
+        return False
+    for msg in reversed(snapshot['messages'][:indices[0]]):
+        if msg.get('role') == 'candidate':
+            break
+        if msg.get('role') != 'recruiter' or msg.get('kind', 'text') != 'text':
+            continue
+        previous = str(msg.get('text') or '')
+        if re.search(r'年龄|岁数|年纪|\d+\s*岁|多大了', previous):
+            return True
+        if not re.search(r'微信|联系方式|电话|岗位详情', previous):
+            break
+    return False
+
+
 def candidate_closing_reply(snapshot, burst):
     if not burst:
         return ''
-    short = re.sub(r'[。！!~～，,\s]+', '', burst[-1])
+    if candidate_declined(snapshot, burst):
+        return '好的，感谢您的回复，祝您一切顺利！'
+    short = re.sub(r'[。！!~～，,\\s]+', '', burst[-1])
     if not all(_courtesy_only(text) or _greeting_only(text) or _defer_only(text)
                for text in burst):
         return ''
