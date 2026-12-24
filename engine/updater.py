@@ -39,7 +39,7 @@ from zipfile import ZipFile
 
 import state_paths
 
-APP_VERSION = "1.6.32"
+APP_VERSION = "1.6.33"
 DEFAULT_RELEASE_CHANNEL = "stable"
 DEFAULT_GITHUB_REPO = "agarcabin/boss-hosting-desktop"
 DEFAULT_UPDATE_TIMEOUT_SECONDS = 8.0
@@ -1109,7 +1109,7 @@ class DesktopUpdater:
             }
 
     def check_for_updates(self, *, check_beta_updates: bool = False) -> dict[str, Any]:
-        """Check cloud platform (with GitHub Releases fallback) for an eligible update."""
+        """Check the platform. Only beta users may query GitHub directly."""
         requested_channel = "beta" if bool(check_beta_updates) else "stable"
         layout = detect_install_layout(self._install_dir)
         raw: dict[str, Any] | None = None
@@ -1123,10 +1123,15 @@ class DesktopUpdater:
                 source = "platform_api"
         except Exception as exc:
             platform_err = str(exc)
-            try:
-                raw = self._query_github_releases_fallback(requested_channel)
-                source = "github_releases"
-            except Exception as gh_exc:
+            message = "检查更新失败（云端平台暂不可达）"
+            if check_beta_updates:
+                try:
+                    raw = self._query_github_releases_fallback(requested_channel)
+                    source = "github_releases"
+                except Exception as gh_exc:
+                    platform_err += f"; github={gh_exc}"
+                    message = "检查更新失败（云端平台与 GitHub 均暂不可达）"
+            if raw is None:
                 err_result = {
                     "ok": False,
                     "checked": True,
@@ -1146,8 +1151,8 @@ class DesktopUpdater:
                     "source": "none",
                     "install_mode": layout["install_mode"],
                     "status": "error",
-                    "error": f"platform={platform_err}; github={gh_exc}",
-                    "message": "检查更新失败（云端平台与 GitHub 均暂不可达）",
+                    "error": f"platform={platform_err}",
+                    "message": message,
                     "checked_at": time.strftime("%H:%M:%S"),
                 }
                 with self._lock:
@@ -1185,7 +1190,7 @@ class DesktopUpdater:
 
         # If platform API returned the legacy v0.1.0 archive or an empty-asset placeholder,
         # try GitHub Releases fallback in case a real installable build already exists.
-        if source == "platform_api" and (requested_channel == "stable" or reason in ("ignored_legacy_v010", "no_installable_asset")):
+        if check_beta_updates and source == "platform_api" and reason in ("ignored_legacy_v010", "no_installable_asset"):
             try:
                 gh_raw = self._query_github_releases_fallback(requested_channel)
                 gh_dl = str(gh_raw.get("download_url") or "")

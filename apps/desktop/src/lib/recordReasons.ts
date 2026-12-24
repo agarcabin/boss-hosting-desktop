@@ -23,7 +23,7 @@ const REASONS = new Map([
   ['cancelled', '自动回复已取消'],
   ['resume_identity_unconfirmed', '未能确认当前简历浮层与候选人卡片一致，转人工复核'],
   ['resume_identity_unconfirmed_before_greet', '打招呼前简历浮层身份核验未通过，保守转人工'],
-  ['resume_card_reacquire_unverified', '推荐页候选人卡片滚动重定位未确认，转人工复核'],
+  ['resume_card_reacquire_unverified', '无法唯一确认推荐列表中的原候选人卡片，已跳过，未做简历评分'],
   ['resume_open_target_unavailable', '未找到候选人卡片的安全打开区域，转人工复核'],
   ['resume_open_dispatch_failed', '触发打开电子简历失败，转人工复核'],
   ['resume_overlay_open_timeout', '打开电子简历浮层超时，转人工复核'],

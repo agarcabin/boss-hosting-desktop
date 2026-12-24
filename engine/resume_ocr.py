@@ -95,6 +95,23 @@ def rapidocr_status() -> dict[str, Any]:
         }
 
 
+_INFERENCE_LOCK = threading.Lock()
+
+
+def _prime_inference(engine: Any) -> None:
+    """Warm detector and recognizer without touching a user's window or files."""
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+
+    sample = Image.new("RGB", (960, 640), "white")
+    font = ImageFont.truetype("msyh.ttc", 28)
+    draw = ImageDraw.Draw(sample)
+    for i, line in enumerate(("示例简历", "工作经历", "设备操作与生产记录", "教育经历")):
+        draw.text((60, 60 + i * 90), line, font=font, fill="black")
+    with _INFERENCE_LOCK:
+        engine(np.array(sample))
+
+
 def warmup_rapidocr_async(
     on_ready: Callable[[dict[str, Any]], None] | None = None,
 ) -> threading.Thread:
@@ -109,7 +126,13 @@ def warmup_rapidocr_async(
             return _RAPIDOCR_WARMUP_THREAD
 
         def _worker() -> None:
-            _load_rapidocr_engine()
+            engine, _, _ = _load_rapidocr_engine()
+            if callable(engine):
+                try:
+                    _prime_inference(engine)
+                except Exception:
+                    # Optional warmup must not disable a working OCR engine.
+                    pass
             status = rapidocr_status()
             if callable(on_ready):
                 try:
@@ -138,7 +161,14 @@ def _load_rapidocr_engine() -> tuple[Any | None, str, str]:
                 if cls is None:
                     errors.append(f"{module_name}:missing_RapidOCR")
                     continue
-                _RAPIDOCR_ENGINE = cls()
+                if module_name == "rapidocr_onnxruntime":
+                    try:
+                        _RAPIDOCR_ENGINE = cls(intra_op_num_threads=min(4, os.cpu_count() or 2),
+                                                inter_op_num_threads=1)
+                    except TypeError:
+                        _RAPIDOCR_ENGINE = cls()
+                else:
+                    _RAPIDOCR_ENGINE = cls()
                 _RAPIDOCR_ENGINE_NAME = module_name
                 _RAPIDOCR_LOAD_ERROR = ""
                 return _RAPIDOCR_ENGINE, _RAPIDOCR_ENGINE_NAME, ""
@@ -575,7 +605,8 @@ def run_rapidocr_on_bgra(
     # Top-down 32-bit BGRA slices directly to 3-channel BGR expected by OpenCV/RapidOCR.
     frame = np.frombuffer(bgra, dtype=np.uint8, count=width * height * 4).reshape((height, width, 4))
     bgr = np.ascontiguousarray(frame[:, :, :3])
-    raw_result = active_engine(bgr)
+    with _INFERENCE_LOCK:
+        raw_result = active_engine(bgr)
     items = _normalize_rapidocr_items(raw_result)
     lines = assemble_rapidocr_lines(items, image_width=width)
     boxes = assemble_rapidocr_boxes(items, image_width=width)

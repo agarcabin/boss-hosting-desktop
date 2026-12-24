@@ -5393,6 +5393,7 @@ class SidecarServer:
             "state": eff_state,
             "phase": eff_phase,
             "hosting_mode": eff_mode,
+            "reply_processing": bool(followup_running or reply_st.get("active_candidate_label")),
             **self._run_job_metadata(record_owner if include_records else ""),
             "target_count": eff_target,
             "completed_count": 0,

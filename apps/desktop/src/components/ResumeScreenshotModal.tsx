@@ -267,12 +267,20 @@ export function ResumeScreenshotModal({
           .filter((it) => it.kind === 'negative')
           .map((it) => it.keyword);
 
+  const locationFailed = record.reason_code?.split(/[:：|]/)[0] === 'resume_card_reacquire_unverified'
+    || record.reason_zh?.includes('卡片滚动重定位未确认');
+  const reason = locationFailed
+    ? '推荐列表滚动或刷新后，无法唯一确认原候选人卡片。为避免点错人，本次已跳过。'
+    : formatRecordReason(record.reason_zh, badge.label);
+  const duration = record.duration_seconds;
+  const timeText = typeof duration === 'number' && Number.isFinite(duration) && duration > 0
+    ? duration.toFixed(2) + ' 秒' : '';
   const sourceLabel =
     resolvedImage.source === 'local'
       ? '本地简历截图'
       : resolvedImage.source === 'cloud'
         ? '云端简历截图'
-        : '结构化摘要模式';
+        : locationFailed ? '卡片定位失败' : record.resume_summary ? '结构化摘要模式' : '处理记录';
 
   return (
     <div
@@ -324,6 +332,7 @@ export function ResumeScreenshotModal({
               className={`btn btn-xs ${showHighlights ? 'btn-primary' : 'btn-secondary'}`}
               aria-pressed={showHighlights}
               data-testid="resume-highlight-toggle"
+              disabled={!resolvedImage.src}
               onClick={() => setShowHighlights((prev) => !prev)}
             >
               {showHighlights ? <Eye size={11} /> : <EyeOff size={11} />}
@@ -431,7 +440,13 @@ export function ResumeScreenshotModal({
                   src={resolvedImage.src}
                   alt={`${displayName} 电子简历截图`}
                   className="resume-stage-img"
-                  onError={() => setImageError(true)}
+                  onError={() => {
+                    if (resolvedImage.source === 'local' && isSafePreviewUrl(record.resume_image_url)) {
+                      setLocalDataUrl(null);
+                      return;
+                    }
+                    setImageError(true);
+                  }}
                 />
                 {showHighlights && hasBoxHighlights && (
                   <div
@@ -486,11 +501,10 @@ export function ResumeScreenshotModal({
               <div className="resume-fallback-notice">
                 <ImageOff size={16} />
                 <span>
-                  {localLoadNote
-                    ? `${localLoadNote}，且暂无云端截图链接，已自动展示结构化判定摘要。`
-                    : record.resume_summary
-                      ? '该记录未保存简历截图，以下为简历摘要与判定详情。'
-                      : '该记录未保存简历截图或摘要，仅显示已有判定信息。'}
+                  {locationFailed
+                    ? '未进入简历评分，未获取截图。此次跳过与岗位匹配度无关。'
+                    : localLoadNote || (imageError ? '截图加载失败，请稍后重试。'
+                      : record.resume_summary ? '未保存截图，以下为简历摘要与判定详情。' : '本条记录没有截图或摘要。')}
                 </span>
               </div>
 
@@ -514,9 +528,15 @@ export function ResumeScreenshotModal({
                   <div className="kv-row">
                     <span className="kv-label">判定原因</span>
                     <span className="kv-val">
-                      {formatRecordReason(record.reason_zh, badge.label)}
+                      {reason}
                     </span>
                   </div>
+                  {timeText && (
+                    <div className="kv-row">
+                      <span className="kv-label">处理耗时</span>
+                      <span className="kv-val">{timeText}</span>
+                    </div>
+                  )}
                   {record.ai_decision && (
                     <div className="kv-row">
                       <span className="kv-label">AI 复盘</span>
@@ -548,12 +568,11 @@ export function ResumeScreenshotModal({
           )}
         </div>
 
-        {/* Footer reason summary */}
-        <div className="resume-modal-foot">
+        {resolvedImage.src && <div className="resume-modal-foot">
           <span className="resume-modal-foot__reason">
-            判定原因：{formatRecordReason(record.reason_zh, badge.label)}
+            {timeText && `处理耗时 ${timeText} · `}判定原因：{reason}
           </span>
-        </div>
+        </div>}
       </div>
     </div>
   );

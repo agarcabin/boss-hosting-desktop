@@ -84,7 +84,7 @@ class SameVisitTests(unittest.TestCase):
 
     def test_changed_account_during_confirmation(self):
         adapter = adapter_for(["岗位"], ["岗位"])
-        with patch.object(be, "_extract_boss_account_id", side_effect=["one", "two"]):
+        with patch.object(be, "_performance_account", side_effect=[("one", ""), ("two", "")]):
             result = adapter.fetch_published_jobs(confirm_management=True)
         self.assertEqual(result["code"], "boss_account_changed")
         self.assertEqual(result["jobs"], [])

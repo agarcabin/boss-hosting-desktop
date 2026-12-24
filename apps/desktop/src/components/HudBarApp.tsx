@@ -112,7 +112,7 @@ export function describeHud(run: RunStatusResult, alert: ActiveAlert | null, sch
       const followup = run.current_step?.includes('跟进');
       const allDay = plan?.reply_scope === 'all_day' && plan.active;
       return { ...base, label: followup ? '回复跟进中' : allDay ? '全天回复中' : '仅回复中',
-        detail: plan?.notice || nextGreet || (plan?.active && plan.in_window ? plan.window_label : '等待新消息'),
+        detail: plan?.notice || nextGreet || (plan?.active && plan.in_window ? plan.window_label : run.reply_processing ? '正在回复' : '等待新消息'),
         ticker: followup ? title : '' };
     }
     const label = run.hosting_mode === 'combined' ? '招呼 + 回复'
@@ -206,6 +206,10 @@ export function HudBarApp({
     let unlisten: (() => void) | undefined;
     void ipc
       .subscribeEvents({
+        onReplyQueue: (q) => {
+          if (active) setRunStatus(prev => prev.hosting_mode === 'reply_only'
+            ? { ...prev, reply_processing: !!q.active_candidate_label } : prev);
+        },
         onRunState: (st) => {
           if (!active) return;
           setRunStatus((prev) => {
@@ -297,7 +301,7 @@ export function HudBarApp({
   const isRunning = runStatus.phase === 'running';
   const isPaused = runStatus.phase === 'paused';
   const estimate = isCriticalAlert ? null : greetingEstimate(runStatus);
-  const timeHint = estimate ? ' · 剩余 ' + estimate.left + ' 人 · ' + estimate.label : '';
+  const timeHint = estimate?.replyState ? ' · ' + estimate.label : estimate ? ' · 剩余 ' + estimate.left + ' 人 · ' + estimate.label : '';
 
   // Trigger a brief non-blocking peek expansion once per distinct critical red alert,
   // after which Rust automatically re-collapses to the top-edge hairline strip.
@@ -419,6 +423,7 @@ export function HudBarApp({
         <span
           className={`hud-strip__status hud-strip__status--${statusTone}`}
           data-testid="hud-strip-status-indicator"
+          data-reply={estimate?.replyState}
           data-sweeping={estimate?.sweeping}
           style={estimate ? { width: estimate.percent + '%', minWidth: 0 } : undefined}
           aria-hidden="true"
@@ -442,7 +447,7 @@ export function HudBarApp({
     >
       <div className="hud-capsule__left">
         <span
-          className={`hud-led hud-led--${statusTone}`}
+          className={`hud-led hud-led--${statusTone}`} data-reply={estimate?.replyState}
           data-testid="hud-expanded-status-indicator"
         />
         <span className="hud-status-label">{statusText}</span>

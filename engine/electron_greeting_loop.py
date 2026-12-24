@@ -59,6 +59,7 @@ import focus_guard  # noqa: E402
 from greeting_quotas import GreetingQuotas  # noqa: E402
 from operation_counts import OperationCounts
 import hr_job  # noqa: E402
+import sqlite3
 import ledger  # noqa: E402
 import llm_client  # noqa: E402
 import overall_review  # noqa: E402
@@ -177,7 +178,7 @@ def format_decision_reason_zh(
         "resume_identity_changed_after_ocr": "OCR 识别后浮层候选人发生变化，转人工复核",
         "resume_identity_changed_after_coworker": "核查同事沟通记录后浮层候选人发生变化，转人工复核",
         "resume_identity_changed_before_decision": "决策前浮层候选人发生变化，转人工复核",
-        "resume_card_reacquire_unverified": "推荐页候选人卡片滚动重定位未确认，转人工复核",
+        "resume_card_reacquire_unverified": "未能在推荐列表中唯一确认原候选人卡片，为避免点错人已跳过，未进行简历评分",
         "resume_open_target_unavailable": "未找到候选人卡片的安全打开区域，转人工复核",
         "resume_open_dispatch_failed": "触发打开电子简历失败，转人工复核",
         "resume_coverage_or_fields_insufficient": "电子简历有效字段或内容识别不完整，转人工复核",
@@ -1376,10 +1377,20 @@ class ElectronGreetingLoop:
         if not self._run_id or not self.db_path.exists():
             return "running"
         try:
-            with contextlib.closing(ledger.connect(self.db_path)) as db:
+            # The run already exists. Re-read live pause/stop state without
+            # running all schema migrations during every identity check.
+            uri = self.db_path.resolve().as_uri() + "?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=1)) as db:
+                db.row_factory = sqlite3.Row
                 return ledger.control_state(db, self._run_id)
-        except Exception:
-            return "running"
+        except (sqlite3.Error, OSError):
+            try:
+                with contextlib.closing(ledger.connect(self.db_path)) as db:
+                    return ledger.control_state(db, self._run_id)
+            except (sqlite3.Error, OSError, ValueError):
+                return "paused"
+        except ValueError:
+            return "paused"
 
     def _current_display_info(self) -> tuple[str, str]:
         disp_fn = getattr(self.boss, "current_display_info", None)
@@ -1955,9 +1966,10 @@ class ElectronGreetingLoop:
         # and skip completely in pure background zero-focus mode so primary typing never stalls/pauses BOSS).
         if not skip_heavy and not self._is_zero_focus_background_mode():
             self._wait_focus_guard()
-        if self._stop_event.is_set() or self._ledger_control_state() == "stopped":
+        final_state = self._ledger_control_state()
+        if self._stop_event.is_set() or final_state == "stopped":
             raise _LoopHalt("manual_stop", state="stopped")
-        if self._pause_event.is_set() or self._ledger_control_state() in ("paused", "login_required"):
+        if self._pause_event.is_set() or final_state in ("paused", "login_required"):
             raise _LoopHalt("manual_pause", state="paused")
         if not skip_heavy:
             if isinstance(inspection, anomaly_mod.InspectionResult) and inspection.cap_close is not None:
@@ -2171,6 +2183,17 @@ class ElectronGreetingLoop:
 
     # ------------------------------------------------------------------ Overlay & Receipt Operations
 
+    def _observe_resume(self) -> be.ResumeOverlay | None:
+        """Read a fresh snapshot for comparisons only. Never click its controls."""
+        extract = self.boss.extract_resume_overlay
+        if getattr(extract, "__func__", None) is be.BossElectronAdapter.extract_resume_overlay:
+            try:
+                return extract(identity_only=True)
+            except Exception:
+                # An invalidated provider cache must not bypass identity validation.
+                return extract()
+        return extract()
+
     def _wait_for_overlay_ready(
         self,
         *,
@@ -2190,7 +2213,9 @@ class ElectronGreetingLoop:
                 self._pre_action_gate(allow_recent_scan=True)
             except TypeError:
                 self._pre_action_gate()
-            overlay = self.boss.extract_resume_overlay()
+            # First sample only supplies a signature. The matching second
+            # sample must expose live controls for later actions.
+            overlay = self.boss.extract_resume_overlay() if last_fresh_sig else self._observe_resume()
             if overlay is not None and (
                 overlay.resume_canvas_element is not None
                 or overlay.resume_doc_element is not None
@@ -2636,8 +2661,12 @@ class ElectronGreetingLoop:
                 return "sent", f"button_flipped_to:{btn_name}"
 
             # Re-inspect refreshed overlay from adapter and re-verify candidate identity
-            self.boss.detect_state(ax_timeout_s=0.25)
-            refreshed = self.boss.extract_resume_overlay()
+            # The synchronous anomaly scan immediately above already rebound
+            # the same adapter's documents. A custom collector may not do this.
+            collector = getattr(getattr(self, "anomaly_monitor", None), "collector", None)
+            if type(collector) is not anomaly_mod.BossElectronSignalCollector or collector.boss is not self.boss:
+                self.boss.detect_state(ax_timeout_s=0.25)
+            refreshed = self._observe_resume()
             if refreshed is not None:
                 last_overlay_open = True
                 if not _confirmed_resume_identity(overlay, refreshed):
@@ -2650,7 +2679,7 @@ class ElectronGreetingLoop:
                             (overlay.candidate_name, refreshed.candidate_name),
                         )
                     )
-                    if not conflict and polls < 5 and remaining > 0:
+                    if not conflict and polls < 5 and remaining > 0.4:
                         self._sleep(min(remaining, max(0.4, self.config.poll_interval_s)))
                         continue
                     _safe_log(
@@ -2828,12 +2857,12 @@ class ElectronGreetingLoop:
                 return str(read_account() or "")
         return ""
 
-    def _refresh_resume_identity(self, overlay: be.ResumeOverlay) -> be.ResumeOverlay | None:
+    def _refresh_resume_identity(self, overlay: be.ResumeOverlay, *, read_only: bool = False) -> be.ResumeOverlay | None:
         try:
             self._pre_action_gate(allow_recent_scan=True)
         except TypeError:
             self._pre_action_gate()
-        current = self.boss.extract_resume_overlay()
+        current = self._observe_resume() if read_only else self.boss.extract_resume_overlay()
         return current if _confirmed_resume_identity(overlay, current) else None
 
     def _review_unconfirmed_resume(self, candidate_id, card, summary, opened_at, attempt_id, reason):
@@ -2858,18 +2887,40 @@ class ElectronGreetingLoop:
         expected_card: be.RecommendCard | None = None,
     ) -> resume_acquisition.Evidence:
         """Read accessibility first, then use checked local window OCR as needed."""
+        started = time.perf_counter()
+        elapsed: dict[str, float] = {}
+        def timed(label, fn, *args, **kwargs):
+            before = time.perf_counter()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                elapsed[label] = elapsed.get(label, 0.0) + time.perf_counter() - before
+
+        try:
+            return self._read_resume_evidence(overlay, expected_card, timed)
+        finally:
+            total = time.perf_counter() - started
+            if total >= 3 and getattr(self, "_on_log", None):
+                elapsed["其他"] = max(0, total - sum(elapsed.values()))
+                detail = "，".join(f"{label} {value:.2f}s" for label, value in elapsed.items())
+                self._emit_log("info", f"简历采集耗时 {total:.2f}s（{detail}）")
+
+    def _read_resume_evidence(self, overlay, expected_card, timed) -> resume_acquisition.Evidence:
         Evidence = resume_acquisition.Evidence
         canvas_only = bool(hasattr(overlay, "is_canvas_only") and overlay.is_canvas_only())
         card_primary_name = _extract_card_primary_name(expected_card) if expected_card is not None else ""
         expected_name = overlay.candidate_name or card_primary_name
-        current = self._refresh_resume_identity(overlay)
+        current = timed("核验", self._refresh_resume_identity, overlay)
         if current is None:
             return Evidence("unknown", "identity", "resume_identity_unconfirmed")
         reader = getattr(self.boss, "read_resume_accessibility", None)
         pure_canvas_bitmap = canvas_only and not getattr(overlay, "body_anchors", None)
-        samples = [] if pure_canvas_bitmap else (reader(current) if callable(reader) else [])
-        if self._refresh_resume_identity(overlay) is None:
-            return Evidence("unknown", "identity", "resume_identity_changed_after_uia")
+        samples = [] if pure_canvas_bitmap else (timed("读取文本", reader, current) if callable(reader) else [])
+        # A bitmap-only resume had no native text read to validate. Still
+        # require a new observation immediately before and after each capture.
+        if not pure_canvas_bitmap and callable(reader):
+            if timed("核验", self._refresh_resume_identity, overlay, read_only=True) is None:
+                return Evidence("unknown", "identity", "resume_identity_changed_after_uia")
         best = Evidence("failed", "parse", "resume_fields_unreadable")
         for source, text, full_range in samples:
             _, footer = resume_acquisition.body_lines(text)
@@ -2946,11 +2997,11 @@ class ElectronGreetingLoop:
 
         pages: list[str] = []
         for page_idx in range(16):
-            current = self._refresh_resume_identity(overlay)
+            current = timed("核验", self._refresh_resume_identity, overlay, read_only=True)
             if current is None:
                 return Evidence("unknown", "identity", "resume_identity_changed_before_capture")
             bounds = current.capture_bounds()
-            cap = self.boss.capture_region_frame(bounds, flags=be.PW_RENDERFULLCONTENT)
+            cap = timed("截图", self.boss.capture_region_frame, bounds, flags=be.PW_RENDERFULLCONTENT)
             if not cap.get("ok"):
                 insp = self.anomaly_monitor.report_capture_failure(
                     cap, boss_on_secondary_display=self.boss.is_on_secondary_display(), run_id=self._run_id,
@@ -2962,7 +3013,7 @@ class ElectronGreetingLoop:
                     self._ensure_alert_pushed(alert)
                 raise _LoopHalt("anomaly:capture_black_frame", state="paused", alert=alert)
 
-            after_capture = self._refresh_resume_identity(overlay)
+            after_capture = timed("核验", self._refresh_resume_identity, overlay, read_only=True)
             if after_capture is None:
                 return Evidence("unknown", "identity", "resume_identity_changed_after_capture")
             if after_capture.capture_bounds() != bounds:
@@ -2981,7 +3032,7 @@ class ElectronGreetingLoop:
                 captured_frame = (bytes(cap_bgra), cap_w, cap_h)
 
             try:
-                raw = self._ocr_fn(cap_bgra, cap_w, cap_h)
+                raw = timed("OCR", self._ocr_fn, cap_bgra, cap_w, cap_h)
             except Exception:
                 return _attach_frame(Evidence(best.status, "parse", "resume_ocr_failed", best.fields, best.text))
             if isinstance(raw, dict) and raw.get("ok") is False:
@@ -2994,7 +3045,7 @@ class ElectronGreetingLoop:
             if page_idx == 0 and raw_boxes and cap_w > 0 and cap_h > 0:
                 captured_ocr_boxes = [dict(b) for b in raw_boxes if isinstance(b, dict)]
                 captured_ocr_size = (cap_w, cap_h)
-            after_ocr = self._refresh_resume_identity(overlay)
+            after_ocr = timed("核验", self._refresh_resume_identity, overlay, read_only=True)
             if after_ocr is None:
                 return Evidence("unknown", "identity", "resume_identity_changed_after_ocr")
             if after_ocr.capture_bounds() != bounds:
@@ -3015,10 +3066,10 @@ class ElectronGreetingLoop:
             )
             if needs_fallback:
                 try:
-                    fb_raw = fallback_fn(cap_bgra, cap_w, cap_h)
+                    fb_raw = timed("补充识别", fallback_fn, cap_bgra, cap_w, cap_h)
                 except Exception:
                     fb_raw = None
-                after_fb = self._refresh_resume_identity(overlay)
+                after_fb = timed("核验", self._refresh_resume_identity, overlay, read_only=True)
                 if after_fb is None:
                     return Evidence("unknown", "identity", "resume_identity_changed_after_ocr")
                 if after_fb.capture_bounds() != bounds:
@@ -3204,7 +3255,7 @@ class ElectronGreetingLoop:
         raw_ov_name = be._chat_source_name_metadata(overlay.candidate_name)[0] or _extract_boss_candidate_name(card=card, overlay=overlay)
         name = full_name(raw_ov_name) or raw_ov_name
         name_account = self._read_display_name_account()
-        refreshed = self._refresh_resume_identity(overlay) if card is None or _card_allows_resume(card, overlay) else None
+        refreshed = self._refresh_resume_identity(overlay, read_only=True) if card is None or _card_allows_resume(card, overlay) else None
         if refreshed is None:
             if close_when_done:
                 self._close_resume_overlay(overlay)
@@ -3362,6 +3413,11 @@ class ElectronGreetingLoop:
             self._emit_log("info", f"[{disp_zh}] {cand_lbl}：{coworker_pass_note}")
 
         # 5. Cropped PrintWindow(PW_RENDERFULLCONTENT=2) + anti-black/white assertion + Windows OCR
+        # Include initial identity and coworker checks in the opening stage.
+        if stage_timings and stage_timings[-1]["stage_name"] == "open_resume":
+            opening = stage_timings[-1]
+            opening["ended_at"] = self._clock().isoformat()
+            opening["duration_ms"] = max(0, round((self._monotonic() - opened_at) * 1000))
         ocr_started_mono = self._monotonic()
         ocr_started_dt = self._clock()
         try:
@@ -3498,6 +3554,9 @@ class ElectronGreetingLoop:
         else:
             ai_reason = reason
 
+        # Include minimum viewing time and both live pre-dispatch identity checks.
+        greet_started_mono = self._monotonic()
+        greet_started_dt = self._clock()
         # 7. Satisfy minimum view duration only when greeting (skip artificial sleep on skipped/review candidates)
         if decision == "greet" and not self.config.dry_run:
             min_view_s = (
@@ -3508,14 +3567,22 @@ class ElectronGreetingLoop:
             elapsed_view = self._monotonic() - opened_at
             if min_view_s > elapsed_view:
                 self._interruptible_sleep(min_view_s - elapsed_view)
-            fresh = self._refresh_resume_identity(overlay)
+            fresh = self._refresh_resume_identity(overlay, read_only=True)
             if fresh is None:
                 if close_when_done:
                     self._close_resume_overlay(overlay)
                 return self._review_unconfirmed_resume(
                     candidate_id, card, summary, opened_at, attempt_id, "resume_identity_changed_before_decision",
                 )
-            overlay = fresh
+            # Keep live handles for closing a skipped resume. Never dispatch
+            # using the read-only snapshot checked here.
+            if (fresh.greeting_button is None or fresh.greeting_button_name != "打招呼"
+                    or overlay.greeting_button is None or overlay.greeting_button_name != "打招呼"):
+                overlay = self._refresh_resume_identity(overlay)
+                if overlay is None:
+                    return self._review_unconfirmed_resume(
+                        candidate_id, card, summary, opened_at, attempt_id, "resume_identity_changed_before_decision",
+                    )
         if decision != "greet" or self.config.dry_run or (
             overlay.greeting_button is None or overlay.greeting_button_name != "打招呼"
         ):
@@ -3709,8 +3776,6 @@ class ElectronGreetingLoop:
                 candidate_id, card, summary, opened_at, attempt_id, "resume_identity_unconfirmed_before_greet",
             )
         overlay = fresh
-        greet_started_mono = self._monotonic()
-        greet_started_dt = self._clock()
         token = None
         try:
             if self.config.quota_store is None:

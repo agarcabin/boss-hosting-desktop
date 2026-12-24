@@ -800,6 +800,26 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertIsNotNone(overlay)
         assert overlay is not None
         self.assertEqual(overlay.dialog_automation_id, "boss-dynamic-dialog-1k9fskt91")
+        snapshots = []
+        def snapshot(root):
+            snapshots.append(root)
+            def cache(node):
+                result = copy.copy(node)
+                for prop in be._UIA_READ_PROPERTIES:
+                    setattr(result, "Cached" + prop[7:], getattr(node, prop, None))
+                children = [cache(child) for child in node.raw_children]
+                result.GetCachedChildren = lambda: SimpleNamespace(Length=len(children), GetElement=children.__getitem__)
+                result.GetCachedPropertyValue = lambda pid: node._value if pid == 30045 else ""
+                return result
+            return cache(root)
+        dialog_node.BuildUpdatedCache = True
+        adapter.backend.snapshot_raw_tree = snapshot
+        sample = adapter.extract_resume_overlay(recommend_doc, walker=walker, identity_only=True)
+        self.assertEqual(sample.identity_signature(), overlay.identity_signature())
+        self.assertEqual(sample.capture_bounds(), overlay.capture_bounds())
+        self.assertIsNot(sample.greeting_button, greet_btn)
+        self.assertIs(adapter.extract_resume_overlay(recommend_doc, walker=walker).greeting_button, greet_btn)
+        self.assertEqual(snapshots, [dialog_node])
         self.assertIs(overlay.resume_canvas_element, resume_img)
         self.assertEqual(overlay.capture_bounds(), {"x": 508, "y": 123, "width": 1147, "height": 981})
         self.assertIs(overlay.greeting_button, greet_btn)

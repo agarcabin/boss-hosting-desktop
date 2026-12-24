@@ -52,7 +52,10 @@ class DeliveryTests(unittest.TestCase):
             client = updater.DesktopUpdater(current_version="1.6.2", current_channel="stable",
                 platform_base_url_getter=lambda: "https://example.invalid", install_dir=Path(tmp),
                 updates_dir=Path(tmp)/"updates", http_get_json=feed, http_download=download)
-            info = client.check_for_updates()
+            # Stable must respect the platform's empty catalog. Exercise the
+            # GitHub asset and mirror logic separately, without enabling a bypass.
+            self.assertFalse(client.check_for_updates()["has_update"])
+            info = client._query_github_releases_fallback("stable")
             self.assertEqual(info["latest_version"], "1.6.3")
             self.assertTrue(client.download_and_prepare_update(info)["ready_to_restart"])
             self.assertEqual(len(routes), 3)

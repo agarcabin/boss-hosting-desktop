@@ -654,6 +654,11 @@ class Beta6Stage1BackendTests(unittest.TestCase):
                 self.assertEqual(started["state"], "running")
                 self.assertEqual(started["hosting_mode"], "reply_only")
                 self.assertEqual(started["detail"], "reply_only_hosting_started")
+                self.assertFalse(started["reply_processing"])
+                server.auto_reply_controller._emit_queue_event(pending_count=1, candidate_label="测试")
+                self.assertTrue(server._idle_run_status()["reply_processing"])
+                server.auto_reply_controller._emit_queue_event()
+                self.assertFalse(server._idle_run_status()["reply_processing"])
                 start_reply_mock.assert_called_once()
                 self.assertIsNone(server._active_run_id)
 

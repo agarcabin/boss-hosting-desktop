@@ -2098,6 +2098,7 @@ def extract_resume_overlay(
     walker: Any = None,
     resume_doc_url: str = "",
     greeting_names: tuple[str, ...] = GREETING_BUTTON_NAMES,
+    read_dialog=None,
 ) -> ResumeOverlay | None:
     """Extract Gate 0.6 electronic resume overlay controls via RawViewWalker.
 
@@ -2145,6 +2146,14 @@ def extract_resume_overlay(
     if not _is_live_element(dialog):
         return None
 
+    options = dict(walker=walker, resume_doc_element=resume_doc_element,
+                   resume_doc_url=resume_doc_url, greeting_names=greeting_names)
+    if read_dialog is not None:
+        return read_dialog(_parse_resume_dialog, dialog, **options)
+    return _parse_resume_dialog(dialog, **options)
+
+
+def _parse_resume_dialog(dialog, *, walker, resume_doc_element, resume_doc_url, greeting_names):
     dialog_aid = _element_automation_id(dialog)
     dialog_bounds = _element_bounds(dialog)
     dx = dialog_bounds["x"]
@@ -7965,6 +7974,7 @@ class BossElectronAdapter:
         resume_doc: DocumentInfo | Any | None = None,
         *,
         walker: Any = None,
+        identity_only: bool = False,
     ) -> ResumeOverlay | None:
         """Extract Gate 0.6 electronic resume overlay controls via RawViewWalker."""
         rec_target = recommend_doc
@@ -7994,6 +8004,9 @@ class BossElectronAdapter:
             walker=self._resolve_walker(walker),
             resume_doc_url=res_url,
             greeting_names=names,
+            # Only read-only checks may batch the current dialog. Never dispatch
+            # via a cached element or reuse a snapshot across two observations.
+            read_dialog=self._read_uia if identity_only else None,
         )
         if overlay is not None:
             if self.read_bound_native_account_id() != account:
@@ -8806,7 +8819,15 @@ class BossElectronAdapter:
         if rec_doc is None or rec_doc.element is None:
             return ""
         try:
-            hdr = self.extract_recommend_header(rec_doc, walker=self._resolve_walker())
+            walker = self._resolve_walker()
+            # Fresh, scoped read for the mandatory pre-send job comparison.
+            # Avoid copying the entire list and open resume into the UIA cache.
+            header = find_element_by_automation_id(
+                rec_doc.element, "headerWrap", walker=walker, control_types=(CT_GROUP,), max_nodes=20,
+            )
+            hdr = self._read_uia(extract_recommend_header, header, walker=walker) if _is_live_element(header) else {}
+            if not hdr.get("current_job_title"):
+                hdr = self.extract_recommend_header(rec_doc, walker=walker)
             return " ".join(str(hdr.get("current_job_title") or "").split()).strip()
         except Exception:
             return ""

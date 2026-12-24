@@ -365,6 +365,16 @@ describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics 
       assert.match(html, /合成候选人1号/);
       assert.match(html, /合成牛人2号/);
 
+      const skipped = renderToStaticMarkup(createElement(ResumeScreenshotModal, {
+        record: { ...mixedTen[1]!.greeting_record!, decision: 'skipped', score: null,
+          reason_code: 'resume_card_reacquire_unverified', reason_zh: '推荐页候选人卡片滚动重定位未确认，已跳过',
+          resume_image_path: null, resume_image_url: null, resume_summary: null, duration_seconds: 3.75 },
+        onClose: () => {},
+      }));
+      assert.match(skipped, /卡片定位失败/);
+      assert.match(skipped, /3.75 秒/);
+      assert.match(skipped, /未进入简历评分/);
+      assert.doesNotMatch(skipped, /结构化摘要模式|转人工复核/);
       // ResumeScreenshotModal renders with keyword highlights enabled (checked) by default
       const modalHtml = renderToStaticMarkup(
         createElement(ResumeScreenshotModal, {

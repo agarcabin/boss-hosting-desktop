@@ -136,6 +136,25 @@ class TestUpdaterLogic(unittest.TestCase):
         self.assertTrue(ok_beta)
         self.assertEqual(reason_beta, "update_available")
 
+    def test_stable_never_probes_github_after_platform_response(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            calls = []
+
+            def get_json(url, _headers, _timeout):
+                calls.append(url)
+                return {"source": "database", "latest_version": "1.6.32", "channel": "stable",
+                        "download_url": "https://platform.example.test/files/setup.exe",
+                        "sha256": "1" * 64}
+
+            upd = updater.DesktopUpdater(
+                platform_base_url_getter=lambda: "https://platform.example.test",
+                updates_dir=Path(tmp) / "updates", install_dir=Path(tmp) / "install",
+                current_version="1.6.31", current_channel="stable", http_get_json=get_json,
+            )
+            self.assertTrue(upd.check_for_updates()["has_update"])
+            self.assertEqual(len(calls), 1)
+            self.assertIn("/api/v1/desktop/updates/latest", calls[0])
+
     def test_platform_legacy_v010_ignored_and_github_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             # Case A: Platform returns legacy v0.1.0 and GitHub only has v0.1.0 -> up_to_date!
@@ -175,7 +194,9 @@ class TestUpdaterLogic(unittest.TestCase):
             self.assertEqual(res["status"], "up_to_date")
 
             # Case B: Platform unreachable -> falls back to GitHub Releases and finds v0.0.2-beta.1 when beta enabled
+            requests = []
             def mock_get_json_fallback(url, _headers, _timeout):
+                requests.append(url)
                 if "/api/v1/desktop/updates/latest" in url:
                     raise OSError("network_down")
                 return [
@@ -215,6 +236,8 @@ class TestUpdaterLogic(unittest.TestCase):
             )
             stable_res = upd2.check_for_updates(check_beta_updates=False)
             self.assertFalse(stable_res["has_update"])
+            self.assertFalse(stable_res["ok"])
+            self.assertEqual(len(requests), 1)
             beta_res = upd2.check_for_updates(check_beta_updates=True)
             self.assertTrue(beta_res["has_update"])
             self.assertEqual(beta_res["latest_version"], "0.0.2-beta.1")

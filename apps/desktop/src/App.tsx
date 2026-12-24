@@ -507,7 +507,10 @@ export function App(): React.JSX.Element {
           });
         },
         onReplyQueue: (q) => {
-          if (active) setReplyQueue(q);
+          if (!active) return;
+          setReplyQueue(q);
+          setRunStatus(prev => prev.hosting_mode === 'reply_only'
+            ? { ...prev, reply_processing: !!q.active_candidate_label } : prev);
         },
         onLog: (entry) => {
           if (active) {
@@ -1006,7 +1009,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '1.6.32';
+  const appVersion = hostInfo?.app_version ?? '1.6.33';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,

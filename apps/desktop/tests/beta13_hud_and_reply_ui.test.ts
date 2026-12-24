@@ -70,13 +70,26 @@ describe('0.3.1-beta.13 HUD auto-collapse hairline + 3-color status & reply UI u
       assert.equal(done.percent, 100);
       assert.equal(done.sweeping, false);
       assert.equal(greetingEstimate({ ...run, phase: 'paused' }).sweeping, false);
-      assert.equal(greetingEstimate({ ...run, hosting_mode: 'reply_only' }), null);
+      const replyRun = { ...run, hosting_mode: 'reply_only', run_id: null, target_count: 0 };
+      assert.equal(greetingEstimate(replyRun).percent, 100);
+      assert.equal(greetingEstimate(replyRun).replyState, 'waiting');
+      assert.equal(greetingEstimate({ ...replyRun, reply_processing: true }).replyState, 'busy');
+      assert.equal(greetingEstimate({ ...replyRun, reply_processing: false }).replyState, 'waiting');
+      assert.equal(greetingEstimate({ ...replyRun, phase: 'paused' }), null);
       for (const expanded of [false, true]) {
         const html = renderToStaticMarkup(createElement(hudMod.HudBarApp, {
           initialExpanded: expanded, initialRunStatus: { ...run, completed_count: 0 }, initialAlert: null,
         }));
         assert.match(html, /data-sweeping="true"/);
         assert.match(html, /width:6%/);
+        for (const processing of [false, true, false]) {
+          const replyHtml = renderToStaticMarkup(createElement(hudMod.HudBarApp, {
+            initialExpanded: expanded, initialRunStatus: { ...replyRun, reply_processing: processing }, initialAlert: null,
+          }));
+          assert.match(replyHtml, /width:100%/);
+          assert.match(replyHtml, processing ? /data-reply="busy"/ : /data-reply="waiting"/);
+          assert.doesNotMatch(replyHtml, /data-sweeping="true"/);
+        }
       }
 
       const next = { start_time: '06:00', is_tomorrow: true, mode_label: '打招呼 + 回复' };
@@ -172,8 +185,10 @@ describe('0.3.1-beta.13 HUD auto-collapse hairline + 3-color status & reply UI u
 
       // CSS guarantees red alert indicator, yellow paused indicator, green running indicator
       const cssText = fs.readFileSync(path.join(DESKTOP_ROOT, 'src', 'styles', 'app.css'), 'utf8');
-      assert.ok(cssText.includes('.hud-strip:has(.hud-strip__status[data-sweeping="true"])::after'));
-      assert.ok(cssText.includes('.hud-estimate .hosting-progress:has(.greeting-fill[data-sweeping="true"])::after'));
+      assert.ok(cssText.includes('.hud-strip .hud-strip__status--running[data-sweeping="true"]::after'));
+      assert.ok(cssText.includes('.hud-estimate .greeting-fill[data-sweeping="true"]::after'));
+      assert.match(cssText, /\.greeting-fill, \.hud-strip__status\s*\{[^}]*position: relative;[^}]*overflow: hidden;/);
+      assert.doesNotMatch(cssText, /(?:\.hud-strip|\.hosting-progress):has\([^)]*data-sweeping[^)]*\)::after/);
       assert.ok(cssText.includes('animation: hud-greeting-sweep 10s linear infinite'));
       assert.match(cssText, /\.hud-strip\s*\{/);
       assert.match(cssText, /\.hud-strip__status--running\s*\{[^}]*#22c55e/i);

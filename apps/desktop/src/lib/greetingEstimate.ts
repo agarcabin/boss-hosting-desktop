@@ -1,6 +1,11 @@
 import type { RunStatusResult } from '../types/ipc';
 
 export function greetingEstimate(run: RunStatusResult) {
+  if (run.hosting_mode === 'reply_only' && run.phase === 'running') {
+    const replying = !!run.reply_processing;
+    return { label: replying ? '正在回复' : '等待消息', duration: '', percent: 100,
+      left: 0, completed: 0, target: 0, sweeping: false, replyState: replying ? 'busy' : 'waiting' };
+  }
   if (!['running', 'paused'].includes(run.phase) || run.hosting_mode === 'reply_only'
       || !run.run_id || !(run.target_count > 0)) return null;
   const target = run.target_count;

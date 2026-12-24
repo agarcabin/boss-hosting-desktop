@@ -818,6 +818,7 @@ export interface RunStatusResult {
   message?: string;
   phase: RunPhase;
   state?: RunPhase;
+  reply_processing?: boolean;
   hosting_mode?: 'combined' | 'reply_only' | 'greeting_only' | string;
   run_id?: string | null;
   active_job_id: string | null;
