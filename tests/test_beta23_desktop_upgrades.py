@@ -554,6 +554,70 @@ class Beta23Req3And5MetricsAndHrFeedTests(unittest.TestCase):
             with self.assertRaises(sidecar_server.protocol.ProtocolError):
                 srv._rpc_run_greeting_records({"records_account": "another", "dashboard_metric": "judged"})
 
+    def test_legacy_exchange_requests_and_duplicate_aliases(self):
+        with tempfile.TemporaryDirectory() as td:
+            srv = _make_server(Path(td))
+            _, _, owner = srv._business_record_access(strict=True, require_native=True)
+            stamp = srv._records_today() + "T09:00:00+08:00"
+            with contextlib.closing(srv.auto_reply_controller._open_reply_ledger_db()) as db, db:
+                db.execute("DROP TABLE dashboard_exchanges")
+                for key in ("chat", "native", "person"):
+                    db.execute("""INSERT INTO conversation_exchanges
+                        (record_owner,conv_key,candidate_uid,updated_at,phone_exchanged)
+                        VALUES(?,?,?,?,1)""", (owner, key, "person", stamp))
+            history = [
+                dict(conversation_key="other", sent_at=stamp, phone_exchanged=True),
+                dict(conversation_key="other", sent_at=stamp, resume_exchanged=True),
+                dict(conversation_key="pending", sent_at=stamp, wechat_exchanged=True,
+                     exchange_action={"state": "exchange_clicked", "kind": "wechat"}),
+            ]
+            data = srv._dashboard_exchange_rows(owner, history, set(), srv._records_today())
+            self.assertEqual(len(data["today"]), 2)
+            other = next(item for item in data["total"] if item["conversation_key"] == "other")
+            self.assertTrue(other["phone_exchanged"] and other["resume_exchanged"])
+
+    def test_exchange_dashboard_counts_chats_not_requests_aliases_or_replies(self):
+        with tempfile.TemporaryDirectory() as td:
+            srv = _make_server(Path(td))
+            _, _, owner = srv._business_record_access(strict=True, require_native=True)
+            ctrl = srv.auto_reply_controller
+            now = datetime.fromisoformat(srv._records_today() + "T12:00:00+08:00")
+            srv._started_at = now.timestamp() - 60
+            def observe(chat, kind, at=now, account=owner, request=False):
+                ctrl._clock = lambda: at
+                ctrl._update_conversation_exchange_flags(
+                    record_owner=account, keys=[chat, "row-" + chat, "uid-" + chat],
+                    candidate_uid="uid-" + chat, candidate_name="同名示例", job_title="测试工程师",
+                    flags={kind + "_exchanged": True},
+                    exchange_result={"kind": kind, "state": "exchange_sent"} if request else None)
+            observe("one", "wechat")
+            observe("one", "phone")
+            observe("one", "resume")
+            observe("two", "phone", now - timedelta(hours=1))
+            observe("three", "resume", now - timedelta(days=1))
+            observe("three", "resume")  # rescanning history cannot redate a completed exchange
+            observe("four", "wechat", request=True)
+            observe("foreign", "resume", account="other")
+            args = dict(records_account=owner, dashboard_metric="exchanged")
+            with contextlib.closing(srv._open_ledger()) as db:
+                counts = srv._compute_metrics_by_scope(db, record_owner=owner)
+            for key, scope, expected in (("session", "recent", 1), ("today", "today", 2), ("total", "all", 3)):
+                self.assertEqual(counts[key]["exchanged"], expected)
+                self.assertEqual(counts[key]["replied"], 0)
+                page = srv._rpc_reply_records_list(dict(args, scope=scope))
+                self.assertEqual(page["total"], expected)
+                self.assertEqual(len(page["sent_records"]), expected)
+                self.assertFalse(page["takeovers"])
+                first = page["sent_records"][0]
+                self.assertEqual(first["conversation_key"], "one")
+                self.assertTrue(all(first[k + "_exchanged"] for k in ("wechat", "phone", "resume")))
+            observe("four", "wechat")
+            page = srv._rpc_reply_records_list(dict(args, scope="all", offset=2, limit=1))
+            self.assertEqual((page["total"], len(page["sent_records"])), (4, 1))
+            self.assertEqual(page["sent_records"][0]["conversation_key"], "two")
+            with self.assertRaises(sidecar_server.protocol.ProtocolError):
+                srv._rpc_reply_records_list(dict(args, records_account="other"))
+
     def test_unified_10_item_hr_feed_merges_greeting_and_reply_records_and_pushes_on_reply_event(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             srv = _make_server(Path(td))
@@ -654,6 +718,10 @@ class Beta23Req3And5MetricsAndHrFeedTests(unittest.TestCase):
             self.assertEqual(feed[0]["status_label"], "跟进回复")
             self.assertEqual(feed[0]["candidate_name"], "合成沟通人5号")
             self.assertIn("已换微信", feed[1]["exchange_badges"])
+            self.assertEqual(run_pushes[0]["metrics_by_scope"]["session"]["exchanged"], 1)
+            exchanges = srv._rpc_reply_records_list({"records_account": owner, "dashboard_metric": "exchanged"})
+            self.assertEqual(exchanges["total"], 1)
+            self.assertTrue(exchanges["sent_records"][0]["wechat_exchanged"])
             self.assertIsNotNone(feed[0]["reply_record"])
             self.assertIsNotNone(feed[5]["greeting_record"])
             page = srv._rpc_reply_records_list({
@@ -794,8 +862,8 @@ class Beta23Req6SequentialMultiJobAndOrderPersistenceTests(unittest.TestCase):
 
 class Beta23VersionAlignmentTests(unittest.TestCase):
     def test_beta23_version_alignment(self) -> None:
-        expected = "1.6.61"
-        expected_manifest = "1.6.61.0"
+        expected = "1.6.65"
+        expected_manifest = "1.6.65.0"
         self.assertEqual(updater_mod.APP_VERSION, expected)
         ver_json = json.loads((REPO_ROOT / "engine" / "version.json").read_text(encoding="utf-8-sig"))
         self.assertEqual(ver_json["version"], expected)

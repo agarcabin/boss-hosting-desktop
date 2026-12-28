@@ -427,6 +427,7 @@ export interface ScopedRunMetrics {
   skipped: number;
   review: number;
   replied: number;
+  exchanged?: number;
   pending_takeover: number;
 }
 
@@ -446,6 +447,7 @@ export interface TodayStats {
   review?: number;
   review_unread?: number;
   review_total?: number;
+  exchanged?: number;
   pending_takeover?: number;
 }
 
@@ -1249,6 +1251,7 @@ export interface WordbooksSyncResult {
 }
 
 export interface UpdateProgress {
+  use_alternate?: boolean;
   stage: 'idle' | 'downloading' | 'verifying' | 'ready_to_restart' | 'error' | string;
   version?: string;
   percent: number;
@@ -1257,6 +1260,7 @@ export interface UpdateProgress {
 }
 
 export interface UpdateCheckResult {
+  alternate_download_available?: boolean;
   version?: string;
   ok: boolean;
   checked?: boolean;

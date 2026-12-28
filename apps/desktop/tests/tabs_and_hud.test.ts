@@ -49,7 +49,7 @@ describe('0.0.1-beta.3 four-tab layout and top floating HUD bar contract', () =>
     const conf = JSON.parse(
       fs.readFileSync(path.join(DESKTOP_ROOT, 'src-tauri', 'tauri.conf.json'), 'utf8'),
     );
-    assert.equal(conf.version, '1.6.61');
+    assert.equal(conf.version, '1.6.65');
     const hudWin = conf.app.windows.find((w: { label?: string }) => w.label === 'hud_bar');
     assert.ok(hudWin, 'tauri.conf.json must define hud_bar window');
     assert.equal(hudWin.alwaysOnTop, true);
@@ -93,4 +93,20 @@ it('keeps tutorial reset directly below feedback in the same settings card', () 
   const feedback = settings.split('提交异常反馈')[1].split('</CollapsibleCard>')[0];
   assert.match(feedback, /<\/button>\s*\{onResetTour && \(\s*<button[^>]+onClick=\{onResetTour\}[^>]*>[^]*?重置新手教程/);
   assert.equal(settings.split('重置新手教程').length, 2);
+});
+
+it('keeps the existing account completion key and tours the six live hosting controls', () => {
+  const read = (file: string) => fs.readFileSync(path.join(DESKTOP_ROOT, 'src', 'components', file), 'utf8');
+  const tour = read('HostingTour.tsx');
+  const tab = read('HostingTab.tsx');
+  assert.deepEqual([...tour.matchAll(/id: '[a-z]+', title: '([^']+)'/g)].map(m => m[1]),
+    ['启动自检', '托管配置', '岗位设置', '开始托管', '进度看板', '托管控制']);
+  assert.ok(tour.includes("'boss.hosting.onboarding.v1.' + id"));
+  assert.ok(tour.includes("localStorage.getItem(key) === 'done'"));
+  assert.ok(tour.includes('localStorage.removeItem(tourKey(id))'));
+  assert.ok(tour.includes('onStep(null)'));
+  assert.ok(tour.includes('.boss-mapping-card .card-body-toolbar'));
+  assert.ok(tab.includes("tourStep === 'metrics' || dashboardOpen"));
+  assert.ok(read('BossJobMappingPanel.tsx').includes("tourStep === 'jobs'"));
+  assert.doesNotMatch(tour, /\.click\(|startMapping|handleOfflineStart/);
 });

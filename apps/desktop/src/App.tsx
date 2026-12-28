@@ -557,6 +557,18 @@ export function App(): React.JSX.Element {
         onUpdateStatus: (upd) => {
           if (!active) return;
           if (upd.ready_to_restart || upd.latest_version) setUpdateState(upd);
+          else if (upd.progress) {
+            const progress = upd.progress;
+            setUpdateState(prev => {
+              if (!prev || prev.latest_version !== progress.version || prev.ready_to_restart) return prev;
+              if (progress.stage === 'error') return { ...prev, status: 'update_available', progress: undefined,
+                message: '下载或校验失败，请重试或切换下载线路。' };
+              if (!['downloading', 'verifying'].includes(progress.stage)) return prev;
+              const amount = progress.total_bytes ? progress.percent + '%' : (progress.downloaded_bytes / 1048576).toFixed(1) + ' MB';
+              return { ...prev, status: progress.stage, progress, message: progress.stage === 'verifying'
+                ? '正在校验安装包' : (progress.use_alternate ? '备用下载中 ' : '正在下载 ') + amount };
+            });
+          }
           const version = upd.latest_version || upd.version;
           if (version && (upd.ready_to_restart || upd.has_update) &&
               lastNotifiedUpdateVersionRef.current !== version) {
@@ -1016,7 +1028,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '1.6.61';
+  const appVersion = hostInfo?.app_version ?? '1.6.65';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,

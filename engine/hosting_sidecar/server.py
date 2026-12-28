@@ -5008,6 +5008,7 @@ class SidecarServer:
                 "review": review,
                 "review_unread": review,
                 "review_total": review_total,
+                "exchanged": metrics_by_scope["session"]["exchanged"],
                 "pending_takeover": metrics_by_scope["session"]["pending_takeover"],
             },
             "metrics_by_scope": metrics_by_scope,
@@ -5644,6 +5645,7 @@ class SidecarServer:
                 "skipped": 0,
                 "review": metrics_by_scope["session"]["review"],
                 "review_unread": metrics_by_scope["session"]["review"],
+                "exchanged": metrics_by_scope["session"]["exchanged"],
                 "pending_takeover": metrics_by_scope["session"]["pending_takeover"],
             }
             eff_target = job_configs_view["total_greet_target"] or 25
@@ -5780,6 +5782,116 @@ class SidecarServer:
                 count += 1
         return count
 
+    def _dashboard_exchange_rows(self, owner, history, session_runs, today):
+        """One row per owned chat per scope, including chats with no sent reply."""
+        scopes = {"session": [], "today": [], "total": []}
+        if not owner:
+            return scopes
+        kinds = ("wechat", "phone", "resume")
+        start = float(getattr(self, "_started_at", 0) or 0) - 1
+        aliases = {}
+        pending = set()
+        def keys(row):
+            return [str(row[k]) for k in ("conversation_key", "conversation_id", "candidate_uid") if row.get(k)]
+
+        for row in history:
+            ids = keys(row)
+            if not ids:
+                continue
+            for key in ids:
+                aliases.setdefault(key, ids[0])
+            action = row.get("exchange_action") or {}
+            if isinstance(action, dict) and action.get("state") in ("exchange_sent", "exchange_clicked"):
+                pending.update((key, action.get("kind")) for key in ids)
+
+        stored = []
+        path = getattr(self, "reply_db_path", None)
+        if path and Path(path).is_file():
+            with contextlib.closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro",
+                                                   uri=True, timeout=0.1)) as db:
+                db.row_factory = sqlite3.Row
+                tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "conversation_exchanges" in tables:
+                    timing = "d.chat_key,d.wechat_at,d.phone_at,d.resume_at" if "dashboard_exchanges" in tables else "NULL AS chat_key"
+                    join = "LEFT JOIN dashboard_exchanges d USING(record_owner,conv_key)" if "dashboard_exchanges" in tables else ""
+                    stored = [dict(r) for r in db.execute(f"""
+                        SELECT e.conv_key,e.candidate_uid,e.candidate_name,e.job_title,e.updated_at,
+                               e.wechat_exchanged,e.phone_exchanged,e.resume_exchanged,
+                               e.exchanged_wechat IS NOT NULL AS has_wechat,
+                               e.exchanged_phone IS NOT NULL AS has_phone,
+                               e.exchanged_resume IS NOT NULL AS has_resume,{timing}
+                        FROM conversation_exchanges e {join} WHERE e.record_owner=?""", (owner,))]
+                # Old ledgers also stored native IDs and archive keys as separate rows.
+                if "conversation_messages" in tables and any(not r["chat_key"] and not r["candidate_uid"] for r in stored):
+                    for native, chat in db.execute("""
+                        SELECT DISTINCT conv_id,conversation_key FROM conversation_messages
+                        WHERE record_owner=? AND conv_id<>'' AND conversation_key<>''
+                          AND conv_id IN (SELECT conv_key FROM conversation_exchanges
+                                          WHERE record_owner=? AND candidate_uid='')""", (owner, owner)):
+                        aliases.setdefault(native, chat)
+
+        chats = {}
+        tracked = set()
+        for row in stored:
+            if row["chat_key"]:
+                aliases[row["conv_key"]] = row["chat_key"]
+                tracked.add(row["chat_key"])
+                if row["candidate_uid"]:
+                    aliases[row["candidate_uid"]] = row["chat_key"]
+
+        def add(key, row, kind, stamp):
+            dt = self._record_timestamp(stamp)
+            ts = dt.timestamp() if dt else 0
+            item = chats.setdefault(key, {"times": {}, "row": row})
+            if ts >= max(item["times"].values(), default=0):
+                item["row"] = row
+            # The same evidence may be copied into later replies and multiple alias rows.
+            if kind not in item["times"] or (ts and ts < item["times"][kind]):
+                item["times"][kind] = ts
+
+        for row in stored:
+            alias, uid = row["conv_key"], row["candidate_uid"]
+            key = row["chat_key"] or aliases.get(alias) or aliases.get(uid) or uid or alias
+            if row["chat_key"]:
+                for kind in kinds:
+                    if row[kind + "_at"]:
+                        add(key, row, kind, row[kind + "_at"])
+            elif key not in tracked:
+                for kind in kinds:
+                    if row["has_" + kind] or (row[kind + "_exchanged"] and (key, kind) not in pending):
+                        add(key, row, kind, row["updated_at"])
+
+        ledger_keys = set(chats) | tracked
+        for row in history:
+            ids = keys(row)
+            if not ids:
+                continue
+            key = aliases.get(ids[0], ids[0])
+            if key in ledger_keys:
+                continue
+            for kind in kinds:
+                if row.get("exchanged_" + kind) or (row.get(kind + "_exchanged") and (key, kind) not in pending):
+                    add(key, row, kind, row.get("sent_at") or row.get("timestamp"))
+
+        cn = timezone(timedelta(hours=8))
+        for key, item in chats.items():
+            row, times = item["row"], item["times"]
+            stamp = max(times.values())
+            iso = datetime.fromtimestamp(stamp, cn).isoformat() if stamp else ""
+            record = {
+                "id": "exchange-" + hashlib.sha256(key.encode()).hexdigest(),
+                "conversation_key": key, "candidate_uid": row.get("candidate_uid"),
+                "candidate_name": row.get("candidate_name"), "candidate_alias": row.get("candidate_alias"),
+                "job_title": row.get("job_title"), "sent_at": iso, "timestamp": iso,
+                **{kind + "_exchanged": kind in times for kind in kinds},
+            }
+            scopes["total"].append(record)
+            if any(ts and datetime.fromtimestamp(ts, cn).date().isoformat() == today for ts in times.values()):
+                scopes["today"].append(record)
+            if (stamp and stamp >= start) or (not stamp and row.get("run_id") in session_runs):
+                scopes["session"].append(record)
+        return scopes
+
     def _count_pending_takeovers(self, record_owner: str) -> tuple[int, int, int]:
         """Return ``(session_count, today_count, total_count)`` of unresolved reply takeovers."""
         if not record_owner and not getattr(self, "reply_db_path", None):
@@ -5819,6 +5931,7 @@ class SidecarServer:
             "skipped": 0,
             "review": 0,
             "replied": 0,
+            "exchanged": 0,
             "pending_takeover": 0,
         }
 
@@ -5929,14 +6042,16 @@ class SidecarServer:
             "today": {**self._empty_scope_metrics(), "pending_takeover": tk_today},
             "total": {**self._empty_scope_metrics(), "pending_takeover": tk_total},
         }
-        scopes["session"]["replied"] = self._count_sent_replies(
-            record_owner=record_owner,
-            run_id=current_run_id,
-            since_ts=session_start,
-            session_run_ids=session_runs or None,
-        )
-        scopes["today"]["replied"] = self._count_sent_replies(record_owner=record_owner, day=today_str)
-        scopes["total"]["replied"] = self._count_sent_replies(record_owner=record_owner)
+        replies = self._iter_deduped_sent_replies(record_owner)
+        scopes["session"]["replied"] = sum(
+            str(row.get("run_id") or "").strip() in session_runs or ts >= session_start - 1
+            for ts, _, row in replies)
+        scopes["today"]["replied"] = sum(day == today_str for _, day, _ in replies)
+        scopes["total"]["replied"] = len(replies)
+        with contextlib.suppress(sqlite3.Error, OSError, ValueError):
+            exchanges = self._dashboard_exchange_rows(record_owner, [r for _, _, r in replies], session_runs, today_str)
+            for scope, items in exchanges.items():
+                scopes[scope]["exchanged"] = len(items)
 
         tables = {
             r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
@@ -8684,7 +8799,7 @@ class SidecarServer:
         if requested_account and requested_account != account_key:
             raise protocol.ProtocolError(protocol.CONFLICT, "records_identity_changed")
         metric = params.get("dashboard_metric")
-        if metric and (metric not in ("replied", "pending_takeover") or not requested_account):
+        if metric and (metric not in ("replied", "exchanged", "pending_takeover") or not requested_account):
             raise protocol.ProtocolError(protocol.INVALID_PARAMS, "invalid_dashboard_filter")
         status = self.auto_reply_controller.status(combined_active=self._is_combined_reply_active())
         recent_run_id = getattr(self, "_active_run_id", None) if status.get("combined_active") else status.get("latest_run_id")
@@ -8748,7 +8863,7 @@ class SidecarServer:
             rows = []
             in_session = self._dashboard_session_filter() if metric and scope == "recent" else None
             for ts_val, record_id, row, dt in all_owned_rows:
-                if metric == "pending_takeover":
+                if metric in ("pending_takeover", "exchanged"):
                     break
                 if in_session:
                     if not in_session(row.get("run_id"), row.get("sent_at") or row.get("timestamp")):
@@ -8762,7 +8877,14 @@ class SidecarServer:
                 elif scope == "today" and (dt is None or dt.date().isoformat() != today):
                     continue
                 rows.append((ts_val, record_id, row))
-            if scope == "recent" and not rows and not effective_recent_run_id and all_owned_rows:
+            if metric == "exchanged":
+                runs = set(self._session_run_ids)
+                if self._active_run_id:
+                    runs.add(self._active_run_id)
+                grouped = self._dashboard_exchange_rows(account_key, [r for _, _, r, _ in all_owned_rows], runs, today)
+                selected = grouped[{"recent": "session", "today": "today", "all": "total"}[scope]]
+                rows = sorted(((r["sent_at"], r["id"], r) for r in selected), reverse=True)
+            elif scope == "recent" and not rows and not effective_recent_run_id and all_owned_rows:
                 rows = [(ts_val, record_id, row) for ts_val, record_id, row, _ in all_owned_rows]
             total = len(rows)
             for _, record_id, row in rows[offset:offset + limit]:
@@ -8770,7 +8892,8 @@ class SidecarServer:
                 source_name = str(row.get("candidate_name") or "").strip()
                 if not name and source_name and source_name != "候选人" and not source_name.startswith(("候选人#", "未知")):
                     name = source_name
-                ex_details = record_linking.resolve_reply_exchange_details(row, exchange_status_map=ex_status_map)
+                ex_details = record_linking.resolve_reply_exchange_details(
+                    row, exchange_status_map=None if metric == "exchanged" else ex_status_map)
                 q_sum_raw = str(row.get("question_summary") or row.get("question") or "")
                 norm_src = record_linking.normalize_reply_source(
                     row.get("reply_source") or row.get("source"),
@@ -8859,7 +8982,7 @@ class SidecarServer:
                 handoffs.sort(key=lambda pair: pair[0], reverse=True)
                 total = len(handoffs)
                 takeovers_data = {"handoffs": [row for _, row in handoffs[offset:offset + limit]]}
-            elif metric == "replied":
+            elif metric in ("replied", "exchanged"):
                 takeovers_data = {}
             takeovers = self._flatten_takeovers(takeovers_data, handoff_name=handoff_name)
         try:
@@ -11613,6 +11736,7 @@ class SidecarServer:
         try:
             prepared = self.updater.download_and_prepare_update(
                 update_info,
+                **({"use_alternate": True} if params.get("use_alternate") is True else {}),
                 on_progress=lambda prog: self.emit_event("event.update_status", {"status": prog.get("stage", "downloading"), "progress": prog}),
             )
             self.emit_event("event.update_status", prepared)

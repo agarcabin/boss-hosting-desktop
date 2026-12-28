@@ -171,7 +171,7 @@ def format_decision_reason_zh(
         "resume_overlay_open_timeout": "打开电子简历浮层超时，转人工复核",
         "resume_overlay_identity_unverified": "简历浮层候选人身份核验未通过，转人工复核",
         "resume_identity_unconfirmed": "未能确认当前简历浮层与候选人卡片一致，转人工复核",
-        "resume_identity_unconfirmed_before_greet": "打招呼前简历浮层身份核验未通过，保守转人工",
+        "resume_identity_unconfirmed_before_greet": "发送前无法确认是同一份简历，已跳过",
         "resume_identity_changed_after_uia": "读取简历期间浮层候选人发生变化，转人工复核",
         "resume_identity_changed_before_capture": "截屏前浮层候选人发生变化，转人工复核",
         "resume_identity_changed_after_capture": "截屏后浮层候选人发生变化，转人工复核",
@@ -3213,6 +3213,66 @@ class ElectronGreetingLoop:
         current = self._observe_resume() if read_only else self.boss.extract_resume_overlay()
         return current if _confirmed_resume_identity(overlay, current) else None
 
+    def _greeting_surface(self):
+        win = getattr(self.boss, "bound_window", None)
+        return getattr(win, "hwnd", None), self._current_window_display_stamp()
+
+    def _recheck_before_greet(self, expected, card, original_text, surface):
+        """Only return a new, live control. A display move never proves identity."""
+        fresh = self._refresh_resume_identity(expected)
+        if (fresh is not None and self._greeting_surface() == surface
+                and fresh.capture_bounds() == expected.capture_bounds()
+                and fresh.dialog_automation_id == expected.dialog_automation_id):
+            return fresh
+        self._emit_log("info", "窗口位置变化或简历读取不完整，重新核验后再招呼")
+        self._interruptible_sleep(.25)
+        self._pre_action_gate()
+        # A display switch may have rebuilt the bound Electron documents.
+        if getattr(self.boss.extract_resume_overlay, "__func__", None) is be.BossElectronAdapter.extract_resume_overlay:
+            state = self.boss.detect_state(ax_timeout_s=.3)
+            if state.get("state") != "workbench_ready" or self._infer_active_module(state) != "recommend":
+                return None
+        stable = self._greeting_surface()
+        if stable[0] != surface[0]:
+            return None
+        live = self._read_if_present()
+        if live is None or live.native_identity_conflict or expected.native_identity_conflict:
+            return None
+        if expected.native_account_id != live.native_account_id:
+            return None
+        if expected.is_canvas_only() and live.is_canvas_only():
+            # Screen coordinates can change, but never use geometry alone to
+            # rebind a canvas. Require the same dialog, anchor and full text.
+            if (not original_text.strip() or not expected.resume_anchor_id.strip()
+                    or expected.resume_anchor_id != live.resume_anchor_id
+                    or not be.same_resume_dialog_for_close(expected, live)):
+                return None
+            evidence = self._capture_and_ocr_resume(live, expected_card=card)
+            if (evidence.status != "complete"
+                    or evidence.text.split() != original_text.split()):
+                return None
+        elif not _confirmed_resume_identity(expected, live):
+            return None
+        if card is not None and not _card_allows_resume(card, live):
+            return None
+        self._interruptible_sleep(.15)
+        current = self._refresh_resume_identity(live)
+        if (current is None or self._greeting_surface() != stable
+                or current.capture_bounds() != live.capture_bounds()
+                or current.dialog_automation_id != live.dialog_automation_id):
+            return None
+        return current
+
+    def _leave_unverified_resume(self, overlay):
+        # Do not advance a forced-open dialog or reuse a stale batch after a move.
+        self._fresh_batch_cards_mono = -999.0
+        self._emit_log("warning", "发送前核验未通过，未点击招呼，跳过并重新读取推荐列表")
+        self._pre_action_gate_recent()
+        current = self._read_if_present()
+        if current is not None and be.same_resume_dialog_for_close(overlay, current):
+            self._close_resume_overlay(current)
+        return "resume_skipped"
+
     def _review_unconfirmed_resume(self, candidate_id, card, summary, opened_at, attempt_id, reason):
         self._record_resume_attempt(
             candidate_id, attempt_id, resume_acquisition.Evidence("unknown", "identity", reason)
@@ -3648,6 +3708,7 @@ class ElectronGreetingLoop:
         counts = self.config.operation_counts
         operation_session = counts.observe() if counts and not self.config.dry_run else None
         self._verified_outcome_identity = None
+        verified_surface = self._greeting_surface()
         raw_ov_name = be._chat_source_name_metadata(overlay.candidate_name)[0] or _extract_boss_candidate_name(card=card, overlay=overlay)
         name = full_name(raw_ov_name) or raw_ov_name
         # The native adapter already compares the account before and after
@@ -4000,14 +4061,14 @@ class ElectronGreetingLoop:
             # With quotas the authoritative read happens after authorization.
             if (not fast or self.config.quota_store is None or overlay.greeting_button is None
                     or overlay.greeting_button_name != "打招呼"):
-                fresh = self._refresh_resume_identity(overlay)
+                fresh = self._recheck_before_greet(overlay, card, source_ocr_text, verified_surface)
                 if fresh is None:
-                    if close_when_done:
-                        self._close_resume_overlay(overlay)
-                    return self._review_unconfirmed_resume(
-                        candidate_id, card, summary, opened_at, attempt_id, "resume_identity_changed_before_decision",
+                    self._review_unconfirmed_resume(
+                        candidate_id, card, summary, opened_at, attempt_id, "resume_identity_unconfirmed_before_greet",
                     )
+                    return self._leave_unverified_resume(overlay)
                 overlay = fresh
+                verified_surface = self._greeting_surface()
         if decision != "greet" or self.config.dry_run or (
             overlay.greeting_button is None or overlay.greeting_button_name != "打招呼"
         ):
@@ -4314,18 +4375,19 @@ class ElectronGreetingLoop:
                 try:
                     if revoked_before_authorization:
                         raise _LoopHalt("greeting_dispatch_revoked")
-                    refreshed = self._refresh_resume_identity(overlay)
+                    refreshed = self._recheck_before_greet(overlay, card, source_ocr_text, verified_surface)
                     if refreshed is None:
                         raise _LoopHalt("resume_identity_unconfirmed_before_greet")
                     if fast and refreshed.greeting_button is None and not refreshed.greeted:
                         # No dispatch has been attempted. Give a remounting CTA one chance.
                         self._interruptible_sleep(0.25)
-                        refreshed = self._refresh_resume_identity(overlay)
+                        refreshed = self._recheck_before_greet(overlay, card, source_ocr_text, verified_surface)
                         if refreshed is None:
                             raise _LoopHalt("resume_identity_unconfirmed_before_greet")
                     if refreshed.greeted or refreshed.greeting_button is None or refreshed.greeting_button_name != "打招呼":
                         raise _LoopHalt("greeting_dispatch_unavailable")
                     overlay = refreshed
+                    dispatch_surface = self._greeting_surface()
                     dispatch = self._prepare_greeting_dispatch(refreshed.greeting_button)
                     if dispatch is None:
                         raise _LoopHalt("greeting_dispatch_unavailable")
@@ -4338,6 +4400,8 @@ class ElectronGreetingLoop:
                         or pause_generation != self._pause_generation
                     ):
                         raise _LoopHalt("greeting_dispatch_revoked")
+                    if self._greeting_surface() != dispatch_surface:
+                        raise _LoopHalt("resume_identity_unconfirmed_before_greet")
                 except _LoopHalt as halt:
                     store.resolve(account, token, "not-sent")
                     revoked = halt.reason in ("manual_pause", "manual_stop", "greeting_dispatch_revoked")
@@ -4354,6 +4418,8 @@ class ElectronGreetingLoop:
                     summary.candidate_outcomes.append(
                         {"candidate_id": candidate_id, "status": status, "reason": reason}
                     )
+                    if halt.reason in ("resume_identity_unconfirmed_before_greet", "greeting_dispatch_unavailable"):
+                        return self._leave_unverified_resume(overlay)
                     if revoked:
                         return reason
                     raise
@@ -5251,6 +5317,10 @@ class ElectronGreetingLoop:
                         close_when_done=False,
                     )
                     self._emit_progress(summary, stage="candidate_processed", detail=outcome)
+                    if outcome == "resume_skipped":
+                        # Match only the original, previously assessed candidate on the list.
+                        processed_overlays.append(cur_ov)
+                        break
                     if outcome in ("greeting_dispatch_revoked", "job_resynced"):
                         return consecutive_greetings
                     if self.config.quota_store is not None and outcome in ("job_quota_reached", "quota_day_changed"):
@@ -5684,6 +5754,9 @@ class ElectronGreetingLoop:
                             outcome = self._process_single_card(card, candidate_fingerprint(card), summary)
                         finally:
                             self._health_stage = ("", 0.)
+                    if outcome == "resume_skipped":
+                        self._emit_progress(summary, stage="candidate_processed", detail="skipped")
+                        break
                     if outcome in ("greeting_dispatch_revoked", "job_resynced"):
                         # Re-enter the loop through its pause/stop checks and fetch fresh cards.
                         break
@@ -5743,15 +5816,16 @@ class ElectronGreetingLoop:
                 summary.stop_reason = halt.reason
                 summary.active_alert = halt.alert or self.anomaly_monitor.active_alert_dict()
                 if halt.state == "paused":
-                    if halt.reason == "recommend_job_mapping_mismatch":
-                        self._freeze_run_with_reason(halt.reason, only_running=True)
                     if halt.reason.startswith("anomaly:"):
                         summary.pause_reason = halt.reason.split(":", 1)[1]
                     else:
                         summary.pause_reason = halt.reason
-                    self._pause_duration(summary.pause_reason or halt.reason)
+                    # Polls read run_control even after the one-shot paused event.
+                    # Preserve existing manual/alert pauses and never revive a stopped run.
                     if self.config.wait_on_pause:
                         self._pause_event.set()
+                    self._freeze_run_with_reason(summary.pause_reason or halt.reason, only_running=True)
+                    if self.config.wait_on_pause:
                         self._emit_progress(
                             summary,
                             stage="paused",

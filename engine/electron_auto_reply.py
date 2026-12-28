@@ -654,6 +654,8 @@ class ElectronAutoReplyController:
         self._unconfirmed_turns: dict[str, dict[str, Any]] = {}
         self._pending_retry_conversations: dict[str, dict[str, Any]] = {}
         self._pending_retry_ttl_s: float = 600.0
+        # Session-local fast path for persistent unread dots. Never cache message bodies.
+        self._skip_handoff_turns: dict[str, str] = {}
         self._recovery_reviews: dict[str, dict[str, Any]] = {}
         self._next_recovery_scan = 0.0
         # UI operations are serialized by ui_lock. Keep only hashes, no chat bodies.
@@ -732,6 +734,13 @@ class ElectronAutoReplyController:
                 ON auto_sent_ledger(record_owner, native_conv_id, conv_id, conversation_key);
             CREATE INDEX IF NOT EXISTS idx_auto_sent_ledger_loose
                 ON auto_sent_ledger(norm_loose);
+
+            -- Keep observed completion times separate from the ladder's attempt flags.
+            CREATE TABLE IF NOT EXISTS dashboard_exchanges (
+                record_owner TEXT NOT NULL, conv_key TEXT NOT NULL, chat_key TEXT NOT NULL,
+                wechat_at TEXT, phone_at TEXT, resume_at TEXT,
+                PRIMARY KEY(record_owner, conv_key)
+            );
 
             CREATE TABLE IF NOT EXISTS conversation_exchanges (
                 record_owner TEXT NOT NULL DEFAULT '',
@@ -1340,6 +1349,7 @@ class ElectronAutoReplyController:
         flags: dict[str, Any],
         record_owner: str = "",
         wechat_ack_sent: bool = False,
+        exchange_result: dict[str, Any] | None = None,
         candidate_uid: str = "",
         candidate_name: str = "",
         job_title: str = "",
@@ -1372,6 +1382,16 @@ class ElectronAutoReplyController:
         if ex_ph == "已交换电话":
             ex_ph = None
         now_iso = self._clock().astimezone(CN_TZ).replace(microsecond=0).isoformat()
+
+        # The first key is the archive conversation key, then the native/local chat IDs.
+        # A successful click only sends an invitation. A later dialog scan can confirm it.
+        action = exchange_result if isinstance(exchange_result, dict) else {}
+
+        def observed_at(kind):
+            value = flags.get("exchanged_" + kind)
+            if action.get("kind") == kind and action.get("state") not in ("exchange_accepted", "exchanged") and not value:
+                return None
+            return now_iso if flags.get(kind + "_exchanged") or value else None
 
         # Persist to SQLite conversation_exchanges
         try:
@@ -1431,6 +1451,21 @@ class ElectronAutoReplyController:
                             m_rs,
                         ),
                     )
+                if record_owner:
+                    with contextlib.suppress(sqlite3.Error):
+                        db.executemany(
+                            """INSERT INTO dashboard_exchanges
+                               (record_owner, conv_key, chat_key, wechat_at, phone_at, resume_at)
+                               VALUES (?, ?, ?, ?, ?, ?)
+                               ON CONFLICT(record_owner, conv_key) DO UPDATE SET
+                                 chat_key=excluded.chat_key,
+                                 wechat_at=COALESCE(wechat_at, excluded.wechat_at),
+                                 phone_at=COALESCE(phone_at, excluded.phone_at),
+                                 resume_at=COALESCE(resume_at, excluded.resume_at)""",
+                            [(record_owner, key, clean_keys[0], observed_at("wechat"),
+                              observed_at("phone"), observed_at("resume")) for key in dict.fromkeys(clean_keys)
+                             if key != candidate_uid or key == clean_keys[0]],
+                        )
         except Exception:
             pass
 
@@ -1945,6 +1980,7 @@ class ElectronAutoReplyController:
         self._update_conversation_exchange_flags(
             keys=[conversation_key or "", eff_conv_id, candidate_uid or ""],
             flags=resolved_details,
+            exchange_result=exchange_result,
             record_owner=record_owner,
             candidate_uid=str(candidate_uid or ""),
             candidate_name=raw_exact_name,
@@ -3505,6 +3541,8 @@ class ElectronAutoReplyController:
                 messages = [m for m in name_source.get("messages") or []
                             if not is_exchange_card_or_request_text(str(m.get("text") or ""))]
                 self._exhausted_turns.add((self._manual_key(name_source), compute_turn_fingerprint("", messages)))
+            self._queue_skipped_handoff(name_source or {**meta, "conversation_id": cid},
+                                        meta.get("session"), "reply_retry_exhausted")
             self._skip_technical("reply_retry_exhausted", cid)
 
     def _clear_pending_retry_conversation(self, conversation_id: str) -> None:
@@ -3576,6 +3614,110 @@ class ElectronAutoReplyController:
 
     def _receipt_locked(self, dialog, turn_fp):
         return turn_fp in self._unconfirmed_turns or self._inbound_key(dialog) in self._uncertain_inbound
+
+    _SKIP_HANDOFF_REASONS = {
+        "missing_job_title": "未识别到沟通岗位，请核对岗位后处理",
+        "missing_job_identity": "对话中的岗位不完整，请核对岗位后处理",
+        "job_not_mapped": "岗位未映射，请配置映射或手动回复",
+        "job_mapping_required": "未能确认岗位映射，请核对后处理",
+        "ambiguous_job_title": "存在多个同名岗位，请核对映射",
+        "conversation_identity_incomplete": "会话身份不完整，请在 BOSS 核对",
+        "conversation_identity_ambiguous": "会话身份不唯一，请在 BOSS 核对",
+        "missing_candidate_identity": "未识别到候选人，请在 BOSS 核对",
+        "missing_conversation_id": "未获取到会话标识，请在 BOSS 核对",
+        "conversation_mismatch": "会话身份发生变化，请核对原会话",
+        "conversation_account_mismatch": "会话账号发生变化，请核对原会话",
+        "conversation_id_mismatch": "会话标识不一致，请核对原会话",
+        "conversation_selection_mismatch": "选中的会话发生变化，请核对原会话",
+        "conversation_candidate_mismatch": "候选人信息发生变化，请核对原会话",
+        "conversation_job_mismatch": "沟通岗位发生变化，请核对原会话",
+        "conversation_changed_before_send": "发送前会话发生变化，请核对原会话",
+        "conversation_changed_before_submit": "提交前会话发生变化，请核对原会话",
+        "conversation_open_failed": "未能打开会话，请在 BOSS 核对",
+        "chat_editor_missing": "未找到回复输入框，请在 BOSS 核对",
+        "chat_editor_ambiguous": "无法确认回复输入框，请在 BOSS 核对",
+        "no_messages_extracted": "未能读取聊天消息，请核对原会话",
+        "reply_policy_blocked": "未能生成可安全发送的回复，请核对后手动处理",
+        "reply_retry_exhausted": "自动补回已达上限，请核对后手动处理",
+        "reply_receipt_unconfirmed": "回复回执不明，请先核对聊天记录，避免重复发送",
+    }
+
+    def _review_skipped_result(self, row, session, result):
+        if (result.get("pending_verification") or result.get("action") == "unconfirmed"
+                or result.get("reason") == "pending_receipt_verification"):
+            self._queue_skipped_handoff(row, session, "reply_receipt_unconfirmed")
+        elif result.get("action") == "skipped" and not result.get("ok"):
+            self._queue_skipped_handoff(row, session, result.get("reason"))
+
+    def _queue_skipped_handoff(self, row, session, reason):
+        """Record an operator reminder only. Never mark the thread manual or schedule a send."""
+        try:
+            label = self._SKIP_HANDOFF_REASONS.get(reason)
+            if not label or not session or not session[0] or self._platform_reply_session() != session:
+                return
+            owner = self._business_record_owner(session[0], None)
+            if not owner:
+                return
+            # Always use the original list row, never the pane that replaced it.
+            native = str(row.get("native_account_id") or "")
+            thread = str(row.get("native_conversation_id") or row.get("conversation_id") or "")
+            name = str(row.get("candidate_name") or "").strip()
+            job = str(row.get("job_title") or "").strip()
+            ambiguous = (not row.get("ok", True) or row.get("identity_ambiguous")
+                         or row.get("native_identity_conflict"))
+            if ambiguous or name in be._PLACEHOLDER_CHAT_CANDIDATE_NAMES:
+                name = ""
+            if not row.get("ok", True) or row.get("title_conflict") or job in be._PLACEHOLDER_CHAT_JOB_TITLES:
+                job = ""
+            def digest(parts):
+                return hashlib.sha256(json.dumps(parts, ensure_ascii=False, default=str).encode()).hexdigest()
+
+            key = "handoff-skip-" + digest((owner, native, thread or (name, job, row.get("identity_slot"))))
+            last = next((m for m in reversed(row.get("messages") or []) if m.get("role") == "candidate"), {})
+            turn = digest((reason, last.get("native_id"), row.get("preview") or last.get("text"), row.get("date")))
+            if self._skip_handoff_turns.get(key) == turn:
+                return
+            created = self._write_skip_handoff(owner, key, turn, name, job, label)
+            if len(self._skip_handoff_turns) >= 512:
+                self._skip_handoff_turns.pop(next(iter(self._skip_handoff_turns)))
+            self._skip_handoff_turns[key] = turn
+            if created:
+                with self._state_lock:
+                    self._stats["handoffs"] += 1
+                self._log("info", f"已加入人工待办，继续托管 skip_issue={reason}")
+        except Exception as exc:
+            self._log("warning", f"人工待办写入失败，继续托管 error={type(exc).__name__}")
+
+    def _write_skip_handoff(self, owner, key, turn, name, job, label):
+        # Use the normal reminder tables, including their account and clear semantics.
+        # Bound busy waits on the polling path. No changes to manual controls or reply history.
+        self.reply_db_path.parent.mkdir(parents=True, exist_ok=True)
+        with contextlib.closing(sqlite3.connect(self.reply_db_path, timeout=.05)) as db:
+            cols = {r[1] for r in db.execute("PRAGMA table_info(handoffs)")}
+            if not cols:
+                self._open_store()
+                cols = {r[1] for r in db.execute("PRAGMA table_info(handoffs)")}
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                if "candidate_name" not in cols:
+                    db.execute("ALTER TABLE handoffs ADD COLUMN candidate_name TEXT")
+                if "cleared_at" not in cols:
+                    db.execute("ALTER TABLE handoffs ADD COLUMN cleared_at REAL")
+                prior = db.execute("SELECT request, cleared_at FROM handoffs WHERE conversation=?", (key,)).fetchone()
+                if prior and prior[0] == turn:
+                    return False
+                now = time.time()
+                db.execute(
+                    """INSERT INTO handoffs(conversation, reason, source, request, created, updated, candidate_name)
+                       VALUES(?,?,?,?,?,?,?)
+                       ON CONFLICT(conversation) DO UPDATE SET reason=excluded.reason, source=excluded.source,
+                       request=excluded.request, updated=excluded.updated, candidate_name=excluded.candidate_name,
+                       cleared_at=NULL""",
+                    (key, label, llm_client.redact_pii(job)[:128] or "待确认岗位", turn, now, now,
+                     llm_client.redact_pii(name)[:128]),
+                )
+                db.execute("INSERT OR REPLACE INTO handoff_owners(conversation,owner) VALUES(?,?)", (key, owner))
+                return not prior or prior[1] is not None
 
     def _skip_technical(self, reason, *ids, open_detail=""):
         for cid in set(ids):
@@ -3825,6 +3967,7 @@ class ElectronAutoReplyController:
                 if (send_res.get("pending_verification") or send_res.get("submit_unconfirmed")
                         or send_res.get("sent_texts") or err_reason == "send_receipt_unconfirmed"):
                     self._uncertain_acks.add(self._manual_key(dialog))
+                    self._queue_skipped_handoff(target_row or dialog, platform_session, "reply_receipt_unconfirmed")
                     self._skip_technical("reply_receipt_unconfirmed", conv_id)
                 if send_res.get("frozen") or err_reason.startswith("anomaly:"):
                     return {
@@ -4747,6 +4890,7 @@ class ElectronAutoReplyController:
                     parser=diagnostics,
                 )
                 if not identity_ok:
+                    self._queue_skipped_handoff(item, platform_session, "conversation_identity_incomplete")
                     outcomes.append(self._skip_technical("conversation_identity_incomplete", row_conv_id))
                     continue
 
@@ -4781,6 +4925,7 @@ class ElectronAutoReplyController:
                         has_preview=bool(str(item.get("preview") or "").strip()),
                     )
                     self._clear_pending_retry_conversation(row_conv_id)
+                    self._queue_skipped_handoff(item, platform_session, "missing_job_title")
                     outcomes.append(self._skip_technical("missing_job_title", row_conv_id))
                     continue
 
@@ -4794,7 +4939,9 @@ class ElectronAutoReplyController:
                     if mapping_info.get("unmapped_reason") == "job_closed":
                         self._log("info", f"跳过已下架岗位会话：{alias}（{row_job}）")
                         continue
-                    # Unmapped messages belong to the operator. No click, retry or technical alert.
+                    # Leave the unread badge and open budget untouched.
+                    self._queue_skipped_handoff(item, platform_session,
+                                                mapping_info.get("unmapped_reason") or "job_not_mapped")
                     outcomes.append({"ok": True, "action": "skipped",
                                      "reason": mapping_info.get("unmapped_reason") or "job_not_mapped"})
                     continue
@@ -4886,6 +5033,7 @@ class ElectronAutoReplyController:
                         detail = _chat_diagnostic_reason(open_reason)
                     if retry:
                         self._review_recovery(row_conv_id, retry, "无法重新打开原会话")
+                    self._queue_skipped_handoff(item, platform_session, issue)
                     outcomes.append(self._skip_technical(issue, row_conv_id, open_detail=detail))
                     continue
 
@@ -4906,6 +5054,7 @@ class ElectronAutoReplyController:
                 if not matched_open:
                     if retry:
                         self._review_recovery(row_conv_id, retry, "打开后身份不符")
+                        self._queue_skipped_handoff(item, platform_session, "conversation_mismatch")
                         continue
                     if dialog.get("ok") and not dialog.get("native_identity_conflict"):
                         self.sync_opened_dialog_history(
@@ -4915,6 +5064,7 @@ class ElectronAutoReplyController:
                             cancel_check_fn=cancel_check_fn,
                             trigger="opened_mismatch",
                         )
+                    self._queue_skipped_handoff(item, platform_session, "conversation_mismatch")
                     outcomes.append(self._skip_technical("conversation_mismatch", row_conv_id))
                     continue
 
@@ -4951,6 +5101,7 @@ class ElectronAutoReplyController:
                 if not dlg_job or dlg_job in be._PLACEHOLDER_CHAT_JOB_TITLES:
                     self._clear_pending_retry_conversation(row_conv_id)
                     self._clear_pending_retry_conversation(dlg_conv_id)
+                    self._queue_skipped_handoff(item, platform_session, "missing_job_identity")
                     outcomes.append(self._skip_technical("missing_job_identity", row_conv_id, dlg_conv_id))
                     continue
 
@@ -4965,6 +5116,7 @@ class ElectronAutoReplyController:
                         if mapping_info.get("unmapped_reason") == "job_closed":
                             self._log("info", f"跳过已下架岗位会话：{alias}（{dlg_job}）")
                             continue
+                        self._queue_skipped_handoff(item, platform_session, "job_not_mapped")
                         outcomes.append(self._skip_technical("job_not_mapped", row_conv_id, dlg_conv_id))
                         continue
                     if not mapping_info.get("reply_enabled"):
@@ -4988,6 +5140,7 @@ class ElectronAutoReplyController:
                     operation_session=operation_session,
                 )
                 outcomes.append(res)
+                self._review_skipped_result(item, platform_session, res)
                 if res.get("ok") and res.get("action") == "replied":
                     replied_count += 1
                     with self._state_lock:
@@ -5127,6 +5280,8 @@ class ElectronAutoReplyController:
                     or "未读取到当前打开的 BOSS 聊天对话框，请先在 BOSS「消息」页点开目标候选人对话"
                 )
                 self._log("warning", msg)
+                if not preview_only and str(dialog.get("reason") or "").startswith("conversation_"):
+                    self._queue_skipped_handoff(dialog, platform_session, dialog["reason"])
                 return {
                     "ok": False,
                     "action": "skipped" if str(dialog.get("reason") or "").startswith("conversation_") else "error",
@@ -5150,6 +5305,8 @@ class ElectronAutoReplyController:
                 )
             if not valid_id or not mapping_info.get("mapped"):
                 reason = id_reason if not valid_id else str(mapping_info.get("unmapped_reason") or "job_not_mapped")
+                if not preview_only:
+                    self._queue_skipped_handoff(dialog, platform_session, reason)
                 msg = "当前会话身份或岗位映射无法确认，已跳过，未发送"
                 self._log("warning", f"{msg}（{reason}）")
                 return {
@@ -5170,6 +5327,8 @@ class ElectronAutoReplyController:
                 platform_session=platform_session,
                 operation_session=operation_session,
             )
+            if not preview_only:
+                self._review_skipped_result(dialog, platform_session, res)
             res["cleared_anomalies"] = clear_res["cleared_codes"]
             res["candidate_name"] = self._dialog_display_name(name_owner, dialog)
             return res

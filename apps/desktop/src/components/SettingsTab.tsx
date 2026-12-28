@@ -112,7 +112,7 @@ export function SettingsTab({
   const [busy, setBusy] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const appVersion = hostInfo?.app_version ?? '1.6.61';
+  const appVersion = hostInfo?.app_version ?? '1.6.65';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -483,11 +483,11 @@ export function SettingsTab({
     }
   };
 
-  const handleDownloadUpdate = async () => {
+  const handleDownloadUpdate = async (useAlternate = false) => {
     setBusy('download_update');
     try {
-      const res = await ipc.updaterDownload(updateState ?? undefined);
-      onUpdateStateChange(res);
+      const res = await ipc.updaterDownload(updateState ?? undefined, useAlternate);
+      if (res.ok) onUpdateStateChange(res);
       onNotify(res.message, res.ok ? 'info' : 'error');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
@@ -1137,7 +1137,8 @@ export function SettingsTab({
                 <ArrowUpCircle size={12} />
                 {busy === 'apply_update' ? '正在启动更新...' : '立即重启并应用更新'}
               </button>
-            ) : updateState.has_update ? (
+            ) : updateState.has_update && !['downloading', 'verifying'].includes(updateState.status) ? (
+              <div className="update-download-actions">
               <button
                 type="button"
                 className="btn btn-primary btn-xs"
@@ -1147,6 +1148,11 @@ export function SettingsTab({
                 <Download size={12} />
                 {busy === 'download_update' ? '下载并校验中...' : `下载 v${updateState.latest_version}`}
               </button>
+              {updateState.alternate_download_available && (
+                <button type="button" className="btn btn-secondary btn-xs" disabled={busy !== null}
+                  onClick={() => void handleDownloadUpdate(true)}>备用下载链接</button>
+              )}
+              </div>
             ) : null}
           </div>
         )}

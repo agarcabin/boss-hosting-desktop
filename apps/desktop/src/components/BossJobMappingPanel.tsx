@@ -56,6 +56,7 @@ export interface BossJobMappingPanelProps {
   startingHosting?: boolean;
   scheduleSaving?: boolean;
   open?: boolean;
+  tourStep?: import('./HostingTour').TourStep | null;
   scheduleSection?: React.ReactNode;
   contactReminder?: React.ReactNode;
   startRef?: React.Ref<() => Promise<void>>;
@@ -278,7 +279,7 @@ function MappingEditor({
   startingHosting = false,
   scheduleSaving = false,
   open,
-  scheduleSection,
+  tourStep, scheduleSection,
   contactReminder,
   startRef,
   onToggleOpen,
@@ -805,7 +806,7 @@ function MappingEditor({
       <CollapsibleCard
         title="岗位映射"
         icon={<Briefcase size={15} className="text-brand" />}
-        open={mappingOpen}
+        open={tourStep === 'jobs' || (tourStep !== 'config' && mappingOpen)}
         onToggle={setMappingOverride}
         className="boss-mapping-card"
         testId="job-mapping-panel"

@@ -136,6 +136,48 @@ class TestUpdaterLogic(unittest.TestCase):
         self.assertTrue(ok_beta)
         self.assertEqual(reason_beta, "update_available")
 
+    def test_alternate_download_uses_checked_digest_and_can_retry_primary(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            body = b"test release"
+            digest = hashlib.sha256(body).hexdigest()
+            primary = "https://platform.example.test/files/BossHostingDesktop-Setup-1.6.61-x64.exe"
+            feed = dict(source="database", latest_version="1.6.61", channel="stable",
+                        download_url=primary, sha256=digest)
+            calls = []
+            def download(url, dest, headers, timeout, callback):
+                calls.append((url, dest, headers))
+                dest.write_bytes(b"bad" if len(calls) == 1 else body)
+                callback(len(body), len(body))
+            upd = updater.DesktopUpdater(
+                platform_base_url_getter=lambda: "https://platform.example.test",
+                updates_dir=Path(tmp) / "updates", install_dir=Path(tmp) / "install",
+                current_version="1.6.60", current_channel="stable", http_get_json=lambda *_: feed,
+                http_download=download, http_get_text=lambda *_: "")
+            info = upd.check_for_updates()
+            self.assertTrue(info["alternate_download_available"])
+            for invalid in (dict(target_channel="beta"), dict(latest_version="../1.6.61"),
+                            dict(sha256=""), dict(download_url="https://example.test/other.exe"),
+                            dict(install_mode="portable", portable_url="https://example.test/app.zip")):
+                self.assertFalse(upd._alternate_installer_url({**info, **invalid}))
+            with self.assertRaises(updater.UpdateError) as err:
+                upd.download_and_prepare_update(dict(info, sha256=hashlib.sha256(b"bad").hexdigest()),
+                                                use_alternate=True)
+            self.assertEqual(err.exception.code, "sha256_mismatch")
+            self.assertFalse(calls[0][1].exists())
+            self.assertEqual(calls[0][0], "https://gh-proxy.com/https://github.com/agarcabin/"
+                             "boss-hosting-desktop/releases/download/v1.6.61/BossHostingDesktop-Setup-1.6.61-x64.exe")
+            self.assertNotIn("Authorization", calls[0][2])
+            self.assertEqual(upd.download_and_prepare_update(info)["sha256"], digest)
+            self.assertEqual(calls[1][0], primary)
+            progress = []
+            result = upd.download_and_prepare_update(info, use_alternate=True, on_progress=progress.append)
+            self.assertTrue(result["ready_to_restart"])
+            self.assertTrue(any(p.get("use_alternate") for p in progress))
+            with upd._download_lock, self.assertRaises(updater.UpdateError) as err:
+                upd.download_and_prepare_update(info)
+            self.assertEqual(err.exception.code, "download_in_progress")
+
     def test_stable_never_probes_github_after_platform_response(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             calls = []

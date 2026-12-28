@@ -1346,6 +1346,123 @@ class ElectronGreetingLoopTests(unittest.TestCase):
         self.assertEqual(len(result.candidate_outcomes), 1)
         self.assertEqual(harness.full_reads, 2)
 
+    def test_moved_canvas_requires_same_text_and_stable_live_controls(self):
+        loop, harness = self._pinned_loop()
+        build = harness._build_overlay
+        harness._build_overlay = lambda c: replace(build(c), candidate_name="", body_anchors=[])
+        loop._ocr_fn = Mock(wraps=harness.ocr_fn)
+        authorize = loop.config.quota_store.authorize_dispatch
+
+        def move(*args):
+            blocked = authorize(*args)
+            harness.bound_window = replace(harness.bound_window, rect=(1, 0, 121, 90), is_on_primary_monitor=False)
+            ov = harness.active_overlay
+            bounds = dict(ov.resume_canvas_bounds, x=11)
+            ov.resume_canvas_element.CurrentBoundingRectangle = bounds
+            harness.active_overlay = replace(ov, resume_canvas_bounds=bounds)
+            return blocked
+
+        loop.config.quota_store.authorize_dispatch = move
+        result = loop.run()
+        self.assertEqual((result.sent, harness.greet_clicks, loop._ocr_fn.call_count), (1, 1, 2), result)
+        self.assertEqual(harness.full_reads, 4)
+
+    def test_unverified_after_move_releases_reservation_and_greets_next(self):
+        profile = _write_job_md(self.tmp_dir, min_view_s=0)
+        harness = _PinnedHarness([
+            _CandidateFixture(label, ["电子测试 3年"], "六年电子测试经验，熟悉产线检验标准，精通万用表和示波器测试。")
+            for label in ("first", "next")
+        ])
+        store = egl.GreetingQuotas(self.tmp_dir / "move.sqlite3")
+        store.set_target("account-a", "job-a", 1)
+        loop = self._quota_loop(profile, harness, store, ["job-a"], target=1)
+        build = harness._build_overlay
+        def canvas(candidate):
+            ov = build(candidate)
+            ov.resume_canvas_element.GetRuntimeId = lambda: (9, 2 if candidate.label == "first" else 3)
+            return replace(ov, candidate_name="", body_anchors=[])
+
+        harness._build_overlay = canvas
+        authorize = store.authorize_dispatch
+
+        def move(*args):
+            blocked = authorize(*args)
+            if harness.active_candidate.label == "first":
+                harness.bound_window = replace(harness.bound_window, is_on_primary_monitor=False)
+                harness.active_candidate = replace(harness.active_candidate, ocr_text="另一份电子测试简历，熟悉产线")
+            return blocked
+
+        store.authorize_dispatch = move
+        result = loop.run()
+        self.assertEqual((result.skipped, result.sent, harness.open_clicks), (1, 1, 2), result)
+        self.assertEqual([s for s in harness.events_log if s.startswith("greet:")], ["greet:next"])
+        with store.transaction() as db:
+            self.assertEqual(db.execute("SELECT status FROM receipts ORDER BY rowid").fetchall(),
+                             [("not-sent",), ("sent",)])
+
+    def test_internal_pause_persisted_before_hud_event_and_resumable(self):
+        loop, harness = self._pinned_loop()
+        loop.config.wait_on_pause = True
+        original = loop._process_single_card
+        snapshot = []
+
+        def pause(*args):
+            loop._process_single_card = original
+            raise egl._LoopHalt("fixture_pause")
+
+        def on_progress(event):
+            if event["stage"] != "paused":
+                return
+            run_id = event["run_id"]
+            with contextlib.closing(ledger.connect(self.db_path)) as db:
+                for _ in range(2):
+                    snapshot.append((ledger.control_state(db, run_id), ledger.pause_reason(db, run_id)))
+
+        def resume(summary):
+            with contextlib.closing(ledger.connect(self.db_path)) as db:
+                with patch("project_vault.selectable", return_value=True):
+                    ledger.control(db, egl.argparse.Namespace(run=summary.run_id, action="resume"), emit=False)
+            loop.request_resume()
+            return egl.ElectronGreetingLoop._wait_while_paused(loop, summary)
+
+        loop._process_single_card = pause
+        loop._on_progress = on_progress
+        loop._wait_while_paused = resume
+        result = loop.run()
+        self.assertEqual(snapshot, [("paused", "fixture_pause")] * 2)
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(loop._ledger_control_state(), "running")
+
+    def test_movement_between_validation_and_dispatch_skips_without_click(self):
+        loop, harness = self._pinned_loop()
+        original = loop._prepare_greeting_dispatch
+
+        def move(button):
+            dispatch = original(button)
+            harness.bound_window = replace(harness.bound_window, is_on_primary_monitor=False)
+            return dispatch
+
+        loop._prepare_greeting_dispatch = move
+        result = loop.run()
+        self.assertEqual((result.state, result.skipped, harness.greet_clicks), ("completed", 1, 0))
+        self.assertEqual(result.candidate_outcomes[0]["reason"], "resume_identity_unconfirmed_before_greet")
+
+    def test_missing_overlay_after_authorization_is_skipped(self):
+        loop, harness = self._pinned_loop()
+        authorize = loop.config.quota_store.authorize_dispatch
+
+        def disappear(*args):
+            blocked = authorize(*args)
+            harness.active_overlay = None
+            return blocked
+
+        loop.config.quota_store.authorize_dispatch = disappear
+        original = harness.extract_resume_overlay
+        harness.extract_resume_overlay = lambda **kw: original(**kw) if harness.active_overlay else None
+        result = loop.run()
+        self.assertEqual((result.state, result.skipped, harness.greet_clicks), ("completed", 1, 0))
+        self.assertEqual(result.candidate_outcomes[0]["reason"], "resume_identity_unconfirmed_before_greet")
+
     def test_pinned_changed_candidate_at_authorization_never_sent(self):
         loop, harness = self._pinned_loop()
         original = loop.config.quota_store.authorize_dispatch
@@ -1356,7 +1473,8 @@ class ElectronGreetingLoopTests(unittest.TestCase):
             return blocked
         loop.config.quota_store.authorize_dispatch = switch
         result = loop.run()
-        self.assertEqual(result.stop_reason, "resume_identity_unconfirmed_before_greet")
+        self.assertEqual(result.state, "completed")
+        self.assertEqual(result.candidate_outcomes[0]["reason"], "resume_identity_unconfirmed_before_greet")
         self.assertEqual(harness.greet_clicks, 0)
 
     def test_pinned_unknown_receipt_no_resend_or_full_polling(self):
@@ -1539,7 +1657,8 @@ class ElectronGreetingLoopTests(unittest.TestCase):
 
                 store.authorize_dispatch = switch_after_authorization
                 result = loop.run()
-                self.assertEqual(result.stop_reason, "resume_identity_unconfirmed_before_greet")
+                self.assertEqual(result.state, "completed")
+                self.assertEqual(result.candidate_outcomes[0]["reason"], "resume_identity_unconfirmed_before_greet")
                 self.assertEqual((harness.greet_clicks, harness.close_clicks), (0, 0))
                 snapshot = store.snapshot("account-a", "job-a")
                 self.assertEqual((snapshot["pending"], snapshot["completed"]), (None, 0))
@@ -1547,7 +1666,7 @@ class ElectronGreetingLoopTests(unittest.TestCase):
                     self.assertEqual(db.execute("SELECT status FROM receipts").fetchall(), [("not-sent",)])
                 self.assertEqual(result.review, 0)
                 self.assertEqual(result.skipped, 1)
-                self.assertEqual(result.candidate_outcomes[0]["reason"], result.stop_reason)
+                self.assertEqual(result.candidate_outcomes[0]["status"], "skipped")
                 with contextlib.closing(egl.ledger.connect(self.db_path)) as db:
                     statuses = db.execute("SELECT status FROM candidates WHERE run_id=?", (result.run_id,))
                     self.assertEqual([row[0] for row in statuses], ["skipped"])

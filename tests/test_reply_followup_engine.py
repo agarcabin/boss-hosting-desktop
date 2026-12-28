@@ -313,13 +313,99 @@ class ManualCooldownTests(unittest.TestCase):
         for _ in range(self.ctrl._pending_retry_max_attempts):
             self.ctrl._record_pending_retry_conversation(self.a, candidate_name="甲示例", job_title="装配普工",
                 question_summary="", reason="chat_editor_write_failed", name_source=d)
-        self.assertEqual(self.ctrl._stats["handoffs"], 0)
+        self.assertEqual(self.ctrl._stats["handoffs"], 1)
+        with self.ctrl._open_store().db() as db:
+            self.assertIn("补回已达上限", db.execute("SELECT reason FROM handoffs").fetchone()[0])
         self.assertNotIn(self.a, self.ctrl._pending_retry_conversations)
         self.assertTrue(self.ctrl._exhausted_turns)
         self.ctrl._uncertain_inbound.add(self.ctrl._inbound_key(d))
         changed = dict(d, selected_row_id="other", messages=d["messages"] + [dict(role="recruiter", text="第一段")])
         self.assertTrue(self.ctrl._receipt_locked(changed, "other-fingerprint"))
         self.assertFalse(self.ctrl._receipt_locked(self.dialogs[self.b], "other-fingerprint"))
+
+    def _reminder_reader(self):
+        from hosting_sidecar.server import SidecarServer
+        server = SidecarServer.__new__(SidecarServer)
+        server.reply_db_path = self.ctrl.reply_db_path
+        server._reply_takeover_cleared_at = lambda *_: 0
+        return server, self.ctrl._business_record_owner("owner-test", None)
+
+    def test_skipped_handoff_visible_deduplicated_and_scoped(self):
+        self.rows[0].update(job_title="未绑定岗位", preview="原消息")
+        self.ctrl.process_unread_round(max_conversations=1)
+        server, owner = self._reminder_reader()
+        def visible(scope=owner):
+            return server._read_reply_takeovers(scope, preferences={})["handoffs"]
+        self.assertEqual(visible("other"), [])
+        self.assertEqual(len(visible()), 1)
+        self.assertIn("未映射", visible()[0]["reason"])
+        self.assertEqual(visible()[0]["candidate_name"], "甲示例")
+        self.assertEqual(visible()[0]["source"], "未绑定岗位")
+        self.assertNotIn("原消息", str(visible()))
+        self.assertEqual(self.boss.opened_conv_ids, [self.b])
+        self.assertEqual(server._clear_reply_handoffs_in_db(owner, cleared_at_ts=time.time()), 1)
+        self.ctrl._skip_handoff_turns.clear()
+        self.ctrl.process_unread_round(max_conversations=1)
+        self.assertEqual(visible(), [])
+        self.rows[0]["preview"] = "新消息"
+        self.ctrl.process_unread_round(max_conversations=1)
+        self.assertEqual(len(visible()), 1)
+        self.assertEqual(self.ctrl._stats["handoffs"], 2)
+
+    def test_missing_job_and_ambiguous_identity_are_separate_reminders(self):
+        self.rows[0]["job_title"] = ""
+        self.rows[1].update(identity_ambiguous=True, candidate_name="甲示例")
+        result = self.ctrl.process_unread_round(max_conversations=2)
+        self.assertEqual([o["action"] for o in result["outcomes"]], ["skipped", "skipped"])
+        self.assertEqual(self.boss.opened_conv_ids, [])
+        server, owner = self._reminder_reader()
+        entries = server._read_reply_takeovers(owner, preferences={})["handoffs"]
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(sorted(e["candidate_name"] for e in entries), ["", "甲示例"])
+
+    def test_reminder_failure_still_advances_unread_round(self):
+        self.rows[0]["job_title"] = "未绑定岗位"
+        def locked(*_):
+            raise OSError("locked")
+        self.ctrl._write_skip_handoff = locked
+        self.ctrl.process_unread_round(max_conversations=1)
+        self.assertEqual(self.boss.opened_conv_ids, [self.b])
+        self.assertTrue(self.rows[0]["is_unread"])
+        self.assertEqual(self.ctrl._stats["handoffs"], 0)
+
+    def test_disabled_replies_and_old_session_do_not_create_reminders(self):
+        self.ctrl.platform_client._daily_mappings[0].update(reply_enabled=False, auto_reply=False)
+        self.ctrl.process_unread_round(max_conversations=2)
+        self.assertEqual(self.boss.opened_conv_ids, [])
+        self.ctrl._queue_skipped_handoff(self.rows[0], ("owner-test", 0), "job_not_mapped")
+        self.assertEqual(self.ctrl._stats["handoffs"], 0)
+
+    def test_unconfirmed_receipt_and_unsafe_answer_only_remind_once(self):
+        session = self.ctrl._platform_reply_session()
+        for reason in ("already_replied_turn", "human_draft_present", "latest_message_not_candidate",
+                       "message_recalled", "manual_cooldown", "conversation_closed"):
+            self.ctrl._review_skipped_result(self.rows[0], session, dict(action="skipped", reason=reason))
+        self.assertEqual(self.ctrl._stats["handoffs"], 0)
+        self.ctrl._review_skipped_result(self.rows[0], session, dict(action="unconfirmed"))
+        self.ctrl._review_skipped_result(self.rows[0], session,
+                                         dict(action="skipped", reason="pending_receipt_verification"))
+        self.ctrl._review_skipped_result(self.rows[1], session, dict(action="skipped", reason="reply_policy_blocked"))
+        server, owner = self._reminder_reader()
+        entries = server._flatten_takeovers(server._read_reply_takeovers(owner, preferences={}))
+        self.assertEqual(self.ctrl._stats["handoffs"], 2)
+        self.assertEqual(len(entries), 2)
+        self.assertTrue(any("回执" in e["reason"] and e["candidate_name"] == "甲示例" for e in entries))
+        self.assertTrue(any("安全发送" in e["reason"] and e["candidate_name"] == "乙示例" for e in entries))
+
+    def test_force_preview_never_adds_a_skip_reminder(self):
+        self.boss.opened_conv_ids.append(self.a)
+        self.boss.read_current_chat_dialog = lambda **kw: dict(self.dialogs[self.a], job_title="未绑定岗位")
+        result = self.ctrl.force_reply_current_dialog(preview_only=True)
+        self.assertEqual(result["action"], "skipped")
+        self.assertEqual(self.ctrl._stats["handoffs"], 0)
+        result = self.ctrl.force_reply_current_dialog(preview_only=False)
+        self.assertEqual(result["action"], "skipped")
+        self.assertEqual(self.ctrl._stats["handoffs"], 1)
 
     def test_resume_read_thread_without_blocking_others(self):
         d = self.dialogs[self.a]

@@ -39,7 +39,7 @@ from zipfile import ZipFile
 
 import state_paths
 
-APP_VERSION = "1.6.61"
+APP_VERSION = "1.6.65"
 DEFAULT_RELEASE_CHANNEL = "stable"
 DEFAULT_GITHUB_REPO = "agarcabin/boss-hosting-desktop"
 DEFAULT_UPDATE_TIMEOUT_SECONDS = 8.0
@@ -866,6 +866,7 @@ class DesktopUpdater:
         process_launcher: Callable[[list[str]], Any] | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        self._download_lock = threading.Lock()
         self._platform_base_url_getter = platform_base_url_getter
         self._platform_token_getter = platform_token_getter
         self.github_repo = github_repo
@@ -1256,8 +1257,9 @@ class DesktopUpdater:
             "message": msg,
             "checked_at": time.strftime("%H:%M:%S"),
         }
+        result["alternate_download_available"] = bool(self._alternate_installer_url(result))
         with self._lock:
-            self._last_check = result
+            self._last_check = dict(result)
         return result
 
     def _resolve_expected_sha256(self, update_info: dict[str, Any], artifact_url: str, *, is_portable: bool) -> str:
@@ -1300,12 +1302,53 @@ class DesktopUpdater:
             raise UpdateError("官方发行摘要与便携包文件名不符", code="untrusted_portable_release")
         return match.group(1).lower()
 
+    def _alternate_installer_url(self, info: dict[str, Any]) -> str:
+        """Only the public, versioned installer. No arbitrary URLs, tokens or portable substitutions."""
+        version = str(info.get("latest_version") or "")
+        if (not info.get("has_update") or info.get("target_channel") != "stable"
+                or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version)
+                or compare_versions(version, self.current_version) <= 0
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", str(info.get("sha256") or ""))
+                or (info.get("install_mode") == "portable" and info.get("portable_url"))):
+            return ""
+        name = f"BossHostingDesktop-Setup-{version}-x64.exe"
+        url = urllib.parse.urlsplit(str(info.get("download_url") or ""))
+        if url.scheme != "https" or url.path.rsplit("/", 1)[-1] != name:
+            return ""
+        return f"https://gh-proxy.com/https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/v{version}/{name}"
+
     def download_and_prepare_update(
         self,
         update_info: dict[str, Any] | None = None,
         *,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
         wait_pids: list[int] | None = None,
+        use_alternate: bool = False,
+    ) -> dict[str, Any]:
+        # Settings and the independent update window can be open at the same time.
+        if not self._download_lock.acquire(blocking=False):
+            raise UpdateError("更新包正在下载，请稍候", code="download_in_progress")
+        try:
+            if use_alternate:
+                with self._lock:
+                    checked = dict(self._last_check or {})
+                if (not self._alternate_installer_url(checked) or
+                        (update_info is not None and update_info.get("latest_version") != checked.get("latest_version"))):
+                    raise UpdateError("备用下载不可用，请重新检查更新", code="alternate_unavailable")
+                # Use only the trusted cached feed, including its SHA-256, never client-provided metadata.
+                update_info = checked
+            return self._prepare_download(update_info, on_progress=on_progress, wait_pids=wait_pids,
+                                          use_alternate=use_alternate)
+        finally:
+            self._download_lock.release()
+
+    def _prepare_download(
+        self,
+        update_info: dict[str, Any] | None = None,
+        *,
+        on_progress: Callable[[dict[str, Any]], None] | None = None,
+        wait_pids: list[int] | None = None,
+        use_alternate: bool = False,
     ) -> dict[str, Any]:
         """Download the update package, verify SHA-256, and stage safe hot-update files."""
         info = dict(update_info) if update_info is not None else (dict(self._last_check) if self._last_check else {})
@@ -1339,6 +1382,12 @@ class DesktopUpdater:
         else:
             raise UpdateError("更新清单中缺少有效下载地址", code="missing_download_url")
 
+        if use_alternate:
+            alternate = self._alternate_installer_url(info)
+            if is_portable_pkg or not alternate:
+                raise UpdateError("此版本不提供备用下载，请使用原下载按钮", code="alternate_unavailable")
+            artifact_url = alternate
+
         pair_preflight = is_portable_pkg and requires_pair_preflight(target_version)
         if is_portable_pkg and parse_version(target_version) is None:
             raise UpdateError("便携更新目标版本无效", code="invalid_target_version")
@@ -1370,6 +1419,7 @@ class DesktopUpdater:
                 "version": target_version,
                 "percent": max(0, min(100, pct)),
                 "downloaded_bytes": downloaded,
+                "use_alternate": use_alternate,
                 "total_bytes": total,
             }
             with self._lock:
@@ -1382,7 +1432,8 @@ class DesktopUpdater:
 
         # Only route public project assets through mirrors. The expected digest
         # must come from the original feed, never from the mirror itself.
-        expected_sha = official_sha or self._resolve_expected_sha256(info, artifact_url, is_portable=is_portable_pkg)
+        expected_sha = (str(info["sha256"]).lower() if use_alternate else
+                        official_sha or self._resolve_expected_sha256(info, artifact_url, is_portable=is_portable_pkg))
         if not expected_sha:
             raise UpdateError("缺少官方 SHA-256 校验值", code="missing_sha256")
         urls = [artifact_url]
@@ -1392,7 +1443,8 @@ class DesktopUpdater:
             _emit_prog("downloading", 0, 0)
             try:
                 self._http_download(
-                    url, dest_file, self._default_headers(auth=False),
+                    url, dest_file, ({"Accept": "application/octet-stream", "User-Agent": "BossHostingDesktop"}
+                                     if use_alternate else self._default_headers(auth=False)),
                     min(self.download_timeout_seconds, 20.0) if len(urls) > 1 else self.download_timeout_seconds,
                     lambda dl, tot: _emit_prog("downloading", dl, tot),
                 )
@@ -1406,6 +1458,8 @@ class DesktopUpdater:
                 _emit_prog("error", 0, 0)
                 if isinstance(exc, UpdateError):
                     raise
+                if use_alternate:
+                    raise UpdateError("备用下载失败，请重试或使用原下载按钮", code="download_failed") from exc
                 raise UpdateError(f"下载更新包失败：{exc}", code="download_failed") from exc
 
         staged_dir = ""

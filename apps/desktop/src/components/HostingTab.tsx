@@ -59,7 +59,7 @@ import type {
 } from '../types/ipc';
 import { FollowupPanel } from './FollowupPanel';
 import { ipc, normalizeRunStatus } from '../lib/ipc';
-import { HostingTour } from './HostingTour';
+import { HostingTour, type TourStep } from './HostingTour';
 import {
   computeLocalScheduleSummary,
   createDefaultScheduleSlot,
@@ -179,6 +179,7 @@ export function resolveDashboardMetrics(
       skipped: scoped.skipped,
       review: scoped.review,
       replied: scoped.replied,
+      exchanged: scoped.exchanged ?? 0,
       pendingTakeover: scoped.pending_takeover,
     };
   }
@@ -190,6 +191,7 @@ export function resolveDashboardMetrics(
       skipped: runStatus.stats.skipped ?? 0,
       review: runStatus.stats.review ?? runStatus.stats.takeover,
       replied: runStatus.stats.replied,
+      exchanged: runStatus.stats.exchanged ?? 0,
       pendingTakeover: runStatus.stats.pending_takeover ?? fallbackTakeoverCount,
     };
   }
@@ -200,6 +202,7 @@ export function resolveDashboardMetrics(
     skipped: 0,
     review: 0,
     replied: 0,
+    exchanged: 0,
     pendingTakeover: fallbackTakeoverCount,
   };
 }
@@ -272,6 +275,7 @@ export function HostingTab({
       isSelfCheckAllPassed(initialSelfCheckProgress.items),
   );
   const [step1Open, setStep1Open] = useState<boolean>(!isActiveRun && !initialAllGreen);
+  const [tourStep, setTourStep] = useState<TourStep | null>(null);
   const [step2Open, setStep2Open] = useState<boolean>(!isActiveRun && initialAllGreen);
   const [dashboardOpen, setDashboardOpen] = useState<boolean>(isActiveRun);
   const startMapping = useRef<() => Promise<void>>(null);
@@ -968,10 +972,10 @@ export function HostingTab({
     void handleSelfCheck(true);
   }, [isPlatformOnline, isGuestOnline, isRunning, busyAction]);
 
-  const handleDownloadUpdate = async () => {
+  const handleDownloadUpdate = async (useAlternate = false) => {
     setBusyAction('update_download');
     try {
-      const res = await ipc.updaterDownload(selfCheck?.update_check);
+      const res = await ipc.updaterDownload(selfCheck?.update_check, useAlternate);
       if (res.ok && res.ready_to_restart) {
         onNotify(res.message || '更新包已下载并校验完成，请重启应用更新', 'info');
         setSelfCheck((prev) =>
@@ -1590,6 +1594,7 @@ export function HostingTab({
     }
     if (item.action === 'download_update') {
       return (
+        <div className="update-download-actions">
         <button
           type="button"
           className="btn btn-primary btn-xs selfcheck-action-btn"
@@ -1599,6 +1604,11 @@ export function HostingTab({
           <Download size={11} />
           {busyAction === 'update_download' ? '下载校验中...' : '下载并校验更新'}
         </button>
+        {selfCheck?.update_check?.alternate_download_available && (
+          <button type="button" className="btn btn-secondary btn-xs selfcheck-action-btn"
+            disabled={busyAction !== null} onClick={() => void handleDownloadUpdate(true)}>备用下载链接</button>
+        )}
+        </div>
       );
     }
     if (item.action === 'check_update') {
@@ -1935,7 +1945,7 @@ export function HostingTab({
         className={('stat-tile ' + variant).trim()}
         aria-haspopup="dialog"
         aria-label={label + ' ' + count + (wide ? ' 次' : '') + '，查看明细'}
-        title={'查看' + label + '明细'}
+        title={key === 'exchanged' ? '已交换微信、电话或简历，按会话去重' : '查看' + label + '明细'}
         onClick={() => setOpenMetric({ key, account: recordsAccount })}
       >
         {wide && <span className="stat-lbl stat-lbl--wide">{label}</span>}
@@ -2111,7 +2121,7 @@ export function HostingTab({
         <HostingTour key={reminderId} account={reminderId}
           ready={!isSelfCheckRunning && busyAction === null &&
             !runStatus.active_alert && runStatus.phase === 'idle' && !scheduleStatus?.armed && !openMetric}
-          openMapping={setStep2Open} mappingOpen={step2Open} />
+          onStep={setTourStep} />
       )}
 
       {/* Startup Check Card */}
@@ -2252,7 +2262,8 @@ export function HostingTab({
           isHostingRunning={isRunning}
           startingHosting={busyAction === 'start'}
           scheduleSaving={scheduleSaving}
-          open={step2Open}
+          open={tourStep === 'config' || tourStep === 'jobs' || step2Open}
+          tourStep={tourStep}
           contactReminder={(
             <>
             <FollowupPanel isGuestOnline={isGuestOnline} hostingRunning={isRunning || busyAction === 'start'} onNotify={onNotify} />
@@ -2390,7 +2401,7 @@ export function HostingTab({
           </span>
         }
         icon={<BarChart3 size={15} className="text-brand" />}
-        open={dashboardOpen}
+        open={tourStep === 'metrics' || dashboardOpen}
         onToggle={setDashboardOpen}
         ariaLabel="运行看板"
         testId="workbench-dashboard-card"
@@ -2432,9 +2443,9 @@ export function HostingTab({
           </div>
           <div className="stats-grid stats-grid--secondary">
             {metricButton('greeted', 'stat-tile--accent')}
-            {metricButton('skipped')}
-            {metricButton('review', 'stat-tile--warn')}
             {metricButton('replied', 'stat-tile--accent')}
+            {metricButton('exchanged', 'stat-tile--accent')}
+            {metricButton('review', 'stat-tile--warn')}
             {metricButton('pending_takeover')}
           </div>
         </div>

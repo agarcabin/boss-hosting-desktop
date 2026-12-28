@@ -7,12 +7,12 @@ import { ResumeScreenshotModal } from './ResumeScreenshotModal';
 import type { DashboardScope, GreetingRecordItem } from '../types/ipc';
 
 export const METRICS = {
-  judged: '列表判断', viewed: '消耗查看次数', greeted: '已招呼', skipped: '已跳过',
-  review: '转人工', replied: '已回复', pending_takeover: '待接管',
+  judged: '列表判断', viewed: '消耗查看次数', greeted: '已招呼', replied: '已回复',
+  exchanged: '已换微', review: '转人工', pending_takeover: '待接管',
 };
 export type MetricKey = keyof typeof METRICS;
 const scopes = { session: '本次', today: '今日', total: '累计' };
-const decisions = { judged: 'all', viewed: 'all', greeted: 'sent', skipped: 'skipped', review: 'review' } as const;
+const decisions = { judged: 'all', viewed: 'all', greeted: 'sent', review: 'review' } as const;
 const labels: Record<string, string> = { sent: '已招呼', skipped: '已跳过', review: '转人工', pending: '未完成' };
 const pageSize = 20;
 
@@ -26,7 +26,7 @@ async function loadPage(metric: MetricKey, scope: DashboardScope, account: strin
     scope: ({ session: 'recent', today: 'today', total: 'all' } as const)[scope],
     records_account: account, limit: pageSize, offset: page * pageSize,
   };
-  if (metric === 'replied' || metric === 'pending_takeover') {
+  if (metric === 'replied' || metric === 'exchanged' || metric === 'pending_takeover') {
     const data = await ipc.replyRecordsList({ ...query, dashboard_metric: metric });
     if (!data.ok) throw new Error('records_read_failed');
     if (metric === 'pending_takeover') {
@@ -44,7 +44,11 @@ async function loadPage(metric: MetricKey, scope: DashboardScope, account: strin
       rows: data.sent_records.map(r => ({
         name: resolveExactCandidateName(r.candidate_display_name, r.candidate_name, r.candidate_alias),
         job: r.job_title, time: formatDisplayTimestamp(r.timestamp, r.sent_at),
-        resume: r.resume_record, status: METRICS.replied, detail: r.question_summary, answer: r.reply_text,
+        resume: r.resume_record, status: METRICS[metric],
+        detail: metric === 'exchanged'
+          ? '已交换' + [r.wechat_exchanged && '微信', r.phone_exchanged && '电话', r.resume_exchanged && '简历'].filter(Boolean).join('、')
+          : r.question_summary,
+        answer: metric === 'replied' ? r.reply_text : undefined,
       })),
     };
   }
@@ -139,7 +143,7 @@ export function DashboardDetails({ metric, scope, account, count, onBack }: Prop
       </header>
       <div className="metric-summary">
         <strong>{scopes[scope]} · {count} {metric === 'viewed' || metric === 'judged' ? '次' : '条'}</strong>
-        <span>按时间倒序</span>
+        <span>{metric === 'exchanged' ? '微信、电话、简历按会话去重' : '按时间倒序'}</span>
       </div>
       <div ref={list} className="metric-list" tabIndex={0} aria-label="明细记录" aria-busy={!data && !error}>
         {error && <p role="alert">{error}</p>}

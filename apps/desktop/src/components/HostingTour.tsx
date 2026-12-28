@@ -1,12 +1,35 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 const steps = [
-  ['[data-testid="step1-self-check-card"] .collapsible-card__header', '先确认 BOSS 已就绪', '软件启动时会自动检查登录和在招岗位。遇到异常，展开「启动自检」，再点击「一键自检」。'],
-  ['.boss-mapping-card .collapsible-card__header', '将本机岗位对应到云端', '展开「岗位映射」，点击「配置」选择云端企业和岗位。勾选自动招呼后，填入这次要招呼的人数。'],
-  ['.hosting-options .collapsible-card__header', '设置时段和提醒', '展开「托管选项」设置亮屏和小八提醒。绑定企微后，可分别接收招呼进度与结果、联系方式和异常提醒。'],
-  ['.step2-start-btn', '准备好再开始', '确认岗位和数量后点击「开始托管」。如果设置了定时，点击后计划才会生效。'],
-  ['.hosting-actions', '随时控制托管', '底部可以暂停、继续或终止。切到副屏后，可通过悬浮看板查看招呼进度。'],
+  {
+    id: 'check', title: '启动自检', target: '[data-testid="step1-self-check-card"] .collapsible-card__header',
+    text: '启动时会检查 BOSS 登录状态和在招岗位。若有异常，展开「启动自检」，按提示处理后点「一键自检」。',
+  },
+  {
+    id: 'config', title: '托管配置', target: '.hosting-config > .collapsible-card__header',
+    text: '先在「岗位映射」选岗位。「定时招呼」设置时段，「跟进回复」设置跟进规则，「托管选项」管理亮屏和提醒。',
+  },
+  {
+    id: 'jobs', title: '岗位设置', target: '.boss-mapping-list .boss-map-row',
+    fallback: '.boss-mapping-card .card-body-toolbar',
+    text: '待映射岗位排在前面。点「配置」选择云端企业和岗位。映射后，在卡片上勾选自动招呼或自动回复，修改剩余目标，拖动右侧手柄调整顺序。',
+    empty: '先点「刷新本地岗位」获取在招岗位，或手动添加岗位。点「配置」完成映射后，就能在岗位卡上调整顺序、开关和招呼人数。',
+  },
+  {
+    id: 'start', title: '开始托管', target: '.step2-start-btn',
+    text: '核对岗位、开关和人数后，点「开始托管」。启用定时招呼后，也要先点这里，计划才会生效。',
+  },
+  {
+    id: 'metrics', title: '进度看板', target: '.stats-dashboard',
+    text: '切换本次、今日或累计，点数字看明细。「已换微」按聊天统计微信、电话或简历交换。招呼复核看「转人工」，回复待办看「待接管」。',
+  },
+  {
+    id: 'controls', title: '托管控制', target: '.hosting-actions .control-grid',
+    text: '托管启动后，主屏也会显示进度悬浮窗。在底部暂停、继续或终止托管，终止后悬浮窗会关闭。完成教程不会启动托管。',
+  },
 ] as const;
+
+export type TourStep = typeof steps[number]['id'];
 
 export function tourKey(id: number | string) {
   return 'boss.hosting.onboarding.v1.' + id;
@@ -20,25 +43,22 @@ export function resetTour(id: number | string) {
 type Props = {
   account: string | number;
   ready: boolean;
-  openMapping: (open: boolean) => void;
-  mappingOpen: boolean;
+  onStep: (step: TourStep | null) => void;
 };
 
-export function HostingTour({ account, ready, openMapping, mappingOpen }: Props) {
+export function HostingTour({ account, ready, onStep }: Props) {
   const key = tourKey(account);
   const [index, setIndex] = useState(-1);
-  const original = useRef(false);
+  const [empty, setEmpty] = useState(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const ring = useRef<HTMLDivElement>(null);
   const panel = useRef<HTMLDivElement>(null);
-  const latestOpen = useRef(mappingOpen);
-  latestOpen.current = mappingOpen;
+
   useEffect(() => {
     if (!ready) { setIndex(-1); return; }
     if (dismissed.has(key)) return;
     try { if (localStorage.getItem(key) === 'done') return; } catch { /* session only */ }
     const id = window.setTimeout(() => {
-      original.current = latestOpen.current;
       setIndex(0);
     }, 700);
     return () => window.clearTimeout(id);
@@ -48,57 +68,94 @@ export function HostingTour({ account, ready, openMapping, mappingOpen }: Props)
     dismissed.add(key);
     try { localStorage.setItem(key, 'done'); } catch { /* session only */ }
     setIndex(-1);
-    openMapping(original.current);
-    requestAnimationFrame(() => document.querySelector(original.current
-      ? '.boss-mapping-card' : '[data-testid="step1-self-check-card"]')?.scrollIntoView({block:'start'}));
   }
 
   const active = ready && index >= 0;
+  const step = steps[index];
   useLayoutEffect(() => {
-    if (!active || !dialog.current) return;
     const node = dialog.current;
+    if (!active || !node) return;
+    const scroller = node.closest<HTMLElement>('.drawer-body');
+    const previous = scroller?.scrollTop ?? 0;
     node.showModal();
-    return () => node.close();
-  }, [active]);
+    return () => {
+      node.close();
+      onStep(null);
+      if (scroller) scroller.scrollTop = previous;
+    };
+  }, [active, onStep]);
 
   useLayoutEffect(() => {
     if (!active || !panel.current || !ring.current) return;
     const box = panel.current, highlight = ring.current;
-    if (index >= 1 && index <= 3) openMapping(true);
+    const root = box.closest<HTMLElement>('.hosting-flow-stack');
+    if (!root) return;
+    onStep(step.id);
+    const scroller = root.closest<HTMLElement>('.drawer-body');
+    const controls = root.querySelector<HTMLElement>('.hosting-actions');
     const position = () => {
-      const el = document.querySelector<HTMLElement>(steps[index][0]);
-      if (el && index < 4) el.scrollIntoView({block:'center', behavior:'instant'});
-      const rect = el?.getBoundingClientRect();
+      let el = root.querySelector<HTMLElement>(step.target);
+      if ('fallback' in step) {
+        setEmpty(!el);
+        el ??= root.querySelector<HTMLElement>(step.fallback);
+      }
+      const button = step.id === 'start' || step.id === 'controls';
       const height = box.offsetHeight;
-      const usable = rect && rect.height > 0 && rect.top >= 0 && rect.bottom <= window.innerHeight &&
-        (rect.top >= height + 22 || rect.bottom + height + 22 <= window.innerHeight);
+      const area = scroller?.getBoundingClientRect();
+      const top = Math.max(0, area?.top ?? 0);
+      const bottom = Math.min(innerHeight, area?.bottom ?? innerHeight,
+        !button && controls ? controls.getBoundingClientRect().top : innerHeight);
+      if (el && !button) {
+        const bounds = el.getBoundingClientRect();
+        if (scroller) {
+          // Leave room for the hint on one side and keep the sticky controls clear.
+          const above = step.id === 'metrics' && bottom > bounds.height + height + 32;
+          const y = above ? bottom - bounds.height - 8 : top + 8;
+          scroller.scrollTop += bounds.top - y;
+        } else el.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+      }
+      let rect = el?.getBoundingClientRect();
+      if (rect && rect.height + height + 28 > innerHeight) {
+        const compact = el?.querySelector<HTMLElement>('.boss-map-row__head, .stats-grid--secondary');
+        if (compact) rect = compact.getBoundingClientRect();
+      }
+      const usable = rect && rect.height > 0 && rect.width > 0 && rect.top >= top - 1 &&
+        rect.bottom <= bottom + 1 && (rect.top >= height + 20 || rect.bottom + height + 20 <= innerHeight);
       highlight.hidden = !usable;
       dialog.current?.classList.toggle('tour-dim', !usable);
       if (usable && rect) {
         Object.assign(highlight.style, { left: rect.left - 2 + 'px', top: rect.top - 2 + 'px',
           width: rect.width + 4 + 'px', height: rect.height + 4 + 'px' });
       }
-      box.style.top = (usable && rect ? (rect.bottom + height + 22 <= innerHeight
+      box.style.top = (usable && rect ? (rect.bottom + height + 20 <= innerHeight
         ? rect.bottom + 12 : rect.top - height - 12) : Math.max(6, (innerHeight - height) / 2)) + 'px';
     };
-    position();
-    const timer = window.setTimeout(position, 350);
-    const observer = new ResizeObserver(position);
-    observer.observe(box);
-    const card = document.querySelector('.boss-mapping-card');
-    if (card) observer.observe(card);
-    window.addEventListener('resize', position);
+    let frame = 0;
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(position);
+    };
+    const observer = new ResizeObserver(schedule);
+    [box, root, controls, scroller, ...root.querySelectorAll('.hosting-config, .boss-mapping-card, [data-testid="workbench-dashboard-card"]')]
+      .forEach(el => { if (el) observer.observe(el); });
+    const changes = new MutationObserver(schedule);
+    const mapping = root.querySelector('.boss-mapping-card');
+    if (step.id === 'jobs' && mapping) changes.observe(mapping, { childList: true, subtree: true });
+    schedule();
+    window.addEventListener('resize', schedule);
+    box.scrollTop = 0;
     box.querySelector<HTMLButtonElement>('.btn-primary')?.focus({preventScroll:true});
     return () => {
       observer.disconnect();
-      window.clearTimeout(timer);
-      window.removeEventListener('resize', position);
+      changes.disconnect();
+      cancelAnimationFrame(frame);
+      window.removeEventListener('resize', schedule);
     };
-  }, [active, index, openMapping, mappingOpen]);
+  }, [active, step, onStep]);
 
   if (!active) return null;
   return (
-    <dialog ref={dialog} className="hosting-tour" aria-labelledby="tour-title"
+    <dialog ref={dialog} className="hosting-tour" data-step={step.id} aria-labelledby="tour-title" aria-describedby="tour-help"
       onCancel={event => {event.preventDefault(); finish();}}>
       <div ref={ring} className="tour-highlight" aria-hidden="true" />
       <div ref={panel} className="tour-panel">
@@ -107,10 +164,10 @@ export function HostingTour({ account, ready, openMapping, mappingOpen }: Props)
           <button className="btn btn-ghost" type="button" onClick={finish}>跳过教程</button>
         </div>
         <div className="tour-steps" aria-hidden="true">
-          {steps.map((step, i) => <span key={step[0]} className={i <= index ? 'complete' : ''} />)}
+          {steps.map((step, i) => <span key={step.id} className={i <= index ? 'complete' : ''} />)}
         </div>
-        <h2 id="tour-title">{steps[index][1]}</h2>
-        <p>{steps[index][2]}</p>
+        <h2 id="tour-title" aria-live="polite">{step.title}</h2>
+        <p id="tour-help">{empty && 'empty' in step ? step.empty : step.text}</p>
         <div className="tour-line">
           {index > 0 ? <button type="button" className="btn btn-secondary" onClick={() => setIndex(index - 1)}>上一步</button> : <span />}
           <button type="button" className="btn btn-primary" onClick={() => index + 1 === steps.length ? finish() : setIndex(index + 1)}>

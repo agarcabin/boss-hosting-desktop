@@ -7019,17 +7019,21 @@ body.is-hud-window #root {
 .drawer-body:has(.hosting-actions) ~ .toast { bottom: 160px; }
 [data-testid="workbench-dashboard-card"] { scroll-margin-top: 6px; outline-offset: 1px; }
 
+/* Allow a short drawer to scroll the metrics above the tour panel and sticky controls. */
+.hosting-flow-stack:has(.hosting-tour[open][data-step="metrics"]) > [data-testid="workbench-dashboard-card"] {
+  margin-bottom: min(48vh, 290px);
+}
 .hosting-tour[open] { position:fixed; inset:0; width:100%; height:100%; max-width:none; max-height:none; padding:0; margin:0; overflow:hidden; border:0; background:transparent; color:var(--text-primary); }
 .hosting-tour::backdrop { background:transparent; }
 .hosting-tour.tour-dim { background:rgb(13 30 49 / 64%); }
 .tour-highlight { position:absolute; border:2px solid #2dd4bf; border-radius:10px; box-shadow:0 0 0 200vmax rgb(13 30 49 / 64%); pointer-events:none; }
-.tour-panel { position:absolute; left:12px; right:12px; max-height:calc(100% - 14px); overflow:auto; padding:14px 16px; border-radius:14px; background:white; color:#172337; box-shadow:0 8px 32px #13254136; }
+.tour-panel { position:absolute; max-width:440px; margin-inline:auto; left:12px; right:12px; max-height:calc(100% - 14px); overflow:auto; padding:14px 16px; border-radius:14px; background:white; color:#172337; box-shadow:0 8px 32px #13254136; }
 .tour-line { display:flex; align-items:center; justify-content:space-between; gap:8px; }
 .tour-line strong { color:var(--brand); font-size:13px; }
 .tour-panel h2 { font-size:17px; margin:10px 0 6px; }
 .tour-panel p { font-size:14px; color:var(--text-muted); line-height:1.65; margin:0 0 16px; }
-.tour-steps { display:flex; gap:4px; margin-top:3px; }
-.tour-steps span { width:18px; height:4px; background:#dbe6ef; border-radius:4px; }
+.tour-steps { display:flex; gap:4px; margin:6px 0 12px; }
+.tour-steps span { flex:1; height:4px; background:#dbe6ef; border-radius:4px; }
 .tour-steps .complete { background:var(--brand); }
 
 .update-notice {
@@ -7046,8 +7050,11 @@ body.is-hud-window #root {
 }
 .update-notice progress { display: block; width: 100%; height: 8px; accent-color: var(--brand); }
 .update-notice .update-error { color: var(--err); overflow-wrap: anywhere; }
-.update-notice footer { justify-content: flex-end; }
-.update-notice footer button { height: 38px; padding: 0 18px; font-size: 14px; }
+.update-download-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.update-download-actions > .btn { flex: 1 0 auto; }
+.update-notice footer { justify-content: flex-end; gap: 8px; }
+.update-notice footer button { white-space: nowrap; }
+.update-notice footer button { height: 38px; padding: 0 12px; font-size: 14px; }
 
 .reply-recovery { padding: 10px 12px; border: 1px solid currentColor; border-radius: 8px; font-size: 12px; line-height: 1.6; }
 .reply-recovery summary { cursor: pointer; font-weight: 600; }

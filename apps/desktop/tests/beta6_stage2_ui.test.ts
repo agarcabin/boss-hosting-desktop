@@ -56,6 +56,7 @@ function makeBaseRunStatus(patch: Partial<RunStatusResult> = {}): RunStatusResul
         skipped: 6,
         review: 1,
         replied: 3,
+        exchanged: 1,
         pending_takeover: 1,
       },
       today: {
@@ -65,6 +66,7 @@ function makeBaseRunStatus(patch: Partial<RunStatusResult> = {}): RunStatusResul
         skipped: 14,
         review: 3,
         replied: 6,
+        exchanged: 2,
         pending_takeover: 2,
       },
       total: {
@@ -74,6 +76,7 @@ function makeBaseRunStatus(patch: Partial<RunStatusResult> = {}): RunStatusResul
         skipped: 190,
         review: 25,
         replied: 48,
+        exchanged: 13,
         pending_takeover: 2,
       },
     },
@@ -358,7 +361,7 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
       assert.equal((idleDashboard.match(/data-metric="(?:greeted|replied)"/g) ?? []).length, 2);
       const detailButtons = idleDashboard.match(/<button[^>]+aria-haspopup="dialog"[^>]*>[\s\S]*?<\/button>/g) ?? [];
       assert.deepEqual(detailButtons.map(b => b.match(/data-metric="([^"]+)"/)?.[1]),
-        ['judged', 'viewed', 'greeted', 'skipped', 'review', 'replied', 'pending_takeover']);
+        ['judged', 'viewed', 'greeted', 'replied', 'exchanged', 'review', 'pending_takeover']);
       assert.ok(detailButtons.every(b => b.includes('查看明细')));
 
       // 4) Zero 8-metric yesterday performance card; exact candidate names shown; no 来源已脱敏
@@ -380,6 +383,7 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
         skipped: 6,
         review: 1,
         replied: 3,
+        exchanged: 1,
         pendingTakeover: 1,
       });
       assert.deepEqual(resolveDashboardMetrics(baseRun, 'today', 0), {
@@ -389,6 +393,7 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
         skipped: 14,
         review: 3,
         replied: 6,
+        exchanged: 2,
         pendingTakeover: 2,
       });
       assert.deepEqual(resolveDashboardMetrics(baseRun, 'total', 0), {
@@ -398,6 +403,7 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
         skipped: 190,
         review: 25,
         replied: 48,
+        exchanged: 13,
         pendingTakeover: 2,
       });
       const totalScopeHtml = renderToStaticMarkup(
@@ -405,6 +411,9 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
       );
       assert.match(totalScopeHtml, /data-scope="total"/);
       assert.match(totalScopeHtml, /data-metric="replied">48</);
+      assert.match(totalScopeHtml, /data-metric="exchanged">13</);
+      assert.match(totalScopeHtml, /已换微/);
+      assert.doesNotMatch(totalScopeHtml, /data-metric="skipped"/);
       assert.match(totalScopeHtml, /data-metric="greeted">125</);
     } finally {
       await vite.close();

@@ -52,13 +52,13 @@ export function UpdateWindow() {
     };
   }, []);
 
-  async function proceed() {
+  async function proceed(useAlternate = false) {
     if (!info || busy || downloading) return;
     setBusy(true);
     setError('');
     try {
       if (!ready) {
-        const result = await ipc.updaterDownload(info);
+        const result = await ipc.updaterDownload(info, useAlternate);
         if (!result.ok || !result.ready_to_restart) throw new Error(result.message || '下载失败，请重试。');
         setInfo({ ...info, ...result });
       } else {
@@ -89,13 +89,16 @@ export function UpdateWindow() {
     <section aria-label="版本说明">{info?.release_notes?.replace(/\*\*/g, '') || (info ? '暂无版本说明' : error ? '暂无版本说明' : '正在读取版本信息…')}</section>
     <div role="status">
       {error ? <span className="update-error">{error}</span> : downloading ?
-        <>{progress?.stage === 'verifying' ? '正在校验安装包' : '正在下载 ' + Math.round(progress?.percent || 0) + '%'}
+        <>{progress?.stage === 'verifying' ? '正在校验安装包' : (progress?.use_alternate ? '备用下载中 ' : '正在下载 ') + (progress?.total_bytes ? Math.round(progress.percent) + '%' : ((progress?.downloaded_bytes || 0) / 1048576).toFixed(1) + ' MB')}
           <progress max={100} value={progress?.percent || 0} /></> :
         ready ? '安装将关闭并重启桌面端。' : '下载完成后将校验安装包，确认后再安装。'}
     </div>
     <footer>
       <button className="btn btn-secondary" onClick={close}>{downloading ? '后台下载' : '稍后再说'}</button>
-      <button className="btn btn-primary" disabled={!info || busy || downloading} onClick={proceed}>
+      {info?.alternate_download_available && !ready && !downloading && (
+        <button className="btn btn-secondary" disabled={busy} onClick={() => void proceed(true)}>备用下载链接</button>
+      )}
+      <button className="btn btn-primary" disabled={!info || busy || downloading} onClick={() => void proceed()}>
         {ready ? <RefreshCw size={15} /> : <ArrowDownToLine size={15} />}
         {ready ? '重启并安装' : downloading || busy ? '正在下载' : '立即下载'}
       </button>
