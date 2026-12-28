@@ -43,6 +43,7 @@ DEFAULT_FOLLOWUP_CONFIG: dict[str, Any] = {
     "date_range": "today",
     "reply_peer_read_unreplied": True,
     "reply_we_unreplied": True,
+    "followup_before_greeting": False,
     "followup_after_greeting": True,
     "followup_at_time_enabled": False,
     "followup_at_time": "18:00",
@@ -317,6 +318,7 @@ def read_followup_config(provider: cfg_mod.ConfigProvider) -> dict[str, Any]:
         "reply_we_unreplied": bool(
             raw_settings.get("followup_reply_we_unreplied", DEFAULT_FOLLOWUP_CONFIG["reply_we_unreplied"])
         ),
+        "followup_before_greeting": bool(raw_settings.get("followup_before_greeting", False)),
         "followup_after_greeting": bool(
             raw_settings.get("followup_after_greeting", DEFAULT_FOLLOWUP_CONFIG["followup_after_greeting"])
         ),
@@ -347,6 +349,7 @@ def save_followup_config(provider: cfg_mod.ConfigProvider, patch: dict[str, Any]
         "followup_reply_peer_read_unreplied": "followup_reply_peer_read_unreplied",
         "reply_we_unreplied": "followup_reply_we_unreplied",
         "followup_reply_we_unreplied": "followup_reply_we_unreplied",
+        "followup_before_greeting": "followup_before_greeting",
         "followup_after_greeting": "followup_after_greeting",
         "followup_at_time_enabled": "followup_at_time_enabled",
         "followup_at_time": "followup_at_time",
@@ -567,6 +570,7 @@ class FollowUpController:
         self._run_id: str = ""
         self._trigger: str = ""
         self._started_at: str = ""
+        self._active_since: float | None = None
         self._finished_at: str = ""
         self._current_candidate: str = ""
         self._current_job_title: str = ""
@@ -629,6 +633,10 @@ class FollowUpController:
         )
         return updated
 
+    def active_seconds(self) -> int:
+        with self._state_lock:
+            return max(0, int(time.monotonic() - self._active_since)) if self._active_since is not None else 0
+
     def is_running(self) -> bool:
         with self._state_lock:
             return bool(
@@ -655,6 +663,7 @@ class FollowUpController:
                 "config": cfg,
                 "stats": dict(self._stats),
                 "scheduler": {
+                    "followup_before_greeting": cfg["followup_before_greeting"],
                     "followup_after_greeting": cfg["followup_after_greeting"],
                     "followup_at_time_enabled": cfg["followup_at_time_enabled"],
                     "followup_at_time": cfg["followup_at_time"],
@@ -795,6 +804,7 @@ class FollowUpController:
         overrides: dict[str, Any] | None = None,
         trigger: str = "manual",
         on_finished: Callable[[dict[str, Any]], None] | None = None,
+        elapsed_before: int = 0,
     ) -> dict[str, Any]:
         """Start a background follow-up reply round."""
         base_cfg = self.get_config()
@@ -816,8 +826,11 @@ class FollowUpController:
             cancel_ev = threading.Event()
             run_id = f"followup-{uuid.uuid4().hex[:12]}"
             self._cancel_event = cancel_ev
+            if self.hosting_stop_event is not None and self.hosting_stop_event.is_set():
+                cancel_ev.set()
             self._run_id = run_id
             self._trigger = str(trigger or "manual")
+            self._active_since = time.monotonic() - elapsed_before
             self._started_at = self._now_local().replace(microsecond=0).isoformat()
             self._finished_at = ""
             self._current_candidate = ""
@@ -844,6 +857,13 @@ class FollowUpController:
             self._thread = t
             t.start()
         return self.status()
+
+    hosting_stop_event: threading.Event | None = None
+
+    def signal_stop(self) -> None:
+        cancel = self._cancel_event
+        if cancel is not None:
+            cancel.set()
 
     def stop(self, *, join_timeout: float = 2.0) -> dict[str, Any]:
         """Gracefully cancel the active follow-up round and wait briefly for thread exit."""
@@ -1043,11 +1063,11 @@ class FollowUpController:
     ) -> dict[str, Any]:
         valid_id, id_reason = be._has_valid_chat_identity(dialog)
         if not valid_id:
-            return {"ok": False, "action": "manual", "reason": id_reason}
+            return {"ok": False, "action": "skipped", "reason": id_reason}
         if dialog.get("closed"):
             return {"ok": False, "action": "skipped", "reason": "conversation_closed"}
         if str(dialog.get("draft") or "").strip():
-            return {"ok": False, "action": "manual", "reason": "human_draft_present"}
+            return {"ok": False, "action": "skipped", "reason": "human_draft_present"}
         if is_dialog_last_recruiter_message_delivered(dialog):
             cand_alias = ear.mask_candidate_alias(
                 " ".join(str(dialog.get("candidate_name") or "").split()).strip()
@@ -1066,6 +1086,8 @@ class FollowUpController:
         conv_key = str(dialog.get("native_conversation_id") or conv_id or "").strip()
         messages = list(dialog.get("messages") or [])
         turn_fp = ear.compute_turn_fingerprint(conv_id, messages)
+        if self.auto_reply._receipt_locked(dialog, turn_fp):
+            return {"ok": False, "action": "skipped", "reason": "pending_receipt_verification"}
         sent_rec = self.state_store.get_followup_sent(conv_key) if conv_key else None
         allowed, guard_reason = check_peer_read_followup_guard(
             messages=messages,
@@ -1127,6 +1149,12 @@ class FollowUpController:
         )
         if not send_res.get("ok"):
             err_reason = str(send_res.get("reason") or "send_failed")
+            uncertain = bool(send_res.get("pending_verification") or send_res.get("submit_unconfirmed")
+                             or send_res.get("sent_texts") or err_reason == "send_receipt_unconfirmed")
+            if uncertain:
+                self.auto_reply._uncertain_inbound.add(self.auto_reply._inbound_key(dialog))
+                self.auto_reply._unconfirmed_turns[turn_fp] = {"reason": err_reason, "conversation_id": conv_id}
+                self.auto_reply._skip_technical("reply_receipt_unconfirmed", conv_id)
             if send_res.get("frozen") or err_reason.startswith("anomaly:"):
                 return {
                     "ok": False,
@@ -1136,7 +1164,7 @@ class FollowUpController:
                 }
             if send_res.get("cancelled") or err_reason.startswith("cancelled:"):
                 return {"ok": False, "action": "cancelled", "reason": err_reason}
-            return {"ok": False, "action": "error", "reason": err_reason}
+            return {"ok": False, "action": "unconfirmed" if uncertain else "error", "reason": err_reason}
 
         full_text = " ".join(segments)
         self.auto_reply.record_auto_sent_ledger(
@@ -1270,6 +1298,8 @@ class FollowUpController:
         with self._state_lock:
             self._run_id = eff_run_id
             self._trigger = str(trigger or "manual")
+            if run_id is None or self._active_since is None:
+                self._active_since = time.monotonic()
             self._started_at = self._started_at or now_iso
             self._finished_at = ""
             self._state = "running"
@@ -1496,6 +1526,17 @@ class FollowUpController:
                             active_alert_out = alert
                             break
 
+                        # Opening alone clears BOSS's unread badge, even if no message is sent.
+                        before_open = (self.auto_reply._resolve_job_mapping(row_job, allow_active_fallback=False)
+                                       if row_job and row_job not in be._PLACEHOLDER_CHAT_JOB_TITLES else {})
+                        if not before_open.get("mapped") or not before_open.get("reply_enabled"):
+                            with self._state_lock:
+                                self._stats["skipped"] += 1
+                            outcomes.append({"ok": True, "action": "skipped",
+                                             "reason": before_open.get("unmapped_reason") or
+                                             ("reply_disabled" if before_open else "missing_job_title"),
+                                             "candidate_name": cand_name, "date": date_str})
+                            continue
                         dialog = self._open_and_read_full_dialog(
                             row=row,
                             known_titles=known_titles,
@@ -1550,7 +1591,13 @@ class FollowUpController:
                             allow_active_fallback=False,
                         )
 
-                        # Unconditional full chat history upload on EVERY opened dialog!
+                        if (not mapping_info.get("mapped") or dlg_job != row_job
+                                or mapping_info.get("job_id") != before_open.get("job_id")
+                                or not mapping_info.get("reply_enabled")):
+                            outcomes.append(self.auto_reply._skip_technical("conversation_mismatch", row.get("conversation_id")))
+                            continue
+
+                        # Only archive the conversation after rechecking the same mapping.
                         self._emit_progress(
                             stage="syncing_history",
                             candidate=cand_name,
@@ -1579,28 +1626,22 @@ class FollowUpController:
                         )
                         if not matched_open:
                             with self._state_lock:
-                                self._stats["handoffs"] += 1
+                                self._stats["skipped"] += 1
+                            self.auto_reply._skip_technical("conversation_mismatch", str(row.get("conversation_id") or ""))
                             outcomes.append({
                                 "ok": False,
-                                "action": "manual",
+                                "action": "skipped",
                                 "followup_state": followup_state,
                                 "candidate_name": cand_name,
                                 "reason": f"conversation_mismatch:{mismatch_reason}",
                             })
                             continue
 
-                        if not mapping_info.get("mapped") or not mapping_info.get("reply_enabled"):
+                        if self.auto_reply.manual_cooling(dialog):
                             with self._state_lock:
                                 self._stats["skipped"] += 1
-                            outcomes.append({
-                                "ok": True,
-                                "action": "skipped",
-                                "followup_state": followup_state,
-                                "candidate_name": cand_name,
-                                "job_title": dlg_job,
-                                "reason": str(mapping_info.get("unmapped_reason") or "reply_disabled"),
-                                "history_uploaded": bool(sync_res.get("uploaded")),
-                            })
+                            outcomes.append({"ok": True, "action": "skipped", "reason": "manual_cooldown",
+                                             "followup_state": followup_state, "candidate_name": cand_name})
                             continue
 
                         # Decide exact reply mode based on real live transcript + row state
@@ -1671,7 +1712,9 @@ class FollowUpController:
                                 self._stats["replied_peer_read"] += 1
                             elif action == "skipped":
                                 self._stats["skipped"] += 1
-                            elif action in ("manual", "unconfirmed"):
+                            elif action == "unconfirmed":
+                                self._stats["skipped"] += 1
+                            elif action == "manual":
                                 self._stats["handoffs"] += 1
                             elif action == "error":
                                 self._stats["errors"] += 1
@@ -1826,6 +1869,8 @@ class FollowUpController:
     ) -> dict[str, Any]:
         finished_iso = self._now_local().replace(microsecond=0).isoformat()
         with self._state_lock:
+            elapsed = self.active_seconds()
+            self._active_since = None
             self._finished_at = finished_iso
             self._state = final_state
             self._stop_reason = stop_reason
@@ -1862,6 +1907,7 @@ class FollowUpController:
         )
         self._log("warning" if final_state in ("frozen", "error") else "info", summary_msg)
         result = self.status()
+        result["active_seconds"] = elapsed
         result["ok"] = final_state == "completed"
         result["outcomes"] = outcomes
         return result

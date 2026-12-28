@@ -276,6 +276,29 @@ fn start_window_drag(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn show_update_window(app: AppHandle) -> Result<(), String> {
+    const LABEL: &str = "update_notice";
+    if let Some(win) = app.get_webview_window(LABEL) {
+        win.show().map_err(|e| e.to_string())?;
+        win.unminimize().map_err(|e| e.to_string())?;
+        win.set_focus().map_err(|e| e.to_string())?;
+        return win.emit("update:refresh", ()).map_err(|e| e.to_string());
+    }
+    tauri::WebviewWindowBuilder::new(
+        &app, LABEL, tauri::WebviewUrl::App("index.html?view=update".into()),
+    )
+    .title("招呼托管平台 · 版本更新")
+    .inner_size(450.0, 390.0)
+    .center()
+    .resizable(false)
+    .always_on_top(true)
+    .skip_taskbar(false)
+    .build()
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn minimize_window(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     if state.dock.is_standalone_auth() {
         sync_window_taskbar_visibility(&app, true);
@@ -448,6 +471,9 @@ pub fn set_hud_bar_visible_inner<R: Runtime>(
 
 #[tauri::command]
 fn set_hud_bar_visible(app: AppHandle, visible: bool) -> Result<bool, String> {
+    if !visible {
+        app.state::<AppState>().dock.cancel_hud_restore();
+    }
     set_hud_bar_visible_inner(&app, visible)
 }
 
@@ -485,13 +511,12 @@ async fn restore_from_hud(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Value, String> {
-    let _ = set_hud_bar_visible_inner(&app, false);
     let sidecar = state.sidecar.clone();
     let rpc_res = if sidecar.is_connected() {
         invoke_sidecar_rpc(
             sidecar,
             "run.switch_display".to_string(),
-            json!({ "target": "primary" }),
+            json!({ "target": "primary", "source": "hud" }),
         )
         .await
     } else {
@@ -511,6 +536,16 @@ async fn restore_from_hud(
     }
     let ev = state.dock.focus_boss_on_primary_and_sync_sidebar();
     let _ = app.emit(TAURI_EVENT_BOSS_WINDOW, &ev);
+    // The sidebar can be suspended while hidden. Replay the confirmed display
+    // after showing it without overwriting the current hosting counters.
+    if let Ok(result) = &rpc_res {
+        if result["ok"] == true && result["display_target"] == "primary" {
+            let _ = app.emit("event:display_sync", json!({
+                "display_target": "primary", "on_secondary_display": false,
+                "display_revision": result["display_revision"]
+            }));
+        }
+    }
     rpc_res
 }
 
@@ -712,7 +747,7 @@ fn run_application() {
                 if window.label() == HUD_BAR_WINDOW_LABEL {
                     api.prevent_close();
                     let _ = set_hud_bar_visible_inner(window.app_handle(), false);
-                } else {
+                } else if window.label() == "main" {
                     run_exit_cleanup(window.app_handle());
                 }
             }
@@ -733,6 +768,7 @@ fn run_application() {
             ensure_main_window_visible,
             resize_standalone_auth_window,
             start_window_drag,
+            show_update_window,
             minimize_window,
             get_dock_status,
             wake_boss_client,

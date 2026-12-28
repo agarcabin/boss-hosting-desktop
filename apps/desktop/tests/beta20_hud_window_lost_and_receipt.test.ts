@@ -122,7 +122,14 @@ describe('0.3.1-beta.20 HudBar rendering, BOSS window-lost toggle & greeting_rec
       const idleMatches = expandedIdleHtml.match(/待机中/g) ?? [];
       assert.equal(idleMatches.length, 1, `Expected 待机中 once, got ${idleMatches.length}`);
       assert.doesNotMatch(expandedIdleHtml, /hud-capsule__stage/);
-      assert.match(expandedIdleHtml, /切回主屏/);
+      assert.match(expandedIdleHtml, /收起悬浮/);
+      assert.doesNotMatch(expandedIdleHtml, /切回主屏/);
+      const secondaryHtml = renderToStaticMarkup(createElement(HudBarApp, {
+        initialExpanded: true, initialViewportHeight: 44,
+        initialRunStatus: { ...idleRun, phase: 'running', on_secondary_display: true },
+      }));
+      assert.match(secondaryHtml, /切回主屏/);
+      assert.doesNotMatch(secondaryHtml, /收起悬浮/);
 
       // 4) CSS guarantees @media (max-height: 24px) guard, flex-nowrap/overflow-hidden, and zero transition: all
       const cssText = fs.readFileSync(path.join(DESKTOP_ROOT, 'src', 'styles', 'app.css'), 'utf8');

@@ -1,9 +1,11 @@
+import { useElapsedLabel } from './useElapsedLabel';
 import { GreetingProgress } from './GreetingProgress';
 import { greetingEstimate } from '../lib/greetingEstimate';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BellOff,
+  ChevronUp,
   Monitor,
   Pause,
   Play,
@@ -95,7 +97,8 @@ export function resolveHudStatus(
 export function describeHud(run: RunStatusResult, alert: ActiveAlert | null, schedule?: HostingScheduleStatus | null) {
   const base = resolveHudStatus(run, alert);
   const title = run.active_job_title?.trim() || '';
-  const step = formatPhaseStep(run.current_step, run.pause_reason);
+  // A cached step can outlive a pause/resume. It is never a source of run state.
+  const step = formatPhaseStep(run.current_step);
   const plan = schedule?.enabled ? schedule : null;
   const upcoming = (slot: HostingScheduleStatus['next_slot'], verb: string) =>
     slot ? (slot.is_tomorrow ? '明日 ' : '今日 ') + slot.start_time + ' ' + verb : '';
@@ -104,7 +107,7 @@ export function describeHud(run: RunStatusResult, alert: ActiveAlert | null, sch
   if (base.isCriticalAlert) return { ...base, detail: title || '需处理', ticker: alert?.title || '请召回主屏处理异常' };
   if (run.phase === 'paused') {
     const reason = formatPauseReason(run.pause_reason).replace(/^已暂停\s*·?\s*/, '');
-    return { ...base, detail: reason || title || '等待恢复', ticker: reason ? title : step };
+    return { ...base, detail: reason || title || '等待恢复', ticker: reason ? title : '' };
   }
   if (run.phase === 'stopping') return { ...base, detail: title || '正在收尾', ticker: '' };
   if (run.phase === 'running') {
@@ -117,7 +120,8 @@ export function describeHud(run: RunStatusResult, alert: ActiveAlert | null, sch
     }
     const label = run.hosting_mode === 'combined' ? '招呼 + 回复'
       : ['greeting_only', 'greeting'].includes(run.hosting_mode ?? '') ? '打招呼中' : base.label;
-    return { ...base, label, detail: title || '正在准备岗位', ticker: step };
+    return { ...base, label, detail: title || '正在准备岗位',
+      ticker: step.includes('暂停') || step === '待机中' ? '' : step };
   }
   if (plan) {
     const waiting = { ...base, tone: 'scheduled' as const, ticker: '' };
@@ -127,7 +131,7 @@ export function describeHud(run: RunStatusResult, alert: ActiveAlert | null, sch
     if (plan.active) return { ...waiting, label: '准备启动', detail: plan.mode_label || '等待托管' };
     return { ...waiting, label: '定时待机', detail: next || '请添加时段', ticker: plan.next_slot?.mode_label || '' };
   }
-  return { ...base, detail: title || '等待开始托管', ticker: step };
+  return { ...base, detail: title || '等待开始托管', ticker: '' };
 }
 
 export interface HudBarAppProps {
@@ -150,6 +154,7 @@ export function HudBarApp({
     initialAlert ?? initialRunStatus?.active_alert ?? null,
   );
   const [schedule, setSchedule] = useState(initialScheduleStatus);
+  const [health, setHealth] = useState(initialRunStatus?.health);
   const [expanded, setExpanded] = useState<boolean>(initialExpanded);
   const [viewportHeight, setViewportHeight] = useState<number>(() => {
     if (typeof initialViewportHeight === 'number') return initialViewportHeight;
@@ -160,6 +165,8 @@ export function HudBarApp({
   });
   const [busy, setBusy] = useState<string | null>(null);
   const lastPeekedAlertKeyRef = useRef<string | null>(null);
+  // Ignore reads started before a newer run event or a completed control action.
+  const runRevision = useRef(0);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -178,22 +185,28 @@ export function HudBarApp({
   useEffect(() => {
     let active = true;
 
+    let readSequence = 0;
+    let lastRead = 0;
     const hydrate = async () => {
+      const revision = runRevision.current;
       const [runRes, anomalyRes, hudStateRes] = await Promise.allSettled([
-        ipc.runStatus(),
+        ipc.hudRunStatus(),
         ipc.getAnomalyStatus(),
         ipc.getHudBarState(),
       ]);
       if (!active) return;
-      if (runRes.status === 'fulfilled') {
+      if (runRes.status === 'fulfilled' && lastRead === 0) {
+        setHealth(runRes.value.health);
         const norm = normalizeRunStatus(
           runRes.value as unknown as Partial<RunStatusResult> & Record<string, unknown>,
           INITIAL_HUD_RUN,
         );
-        setRunStatus(norm);
-        if (norm.active_alert) setActiveAlert(norm.active_alert);
+        if (revision === runRevision.current) {
+          setRunStatus(norm);
+          if (norm.active_alert) setActiveAlert(norm.active_alert);
+        }
       }
-      if (anomalyRes.status === 'fulfilled' && anomalyRes.value.active_alert) {
+      if (revision === runRevision.current && lastRead === 0 && anomalyRes.status === 'fulfilled' && anomalyRes.value.active_alert) {
         setActiveAlert(normalizeHealthAlert(anomalyRes.value.active_alert));
       }
       if (hudStateRes.status === 'fulfilled' && typeof hudStateRes.value?.expanded === 'boolean') {
@@ -212,6 +225,7 @@ export function HudBarApp({
         },
         onRunState: (st) => {
           if (!active) return;
+          runRevision.current++;
           setRunStatus((prev) => {
             const norm = normalizeRunStatus(
               st as unknown as Partial<RunStatusResult> & Record<string, unknown>,
@@ -249,10 +263,15 @@ export function HudBarApp({
 
     // Periodic lightweight sync in case HUD opened mid-run
     const timer = window.setInterval(() => {
+      const revision = runRevision.current;
+      const read = ++readSequence;
       void ipc
-        .runStatus()
+        .hudRunStatus()
         .then((st) => {
-          if (!active) return;
+          if (!active || read <= lastRead) return;
+          lastRead = read;
+          setHealth(st.health);
+          if (revision !== runRevision.current) return;
           setRunStatus((prev) => {
             const norm = normalizeRunStatus(
               st as unknown as Partial<RunStatusResult> & Record<string, unknown>,
@@ -297,11 +316,25 @@ export function HudBarApp({
   }, [expanded, runStatus.phase]);
 
   const resolved = describeHud(runStatus, activeAlert, schedule);
-  const { tone: statusTone, label: statusText, isCriticalAlert } = resolved;
+  const { tone: statusTone, label: statusText, detail: jobLabel, isCriticalAlert } = resolved;
   const isRunning = runStatus.phase === 'running';
   const isPaused = runStatus.phase === 'paused';
-  const estimate = isCriticalAlert ? null : greetingEstimate(runStatus);
-  const timeHint = estimate?.replyState ? ' · ' + estimate.label : estimate ? ' · 剩余 ' + estimate.left + ' 人 · ' + estimate.label : '';
+  const progress = isCriticalAlert ? null : isPaused && runStatus.hosting_mode === 'reply_only'
+    ? { label: '回复已暂停', replyState: 'paused', percent: 100, sweeping: false,
+        left: 0, target: 0, completed: 0, duration: '' }
+    : greetingEstimate(runStatus);
+  const showRemainingOnly = isPaused && progress && progress.left > 0 && !progress.duration;
+  const estimate = showRemainingOnly
+    ? { ...progress, label: '剩余 ' + progress.left + ' 人' } : progress;
+  const phaseText = isRunning && !isCriticalAlert ? '运行中' : statusText;
+  const timeHint = !estimate || estimate.replyState === 'paused' ? ''
+    : estimate.replyState || showRemainingOnly ? ' · ' + estimate.label
+    : ' · 剩余 ' + estimate.left + ' 人 · ' + estimate.label;
+  const elapsed = useElapsedLabel(runStatus);
+  const showElapsed = isRunning || isPaused;
+  const elapsedHint = showElapsed ? ' · 已运行 ' + elapsed : '';
+  const progressHint = phaseText + timeHint + elapsedHint;
+  const stripHint = [phaseText, statusText !== phaseText ? statusText : '', jobLabel].filter(Boolean).join(' · ') + timeHint + elapsedHint;
 
   // Trigger a brief non-blocking peek expansion once per distinct critical red alert,
   // after which Rust automatically re-collapses to the top-edge hairline strip.
@@ -338,7 +371,9 @@ export function HudBarApp({
   const handleTogglePause = async () => {
     setBusy('pause');
     try {
+      runRevision.current++;
       const next = isPaused ? await ipc.runResume() : await ipc.runPause();
+      runRevision.current++;
       setRunStatus((prev) =>
         normalizeRunStatus(
           next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
@@ -352,7 +387,12 @@ export function HudBarApp({
     }
   };
 
+  const canRestore = isCriticalAlert || runStatus.on_secondary_display;
   const handleRestorePrimary = async () => {
+    if (!canRestore) {
+      await ipc.setHudBarVisible(false);
+      return;
+    }
     setBusy('restore');
     try {
       if (isCriticalAlert) {
@@ -373,8 +413,11 @@ export function HudBarApp({
   const handleClearHudReminders = async () => {
     setBusy('clear_reminders');
     try {
+      const revision = runRevision.current;
       const res = await ipc.remindersClearManual('all');
+      if (revision !== runRevision.current) return;
       if (res.run_status) {
+        runRevision.current++;
         setRunStatus((prev) =>
           normalizeRunStatus(
             res.run_status as unknown as Partial<RunStatusResult> & Record<string, unknown>,
@@ -396,7 +439,6 @@ export function HudBarApp({
 
   const reviewUnreadCount = runStatus.stats.review_unread ?? runStatus.stats.review ?? runStatus.stats.takeover;
   const totalManualReminders = reviewUnreadCount + (runStatus.stats.pending_takeover ?? 0);
-  const jobLabel = resolved.detail;
   const rawTickerText = resolved.ticker;
   const normalizedStatusLabel = statusText.trim();
   const normalizedTicker = rawTickerText.trim();
@@ -415,8 +457,8 @@ export function HudBarApp({
         data-hud-tone={statusTone}
         role="status"
         aria-live="polite"
-        aria-label={`${statusText} · ${jobLabel}${timeHint}（鼠标移入展开悬浮看板）`}
-        title={`${statusText} · ${jobLabel}${timeHint}（移入展开）`}
+        aria-label={`${stripHint}（鼠标移入展开悬浮看板）`}
+        title={`${stripHint}（移入展开）`}
         onMouseEnter={handlePointerEnter}
         onMouseLeave={handlePointerLeave}
       >
@@ -445,14 +487,30 @@ export function HudBarApp({
       onMouseEnter={handlePointerEnter}
       onMouseLeave={handlePointerLeave}
     >
-      <div className="hud-capsule__left">
+      <div className="hud-health" title="简历取本轮最近 20 份，回复按本次客户端运行期间的发送请求统计，异常包含未确认和中断">
+        {showElapsed && (
+          <span className="hud-elapsed" role="timer" aria-live="off" title="本轮托管累计运行时长，不含暂停时间">
+            已运行 <b>{elapsed}</b>
+          </span>
+        )}
+        <span>简历均耗 <b>{health?.average == null ? '—' : health.average + ' 秒'}</b></span>
+        <span>回复成功率 <b>{health?.rate == null ? '—' : health.rate + '%'}</b></span>
+        <span>待回复 <b>{health?.pending ?? '—'}</b></span>
+        <span>异常 <b>{health?.errors ?? '—'}</b></span>
+        {health?.stage && runStatus.phase !== 'paused' && !isCriticalAlert && (
+          <span className="hud-health-step" data-slow={health.seconds >= 30}>
+            {health.seconds >= 30 ? '耗时较长 · ' : ''}{health.stage} {health.seconds} 秒
+          </span>
+        )}
+      </div>
+      <div className="hud-capsule__left" title={estimate ? progressHint : undefined}>
         <span
           className={`hud-led hud-led--${statusTone}`} data-reply={estimate?.replyState}
           data-testid="hud-expanded-status-indicator"
         />
         <span className="hud-status-label">{statusText}</span>
         <span className="hud-sep" aria-hidden="true">·</span>
-        <span className="hud-job-title" title={jobLabel}>
+        <span className="hud-job-title" title={isRunning || isPaused ? phaseText + ' · ' + jobLabel : jobLabel}>
           {jobLabel}
         </span>
       </div>
@@ -477,7 +535,7 @@ export function HudBarApp({
       </div>
 
       {estimate && (
-        <div className="hud-estimate" title={normalizedTicker + timeHint}>
+        <div className="hud-estimate" title={progressHint}>
           <span>{estimate.label}</span>
           <GreetingProgress estimate={estimate} />
         </div>
@@ -520,10 +578,10 @@ export function HudBarApp({
           className={`hud-btn ${isCriticalAlert ? 'hud-btn--alert' : 'hud-btn--primary'}`}
           disabled={busy !== null}
           onClick={() => void handleRestorePrimary()}
-          title={isCriticalAlert ? '将 BOSS 召回主屏处理异常' : '切回主屏并恢复侧栏'}
+          title={isCriticalAlert ? '将 BOSS 召回主屏处理异常' : canRestore ? '切回主屏并恢复侧栏' : '收起悬浮看板'}
         >
-          {isCriticalAlert ? <RotateCcw size={11} /> : <Monitor size={11} />}
-          <span>{isCriticalAlert ? '召回主屏处理' : '切回主屏'}</span>
+          {isCriticalAlert ? <RotateCcw size={11} /> : canRestore ? <Monitor size={11} /> : <ChevronUp size={11} />}
+          <span>{isCriticalAlert ? '召回主屏处理' : canRestore ? '切回主屏' : '收起悬浮'}</span>
         </button>
       </div>
     </div>

@@ -50,6 +50,7 @@ import secrets_dpapi
 from chat_archive import ChatArchive, archive_id
 from candidate_names import CandidateNames
 import state_paths
+from reply_fallback_cache import FallbackCache
 from resume_image import encode_review_image
 from resume_parser import REVIEW_CONFIDENCE
 
@@ -85,6 +86,7 @@ VALID_STAGE_NAMES = frozenset({
     "capture_ocr",
     "rule_score",
     "ai_review",
+    "min_view_wait",
     "greet_click_verify",
 })
 
@@ -124,6 +126,7 @@ _RETRY_SENSITIVE_KEYS = frozenset({
     "deepseek_api_key",
     "saved_password",
     "platform_saved_password",
+    "platform_recent_accounts",
     "platform_access_token",
     "private_key",
     "x-api-key",
@@ -184,6 +187,7 @@ _SESSION_DPAPI_FIELDS = (
     "platform_offline_mode",
     "platform_saved_username",
     "platform_saved_password",
+    "platform_recent_accounts",
     "platform_remember_password",
     "platform_auto_login",
     "platform_auto_launch_boss",
@@ -933,6 +937,9 @@ class PlatformClient:
         else:
             self._wordbook_versions_path = state_paths.wordbook_versions_path()
 
+        self.fallback_cache = FallbackCache(
+            self, self._retry_queue_path.with_name("reply_fallbacks") if self._retry_queue_path else None
+        )
         self._max_retry_queue = max(10, int(max_retry_queue))
         self._max_retry_queue_bytes = max(4096, int(max_retry_queue_bytes))
         self._max_asset_persist_bytes = max(0, int(max_asset_persist_bytes))
@@ -983,6 +990,8 @@ class PlatformClient:
             data = self._store.load()
         except Exception:
             data = {}
+        self._mapping_owner = str(data.get("platform_mapping_owner") or "")
+        self._mapping_username = str(data.get("platform_saved_username") or "")
         raw_mapping = _safe_json_loads(data.get("platform_active_mapping_json", ""))
         self._active_mapping = dict(raw_mapping) if isinstance(raw_mapping, dict) and raw_mapping else None
         raw_daily_map = _safe_json_loads(data.get("platform_daily_mappings_json", ""))
@@ -1037,6 +1046,17 @@ class PlatformClient:
             self._base_url = DEFAULT_PLATFORM_BASE_URL
             self._base_url_custom = False
 
+        self._recent_accounts: dict[str, str] = {}
+        try:
+            history = json.loads(data.get("platform_recent_accounts") or "{}")
+            if history.get("server") == self._base_url:
+                self._recent_accounts = {u: p for u, p in list(history["accounts"].items())[:10]
+                                         if u and isinstance(p, str)}
+        except (ValueError, TypeError, KeyError, AttributeError):
+            pass
+        if self._saved_username:
+            self._recent_accounts[self._saved_username] = self._saved_password
+
         # Clear obsolete platform session fields without touching other stored credentials.
         if migrated_legacy_default or any(data.get(key) for key in _LEGACY_PLATFORM_SESSION_FIELDS):
             try:
@@ -1044,11 +1064,28 @@ class PlatformClient:
             except Exception:
                 pass
 
+    def _clear_job_state(self):
+        self._daily_mappings.clear()
+        self._job_sort_order.clear()
+        self._active_mapping = self._active_wordbook = None
+        self._mapping_owner = self._mapping_username = ""
+
+    def _bind_mapping_owner(self, base, user, username):
+        if base != self._base_url:
+            self._recent_accounts.clear()
+        owner = archive_id("platform-jobs", base, str(user.get("id") or ""), username)
+        # Upgrade legacy local mappings only for the same saved login and server.
+        if (self._mapping_owner != owner if self._mapping_owner else
+                (base != self._base_url or not self._mapping_username or self._mapping_username != username)):
+            self._clear_job_state()
+        self._mapping_owner, self._mapping_username = owner, username
+
     def _persist_session(self) -> None:
         patch = {
             **dict.fromkeys(_LEGACY_PLATFORM_SESSION_FIELDS, ""),
             "platform_base_url": self._base_url,
             "platform_base_url_custom": "1" if self._base_url_custom else "",
+            "platform_mapping_owner": self._mapping_owner,
             "platform_active_mapping_json": (
                 json.dumps(self._active_mapping, ensure_ascii=False) if self._active_mapping else ""
             ),
@@ -1058,6 +1095,7 @@ class PlatformClient:
             "platform_job_sort_order_json": (
                 json.dumps(self._job_sort_order, ensure_ascii=False) if self._job_sort_order else ""
             ),
+            "platform_recent_accounts": json.dumps({"server": self._base_url, "accounts": self._recent_accounts}),
             "platform_saved_username": self._saved_username,
             "platform_saved_password": self._saved_password if self._remember_password else "",
             "platform_remember_password": "1" if self._remember_password else "0",
@@ -1198,8 +1236,11 @@ class PlatformClient:
 
     def _bind_login_server(self, normalized: str) -> None:
         if normalized != self._base_url:
+            self._clear_job_state()
             self._reply_session_revision += 1
             self._saved_password = ""
+            self._saved_username = ""
+            self._recent_accounts.clear()
             self._access_token = ""
             self._user = self._ai_profile = self._rag_profile = self._rag_runtime = None
         self._base_url = normalized
@@ -1218,6 +1259,8 @@ class PlatformClient:
             return {
                 "remember_password": bool(self._remember_password),
                 "auto_launch_boss": bool(self._auto_launch_boss),
+                "recent_accounts": [{"username": u, "has_saved_password": bool(p)}
+                                    for u, p in self._recent_accounts.items()],
                 "saved_username": self._saved_username,
                 "has_saved_password": bool(self._remember_password and self._saved_username and self._saved_password),
             }
@@ -1228,9 +1271,13 @@ class PlatformClient:
         remember_password: bool | None = None,
         auto_launch_boss: bool | None = None,
         clear_saved_password: bool = False,
+        username: str | None = None,
     ) -> dict[str, Any]:
         with self._lock:
-            if remember_password is not None:
+            selected = self._saved_username if username is None else username.strip()
+            if remember_password is False and selected in self._recent_accounts:
+                self._recent_accounts[selected] = ""
+            if remember_password is not None and selected == self._saved_username:
                 self._remember_password = bool(remember_password)
                 if not self._remember_password:
                     self._saved_password = ""
@@ -1238,6 +1285,8 @@ class PlatformClient:
                 self._auto_launch_boss = bool(auto_launch_boss)
             if clear_saved_password:
                 self._saved_password = ""
+                if self._saved_username:
+                    self._recent_accounts[self._saved_username] = ""
             self._persist_session()
             return self.login_prefs()
 
@@ -1398,9 +1447,34 @@ class PlatformClient:
             token, stamp = self._access_token, self.reply_session_stamp()
             due = time.monotonic() - self._login_time >= 11 * 3600
         # Validate before proactive renewal so revoked sessions stay revoked.
-        self._request_json("GET", "/auth/me", timeout_seconds=8)
-        if due:
-            self._renew_desktop(stamp, token)
+        try:
+            self._request_json("GET", "/auth/me", timeout_seconds=8, expected_revision=stamp[1])
+            if due:
+                self._renew_desktop(stamp, token)
+        except PlatformClientError as exc:
+            if exc.status_code == 401 and not exc.retryable:
+                with self._lock:
+                    # A newer successful login always wins over a late 401.
+                    if self.reply_session_stamp() != stamp or self._access_token != token:
+                        return
+                    if exc.code == "session_expired" and time.monotonic() < self._renew_after < float("inf"):
+                        raise PlatformClientError("登录续期等待网络恢复", code="network_error", retryable=True) from exc
+                    self._reply_session_revision += 1
+                    self._access_token = ""
+                    self._user = self._ai_profile = self._rag_profile = self._rag_runtime = None
+                    self._logging_out = True
+                self._notice_event("session_invalid")
+            raise
+        with self._lock:
+            if self.reply_session_stamp() == stamp:
+                self._verified_session = (stamp, time.monotonic())
+
+    def verify_schedule_session(self):
+        with self._lock:
+            stamp, checked = getattr(self, "_verified_session", (None, 0))
+            if stamp == self.reply_session_stamp() and time.monotonic() - checked < 60:
+                return
+        self.maintain_session()
 
     def session_monitor(self, stop: threading.Event) -> None:
         delay = backoff = 5
@@ -1594,20 +1668,15 @@ class PlatformClient:
     ) -> dict[str, Any]:
         uname = str(username or "").strip()
         pwd = str(password or "")
-        if not pwd and use_saved_password:
-            with self._lock:
-                if (
-                    self._remember_password
-                    and self._saved_password
-                    and (not base_url or normalize_base_url(base_url) == self._base_url)
-                    and (not uname or uname == self._saved_username)
-                ):
+        with self._lock:
+            target_base = normalize_base_url(base_url) if base_url else (self._base_url or DEFAULT_PLATFORM_BASE_URL)
+            if not pwd and use_saved_password:
+                if remember_password is not False and target_base == self._base_url:
                     uname = uname or self._saved_username
-                    pwd = self._saved_password
+                    pwd = self._recent_accounts.get(uname, "")
         if not uname or not pwd:
             raise ValueError("username_and_password_required")
 
-        target_base = normalize_base_url(base_url) if base_url else (self.base_url or DEFAULT_PLATFORM_BASE_URL)
         if not target_base:
             raise ValueError("platform_base_url_required")
 
@@ -1635,6 +1704,7 @@ class PlatformClient:
         rag_obj = _normalize_rag_profile(raw_rag)
         rag_rt = _extract_rag_runtime(raw_rag)
         with self._lock:
+            self._bind_mapping_owner(target_base, user_obj, uname)
             self._base_url = target_base
             self._base_url_custom = target_base != DEFAULT_PLATFORM_BASE_URL
             self._reply_session_revision += 1
@@ -1652,6 +1722,9 @@ class PlatformClient:
             if auto_launch_boss is not None:
                 self._auto_launch_boss = bool(auto_launch_boss)
             self._saved_username = uname
+            self._recent_accounts.pop(uname, None)
+            self._recent_accounts = {uname: pwd if self._remember_password else "",
+                                     **dict(list(self._recent_accounts.items())[:9])}
             if self._remember_password:
                 self._saved_password = pwd
             else:
@@ -1728,6 +1801,7 @@ class PlatformClient:
         rag_obj = _normalize_rag_profile(raw_rag)
         rag_rt = _extract_rag_runtime(raw_rag)
         with self._lock:
+            self._bind_mapping_owner(target_base, user_obj, uname)
             self._base_url = target_base
             self._base_url_custom = target_base != DEFAULT_PLATFORM_BASE_URL
             self._reply_session_revision += 1
@@ -1745,6 +1819,9 @@ class PlatformClient:
             if auto_launch_boss is not None:
                 self._auto_launch_boss = bool(auto_launch_boss)
             self._saved_username = uname
+            self._recent_accounts.pop(uname, None)
+            self._recent_accounts = {uname: pwd if self._remember_password else "",
+                                     **dict(list(self._recent_accounts.items())[:9])}
             if self._remember_password:
                 self._saved_password = pwd
             else:
@@ -1761,7 +1838,8 @@ class PlatformClient:
         return out
 
     def me(self) -> dict[str, Any]:
-        resp = self._request_json("GET", "/auth/me", auth_required=True)
+        stamp = self.reply_session_stamp()
+        resp = self._request_json("GET", "/auth/me", auth_required=True, expected_revision=stamp[1])
         user_obj = _normalize_user(resp.get("user"))
         ai_obj = _normalize_ai_profile(
             resp.get("ai_profile") or (resp.get("user") or {}).get("ai_engine")
@@ -1770,7 +1848,11 @@ class PlatformClient:
         rag_obj = _normalize_rag_profile(raw_rag)
         rag_rt = _extract_rag_runtime(raw_rag)
         with self._lock:
+            if stamp != self.reply_session_stamp():
+                raise PlatformClientError("登录状态已变化", code="session_changed")
             if user_obj is not None:
+                if self._user and user_obj.get("id") != self._user.get("id"):
+                    raise PlatformClientError("登录用户不一致", code="session_changed")
                 previous_owner = self.candidate_name_scope()
                 self._user = user_obj
                 if self.candidate_name_scope() != previous_owner:
@@ -1803,10 +1885,11 @@ class PlatformClient:
             self._ai_profile = None
             self._rag_profile = None
             self._rag_runtime = None
-            self._active_mapping = None
-            self._active_wordbook = None
+            self._clear_job_state()
             if clear_saved_password:
                 self._saved_password = ""
+                if self._saved_username:
+                    self._recent_accounts[self._saved_username] = ""
             self._persist_session()
             out = self.status()
         out["ok"] = True
@@ -2001,11 +2084,12 @@ class PlatformClient:
         if interested_count is not None:
             payload["interested_count"] = max(0, int(interested_count))
 
+        stamp = self.reply_session_stamp()
         try:
-            resp = self._request_json("POST", "/mappings/daily", body=payload, auth_required=True)
+            resp = self._request_json("POST", "/mappings/daily", body=payload, auth_required=True, expected_revision=stamp[1])
         except PlatformClientError as exc:
             if exc.status_code in (404, 405):
-                resp = self._request_json("POST", "/mappings", body=payload, auth_required=True)
+                resp = self._request_json("POST", "/mappings", body=payload, auth_required=True, expected_revision=stamp[1])
             else:
                 raise
         record = dict(resp)
@@ -2029,6 +2113,8 @@ class PlatformClient:
             if meta_key in payload:
                 record.setdefault(meta_key, payload[meta_key])
         with self._lock:
+            if stamp != self.reply_session_stamp():
+                raise PlatformClientError("登录状态已变化", code="session_changed")
             prev = dict(self._daily_mappings.get(title) or {})
             for keep_key in ("auto_greet", "greet_target", "cloud_job_name", "boss_job_key"):
                 if keep_key in prev and keep_key not in record:
@@ -2053,6 +2139,7 @@ class PlatformClient:
     ) -> dict[str, Any]:
         """Batch upsert today's BOSS-to-cloud job mappings with live job metrics via ``POST /api/v1/mappings/batch``."""
         target_date = str(mapping_date or _china_today_iso()).strip()
+        mapping_owner = self.candidate_name_scope()
         default_label = str(boss_account_label or "").strip() or "当前BOSS账号"
         normalized: list[dict[str, Any]] = []
         for raw in items or []:
@@ -2101,12 +2188,13 @@ class PlatformClient:
             "items": normalized,
         }
         try:
-            resp = self._request_json("POST", "/mappings/batch", body=body, auth_required=True)
+            resp = self._request_json("POST", "/mappings/batch", body=body, auth_required=True,
+                                      candidate_owner=mapping_owner or None)
             resp_items = resp.get("items") if isinstance(resp.get("items"), list) else normalized
         except PlatformClientError as exc:
             if exc.status_code not in (404, 405):
                 if enqueue_on_failure and exc.retryable:
-                    self._enqueue_retry("daily_mappings_batch", body, str(exc))
+                    self._enqueue_retry("daily_mappings_batch", body, str(exc), candidate_owner=mapping_owner)
                     return {"ok": False, "queued": True, "count": 0, "error": str(exc), "code": exc.code}
                 raise
             resp_items = []
@@ -2131,6 +2219,8 @@ class PlatformClient:
             resp = {"ok": True, "count": len(resp_items), "items": resp_items}
 
         with self._lock:
+            if mapping_owner != self.candidate_name_scope():
+                raise PlatformClientError("岗位同步账号已切换", code="candidate_owner_changed")
             for item in resp_items:
                 if isinstance(item, dict) and item.get("boss_published_title") and item.get("job_id") is not None:
                     t_key = str(item["boss_published_title"]).strip()
@@ -2200,6 +2290,7 @@ class PlatformClient:
         """Fetch today's BOSS-to-cloud job mappings (merges cloud response with local cache)."""
         target_date = str(mapping_date or _china_today_iso()).strip()
         source = "local_cache"
+        stamp = self.reply_session_stamp()
         if self.is_authenticated and not self._offline_mode:
             try:
                 resp = self._request_json(
@@ -2212,6 +2303,8 @@ class PlatformClient:
                     resp.get("data") if isinstance(resp.get("data"), list) else []
                 )
                 with self._lock:
+                    if stamp != self.reply_session_stamp():
+                        raise PlatformClientError("登录状态已变化", code="session_changed")
                     for item in raw_items:
                         if not isinstance(item, dict):
                             continue
@@ -3029,12 +3122,13 @@ class PlatformClient:
             item.setdefault("event_time", _utc_now_iso())
             normalized.append(item)
         body = {"events": normalized}
+        owner = self.candidate_name_scope()
         try:
-            resp = self._request_json("POST", "/telemetry/events/batch", body=body, auth_required=True)
+            resp = self._request_json("POST", "/telemetry/events/batch", body=body, auth_required=True, candidate_owner=owner or None)
             return {"ok": True, "queued": False, **resp}
         except PlatformClientError as exc:
             if enqueue_on_failure and exc.retryable:
-                self._enqueue_retry("telemetry_events", body, str(exc))
+                self._enqueue_retry("telemetry_events", body, str(exc), candidate_owner=owner)
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
 
@@ -3655,6 +3749,7 @@ class PlatformClient:
         exchanged_wechat: str | None = None,
         exchanged_phone: str | None = None,
         exchanged_resume: str | None = None,
+        timeout_seconds: float | None = None,
         enqueue_on_failure: bool = True,
         candidate_owner: str | None = None,
     ) -> dict[str, Any]:
@@ -3730,13 +3825,13 @@ class PlatformClient:
                 body[s_key] = clean_s
                 extra_exchange_keys.append(s_key)
         try:
-            resp = self._request_json("POST", "/chats/ingest", body=body, auth_required=True,
+            resp = self._request_json("POST", "/chats/ingest", body=body, auth_required=True, timeout_seconds=timeout_seconds,
                                       candidate_owner=candidate_owner)
             return {"ok": True, "queued": False, **resp}
         except PlatformClientError as exc:
             if exc.status_code == 422 and extra_exchange_keys and "extra" in str(exc.detail or "").lower():
                 stripped_body = {k: v for k, v in body.items() if k not in extra_exchange_keys}
-                resp = self._request_json("POST", "/chats/ingest", body=stripped_body, auth_required=True,
+                resp = self._request_json("POST", "/chats/ingest", body=stripped_body, auth_required=True, timeout_seconds=timeout_seconds,
                                           candidate_owner=candidate_owner)
                 return {"ok": True, "queued": False, **resp}
             if enqueue_on_failure and exc.retryable:
@@ -3886,11 +3981,12 @@ class PlatformClient:
                 return {"ok": False, "queued": True, "error": str(exc), "code": exc.code}
             raise
 
-    def submit_error_report(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def submit_error_report(self, payload: dict[str, Any], *, candidate_owner=None) -> dict[str, Any]:
         """Submit a strictly sanitized error report to ``POST /api/v1/error-reports``."""
         if not isinstance(payload, dict) or not str(payload.get("title") or "").strip():
             raise ValueError("error_report_title_required")
-        return self._request_json("POST", "/error-reports", body=payload, auth_required=True)
+        return self._request_json("POST", "/error-reports", body=payload, auth_required=True,
+                                  candidate_owner=candidate_owner)
 
     @staticmethod
     def _sanitize_boss_history_error_detail(exc: PlatformClientError) -> str:
@@ -4454,9 +4550,18 @@ class PlatformClient:
         except OSError:
             pass
 
-    def _enqueue_retry(self, kind: str, payload: dict[str, Any], error: str, *, candidate_owner: str = "") -> None:
+    def _enqueue_retry(self, kind: str, payload: dict[str, Any], error: str, *, candidate_owner: str | None = None) -> None:
         clean_error = _scrub_retry_text(error, max_length=300)
         with self._lock:
+            if candidate_owner is None and kind in ("daily_mapping", "daily_mappings_batch", "telemetry_events"):
+                candidate_owner = self.candidate_name_scope()
+            if kind == "candidate_asset":
+                size = len(payload.get("image_bytes") or b"")
+                used = sum(len(t.payload.get("image_bytes") or b"") for t in self._retry_queue
+                           if t.kind == "candidate_asset")
+                if used + size > 16 * 1024 * 1024:
+                    raise PlatformClientError("离线截图达到 16 MiB 上限，已保留结构化记录",
+                                              code="asset_queue_full")
             self._retry_queue.append(
                 _RetryTask(
                     kind=kind,
@@ -4464,7 +4569,7 @@ class PlatformClient:
                     attempts=1,
                     next_retry_at=0.0,
                     last_error=clean_error,
-                    candidate_owner=candidate_owner,
+                    candidate_owner=candidate_owner or "",
                 )
             )
             self._persist_retry_queue()
@@ -4546,7 +4651,12 @@ class PlatformClient:
                     self._notice_event("stale")
                     dropped += 1
                     continue
-                if task.kind in ("candidates_batch", "candidate_asset", "chat_ingest", "unanswered_question", "xiaoba"):
+                if task.kind in ("daily_mapping", "daily_mappings_batch", "telemetry_events") and not task.candidate_owner:
+                    # Legacy records have no provable owner. Never upload them as a different user.
+                    dropped += 1
+                    continue
+                if task.kind in ("telemetry_events", "candidates_batch", "candidate_asset", "chat_ingest", "unanswered_question", "xiaoba", "semantic_receipt",
+                                 "daily_mapping", "daily_mappings_batch"):
                     if not task.candidate_owner or task.candidate_owner != self.candidate_name_scope():
                         deferred_tasks.append(task)
                         deferred += 1
@@ -4560,7 +4670,7 @@ class PlatformClient:
                 processed += 1
                 try:
                     if task.kind == "telemetry_events":
-                        self._request_json("POST", "/telemetry/events/batch", body=task.payload, auth_required=True)
+                        self._request_json("POST", "/telemetry/events/batch", body=task.payload, auth_required=True, candidate_owner=task.candidate_owner)
                     elif task.kind == "candidates_batch":
                         self.upload_candidates_batch(task.payload["records"], enqueue_on_failure=False,
                                                      candidate_owner=task.candidate_owner)
@@ -4577,6 +4687,9 @@ class PlatformClient:
                             enqueue_on_failure=False,
                             candidate_owner=task.candidate_owner,
                         )
+                    elif task.kind == "semantic_receipt":
+                        self.hosting_request("POST", "/knowledge/semantic-fallbacks/receipt",
+                                             candidate_owner=task.candidate_owner, body=task.payload)
                     elif task.kind == "xiaoba":
                         self._send_notice(task.payload, task.candidate_owner)
                     elif task.kind == "chat_ingest":
@@ -4590,13 +4703,13 @@ class PlatformClient:
                             dropped += 1
                             continue
                     elif task.kind == "daily_mappings_batch":
-                        self._request_json("POST", "/mappings/batch", body=task.payload, auth_required=True)
+                        self._request_json("POST", "/mappings/batch", body=task.payload, auth_required=True, candidate_owner=task.candidate_owner)
                     elif task.kind == "daily_mapping":
                         try:
-                            self._request_json("POST", "/mappings/daily", body=task.payload, auth_required=True)
+                            self._request_json("POST", "/mappings/daily", body=task.payload, auth_required=True, candidate_owner=task.candidate_owner)
                         except PlatformClientError as map_exc:
                             if map_exc.status_code in (404, 405):
-                                self._request_json("POST", "/mappings", body=task.payload, auth_required=True)
+                                self._request_json("POST", "/mappings", body=task.payload, auth_required=True, candidate_owner=task.candidate_owner)
                             else:
                                 raise
                     else:
@@ -4607,7 +4720,13 @@ class PlatformClient:
                     if exc.code == "candidate_owner_changed":
                         deferred_tasks.append(task)
                         deferred += 1
-                    elif exc.retryable or exc.status_code == 401:
+                    elif exc.status_code == 401:
+                        # Authentication failures do not consume data upload attempts.
+                        deferred_tasks.append(task)
+                        deferred += 1
+                        task.next_retry_at = time.time() + 60
+                        break
+                    elif exc.retryable:
                         task.attempts += 1
                         task.last_error = _scrub_retry_text(str(exc), max_length=300)
                         if task.attempts <= DEFAULT_MAX_RETRY_ATTEMPTS:
@@ -4673,6 +4792,8 @@ class PlatformTelemetryReporter:
         self._candidate_owner = (
             candidate_owner if candidate_owner is not None else (candidate_scope() if candidate_scope else "")
         )
+        self._frame_lock = threading.Lock()
+        self._pending_frame_bytes = 0
         self._clock_lock = threading.Lock()
         self._running_since: float | None = None
         self._whole_seconds = 0
@@ -4691,11 +4812,21 @@ class PlatformTelemetryReporter:
     def _enqueue(self, action: str, payload: dict[str, Any]) -> bool:
         if self._closed.is_set() or not self.client.is_authenticated or self.client.offline_mode:
             return False
-        try:
-            self._queue.put_nowait((action, payload))
-            return True
-        except queue.Full:
-            return False
+        frame = payload.get("capture_frame")
+        size = len(frame[0]) if frame else 0
+        with self._frame_lock:
+            stripped = self._pending_frame_bytes + size > 48 * 1024 * 1024
+            if stripped:
+                payload = {**payload, "capture_frame": None}
+                size = 0
+            try:
+                self._queue.put_nowait((action, payload))
+                self._pending_frame_bytes += size
+            except queue.Full:
+                return False
+        if stripped and self._on_warning:
+            self._on_warning("截图待上传量超过 48 MiB，本条保留结构化简历和判定，不追加截图")
+        return True
 
     def start_session(self, *, run_id: str, position: str = "", now: float | None = None,
                       running: bool = True) -> bool:
@@ -4859,7 +4990,11 @@ class PlatformTelemetryReporter:
                     except Exception:
                         pass
             finally:
+                if payload.get("capture_frame"):
+                    with self._frame_lock:
+                        self._pending_frame_bytes -= len(payload["capture_frame"][0])
                 self._queue.task_done()
+                del item, payload
 
     def _handle_task(self, action: str, payload: dict[str, Any]) -> None:
         if action == "candidate":

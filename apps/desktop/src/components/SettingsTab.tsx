@@ -112,7 +112,7 @@ export function SettingsTab({
   const [busy, setBusy] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const appVersion = hostInfo?.app_version ?? '1.6.33';
+  const appVersion = hostInfo?.app_version ?? '1.6.61';
   const releaseChannel: 'stable' | 'beta' =
     hostInfo?.release_channel === 'beta' || appVersion.includes('-beta') ? 'beta' : 'stable';
 
@@ -474,7 +474,8 @@ export function SettingsTab({
         auto_download: false,
       });
       onUpdateStateChange(res);
-      onNotify(res.message, res.ok ? 'info' : 'warn');
+      if (res.ok && res.has_update) await ipc.showUpdateWindow();
+      else onNotify(res.message, res.ok ? 'info' : 'warn');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {

@@ -76,9 +76,11 @@ describe('0.3.1-beta.21 PendingReceiptCard & ErrorReportModal sanitization', () 
           onResolve: () => {},
         }),
       );
-      assert.match(cardHtml, /有 1 条打招呼结果待确认（02:33），请先在 BOSS 确认是否已发出后再选择：/);
+      assert.match(cardHtml, /<details class="pending-receipt-card" data-testid="pending-receipt-card">/);
+      assert.match(cardHtml, /02:33/);
+      assert.match(cardHtml, /已跳过 1 条回执未确认的招呼 · 不影响托管/);
       assert.match(cardHtml, /data-testid="pending-receipt-confirm-sent"[^>]*>.*已发出，记为已招呼/);
-      assert.match(cardHtml, /data-testid="pending-receipt-confirm-not-sent"[^>]*>.*未发出，清除状态并继续/);
+      assert.match(cardHtml, /data-testid="pending-receipt-confirm-not-sent"[^>]*>.*未发出，释放名额/);
       assert.doesNotMatch(cardHtml, /greeting_receipt_pending/i);
 
       // 2) Mounted inside HostingTab (idle with pending receipt -> visible in dashboard body, never in collapsible header)
@@ -136,7 +138,7 @@ describe('0.3.1-beta.21 PendingReceiptCard & ErrorReportModal sanitization', () 
       );
       assert.match(hostingHtml, /data-testid="pending-receipt-card"/);
       assert.match(hostingHtml, /已发出，记为已招呼/);
-      assert.match(hostingHtml, /未发出，清除状态并继续/);
+      assert.match(hostingHtml, /未发出，释放名额/);
       assert.doesNotMatch(hostingHtml, /greeting_receipt_pending/i);
 
       // Must NOT appear inside any collapsible-card__header

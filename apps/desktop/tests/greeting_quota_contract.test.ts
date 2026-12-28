@@ -49,11 +49,11 @@ it('disables BOSS self-check and job fetching during hosting and re-enables both
     assert.match(running, /data-testid="step1-self-check-card"[^>]*data-open="false"/);
     assert.match(running, /data-testid="step2-job-mapping-card"[^>]*data-open="false"/);
     assert.match(paused, /data-testid="step1-self-check-card"[^>]*data-open="false"/);
-    assert.match(running, /拉取岗位/);
-    const fetchBtn = /<button([^>]*)>(?:(?!<\/button>)[\s\S])*拉取岗位<\/button>/;
+    assert.match(running, /刷新本地岗位/);
+    const fetchBtn = /<button([^>]*)>(?:(?!<\/button>)[\s\S])*刷新本地岗位<\/button>/;
     assert.match(running.match(fetchBtn)?.[1] ?? '', /\bdisabled=""/);
     assert.doesNotMatch(running.match(fetchBtn)?.[0] ?? '', /\bspin\b/);
-    assert.ok(paused.match(fetchBtn), '拉取岗位');
+    assert.ok(paused.match(fetchBtn), '刷新本地岗位');
     assert.doesNotMatch(paused.match(fetchBtn)?.[1] ?? '', /\bdisabled=""/);
     assert.doesNotMatch(running, /正在读取 BOSS 岗位/);
   } finally {

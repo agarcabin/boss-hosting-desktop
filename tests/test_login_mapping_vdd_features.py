@@ -293,6 +293,22 @@ class LoginPrefsAndDpapiManualLoginTests(unittest.TestCase):
         self.assertFalse(third.login_prefs()["has_saved_password"])
         self.assertFalse(third.is_authenticated)
 
+    def test_account_picker_isolates_saved_credentials(self):
+        session = Path(self.temp.name) / "picker.dpapi"
+        cipher = _MemoryXorCipher()
+        first = pc.PlatformClient(self.base_url, session_path=session, cipher=cipher)
+        first.login("recruiter_a", "SecretPass123!", remember_password=True)
+        first._recent_accounts["second"] = "another-test-password"
+        first._persist_session()
+        second = pc.PlatformClient(session_path=session, cipher=cipher)
+        self.assertNotIn("another-test-password", str(second.login_prefs()))
+        self.assertEqual(len(second.login_prefs()["recent_accounts"]), 2)
+        second.update_login_prefs(username="second", remember_password=False)
+        third = pc.PlatformClient(session_path=session, cipher=cipher)
+        with self.assertRaises(ValueError):
+            third.login("second", "", use_saved_password=True)
+        self.assertTrue(third.login("recruiter_a", "", use_saved_password=True)["authenticated"])
+
     def test_legacy_startup_state_cannot_authenticate_or_skip_login_gate(self):
         session = Path(self.temp.name) / "legacy_session.dpapi"
         cipher = _MemoryXorCipher()

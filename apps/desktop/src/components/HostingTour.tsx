@@ -2,8 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 const steps = [
   ['[data-testid="step1-self-check-card"] .collapsible-card__header', '先确认 BOSS 已就绪', '软件启动时会自动检查登录和在招岗位。遇到异常，展开「启动自检」，再点击「一键自检」。'],
-  ['.boss-mapping-card .collapsible-card__header', '将本机岗位对应到云端', '先核对本机岗位，再为它选择云端企业和岗位。勾选自动招呼后，填入这次要招呼的人数。'],
-  ['.xiaoba-preference', '设置时段和提醒', '在定时运行下方选择是否保持亮屏、交换联系方式时是否提醒。企微提醒需要先绑定小八。'],
+  ['.boss-mapping-card .collapsible-card__header', '将本机岗位对应到云端', '展开「岗位映射」，点击「配置」选择云端企业和岗位。勾选自动招呼后，填入这次要招呼的人数。'],
+  ['.hosting-options .collapsible-card__header', '设置时段和提醒', '展开「托管选项」设置亮屏和小八提醒。绑定企微后，可分别接收招呼进度与结果、联系方式和异常提醒。'],
   ['.step2-start-btn', '准备好再开始', '确认岗位和数量后点击「开始托管」。如果设置了定时，点击后计划才会生效。'],
   ['.hosting-actions', '随时控制托管', '底部可以暂停、继续或终止。切到副屏后，可通过悬浮看板查看招呼进度。'],
 ] as const;

@@ -432,7 +432,9 @@ describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics 
       assert.equal(computePointerDropSlot(360, [120, 220, 320]), 3);
 
       const rawFetched: BossPublishedJob[] = [
-        { key: 'boss-id:1', boss_job_key: 'boss-id:1', title: '岗位甲', status: 'active' },
+        { key: 'boss-id:1', boss_job_key: 'boss-id:1', title: '岗位甲', status: 'active',
+          company: '示例公司...', city: '示例市', salary: '5-6K', metrics_available: true,
+          viewed_me_count: 34, chatted_count: 29, interested_count: 0 },
         { key: 'boss-id:4', boss_job_key: 'boss-id:4', title: '新拉取岗位丁', status: 'active' },
         { key: 'boss-id:2', boss_job_key: 'boss-id:2', title: '岗位乙', status: 'active' },
         { key: 'boss-id:3', boss_job_key: 'boss-id:3', title: '岗位丙', status: 'active' },
@@ -492,20 +494,19 @@ describe('0.3.1-beta.23 HR 10-item summary, session defaults, real-time metrics 
           onNotify: () => {},
         }),
       );
-      assert.match(panelHtml, /拖动卡片顶部调整打招呼顺序/);
-      assert.doesNotMatch(panelHtml, /本机企业/);
-      assert.equal((panelHtml.match(/本机岗位/g) ?? []).length, 4);
-      assert.equal((panelHtml.match(/映射岗位/g) ?? []).length, 4);
-      assert.ok(panelHtml.indexOf('本机岗位') < panelHtml.indexOf('映射岗位'));
-      assert.ok(panelHtml.indexOf('映射岗位') < panelHtml.indexOf('class="boss-map-row__field-lbl">云端企业'));
+      assert.match(panelHtml, /待映射岗位优先显示/);
+      assert.doesNotMatch(panelHtml, /本机企业|示例公司|示例市|5-6K/);
+      assert.match(panelHtml, /看过我 34，沟通过 29，感兴趣 0/);
+      assert.match(panelHtml, /刷新本地岗位.*刷新云端岗位.*手动添加岗位/s);
       assert.equal((panelHtml.match(/class="boss-map-drag-handle"/g) ?? []).length, 4);
       assert.match(panelHtml, /⋮⋮/);
-      const selectors = panelHtml.match(/<button[^>]*role="combobox"[^>]*>/g) ?? [];
-      assert.equal(selectors.length, 8);
-      for (const [index, trigger] of selectors.entries()) {
-        assert.match(trigger, /aria-haspopup="listbox"/);
-        assert.match(trigger, index % 2 === 0 ? /选择云端企业/ : /选择云端岗位/);
-      }
+      const title = panelHtml.indexOf('class="boss-map-row__title"');
+      const mapping = panelHtml.indexOf('class="mapping-toggle"');
+      const handle = panelHtml.indexOf('class="boss-map-drag-handle"');
+      assert.ok(title >= 0 && title < mapping && mapping < handle);
+      assert.equal((panelHtml.match(/class="mapping-toggle" aria-expanded="false"/g) ?? []).length, 4);
+      assert.equal((panelHtml.match(/class="greet-stepper__input"/g) ?? []).length, 4);
+      assert.doesNotMatch(panelHtml, /role="combobox"/);
     } finally {
       await vite.close();
     }

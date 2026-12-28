@@ -236,6 +236,7 @@ def detect_dialog_exchange_flags(
     *,
     exchange_result: dict[str, Any] | None = None,
     existing: dict[str, Any] | None = None,
+    candidate_contacts_only: bool = False,
 ) -> dict[str, bool]:
     """Detect ``wechat_exchanged`` / ``phone_exchanged`` / ``resume_exchanged`` from all signals."""
     wechat = bool((existing or {}).get("wechat_exchanged"))
@@ -293,7 +294,8 @@ def detect_dialog_exchange_flags(
         try:
             from reply_records import extract_contacts
 
-            contacts = extract_contacts(all_items)
+            contacts = extract_contacts([m for m in all_items if m.get("role") == "candidate"]
+                                        if candidate_contacts_only else all_items)
             if (contacts.get("wechat") or {}).get("value"):
                 wechat = True
             if (contacts.get("phone") or {}).get("value"):
@@ -396,6 +398,8 @@ def evaluate_exchange_trigger(
 ) -> tuple[bool, str]:
     """Determine whether sending this reply MUST trigger the automatic contact exchange ladder."""
     gen = gen_result if isinstance(gen_result, dict) else {}
+    if gen.get("suppress_contact_exchange"):
+        return False, ""
     if gen.get("needs_verification") or gen.get("includes_fallback") or (
         isinstance(gen.get("deferred_platform_effects"), dict)
         and (
@@ -444,6 +448,7 @@ _CHAT_DIAGNOSTIC_REASONS = frozenset({
     "ok", "chat_document_missing", "chat_page_not_open", "no_open_chat_dialog", "dialog_unavailable",
     "conversation_identity_ambiguous", "conversation_identity_incomplete", "conversation_selection_mismatch",
     "conversation_row_not_clickable", "conversation_not_opened", "conversation_switch_timeout",
+    "chat_editor_missing", "chat_editor_ambiguous",
     "foreground_input_deferred",
     "conversation_mismatch", "conversation_candidate_mismatch", "conversation_job_mismatch",
     "conversation_account_mismatch",
@@ -588,6 +593,9 @@ def clear_stale_anomalies_safely(
     }
 
 
+MANUAL_COOLDOWN_SECONDS = 30
+
+
 class ElectronAutoReplyController:
     """Unified auto-reply runtime for standalone ReplyTab hosting, combined greeting loop, and force-current dialog."""
 
@@ -615,6 +623,7 @@ class ElectronAutoReplyController:
         self.boss = boss_adapter
         self.anomaly_monitor = anomaly_monitor
         self.boss_job_title_is_ambiguous: Callable[[str], bool] = lambda _title: False
+        self.mapping_owner_matches: Callable[[str], bool] = lambda _label: True
         self.boss_job_recruiting_status: Callable[[str], bool | None] = lambda _title: None
         self.platform_client = platform_client
         self.operation_counts = operation_counts
@@ -633,6 +642,8 @@ class ElectronAutoReplyController:
         self._clock = clock_fn or (lambda: datetime.now(timezone.utc))
 
         self._state_lock = threading.RLock()
+        self._reply_elapsed = 0.0
+        self._reply_running_since: float | None = None
         self._standalone_state: str = "idle"  # "idle" | "running" | "paused"
         self._run_cancel_event: threading.Event | None = None
         self._pause_event = threading.Event()
@@ -643,6 +654,18 @@ class ElectronAutoReplyController:
         self._unconfirmed_turns: dict[str, dict[str, Any]] = {}
         self._pending_retry_conversations: dict[str, dict[str, Any]] = {}
         self._pending_retry_ttl_s: float = 600.0
+        self._recovery_reviews: dict[str, dict[str, Any]] = {}
+        self._next_recovery_scan = 0.0
+        # UI operations are serialized by ui_lock. Keep only hashes, no chat bodies.
+        self._manual_turns: dict[tuple[str, str, str], tuple[list[bytes], float]] = {}
+        self._manual_until: dict[tuple[str, str, str], float] = {}
+        self._manual_pending: set[tuple[str, str, str]] = set()
+        self._input_failures = set()
+        self._uncertain_acks = set()
+        self._exhausted_turns = set()
+        self._uncertain_inbound = set()
+        self._health_attempts = self._health_success = self._health_pending = 0
+        self._health_stage = ("", 0.)
         self._pending_retry_max_attempts: int = 3
         self._failed_conversation_cooldowns: dict[str, dict[str, Any]] = {}
         self._failed_conversation_cooldown_s: float = 75.0
@@ -1490,9 +1513,19 @@ class ElectronAutoReplyController:
             self._log("info", "reply_job_diagnostic " + json.dumps(record, separators=(",", ":")),
                       update_activity=False)
 
+    prepare_chat_layout: Callable[[], bool] | None = None
+
+    def _ensure_chat_space(self) -> None:
+        if self.prepare_chat_layout and self.prepare_chat_layout():
+            # Chromium rebuilds its accessibility tree after the dock changes.
+            self._sleep(.25)
+            self.boss.detect_state(ax_timeout_s=.4)
+
     def _emit_queue_event(self, *, pending_count: int = 0, candidate_label: str | None = None) -> None:
         with self._state_lock:
             self._active_candidate_label = candidate_label
+            self._health_pending = max(0, int(pending_count))
+            self._health_stage = ("打开会话" if candidate_label else "", self._monotonic())
             st = self._standalone_state
             stats_copy = dict(self._stats)
             last_act = self._last_activity
@@ -1611,7 +1644,9 @@ class ElectronAutoReplyController:
 
         raw_candidates = list(daily_list)
         active_included = bool(active_map) and all(
-            m.get("job_id") != active_map.get("job_id") for m in raw_candidates if isinstance(m, dict)
+            m.get("job_id") != active_map.get("job_id")
+            and str(m.get("boss_published_title") or "").strip() != str(active_map.get("boss_published_title") or "").strip()
+            for m in raw_candidates if isinstance(m, dict)
         )
         if active_included:
             raw_candidates.insert(0, active_map)
@@ -1619,6 +1654,7 @@ class ElectronAutoReplyController:
         candidates = [
             m for m in raw_candidates
             if isinstance(m, dict)
+            and self.mapping_owner_matches(str(m.get("boss_account_label") or "").strip())
             and self.boss_job_recruiting_status(
                 str(m.get("boss_published_title") or m.get("job_title") or "").strip()
             ) is not False
@@ -1671,6 +1707,7 @@ class ElectronAutoReplyController:
         if clean_title:
             matches = [
                 m for m in candidates if isinstance(m, dict) and m.get("job_id") is not None
+                and str(m.get("boss_published_title") or "").strip()
                 and be._chat_job_titles_compatible(
                     str(m.get("boss_published_title") or m.get("job_title") or ""), clean_title
                 )
@@ -1730,6 +1767,20 @@ class ElectronAutoReplyController:
             "job_title": clean_title,
             "mapped_boss_title": "",
         }, reason=reason)
+
+    def _observe_semantic_exchange(self, owner, linkage, dialog, *, with_wechat=False):
+        empty = (False, False, False) if with_wechat else (False, False)
+        cache = getattr(self.platform_client, "fallback_cache", None)
+        if cache is None or not linkage.get("conversation_key"):
+            return empty
+        # Do not use the exchange ladder's click result or its historical attempt flags.
+        with contextlib.suppress(Exception):
+            flags = detect_dialog_exchange_flags(dialog, candidate_contacts_only=True)
+            return cache.remember(owner, linkage["conversation_key"],
+                                  exchanged=bool(flags["wechat_exchanged"] or dialog.get("exchanged_wechat")),
+                                  phone=bool(flags["phone_exchanged"] or dialog.get("exchanged_phone")),
+                                  with_wechat=with_wechat)
+        return empty
 
     def _build_cloud_engine(self) -> tuple[Any, Callable[[], None]]:
         """Instantiate ``combined_reply`` ``Cloud`` wired to ``PlatformClient`` (or local DPAPI RAG fallback)."""
@@ -2272,6 +2323,68 @@ class ElectronAutoReplyController:
             payload.append(entry)
         return payload
 
+    def _manual_key(self, dialog: dict[str, Any]) -> tuple[str, str, str] | None:
+        cid = str(dialog.get("native_conversation_id") or dialog.get("conversation_id") or "").strip()
+        if not cid or cid == "conv-unknown" or dialog.get("native_identity_conflict"):
+            return None
+        return (self._candidate_name_scope(), str(dialog.get("native_account_id") or ""), cid)
+
+    def _observe_manual_turn(self, dialog: dict[str, Any], matcher: Callable[[str, str], str | None]) -> None:
+        key = self._manual_key(dialog)
+        if not key:
+            return
+        messages = dialog.get("all_messages") or dialog.get("archive_messages") or dialog.get("messages") or []
+        texts = [m for m in messages if isinstance(m, dict) and m.get("role") in ("candidate", "recruiter")
+                 and (m.get("kind") or "text") == "text" and str(m.get("text") or "").strip()
+                 and not is_exchange_card_or_request_text(str(m["text"]))]
+        if not texts:
+            return
+        now = self._monotonic()
+        outgoing = [m for m in texts if m["role"] == "recruiter"]
+        latest = outgoing[-1] if outgoing else {}
+        native = str(latest.get("native_id") or "")
+        body = str(latest.get("text") or "")
+        # A partial UIA refresh may expose a previous bubble at the tail again.
+        # Keep recent outbound identities, including those before the latest.
+        previous = self._manual_turns.get(key)
+        seen = previous[0] if previous else []
+        occurrences = {}
+        recent = []
+        for msg in outgoing[-64:]:
+            text = str(msg["text"])
+            occurrences[text] = occurrences.get(text, 0) + 1
+            marker = msg.get("native_id") or msg.get("id") or (text, occurrences[text])
+            recent.append(hashlib.sha256(str(marker).encode()).digest()[:16])
+        new_outgoing = bool(recent and recent[-1] not in seen)
+        self._manual_turns[key] = (list(dict.fromkeys(seen + recent))[-128:], now)
+        if new_outgoing and not matcher(body, native):
+            # First observation needs a real BOSS time. Old history loaded for
+            # the first time must not look like a newly typed message.
+            age = None
+            if latest.get("sent_at"):
+                with contextlib.suppress(ValueError, TypeError, OverflowError):
+                    sent = datetime.fromisoformat(str(latest["sent_at"]))
+                    if sent.tzinfo is None:
+                        sent = sent.replace(tzinfo=CN_TZ)
+                    age = max(0., (self._clock() - sent).total_seconds())
+            if previous and now - previous[1] <= MANUAL_COOLDOWN_SECONDS and (
+                age is None or age < MANUAL_COOLDOWN_SECONDS or latest.get("sent_time_state") == "source_separator"
+            ):
+                # A newly observed bubble can share a much older time separator.
+                age = 0.
+            if age is not None and age < MANUAL_COOLDOWN_SECONDS:
+                remaining = MANUAL_COOLDOWN_SECONDS - age
+                self._manual_until[key] = max(self._manual_until.get(key, 0), now + remaining)
+                self._log("info", f"检测到人工发送，当前会话暂停自动回复 {int(remaining)} 秒")
+        if texts[-1]["role"] == "recruiter":
+            self._manual_pending.discard(key)
+        elif self.manual_cooling(dialog):
+            self._manual_pending.add(key)
+
+    def manual_cooling(self, dialog: dict[str, Any]) -> bool:
+        key = self._manual_key(dialog)
+        return bool(key and self._manual_until.get(key, 0) > self._monotonic())
+
     def sync_opened_dialog_history(
         self,
         dialog: dict[str, Any],
@@ -2312,6 +2425,7 @@ class ElectronAutoReplyController:
         }
         with contextlib.suppress(Exception):
             obs_details = extract_dialog_exchange_details(dialog)
+            self._observe_semantic_exchange(eff_name_owner, obs_linkage, dialog)
             # Use only evidence on the live conversation, never the historical contact cache.
             if eff_name_owner and (obs_details.get("exchanged_phone") or obs_details.get("exchanged_wechat")):
                 with contextlib.suppress(Exception):
@@ -2362,6 +2476,7 @@ class ElectronAutoReplyController:
             automatic_ids=automatic_ids,
         )
 
+        self._observe_manual_turn(dialog, ledger_matcher)
         d06_captured = 0
         d06_eligible = bool(archive_scope and can_archive_chat_dialog(dialog))
         if d06_eligible:
@@ -2457,6 +2572,10 @@ class ElectronAutoReplyController:
                     if obs_details.get(s_key):
                         ingest_exchange_kwargs[s_key] = obs_details[s_key]
                 try:
+                    if trigger in ("unread_open", "recovery", "selected_poll", "selected_idle") and isinstance(pc, platform_mod.PlatformClient):
+                        # The existing owner-scoped upload queue handles transient failures.
+                        ingest_exchange_kwargs["timeout_seconds"] = 3.0
+                    upload_start = self._monotonic()
                     resp = pc.ingest_chat(
                         exact_name,
                         payload_msgs,
@@ -2471,6 +2590,9 @@ class ElectronAutoReplyController:
                     ingest_called = True
                     ingest_count = len(payload_msgs)
                     ingest_queued = bool(isinstance(resp, dict) and resp.get("queued"))
+                    elapsed = int((self._monotonic() - upload_start) * 1000)
+                    if ingest_queued or elapsed >= 1500:
+                        self._log("info", f"chat_history_upload elapsed_ms={elapsed} queued={ingest_queued}")
                 except Exception as exc:
                     diag = platform_mod.format_platform_error_diag(exc)
                     ingest_error = diag
@@ -3126,6 +3248,10 @@ class ElectronAutoReplyController:
         force_trigger_reason: str = "",
     ) -> dict[str, Any]:
         """Execute WeChat -> Phone -> Resume exchange ladder after fallback, unknown, or WeChat-guidance reply."""
+        from cloud import declined_contact
+        if declined_contact([m for bucket in ("all_messages", "archive_messages", "messages")
+                             for m in (dialog.get(bucket) or []) if isinstance(m, dict)]):
+            return {"triggered": False, "ok": False, "state": "not_triggered", "reason": "contact_declined"}
         if force_trigger_reason:
             triggered, trigger_reason = True, force_trigger_reason
         else:
@@ -3274,6 +3400,68 @@ class ElectronAutoReplyController:
             "attempts": attempts,
         }
 
+    @staticmethod
+    def _recovery_snapshot(dialog):
+        # Only hashes and identity fields live in the queue. Never cache a generated answer.
+        messages = dialog.get("messages") or []
+        history = dialog.get("all_messages") or dialog.get("archive_messages") or messages
+        def signature(items):
+            return [(m.get("native_id"), m.get("id"), m.get("role"), m.get("kind"),
+                     m.get("text"), m.get("card_type"), m.get("exchange_state")) for m in items]
+        data = (dialog.get("conversation_id"), dialog.get("candidate_name"), dialog.get("job_title"),
+                be._chat_native_expectations(dialog), signature(messages), signature(history))
+        return hashlib.sha256(json.dumps(data, sort_keys=True, default=str).encode()).digest()
+
+    @staticmethod
+    def _retry_row_key(row):
+        return tuple(str(row.get(k) or "") for k in (
+            "candidate_name", "job_title", "conversation_id", "native_account_id",
+            "native_conversation_id", "native_candidate_id", "native_geek_id"))
+
+    @staticmethod
+    def _row_safe(row, rows):
+        return (not any(row.get(k) for k in ("identity_ambiguous", "native_identity_conflict",
+                                              "title_conflict", "identity_conflict_source", "identity_slot"))
+                and row.get("identity_collision_count", 1) == 1
+                and sum((r.get("candidate_name"), r.get("job_title")) ==
+                        (row.get("candidate_name"), row.get("job_title")) for r in rows) == 1)
+
+    def _can_recover(self, meta, dialog, mapping, session):
+        if (not dialog.get("ok") or dialog.get("closed") or dialog.get("draft_conflict")
+                or str(dialog.get("draft") or "").strip() or be.latest_turn_recalled(dialog)
+                or dialog.get("native_identity_conflict") or self.manual_cooling(dialog)
+                or (dialog.get("chat_diagnostics") or {}).get("same_header_identity_count", 1) > 1):
+            return False
+        messages = dialog.get("messages") or []
+        return bool(messages and messages[-1].get("role") == "candidate"
+                    and meta["session"] == session == self._platform_reply_session()
+                    and meta["mapping"] == (mapping.get("company_id"), mapping.get("job_id"))
+                    and meta["snapshot"] == self._recovery_snapshot(dialog)
+                    and self._inbound_key(dialog) not in self._uncertain_inbound)
+
+    def _review_recovery(self, cid, meta, reason):
+        with self._state_lock:
+            self._pending_retry_conversations.pop(cid, None)
+            self._recovery_reviews[cid] = {**meta, "reason": reason}
+            if len(self._recovery_reviews) > 100:
+                self._recovery_reviews.pop(next(iter(self._recovery_reviews)))
+        self._log("warning", f"补回已停止，请在回复记录核对（{reason}）")
+
+    def recovery_due(self):
+        self._prune_pending_retry_conversations()
+        with self._state_lock:
+            now = self._monotonic()
+            return (now >= self._next_recovery_scan and any(
+                now >= m["due"] for m in self._pending_retry_conversations.values()))
+
+    def _recovery_items(self, session):
+        return [
+            {"label": mask_candidate_alias(m["candidate_name"]) + " · " + m["job_title"],
+             "review": review, "reason": m["reason"], "attempts": m["attempts"]}
+            for review, items in ((True, self._recovery_reviews), (False, self._pending_retry_conversations))
+            for m in items.values() if m["session"] == session
+        ]
+
     def _prune_pending_retry_conversations(self) -> None:
         now_m = self._monotonic()
         with self._state_lock:
@@ -3283,7 +3471,7 @@ class ElectronAutoReplyController:
                 if (now_m - float(meta.get("updated_at") or 0.0)) > self._pending_retry_ttl_s
             ]
             for cid in expired:
-                self._pending_retry_conversations.pop(cid, None)
+                self._review_recovery(cid, self._pending_retry_conversations[cid], "超时未能核实原会话")
 
     def _record_pending_retry_conversation(
         self,
@@ -3295,39 +3483,29 @@ class ElectronAutoReplyController:
         reason: str,
         name_source: dict[str, Any] | None = None,
         name_owner: str = "",
+        recovery=None,
     ) -> None:
         cid = str(conversation_id or "").strip()
         if not cid:
             return
-        alias = mask_candidate_alias(candidate_name)
-        escalate_handoff = False
+        recovery = recovery or {"session": self._platform_reply_session(), "reason": "输入未完成"}
+        now = self._monotonic()
         with self._state_lock:
-            prev = self._pending_retry_conversations.get(cid)
-            attempts = int((prev or {}).get("attempts") or 0) + 1
-            if attempts >= self._pending_retry_max_attempts:
-                self._pending_retry_conversations.pop(cid, None)
-                self._stats["handoffs"] += 1
-                escalate_handoff = True
-            else:
-                self._pending_retry_conversations[cid] = {
-                    "conversation_id": cid,
-                    "candidate_name": candidate_name,
-                    "job_title": job_title,
-                    "attempts": attempts,
-                    "last_reason": reason,
-                    "updated_at": self._monotonic(),
-                }
-        if escalate_handoff:
-            self._persist_handoff(
-                conversation_id=cid,
-                candidate_alias=alias,
-                job_title=job_title,
-                question_summary=question_summary,
-                reason=f"已读会话自动重试达到上限（{reason}），转人工跟进",
-                name_source=name_source,
-                name_owner=name_owner,
-            )
-            self._log("warning", f"会话 {alias}（{job_title}）重试已达上限，已转人工跟进")
+            prev = self._pending_retry_conversations.get(cid) or {}
+            attempts = int(prev.get("attempts", 0)) + 1
+            meta = {**recovery, "candidate_name": candidate_name, "job_title": job_title,
+                    "attempts": attempts, "updated_at": prev.get("updated_at", now),
+                    "due": now + (8 if attempts == 1 else 25)}
+            exhausted = attempts >= self._pending_retry_max_attempts
+            if not exhausted:
+                self._pending_retry_conversations[cid] = meta
+        if exhausted:
+            self._review_recovery(cid, meta, "已达重试上限")
+            if name_source:
+                messages = [m for m in name_source.get("messages") or []
+                            if not is_exchange_card_or_request_text(str(m.get("text") or ""))]
+                self._exhausted_turns.add((self._manual_key(name_source), compute_turn_fingerprint("", messages)))
+            self._skip_technical("reply_retry_exhausted", cid)
 
     def _clear_pending_retry_conversation(self, conversation_id: str) -> None:
         cid = str(conversation_id or "").strip()
@@ -3390,15 +3568,50 @@ class ElectronAutoReplyController:
         with self._state_lock:
             self._failed_conversation_cooldowns.pop(cid, None)
 
-    def _skip_technical(self, reason, *ids):
+    def _inbound_key(self, dialog):
+        # Row IDs, history length and outgoing bubbles can change after submission.
+        last = next((m for m in reversed(dialog.get("messages") or []) if m.get("role") == "candidate"), {})
+        body = " ".join(str(last.get("text") or "").split())
+        return (self._manual_key(dialog), hashlib.sha256(body.encode()).digest())
+
+    def _receipt_locked(self, dialog, turn_fp):
+        return turn_fp in self._unconfirmed_turns or self._inbound_key(dialog) in self._uncertain_inbound
+
+    def _skip_technical(self, reason, *ids, open_detail=""):
         for cid in set(ids):
             if cid:
                 self._clear_pending_retry_conversation(cid)
                 self._record_failed_conversation_cooldown(cid, reason=reason)
         with self._state_lock:
             self._stats["skipped"] += 1
-        self._log("warning", f"已跳过当前会话，继续托管 skip_issue={reason}")
+        detail = f" open_detail={open_detail}" if open_detail else ""
+        self._log("warning", f"已跳过当前会话，继续托管{detail} skip_issue={reason}")
         return {"ok": False, "action": "skipped", "reason": reason, "technical_skip": True}
+
+    def _track_delivery(self, dialog, result):
+        self._health_attempts += 1
+        key = self._manual_key(dialog)
+        if result.get("ok"):
+            self._health_success += 1
+            self._input_failures.clear()
+            return
+        if (not key or result.get("sent_texts") or result.get("pending_verification")
+                or result.get("reason") not in {"chat_editor_write_failed", "chat_editor_not_found",
+                                                "chat_send_button_not_found", "chat_submit_unavailable"}):
+            self._input_failures.clear()
+            return
+        self._input_failures.add(key)
+        if len(self._input_failures) >= 3:
+            self._input_failures.clear()
+            self._health_stage = ("重新定位聊天控件", self._monotonic())
+            try:
+                self.boss.invalidate_operation_session()
+                state = self.boss.detect_state(ax_timeout_s=1.0)
+                ok = state.get("state") == "workbench_ready" and self._read_name_account() == key[1]
+            except Exception:
+                ok = False
+            self._log("info" if ok else "warning", "连续三个会话输入异常，" +
+                      ("已重新识别 BOSS 窗口，下轮重新核验会话" if ok else "重新识别窗口未通过，等待重新核验"))
 
     def _execute_dialog_reply(
         self,
@@ -3417,6 +3630,8 @@ class ElectronAutoReplyController:
         platform_session: tuple[str, int] | None = None,
         operation_session: OperationSession | None = None,
     ) -> dict[str, Any]:
+        if not force and not preview_only and self.manual_cooling(dialog):
+            return {"ok": True, "action": "skipped", "reason": "manual_cooldown"}
         if platform_session is None:
             platform_session = self._platform_reply_session()
 
@@ -3469,9 +3684,9 @@ class ElectronAutoReplyController:
             )
             return {
                 "ok": False,
-                "action": "manual",
+                "action": "skipped",
                 "reason": str(mapping_info.get("unmapped_reason") or "job_mapping_required"),
-                "message": "当前会话未解析到明确岗位映射，已转人工处理",
+                "message": "当前会话未解析到明确岗位映射，已跳过，未发送",
             }
         candidate_name = " ".join(str(dialog.get("candidate_name") or "").split()).strip()
         alias = mask_candidate_alias(candidate_name)
@@ -3487,7 +3702,7 @@ class ElectronAutoReplyController:
             log_request(ok=False, reason=_chat_diagnostic_reason(id_reason))
             msg = f"聊天会话身份不完整（{id_reason}），为防止错发已中止自动回复"
             self._log("warning", msg)
-            return {"ok": False, "action": "manual", "reason": id_reason, "message": msg}
+            return {"ok": False, "action": "skipped", "reason": id_reason, "message": msg}
 
         if not preview_only:
             self._observe_chat_name(name_owner, dialog)
@@ -3502,7 +3717,11 @@ class ElectronAutoReplyController:
             self._log("warning", msg)
             return {"ok": False, "action": "skipped", "reason": "conversation_closed", "message": msg}
 
-        if not preview_only and not force and be.latest_turn_recalled(dialog):
+        if not preview_only and be.latest_turn_recalled(dialog):
+            if force:
+                return {"ok": False, "action": "skipped", "reason": "message_recalled",
+                        "candidate_alias": alias, "job_title": job_title,
+                        "message": "检测到消息撤回，本次未发送，请核对最新对话。"}
             return self._skip_technical("message_recalled", conv_id)
 
         if draft and not preview_only:
@@ -3511,7 +3730,7 @@ class ElectronAutoReplyController:
             log_request(ok=False, reason="human_draft_present")
             msg = f"检测到聊天输入框内已有人工草稿（{alias}），为避免误发已保留草稿"
             self._log("warning", msg)
-            return {"ok": False, "action": "manual", "reason": "human_draft_present", "message": msg}
+            return {"ok": False, "action": "skipped", "reason": "human_draft_present", "message": msg}
 
         clean_messages = [
             m for m in messages
@@ -3532,6 +3751,9 @@ class ElectronAutoReplyController:
         ]
         ack_already_sent = self._has_sent_wechat_ack(*conv_ack_keys)
         if has_unacknowledged_wechat_exchange(dialog, ack_already_sent=ack_already_sent):
+            if not preview_only and self._manual_key(dialog) in self._uncertain_acks:
+                return {"ok": False, "action": "unconfirmed", "reason": "pending_receipt_verification",
+                        "message": "收微引导上次发送结果待核对，已停止重复发送。"}
             recruiter_recent = [
                 str(m.get("text") or "")
                 for m in clean_messages
@@ -3597,8 +3819,13 @@ class ElectronAutoReplyController:
                 cancel_check_fn=check_cancel,
                 **send_options_ack,
             )
+            self._track_delivery(dialog, send_res)
             if not send_res.get("ok"):
                 err_reason = str(send_res.get("reason") or "send_failed")
+                if (send_res.get("pending_verification") or send_res.get("submit_unconfirmed")
+                        or send_res.get("sent_texts") or err_reason == "send_receipt_unconfirmed"):
+                    self._uncertain_acks.add(self._manual_key(dialog))
+                    self._skip_technical("reply_receipt_unconfirmed", conv_id)
                 if send_res.get("frozen") or err_reason.startswith("anomaly:"):
                     return {
                         "ok": False,
@@ -3708,8 +3935,11 @@ class ElectronAutoReplyController:
                 "message": f"会话 {alias} {detail}，已跳过自动回复",
             }
 
+        if not preview_only and (self._manual_key(dialog), compute_turn_fingerprint("", clean_messages)) in self._exhausted_turns:
+            return {"ok": False, "action": "skipped", "reason": "reply_retry_exhausted",
+                    "message": "本轮重试已达上限，等待新消息。"}
         turn_fp = compute_turn_fingerprint(conv_id, clean_messages)
-        if not force and not preview_only:
+        if not preview_only:
             if turn_fp in self._replied_fingerprints:
                 log_request(ok=False, reason="already_replied_turn")
                 return {
@@ -3718,7 +3948,8 @@ class ElectronAutoReplyController:
                     "reason": "already_replied_turn",
                     "message": f"会话 {alias} 当前轮次已回复过，防重跳过",
                 }
-            if turn_fp in self._unconfirmed_turns:
+        if not preview_only:
+            if self._receipt_locked(dialog, turn_fp):
                 log_request(ok=False, reason="pending_receipt_verification")
                 return {
                     "ok": False,
@@ -3764,6 +3995,19 @@ class ElectronAutoReplyController:
         }
         conv_key_for_exchange = str(dialog.get("native_conversation_id") or conv_id or "").strip()
         exchange_counts = self._get_exchange_counts(conv_key_for_exchange) if conv_key_for_exchange else {}
+        invited, exchanged, has_wechat = (False, False, False) if preview_only else self._observe_semantic_exchange(
+            name_owner, linkage_pre, dialog, with_wechat=True)
+        if not exchanged:
+            confirmed = detect_dialog_exchange_flags(dialog, candidate_contacts_only=True)
+            has_wechat = bool(confirmed["wechat_exchanged"] or dialog.get("exchanged_wechat"))
+            exchanged = bool(has_wechat or confirmed["phone_exchanged"] or dialog.get("exchanged_phone"))
+        from cloud import declined_contact
+        exchange_messages = [m for bucket in ("all_messages", "archive_messages", "messages")
+                             for m in (dialog.get(bucket) or []) if isinstance(m, dict)]
+        refused = declined_contact(exchange_messages)
+        pending = any(m.get("card_type") == "wechat_exchange" and m.get("role") != "candidate"
+                      and m.get("exchange_state") in ("request", "pending", "rejected", "declined")
+                      for m in exchange_messages)
         request = {
             "conversation_id": conv_id,
             "snapshot": snapshot,
@@ -3773,7 +4017,10 @@ class ElectronAutoReplyController:
             "allow_active_mapping_fallback": bool(allow_active_mapping_fallback),
             "platform_job_id": mapping_info.get("job_id"),
             "platform_company_id": mapping_info.get("company_id"),
-            "wechat_already_requested": bool(exchange_counts.get("wechat")),
+            "wechat_already_requested": invited or pending or refused or bool(exchange_counts.get("wechat")),
+            "_contact_declined": refused,
+            "_contact_available": exchanged,
+            "_wechat_available": has_wechat,
             "allow_opportunistic_wechat_guidance": True,
         }
         log_request(
@@ -3794,6 +4041,8 @@ class ElectronAutoReplyController:
         hooks_flushed = False
         try:
             try:
+                generation_start = self._monotonic()
+                self._health_stage = ("生成回复", generation_start)
                 gen_result = dict(cloud_cli.generate(request) or {})
                 # In explicit force-current-dialog mode, never silently skip courtesy/greeting openers ("您好")
                 if (force and gen_result.get("action") == "skip"
@@ -3802,13 +4051,27 @@ class ElectronAutoReplyController:
                     if cloud_cli.use_platform_knowledge():
                         gen_result = dict(cloud_cli._generate_via_platform_knowledge(request) or {})
             except Exception as exc:
-                self._log_job_diagnostic(trace_id, "cloud_generate", ok=False, reason="cloud_generate_failed")
-                err_msg = f"云端知识库生成回复失败（{alias}）：{llm_client.redact_pii(str(exc))[:120]}"
-                self._log("error", "云端知识库生成回复失败")
+                # Cloud.generate wraps gateway exceptions with ValueError("cloud_unavailable").
+                cause = exc.__cause__ if isinstance(exc, ValueError) and exc.__cause__ else exc
+                transient = isinstance(cause, (TimeoutError, ConnectionError)) or (
+                    isinstance(cause, platform_mod.PlatformClientError)
+                    and cause.status_code not in (401, 403)
+                    and (cause.retryable or cause.status_code in (408, 429, 500, 502, 503, 504)))
+                diag = platform_mod.format_platform_error_diag(cause)
+                root = cause.__cause__
+                timed_out = isinstance(cause, TimeoutError) or isinstance(root, TimeoutError) or isinstance(
+                    getattr(root, "reason", None), TimeoutError)
+                self._log_job_diagnostic(trace_id, "cloud_generate", ok=False, reason="cloud_generate_failed",
+                    elapsed_ms=int((self._monotonic()-generation_start)*1000),
+                    timeout=timed_out, transient=transient, diagnostic=diag)
+                err_msg = f"云端知识库生成回复失败（{alias}）：{diag}"
+                self._log("error", "云端知识库生成回复失败 skip_issue=reply_generation_failed")
                 return {
                     "ok": False,
                     "action": "error",
-                    "reason": f"cloud_generate_failed:{exc}",
+                    "reason": "cloud_generate_failed",
+                    "transient": transient,
+                    "safe_retry": transient or (type(cause) is RuntimeError and "timeout" in str(cause).lower()),
                     "question_summary": llm_client.redact_pii(question)[:160],
                     "message": err_msg,
                 }
@@ -3816,6 +4079,7 @@ class ElectronAutoReplyController:
             action = str(gen_result.get("action") or "manual")
             self._log_job_diagnostic(
                 trace_id, "cloud_generate", ok=True, outcome=action if action in {"reply", "skip"} else "manual",
+                elapsed_ms=int((self._monotonic()-generation_start)*1000),
             )
 
             # Discard stale generations before displaying them or acting on them.
@@ -3851,9 +4115,9 @@ class ElectronAutoReplyController:
                         return self._skip_technical("conversation_mismatch", conv_id)
                     return {
                         "ok": False,
-                        "action": "manual",
+                        "action": "skipped",
                         "reason": (current.get("reason") or reason) if not current.get("ok") else reason,
-                        "message": "回复生成期间会话身份发生变化，已转人工处理",
+                        "message": "回复生成期间会话身份发生变化，已跳过，未发送",
                     }
 
             if action == "skip":
@@ -3865,6 +4129,18 @@ class ElectronAutoReplyController:
                 return {"ok": True, "action": "skipped", "reason": skip_reason, "candidate_alias": alias, "job_title": job_title}
 
             if action != "reply":
+                # Keep genuine business escalations, but never send a blocked
+                # answer or ask an HR user to fix platform/identity errors.
+                blocked = str(gen_result.get("text") or "")
+                if (gen_result.get("reason") in {"job_mapping_required", "job_not_mapped", "cloud_generate_failed"}
+                        or gen_result.get("blocked_internal_sources")
+                        or blocked.startswith(("会话岗位映射未核实", "当天的岗位招聘状态未核实", "生成内容包含内部提示"))
+                        or not gen_result):
+                    if not preview_only:
+                        self._replied_fingerprints.add(turn_fp)
+                        self._skip_technical("reply_policy_blocked", conv_id)
+                    return {"ok": False, "action": "skipped", "reason": "reply_policy_blocked",
+                            "message": "岗位或回复内容未通过核验，已跳过，未发送。"}
                 handoff_reason = str(gen_result.get("text") or gen_result.get("reason") or "需人工确认后回复")
                 with self._state_lock:
                     self._stats["handoffs"] += 1
@@ -3907,7 +4183,9 @@ class ElectronAutoReplyController:
                 }
             from segmentation import balance_reply_segments
 
-            segments = balance_reply_segments(segments, max_segments=3)
+            size = sum(len(s) for s in segments)
+            if not gen_result.get("verbatim_fallback"):
+                segments = balance_reply_segments(segments, max_segments=1 if size <= 30 else 2 if size <= 80 else 3)
 
             full_reply_text = " ".join(segments)
             needs_verification = bool(gen_result.get("needs_verification", False))
@@ -3967,6 +4245,7 @@ class ElectronAutoReplyController:
             if row_only_ids:
                 send_options["expected_row_identity"] = row_only_ids
             operation_id = uuid.uuid4().hex
+            self._health_stage = ("输入回复并核验发送", self._monotonic())
             send_res = self.boss.send_chat_reply_segments(
                 segments,
                 expected_candidate_name=candidate_name,
@@ -3979,9 +4258,19 @@ class ElectronAutoReplyController:
                 cancel_check_fn=check_cancel,
                 **send_options,
             )
+            self._track_delivery(dialog, send_res)
             if not send_res.get("ok"):
                 err_reason = str(send_res.get("reason") or "send_failed")
                 partial_sent = list(send_res.get("sent_texts") or [])
+                if partial_sent:
+                    self.record_auto_sent_ledger(dialog=dialog, conv_id=conv_id, segments=partial_sent,
+                        full_text=" ".join(partial_sent), reply_source="fallback" if needs_verification else "auto_rag",
+                        name_owner=name_owner, candidate_name=candidate_name, job_title=job_title)
+                if err_reason == "chat_turn_changed" or send_res.get("detail_reason") == "chat_turn_changed":
+                    if partial_sent:
+                        self._replied_fingerprints.add(turn_fp)
+                    return {"ok": False, "action": "skipped", "reason": "chat_turn_changed",
+                            "sent_texts": partial_sent, "message": f"对话有新消息，已确认 {len(partial_sent)} 段，已停止旧回复。"}
                 pending_verification = (
                     bool(send_res.get("pending_verification"))
                     or bool(send_res.get("submit_unconfirmed"))
@@ -3990,6 +4279,7 @@ class ElectronAutoReplyController:
                 )
                 if pending_verification:
                     with self._state_lock:
+                        self._uncertain_inbound.add(self._inbound_key(dialog))
                         self._unconfirmed_turns[turn_fp] = {
                             "conversation_id": conv_id,
                             "candidate_alias": alias,
@@ -3998,20 +4288,7 @@ class ElectronAutoReplyController:
                             "sent_texts": partial_sent,
                             "recorded_at": self._monotonic(),
                         }
-                    if not force:
-                        self._skip_technical("reply_receipt_unconfirmed", conv_id)
-                    else:
-                        with self._state_lock:
-                            self._stats["handoffs"] += 1
-                        self._persist_handoff(
-                            conversation_id=conv_id,
-                            candidate_alias=alias,
-                            job_title=job_title,
-                            question_summary=question,
-                            reason=f"发送回执待人工核对（{err_reason}），已锁定该轮防重避免重复发信",
-                            name_source=dialog,
-                            name_owner=name_owner,
-                        )
+                    self._skip_technical("reply_receipt_unconfirmed", conv_id)
                 if send_res.get("frozen") or err_reason.startswith("anomaly:"):
                     active_al = send_res.get("active_alert") or self.anomaly_monitor.active_alert_dict()
                     msg = f"分段发送期间检测到异常/人机验证（{err_reason}），已立即阻断后续发送并冻结"
@@ -4051,26 +4328,32 @@ class ElectronAutoReplyController:
                 ):
                     detail = _chat_diagnostic_reason(send_res.get("detail_reason") or err_reason)
                     self._log_job_diagnostic(trace_id, "before_send", ok=False, reason=detail)
-                    if not force:
-                        return self._skip_technical("conversation_mismatch", conv_id)
-                    msg = "发送前无法重新确认会话身份，已转人工处理"
-                    self._log("warning", msg)
-                    with self._state_lock:
-                        self._stats["handoffs"] += 1
-                    self._persist_handoff(
-                        conversation_id=conv_id, candidate_alias=alias, job_title=job_title,
-                        question_summary=question, reason=msg, name_source=dialog, name_owner=name_owner,
-                    )
-                    reason = detail if dialog.get("pane_native_conversation_id") and detail != "other" else err_reason
-                    return {"ok": False, "action": "manual", "reason": reason, "message": msg}
-                msg = f"发送回复未确认成功（{alias}）：{err_reason}"
-                self._log("warning", f"发送回复未确认成功（{alias}）：{_chat_diagnostic_reason(err_reason)}")
+                    outcome = self._skip_technical("conversation_mismatch", conv_id)
+                    if force:
+                        outcome.update(reason=detail if detail != "other" else err_reason,
+                                       message="无法核对当前会话，已跳过，未发送。")
+                    return outcome
+                if not pending_verification:
+                    self._log("warning", "回复输入或提交未完成 skip_issue=reply_input_failed")
+                state = str(send_res.get("receipt_state") or "unknown")
+                msg = (f"共 {len(segments)} 段，已确认 {len(partial_sent)} 段。"
+                       + ("发送结果未确认，请在 BOSS 核对后再操作。" if pending_verification else
+                          {"draft_conflict": "输入框内容与读回值不一致，已停止发送。",
+                           "submit_disabled": "发送按钮不可用，已停止发送。",
+                           "draft_mismatch": "输入框内容不匹配，已停止发送。",
+                           "draft_empty": "输入框仍为空，已停止发送。"}.get(state, "发送未完成，请检查当前对话。")))
+                self._log("warning", f"发送回复未确认成功（{alias}）：{_chat_diagnostic_reason(err_reason)} "
+                          f"segments={len(segments)} confirmed={len(partial_sent)} state={state} "
+                          f"polls={send_res.get('receipt_polls', 0)}")
                 return {
                     "ok": False,
                     "action": "unconfirmed" if pending_verification else "error",
                     "reason": err_reason,
                     "sent_texts": partial_sent,
                     "pending_verification": pending_verification,
+                    "segments": [llm_client.redact_pii(s) for s in segments],
+                    "safe_retry": (not pending_verification and not partial_sent and (
+                        state == "draft_empty" or err_reason in ("chat_editor_not_found", "chat_send_button_not_found"))),
                     "candidate_alias": alias,
                     "job_title": job_title,
                     "question_summary": llm_client.redact_pii(question)[:160],
@@ -4091,6 +4374,11 @@ class ElectronAutoReplyController:
                 job_title=job_title,
                 native_msg_ids=tuple(send_res.get("automatic_ids") or ()),
             )
+            receipt = gen_result.get("semantic_receipt")
+            if receipt and session_is_current() and not preview_only and linkage_pre.get("conversation_key"):
+                with contextlib.suppress(Exception):
+                    self.platform_client.fallback_cache.remember(
+                        name_owner, linkage_pre["conversation_key"], sent=receipt)
             # Commit cloud side effects (chats/ingest(sent) & unanswered-questions) ONLY after verified send receipt!
             if self.operation_counts and session_is_current():
                 self.operation_counts.confirm(operation_session, "replied", operation_id)
@@ -4233,6 +4521,12 @@ class ElectronAutoReplyController:
 
             self._prune_pending_retry_conversations()
             self._prune_failed_conversation_cooldowns()
+            now = self._monotonic()
+            for key, (_, seen) in list(self._manual_turns.items()):
+                if now - seen > 1800:
+                    self._manual_turns.pop(key, None)
+                    self._manual_until.pop(key, None)
+                    self._manual_pending.discard(key)
             platform_session = self._platform_reply_session()
             archive_scope = self._chat_archive_scope()
             name_owner = platform_session[0]
@@ -4278,32 +4572,71 @@ class ElectronAutoReplyController:
                     f"扫描消息列表（{trigger}）：未读红点={badge_count}，可见会话={len(conversations)}，待处理未读={len(unread_items)}",
                 )
 
-            # Retry a previously opened thread only while it remains selected.
+            # A previous failure may have cleared the badge. Never reuse an old UI element.
             cooldown_skipped_count = 0
             targets: list[dict[str, Any]] = []
             for row in unread_items:
+                if self.manual_cooling(row):
+                    key = self._manual_key(row)
+                    if key:
+                        self._manual_pending.add(key)
+                    cooldown_skipped_count += 1
+                    continue
                 cid = str(row.get("conversation_id") or "").strip()
+                if cid in pending_retry_ids:
+                    # Treat a retained dot as the same failed attempt until a fresh turn is verified.
+                    continue
                 if cid and self._is_conversation_in_cooldown(cid):
                     cooldown_skipped_count += 1
                     continue
                 targets.append(row)
             target_ids = {str(t.get("conversation_id") or "") for t in targets if t.get("conversation_id")}
-            if pending_retry_ids:
-                for conv_row in conversations:
-                    cid = str(conv_row.get("conversation_id") or "").strip()
-                    if cid and conv_row.get("is_selected") and cid in pending_retry_ids and cid not in target_ids:
-                        if self._is_conversation_in_cooldown(cid):
-                            cooldown_skipped_count += 1
-                            continue
-                        targets.append(conv_row)
+            # A conversation opened during the pause may have lost its unread dot.
+            # Require the same account and native thread, then revalidate the live turn.
+            if self._manual_pending:
+                for row in conversations:
+                    cid = str(row.get("conversation_id") or "").strip()
+                    if (cid and cid not in pending_retry_ids and cid not in target_ids and row.get("native_conversation_id")
+                            and not row.get("identity_ambiguous") and not row.get("native_identity_conflict")
+                            and self._manual_key(row) in self._manual_pending
+                            and not self.manual_cooling(row) and not self._is_conversation_in_cooldown(cid)):
+                        targets.append({**row, "_manual_resume": True})
                         target_ids.add(cid)
+            if pending_retry_ids:
+                now = self._monotonic()
+                if self.recovery_due():
+                    self._next_recovery_scan = now + 12
+                retries = []
+                for row in conversations:
+                    cid = str(row.get("conversation_id") or "").strip()
+                    meta = self._pending_retry_conversations.get(cid)
+                    if not meta or cid in target_ids:
+                        continue
+                    if (meta["session"] != platform_session or meta["row"] != self._retry_row_key(row)
+                            or not meta["unique"] or not self._row_safe(row, conversations)):
+                        self._review_recovery(cid, meta, "身份或账号不唯一")
+                        continue
+                    if (self.manual_cooling(row) or self._is_conversation_in_cooldown(cid)
+                            or (now < meta["due"] and not row.get("is_selected"))):
+                        cooldown_skipped_count += 1
+                        continue
+                    if not (row.get("is_selected") or meta["anchor"]):
+                        # Without a native identifier, never click a read row based solely on its name.
+                        if meta["attempts"] >= 2:
+                            self._review_recovery(cid, meta, "缺少唯一会话或消息标识")
+                        continue
+                    retries.append({**row, "_recovery": meta})
+                    target_ids.add(cid)
+                # Reserve a slot for the oldest eligible retry even under sustained unread traffic.
+                retries.sort(key=lambda r: r["_recovery"]["due"])
+                targets = retries[:1] + targets + retries[1:]
             all_unread_cooled_down = bool(
                 (unread_items or pending_retry_ids) and not targets and cooldown_skipped_count > 0
             )
             if all_unread_cooled_down and trigger != "standalone_poll":
                 self._log(
                     "info",
-                    f"未读会话处于失败冷却退避中（{cooldown_skipped_count} 条），暂不重复切页重试",
+                    f"未读会话处于冷却期（{cooldown_skipped_count} 条），暂不重复切页重试",
                 )
 
             selected_item = next(
@@ -4312,7 +4645,7 @@ class ElectronAutoReplyController:
                     for c in conversations
                     if c.get("is_selected")
                     and not c.get("is_unread")
-                    and str(c.get("conversation_id") or "") not in target_ids
+                    and str(c.get("conversation_id") or "") not in target_ids | pending_retry_ids
                 ),
                 None,
             )
@@ -4350,7 +4683,8 @@ class ElectronAutoReplyController:
                         cancel_check_fn=cancel_check_fn,
                         trigger="selected_idle",
                     )
-                if cur_dlg.get("ok") and not cur_dlg.get("closed") and not str(cur_dlg.get("draft") or "").strip():
+                if (cur_dlg.get("ok") and not cur_dlg.get("closed") and not self.manual_cooling(cur_dlg)
+                        and not str(cur_dlg.get("draft") or "").strip()):
                     msgs = cur_dlg.get("messages") or []
                     cur_cid = str(cur_dlg.get("conversation_id") or "")
                     cur_ack_done = self._has_sent_wechat_ack(
@@ -4361,14 +4695,22 @@ class ElectronAutoReplyController:
                         targets.append(selected_item)
                     elif msgs and msgs[-1].get("role") == "candidate":
                         fp = compute_turn_fingerprint(cur_cid, msgs)
-                        if fp not in self._replied_fingerprints and fp not in self._unconfirmed_turns:
+                        if (fp not in self._replied_fingerprints and not self._receipt_locked(cur_dlg, fp)
+                                and (self._manual_key(cur_dlg), compute_turn_fingerprint("", msgs)) not in self._exhausted_turns):
                             targets.append(selected_item)
 
             replied_count = 0
             aborted_reason: str | None = None
             active_alert_out: dict[str, Any] | None = None
             outcomes: list[dict[str, Any]] = []
-            for idx, item in enumerate(targets[: max(1, int(max_conversations))]):
+            # A retained unread badge must not consume the budget for other jobs.
+            open_budget = max(1, int(max_conversations))
+            for idx, item in enumerate(targets):
+                retry = item.get("_recovery")
+                if open_budget <= 0 and not item.get("_in_place"):
+                    break
+                if retry and self._pending_retry_conversations.get(item["conversation_id"]) is not retry:
+                    continue
                 if cancel_check_fn is not None:
                     creason = cancel_check_fn()
                     if creason:
@@ -4446,14 +4788,20 @@ class ElectronAutoReplyController:
                     row_job, trace_id=trace_id, stage="row_mapping", allow_active_fallback=False,
                 )
                 if not mapping_info.get("mapped"):
+                    if retry:
+                        self._review_recovery(row_conv_id, retry, "岗位已关闭或映射不可用")
                     self._clear_pending_retry_conversation(row_conv_id)
                     if mapping_info.get("unmapped_reason") == "job_closed":
                         self._log("info", f"跳过已下架岗位会话：{alias}（{row_job}）")
                         continue
-                    outcomes.append(self._skip_technical("job_not_mapped", row_conv_id))
+                    # Unmapped messages belong to the operator. No click, retry or technical alert.
+                    outcomes.append({"ok": True, "action": "skipped",
+                                     "reason": mapping_info.get("unmapped_reason") or "job_not_mapped"})
                     continue
 
                 if not mapping_info.get("reply_enabled"):
+                    if retry:
+                        self._review_recovery(row_conv_id, retry, "岗位已停用自动回复")
                     self._clear_pending_retry_conversation(row_conv_id)
                     self._log("info", f"跳过未启用自动回复的岗位会话：{alias}（{row_job}）")
                     continue
@@ -4464,18 +4812,30 @@ class ElectronAutoReplyController:
                         aborted_reason = f"cancelled:{creason}"
                         break
 
-                was_unread_or_retry = bool(item.get("is_unread")) or (row_conv_id in pending_retry_ids)
+                self._ensure_chat_space()
+                if cancel_check_fn is not None and (cancel := cancel_check_fn()):
+                    aborted_reason = f"cancelled:{cancel}"
+                    break
+                if retry and (retry["session"] != self._platform_reply_session()
+                              or retry["mapping"] != (mapping_info.get("company_id"), mapping_info.get("job_id"))
+                              or name_account != self._read_name_account()):
+                    self._review_recovery(row_conv_id, retry, "账号或岗位映射变化")
+                    continue
                 self._emit_queue_event(pending_count=max(1, len(targets) - idx), candidate_label=f"{alias} · {row_job}")
-                self._log("info", f"进入未读候选人会话：{alias}（{row_job}）")
-                if item.get("is_selected") and not item.get("is_unread"):
+                self._log("info", f"{'核对待补回复' if retry else '进入未读候选人会话'}：{alias}（{row_job}）")
+                if self.manual_cooling(item):
+                    cooldown_skipped_count += 1
+                    continue
+                if item.get("_in_place") or (item.get("is_selected") and not item.get("is_unread")):
                     dialog = self._read_dialog_full_history(
                         known_job_titles=known_titles,
                         cancel_check_fn=cancel_check_fn,
                         safety_check_fn=self._safety_check,
                     )
                 else:
+                    open_budget -= 1
                     dialog = self.boss.open_chat_conversation(
-                        {**item, "require_unread": True}, known_job_titles=known_titles, cancel_check_fn=cancel_check_fn,
+                        {**item, "require_unread": not (retry or item.get("_manual_resume"))}, known_job_titles=known_titles, cancel_check_fn=cancel_check_fn,
                     )
                     if dialog.get("ok") and callable(getattr(self.boss, "read_full_chat_dialog", None)):
                         full_dlg = self._read_dialog_full_history(
@@ -4512,7 +4872,21 @@ class ElectronAutoReplyController:
                             "candidate_alias": alias, "job_title": row_job, "active_alert": alert, "message": msg,
                         })
                         break
-                    outcomes.append(self._skip_technical("conversation_open_failed", row_conv_id))
+                    issue = dialog.get("detail_reason") or open_reason
+                    if issue not in ("chat_editor_missing", "chat_editor_ambiguous"):
+                        issue = "conversation_open_failed"
+                    detail = dialog.get("detail_reason") or open_reason
+                    if detail not in ("resume_overlay_blocked", "conversation_row_not_clickable",
+                                      "conversation_switch_timeout", "conversation_not_opened",
+                                      "no_open_chat_dialog", "chat_document_missing",
+                                      "conversation_identity_incomplete", "foreground_input_deferred",
+                                      "missing_job_identity", "chat_editor_missing", "chat_editor_ambiguous",
+                                      "conversation_account_mismatch", "conversation_id_mismatch",
+                                      "conversation_mismatch", "conversation_selection_mismatch"):
+                        detail = _chat_diagnostic_reason(open_reason)
+                    if retry:
+                        self._review_recovery(row_conv_id, retry, "无法重新打开原会话")
+                    outcomes.append(self._skip_technical(issue, row_conv_id, open_detail=detail))
                     continue
 
                 # Strict post-open identity verification: dialog MUST match the clicked row item!
@@ -4530,6 +4904,9 @@ class ElectronAutoReplyController:
                     has_conversation_id=bool(dialog.get("conversation_id")), parser=dialog.get("chat_diagnostics", {}),
                 )
                 if not matched_open:
+                    if retry:
+                        self._review_recovery(row_conv_id, retry, "打开后身份不符")
+                        continue
                     if dialog.get("ok") and not dialog.get("native_identity_conflict"):
                         self.sync_opened_dialog_history(
                             dialog,
@@ -4542,15 +4919,35 @@ class ElectronAutoReplyController:
                     continue
 
                 dlg_conv_id = str(dialog.get("conversation_id") or row_conv_id).strip()
-                self.sync_opened_dialog_history(
-                    dialog,
-                    mapping_info=mapping_info,
-                    archive_scope=archive_scope,
-                    name_owner=name_owner,
-                    cancel_check_fn=cancel_check_fn,
-                    trigger="unread_open",
-                )
+                if retry and not self._can_recover(retry, dialog, mapping_info, platform_session):
+                    self._review_recovery(row_conv_id, retry, "消息、草稿或会话状态变化")
+                    continue
+                prior_review = self._recovery_reviews.get(row_conv_id)
+                if prior_review and prior_review["session"] == platform_session:
+                    if prior_review.get("snapshot") == self._recovery_snapshot(dialog):
+                        outcomes.append({"ok": False, "action": "skipped", "reason": "review_pending"})
+                        continue
+                    with self._state_lock:
+                        self._recovery_reviews.pop(row_conv_id, None)
+                sync_start = self._monotonic()
+                sync_result = {}
+                if not item.get("_in_place"):
+                    sync_result = self.sync_opened_dialog_history(
+                        dialog,
+                        mapping_info=mapping_info,
+                        archive_scope=archive_scope,
+                        name_owner=name_owner,
+                        cancel_check_fn=cancel_check_fn,
+                        trigger="recovery" if retry else "unread_open",
+                    )
+                self._log_job_diagnostic(trace_id, "history_sync", ok=bool((sync_result or {}).get("ok", True)), recovery=bool(retry),
+                                         elapsed_ms=int((self._monotonic()-sync_start)*1000))
                 self._observe_chat_name(name_owner, dialog)
+                if self.manual_cooling(dialog):
+                    cooldown_skipped_count += 1
+                    outcomes.append({"ok": True, "action": "skipped", "reason": "manual_cooldown"})
+                    continue
+                self._manual_pending.discard(self._manual_key(dialog))
                 if not dlg_job or dlg_job in be._PLACEHOLDER_CHAT_JOB_TITLES:
                     self._clear_pending_retry_conversation(row_conv_id)
                     self._clear_pending_retry_conversation(dlg_conv_id)
@@ -4593,37 +4990,53 @@ class ElectronAutoReplyController:
                 outcomes.append(res)
                 if res.get("ok") and res.get("action") == "replied":
                     replied_count += 1
+                    with self._state_lock:
+                        self._recovery_reviews.pop(row_conv_id, None)
                     self._clear_pending_retry_conversation(row_conv_id)
                     self._clear_pending_retry_conversation(dlg_conv_id)
                     self._clear_failed_conversation_cooldown(row_conv_id)
                     self._clear_failed_conversation_cooldown(dlg_conv_id)
-                elif res.get("action") in ("skipped", "manual", "unconfirmed") or res.get("pending_verification"):
+                elif res.get("pending_verification") or res.get("sent_texts") or res.get("action") == "unconfirmed":
+                    self._review_recovery(row_conv_id, {
+                        "candidate_name": cand_name, "job_title": dlg_job, "session": platform_session,
+                        "attempts": (retry or {}).get("attempts", 0) + 1,
+                        "snapshot": self._recovery_snapshot(dialog),
+                    }, "部分发送或回执不明，不再补发")
+                elif res.get("action") == "error" and res.get("safe_retry"):
+                    msgs = dialog.get("messages") or []
+                    native = be._chat_native_expectations(dialog)
+                    anchor = any(v for k, v in native.items() if k != "expected_native_account_id")
+                    # A generated msg-* id alone cannot distinguish two identical greetings.
+                    anchor = anchor or any(m.get("native_id") for m in msgs)
+                    unique = self._row_safe(item, conversations)
+                    recovery = {
+                        "snapshot": self._recovery_snapshot(dialog), "session": platform_session,
+                        "mapping": (mapping_info.get("company_id"), mapping_info.get("job_id")),
+                        "row": self._retry_row_key(item), "unique": unique,
+                        "anchor": anchor and bool(name_account or name_owner),
+                        "reason": "云端生成失败" if res.get("reason") == "cloud_generate_failed" else "输入未完成",
+                    }
+                    self._record_pending_retry_conversation(
+                        row_conv_id, candidate_name=cand_name, job_title=dlg_job, question_summary="",
+                        reason=res["reason"], name_source=dialog, name_owner=name_owner, recovery=recovery,
+                    )
+                    pending = self._pending_retry_conversations.get(row_conv_id)
+                    if pending and not retry and unique and (res.get("transient") or res.get("reason") != "cloud_generate_failed"):
+                        # One retry in the same pane, without another click. All gates run again.
+                        self._sleep(0.6)
+                        targets.insert(idx+1, {**item, "_in_place": True, "_recovery": pending})
+                elif res.get("action") == "error" or res.get("reason") == "conversation_closed":
+                    self._review_recovery(row_conv_id, {
+                        "candidate_name": cand_name, "job_title": dlg_job, "session": platform_session,
+                        "attempts": (retry or {}).get("attempts", 0) + 1,
+                        "snapshot": self._recovery_snapshot(dialog),
+                    }, "会话关闭" if res.get("reason") == "conversation_closed" else "无法确认可安全重试")
+                elif res.get("action") in ("skipped", "manual"):
                     self._clear_pending_retry_conversation(row_conv_id)
                     self._clear_pending_retry_conversation(dlg_conv_id)
                     if res.get("action") == "skipped" and not res.get("technical_skip"):
                         self._clear_failed_conversation_cooldown(row_conv_id)
                         self._clear_failed_conversation_cooldown(dlg_conv_id)
-                elif was_unread_or_retry and not res.get("sent_texts"):
-                    # Unread badge was cleared when BOSS opened the thread, but reply did not send (e.g. cloud timeout):
-                    # remember this thread so the next poll round re-checks it instead of losing follow-up!
-                    err_r = str(res.get("reason") or "reply_incomplete")
-                    if err_r in (
-                        "chat_editor_write_failed",
-                        "chat_submit_unavailable",
-                        "conversation_switch_timeout",
-                        "conversation_row_not_clickable",
-                    ):
-                        self._record_failed_conversation_cooldown(row_conv_id, reason=err_r)
-                        self._record_failed_conversation_cooldown(dlg_conv_id, reason=err_r)
-                    self._record_pending_retry_conversation(
-                        row_conv_id,
-                        candidate_name=cand_name,
-                        job_title=dlg_job,
-                        question_summary=str(res.get("question_summary") or ""),
-                        reason=err_r,
-                        name_source=dialog,
-                        name_owner=name_owner,
-                    )
 
                 if res.get("action") == "frozen" or str(res.get("reason") or "").startswith("anomaly:"):
                     aborted_reason = str(res.get("reason") or "anomaly:active")
@@ -4689,6 +5102,7 @@ class ElectronAutoReplyController:
                 }
 
             platform_session = self._platform_reply_session()
+            self._ensure_chat_space()
             archive_scope = "" if preview_only else self._chat_archive_scope()
             name_owner = platform_session[0]
             operation_session = self.operation_counts.observe() if self.operation_counts and not preview_only else None
@@ -4715,7 +5129,7 @@ class ElectronAutoReplyController:
                 self._log("warning", msg)
                 return {
                     "ok": False,
-                    "action": "manual" if str(dialog.get("reason") or "").startswith("conversation_") else "error",
+                    "action": "skipped" if str(dialog.get("reason") or "").startswith("conversation_") else "error",
                     "reason": str(dialog.get("reason") or "no_open_chat_dialog"),
                     "cleared_anomalies": clear_res["cleared_codes"],
                     "message": msg,
@@ -4736,10 +5150,10 @@ class ElectronAutoReplyController:
                 )
             if not valid_id or not mapping_info.get("mapped"):
                 reason = id_reason if not valid_id else str(mapping_info.get("unmapped_reason") or "job_not_mapped")
-                msg = "当前会话身份或岗位映射无法确认，已转人工处理"
+                msg = "当前会话身份或岗位映射无法确认，已跳过，未发送"
                 self._log("warning", f"{msg}（{reason}）")
                 return {
-                    "ok": False, "action": "manual", "reason": reason, "message": msg,
+                    "ok": False, "action": "skipped", "reason": reason, "message": msg,
                     "cleared_anomalies": clear_res["cleared_codes"],
                     "candidate_name": self._dialog_display_name(name_owner, dialog) if valid_id else "",
                 }
@@ -4770,7 +5184,20 @@ class ElectronAutoReplyController:
         with self._state_lock:
             self._latest_run_id = run_id
 
+    def _reply_active_seconds(self) -> float:
+        # Called with _state_lock held. Keep fractional seconds across pauses.
+        if self._reply_running_since is None:
+            return self._reply_elapsed
+        return self._reply_elapsed + max(0.0, self._monotonic() - self._reply_running_since)
+
+    def _pause_standalone_locked(self) -> None:
+        self._reply_elapsed = self._reply_active_seconds()
+        self._reply_running_since = None
+        self._pause_event.set()
+        self._standalone_state = "paused"
+
     def status(self, *, combined_active: bool = False) -> dict[str, Any]:
+        session = self._platform_reply_session()
         with self._state_lock:
             st = self._standalone_state
             stopping = bool(st == "idle" and self._thread is not None and self._thread.is_alive())
@@ -4778,8 +5205,10 @@ class ElectronAutoReplyController:
             return {
                 "ok": True,
                 "state": effective_state,
+                "recovery_items": self._recovery_items(session),
                 "latest_run_id": self._latest_run_id,
                 "standalone_state": st,
+                "active_seconds": int(self._reply_active_seconds()) if st != "idle" else 0,
                 "stopping": stopping,
                 "combined_active": bool(combined_active),
                 "poll_interval_sec": self.poll_interval_s,
@@ -4789,7 +5218,7 @@ class ElectronAutoReplyController:
                 "stats": dict(self._stats),
             }
 
-    def start_standalone(self) -> dict[str, Any]:
+    def start_standalone(self, *, elapsed_before: int = 0) -> dict[str, Any]:
         stale_thread: threading.Thread | None = None
         with self._state_lock:
             if (
@@ -4810,6 +5239,7 @@ class ElectronAutoReplyController:
                     return self.status()
                 if self._standalone_state == "paused" and token_active:
                     self._pause_event.clear()
+                    self._reply_running_since = self._monotonic()
                     self._standalone_state = "running"
                     self._wake_event.set()
                     self._log("info", "已恢复独立自动回复托管监听")
@@ -4828,8 +5258,12 @@ class ElectronAutoReplyController:
             run_cancel = threading.Event()
             self._latest_run_id = uuid.uuid4().hex
             self._run_cancel_event = run_cancel
+            if self.hosting_stop_event is not None and self.hosting_stop_event.is_set():
+                run_cancel.set()
             self._pause_event.clear()
             self._wake_event.clear()
+            self._reply_elapsed = float(elapsed_before)
+            self._reply_running_since = self._monotonic()
             self._standalone_state = "running"
             t = threading.Thread(
                 target=self._standalone_worker,
@@ -4846,8 +5280,7 @@ class ElectronAutoReplyController:
     def pause_standalone(self) -> dict[str, Any]:
         with self.anomaly_monitor.hosting_transition(), self._state_lock:
             if self._standalone_state == "running":
-                self._pause_event.set()
-                self._standalone_state = "paused"
+                self._pause_standalone_locked()
                 self._wake_event.set()
                 self._log("info", "独立自动回复托管已暂停")
         self._emit_queue_event(pending_count=0, candidate_label=None)
@@ -4855,6 +5288,15 @@ class ElectronAutoReplyController:
 
     def resume_standalone(self) -> dict[str, Any]:
         return self.start_standalone()
+
+    hosting_stop_event: threading.Event | None = None
+
+    def signal_stop(self) -> None:
+        # No UI/transition lock or join on the urgent control path.
+        cancel = self._run_cancel_event
+        if cancel is not None:
+            cancel.set()
+        self._wake_event.set()
 
     def stop_standalone(self, *, join_timeout: float = 2.0) -> dict[str, Any]:
         t: threading.Thread | None = None
@@ -4912,8 +5354,7 @@ class ElectronAutoReplyController:
                     if str(res.get("reason") or "").startswith("anomaly:"):
                         with self._state_lock:
                             if not run_cancel.is_set() and self._thread is current:
-                                self._pause_event.set()
-                                self._standalone_state = "paused"
+                                self._pause_standalone_locked()
                         self._log("warning", f"自动回复检测到异常冻结，已自动暂停：{res.get('reason')}")
                         self._emit_queue_event(pending_count=0, candidate_label=None)
                 except Exception as exc:

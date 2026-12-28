@@ -249,6 +249,7 @@ export interface JobConfigsSnapshot {
   total_greet_target: number;
   auto_greet_job_count: number;
   auto_reply_job_count: number;
+  followup_before_greeting?: boolean;
   followup_after_greeting?: boolean;
   followup_at_time_enabled?: boolean;
   followup_at_time?: string;
@@ -359,6 +360,7 @@ export interface BehaviorConfig {
   boss_window_lost_check_enabled?: boolean;
   exit_with_boss?: boolean;
   keep_awake?: boolean;
+  secondary_hosting?: boolean;
   auto_start_tray: boolean;
   check_beta_updates?: boolean;
 }
@@ -521,6 +523,7 @@ export interface FollowupConfig {
   date_range: FollowupDateRange;
   reply_peer_read_unreplied: boolean;
   reply_we_unreplied: boolean;
+  followup_before_greeting?: boolean;
   followup_after_greeting: boolean;
   followup_at_time_enabled: boolean;
   followup_at_time: string;
@@ -550,6 +553,7 @@ export interface FollowupStats {
 }
 
 export interface FollowupSchedulerState {
+  followup_before_greeting?: boolean;
   followup_after_greeting: boolean;
   followup_at_time_enabled: boolean;
   followup_at_time: string;
@@ -657,6 +661,7 @@ export interface ReplyHostingStats {
 }
 
 export interface ReplyHostingStatus {
+  recovery_items?: { label: string; attempts: number; review: boolean; reason: string }[];
   ok: boolean;
   state: ReplyHostingPhase;
   standalone_state?: 'idle' | 'running' | 'paused';
@@ -811,6 +816,8 @@ export interface HrSummaryRecordItem {
 export type RecentHrRecordsByScope = Record<DashboardScope, HrSummaryRecordItem[]>;
 
 export interface RunStatusResult {
+  display_revision?: number;
+  health?: { average: number | null; rate: number | null; pending: number; errors: number; stage: string; seconds: number };
   records_account?: string;
   active_seconds?: number;
   ok?: boolean;
@@ -1037,6 +1044,7 @@ export interface PlatformRagProfile {
 }
 
 export interface PlatformLoginPrefs {
+  recent_accounts?: Array<{ username: string; has_saved_password: boolean }>;
   remember_password: boolean;
   auto_launch_boss: boolean;
   saved_username: string;
@@ -1249,6 +1257,7 @@ export interface UpdateProgress {
 }
 
 export interface UpdateCheckResult {
+  version?: string;
   ok: boolean;
   checked?: boolean;
   current_version: string;

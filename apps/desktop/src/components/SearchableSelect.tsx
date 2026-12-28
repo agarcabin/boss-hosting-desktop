@@ -86,7 +86,8 @@ export function SearchableSelect({
       const viewport = rootRef.current.closest('.drawer-body')?.getBoundingClientRect();
       const footer = panel?.querySelector('.step2-start-footer')?.getBoundingClientRect();
       const top = Math.max(0, viewport?.top ?? 0, panel?.getBoundingClientRect().top ?? 0);
-      const bottom = Math.min(window.innerHeight, viewport?.bottom ?? Infinity, footer?.top ?? Infinity);
+      const bottom = Math.min(window.innerHeight, viewport?.bottom ?? Infinity, footer?.top ?? Infinity,
+        panel?.classList.contains('boss-mapping-card') ? panel.getBoundingClientRect().bottom : Infinity);
       const above = rect.top - top;
       const below = bottom - rect.bottom;
       const up = below < 248 && above > below;

@@ -503,8 +503,8 @@ describe('0.3.1-beta.6 Stage 2 frontend UI & contract suite', () => {
         }),
       );
       assert.match(html, /剩余目标/);
-      assert.match(html, /▲/);
-      assert.match(html, /▼/);
+      assert.match(html, /aria-label="增加 [^"]+ 招呼目标数量"[^>]*>.*?lucide-chevron-up/);
+      assert.match(html, /aria-label="减少 [^"]+ 招呼目标数量"[^>]*>.*?lucide-chevron-down/);
       // When auto_greet is unchecked by default on SSR initial state, numeric input and stepper buttons are disabled
       assert.match(html, /class="greet-stepper__input"[^>]*disabled=""/);
       assert.match(html, /class="greet-stepper__btn"[^>]*disabled=""/);

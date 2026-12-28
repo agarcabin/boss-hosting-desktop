@@ -100,7 +100,7 @@ class ReplySnapshotIdentityTests(unittest.TestCase):
         self.assertEqual(submits, expected)
         self.assertEqual(result["ok"], phase == "unchanged")
         if phase != "unchanged":
-            self.assertEqual(result["action"], "unconfirmed" if expected else "manual")
+            self.assertEqual(result["action"], "unconfirmed" if expected else "skipped")
 
     def test_conflicting_pane_cannot_write_archive_or_name(self):
         for entry in ("force", "idle", "direct"):
@@ -152,7 +152,7 @@ class ReplySnapshotIdentityTests(unittest.TestCase):
             patch.object(boss, "open_chat_conversation", return_value=dialog),
         ):
             if entry == "force":
-                self.assertEqual(controller.force_reply_current_dialog()["action"], "manual")
+                self.assertEqual(controller.force_reply_current_dialog()["action"], "skipped" if conflict else "manual")
             elif entry == "idle":
                 controller.process_unread_round()
             else:

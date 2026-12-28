@@ -187,14 +187,26 @@ describe('0.3.1-beta.16 multi-slot schedule, clear manual reminders, and UI guar
         ...hostingProps,
         initialScheduleConfig: { ...hostingProps.initialScheduleConfig!, reply_scope: 'slots', status: undefined },
       }));
+      const options = draftHtml.match(/class="hosting-preferences">([\s\S]*?)<\/div>/)?.[1] ?? '';
+      assert.match(options, /托管时禁止息屏[\s\S]*副屏托管/);
+      const switches = options.match(/<input[^>]*>/g) ?? [];
+      assert.equal(switches.length, 2);
+      assert.doesNotMatch(switches[1], /\schecked/);
+      const stopButton = draftHtml.match(/<button[^>]*class="btn btn-danger"[^>]*>[\s\S]*?终止<\/button>/)?.[0];
+      assert.ok(stopButton);
+      assert.doesNotMatch(stopButton, /\sdisabled/);
       assert.match(draftHtml, /尚未启动，点击「开始托管」后生效/);
       assert.doesNotMatch(draftHtml, /schedule-slot-(greet|reply)-|等待下个时段|当前定时运行中/);
       const footer = draftHtml.slice(draftHtml.indexOf('step2-start-footer'), draftHtml.indexOf('step2-start-btn'));
       const other = draftHtml.slice(draftHtml.indexOf('hosting-schedule-panel'), draftHtml.indexOf('step2-start-footer'));
-      assert.match(other, /其他.*托管时禁止息屏.*收到交换方式时提醒我/s);
-      assert.doesNotMatch(footer, /收到交换方式时提醒我|托管时禁止息屏/);
+      assert.match(other, /托管选项.*托管时禁止息屏.*小八提醒.*定时招呼进度与结束提醒.*运行满 5 分钟.*收到联系方式时提醒我.*运行异常时立即提醒我/s);
+      assert.doesNotMatch(footer, /收到联系方式时提醒我|托管时禁止息屏/);
       assert.doesNotMatch(footer, /xiaoba-hint|重新检查/);
-      // Schedule panel appears inside 岗位映射 directly above 开始托管 button (beta.17 Req 3)
+      // Independent sections must remain available even when the job editor is collapsed.
+      assert.match(draftHtml, /托管配置.*岗位映射.*定时招呼.*跟进回复.*托管选项.*step2-start-footer/s);
+      assert.match(draftHtml, /hosting-options"[^>]*data-open="false"/);
+      assert.match(draftHtml, /followup-reply-card"[^>]*data-open="false"/);
+      assert.match(draftHtml, /schedule-timeline/);
       const schedIdx = hostingHtml.indexOf('data-testid="hosting-schedule-panel"');
       const startBtnIdx = hostingHtml.indexOf('step2-start-btn');
       assert.ok(schedIdx > 0 && startBtnIdx > schedIdx, 'schedule panel must render above step2-start-btn');
@@ -203,6 +215,8 @@ describe('0.3.1-beta.16 multi-slot schedule, clear manual reminders, and UI guar
       assert.doesNotMatch(hostingHtml, /schedule-slot-(greet|reply)-|schedule-slot-row__checks/);
       assert.match(hostingHtml, /aria-pressed="true"[^>]*>全天回复/);
       assert.match(hostingHtml, /时段内回复/);
+      assert.doesNotMatch(hostingHtml, /boss-schedule/);
+      assert.match(hostingHtml, /定时招呼[^]*?schedule-greet-row[^]*?schedule-reply-scope/);
       assert.match(hostingHtml, /当前定时运行中：09:00–12:00（打招呼 \+ 回复）/);
       assert.match(hostingHtml, /data-testid="hosting-clear-reminders-btn"/);
       assert.match(hostingHtml, /清空提醒/);

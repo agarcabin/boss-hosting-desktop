@@ -1396,6 +1396,29 @@ class TestTask6WordbookListFiltersTwoStage(unittest.TestCase):
         self.assertTrue(custom["ok"], custom)
         self.assertEqual([n.CurrentName for n in labels], ["24", "44"])
 
+        prompt = _MockUiaNode(be.CT_TEXT, name="是否应用上次的筛选条件？",
+                              bounds={"x": 820, "y": 134, "width": 170, "height": 24})
+        apply = _MockUiaNode(be.CT_BUTTON, name="应用",
+                             bounds={"x": 1100, "y": 133, "width": 48, "height": 24})
+        panel_box.add_child(prompt)
+        panel_box.add_child(apply)
+        def reuse(element):
+            if element is apply:
+                panel_box.raw_children.remove(prompt)
+                panel_box.raw_children.remove(apply)
+            return _fake_dispatch(element)
+        adapter.dispatch_action = reuse
+        clicked_labels.clear()
+        result = adapter.apply_recommend_filters({"salary_range": "5-10K"}, force_clear=True)
+        self.assertEqual(result["reason"], "previous_filters_applied")
+        self.assertEqual(clicked_labels[1:], ["应用", "确定"])
+        filter_btn.CurrentName = "筛选"
+        panel_box.add_child(prompt)
+        panel_box.add_child(apply)
+        clicked_labels.clear()
+        self.assertTrue(adapter.apply_recommend_filters({})["ok"])
+        self.assertEqual(clicked_labels[1:], ["应用", "确定"])
+
     def test_age_custom_track_without_uia_labels(self):
         from types import SimpleNamespace
         from unittest.mock import patch

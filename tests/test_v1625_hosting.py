@@ -22,6 +22,39 @@ class HostingImprovements(unittest.TestCase):
         self.addCleanup(srv.shutdown)
         return srv
 
+    def test_reply_elapsed_excludes_pauses_and_resets_for_new_run(self):
+        srv = self.server()
+        ctrl = srv.auto_reply_controller
+        ctrl._monotonic = Mock(return_value=100.0)
+        # Keep all real UI work disabled. Simulate a live worker and the control path.
+        with patch.object(threading.Thread, "start"), patch.object(ctrl, "_emit_queue_event"):
+            ctrl.start_standalone(elapsed_before=40)
+            srv._reply_only_hosting_active = True
+            ctrl._thread.is_alive = Mock(return_value=True)
+            ctrl._monotonic.return_value = 106.75
+            self.assertEqual(srv._rpc_run_status({"include_health": True})["active_seconds"], 46)
+            self.assertEqual(ctrl.pause_standalone()["active_seconds"], 46)
+            ctrl._monotonic.return_value = 250.0
+            self.assertEqual(srv._idle_run_status()["active_seconds"], 46)
+            ctrl.resume_standalone()
+            ctrl._monotonic.return_value = 251.5
+            self.assertEqual(srv._idle_run_status()["active_seconds"], 48)
+            ctrl._thread.is_alive.return_value = False
+            self.assertEqual(ctrl.stop_standalone()["active_seconds"], 0)
+            self.assertEqual(ctrl.start_standalone()["active_seconds"], 0)
+            ctrl.stop_standalone()
+
+    def test_followup_clock_includes_previous_greeting_time(self):
+        srv = self.server()
+        follow = srv.followup_controller
+        with patch.object(threading.Thread, "start"), patch("followup_reply.time.monotonic", return_value=500.0) as clock:
+            follow.start(trigger="after_greeting", elapsed_before=345)
+            clock.return_value = 502.8
+            self.assertEqual(srv._idle_run_status()["active_seconds"], 347)
+            result = follow._finalize_run(final_state="completed", stop_reason="done", active_alert=None, outcomes=[])
+            self.assertEqual(result["active_seconds"], 347)
+            self.assertEqual(srv._idle_run_status()["active_seconds"], 0)
+
     def test_eta_samples_receipts_and_excludes_pauses(self):
         loop = object.__new__(ElectronGreetingLoop)
         loop.active_seconds = Mock(return_value=60)
@@ -139,6 +172,21 @@ class HostingImprovements(unittest.TestCase):
             self.assertFalse(candidate_declined(dialog(answer), [answer]))
         self.assertFalse(candidate_declined(dialog("我超了", "您之前有做过吗"), ["我超了"]))
         self.assertFalse(candidate_declined(dialog("我超了"), ["我超了", "还有其他岗位吗"]))
+
+    def test_repeat_summary_redaction_and_throttle(self):
+        srv = self.server()
+        called = threading.Event()
+        srv._safe_auto_report = Mock(side_effect=lambda **kw: called.set())
+        for n in range(6):
+            srv.log("warning", "auto_reply", "示例姓名 skip_issue=reply_input_failed")
+            if n in (0, 2):
+                self.assertTrue(called.wait(2))
+                called.clear()
+        self.assertEqual(srv._safe_auto_report.call_count, 2)
+        payload = srv._safe_auto_report.call_args.kwargs
+        self.assertEqual(payload["context_json"], {"code":"reply_input_failed", "repeat_window":"3in30"})
+        self.assertFalse(payload["include_recent_logs"])
+        self.assertNotIn("示例姓名", str(payload))
 
     def test_skip_report_safe_fields_only_and_rate_limited(self):
         srv = self.server()

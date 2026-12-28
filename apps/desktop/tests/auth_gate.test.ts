@@ -113,8 +113,10 @@ describe('minimal standalone login gate and external register URL', () => {
     assert.match(savedCheck, /normalizedBaseUrl ===/);
     assert.match(savedCheck, /rememberPassword &&/);
     assert.match(savedCheck, /!password &&/);
-    assert.match(savedCheck, /username\.trim\(\) ===/);
-    assert.ok(gate.includes('onChange={(e) => setUsername(e.target.value)}'));
+    assert.match(savedCheck, /a.username === username\.trim\(\) && a.has_saved_password/);
+    assert.ok(gate.includes('onChange={(e) => selectAccount(e.target.value)}'));
+    assert.ok(gate.includes('aria-label="切换登录账号"'));
+    assert.match(gate, /const selectAccount[^]*?setPassword\(''\)/);
     assert.ok(gate.includes('onChange={(e) => setPassword(e.target.value)}'));
     assert.match(gate, /if \(!checked\) \{\s*setUseSavedPassword\(false\)/);
     assert.match(gate, /placeholder=\{\s*savedCredReadyForCurrentUser\s*\? '\*{6}'/);

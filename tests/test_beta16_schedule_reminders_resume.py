@@ -21,7 +21,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "engine"
@@ -64,6 +64,9 @@ def _make_server(tmp_dir: Path) -> SidecarServer:
     server.platform_client._access_token = "tok-test"
     server.platform_client._user = {"id": 42, "username": "hr_demo", "role": "recruiter"}
     server.platform_client._base_url = "https://example.test/platform"
+    server.platform_client.hosting_request = MagicMock(return_value={"queued": True})
+    # Drain simulated events synchronously so all SQLite handles close before cleanup.
+    server._hosting_notices.busy = True
     return server
 
 
@@ -212,6 +215,43 @@ class TestHostingScheduleEngine(unittest.TestCase):
                 srv._rpc_schedule_config_save(cfg)
                 self.assertEqual(tick(10)["action"], "disabled")
 
+    def test_schedule_handover_wait_recovers_or_reports_only_after_timeout(self):
+        with tempfile.TemporaryDirectory() as td:
+            srv = _make_server(Path(td))
+            srv._has_blocking_anomaly_for_schedule = lambda: False
+            srv._schedule_prepare_jobs = MagicMock(return_value=None)
+            srv._safe_auto_report = MagicMock()
+            srv._rpc_schedule_config_save(dict(enabled=True, start_now=True, reply_scope="slots",
+                slots=[dict(id="night", start_time="18:20", end_time="13:00")]))
+            srv._current_hosting_runtime_state = lambda: ("running", "reply_only")
+            srv._schedule_stop_current_hosting = MagicMock(side_effect=protocol.ProtocolError(
+                protocol.FAILED_PRECONDITION, "hosting_stop_pending"))
+            srv._schedule_start_mode = MagicMock()
+
+            def tick(second):
+                with patch("hosting_sidecar.server.time.monotonic", return_value=second):
+                    return srv.check_hosting_schedule_tick(now=datetime(2026, 12, 26, 18, 20, tzinfo=CN_TZ))
+
+            self.assertEqual(tick(10)["action"], "stop_pending")
+            srv._schedule_start_mode.assert_not_called()
+            srv._current_hosting_runtime_state = lambda: ("idle", None)
+            self.assertEqual(tick(22)["action"], "started")
+            self.assertEqual(srv._schedule_notice, "")
+            srv._schedule_start_mode.side_effect = protocol.ProtocolError(
+                protocol.CONFLICT, "auto_reply_worker_still_stopping")
+            self.assertEqual(tick(200)["action"], "stop_pending")
+            self.assertEqual(tick(319)["action"], "stop_pending")
+            self.assertFalse(srv._hosting_notices.pending)
+            self.assertFalse(srv._hosting_notices.cooldown)
+            srv._safe_auto_report.assert_not_called()
+            self.assertEqual(tick(320)["reason"], "hosting_stop_timeout")
+            self.assertEqual(tick(332)["reason"], "hosting_stop_timeout")
+            srv._hosting_notices._drain()
+            srv.platform_client.hosting_request.assert_called_once()
+            body = srv.platform_client.hosting_request.call_args.kwargs["body"]
+            self.assertEqual(body["event"], "schedule_error")
+            self.assertEqual(body["details"]["reason"], "hosting_stop_timeout")
+
     def test_cold_schedule_waits_for_check_then_rechecks_end_time_after_refresh(self):
         with tempfile.TemporaryDirectory() as td:
             server = _make_server(Path(td))
@@ -234,6 +274,31 @@ class TestHostingScheduleEngine(unittest.TestCase):
             self.assertEqual(server.check_hosting_schedule_tick(now=before+timedelta(seconds=5))["action"], "idle")
             server._schedule_start_mode.assert_not_called()
 
+    def test_schedule_placeholder_matches_daily_sync_without_adopting_other_account(self):
+        with tempfile.TemporaryDirectory() as td:
+            server = _make_server(Path(td))
+            try:
+                server._published_jobs_date = platform_mod._china_today_iso()
+                server._published_jobs_meta = {"ok": True, "account_label": "当前BOSS账号"}
+                server._published_jobs = [{"title": t, "status": "active"} for t in ("测试甲", "测试乙")]
+                server.platform_client._daily_mappings = {
+                    t: dict(boss_published_title=t, job_id=i, boss_account_label="hr_demo",
+                            auto_greet=True, greet_target=10, auto_reply=True)
+                    for i, t in enumerate(("测试甲", "测试乙"), 1)
+                }
+                selected = server._selected_hosting_jobs()
+                self.assertEqual([r["cloud_job_id"] for r in selected], [1, 2])
+                self.assertTrue(all(r["auto_greet"] and r["auto_reply"] for r in selected))
+                server.platform_client._daily_mappings["测试甲"]["boss_account_label"] = "其他账号"
+                self.assertEqual([r["cloud_job_id"] for r in server._selected_hosting_jobs()], [2])
+                self.assertFalse(server.auto_reply_controller._resolve_job_mapping("测试甲")["mapped"])
+                self.assertTrue(server.auto_reply_controller._resolve_job_mapping("测试乙")["mapped"])
+                server.platform_client.sync_daily_mappings_batch = MagicMock()
+                server._sync_mapped_job_metrics_batch(server._published_jobs, account_label="hr_demo")
+                self.assertEqual(server.platform_client.sync_daily_mappings_batch.call_args.args[0][0]["job_id"], 2)
+            finally:
+                server.shutdown(timeout_seconds=3)
+
     def test_schedule_failed_fetch_backoff_and_specific_private_diagnostics(self):
         with tempfile.TemporaryDirectory() as td:
             server = _make_server(Path(td))
@@ -245,6 +310,9 @@ class TestHostingScheduleEngine(unittest.TestCase):
             tick = lambda: server.check_hosting_schedule_tick(now=before)
             self.assertEqual(tick()["reason"], "schedule_fetch_failed")
             self.assertEqual(tick()["action"], "refresh_pending")
+            server._hosting_notices._drain()
+            server._hosting_notices.busy = True
+            self.assertEqual(server.platform_client.hosting_request.call_args.kwargs["body"]["event"], "schedule_error")
             server._rpc_boss_fetch_published_jobs.assert_called_once()
             server._published_jobs = [{"title":"sensitive-title"}]
             server._published_jobs_date = platform_mod._china_today_iso()
@@ -757,6 +825,13 @@ class TestChatResumeNameErrorAndClose(unittest.TestCase):
         adapter.dispatch_action = lambda el: (state["steps"].append("uia_close") or {"ok": False})  # type: ignore[method-assign]
         adapter.extract_chat_resume_overlay = lambda **kw: overlay if state["open"] else None  # type: ignore[method-assign]
 
+        adapter.detect_state = MagicMock(return_value={"active_module": "chat", "state": "workbench_ready"})
+        adapter.detect_boss_app_error_window = MagicMock(return_value=None)
+        adapter.has_resume_rejection_prompt = MagicMock(return_value=False)
+        adapter.capture_region_frame = MagicMock(return_value={
+            "ok": True, "width": 1200, "height": 900,
+            "bgra": (bytes([100,100,100,255])*300 + bytes([255])*2400 + bytes([100,100,100,255])*300)*900,
+        })
         ok = adapter.close_chat_online_resume(overlay, timeout_s=1.0, poll_interval_s=0.05)
         self.assertTrue(ok)
         self.assertIn("uia_close", state["steps"])

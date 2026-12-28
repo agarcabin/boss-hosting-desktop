@@ -1,12 +1,12 @@
 import React from 'react';
-import { AlertTriangle, CheckCircle2, RotateCcw } from 'lucide-react';
+import { Info, CheckCircle2, RotateCcw } from 'lucide-react';
 import type { PendingGreetingReceipt } from '../types/ipc';
 
 export interface PendingReceiptCardProps {
   pendingReceipts: PendingGreetingReceipt[];
   fallbackPending?: boolean;
   busyResolution: 'sent' | 'not_sent' | null;
-  onResolve: (resolution: 'sent' | 'not_sent') => void;
+  onResolve: (resolution: 'sent' | 'not_sent', token: string) => void;
 }
 
 export function formatPendingReceiptTime(receipt?: PendingGreetingReceipt): string {
@@ -34,13 +34,7 @@ export function formatPendingReceiptTime(receipt?: PendingGreetingReceipt): stri
 export function formatPendingReceiptSummary(
   pendingReceipts: PendingGreetingReceipt[],
 ): string {
-  const count = Math.max(1, pendingReceipts.length);
-  const first = pendingReceipts[0];
-  const timeText = formatPendingReceiptTime(first);
-  const jobTitle = String(first?.job_title || '').trim();
-  const metaParts = [timeText, jobTitle].filter(Boolean);
-  const metaSuffix = metaParts.length > 0 ? `（${metaParts.join(' · ')}）` : '';
-  return `有 ${count} 条打招呼结果待确认${metaSuffix}，请先在 BOSS 确认是否已发出后再选择：`;
+  return `已跳过 ${pendingReceipts.length} 条回执未确认的招呼 · 不影响托管`;
 }
 
 export function PendingReceiptCard({
@@ -57,38 +51,29 @@ export function PendingReceiptCard({
   const promptText = formatPendingReceiptSummary(pendingReceipts);
 
   return (
-    <section
-      className="pending-receipt-card"
-      role="status"
-      aria-live="polite"
-      data-testid="pending-receipt-card"
-    >
-      <div className="pending-receipt-card__head">
-        <AlertTriangle size={15} className="pending-receipt-card__icon" aria-hidden="true" />
-        <p className="pending-receipt-card__text">{promptText}</p>
-      </div>
-      <div className="pending-receipt-card__actions">
-        <button
-          type="button"
-          className="btn btn-primary btn-sm pending-receipt-card__btn"
-          data-testid="pending-receipt-confirm-sent"
-          disabled={busy}
-          onClick={() => onResolve('sent')}
-        >
-          <CheckCircle2 size={13} />
-          {busyResolution === 'sent' ? '正在确认...' : '已发出，记为已招呼'}
-        </button>
-        <button
-          type="button"
-          className="btn btn-secondary btn-sm pending-receipt-card__btn"
-          data-testid="pending-receipt-confirm-not-sent"
-          disabled={busy}
-          onClick={() => onResolve('not_sent')}
-        >
-          <RotateCcw size={13} />
-          {busyResolution === 'not_sent' ? '正在清除...' : '未发出，清除状态并继续'}
-        </button>
-      </div>
-    </section>
+    <details className="pending-receipt-card" data-testid="pending-receipt-card">
+      <summary>
+        <Info size={15} aria-hidden="true" />
+        <span>{pendingReceipts.length ? promptText : '打招呼结果待确认，可直接继续托管'}</span>
+      </summary>
+      <p className="pending-receipt-card__text">不会自动重发。未确认的招呼暂占当天岗位名额，不计入成功数。可稍后在 BOSS 核实后逐条更正。</p>
+      {pendingReceipts.map((receipt) => (
+        <div className="pending-receipt-card__entry" key={receipt.token}>
+          <strong>{[receipt.day, formatPendingReceiptTime(receipt), receipt.job_title].filter(Boolean).join(' · ')}</strong>
+          <div className="pending-receipt-card__actions">
+            <button type="button" className="btn btn-secondary btn-sm pending-receipt-card__btn"
+              data-testid="pending-receipt-confirm-sent" disabled={busy || !receipt.token}
+              onClick={() => onResolve('sent', receipt.token)}>
+              <CheckCircle2 size={13} />已发出，记为已招呼
+            </button>
+            <button type="button" className="btn btn-secondary btn-sm pending-receipt-card__btn"
+              data-testid="pending-receipt-confirm-not-sent" disabled={busy || !receipt.token}
+              onClick={() => onResolve('not_sent', receipt.token)}>
+              <RotateCcw size={13} />未发出，释放名额
+            </button>
+          </div>
+        </div>
+      ))}
+    </details>
   );
 }

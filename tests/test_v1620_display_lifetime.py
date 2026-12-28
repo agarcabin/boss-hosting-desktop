@@ -30,9 +30,105 @@ class DesktopDisplayLifetime(unittest.TestCase):
         self.addCleanup(scoped.stop)
 
     def activate(self):
+        self.native.monitors.return_value.append(dict(device="virtual", primary=False, handle=2))
         with patch.object(vdd, "driver_status", return_value={"installed": True}), \
-             patch.object(vdd, "physical_monitors", return_value=self.native.monitors()):
-            vdd.activate_virtual_display(native=self.native)
+             patch.object(vdd, "physical_monitors", return_value=self.native.monitors()[:1]):
+            return vdd.activate_virtual_display(native=self.native)
+
+    def test_desktop_watch_reuses_thread_and_stops_on_exit(self):
+        self.activate()
+        logger = Mock()
+        with patch.object(vdd.threading, "Thread") as spawn:
+            vdd.observe_desktop_output(logger)
+            vdd.observe_desktop_output(logger)
+            spawn.assert_not_called()
+        self.native.monitors.reset_mock()
+        def tick(seconds):
+            self.assertTrue(self.session.desktop_owned)
+            self.assertEqual(seconds, 0.5)
+            if self.native.monitors.called:
+                self.session.stop.set()
+        with patch.object(self.session.stop, "wait", side_effect=tick) as wait, \
+             patch.object(vdd, "activate_virtual_display") as activate:
+            self.session._watch()
+            self.assertEqual(wait.call_count, 2)
+            self.native.monitors.assert_called_once()
+            activate.assert_not_called()
+        logger.assert_not_called()
+
+    def test_non_desktop_watch_uses_idle_interval(self):
+        self.assertFalse(self.session.desktop_owned)
+        def stop_on_wait(seconds):
+            self.assertEqual(seconds, 5)
+            self.session.stop.set()
+        with patch.object(self.session.stop, "wait", side_effect=stop_on_wait) as wait:
+            self.session._watch()
+            wait.assert_called_once_with(5)
+
+    def test_output_watch_logs_only_changes_and_never_moves_windows(self):
+        self.activate()
+        logger = Mock()
+        vdd.observe_desktop_output(logger)
+        self.session._check_output()
+        logger.assert_not_called()
+        second = self.native.monitors.return_value.pop()
+        self.session._check_output()
+        self.session._check_output()
+        logger.assert_called_once()
+        self.assertIn("vdd_output=missing", logger.call_args.args[-1])
+        self.native.monitors.return_value.append(second)
+        self.session._check_output()
+        self.assertIn("vdd_output=restored", logger.call_args.args[-1])
+        self.session.release.assert_not_called()
+
+    def test_missing_output_rebuilds_once_and_requires_real_monitor(self):
+        self.assertFalse(vdd.is_virtual_active())
+        replacement = Mock(device="new", index=1, native=self.native)
+        replacement.stop.is_set.return_value = False
+        def attach(**kwargs):
+            self.native.monitors.return_value.append(dict(device="new", primary=False, handle=3))
+            return {"state": "started"}
+        replacement.start.side_effect = attach
+        with patch.object(vdd, "_wait_monitor", return_value=(None, self.native.monitors())), \
+             patch.object(vdd, "physical_monitors", return_value=self.native.monitors()[:1]), \
+             patch.object(vdd, "driver_status", return_value={"installed": True}), \
+             patch.object(vdd, "_Session", return_value=replacement) as create:
+            result = vdd.activate_virtual_display(native=self.native)
+            self.assertEqual(result["monitor"]["device"], "new")
+            self.assertIsNotNone(result["recovery"])
+            self.assertTrue(vdd.is_virtual_active())
+            self.session.release.assert_called_once()
+            create.assert_called_once()
+
+    def test_transient_loss_reuses_without_unplugging(self):
+        def reappears(*args):
+            second = dict(device="virtual", primary=False, handle=2)
+            self.native.monitors.return_value.append(second)
+            return second, self.native.monitors()
+        with patch.object(vdd, "_wait_monitor", side_effect=reappears), \
+             patch.object(vdd, "physical_monitors", return_value=self.native.monitors()[:1]), \
+             patch.object(vdd, "driver_status", return_value={"installed": True}):
+            self.assertIsNone(vdd.activate_virtual_display(native=self.native)["recovery"])
+            self.session.release.assert_not_called()
+
+    def test_missing_after_start_fails_closed(self):
+        def disconnect(**kwargs):
+            self.native.monitors.return_value.pop()
+            return {"monitor": {"device": "virtual"}}
+        self.session.start.side_effect = disconnect
+        with self.assertRaisesRegex(vdd.VirtualDisplayError, "monitor_not_detected"):
+            self.activate()
+        self.assertIsNone(vdd._session)
+
+    def test_external_display_appearing_during_retry_never_unplugs_it(self):
+        second = dict(device="external", primary=False, handle=2)
+        with patch.object(vdd, "physical_monitors", return_value=self.native.monitors()[:1]), \
+             patch.object(vdd, "_wait_monitor", return_value=(second, [*self.native.monitors(), second])), \
+             patch.object(vdd, "_Session") as create:
+            with self.assertRaisesRegex(vdd.VirtualDisplayError, "topology_changed"):
+                vdd.activate_virtual_display(native=self.native)
+            create.assert_not_called()
+            self.session.release.assert_not_called()
 
     def test_startup_finalizes_prior_run_without_unplugging_desktop(self):
         self.activate()
@@ -60,7 +156,6 @@ class DesktopDisplayLifetime(unittest.TestCase):
 
     def test_legacy_switch_does_not_rebenchmark_desktop(self):
         self.activate()
-        self.native.monitors.return_value.append(dict(device="virtual", primary=False, handle=2))
         self.session.start.return_value = {"state": "reused", "mode": "persistent"}
         with patch.object(vdd, "physical_monitors", return_value=self.native.monitors()[:1]), \
              patch.object(vdd, "is_virtual_device", return_value=True), \

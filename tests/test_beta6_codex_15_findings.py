@@ -186,7 +186,7 @@ class _MockUiaNode:
                 {
                     "CurrentDefaultAction": self._legacy_action or "点击",
                     "CurrentValue": self._value,
-                    "DoDefaultAction": self._on_invoke or (lambda: None),
+                    "DoDefaultAction": staticmethod(self._on_invoke or (lambda: None)),
                     "SetValue": lambda val: setattr(node, "_value", str(val)),
                 },
             )()
@@ -1316,6 +1316,10 @@ class TestBeta6Codex15Findings(unittest.TestCase):
             self.assertEqual(len(platform.unanswered_reports), 0)
             self.assertEqual(st_no_bubble["submit_clicks"], 1)
 
+            again = ctrl.force_reply_current_dialog(preview_only=False)
+            self.assertEqual(again["reason"], "pending_receipt_verification")
+            self.assertEqual(st_no_bubble["submit_clicks"], 1)
+
             # Subsequent automatic poll on the same unconfirmed turn must NOT re-submit!
             adapter_no_bubble.scan_chat_conversations = lambda **_kw: [  # type: ignore[assignment]
                 {
@@ -1328,6 +1332,9 @@ class TestBeta6Codex15Findings(unittest.TestCase):
                     "element": row_a,
                 }
             ]
+            self.assertEqual(ctrl._stats["handoffs"], 0)
+            self.assertEqual(ctrl.process_unread_round(trigger="poll")["replied_count"], 0)
+            ctrl._clear_failed_conversation_cooldown(conv_id)
             poll_after_unconf = ctrl.process_unread_round(trigger="poll")
             self.assertEqual(poll_after_unconf["replied_count"], 0)
             self.assertEqual(poll_after_unconf["outcomes"][0]["reason"], "pending_receipt_verification")

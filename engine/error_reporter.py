@@ -105,6 +105,7 @@ _SENSITIVE_DICT_KEYS = frozenset({
     "deepseek_api_key",
     "saved_password",
     "platform_saved_password",
+    "platform_recent_accounts",
     "platform_access_token",
     "private_key",
 })
@@ -289,6 +290,8 @@ class ErrorReporter:
         auto_dedup_seconds: float = DEFAULT_AUTO_DEDUP_SECONDS,
     ) -> None:
         self._lock = threading.RLock()
+        self._flush_lock = threading.Lock()
+        self.owner_getter = None
         self._sender = sender
         self._is_online_ready = is_online_ready
         self._recent_logs_getter = recent_logs_getter
@@ -424,6 +427,7 @@ class ErrorReporter:
         include_recent_logs: bool = True,
     ) -> dict[str, Any]:
         """Sanitize and upload an error report; queue persistently if offline or upload fails."""
+        owner = self.owner_getter() if self.owner_getter else ""
         payload = self.build_payload(
             title=title,
             trigger_stage=trigger_stage,
@@ -459,7 +463,7 @@ class ErrorReporter:
                     }
 
         if not self._can_send_now():
-            self._enqueue(payload, reason="offline_or_unauthenticated")
+            self._enqueue(payload, reason="offline_or_unauthenticated", owner=owner)
             res = {
                 "ok": True,
                 "uploaded": False,
@@ -473,7 +477,7 @@ class ErrorReporter:
 
         try:
             assert self._sender is not None
-            resp = self._sender(payload)
+            resp = self._sender(payload, candidate_owner=owner) if owner else self._sender(payload)
             report_id = resp.get("id") if isinstance(resp, dict) else None
             # Opportunistically flush previously queued offline reports once online succeeds
             flushed = self.flush_queue(max_items=10) if self.pending_count > 0 else {"succeeded": 0}
@@ -495,7 +499,7 @@ class ErrorReporter:
             return res
         except Exception as exc:
             err_msg = sanitize_text(str(exc), max_length=300)
-            self._enqueue(payload, reason=err_msg)
+            self._enqueue(payload, reason=err_msg, owner=owner)
             res = {
                 "ok": True,
                 "uploaded": False,
@@ -532,8 +536,9 @@ class ErrorReporter:
             manual=False,
         )
 
-    def _enqueue(self, sanitized_payload: dict[str, Any], *, reason: str = "") -> None:
+    def _enqueue(self, sanitized_payload: dict[str, Any], *, reason: str = "", owner: str = "") -> None:
         record = {
+            "owner": owner,
             "queued_at": datetime.now(timezone.utc).isoformat(),
             "attempts": 0,
             "last_error": sanitize_text(reason, max_length=300),
@@ -546,7 +551,11 @@ class ErrorReporter:
             self._save_queue()
 
     def flush_queue(self, *, max_items: int | None = None) -> dict[str, Any]:
-        """Attempt to upload queued offline error reports in FIFO order."""
+        """Serialize consumers without holding the producer lock across network I/O."""
+        with self._flush_lock:
+            return self._flush_pending(max_items)
+
+    def _flush_pending(self, max_items):
         if not self._can_send_now():
             return {
                 "ok": False,
@@ -561,25 +570,35 @@ class ErrorReporter:
         requeued = 0
         dropped = 0
         with self._lock:
-            items = list(self._queue)
-            self._queue = []
-            self._save_queue()
+            items = list(self._queue)  # Keep unacknowledged reports durable during upload.
 
         limit = len(items) if max_items is None else min(len(items), max(1, int(max_items)))
-        remaining_items: list[dict[str, Any]] = []
+        def retire(record):
+            with self._lock:
+                self._queue = [r for r in self._queue if r is not record]
+                self._save_queue()
+
         aborted_network = False
 
-        for idx, record in enumerate(items):
-            if aborted_network or idx >= limit:
-                remaining_items.append(record)
+        attempted = 0
+        for record in items:
+            if aborted_network or attempted >= limit:
+                break
+            owner = record.get("owner")
+            if owner and (not self.owner_getter or owner != self.owner_getter()):
                 continue
+            attempted += 1
             payload = record.get("payload")
             if not isinstance(payload, dict):
                 dropped += 1
+                retire(record)
                 continue
             try:
                 assert self._sender is not None
-                self._sender(payload)
+                if owner:
+                    self._sender(payload, candidate_owner=owner)
+                else:
+                    self._sender(payload)
                 succeeded += 1
             except Exception as exc:
                 status_code = getattr(exc, "status_code", None)
@@ -587,21 +606,17 @@ class ErrorReporter:
                 if status_code in (400, 422):
                     dropped += 1
                 elif retryable or status_code == 401 or status_code is None:
-                    record["attempts"] = int(record.get("attempts") or 0) + 1
-                    record["last_error"] = sanitize_text(str(exc), max_length=300)
-                    if record["attempts"] <= 20:
-                        remaining_items.append(record)
-                        requeued += 1
-                    else:
-                        dropped += 1
+                    with self._lock:
+                        record["attempts"] = int(record.get("attempts") or 0) + 1
+                        record["last_error"] = sanitize_text(str(exc), max_length=300)
+                        self._save_queue()
+                    requeued += 1
                     aborted_network = True
+                    continue
                 else:
                     dropped += 1
 
-        if remaining_items:
-            with self._lock:
-                self._queue = (remaining_items + self._queue)[-self.max_queue_size :]
-                self._save_queue()
+            retire(record)
 
         return {
             "ok": True,

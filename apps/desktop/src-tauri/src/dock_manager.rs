@@ -74,7 +74,26 @@ fn minimize_action(boss_iconic: bool, sidebar_iconic: bool, linked: bool) -> Min
     }
 }
 
+// WebView2 can miss mouseleave when the 10px strip is replaced during a
+// window resize. Only arm the native fallback for a drawer opened by hover.
+#[derive(Default)]
+struct HoverLeave {
+    outside_since: Option<std::time::Instant>,
+}
+
+impl HoverLeave {
+    fn due(&mut self, now: std::time::Instant, outside: bool) -> bool {
+        if !outside {
+            self.outside_since = None;
+            return false;
+        }
+        let since = self.outside_since.get_or_insert(now);
+        now.duration_since(*since) >= std::time::Duration::from_millis(350)
+    }
+}
+
 struct DockInner {
+    hover_leave: Option<HoverLeave>,
     sm: DockStateMachine,
     first_launch: BossFirstLaunchGuard,
     #[cfg(windows)]
@@ -157,6 +176,7 @@ impl DockInner {
         Self {
             sm: DockStateMachine::new(),
             first_launch: BossFirstLaunchGuard::new(),
+            hover_leave: None,
             #[cfg(windows)]
             boss_focus_until: None,
             minimized_by_boss: false,
@@ -189,11 +209,36 @@ pub struct DockManager {
     running: Arc<AtomicBool>,
 }
 
+/// Only a drawer that covers the bottom-right chat area, or a split that
+/// constrains the width of BOSS, should give up space for a reply.
+fn chat_needs_space(
+    boss: crate::dock_geometry::Rect,
+    drawer: crate::dock_geometry::Rect,
+    embedded: bool,
+    scale: f64,
+) -> bool {
+    if !boss.is_valid() || !drawer.is_valid() {
+        return false;
+    }
+    let overlap = boss.right.min(drawer.right) - (boss.left + boss.width() / 2).max(drawer.left);
+    let lower = boss.bottom.min(drawer.bottom) - (boss.top + boss.height() / 2).max(drawer.top);
+    let scale = scale.max(1.);
+    (overlap > (4. * scale) as i32 && lower > 0)
+        || (embedded && (boss.width() as f64) < 960. * scale)
+}
+
 impl DockManager {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(DockInner::new())),
             running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    // An explicit close while BOSS is in the tray must survive the next restore.
+    pub fn cancel_hud_restore(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.restore_hud = false;
         }
     }
 
@@ -581,7 +626,16 @@ impl DockManager {
         }
     }
 
+    #[cfg(windows)]
+    pub fn give_chat_space(&self) -> Result<BossWindowEvent, String> {
+        self.set_mode_inner(DockMode::DockedStrip, true)
+    }
+
     pub fn set_mode(&self, mode: DockMode) -> Result<BossWindowEvent, String> {
+        self.set_mode_inner(mode, false)
+    }
+
+    fn set_mode_inner(&self, mode: DockMode, for_reply: bool) -> Result<BossWindowEvent, String> {
         let mut g = self
             .inner
             .lock()
@@ -592,6 +646,20 @@ impl DockManager {
         let boss_snap = g.last_snapshot.clone();
         let sidebar_hwnd = g.sidebar_hwnd;
 
+        #[cfg(windows)]
+        if for_reply {
+            let Some(snap) = boss_snap.as_ref() else { return Ok(g.last_event.clone()) };
+            if g.user_hidden || g.bootstrap_hold || !g.last_event.attached
+                || !matches!(g.last_event.mode, DockMode::DockedDrawer | DockMode::PinnedSplit)
+                || snap.is_iconic || !snap.is_visible || snap.is_moving_or_sizing
+                || !win_imp::drawer_blocks_chat(sidebar_hwnd, snap, g.last_event.is_fullscreen_embedded)
+            {
+                return Ok(g.last_event.clone());
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = for_reply;
+        g.hover_leave = None;
         let (placement, restore_opt) = match mode {
             DockMode::DockedDrawer => g.sm.expand_drawer(boss_snap.as_ref()),
             DockMode::DockedStrip => g.sm.collapse_to_strip(boss_snap.as_ref()),
@@ -692,6 +760,7 @@ impl DockManager {
         if g.standalone_auth {
             return Ok(g.last_event.clone());
         }
+        g.hover_leave = None;
         if !pinned {
             g.first_launch.mark_user_override();
         }
@@ -736,6 +805,7 @@ impl DockManager {
             return Ok(None);
         };
 
+        g.hover_leave = Some(HoverLeave::default());
         #[cfg(windows)]
         {
             g.apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
@@ -770,6 +840,7 @@ impl DockManager {
             return Ok(None);
         };
 
+        g.hover_leave = None;
         #[cfg(windows)]
         {
             g.apply_placement(sidebar_hwnd, boss_snap.as_ref(), placement);
@@ -1557,9 +1628,21 @@ mod win_imp {
                 let hook_gesture = gesture.and_then(|(id, event)| {
                     snapshot.as_ref().filter(|s| (s.hwnd, s.pid) == id).map(|_| event)
                 });
-                let placement = g.sm.reconcile_at(
-                    snapshot.as_ref(), normal, arranged, std::time::Instant::now(), hook_gesture,
+                let now = std::time::Instant::now();
+                let mut placement = g.sm.reconcile_at(
+                    snapshot.as_ref(), normal, arranged, now, hook_gesture,
                 );
+                if placement.mode != DockMode::DockedDrawer || placement.is_pinned || !placement.visible {
+                    g.hover_leave = None;
+                } else if g.hover_leave.is_some() {
+                    let outside = !g.focus_input_mode && cursor_outside_sidebar(g.sidebar_hwnd);
+                    if g.hover_leave.as_mut().is_some_and(|watch| watch.due(now, outside)) {
+                        g.hover_leave = None;
+                        if let Some(strip) = g.sm.on_pointer_leave(snapshot.as_ref()) {
+                            placement = strip;
+                        }
+                    }
+                }
                 if let Some(snap) = snapshot.as_mut() {
                     snap.is_moving_or_sizing |= matches!(hook_gesture, Some(MoveSizeEvent::Start(_)));
                 }
@@ -1709,6 +1792,17 @@ mod win_imp {
             250
         } else {
             1000
+        }
+    }
+
+    fn cursor_outside_sidebar(raw: isize) -> bool {
+        let mut pt = POINT::default();
+        let mut rect = RECT::default();
+        let hwnd = HWND(raw as *mut c_void);
+        unsafe {
+            raw != 0 && GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok()
+                && rect.right > rect.left && rect.bottom > rect.top
+                && (pt.x < rect.left || pt.x >= rect.right || pt.y < rect.top || pt.y >= rect.bottom)
         }
     }
 
@@ -1911,7 +2005,7 @@ mod win_imp {
             if !IsWindow(hwnd).as_bool() {
                 return false;
             }
-            if restore_first || IsIconic(hwnd).as_bool() {
+            if IsIconic(hwnd).as_bool() || (restore_first && !IsZoomed(hwnd).as_bool()) {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
             if !IsZoomed(hwnd).as_bool() {
@@ -2608,16 +2702,19 @@ mod win_imp {
             if !IsWindow(boss_hwnd).as_bool() {
                 return;
             }
-            if IsZoomed(boss_hwnd).as_bool() {
-                let _ = ShowWindow(boss_hwnd, SW_RESTORE);
-            }
+            let zoomed = IsZoomed(boss_hwnd).as_bool();
             if restore.was_zoomed {
-                let _ = ShowWindow(boss_hwnd, SW_MAXIMIZE);
+                if !zoomed {
+                    let _ = ShowWindow(boss_hwnd, SW_MAXIMIZE);
+                }
                 sync_boss_chromium_render_surfaces(boss_hwnd);
                 return;
             }
             let r = restore.original_rect;
             if r.is_valid() {
+                if zoomed {
+                    let _ = ShowWindow(boss_hwnd, SW_RESTORE);
+                }
                 let insets = read_window_frame_and_insets(boss_hwnd)
                     .map(|(_, ins)| ins)
                     .unwrap_or_default();
@@ -2676,6 +2773,19 @@ mod win_imp {
         };
         cache.insert(pid, matched);
         matched
+    }
+
+    pub(super) fn drawer_blocks_chat(sidebar: isize, snap: &BossWindowSnapshot, embedded: bool) -> bool {
+        let drawer = HWND(sidebar as *mut c_void);
+        let boss = HWND(snap.hwnd as *mut c_void);
+        if sidebar == 0 || snap.hwnd == 0 || unsafe {
+            !IsWindowVisible(drawer).as_bool() || !IsWindowVisible(boss).as_bool() || IsIconic(boss).as_bool()
+        } {
+            return false;
+        }
+        let Some((frame, _)) = read_window_frame_and_insets(boss) else { return false };
+        let Some((bar, _)) = read_window_frame_and_insets(drawer) else { return false };
+        super::chat_needs_space(frame, bar, embedded, snap.monitor.scale_factor())
     }
 
     fn read_window_frame_and_insets(hwnd: HWND) -> Option<(Rect, FrameInsets)> {
@@ -3094,6 +3204,31 @@ mod tests {
             is_foreground: true,
             monitor: MonitorWorkArea::default(),
         }
+    }
+
+    #[test]
+    fn chat_space_checks_actual_overlap_and_scaled_split() {
+        let boss = Rect::new(0, 0, 1372, 1042);
+        assert!(chat_needs_space(boss, Rect::new(1090, 0, 1600, 1042), false, 1.5));
+        assert!(!chat_needs_space(boss, Rect::new(1372, 0, 1800, 1042), false, 1.5));
+        assert!(!chat_needs_space(boss, Rect::new(0, 0, 400, 1042), false, 1.5));
+        let adjacent = Rect::new(1372, 0, 1942, 1042);
+        assert!(chat_needs_space(boss, adjacent, true, 1.5));
+        assert!(!chat_needs_space(boss, adjacent, true, 1.0));
+        assert!(chat_needs_space(Rect::new(-1400, 80, -100, 900),
+                                 Rect::new(-520, 80, -1, 900), false, 1.0));
+    }
+
+    #[test]
+    fn hover_leave_requires_sustained_exit_and_resets_on_reentry() {
+        let mut watch = HoverLeave::default();
+        let t = std::time::Instant::now();
+        let at = |ms| t + std::time::Duration::from_millis(ms);
+        assert!(!watch.due(t, true));
+        assert!(!watch.due(at(349), true));
+        assert!(!watch.due(at(400), false));
+        assert!(!watch.due(at(800), true));
+        assert!(watch.due(at(1150), true));
     }
 
     #[test]

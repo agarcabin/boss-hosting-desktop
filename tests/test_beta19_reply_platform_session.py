@@ -106,7 +106,7 @@ class ReplyPlatformSessionTests(unittest.TestCase):
                     answer_read = True
                     if timing in {"response", "switch_back", "logout"}:
                         change_session()
-                    return json.dumps({"reply": "Synthetic shift A answer", "sources": []}).encode()
+                    return json.dumps({"reply": "Synthetic shift A answer with additional shift details.", "sources": []}).encode()
 
                 response.__enter__.return_value.read.side_effect = read
                 return response

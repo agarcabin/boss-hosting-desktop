@@ -6,7 +6,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer } from 'vite';
 
-import { ipc } from '../src/lib/ipc.ts';
+import { ipc, normalizeRunStatus } from '../src/lib/ipc.ts';
 import {
   advanceVisualQueue,
   createActiveVisualQueue,
@@ -110,14 +110,14 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
     assert.equal(failView[2].status, 'pending');
   });
 
-  it('CSS enforces zero transition: all, warm yellow pending lights, and flex-wrap anti-clipping for narrow sidebars', () => {
+  it('CSS enforces zero transition: all, neutral pending states, and flex-wrap anti-clipping for narrow sidebars', () => {
     const cssSrc = readFileSync(resolve(DESKTOP_ROOT, 'src/styles/app.css'), 'utf-8');
     assert.doesNotMatch(cssSrc, /transition\s*:\s*all\b/i, 'CSS must contain zero transition: all');
 
-    // Warm yellow pending styling
-    assert.match(cssSrc, /\.selfcheck-light-row--pending\s*\{[^}]*#fefce8/i);
-    assert.match(cssSrc, /\.selfcheck-light--pending\s*\{[^}]*#eab308/i);
-    assert.match(cssSrc, /\.selfcheck-status-pill--pending\s*\{[^}]*#fef9c3/i);
+    // Use the shared neutral palette while a check is waiting.
+    assert.match(cssSrc, /\.selfcheck-light-row--pending\s*\{[^}]*var\(--bg-surface\)/i);
+    assert.match(cssSrc, /\.selfcheck-light--pending\s*\{[^}]*var\(--border-strong\)/i);
+    assert.match(cssSrc, /\.selfcheck-status-pill--pending\s*\{[^}]*var\(--bg-subtle\)[^}]*var\(--text-secondary\)/i);
     assert.match(cssSrc, /\.selfcheck-all-passed-banner\s*\{/);
 
     // Narrow sidebar anti-clipping rules (minimalist single-row header + wrapping body toolbar)
@@ -331,7 +331,7 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
     }
   });
 
-  it('ReplyTab followup card, Step 2 followup triggers, HostingTab all-passed banner, and preview IPC contracts work cleanly', async () => {
+  it('Hosting followup card, Step 2 followup triggers, HostingTab all-passed banner, and preview IPC contracts work cleanly', async () => {
     const vite = await createServer({
       server: { middlewareMode: true, ws: false, watch: null },
       optimizeDeps: { noDiscovery: true },
@@ -392,19 +392,25 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
           onNotify: () => {},
         }),
       );
-      assert.match(replySettingsHtml, /data-testid="followup-reply-card"/);
-      assert.match(replySettingsHtml, /data-testid="reply-followup-triggers"/);
-      assert.match(replySettingsHtml, /跟进回复/);
-      assert.match(replySettingsHtml, />今日<\/button>/);
-      assert.match(replySettingsHtml, />近三日<\/button>/);
-      assert.match(replySettingsHtml, />所有<\/button>/);
-      assert.match(replySettingsHtml, /对方已读未回/);
-      assert.match(replySettingsHtml, /我方未回/);
-      assert.match(replySettingsHtml, /在招呼结束后跟进回复/);
-      assert.match(replySettingsHtml, /启动跟进回复/);
-      assert.match(replySettingsHtml, /自动跳过【送达】未读对话/);
-      assert.match(replySettingsHtml, /自动向下翻页扫描/);
-      assert.doesNotMatch(replySettingsHtml, /仅只读补抓手机聊天记录/);
+      assert.doesNotMatch(replySettingsHtml, /data-testid="followup-reply-card"/);
+      const { FollowupPanel } = await vite.ssrLoadModule('/src/components/FollowupPanel.tsx');
+      const followupHtml = renderToStaticMarkup(createElement(FollowupPanel, {
+        hostingRunning: false, isGuestOnline: false, onNotify: () => {},
+      }));
+      assert.match(followupHtml, /在招呼前进行一轮跟进.*在招呼结束后进行一轮跟进/s);
+      assert.match(followupHtml, /data-testid="followup-reply-card"/);
+      assert.match(followupHtml, /data-testid="reply-followup-triggers"/);
+      assert.match(followupHtml, /跟进回复/);
+      assert.match(followupHtml, />今日<\/button>/);
+      assert.match(followupHtml, />近三日<\/button>/);
+      assert.match(followupHtml, />所有<\/button>/);
+      assert.match(followupHtml, /对方已读未回/);
+      assert.match(followupHtml, /我方未回/);
+      assert.match(followupHtml, /在招呼结束后进行一轮跟进/);
+      assert.match(followupHtml, /启动跟进回复/);
+      assert.match(followupHtml, /自动跳过【送达】未读对话/);
+      assert.match(followupHtml, /自动向下翻页扫描/);
+      assert.doesNotMatch(followupHtml, /仅只读补抓手机聊天记录/);
 
       const panelMod = (await vite.ssrLoadModule('/src/components/BossJobMappingPanel.tsx')) as {
         BossJobMappingPanel: typeof BossJobMappingPanel;
@@ -592,11 +598,19 @@ describe('Wave 2a UI features: resume modal, narrow CSS, self-check queue, follo
       await vite.close();
     }
 
+    const secondary = normalizeRunStatus({display_revision: 10, display_target: 'secondary'}, await ipc.runStatus());
+    const recalled = normalizeRunStatus({display_revision: 11, on_secondary_display: false}, secondary);
+    assert.equal(recalled.display_target, 'primary');
+    assert.equal(normalizeRunStatus({...secondary}, recalled).on_secondary_display, false);
+    assert.equal(normalizeRunStatus({display_revision: 12, display_target: 'secondary'}, recalled).on_secondary_display, true);
     // Preview IPC followup & resume image contracts
     const cfg0 = await ipc.followupConfigGet();
     assert.equal(cfg0.ok, true);
     assert.equal(cfg0.date_range, 'today');
+    assert.equal(cfg0.followup_before_greeting, false);
     assert.equal(cfg0.followup_after_greeting, true);
+    const pre = await ipc.followupConfigSave({ followup_before_greeting: true });
+    assert.equal(pre.config.followup_before_greeting, true);
 
     const saved = await ipc.followupConfigSave({
       date_range: 'recent_3d',

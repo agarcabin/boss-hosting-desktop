@@ -1,6 +1,6 @@
 """0.3.1-beta.21 regression tests:
 1) run.resolve_pending_receipt (sent & not_sent paths), system.health/run.status/run.pending_receipts
-   exposure, structured greeting_receipt_pending error data, and unblocking run.start/run.resume.
+   exposure and non-blocking run.start/run.resume.
 2) Full-repo version alignment for 0.3.1-beta.21 / app.manifest 0.3.1.21.
 """
 from __future__ import annotations
@@ -64,7 +64,7 @@ def _make_offline_server(tmp_path: Path) -> tuple[sidecar_server.SidecarServer, 
 
 
 class TestBeta21PendingReceiptResolution(unittest.TestCase):
-    def test_resolve_pending_receipt_sent_counts_quota_and_unblocks_run_start(self):
+    def test_pending_receipt_allows_start_and_sent_counts_quota(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             srv, job_id = _make_offline_server(tmp_path)
@@ -90,17 +90,11 @@ class TestBeta21PendingReceiptResolution(unittest.TestCase):
                 self.assertTrue(listed["ok"])
                 self.assertEqual(listed["pending_count"], 1)
 
-                # run.start is blocked with structured ProtocolError.data
-                with self.assertRaises(protocol.ProtocolError) as ctx:
-                    srv._rpc_run_start({"job_id": job_id, "daily_quota": True})
-                self.assertEqual(ctx.exception.code, protocol.CONFLICT)
-                self.assertEqual(ctx.exception.message, "greeting_receipt_pending")
-                self.assertIsInstance(ctx.exception.data, dict)
-                self.assertEqual(ctx.exception.data["code"], "greeting_receipt_pending")
-                self.assertEqual(ctx.exception.data["pending_count"], 1)
-                self.assertEqual(ctx.exception.data["pending_receipts"][0]["token"], token)
+                # Pending receipts do not prevent a new run.
+                started = srv._rpc_run_start({"job_id": job_id, "daily_quota": True})
+                self.assertEqual(started["phase"], "running")
+                self.assertEqual(started["pending_receipt_count"], 1)
 
-                # Resolve as "sent" without passing token (clears all pending for active account)
                 res = srv._rpc_run_resolve_pending_receipt({"resolution": "sent"})
                 self.assertTrue(res["ok"])
                 self.assertEqual(res["resolution"], "sent")
@@ -115,14 +109,10 @@ class TestBeta21PendingReceiptResolution(unittest.TestCase):
                 self.assertEqual(snap["remaining"], 4)
                 self.assertIsNone(snap["pending"])
 
-                # Subsequent run.start is no longer blocked
-                started = srv._rpc_run_start({"job_id": job_id, "daily_quota": True})
-                self.assertEqual(started["phase"], "running")
-                self.assertEqual(started["pending_receipt_count"], 0)
             finally:
                 srv.shutdown(timeout_seconds=0.3)
 
-    def test_resolve_pending_receipt_not_sent_releases_quota_clears_pause_and_unblocks_resume(self):
+    def test_pending_receipt_allows_resume_and_not_sent_releases_quota(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             srv, job_id = _make_offline_server(tmp_path)
@@ -156,11 +146,8 @@ class TestBeta21PendingReceiptResolution(unittest.TestCase):
                     },
                 )()
 
-                with self.assertRaises(protocol.ProtocolError) as ctx:
-                    srv._rpc_run_resume({"run_id": run_id})
-                self.assertEqual(ctx.exception.message, "greeting_receipt_pending")
-                self.assertEqual(ctx.exception.data["code"], "greeting_receipt_pending")
-                self.assertEqual(ctx.exception.data["pending_count"], 1)
+                resumed = srv._rpc_run_resume({"run_id": run_id})
+                self.assertEqual(resumed["phase"], "running")
 
                 # Resolve specific token as not_sent -> releases quota & clears pause_reason
                 res = srv._rpc_run_resolve_pending_receipt({"token": token, "resolution": "not_sent"})
@@ -176,9 +163,6 @@ class TestBeta21PendingReceiptResolution(unittest.TestCase):
                 self.assertEqual(snap["remaining"], 3)
                 self.assertIsNone(snap["pending"])
 
-                # Now run.resume succeeds cleanly
-                resumed = srv._rpc_run_resume({"run_id": run_id})
-                self.assertEqual(resumed["phase"], "running")
             finally:
                 srv.shutdown(timeout_seconds=0.3)
 
@@ -196,8 +180,8 @@ class TestBeta21PendingReceiptResolution(unittest.TestCase):
 
 class TestBeta21VersionAlignment(unittest.TestCase):
     def test_beta_version_alignment(self):
-        expected = "1.6.33"
-        expected_manifest = "1.6.33.0"
+        expected = "1.6.61"
+        expected_manifest = "1.6.61.0"
 
         ver_json = json.loads((REPO_ROOT / "engine" / "version.json").read_text(encoding="utf-8"))
         self.assertEqual(ver_json["version"], expected)

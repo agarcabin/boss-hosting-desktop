@@ -193,6 +193,57 @@ class _MockRawViewWalker:
 
 
 class BossElectronAdapterTests(unittest.TestCase):
+    def test_window_buttons_and_unsafe_renderer_points_are_never_clicked(self):
+        for name in ("最小化", "最大化", "Minimize", "Restore Window"):
+            with self.assertRaisesRegex(be.BossElectronError, "forbidden_window_command"):
+                be.assert_safe_action_target(_MockUiaNode(be.CT_BUTTON, name=name))
+        backend = be.Win32BossBackend()
+        user = SimpleNamespace(GetAncestor=lambda *_: 1, IsWindowVisible=lambda _: True,
+                               GetDpiForWindow=lambda _: 144)
+        backend.get_window_rect = lambda _: (-1600, 0, 0, 900)
+        self.assertFalse(backend._safe_render_click(user, 1, 1, -500, 200))
+        self.assertFalse(backend._safe_render_click(user, 1, 2, -200, 60))
+        self.assertFalse(backend._safe_render_click(user, 1, 2, 20, 500))
+        self.assertTrue(backend._safe_render_click(user, 1, 2, -500, 200))
+
+    def test_filtered_account_view_prunes_documents_but_keeps_ambiguous_labels(self):
+        root = SimpleNamespace(CurrentControlType=be.CT_DOCUMENT)
+        nested = SimpleNamespace(CurrentControlType=be.CT_DOCUMENT, parent=root)
+        def label(parent, key):
+            return SimpleNamespace(CurrentControlType=be.CT_GROUP, parent=parent,
+                                   CurrentClassName="ui-dropmenu-label", CurrentIsOffscreen=False,
+                                   CurrentAutomationId="bossAccountId:" + key)
+        outer = label(root, "one")
+        second = label(outer, "two")
+        visited = []
+        def first(node):
+            visited.append(node)
+            if node is nested:
+                self.fail("nested business document must not be searched")
+            return nested if node is root else second if node is outer else None
+        view = SimpleNamespace(GetFirstChildElement=first,
+                               GetNextSiblingElement=lambda node: outer if node is nested else None)
+        walker = SimpleNamespace(GetParentElement=lambda node: node.parent)
+        uia = SimpleNamespace(CreateTreeWalker=lambda _: view, CompareElements=lambda a,b: a is b,
+                              CreateOrCondition=lambda *_: None, CreatePropertyCondition=lambda *_: None,
+                              CreatePropertyConditionEx=lambda *_: None, CreateCacheRequest=SimpleNamespace,
+                              RawViewCondition=None)
+        backend = be.Win32BossBackend()
+        backend._get_uia = lambda: uia
+        doc = be.DocumentInfo((1,), "", 1, element=root)
+        root.FindAllBuildCache = lambda *_: self.fail("unexpected fallback")
+        self.assertEqual(be._extract_boss_account_id([doc], walker, backend.find_account_controls), "")
+        self.assertEqual([id(n) for n in visited], [id(root), id(outer), id(second)])
+        second.CurrentIsOffscreen = True
+        self.assertEqual(be._extract_boss_account_id([doc], walker, backend.find_account_controls), "one")
+        outer.CurrentAutomationId = "bossAccountId:changed"
+        self.assertEqual(be._extract_boss_account_id([doc], walker, backend.find_account_controls), "changed")
+        # An invalidated view discards partial matches and rechecks ownership.
+        foreign = label(nested, "foreign")
+        view.GetNextSiblingElement = lambda _: (_ for _ in ()).throw(RuntimeError("provider changed"))
+        root.FindAllBuildCache = lambda *_: SimpleNamespace(Length=2, GetElement=[foreign, outer].__getitem__)
+        self.assertEqual(be._extract_boss_account_id([doc], walker, backend.find_account_controls), "changed")
+
     def test_provider_account_query_stops_at_embedded_document(self):
         root = SimpleNamespace(CurrentControlType=be.CT_DOCUMENT)
         nested = SimpleNamespace(CurrentControlType=be.CT_DOCUMENT, parent=root)
@@ -225,12 +276,59 @@ class BossElectronAdapterTests(unittest.TestCase):
             cached_child, = be.iter_raw_children(source)
             child.CurrentName = "updated value"
             self.assertEqual(be._element_name(cached_child), "live value")
-            self.assertEqual(be.iter_raw_children(source), [cached_child])
+            with be.uia_observation(adapter, reuse_current=True):
+                self.assertEqual(be.iter_raw_children(source), [cached_child])
         self.assertEqual(calls, [True])
         self.assertEqual(be._element_name(cached_child), "updated value")
         with be.uia_observation(adapter):
             self.assertEqual(be._element_name(be.iter_raw_children(source)[0]), "updated value")
         self.assertEqual(calls, [True, True])
+
+    def test_missing_overlay_walks_root_once_and_deep_dialog_still_opens(self):
+        from unittest.mock import Mock
+        walker = _MockRawViewWalker()
+        walker.GetFirstChildElement = Mock(wraps=walker.GetFirstChildElement)
+        root = _MockUiaNode(be.CT_DOCUMENT)
+        self.assertIsNone(be.extract_resume_overlay(root, walker=walker))
+        walker.GetFirstChildElement.assert_called_once_with(root)
+        dialog = _MockUiaNode(be.CT_GROUP, automation_id="boss-dynamic-dialog-test")
+        child = dialog
+        for _ in range(7):
+            child = _MockUiaNode(be.CT_GROUP, children=[child])
+        root.raw_children = [child]
+        self.assertIs(be.extract_resume_overlay(root, walker=walker).dialog_element, dialog)
+
+    def test_nested_document_is_shared_only_inside_current_inspection(self):
+        calls = []
+        def document(key, children):
+            node = SimpleNamespace(CurrentControlType=be.CT_DOCUMENT, BuildUpdatedCache=True,
+                                   CachedControlType=be.CT_DOCUMENT, GetRuntimeId=lambda: (key,))
+            node.GetCachedChildren = lambda: SimpleNamespace(Length=len(children), GetElement=children.__getitem__)
+            return node
+        embedded = document(2, [SimpleNamespace(CachedName="alert", CachedControlType=be.CT_TEXT)])
+        outer, inner = document(1, [embedded]), document(2, [])
+        docs = [be.DocumentInfo((i,), "", 1, element=node) for i, node in enumerate((outer, inner), 1)]
+        def snapshot(node):
+            calls.append(node)
+            return copy.copy(node)
+        boss = SimpleNamespace(backend=SimpleNamespace(snapshot_raw_tree=snapshot))
+        with be.uia_observation(boss) as read:
+            read.track_documents(docs)
+            be.iter_raw_children(outer)
+            self.assertEqual(be._element_name(be.iter_raw_children(inner)[0]), "alert")
+            self.assertEqual(calls, [outer])
+        with be.uia_observation(boss) as read:
+            read.track_documents(docs)
+            self.assertEqual(be.iter_raw_children(inner), [])
+            self.assertEqual(calls, [outer, inner])
+
+    def test_changed_live_sibling_is_not_used(self):
+        backend = be.Win32BossBackend()
+        backend._get_uia = lambda: SimpleNamespace(CompareElements=lambda a, b: False)
+        walker = SimpleNamespace(GetPreviousSiblingElement=lambda _: object(),
+                                 GetNextSiblingElement=lambda _: object())
+        with self.assertRaisesRegex(be.BossElectronError, "resume_control_changed"):
+            backend.live_peer(object(), walker)
 
     def test_reject_wrapper_and_reason_prompt_are_observed_without_dispatch(self):
         walker = _MockRawViewWalker()
@@ -705,6 +803,52 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertEqual(recalled["display"], "主屏")
         self.assertFalse(adapter.is_on_secondary_display())
 
+    def test_receipt_queries_only_visible_greeting_buttons_in_one_provider_request(self):
+        visible = SimpleNamespace(CachedIsOffscreen=False, CachedName="继续沟通")
+        controls = [visible, SimpleNamespace(CachedIsOffscreen=True, CachedName="打招呼"),
+                    SimpleNamespace(CachedIsOffscreen=False, CachedName="关闭")]
+        props = []
+        calls = []
+        uia = SimpleNamespace(CreatePropertyCondition=lambda *args: args, RawViewCondition=object(),
+                              CreateCacheRequest=lambda: SimpleNamespace(AddProperty=props.append))
+        def query(scope, condition, request):
+            calls.append((scope, condition))
+            return SimpleNamespace(Length=len(controls), GetElement=controls.__getitem__)
+        dialog = SimpleNamespace(FindAllBuildCache=query)
+        backend = SimpleNamespace(_get_uia=lambda: uia)
+        result = be.Win32BossBackend.find_dialog_greeting_buttons(backend, dialog)
+        self.assertEqual(result, [visible])
+        self.assertEqual(calls, [(be.SCOPE_DESCENDANTS, (30003, be.CT_BUTTON))])
+        self.assertEqual(props, [30005, 30022])
+
+    def test_probe_bypasses_dialog_children_and_rechecks_live_controls(self):
+        walker = _MockRawViewWalker()
+        canvas = _MockUiaNode(be.CT_IMAGE, automation_id="resume",
+                              bounds={"x": 1, "y": 2, "width": 90, "height": 80})
+        canvas.GetRuntimeId = lambda: (10, 2)
+        button = _MockUiaNode(be.CT_BUTTON, name="打招呼", legacy_action="按")
+        modal = _MockUiaNode(be.CT_GROUP, automation_id="boss-dynamic-dialog-sample",
+                             children=[canvas, button])
+        modal.GetRuntimeId = lambda: (10, 1)
+        root = _MockUiaNode(be.CT_DOCUMENT, children=[modal])
+        adapter = be.BossElectronAdapter(backend=_FakeBackend())
+        adapter.backend.get_raw_view_walker = lambda: walker
+        adapter.bound_layers = SimpleNamespace(recommend_frame=root, resume_frame=None, client_host=None, shell=None)
+        dialog = adapter.probe_resume_dialog()
+        self.assertIs(dialog, modal)
+        self.assertNotIn(id(canvas), walker._parent_map)
+        ov = adapter.extract_resume_overlay(dialog=dialog)
+        self.assertIs(ov.greeting_button, button)
+        self.assertTrue(adapter.resume_control_current(dialog, ov, button))
+        canvas.CurrentBoundingRectangle = {"x": 3, "y": 2, "width": 90, "height": 80}
+        self.assertEqual(adapter.resume_surface_bounds(ov)["x"], 3)
+        replacement = copy.copy(modal)
+        replacement.GetRuntimeId = lambda: (10, 3)
+        self.assertFalse(adapter.resume_control_current(replacement, ov, button))
+        canvas.GetRuntimeId = lambda: (10, 4)
+        self.assertIsNone(adapter.resume_surface_bounds(ov))
+        self.assertFalse(adapter.resume_control_current(dialog, ov, button))
+
     def test_gate06_resume_overlay_selectors_relative_controls_and_destructive_guard(self):
         walker = _MockRawViewWalker()
         greet_btn = _MockUiaNode(
@@ -805,6 +949,7 @@ class BossElectronAdapterTests(unittest.TestCase):
             snapshots.append(root)
             def cache(node):
                 result = copy.copy(node)
+                result.live = node
                 for prop in be._UIA_READ_PROPERTIES:
                     setattr(result, "Cached" + prop[7:], getattr(node, prop, None))
                 children = [cache(child) for child in node.raw_children]
@@ -820,6 +965,27 @@ class BossElectronAdapterTests(unittest.TestCase):
         self.assertIsNot(sample.greeting_button, greet_btn)
         self.assertIs(adapter.extract_resume_overlay(recommend_doc, walker=walker).greeting_button, greet_btn)
         self.assertEqual(snapshots, [dialog_node])
+        peers = []
+        def reacquire(node, walker):
+            peers.append(node.live)
+            return node.live
+        adapter.backend.live_peer = reacquire
+        live = adapter.extract_resume_overlay(recommend_doc, walker=walker)
+        self.assertIn(greet_btn, peers)
+        self.assertIs(live.greeting_button, greet_btn)
+        self.assertIs(live.close_button, close_group)
+        self.assertIs(live.resume_canvas_element, resume_img)
+        self.assertEqual(live.identity_signature(), overlay.identity_signature())
+        def changed(node, walker):
+            if node.live is greet_btn:
+                greet_btn.CurrentName = "继续沟通"
+            return node.live
+        adapter.backend.live_peer = changed
+        changed_overlay = adapter.extract_resume_overlay(recommend_doc, walker=walker)
+        self.assertEqual(changed_overlay.greeting_button_name, "继续沟通")
+        self.assertTrue(changed_overlay.greeted)
+        greet_btn.CurrentName = "打招呼"
+        del adapter.backend.live_peer
         self.assertIs(overlay.resume_canvas_element, resume_img)
         self.assertEqual(overlay.capture_bounds(), {"x": 508, "y": 123, "width": 1147, "height": 981})
         self.assertIs(overlay.greeting_button, greet_btn)
@@ -1017,6 +1183,18 @@ class BossElectronAdapterTests(unittest.TestCase):
         cards = adapter.extract_recommend_cards(recommend_doc, walker=walker)
         self.assertEqual(len(cards), 3)
 
+        # Only the chosen card should incur live action-pattern probes.
+        from electron_greeting_loop import ElectronGreetingLoop
+        from unittest.mock import patch
+        adapter.bound_layers = be.DocumentLayers(recommend_frame=recommend_doc)
+        adapter.backend.get_raw_view_walker = lambda: walker
+        with patch.object(be, "resolve_card_open_target", wraps=be.resolve_card_open_target) as resolve:
+            light = ElectronGreetingLoop._scan_greeting_cards(SimpleNamespace(boss=adapter))
+            self.assertEqual([c.texts for c in light], [c.texts for c in cards])
+            self.assertEqual([c.native_geek_id for c in light], [c.native_geek_id for c in cards])
+            resolve.assert_not_called()
+            self.assertIs(adapter.resolve_card_open_target(light[0]), body_group)
+            resolve.assert_called_once()
         # Card 0: picks clickable body_group (card.0), NOT outer shell / action bar / greet button
         self.assertIs(cards[0].open_target, body_group)
         self.assertIs(adapter.resolve_card_open_target(cards[0], walker=walker), body_group)

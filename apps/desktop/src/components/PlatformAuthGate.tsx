@@ -59,7 +59,7 @@ export function PlatformAuthGate({
   status,
   standalone = false,
   connectionPending = false,
-  appVersion = '1.6.33',
+  appVersion = '1.6.61',
   releaseChannel = appVersion.includes('-beta') ? 'beta' : 'stable',
   onAuthenticated,
   onEnterOffline,
@@ -131,14 +131,30 @@ export function PlatformAuthGate({
     prefs?.has_saved_password,
   ]);
 
+  const [forgotten, setForgotten] = useState<string[]>([]);
+  const recentAccounts = prefs?.recent_accounts ?? (prefs?.saved_username ? [prefs] : []).map(p => ({
+    username: p.saved_username, has_saved_password: p.has_saved_password,
+  }));
+  const selectAccount = (name: string, fromMenu = false) => {
+    const saved = recentAccounts.find(a => a.username === name);
+    setUsername(name);
+    setPassword('');
+    setShowPassword(false);
+    setErrorMsg('');
+    setUseSavedPassword(Boolean(saved?.has_saved_password && !forgotten.includes(name)));
+    if (fromMenu) {
+      setRememberPassword(!saved || (saved.has_saved_password && !forgotten.includes(name)));
+      document.getElementById(name ? 'platform-password' : 'platform-username')?.focus();
+    }
+  };
   const savedCredReadyForCurrentUser = Boolean(
     normalizedBaseUrl === (status.base_url || defaultUrl).replace(/\/+$/, '') &&
       rememberPassword &&
       useSavedPassword &&
-      prefs?.has_saved_password &&
+      recentAccounts.some(a => a.username === username.trim() && a.has_saved_password) &&
       !password &&
       username.trim() !== '' &&
-      username.trim() === (prefs?.saved_username || ''),
+      !forgotten.includes(username.trim()),
   );
 
   // Dynamically sync standalone login window height tightly to rendered content,
@@ -250,7 +266,8 @@ export function PlatformAuthGate({
   };
 
   const handleToggleRemember = (checked: boolean) => {
-    persistPrefs({ remember_password: checked });
+    if (!checked) setForgotten(prev => [...prev, username.trim()]);
+    persistPrefs({ remember_password: checked, username: username.trim() });
     setRememberPassword(checked);
     if (!checked) {
       setUseSavedPassword(false);
@@ -497,6 +514,7 @@ export function PlatformAuthGate({
                   <span className="field-req">*</span>
                 </span>
               </label>
+              <div className="account-picker">
               <FocusSafeInput
                 id="platform-username"
                 type="text"
@@ -505,8 +523,18 @@ export function PlatformAuthGate({
                 value={username}
                 disabled={formDisabled}
                 autoComplete="username"
-                onChange={(e) => setUsername(e.target.value)}
+                onChange={(e) => selectAccount(e.target.value)}
               />
+              <div className="account-picker__arrow">
+                <ChevronDown size={17} aria-hidden />
+                <select aria-label="切换登录账号" title="切换登录账号" disabled={formDisabled}
+                  value="" onChange={e => selectAccount(recentAccounts[Number(e.target.value)]?.username ?? '', true)}>
+                  <option value="" disabled>切换登录账号</option>
+                  {recentAccounts.map((a, i) => <option key={a.username} value={i}>{a.username}</option>)}
+                  <option value="-1">使用其他账号</option>
+                </select>
+              </div>
+              </div>
             </div>
 
             <div className="field-group">

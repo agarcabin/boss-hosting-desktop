@@ -494,9 +494,15 @@ def list_assessment(rules, payload):
 
 
 def assessment(rules, payload):
+    return assess_with_review(rules, payload)[0]
+
+
+def assess_with_review(rules, payload):
+    """Score once and return the pending request separately from reportable fields."""
+    request = None
     if payload.get('evaluation_stage') == 'list':
         result = list_assessment(rules, payload)
-        return dict(result, eligible=False, score=0, requirements={}, trigger='list_prefilter')
+        return dict(result, eligible=False, score=0, requirements={}, trigger='list_prefilter'), None
     text = payload.get('keyword_text') or ''
     source = (payload.get('resume_evidence') or {}).get('ocr_text')
     if source:
@@ -582,8 +588,13 @@ def assessment(rules, payload):
                 'intent_mismatch', 'intent_unknown',
                 'communication_boss_mismatch', 'communication_boss_unknown',
                 'location_mismatch', 'location_unknown', 'analyzer_absent'):
-            calculated = overall_review.apply(rules, payload, calculated)
-    return calculated
+            # External evidence files may have changed. Only share the calculation
+            # for the in-memory resume, never a later candidate or a new ruleset.
+            observed = payload.get('preferred_location_observation') or {}
+            scored = None if source or observed.get('evidence_file') else calculated
+            request = overall_review.request(rules, payload, _scored=scored)
+            calculated = overall_review.apply_prepared(rules, request, payload.get('overall_review'), calculated)
+    return calculated, request
 
 
 # ------------------------------------------------------------------ Stage 2: Recommend List Card Demographic & Expected Salary Filters

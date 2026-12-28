@@ -1,3 +1,4 @@
+import { useElapsedLabel } from './useElapsedLabel';
 import { GreetingProgress } from './GreetingProgress';
 import { greetingEstimate } from '../lib/greetingEstimate';
 import { checkPresentation, reminderCheck } from '../lib/checkPresentation';
@@ -7,10 +8,10 @@ import {
   Activity,
   ArrowUpCircle,
   BarChart3,
+  Bell,
   BellOff,
   CheckCircle2,
   ChevronRight,
-  ChevronDown,
   ClipboardCheck,
   Clock,
   Download,
@@ -56,11 +57,13 @@ import type {
   SelfCheckProgressItem,
   SelfCheckResult,
 } from '../types/ipc';
+import { FollowupPanel } from './FollowupPanel';
 import { ipc, normalizeRunStatus } from '../lib/ipc';
 import { HostingTour } from './HostingTour';
 import {
   computeLocalScheduleSummary,
   createDefaultScheduleSlot,
+  parseScheduleTimeMinutes,
   validateScheduleSlots,
 } from '../lib/hostingSchedule';
 import { formatDisplayTimestamp, resolveExactCandidateName } from '../lib/recordMeta';
@@ -233,6 +236,9 @@ export function HostingTab({
   const isPaused = runStatus.phase === 'paused';
   const isActiveRun = isRunning || isPaused;
 
+  const stopRevision = useRef(0);
+  const [stopping, setStopping] = useState(false);
+  const [forceContinuing, setForceContinuing] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [selfCheck, setSelfCheck] = useState<SelfCheckResult | null>(null);
   const [selfCheckProgress, setSelfCheckProgress] = useState<SelfCheckProgressEvent | null>(
@@ -293,7 +299,6 @@ export function HostingTab({
   // Requirement 4: Dashboard 3-scope switch (本次 / 今日 / 累计)
   const [openMetric, setOpenMetric] = useState<{ key: MetricKey; account: string } | null>(null);
   const [dashboardScope, setDashboardScope] = useState<DashboardScope>(initialDashboardScope);
-  const [elapsedSec, setElapsedSec] = useState<number>(0);
 
   // Multi-slot scheduled hosting state
   const [scheduleEnabled, setScheduleEnabled] = useState<boolean>(
@@ -306,6 +311,7 @@ export function HostingTab({
   const [scheduleStatus, setScheduleStatus] = useState<HostingScheduleStatus | null>(
     () => initialScheduleConfig?.status ?? null,
   );
+  const [scheduleOpen, setScheduleOpen] = useState(true);
   const [scheduleError, setScheduleError] = useState<string | null>(null);
   const scheduleWrites = useRef(Promise.resolve());
   const scheduleRevision = useRef(0);
@@ -387,34 +393,21 @@ export function HostingTab({
     }
   }, [runStatus.phase]);
 
-  const bossNavigationDisabled = isRunning || busyAction !== null;
-  const bossNavigationHint = '托管运行中，请先暂停后再执行自检或拉取岗位';
-
+  // Only toggle on session boundaries. A manual hide lasts across pause, resume and screen changes.
+  const hostingSession = busyAction === 'start' || isActiveRun || runStatus.phase === 'stopping'
+    || Boolean(scheduleStatus?.armed);
+  const hudSession = useRef(false);
   useEffect(() => {
-    if (!isRunning && !isPaused) {
-      setElapsedSec(0);
-      return;
-    }
-    const activeSeconds = runStatus.active_seconds ?? 0;
-    const receivedAt = performance.now();
-    const tick = () =>
-      setElapsedSec(
-        activeSeconds + (isRunning ? Math.floor((performance.now() - receivedAt) / 1000) : 0),
-      );
-    tick();
-    if (!isRunning) return;
-    const id = window.setInterval(tick, 1000);
-    return () => window.clearInterval(id);
-  }, [runStatus, isRunning, isPaused]);
+    if (hudSession.current === hostingSession) return;
+    hudSession.current = hostingSession;
+    void onToggleHudBar?.(hostingSession);
+  }, [hostingSession, onToggleHudBar]);
 
+  const bossNavigationDisabled = isRunning || busyAction !== null;
+  const bossNavigationHint = '托管运行中，请先暂停后再执行自检或刷新本地岗位';
+
+  const elapsedLabel = useElapsedLabel(runStatus);
   const estimate = greetingEstimate(runStatus);
-  const elapsedLabel = useMemo(() => {
-    if (elapsedSec <= 0) return '00:00';
-    const hours = Math.floor(elapsedSec / 3600);
-    const mm = String(Math.floor(elapsedSec / 60) % 60).padStart(2, '0');
-    const ss = String(elapsedSec % 60).padStart(2, '0');
-    return (hours ? hours + ":" : '') + `${mm}:${ss}`;
-  }, [elapsedSec]);
 
   const isOfflineMode = Boolean(platformStatus.offline_mode);
   const isPlatformOnline = Boolean(
@@ -432,20 +425,24 @@ export function HostingTab({
   }, [runStatus.pending_receipts]);
 
   const [keepAwake, setKeepAwake] = useState<boolean | null>(null);
+  const [secondaryHosting, setSecondaryHosting] = useState(false);
   const [savingPower, setSavingPower] = useState(false);
   useEffect(() => {
     let live = true;
     void ipc.configGet().then(cfg => {
-      if (live) setKeepAwake(cfg.behavior.keep_awake ?? true);
-    }).catch(() => { if (live) onNotify('无法读取防息屏设置', 'error'); });
+      if (!live) return;
+      setKeepAwake(cfg.behavior.keep_awake ?? true);
+      setSecondaryHosting(cfg.behavior.secondary_hosting ?? false);
+    }).catch(() => { if (live) onNotify('无法读取托管选项', 'error'); });
     return () => { live = false; };
   }, [onNotify]);
-  const savePower = async (checked: boolean) => {
+  const saveOption = async (key: 'keep_awake' | 'secondary_hosting', checked: boolean) => {
     setSavingPower(true);
     try {
-      const cfg = await ipc.configSave({ behavior: { keep_awake: checked } });
-      setKeepAwake(cfg.behavior.keep_awake ?? checked);
-    } catch { onNotify('防息屏设置未保存', 'error'); }
+      const cfg = await ipc.configSave({ behavior: { [key]: checked } });
+      if (key === 'keep_awake') setKeepAwake(cfg.behavior.keep_awake ?? checked);
+      else setSecondaryHosting(cfg.behavior.secondary_hosting ?? checked);
+    } catch { onNotify('托管选项未保存', 'error'); }
     finally { setSavingPower(false); }
   };
 
@@ -458,13 +455,13 @@ export function HostingTab({
   const [reminderError, setReminderError] = useState('');
   const reminderRequest = useRef(0);
   const reminder = checkResult?.account === reminderAccount ? checkResult.data : null;
-  const checkReminder = useCallback(async (enabled?: boolean) => {
+  const checkReminder = useCallback(async (enabled?: boolean, kind: 'exchange' | 'schedule' | 'anomaly' = 'exchange') => {
     if (!reminderId) return;
     const request = ++reminderRequest.current;
     setReminderBusy(true);
     setReminderError('');
     try {
-      const data = await ipc.xiaobaStatus(reminderId, enabled);
+      const data = await ipc.xiaobaStatus(reminderId, enabled, kind);
       if (request === reminderRequest.current) setCheckResult({ account: reminderAccount, data });
     } catch (error) {
       if (request === reminderRequest.current) {
@@ -528,19 +525,17 @@ export function HostingTab({
           ),
         );
       }
-      onNotify('有打招呼结果待确认，请先确认是否已发出后再继续托管', 'warn');
+      onNotify('打招呼结果待确认，可稍后核对', 'warn');
       return true;
     },
     [onNotify, onRunStatusChange, refreshPendingReceipts, runStatus],
   );
 
   const handleResolvePendingReceipt = useCallback(
-    async (resolution: 'sent' | 'not_sent') => {
+    async (resolution: 'sent' | 'not_sent', targetToken: string) => {
       if (resolvingReceiptMode !== null) return;
       setResolvingReceiptMode(resolution);
       try {
-        const targetToken =
-          pendingReceipts.length === 1 ? pendingReceipts[0]?.token : undefined;
         const res = await ipc.resolvePendingReceipt(resolution, targetToken);
         const remaining = Array.isArray(res.pending_receipts) ? res.pending_receipts : [];
         setPendingReceipts(remaining);
@@ -564,8 +559,8 @@ export function HostingTab({
         }
         onNotify(
           resolution === 'sent'
-            ? '已记为已招呼并解除待确认状态，现在可以继续托管'
-            : '已清除待确认状态并释放配额，现在可以开始或继续托管',
+            ? '本条已记为已招呼'
+            : '本条已记为未发出，已释放名额',
           'info',
         );
       } catch (err) {
@@ -574,7 +569,7 @@ export function HostingTab({
         setResolvingReceiptMode(null);
       }
     },
-    [onNotify, onRunStatusChange, pendingReceipts, resolvingReceiptMode, runStatus],
+    [onNotify, onRunStatusChange, resolvingReceiptMode, runStatus],
   );
   const activeMapping = platformStatus.active_mapping;
   const quotaJobId = isPlatformOnline
@@ -791,7 +786,7 @@ export function HostingTab({
           ? runStatus.secondary_display_available
           : null;
   const isOnSecondaryDisplay = Boolean(
-    runStatus.on_secondary_display || runStatus.display_target === 'secondary',
+    runStatus.on_secondary_display ?? (runStatus.display_target === 'secondary'),
   );
   const showVirtualDisplayInstall =
     !isOnSecondaryDisplay && secondaryDisplayAvailable === false && !selfCheck?.vdd_driver_installed;
@@ -950,7 +945,7 @@ export function HostingTab({
       } else {
         onNotify(
           allPassed
-            ? '工作台检查完成，即将展开岗位映射'
+            ? '工作台检查完成，即将展开托管配置'
             : '自检发现待处理项，请按下方红色异常提示处理',
           allPassed ? 'info' : 'warn',
         );
@@ -1098,6 +1093,7 @@ export function HostingTab({
     configs: JobConfigItem[],
     accountLabel: string,
   ) => {
+    const revision = stopRevision.current;
     if (isGuestOnline) {
       onNotify('当前账号无法启动托管，请在设置中查看账号权限', 'warn');
       return;
@@ -1105,12 +1101,16 @@ export function HostingTab({
     if (scheduleEnabled) {
       if (scheduleSlots.length === 0) {
         const msg = '已勾选「定时运行」，请至少添加一个运行时段';
+        setStep2Open(true);
+        setScheduleOpen(true);
         setScheduleError(msg);
         onNotify(msg, 'warn');
         return;
       }
       const validationError = validateScheduleSlots(scheduleSlots);
       if (validationError) {
+        setStep2Open(true);
+        setScheduleOpen(true);
         setScheduleError(validationError);
         onNotify(validationError, 'warn');
         return;
@@ -1119,19 +1119,22 @@ export function HostingTab({
     setBusyAction('start');
     try {
       const conflicts = await ipc.checkLegacyConflicts();
+      if (revision !== stopRevision.current) return;
       if (conflicts.length > 0) {
         onNotify(`检测到旧版程序冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
         return;
       }
       // Yesterday's cards can remain on screen overnight, even though the engine expires them.
       const cached = await ipc.bossCachedPublishedJobs();
+      if (revision !== stopRevision.current) return;
       const today = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date());
       if (cached.fetched_date && cached.fetched_date !== today &&
           configs.some(item => !item.boss_job_key?.startsWith('manual:'))) {
         onNotify('已跨天，正在重新核对今天的在招岗位', 'info');
         const { jobs, ...meta } = await ipc.bossFetchPublishedJobs({ allow_navigation: true, sync_performance: false });
+        if (revision !== stopRevision.current) return;
         if (!meta.ok || !jobs?.length) {
-          onNotify('未能确认今日岗位，已保留原配置，请重新拉取岗位', 'warn');
+          onNotify('未能确认今日岗位，已保留原配置，请刷新本地岗位', 'warn');
           return;
         }
         onPublishedJobsChange(jobs, meta);
@@ -1146,6 +1149,7 @@ export function HostingTab({
         boss_account_label: accountLabel,
         items: configs,
       });
+      if (revision !== stopRevision.current) return;
       if (savedSnap?.ok && Array.isArray(savedSnap.items)) {
         setJobConfigs(savedSnap.items);
       }
@@ -1158,6 +1162,7 @@ export function HostingTab({
           reply_scope: replyScope,
           start_now: true,
         });
+        if (revision !== stopRevision.current) return;
         if (schedRes?.ok) {
           setScheduleEnabled(Boolean(schedRes.enabled));
           setScheduleSlots(Array.isArray(schedRes.slots) ? schedRes.slots : scheduleSlots);
@@ -1178,6 +1183,7 @@ export function HostingTab({
         job_configs: configs,
         boss_account_label: accountLabel,
       });
+      if (revision !== stopRevision.current) return;
       const normalized = normalizeRunStatus(
         next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
         runStatus,
@@ -1200,11 +1206,12 @@ export function HostingTab({
         'info',
       );
     } catch (err) {
+      if (revision !== stopRevision.current) return;
       if (!(await handlePendingReceiptBlockedError(err))) {
         onNotify(err instanceof Error ? err.message : String(err), 'error');
       }
     } finally {
-      setBusyAction(null);
+      if (revision === stopRevision.current) setBusyAction(null);
     }
   };
 
@@ -1225,7 +1232,7 @@ export function HostingTab({
       if (allowActiveFallback && runStatus.active_job_id) {
         return runStatus.active_job_id;
       }
-      onNotify('请先在「岗位映射填写」中为在招岗位绑定云端岗位', 'warn');
+      onNotify('请先在「托管配置 → 岗位映射」中为在招岗位绑定云端岗位', 'warn');
       setStep2Open(true);
       return null;
     }
@@ -1249,12 +1256,14 @@ export function HostingTab({
   };
 
   const handleOfflineStart = async () => {
+    const revision = stopRevision.current;
     if (scheduleSaving) return;
     const jobId = resolveOfflineOrActiveJobId(false);
     if (!jobId) return;
     setBusyAction('start');
     try {
       const conflicts = await ipc.checkLegacyConflicts();
+      if (revision !== stopRevision.current) return;
       if (conflicts.length > 0) {
         onNotify(`检测到旧版程序冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
         return;
@@ -1279,6 +1288,7 @@ export function HostingTab({
           reply_scope: replyScope,
           start_now: true,
         });
+        if (revision !== stopRevision.current) return;
         if (schedRes?.ok) {
           setScheduleEnabled(Boolean(schedRes.enabled));
           setScheduleSlots(Array.isArray(schedRes.slots) ? schedRes.slots : scheduleSlots);
@@ -1297,6 +1307,7 @@ export function HostingTab({
         boss_published_title: quotaJobTitle || undefined,
         auto_reply_enabled: true,
       });
+      if (revision !== stopRevision.current) return;
       const normalized = normalizeRunStatus(
         next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
         runStatus,
@@ -1313,21 +1324,42 @@ export function HostingTab({
         'info',
       );
     } catch (err) {
+      if (revision !== stopRevision.current) return;
       if (!(await handlePendingReceiptBlockedError(err))) {
         onNotify(err instanceof Error ? err.message : String(err), 'error');
       }
     } finally {
-      setBusyAction(null);
+      if (revision === stopRevision.current) setBusyAction(null);
     }
   };
 
   const handleForceStartFromCurrentResume = async () => {
+    const revision = stopRevision.current;
+    if (isRunning || isPaused) {
+      setForceContinuing(true);
+      try {
+        const next = await ipc.runForceStartFromCurrentResume({
+          continue_active: true, run_id: runStatus.run_id || undefined,
+        });
+        if (revision !== stopRevision.current) return;
+        onRunStatusChange(normalizeRunStatus({ ...next }, runStatus));
+        if (!next.active_alert) onClearStaleAlert?.();
+        onNotify(next.detail === 'reply_only_continued' ? '自动回复已继续' : '已请求跳过当前步骤，继续本次托管', 'info');
+      } catch (err) {
+        if (revision !== stopRevision.current) return;
+        onNotify(err instanceof Error ? err.message : String(err), 'warn');
+      } finally {
+        setForceContinuing(false);
+      }
+      return;
+    }
     const jobId = resolveOfflineOrActiveJobId(true);
     if (!jobId) return;
 
     setBusyAction('force_start');
     try {
       const conflicts = await ipc.checkLegacyConflicts();
+      if (revision !== stopRevision.current) return;
       if (conflicts.length > 0) {
         onNotify(`检测到旧版程序冲突（${conflicts.join(', ')}），已阻止启动`, 'error');
         return;
@@ -1340,6 +1372,7 @@ export function HostingTab({
         allow_auto_align_mapping: true,
         auto_reply_enabled: anyAutoReply,
       });
+      if (revision !== stopRevision.current) return;
       const normalized = normalizeRunStatus(
         next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
         runStatus,
@@ -1376,18 +1409,21 @@ export function HostingTab({
         'info',
       );
     } catch (err) {
+      if (revision !== stopRevision.current) return;
       if (!(await handlePendingReceiptBlockedError(err))) {
         onNotify(err instanceof Error ? err.message : String(err), 'error');
       }
     } finally {
-      setBusyAction(null);
+      if (revision === stopRevision.current) setBusyAction(null);
     }
   };
 
   const handlePauseOrResume = async () => {
+    const revision = stopRevision.current;
     setBusyAction('pause');
     try {
       const next = isPaused ? await ipc.runResume() : await ipc.runPause();
+      if (revision !== stopRevision.current) return;
       const normalized = normalizeRunStatus(
         next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
         runStatus,
@@ -1397,45 +1433,63 @@ export function HostingTab({
         setJobConfigs(normalized.job_configs);
       } else if (isPlatformOnline && !isGuestOnline) {
         const cfgSnap = await ipc.platformJobConfigsGet().catch(() => null);
+        if (revision !== stopRevision.current) return;
         if (cfgSnap?.ok && Array.isArray(cfgSnap.items)) {
           setJobConfigs(cfgSnap.items);
         }
       }
     } catch (err) {
+      if (revision !== stopRevision.current) return;
       if (!(await handlePendingReceiptBlockedError(err))) {
         onNotify(err instanceof Error ? err.message : String(err), 'error');
       }
     } finally {
-      setBusyAction(null);
+      if (revision === stopRevision.current) setBusyAction(null);
     }
   };
 
   const handleStop = async () => {
+    if (stopping) return;
+    const closeManualHud = !hostingSession && hudVisible;
+    ++stopRevision.current;
+    ++scheduleRevision.current;
+    setScheduleSaving(false);
+    setStopping(true);
     setBusyAction('stop');
     try {
-      const next = await ipc.runStop(true);
+      let next = await ipc.runStop(true);
+      // Ignore a schedule refresh that started before termination was acknowledged.
+      ++scheduleRevision.current;
       setScheduleStatus(null);
-      onRunStatusChange(
-        normalizeRunStatus(
-          next as unknown as Partial<RunStatusResult> & Record<string, unknown>,
-          runStatus,
-        ),
-      );
-      onNotify('已请求安全终止并落盘当前进度', 'info');
+      while (next.phase === 'stopping') {
+        await new Promise(resolve => window.setTimeout(resolve, 300));
+        next = await ipc.runStatus();
+      }
+      onRunStatusChange(normalizeRunStatus({ ...next }, runStatus));
+      if (next.code === 'termination_failed') {
+        onNotify('终止未完成，请检查托管状态和日志', 'error');
+      } else {
+        // Stop can also be pressed in idle with a manually opened HUD.
+        if (closeManualHud) void onToggleHudBar?.(false);
+        onNotify('托管已终止，当前进度已保留', 'info');
+      }
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
+      setStopping(false);
       setBusyAction(null);
     }
   };
 
   const handleSwitchDisplay = async () => {
+    const revision = stopRevision.current;
     setBusyAction('display');
     try {
       const desiredTarget: 'primary' | 'secondary' = isOnSecondaryDisplay
         ? 'primary'
         : 'secondary';
       const rawNext = await ipc.runSwitchDisplay(desiredTarget);
+      if (revision !== stopRevision.current) return;
       const normalized = normalizeRunStatus(
         rawNext as unknown as Partial<RunStatusResult> & Record<string, unknown>,
         runStatus,
@@ -1450,21 +1504,19 @@ export function HostingTab({
           'warn',
         );
       } else {
-        if (onToggleHudBar) {
-          void onToggleHudBar(Boolean(normalized.on_secondary_display));
-        }
         onNotify(
           rawNext.message ||
             (normalized.on_secondary_display
-              ? 'BOSS 已切换至副屏，主屏顶部已展开悬浮看板条'
+              ? 'BOSS 已切换至副屏'
               : 'BOSS 已拉回主屏'),
           'info',
         );
       }
     } catch (err) {
+      if (revision !== stopRevision.current) return;
       onNotify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
-      setBusyAction(null);
+      if (revision === stopRevision.current) setBusyAction(null);
     }
   };
 
@@ -1519,7 +1571,7 @@ export function HostingTab({
           onClick={() => void handleFetchPublishedJobs()}
         >
           <RefreshCw size={11} className={busyAction === 'fetch_jobs' ? 'spin' : ''} />
-          重试拉取岗位
+          重试刷新本地岗位
         </button>
       );
     }
@@ -1913,6 +1965,10 @@ export function HostingTab({
     && ![dashboardStatus, '待机', '待机中', '运行中', '托管中', '已暂停'].includes(dashboardDetail);
   const dashboardJob = runStatus.active_job_title || activeMapping?.boss_published_title || '待选定';
 
+  const optionSummary = [
+    keepAwake && '禁止息屏', secondaryHosting && '副屏',
+    reminderAccount && (reminder?.enabled || reminder?.schedule_enabled || reminder?.anomaly_enabled) && '小八提醒',
+  ].filter(Boolean).join(' · ');
   const schedulePanelNode = (
     <section className="schedule-panel" aria-label="定时运行设置" data-testid="hosting-schedule-panel">
       <div className="schedule-panel__head">
@@ -1924,8 +1980,7 @@ export function HostingTab({
             disabled={scheduleLocked || scheduleSaving}
             onChange={(e) => handleToggleScheduleEnabled(e.target.checked)}
           />
-          <Clock size={13} className="text-brand" />
-          <span className="schedule-panel__title">定时运行</span>
+          <span className="schedule-panel__title">{isOfflineMode ? '定时运行' : '按时段招呼'}</span>
         </label>
         <button
           type="button"
@@ -1939,33 +1994,21 @@ export function HostingTab({
         </button>
       </div>
 
-      <div className="schedule-reply-scope">
-        <span>回复</span>
-        <div role="group" aria-label="自动回复时间">
-          {(['all_day', 'slots'] as const).map((scope) => (
-            <button type="button" key={scope} aria-pressed={replyScope === scope}
-              disabled={scheduleLocked || scheduleSaving}
-              onClick={() => {
-                if (scope !== replyScope) void persistSchedule(scheduleEnabled, scheduleSlots, scope);
-              }}>
-              {scope === 'all_day' ? '全天回复' : '时段内回复'}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {scheduleEnabled && (
-        <div className="schedule-status-line" role="status" data-testid="schedule-status-line">
-          {scheduleSummaryLine}
+      {scheduleEnabled && scheduleSlots.length > 0 && !isOfflineMode && (
+        <div className="schedule-timeline" aria-hidden="true">
+          <div>{scheduleSlots.map(slot => {
+            const start = parseScheduleTimeMinutes(slot.start_time);
+            const end = parseScheduleTimeMinutes(slot.end_time);
+            if (start === null || end === null || start === end || !slot.greet_enabled) return null;
+            const spans = start < end ? [[start, end]] : [[start, 1440], [0, end]];
+            return spans.map(([a, b]) => <i key={slot.id + '-' + a}
+              style={{ left: a / 14.4 + '%', width: (b - a) / 14.4 + '%' }} />);
+          })}</div>
+          <span>{['00', '06', '12', '18', '24'].map(time => <b key={time}>{time}</b>)}</span>
         </div>
       )}
-
-      {scheduleError && (
-        <div className="schedule-error-line" role="alert" data-testid="schedule-error-line">
-          {scheduleError}
-        </div>
-      )}
-
+      <div className="schedule-greet-row">
+        {isOfflineMode && <span>招呼</span>}
       {scheduleSlots.length > 0 ? (
         <div className="schedule-slot-list" data-testid="schedule-slot-list">
           {scheduleSlots.map((slot, index) => (
@@ -2016,6 +2059,34 @@ export function HostingTab({
           请添加时段，再点击「开始托管」。
         </div>
       )}
+      </div>
+      <div className="schedule-reply-scope">
+        <span>{isOfflineMode ? '回复' : '自动回复'}</span>
+        <div role="group" aria-label="自动回复时间">
+          {(['all_day', 'slots'] as const).map((scope) => (
+            <button type="button" key={scope} aria-pressed={replyScope === scope}
+              disabled={scheduleLocked || scheduleSaving}
+              onClick={() => {
+                if (scope !== replyScope) void persistSchedule(scheduleEnabled, scheduleSlots, scope);
+              }}>
+              {scope === 'all_day' ? '全天回复' : '时段内回复'}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {scheduleEnabled && (
+        <div className="schedule-status-line" role="status" data-testid="schedule-status-line">
+          {scheduleSummaryLine}
+        </div>
+      )}
+
+      {scheduleError && (
+        <div className="schedule-error-line" role="alert" data-testid="schedule-error-line">
+          {scheduleError}
+        </div>
+      )}
+
     </section>
   );
 
@@ -2027,7 +2098,7 @@ export function HostingTab({
       pendingReceipts={pendingReceipts}
       fallbackPending={isPaused && runStatus.pause_reason === 'greeting_receipt_pending'}
       busyResolution={resolvingReceiptMode}
-      onResolve={(resolution) => void handleResolvePendingReceipt(resolution)}
+      onResolve={handleResolvePendingReceipt}
     />
   ) : null;
 
@@ -2038,7 +2109,7 @@ export function HostingTab({
 
       {enableTour && reminderId && (
         <HostingTour key={reminderId} account={reminderId}
-          ready={!isSelfCheckRunning && busyAction === null && !hasPendingReceipt &&
+          ready={!isSelfCheckRunning && busyAction === null &&
             !runStatus.active_alert && runStatus.phase === 'idle' && !scheduleStatus?.armed && !openMetric}
           openMapping={setStep2Open} mappingOpen={step2Open} />
       )}
@@ -2163,12 +2234,12 @@ export function HostingTab({
           </div>
         ) : (
           <div className="empty-hint">
-            点击「一键自检」逐项检查 BOSS 客户端、账号登录、页面读取与在招岗位；全部通过后自动展开岗位映射。
+            点击「一键自检」逐项检查 BOSS 客户端、账号登录、页面读取与在招岗位；全部通过后自动展开托管配置。
           </div>
         )}
       </CollapsibleCard>
 
-      {/* Open Job Mapping & Multi-Job Hosting Configuration (with Scheduled Running directly above Start button) */}
+      {/* Keep configuration editors mounted when individual sections collapse. */}
       {isPlatformOnline && !isGuestOnline && (
         <BossJobMappingPanel
           platformStatus={platformStatus}
@@ -2183,30 +2254,74 @@ export function HostingTab({
           scheduleSaving={scheduleSaving}
           open={step2Open}
           contactReminder={(
-            <section className="xiaoba-preference" aria-label="其他">
-              <h4>其他</h4>
-              <label>
-                <input type="checkbox" checked={keepAwake ?? true}
-                  disabled={keepAwake === null || savingPower}
-                  onChange={event => void savePower(event.currentTarget.checked)} />
-                托管时禁止息屏
-              </label>
-              {reminderAccount && <label>
-                <input type="checkbox" checked={reminder?.enabled ?? true}
-                  disabled={reminderBusy || !reminder}
-                  onChange={event => void checkReminder(event.currentTarget.checked)} />
-                收到交换方式时提醒我
-              </label>}
-              {reminderAccount && reminderError && (
-                <div className="xiaoba-hint" role="status">{reminderError} {reminderRetry}</div>
-              )}
-            </section>
+            <>
+            <FollowupPanel isGuestOnline={isGuestOnline} hostingRunning={isRunning || busyAction === 'start'} onNotify={onNotify} />
+            <CollapsibleCard title="托管选项" className="hosting-options" defaultOpen={false}
+              headerStatus={<span className="config-meta">{reminderError ? '提醒待检查' : optionSummary || '未开启'}</span>}
+              icon={<Monitor size={15} className="text-brand" />}>
+              <section className="xiaoba-preference" aria-label="托管选项与小八提醒">
+                <div className="hosting-preferences">
+                  <label>
+                    <input type="checkbox" checked={keepAwake ?? true}
+                      disabled={keepAwake === null || savingPower}
+                      onChange={event => void saveOption('keep_awake', event.currentTarget.checked)} />
+                    托管时禁止息屏
+                  </label>
+                  <label title="下次手动或定时启动托管时，自动将 BOSS 切到副屏">
+                    <input type="checkbox" checked={secondaryHosting}
+                      disabled={keepAwake === null || savingPower}
+                      onChange={event => void saveOption('secondary_hosting', event.currentTarget.checked)} />
+                    副屏托管
+                  </label>
+                </div>
+                {reminderAccount && <>
+                  <h4><Bell size={16} aria-hidden="true" />小八提醒
+                    <span className="reminder-connection" data-ready={!!reminder?.reachable} role="status">
+                      {reminderBusy ? '同步中' : reminder?.reachable ? '企微已连接' :
+                        !reminder ? '连接待检查' : reminder.bound ? '暂不可用' : '未绑定'}
+                    </span>
+                  </h4>
+                  <label className="schedule-notice">
+                    <input type="checkbox" checked={reminder?.schedule_enabled ?? false}
+                      aria-describedby="schedule-notice-hint" disabled={reminderBusy || !reminder}
+                      onChange={event => void checkReminder(event.currentTarget.checked, 'schedule')} />
+                    <span>定时招呼进度与结束提醒
+                      <small id="schedule-notice-hint">运行满 5 分钟并算出剩余时长后提醒一次。未满 5 分钟手动结束不通知，异常提醒照常。</small>
+                    </span>
+                  </label>
+                </>}
+                {reminderAccount && <label>
+                  <input type="checkbox" checked={reminder?.enabled ?? true}
+                    disabled={reminderBusy || !reminder}
+                    onChange={event => void checkReminder(event.currentTarget.checked)} />
+                  收到联系方式时提醒我
+                </label>}
+                {reminderAccount && <label>
+                  <input type="checkbox" checked={reminder?.anomaly_enabled ?? true}
+                    disabled={reminderBusy || !reminder}
+                    onChange={event => void checkReminder(event.currentTarget.checked, 'anomaly')} />
+                  运行异常时立即提醒我
+                </label>}
+                {reminderAccount && (reminder?.enabled || reminder?.schedule_enabled || reminder?.anomaly_enabled) &&
+                  !reminder.reachable && <div className="xiaoba-hint">
+                    {!reminder.bound ? '请先绑定本人企业微信' : '小八暂时无法向你的企微单聊发送提醒'}
+                  </div>}
+                {reminderAccount && reminderError && (
+                  <div className="xiaoba-hint" role="status">{reminderError} {reminderRetry}</div>
+                )}
+              </section>
+            </CollapsibleCard>
+            </>
           )}
-          scheduleSection={scheduleEnabled || scheduleError ? schedulePanelNode : (
-            <details className="boss-schedule">
-              <summary><Clock size={13} />定时运行<span>未开启</span><ChevronDown size={14} /></summary>
+          scheduleSection={(
+            <CollapsibleCard title="定时招呼" className="hosting-schedule"
+              icon={<Clock size={15} className="text-brand" />}
+              open={scheduleOpen} onToggle={setScheduleOpen}
+              headerStatus={<span className="config-meta" data-enabled={scheduleEnabled}>
+                {scheduleError ? '时段待检查' : scheduleEnabled ? `已开启 · ${scheduleSlots.length} 个时段` : '未开启'}
+              </span>}>
               {schedulePanelNode}
-            </details>
+            </CollapsibleCard>
           )}
           onToggleOpen={setStep2Open}
           onFetchPublishedJobs={handleFetchPublishedJobs}
@@ -2534,14 +2649,14 @@ export function HostingTab({
               <button
                 type="button"
                 className="btn btn-primary step2-start-btn"
-                disabled={busyAction !== null || isGuestOnline || scheduleSaving || runStatus.phase === 'stopping'}
+                disabled={stopping || savingPower || busyAction !== null || isGuestOnline || scheduleSaving || runStatus.phase === 'stopping'}
                 onClick={() => {
                   if (isPlatformOnline) void startMapping.current?.();
                   else void handleOfflineStart();
                 }}
               >
                 <Play size={14} />
-                {busyAction === 'start' ? '启动中…' : '开始托管'}
+                {stopping ? '正在终止…' : busyAction === 'start' ? '启动中…' : '开始托管'}
               </button>
             ) : (
               <button
@@ -2558,11 +2673,11 @@ export function HostingTab({
             <button
               type="button"
               className="btn btn-danger"
-              disabled={(!isRunning && !isPaused && !scheduleStatus?.armed) || busyAction !== null || scheduleSaving}
+              disabled={stopping}
               onClick={() => void handleStop()}
             >
               <Square size={13} />
-              终止
+              {stopping ? '终止中…' : '终止'}
             </button>
           </div>
           <div className="hosting-tools">
@@ -2598,13 +2713,13 @@ export function HostingTab({
             <button
               type="button"
               className="btn btn-sm full-width btn-force-outline"
-              disabled={isRunning || !!scheduleStatus?.armed || busyAction !== null || isGuestOnline}
-              aria-label="强制从当前开始打招呼"
-              title="强制从当前开始打招呼。清理已解决的提醒，不重置回推荐页顶部，直接从当前已打开的候选人简历开始评估打招呼"
+              disabled={stopping || forceContinuing || busyAction === 'force_start' || isGuestOnline}
+              aria-label={isActiveRun ? '强制继续，跳过当前步骤' : '强制从当前开始打招呼'}
+              title={isActiveRun ? '跳过当前步骤，保留进度继续托管。安全验证和登录异常需要先处理' : '强制从当前开始打招呼，清理已解决的提醒'}
               onClick={() => void handleForceStartFromCurrentResume()}
             >
               <Zap size={13} />
-              {busyAction === 'force_start' ? '定位中…' : '强制继续'}
+              {forceContinuing ? '继续中…' : busyAction === 'force_start' ? '定位中…' : '强制继续'}
             </button>
 
           {onToggleHudBar && (

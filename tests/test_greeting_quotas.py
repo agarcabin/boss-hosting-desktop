@@ -98,7 +98,7 @@ class GreetingQuotaTests(unittest.TestCase):
         reserved, _ = self.store.reserve("account-a", "job-a", "fixture", defer_dispatch=True)
         restarted = self.open_store()
         self.assertIsNone(restarted.snapshot("account-a", "job-a")["pending"])
-        self.assertEqual(restarted.reserve("account-a", "job-a", "other")[1], "greeting_receipt_pending")
+        self.assertEqual(restarted.reserve("account-a", "job-a", "other")[1], "greeting_dispatch_busy")
         restarted.recover_unsent_reservations()
         self.assertEqual(self.store.authorize_dispatch("account-a", reserved), "greeting_receipt_pending")
 
@@ -106,3 +106,31 @@ class GreetingQuotaTests(unittest.TestCase):
         self.assertIsNone(restarted.authorize_dispatch("account-a", next_token))
         restarted.recover_unsent_reservations()
         self.assertEqual(restarted.snapshot("account-a", "job-a")["pending"]["token"], next_token)
+
+    def test_pending_is_person_scoped_reserved_slot_and_reconciles_only_on_own_job(self):
+        s = self.store
+        for job in ("a", "b"):
+            s.set_target("acc", job, 3)
+        first, _ = s.reserve("acc", "a", "one")
+        second, _ = s.reserve("acc", "a", "two")
+        self.assertEqual(s.snapshot("acc", "a")["remaining"], 1)
+        self.assertEqual(s.snapshot("acc", "b")["remaining"], 3)
+        self.assertEqual(s.reserve("acc", "b", "one")[1], "greeting_receipt_pending")
+        with self.assertRaisesRegex(ValueError, "token_required"):
+            s.resolve_pending("acc", "sent")
+        self.assertEqual(s.pending_candidates("acc", "b", ["one"])[1], 0)
+        self.assertEqual(s.pending_candidates("acc", "a", ["one"])[1], 1)
+        self.assertEqual(s.pending_candidates("acc", "a", ["one"])[1], 0)
+        self.assertEqual(s.snapshot("acc", "a")["completed"], 1)
+        self.assertEqual(s.snapshot("acc", "a")["remaining"], 1)
+        s.resolve_pending("acc", "not-sent", token=second)
+        self.assertEqual(s.snapshot("acc", "a")["remaining"], 2)
+
+    def test_previous_day_pending_no_new_day_hold_no_duplicate_dispatch(self):
+        s = self.store
+        s.set_target("acc", "a", 2)
+        s.reserve("acc", "a", "one")
+        self.day += timedelta(days=1)
+        self.assertEqual(s.snapshot("acc", "a")["remaining"], 2)
+        self.assertEqual(s.reserve("acc", "a", "one")[1], "greeting_receipt_pending")
+        self.assertIsNone(s.reserve("acc", "a", "two")[1])

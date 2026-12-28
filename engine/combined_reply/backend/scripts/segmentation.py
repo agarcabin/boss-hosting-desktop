@@ -61,6 +61,17 @@ def _clean_clause_text(text: str) -> str:
     return s.strip()
 
 
+# A delivery clause shares the preceding invitation's WeChat allowance.
+# Match only a promise to reply, never an additional contact request.
+_WECHAT_FOLLOWUP_RE = re.compile(
+    r"(?:我)?(?:问(?:清楚|清|好|到消息|到|明白)|确认(?:好|清楚)?|核实(?:好)?|有消息|有结果|弄清楚)?"
+    r"(?:了|后|以后|之后)?(?:我)?(?:就|再|会)?(?:直接|及时|马上|第一时间)?"
+    r"(?:在|用|通过)?微信(?:上|里)?(?:再|就|直接|及时)?"
+    r"(?:(?:跟|和|给)(?:您|你)(?:说|发|回|讲)|(?:回|回复|告诉|通知|发给|发)(?:您|你))"
+    r"(?:一声|一下|消息|结果)?(?:哈|啊|哦|吧)?[！]?"
+)
+
+
 def _split_atomic_subclauses(text: str) -> list[str]:
     """Split a bubble into comma/sentence atomic sub-clauses while keeping ？/！."""
     cleaned = _clean_clause_text(text)
@@ -79,7 +90,12 @@ def _split_atomic_subclauses(text: str) -> list[str]:
             chunk = f"{chunk}？"
         elif any(ch in delim for ch in ("！", "!")):
             chunk = f"{chunk}！"
-        atoms.append(chunk)
+        # Replying on WeChat after checking is part of the invitation, not another request.
+        if (atoms and WECHAT_INTENT_RE.search(atoms[-1])
+                and _WECHAT_FOLLOWUP_RE.fullmatch(chunk)):
+            atoms[-1] += "，" + chunk
+        else:
+            atoms.append(chunk)
     return atoms
 
 

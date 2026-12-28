@@ -16,6 +16,9 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import time
+import threading
+from contextlib import contextmanager
 from typing import Any, Callable, Protocol
 import urllib.parse
 
@@ -219,10 +222,38 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_name, path)
+        for delay in (0.03, 0.08, 0.2, None):
+            try:
+                os.replace(tmp_name, path)
+                break
+            except PermissionError:
+                if delay is None:
+                    raise
+                time.sleep(delay)
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)
+
+
+_write_lock = threading.RLock()
+
+
+@contextmanager
+def _update_guard(path):
+    with _write_lock:
+        if os.name != "nt" or path is None:
+            yield
+            return
+        import msvcrt
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.with_name(path.name + ".lock").open("a+b") as lock:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 class SecretsStore:
@@ -299,12 +330,13 @@ class SecretsStore:
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         """Merge non-None keys from ``patch`` into stored secrets and persist encrypted."""
-        current = self.load()
-        for key, value in (patch or {}).items():
-            if value is None:
-                continue
-            current[key] = str(value)
-        return self.save(current)
+        with _update_guard(None if self.in_memory else self.path):
+            current = self.load()
+            for key, value in (patch or {}).items():
+                if value is None:
+                    continue
+                current[key] = str(value)
+            return self.save(current)
 
     def clear_field(self, field: str) -> dict[str, Any]:
         current = self.load()

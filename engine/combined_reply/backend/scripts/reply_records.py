@@ -628,7 +628,7 @@ def report_data(root=None):
 
 
 def archived_fallbacks(payload, answer):
-    from cloud import DEFAULT_FALLBACK_REPLIES, _burst_indices, _smalltalk
+    from cloud import FALLBACK_WITHOUT_INVITE, LEGACY_FALLBACK_REPLIES, _burst_indices, _smalltalk
 
     if answer.get('handoffs'):
         return answer['handoffs']
@@ -637,8 +637,10 @@ def archived_fallbacks(payload, answer):
     questions = [messages[i] for i in _burst_indices(snapshot)
                  if not _smalltalk(messages[i].get('text', ''))]
     notes = [item['handoff'] for item in answer.get('items') or [] if item.get('handoff')]
-    known = {phrase + suffix for phrase in DEFAULT_FALLBACK_REPLIES
+    known = {phrase + suffix for phrase in LEGACY_FALLBACK_REPLIES
              for suffix in ('', '，方便的话留个联系方式')}
+    known.update(FALLBACK_WITHOUT_INVITE)
+    known.update(FALLBACK_WITHOUT_INVITE.values())
     if not notes and not answer.get('sources') and any(
             text in known for text in answer.get('segments') or []):
         notes = [{'source': 'knowledge_gap',

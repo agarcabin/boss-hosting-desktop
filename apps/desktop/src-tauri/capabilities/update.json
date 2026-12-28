@@ -1,0 +1,5 @@
+{
+  "identifier": "update-notice",
+  "windows": ["update_notice"],
+  "permissions": ["core:event:default", "core:window:allow-close"]
+}

@@ -1,18 +1,19 @@
 import React, { useEffect, useId, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  ChevronUp,
+  ChevronDown,
   BookOpen,
   Briefcase,
   CheckCircle2,
   Check,
   Edit3,
   ExternalLink,
-  Layers,
+  SlidersHorizontal,
   RefreshCw,
   Sparkles,
   Plus,
   Trash2,
-  Monitor,
   Cloud,
 } from 'lucide-react';
 import type {
@@ -297,6 +298,10 @@ function MappingEditor({
   );
 
   const [busyTop, setBusyTop] = useState<'fetch' | 'catalog' | 'wake' | null>(null);
+  const [mappingOverride, setMappingOverride] = useState<boolean | null>(null);
+  const [picker, setPicker] = useState<{
+    key: string; companyId: number | null; jobId: number | null;
+  } | null>(null);
   const [drafts, setDrafts] = useState<Record<string, RowConfigDraft>>({});
   const [initial] = useState(() => {
     try {
@@ -601,8 +606,37 @@ function MappingEditor({
     });
   };
 
+  const configuredRows = openJobs.filter((j) => {
+    const d = drafts[j.key];
+    return d && !d.suggested && !ambiguousTitles.has(j.title) && d.jobId != null && d.companyId != null;
+  });
+  const configured = new Set(configuredRows.map(job => job.key));
+  const pending = openJobs.filter(job => !configured.has(job.key));
+  const displayJobs = [...pending, ...configuredRows];
+  const mappingOpen = mappingOverride ?? (!!picker || pending.length > 0 || openJobs.length === 0);
+  const jobSet = JSON.stringify(openJobs.map(job => job.key).sort());
+  useEffect(() => {
+    setMappingOverride(null);
+    setPicker(null);
+  }, [jobSet]);
+  useEffect(() => {
+    if (open === false || publishedJobsLoading) setMappingOverride(null);
+  }, [open, publishedJobsLoading]);
+  const revealMapping = () => {
+    onToggleOpen?.(true);
+    setMappingOverride(true);
+  };
+
   const commitJobReorder = (fromIndex: number, insertSlot: number) => {
-    const reordered = reorderItemsBySlot(openJobs, fromIndex, insertSlot);
+    // Pending jobs are pinned for display only. Reorder the original slots of the
+    // dragged group, leaving other jobs at their original execution positions.
+    const ready = fromIndex >= pending.length;
+    const offset = ready ? pending.length : 0;
+    const group = ready ? configuredRows : pending;
+    const slot = Math.max(0, Math.min(group.length, insertSlot - offset));
+    const moved = reorderItemsBySlot(group, fromIndex - offset, slot);
+    let cursor = 0;
+    const reordered = openJobs.map(job => configured.has(job.key) === ready ? moved[cursor++] : job);
     const unchanged =
       reordered.length === openJobs.length &&
       reordered.every((job, i) => job.key === openJobs[i]?.key);
@@ -624,21 +658,26 @@ function MappingEditor({
 
   const locked = isHostingRunning || startingHosting;
   const sortDisabled = locked || publishedJobsLoading || editingTitleKey !== null ||
-    openJobs.length < 2 || open === false || !isPlatformOnline;
-  const sort = useJobCardSort(JSON.stringify(openJobs.map(job => job.key)), sortDisabled, commitJobReorder);
+    !mappingOpen || picker !== null || openJobs.length < 2 || open === false || !isPlatformOnline;
+  const sort = useJobCardSort(JSON.stringify([pending.length, ...displayJobs.map(job => job.key)]), sortDisabled, commitJobReorder);
 
   const handleStartClick = async () => {
     if (locked || scheduleSaving || publishedJobsLoading) return;
     if (!openJobs.length) {
-      onToggleOpen?.(true);
-      onNotify('请先拉取岗位或手动添加岗位', 'warn');
+      revealMapping();
+      onNotify('请先刷新本地岗位或手动添加岗位', 'warn');
       return;
     }
     if (editingTitleKey !== null) return onNotify('请先保存或取消岗位名称编辑', 'warn');
+    if (picker) {
+      revealMapping();
+      onNotify('请先确认或取消正在编辑的岗位映射', 'warn');
+      return;
+    }
     const payload = buildPayloadItems();
     const validation = validateJobConfigsBeforeStart(payload, ambiguousTitles);
     if (!validation.ok) {
-      onToggleOpen?.(true);
+      revealMapping();
       if (validation.invalidKeys.length > 0) {
         setDrafts((prev) => {
           const next = { ...prev };
@@ -741,10 +780,6 @@ function MappingEditor({
     return <></>;
   }
 
-  const configuredRows = openJobs.filter((j) => {
-    const d = drafts[j.key];
-    return d && !d.suggested && !ambiguousTitles.has(j.title) && d.jobId != null && d.companyId != null;
-  });
   const totalGreetTarget = configuredRows.reduce((sum, j) => {
     const d = drafts[j.key];
     return sum + (d?.autoGreet ? clampGreetTarget(d.greetTarget) : 0);
@@ -752,199 +787,155 @@ function MappingEditor({
   const autoGreetCount = configuredRows.filter((j) => drafts[j.key]?.autoGreet && (drafts[j.key]?.greetTarget ?? 0) > 0).length;
   const autoReplyCount = configuredRows.filter((j) => drafts[j.key]?.autoReply).length;
 
-  const summaryText =
-    openJobs.length > 0
-      ? `已配置 ${configuredRows.length}/${openJobs.length} 岗`
-      : '已配置 0/0 岗';
+  const summaryText = !openJobs.length ? '待添加'
+    : `已映射 ${configuredRows.length}/${openJobs.length}${pending.length ? ' · 待处理 ' + pending.length : ''}`;
+  const needsMapping = !!pending.length || !openJobs.length;
 
   return (
     <CollapsibleCard
-      title="岗位映射"
-      icon={<Briefcase size={15} className="text-brand" />}
+      title="托管配置"
+      icon={<SlidersHorizontal size={16} className="text-brand" />}
       open={open}
       onToggle={onToggleOpen}
-      className="boss-mapping-card"
-      ariaLabel="岗位映射填写"
+      className="hosting-config"
       testId="step2-job-mapping-card"
+      headerStatus={!open && <span className="config-meta">{needsMapping ? summaryText :
+        `${autoGreetCount} 岗招呼 · ${autoReplyCount} 岗回复`}</span>}
     >
-      <div className="card-body-toolbar">
-        <span
-          className={`collapsible-card__summary collapsible-card__summary--${
-            configuredRows.length > 0 ? 'ok' : 'neutral'
-          }`}
-          data-testid="step2-mapping-summary-pill"
-        >
-          {summaryText}
-        </span>
-        <div className="btn-inline">
-          <button
-            type="button"
-            className="btn btn-secondary btn-xs"
-            disabled={publishedJobsDisabled || busyTop !== null || publishedJobsLoading}
-            onClick={() => void handleFetchClick()}
-            title="从当前已登录的 BOSS 账号重新拉取在招岗位"
-          >
-            <RefreshCw size={11} className={publishedJobsLoading ? 'spin' : ''} />
-            拉取岗位
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-xs btn-catalog"
-            aria-label="刷新云端库"
-            disabled={busyTop !== null}
-            onClick={() => void handleCatalogClick()}
-            title="刷新云端企业与统一岗位目录"
-          >
-            <Layers size={11} className={busyTop === 'catalog' ? 'spin' : ''} />
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-xs"
-            disabled={startingHosting || isHostingRunning}
-            onClick={handleAddManualJob}
-            title="抓取失败时手动添加一个岗位映射"
-          >
-            <Plus size={11} />
-            手动添加
-          </button>
-        </div>
-      </div>
-      {editingTitleKey === 'new' && titleEditor()}
-      {!storageKey && (manualJobs.length > 0 || editingTitleKey !== null) &&
-        <small>尚未识别 BOSS 账号，手动修改仅在当前页面有效。</small>}
-      <div className="boss-mapping-sub">
-        <span>
-          {isHostingRunning
-            ? '托管运行中，暂停后可调整顺序、映射和剩余目标。'
-            : '拖动卡片顶部调整打招呼顺序。'}
-        </span>
-      </div>
-
-      <WordbookVersionNotice
-        platformBaseUrl={platformStatus.base_url}
-        activeWordbook={platformStatus.active_wordbook}
-        onNotify={onNotify}
-      />
-
-      {openJobs.length === 0 ? (
-        <div className="boss-mapping-empty">
-          <div className="boss-mapping-empty__text" role="status">
-            {publishedJobsLoading
-              ? '正在读取 BOSS 岗位…'
-              : publishedJobsMeta?.message ||
-                '请先完成「一键自检」（或点击「拉取岗位」）获取当前 BOSS 已上架在招岗位。'}
-          </div>
+      <CollapsibleCard
+        title="岗位映射"
+        icon={<Briefcase size={15} className="text-brand" />}
+        open={mappingOpen}
+        onToggle={setMappingOverride}
+        className="boss-mapping-card"
+        testId="job-mapping-panel"
+        headerStatus={<span className={`collapsible-card__summary collapsible-card__summary--${needsMapping ? 'warn' : 'ok'}`}
+          data-testid="step2-mapping-summary-pill">{summaryText}</span>}
+      >
+        <div className="card-body-toolbar">
           <div className="btn-inline">
-            {(publishedJobsMeta?.action_hint === 'wake_boss' ||
-              publishedJobsMeta?.code === 'boss_not_running' ||
-              publishedJobsMeta?.code === 'boss_tray_hidden') && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-xs"
-                disabled={busyTop !== null}
-                onClick={() => void handleWakeClick()}
-              >
-                <ExternalLink size={11} />
-                打开boss
-              </button>
-            )}
             <button
               type="button"
-              className="btn btn-primary btn-xs"
+              className="btn btn-secondary btn-xs"
               disabled={publishedJobsDisabled || busyTop !== null || publishedJobsLoading}
               onClick={() => void handleFetchClick()}
+              title="从当前已登录的 BOSS 账号重新拉取在招岗位"
             >
               <RefreshCw size={11} className={publishedJobsLoading ? 'spin' : ''} />
-              立即拉取 BOSS 岗位
+              刷新本地岗位
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs btn-catalog"
+              aria-label="刷新云端岗位"
+              disabled={busyTop !== null}
+              onClick={() => void handleCatalogClick()}
+              title="刷新云端企业与统一岗位目录"
+            >
+              <Cloud size={13} className={busyTop === 'catalog' ? 'spin' : ''} />
+              刷新云端岗位
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              disabled={startingHosting || isHostingRunning}
+              onClick={handleAddManualJob}
+              title="抓取失败时手动添加一个岗位映射"
+            >
+              <Plus size={11} />
+              手动添加岗位
             </button>
           </div>
         </div>
-      ) : (
-        <>
-          <div className="boss-mapping-list">
-            {openJobs.map((bJob, idx) => {
-              const rowTitle = bJob.title;
-              const ambiguous = titleCounts.get(rowTitle) !== 1;
-              const draft: RowConfigDraft = drafts[bJob.key] ?? {
-                companyId: null,
-                jobId: null,
-                autoReply: false,
-                autoGreet: false,
-                greetTarget: 0,
-                greetCompleted: 0,
-                error: null,
-                suggested: false,
-                dirty: false,
-              };
-              const jobOpts =
-                draft.companyId != null
-                  ? jobOptionsByCompany.get(draft.companyId) ?? []
-                  : [];
-              const selectedCloudComp = companies.find(
-                (c) => c.company_id === draft.companyId,
-              );
-              const selectedCloudJob = selectedCloudComp?.jobs.find(
-                (j) => j.job_id === draft.jobId,
-              );
-              const subtitleParts = [bJob.city, bJob.salary].filter(Boolean);
-              const hasMetrics =
-                Boolean(bJob.metrics_available) ||
-                typeof bJob.viewed_me_count === 'number' ||
-                typeof bJob.chatted_count === 'number' ||
-                typeof bJob.interested_count === 'number';
-              const statusTone =
-                bJob.status === 'active'
-                  ? 'active'
-                  : bJob.status === 'pending'
-                    ? 'pending'
-                    : 'inactive';
-              const mapped = draft.companyId != null && draft.jobId != null;
-              const controlsDisabled = locked || ambiguous || !mapped;
-              const targetInputId = `${idPrefix}-greet-target-${idx}`;
-              const hasKnowledge = Boolean(selectedCloudJob?.rag_sync?.rag_ready);
-              const hasBook = Boolean(selectedCloudJob?.wordbook);
-              return (
-                <div key={bJob.key} data-job-key={bJob.boss_job_key || bJob.key} className="boss-map-row">
-                  <div className="boss-map-row__head">
-                    <button
-                      type="button"
-                      className="boss-map-drag-handle"
-                      data-testid={`job-drag-handle-${idx}`}
-                      aria-label={`拖拽调整 ${rowTitle} 打招呼顺序`}
-                      title={
-                        isHostingRunning
-                          ? '请先暂停托管后再拖拽调整顺序'
-                          : '按住 ⋮⋮ 上下拖动调整打招呼顺序（也可按上下方向键）'
-                      }
-                      disabled={sortDisabled}
-                      onPointerDown={ev => sort.start(ev, idx)}
-                      onPointerMove={sort.move}
-                      onPointerUp={sort.drop}
-                      onPointerCancel={sort.cancel}
-                      onLostPointerCapture={sort.cancel}
-                      onKeyDown={ev => sort.key(ev, idx)}
-                    >
-                      <span className="boss-map-drag-grip" aria-hidden="true">⋮⋮</span>
-                      岗位{idx + 1}
-                    </button>
-                    <span className={`boss-job-status-tag boss-job-status-tag--${statusTone}`}>
-                      {bJob.status_label || '开放中'}
-                    </span>
-                    <div className="boss-map-row__status">
-                      {ambiguous ? (
-                        <span className="cloud-pill cloud-pill--warn">同名岗位需人工核对</span>
-                      ) : mapped && draft.suggested ? (
-                        <span className="cloud-pill cloud-pill--warn"><Sparkles size={10} />建议匹配</span>
-                      ) : mapped ? (
-                        <span className="cloud-pill cloud-pill--brand"><CheckCircle2 size={11} />已映射</span>
-                      ) : (
-                        <span className="cloud-pill cloud-pill--warn">待映射</span>
-                      )}
-                    </div>
-                  </div>
-                  <div className="boss-map-row__local">
-                    <div className="boss-map-row__section"><Monitor size={14} />本机岗位</div>
-                    <div className="boss-map-row__title-wrap">
+        {editingTitleKey === 'new' && titleEditor()}
+        {!storageKey && (manualJobs.length > 0 || editingTitleKey !== null) &&
+          <small>尚未识别 BOSS 账号，手动修改仅在当前页面有效。</small>}
+        <div className="boss-mapping-sub">
+          <span>
+            {isHostingRunning
+              ? '托管运行中，暂停后可调整顺序、映射和剩余目标。'
+              : pending.length ? '待映射岗位优先显示，配置后可开启回复和招呼。' : '拖动右侧手柄排序，点击「已映射」修改配置。'}
+          </span>
+        </div>
+
+        <WordbookVersionNotice
+          platformBaseUrl={platformStatus.base_url}
+          activeWordbook={platformStatus.active_wordbook}
+          onNotify={onNotify}
+        />
+
+        {openJobs.length === 0 ? (
+          <div className="boss-mapping-empty">
+            <div className="boss-mapping-empty__text" role="status">
+              {publishedJobsLoading
+                ? '正在读取 BOSS 岗位…'
+                : publishedJobsMeta?.message ||
+                  '请先完成「一键自检」（或点击「刷新本地岗位」）获取当前 BOSS 已上架在招岗位。'}
+            </div>
+            <div className="btn-inline">
+              {(publishedJobsMeta?.action_hint === 'wake_boss' ||
+                publishedJobsMeta?.code === 'boss_not_running' ||
+                publishedJobsMeta?.code === 'boss_tray_hidden') && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-xs"
+                  disabled={busyTop !== null}
+                  onClick={() => void handleWakeClick()}
+                >
+                  <ExternalLink size={11} />
+                  打开boss
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-primary btn-xs"
+                disabled={publishedJobsDisabled || busyTop !== null || publishedJobsLoading}
+                onClick={() => void handleFetchClick()}
+              >
+                <RefreshCw size={11} className={publishedJobsLoading ? 'spin' : ''} />
+                立即拉取 BOSS 岗位
+              </button>
+            </div>
+          </div>
+        ) : (
+            <div className="boss-mapping-list">
+              {displayJobs.map((bJob, idx) => {
+                const rowTitle = bJob.title;
+                const ambiguous = titleCounts.get(rowTitle) !== 1;
+                const draft: RowConfigDraft = drafts[bJob.key] ?? {
+                  companyId: null,
+                  jobId: null,
+                  autoReply: false,
+                  autoGreet: false,
+                  greetTarget: 0,
+                  greetCompleted: 0,
+                  error: null,
+                  suggested: false,
+                  dirty: false,
+                };
+                const editing = picker?.key === bJob.key ? picker : null;
+                const jobOpts = editing?.companyId != null ? jobOptionsByCompany.get(editing.companyId) ?? [] : [];
+                const selectedCloudComp = companies.find(
+                  (c) => c.company_id === draft.companyId,
+                );
+                const selectedCloudJob = selectedCloudComp?.jobs.find(
+                  (j) => j.job_id === draft.jobId,
+                );
+                const subtitleParts = ambiguous ? [bJob.city, bJob.salary].filter(Boolean) : [];
+                const hasMetrics =
+                  Boolean(bJob.metrics_available) ||
+                  typeof bJob.viewed_me_count === 'number' ||
+                  typeof bJob.chatted_count === 'number' ||
+                  typeof bJob.interested_count === 'number';
+                const mapped = configured.has(bJob.key);
+                const controlsDisabled = locked || ambiguous || !mapped;
+                const targetInputId = `${idPrefix}-target-${encodeURIComponent(bJob.key)}`;
+                const hasKnowledge = Boolean(selectedCloudJob?.rag_sync?.rag_ready);
+                const hasBook = Boolean(selectedCloudJob?.wordbook);
+                return (
+                  <div key={bJob.key} data-job-key={bJob.boss_job_key || bJob.key}
+                    className={`boss-map-row${mapped ? '' : ' is-pending'}${editing ? ' is-editing' : ''}`}>
+                    <div className="boss-map-row__head">
                       <div className="boss-map-row__title-line">
                         {editingTitleKey === bJob.key ? titleEditor(bJob) : <>
                           <span className="boss-map-row__title" title={rowTitle}>{rowTitle}</span>
@@ -962,168 +953,211 @@ function MappingEditor({
                           </button>}
                         </>}
                       </div>
-                      {subtitleParts.length > 0 && (
-                        <span className="boss-map-row__meta">{subtitleParts.join(' · ')}</span>
-                      )}
-                      {hasMetrics && (
-                        <div
-                          className="boss-map-row__metrics"
-                          aria-label={`看过我 ${bJob.viewed_me_count ?? 0}，沟通过 ${bJob.chatted_count ?? 0}，感兴趣 ${bJob.interested_count ?? 0}`}
-                        >
-                          <span>
-                            看过我 <strong>{bJob.viewed_me_count ?? 0}</strong>
-                          </span>
-                          <span>
-                            沟通过 <strong>{bJob.chatted_count ?? 0}</strong>
-                          </span>
-                          <span>
-                            感兴趣 <strong>{bJob.interested_count ?? 0}</strong>
-                          </span>
-                        </div>
-                      )}
+                      <button type="button" className="mapping-toggle" aria-expanded={!!editing}
+                        title={mapped ? [selectedCloudComp?.company_name, selectedCloudJob?.title, '点击修改映射'].filter(Boolean).join(' · ') : '配置映射'}
+                        disabled={locked || ambiguous || editingTitleKey !== null}
+                        onClick={() => {
+                          setMappingOverride(true);
+                          setPicker(editing ? null : { key: bJob.key, companyId: draft.companyId, jobId: draft.jobId });
+                        }}>
+                        {ambiguous ? '同名岗位需人工核对' : mapped ? <><CheckCircle2 size={13} />已映射</> :
+                          <>{draft.suggested ? <><Sparkles size={12} />AI匹配</> : '待映射'}<b>配置</b></>}
+                        {!ambiguous && <ChevronDown size={13} />}
+                      </button>
+                      <button type="button" className="boss-map-drag-handle"
+                        data-testid={`job-drag-handle-${idx}`}
+                        aria-label={`拖拽调整 ${rowTitle} 打招呼顺序`}
+                        title={locked ? '请先暂停托管后再拖拽调整顺序' : '按住上下拖动调整打招呼顺序，也可按上下方向键'}
+                        disabled={sortDisabled || (mapped ? configuredRows : pending).length < 2}
+                        onPointerDown={ev => sort.start(ev, idx)}
+                        onPointerMove={sort.move} onPointerUp={sort.drop}
+                        onPointerCancel={sort.cancel} onLostPointerCapture={sort.cancel}
+                        onKeyDown={ev => sort.key(ev, idx)}>
+                        <span className="boss-map-drag-grip" aria-hidden="true">⋮⋮</span>
+                      </button>
                     </div>
-                  </div>
-                  <div className="boss-map-row__section is-cloud"><Cloud size={15} />映射岗位</div>
-                  <div className="boss-map-row__selectors">
-                    <div className="boss-map-row__field">
-                      <span className="boss-map-row__field-lbl">云端企业</span>
-                      <SearchableSelect
-                        compact
-                        clearable
-                        ariaLabel={`为 ${bJob.title} 选择云端企业`}
-                        value={draft.companyId != null ? String(draft.companyId) : ''}
-                        options={companyOptions}
-                        placeholder="请选择企业"
-                        searchPlaceholder="输中文 / 拼音 / 首字母..."
-                        disabled={ambiguous || locked || companies.length === 0}
-                        onChange={(val) => handleCompanySelect(bJob, val)}
-                      />
-                    </div>
-                    <div className="boss-map-row__field">
-                      <span className="boss-map-row__field-lbl">云端岗位</span>
-                      <SearchableSelect
-                        compact
-                        clearable
-                        ariaLabel={`为 ${bJob.title} 选择云端岗位`}
-                        value={draft.jobId != null ? String(draft.jobId) : ''}
-                        options={jobOpts}
-                        placeholder={
-                          draft.companyId == null ? '请先选企业' : '请选择岗位'
-                        }
-                        searchPlaceholder="输岗位名 / 首字母..."
-                        disabled={ambiguous || locked || draft.companyId == null || jobOpts.length === 0}
-                        onChange={(val) => handleJobSelect(bJob, val)}
-                      />
-                    </div>
-                  </div>
-
-                  {/* Independent Auto-Reply + Auto-Greet + Greet Target Stepper */}
-                  <div className="job-hosting-controls">
-                    <label className="job-action-check">
-                      <input
-                        type="checkbox"
-                        checked={!ambiguous && draft.autoReply}
-                        disabled={controlsDisabled}
-                        onChange={(e) => handleAutoReplyToggle(bJob, e.target.checked)}
-                      />
-                      <span>自动回复</span>
-                    </label>
-
-                    <div className="job-greet-group">
-                      <label className="job-action-check">
-                        <input
-                          type="checkbox"
-                          checked={!ambiguous && draft.autoGreet}
-                          disabled={controlsDisabled}
-                          onChange={(e) => handleAutoGreetToggle(bJob, e.target.checked)}
-                        />
-                        <span>自动招呼</span>
-                      </label>
-
-                      <div className={`greet-target-control ${!draft.autoGreet ? 'is-disabled' : ''}`}>
-                        <label className="greet-target-control__label" htmlFor={targetInputId}>
-                          剩余目标
-                        </label>
-                        <div className="greet-stepper">
-                          <FocusSafeInput
-                            id={targetInputId}
-                            type="number"
-                            inputMode="numeric"
-                            min={0}
-                            max={500}
-                            step={1}
-                            className="greet-stepper__input"
-                            aria-label={`${bJob.title} 招呼目标数量`}
-                            disabled={controlsDisabled || !draft.autoGreet}
-                            value={String(draft.greetTarget)}
-                            onChange={(e) => handleGreetTargetInput(bJob, e.target.value)}
+                    {bJob.status_label && bJob.status_label !== '开放中' &&
+                      <span className="boss-map-row__meta">{bJob.status_label}</span>}
+                    {subtitleParts.length > 0 && (
+                      <span className="boss-map-row__meta">{subtitleParts.join(' · ')}</span>
+                    )}
+                    {hasMetrics && (
+                      <div
+                        className="boss-map-row__metrics"
+                        aria-label={`看过我 ${bJob.viewed_me_count ?? 0}，沟通过 ${bJob.chatted_count ?? 0}，感兴趣 ${bJob.interested_count ?? 0}`}
+                      >
+                        <span>
+                          看过我 <strong>{bJob.viewed_me_count ?? 0}</strong>
+                        </span>
+                        <span>
+                          沟通过 <strong>{bJob.chatted_count ?? 0}</strong>
+                        </span>
+                        <span>
+                          感兴趣 <strong>{bJob.interested_count ?? 0}</strong>
+                        </span>
+                      </div>
+                    )}
+                    {editing ? <div className="mapping-editor">
+                      <div className="boss-map-row__selectors">
+                        <div className="boss-map-row__field">
+                          <span className="boss-map-row__field-lbl">云端企业</span>
+                          <SearchableSelect
+                            compact
+                            clearable
+                            ariaLabel={`为 ${bJob.title} 选择云端企业`}
+                            value={editing.companyId != null ? String(editing.companyId) : ''}
+                            options={companyOptions}
+                            placeholder="请选择企业"
+                            searchPlaceholder="输中文 / 拼音 / 首字母..."
+                            disabled={ambiguous || locked || companies.length === 0}
+                            onChange={(val) => setPicker({ key: bJob.key, companyId: val ? Number(val) : null, jobId: null })}
                           />
-                          <div className="greet-stepper__btns">
-                            <button
-                              type="button"
-                              className="greet-stepper__btn"
-                              aria-label={`增加 ${bJob.title} 招呼目标数量`}
-                              title="增加 1"
-                              disabled={controlsDisabled || !draft.autoGreet || draft.greetTarget >= 500}
-                              onClick={() => handleGreetTargetStep(bJob, 1)}
-                            >
-                              ▲
-                            </button>
-                            <button
-                              type="button"
-                              className="greet-stepper__btn"
-                              aria-label={`减少 ${bJob.title} 招呼目标数量`}
-                              title="减少 1"
-                              disabled={controlsDisabled || !draft.autoGreet || draft.greetTarget <= 0}
-                              onClick={() => handleGreetTargetStep(bJob, -1)}
-                            >
-                              ▼
-                            </button>
+                        </div>
+                        <div className="boss-map-row__field">
+                          <span className="boss-map-row__field-lbl">云端岗位</span>
+                          <SearchableSelect
+                            compact
+                            clearable
+                            ariaLabel={`为 ${bJob.title} 选择云端岗位`}
+                            value={editing.jobId != null ? String(editing.jobId) : ''}
+                            options={jobOpts}
+                            placeholder={
+                              editing.companyId == null ? '请先选企业' : '请选择岗位'
+                            }
+                            searchPlaceholder="输岗位名 / 首字母..."
+                            disabled={ambiguous || locked || editing.companyId == null || jobOpts.length === 0}
+                            onChange={(val) => setPicker({ ...editing, jobId: val ? Number(val) : null })}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="mapping-editor-actions">
+                        <button type="button" className="btn btn-secondary btn-xs" onClick={() => setPicker(null)}>取消</button>
+                        <button type="button" className="btn btn-primary btn-xs"
+                          disabled={locked || ambiguous || (!mapped && (editing.companyId == null || editing.jobId == null))}
+                          onClick={() => {
+                            handleCompanySelect(bJob, String(editing.companyId ?? ''));
+                            handleJobSelect(bJob, String(editing.jobId ?? ''));
+                            setPicker(null);
+                            requestAnimationFrame(() => document.getElementById(targetInputId)?.closest('.boss-map-row')?.scrollIntoView({ block: 'nearest' }));
+                          }}>
+                          {mapped && editing.jobId == null ? '解除映射' : '确认映射'}
+                        </button>
+                      </div>
+                    </div> : <>
+                      {/* Independent Auto-Reply + Auto-Greet + Greet Target Stepper */}
+                      <div className="job-hosting-controls">
+                        <label className="job-action-check">
+                          <input
+                            type="checkbox"
+                            checked={!ambiguous && draft.autoReply}
+                            disabled={controlsDisabled}
+                            onChange={(e) => handleAutoReplyToggle(bJob, e.target.checked)}
+                          />
+                          <span>自动回复</span>
+                        </label>
+
+                        <div className="job-greet-group">
+                          <label className="job-action-check">
+                            <input
+                              type="checkbox"
+                              checked={!ambiguous && draft.autoGreet}
+                              disabled={controlsDisabled}
+                              onChange={(e) => handleAutoGreetToggle(bJob, e.target.checked)}
+                            />
+                            <span>自动招呼</span>
+                          </label>
+
+                          <div className={`greet-target-control ${!draft.autoGreet ? 'is-disabled' : ''}`}>
+                            <label className="greet-target-control__label" htmlFor={targetInputId}>
+                              剩余目标
+                            </label>
+                            <div className="greet-stepper">
+                              <FocusSafeInput
+                                id={targetInputId}
+                                type="number"
+                                inputMode="numeric"
+                                min={0}
+                                max={500}
+                                step={1}
+                                className="greet-stepper__input"
+                                aria-label={`${bJob.title} 招呼目标数量`}
+                                disabled={controlsDisabled || !draft.autoGreet}
+                                value={String(draft.greetTarget)}
+                                onChange={(e) => handleGreetTargetInput(bJob, e.target.value)}
+                              />
+                              <div className="greet-stepper__btns">
+                                <button
+                                  type="button"
+                                  className="greet-stepper__btn"
+                                  aria-label={`增加 ${bJob.title} 招呼目标数量`}
+                                  title="增加 1"
+                                  disabled={controlsDisabled || !draft.autoGreet || draft.greetTarget >= 500}
+                                  onClick={() => handleGreetTargetStep(bJob, 1)}
+                                >
+                                  <ChevronUp size={13} strokeWidth={2.5} aria-hidden="true" />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="greet-stepper__btn"
+                                  aria-label={`减少 ${bJob.title} 招呼目标数量`}
+                                  title="减少 1"
+                                  disabled={controlsDisabled || !draft.autoGreet || draft.greetTarget <= 0}
+                                  onClick={() => handleGreetTargetStep(bJob, -1)}
+                                >
+                                  <ChevronDown size={13} strokeWidth={2.5} aria-hidden="true" />
+                                </button>
+                              </div>
+                            </div>
+                            <span>人</span>
                           </div>
                         </div>
-                        <span>人</span>
                       </div>
-                    </div>
-                  </div>
 
-                  {(selectedCloudJob || draft.greetCompleted > 0) && (
-                    <div className="boss-map-row__foot">
-                      <div className="boss-map-row__foot-left">
-                        <span>今日已招呼 <strong>{draft.greetCompleted} 人</strong></span>
-                      </div>
-                      {selectedCloudJob && (
-                        <span className={`boss-map-row__readiness ${hasKnowledge && hasBook ? 'is-ready' : ''}`}
-                          title={mappingWordbookLabel(selectedCloudJob.wordbook)}>
-                          <BookOpen size={12} />
-                          {hasKnowledge && hasBook ? '知识库&词库 已就绪' :
-                            hasKnowledge ? '词库未就绪' : hasBook ? '知识库未就绪' : '知识库&词库 未就绪'}
-                        </span>
+                      {((mapped && selectedCloudJob) || draft.greetCompleted > 0) && (
+                        <div className="boss-map-row__foot">
+                          <div className="boss-map-row__foot-left">
+                            <span>今日已招呼 <strong>{draft.greetCompleted} 人</strong></span>
+                          </div>
+                          {mapped && selectedCloudJob && (
+                            <span className={`boss-map-row__readiness ${hasKnowledge && hasBook ? 'is-ready' : ''}`}
+                              title={mappingWordbookLabel(selectedCloudJob.wordbook)}>
+                              <BookOpen size={12} />
+                              {hasKnowledge && hasBook ? '知识库&词库 已就绪' :
+                                hasKnowledge ? '词库未就绪' : hasBook ? '知识库未就绪' : '知识库&词库 未就绪'}
+                            </span>
+                          )}
+                        </div>
                       )}
-                    </div>
-                  )}
 
-                  {draft.error && (
-                    <div className="boss-map-row__error" role="alert">
-                      <AlertCircle size={11} />
-                      <span>{draft.error}</span>
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-
-          {scheduleSection}
-          {contactReminder}
-          <div className="step2-start-footer">
-            <div className="step2-start-summary" role="status">
-              自动招呼 <strong>{autoGreetCount}</strong> 岗（共 <strong>{totalGreetTarget}</strong> 人）
-              {' · '}
-              自动回复 <strong>{autoReplyCount}</strong> 岗
+                    </>}
+                    {draft.error && (
+                      <div className="boss-map-row__error" role="alert">
+                        <AlertCircle size={11} />
+                        <span>{draft.error}</span>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-          </div>
-        </>
-      )}
+        )}
+      </CollapsibleCard>
+      {scheduleSection}
+      {contactReminder}
+      <div className="step2-start-footer">
+        <div className="step2-start-summary" role="status">
+          {autoGreetCount || autoReplyCount ? <>
+            <span>自动招呼 <strong>{autoGreetCount}</strong> 岗，剩余 <strong>{totalGreetTarget}</strong> 人</span>
+            <span>自动回复 <strong>{autoReplyCount}</strong> 岗</span>
+          </> : <button type="button" className="config-fix" onClick={() => {
+              revealMapping();
+              requestAnimationFrame(() => document.querySelector('.boss-mapping-card')?.scrollIntoView({ block: 'start' }));
+            }}>
+            {openJobs.length ? '暂未启用有效任务，去设置岗位' : '请先添加岗位'}
+          </button>}
+        </div>
+      </div>
     </CollapsibleCard>
   );
 }

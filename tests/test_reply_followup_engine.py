@@ -280,6 +280,95 @@ def _make_dialog(
     }
 
 
+class ManualCooldownTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.now = 1000
+        self.rows = [dict(conversation_id=cid, native_conversation_id=cid, candidate_name=name,
+                          job_title="装配普工", is_unread=True, is_selected=False, unread_count=1)
+                     for cid, name in [("boss-conv-a001", "甲示例"), ("boss-conv-b002", "乙示例")]]
+        self.a, self.b = [r["conversation_id"] for r in self.rows]
+        self.dialogs = {r["conversation_id"]: _make_dialog(r["conversation_id"], r["candidate_name"],
+                        "装配普工", [{"id":"m1", "role":"candidate", "kind":"text", "text":"我超了"}])
+                        for r in self.rows}
+        self.boss = _ScriptedBossAdapter([self.rows], self.dialogs)
+        self.ctrl = ear.ElectronAutoReplyController(
+            boss_adapter=self.boss, anomaly_monitor=am.AnomalyMonitor(boss_adapter=self.boss, db_path=root / "a.db"),
+            platform_client=_FakePlatform(), config_provider=_make_provider(root),
+            reply_db_path=root / "reply.sqlite3", reply_prefs_root=root, sleep_fn=lambda _: None,
+            monotonic_fn=lambda: self.now,
+            clock_fn=lambda: datetime(2026, 12, 24, tzinfo=timezone.utc) + timedelta(seconds=self.now))
+
+    def test_unmapped_unread_does_not_consume_open_budget(self):
+        self.rows[0]["job_title"] = "未绑定岗位"
+        self.ctrl.process_unread_round(max_conversations=1)
+        self.assertNotIn(self.a, self.boss.opened_conv_ids)
+        self.assertIn(self.b, self.boss.opened_conv_ids)
+        self.assertTrue(self.rows[0]["is_unread"])
+
+    def test_technical_retry_cap_and_receipt_guard(self):
+        d = self.dialogs[self.a]
+        for _ in range(self.ctrl._pending_retry_max_attempts):
+            self.ctrl._record_pending_retry_conversation(self.a, candidate_name="甲示例", job_title="装配普工",
+                question_summary="", reason="chat_editor_write_failed", name_source=d)
+        self.assertEqual(self.ctrl._stats["handoffs"], 0)
+        self.assertNotIn(self.a, self.ctrl._pending_retry_conversations)
+        self.assertTrue(self.ctrl._exhausted_turns)
+        self.ctrl._uncertain_inbound.add(self.ctrl._inbound_key(d))
+        changed = dict(d, selected_row_id="other", messages=d["messages"] + [dict(role="recruiter", text="第一段")])
+        self.assertTrue(self.ctrl._receipt_locked(changed, "other-fingerprint"))
+        self.assertFalse(self.ctrl._receipt_locked(self.dialogs[self.b], "other-fingerprint"))
+
+    def test_resume_read_thread_without_blocking_others(self):
+        d = self.dialogs[self.a]
+        d["all_messages"].insert(0, dict(native_id="manual1", role="recruiter", text="我来安排",
+                                         sent_at=self.ctrl._clock().isoformat()))
+        self.ctrl.process_unread_round()
+        self.assertTrue(self.ctrl.manual_cooling(d))
+        self.assertEqual([c for c, _ in self.boss.sent_batches], [self.b])
+        for row in self.rows:
+            row["is_unread"] = False
+        self.now += 29
+        self.ctrl.process_unread_round()
+        self.assertEqual(len(self.boss.sent_batches), 1)
+        self.now += 1
+        self.ctrl.process_unread_round()
+        self.assertEqual([c for c, _ in self.boss.sent_batches], [self.b, self.a])
+        self.assertFalse(self.ctrl.manual_cooling(d))
+
+    def test_rebind_only_after_three_distinct_editor_failures(self):
+        failure = {"ok":False, "reason":"chat_editor_write_failed"}
+        with patch.object(self.boss, "invalidate_operation_session", create=True) as reset:
+            for cid in (self.a, self.a, self.b):
+                self.ctrl._track_delivery(self.dialogs[cid], failure)
+            reset.assert_not_called()
+            self.ctrl._track_delivery({**self.dialogs[self.b], "native_conversation_id":"boss-conv-c003"}, failure)
+            reset.assert_called_once()
+            self.assertEqual(self.boss.sent_batches, [])
+
+    def test_repeat_manual_renews_but_history_and_auto_do_not(self):
+        d = self.dialogs[self.a]
+        observe = lambda: self.ctrl._observe_manual_turn(d, lambda text, mid: mid == "auto")
+        d["all_messages"].append(dict(native_id="old", role="recruiter", text="旧消息",
+                                      sent_at="2026-12-01T00:00:00Z"))
+        observe()
+        self.assertFalse(self.ctrl.manual_cooling(d))
+        d["all_messages"].append(dict(native_id="auto", role="recruiter", text="自动回复"))
+        observe()
+        self.assertFalse(self.ctrl.manual_cooling(d))
+        for mid in ("human1", "human2"):
+            d["all_messages"].append(dict(native_id=mid, role="recruiter", text="等一下"))
+            observe()
+            self.now += 20
+            observe()
+            self.assertTrue(self.ctrl.manual_cooling(d))
+            self.assertFalse(self.ctrl.manual_cooling({**d, "native_account_id":"other"}))
+        self.now += 10
+        self.assertFalse(self.ctrl.manual_cooling(d))
+
+
 class Task1AutoExchangeTests(unittest.TestCase):
     def test_exchange_trigger_rules_fallback_unknown_and_wechat_guidance(self):
         # Fallback reply triggers
@@ -933,12 +1022,17 @@ class Task3FollowUpEngineTests(unittest.TestCase):
                 sleep_fn=lambda _s: None,
             )
 
+            pages[0].insert(1, dict(pages[0][1], conversation_id="boss-conv-unmapped",
+                                    native_conversation_id="boss-conv-unmapped", job_title="未映射岗位",
+                                    candidate_name="留红点", is_unread=True))
             # Run 1 (date_range="today")
             res1 = ctrl.run_once(trigger="manual")
             self.assertTrue(res1["ok"])
             self.assertEqual(res1["state"], "completed")
             st1 = res1["stats"]
-            self.assertEqual(st1["in_range"], 3)  # pinned skipped, yesterday excluded from in_range!
+            self.assertNotIn("boss-conv-unmapped", boss.opened_conv_ids)
+            self.assertTrue(pages[0][1]["is_unread"])
+            self.assertEqual(st1["in_range"], 4)  # pinned skipped, yesterday excluded from in_range!
             self.assertEqual(st1["replied_we_unreplied"], 1)
             self.assertEqual(st1["replied_peer_read"], 1)
             self.assertEqual(st1["skipped_sent_unread"], 1)
@@ -1282,7 +1376,10 @@ class Task4SchedulingAndIPCTests(unittest.TestCase):
                 self.assertEqual(cfg0["date_range"], "today")
                 self.assertTrue(cfg0["reply_peer_read_unreplied"])
                 self.assertTrue(cfg0["reply_we_unreplied"])
+                self.assertFalse(cfg0["followup_before_greeting"])
                 self.assertTrue(cfg0["followup_after_greeting"])
+                server._rpc_followup_config_save({"followup_before_greeting": True})
+                self.assertTrue(server._rpc_followup_config_get({})["followup_before_greeting"])
                 self.assertFalse(cfg0["followup_at_time_enabled"])
                 self.assertEqual(cfg0["followup_at_time"], "18:00")
 
@@ -1345,7 +1442,8 @@ class Task4SchedulingAndIPCTests(unittest.TestCase):
             try:
                 orig_start = server.followup_controller.start
 
-                def _spy_start(*, overrides=None, trigger="manual", on_finished=None):
+                def _spy_start(*, overrides=None, trigger="manual", on_finished=None, elapsed_before=None):
+                    self.assertEqual(elapsed_before, 0)
                     triggers.append(trigger)
                     done_event.set()
                     return {"ok": True, "state": "running", "trigger": trigger}
@@ -1472,7 +1570,7 @@ class Task4SchedulingAndIPCTests(unittest.TestCase):
                 stopped = server._rpc_followup_stop({})
                 self.assertTrue(stopped["ok"])
             finally:
-                server.shutdown(timeout_seconds=0.3)
+                server.shutdown(timeout_seconds=3.0)
 
 
 if __name__ == "__main__":

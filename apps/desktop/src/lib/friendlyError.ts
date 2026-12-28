@@ -76,7 +76,7 @@ export function formatFriendlyError(raw: unknown): string {
     text.includes('greeting_receipt_unconfirmed') ||
     text.includes('greeting_receipt_identity_unconfirmed')
   ) {
-    return '已尝试打招呼，请人工确认是否发出后再继续托管';
+    return '打招呼回执未确认，已记录，可稍后核对';
   }
 
   if (text.includes('records_platform_unavailable')) {

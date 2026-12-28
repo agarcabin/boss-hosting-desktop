@@ -1,6 +1,7 @@
 """Name-authenticated cloud knowledge client. Cookies stay in process memory."""
 from __future__ import annotations
 
+import hashlib
 import http.cookiejar
 import json
 import logging
@@ -91,7 +92,19 @@ REPLY_STYLES = ('自然亲切', '简洁直接', '耐心解释')
 FALLBACK_REPLY_LIMIT = 120
 RETRYABLE_CLOUD_ERRORS = frozenset(('cloud_unavailable', 'cloud_http_429', 'cloud_http_502',
                                     'cloud_http_503', 'cloud_http_504'))
-DEFAULT_FALLBACK_REPLIES = (
+# Pair each invitation with its in-chat wording for the same conversation.
+FALLBACK_WITHOUT_INVITE = {
+    '这个我帮您问问哈，咱们加个微信吧，问好了我直接微信跟您说': '这个我帮您问问哈，问好了跟您说',
+    '我怕跟您说得不准，等我问清楚了微信上跟您说吧': '我怕跟您说得不准，等我问清楚了跟您说吧',
+    '这个我去问问具体情况，您加我个微信呗，问好了我跟您说': '这个我去问问具体情况，问好了我跟您说',
+    '这个我也得再问一下，要不咱们加个微信？省得您一直在这边等消息': '这个我也得再问一下，有消息了就回您',
+    '这个我帮您问一下，方便加个微信吗？顺便把岗位的详细情况发您看看': '这个我帮您问一下，回头跟您说',
+    '这个还真得问一下，咱俩加个微信呗，我问好了找您': '这个还真得问一下，我问好了找您',
+    '这个我不太确定，怕说错了，要不加个微信，我问好了回您？': '这个我不太确定，怕说错了，我问好了回您',
+}
+DEFAULT_FALLBACK_REPLIES = tuple(FALLBACK_WITHOUT_INVITE)
+# Recognize pre-upgrade settings and archived messages.
+LEGACY_FALLBACK_REPLIES = (
     '这块我向经理确认一下，确认后第一时间跟您说',
     '您问的这个细节，我先跟经理核实一下，核实好再回复您',
     '我把您的问题记下了，跟经理确认清楚后再给您答复',
@@ -815,6 +828,7 @@ class Cloud:
                 'needs_verification': False,
             }
         norm_job_id = int(job_id) if job_id is not None else None
+        request = dict(request, _verified_fallback_job=norm_job_id)
         norm_company_id = int(company_id) if company_id is not None else None
         scope = 'job' if norm_job_id is not None else ('company' if norm_company_id is not None else 'global')
         identity_id = str(self.cfg.get('reply_identity') or 'hr-sim').strip() or 'hr-sim'
@@ -1200,12 +1214,15 @@ class Cloud:
                 duplicates = set(substantive) - set(distinct.values())
                 dialogue = [message for message in snapshot['messages']
                             if message.get('role') in ('candidate', 'recruiter')]
-                has_contact = fallback_contact_available(dialogue)
+                has_contact = request.get('_contact_available') or fallback_contact_available(dialogue)
+                no_invite = (request.get('wechat_already_requested') or contact_already_available(dialogue)
+                             or declined_contact(dialogue))
                 results = []
                 for index in list(distinct.values())[-3:]:
                     sub = dict(request, _single=True,
                                _focus_text=snapshot['messages'][index]['text'],
-                               _contact_available=has_contact,
+                               _contact_available=has_contact, wechat_already_requested=no_invite,
+                               _contact_declined=request.get('_contact_declined') or declined_contact(dialogue),
                                snapshot=dict(snapshot, messages=[
                                    message for position, message in enumerate(snapshot['messages'][:index + 1])
                                    if position not in duplicates]))
@@ -1354,9 +1371,7 @@ class Cloud:
         greeting = re.fullmatch(r'(你好[呀啊]?|您好|在吗|你好在吗|嗨|hello|hi)[！!？?。\s]*', question.strip(), re.I)
         if not greeting and not indices:
             if forced:
-                contact_mentioned = contact_already_available(dialogue)
-                text = ('您看还有哪方面想了解的，我再详细跟您说' if contact_mentioned
-                        else '方便的话留个联系方式，我把岗位说明发您核对一下')
+                text = '您看还有哪方面想了解的，我再详细跟您说'
                 return {
                     'action': 'reply',
                     'text': text,
@@ -1380,28 +1395,117 @@ class Cloud:
             }
         return {'action': 'reply', 'text': text, 'segments': segments, 'sources': sources}
 
+    def _semantic_reply(self, request, dialogue, question, cache, rows):
+        owner = self._snapshot_owner(request.get('snapshot') or {})
+        job = request.get('_verified_fallback_job')
+        wx = bool(request.get('_wechat_available') or fallback_contact_available(dialogue, wechat_only=True))
+        exchanged = bool(wx or request.get('_contact_available') or fallback_contact_available(dialogue))
+        declined = request.get('_contact_declined') or declined_contact(dialogue)
+        # Pool choice never establishes that the invitation was accepted.
+        invited = request.get('wechat_already_requested') or contact_already_available(dialogue)
+        stage = 'after' if exchanged or invited or declined else 'before'
+        continue_wx = wx and not declined
+        invite = stage == 'before'
+        texts = [m['text'] for m in dialogue if m['role'] == 'recruiter']
+        history = ''.join(_fallback_key(t) for t in texts)
+        metadata = {}
+        text = ''
+        if rows is not None:
+            eligible = [r for r in rows if r['stage'] == stage]
+            scoped = [r for r in eligible if job and r['job_id'] == job]
+            pool = scoped or [r for r in eligible if r['job_id'] is None]
+            if not pool:
+                return {'action': 'manual', 'text': '当前保底池没有启用的原句，需要人工确认', 'sources': []}
+            if not invite and not continue_wx:
+                # An unaccepted invitation or a refusal doesn't authorize a move to WeChat.
+                pool = [r for r in pool if r.get('optimize', True) or not (
+                    CONTACT_REQUEST.search(r['intent']) or WECHAT_INTENT_RE.search(r['intent']))]
+            if not pool:
+                return plain_verification(dialogue, question)
+            rule = FALLBACK_SELECTOR(pool)
+            if not rule.get('optimize', True):
+                original = rule['intent']
+                if (IDENTITY_DISCLOSURE.search(original) or
+                        (invite and '微信' not in original) or
+                        (not invite and re.search(r'加(?!班).{0,6}微|换.{0,4}微|加我|扫码|微信号|手机号', original))):
+                    return plain_verification(dialogue, question)
+                return dict(plain_verification(dialogue, question, original),
+                            verbatim_fallback=True, suppress_contact_exchange=not invite,
+                            semantic_receipt=dict(id=rule['id'], stage=stage, invited=invite))
+            current, recent = fallback_context(request.get('snapshot') or {}, dialogue, question)
+            avoid = [hashlib.sha256(re.sub(r'[\W_]', '', t).encode()).hexdigest() for t in texts[-8:]]
+            try:
+                result = self.platform_client.hosting_request(
+                    'POST', '/knowledge/semantic-fallbacks/generate', candidate_owner=owner, timeout_seconds=15,
+                    body=dict(id=rule['id'], stage=stage, question=current, job_id=job,
+                              history=recent, continue_wechat=continue_wx, invite=invite, avoid=avoid,
+                              sentence_digest=hashlib.sha256(rule['intent'].encode()).hexdigest()))
+                if (isinstance(result, dict) and result.get('id') == rule['id']
+                        and result.get('stage') == stage and result.get('invited') is invite):
+                    candidate = result.get('text')
+                    if (isinstance(candidate, str) and 8 <= len(candidate) <= 90
+                            and not re.search(r'[\r\n0-9@]|知识库|机器人|系统提示|内部资料|自动回复', candidate)
+                            and not IDENTITY_DISCLOSURE.search(candidate)
+                            and _fallback_key(candidate) not in history
+                            and (('微信' in candidate) if invite else (
+                                not re.search(r'加(?!班).{0,6}微|换.{0,4}微|加我|扫.{0,3}码|微信号|手机号|电话', candidate)
+                                if continue_wx else not (
+                                    CONTACT_REQUEST.search(candidate) or WECHAT_INTENT_RE.search(candidate))))):
+                        text = candidate
+                        metadata = dict(id=rule['id'], stage=stage, invited=invite)
+            except (RuntimeError, OSError, ValueError) as exc:
+                if getattr(exc, 'code', '') == 'candidate_owner_changed':
+                    raise
+                if getattr(exc, 'status_code', 0) in (401, 403, 409, 422):
+                    cache.due = 0
+                    return {'action': 'manual', 'text': '保底语句池需要重新同步，请人工确认', 'sources': []}
+        if not text:
+            # No model or no valid wording: never send the instructions themselves.
+            neutral = [start + ending for start in ('这个我先问问', '我再确认一下', '这点我得核实一下')
+                       for ending in ('，问清楚了跟您说', '，有消息了回您', '，免得跟您说错了')]
+            unused = [t for t in neutral if _fallback_key(t) not in history]
+            if not unused:
+                return {'action': 'manual', 'text': '待核实事项需要人工确认', 'sources': []}
+            text = FALLBACK_SELECTOR(unused)
+        return {'action': 'reply', 'text': text, 'segments': [text], 'sources': [],
+                'suppress_contact_exchange': not metadata.get('invited'),
+                'semantic_receipt': metadata or None,
+                'handoff': {'question': question, 'source': 'knowledge_gap',
+                            'message_id': next((m.get('id') for m in reversed(dialogue)
+                                                if m['role'] == 'candidate'), None),
+                            'reason': '知识库无法确认该问题，等待人工补充'}}
+
     def verification_reply(self, request, dialogue, question):
         if self.cfg.get('needs_verification_reply', True) is False:
             return {'action': 'manual', 'text': '知识库无法确认该问题，自动保底已关闭，需要人工确认',
                     'sources': []}
+        cache = getattr(self.platform_client, 'fallback_cache', None)
+        rows = cache.get(self._snapshot_owner(request.get('snapshot') or {})) if cache is not None else None
+        if cache is not None:
+            return self._semantic_reply(request, dialogue, question, cache, rows)
+        # Compatibility for the standalone legacy client without the desktop platform.
         templates = configured_fallback_replies(self.cfg.get('fallback_replies'))
-        used = {_fallback_key(message['text']) for message in dialogue
-                if message['role'] == 'recruiter'}
-        history = '\n'.join(used)
+        pools = [{t: FALLBACK_WITHOUT_INVITE.get(t, t) for t in templates}, FALLBACK_WITHOUT_INVITE]
+        history = '\n'.join(_fallback_key(m['text']) for m in dialogue if m['role'] == 'recruiter')
+        suppress = (request.get('wechat_already_requested') or request.get('_contact_available')
+                    or contact_already_available(dialogue) or declined_contact(dialogue))
+        insurance = re.search(r'五险|公积金|社保|社会保险', question)
 
-        def unused(text):
-            key = _fallback_key(text)
-            return bool(key) and key not in used and key not in history
+        def available_templates(pool):
+            for template, plain in pool.items():
+                text = plain if suppress else template
+                if suppress and (CONTACT_REQUEST.search(text) or WECHAT_INTENT_RE.search(text)):
+                    continue
+                if IDENTITY_DISCLOSURE.search(text) or (insurance and re.search(r'五险|公积金|社保|社会保险', text)):
+                    continue
+                if any(_fallback_key(version) in history for version in (template, plain)):
+                    continue
+                yield text
 
-        eligible = [text for text in templates if not IDENTITY_DISCLOSURE.search(text)]
-        if re.search(r'五险|公积金|社保|社会保险', question):
-            eligible = [text for text in eligible
-                        if not re.search(r'五险|公积金|社保|社会保险', text)]
-        eligible = [text for text in eligible if unused(text)]
-        if not eligible:
-            eligible = [text for text in DEFAULT_FALLBACK_REPLIES if unused(text)]
-        if not eligible:
-            eligible = [text for text in _fallback_variants() if unused(text)]
+        for pool in pools:
+            eligible = list(available_templates(pool))
+            if eligible:
+                break
         if not eligible:
             note = {
                 'question': question,
@@ -1415,14 +1519,9 @@ class Cloud:
             return {'action': 'skip', 'reason': 'fallback_exhausted',
                     'handoff': note, 'handoffs': [note], 'sources': []}
         text = FALLBACK_SELECTOR(eligible)
-        if not CONTACT_REQUEST.search(text):
-            has_contact = request.get('_contact_available')
-            if has_contact is None:
-                has_contact = fallback_contact_available(dialogue)
-            if not has_contact:
-                text = text.rstrip('。！？.!?') + '，方便的话留个联系方式'
         text = text.rstrip('。').strip()
         return {'action': 'reply', 'text': text, 'segments': [text], 'sources': [],
+                'suppress_contact_exchange': bool(suppress),
                 'handoff': {'question': question,
                             'message_id': next((m.get('id') for m in reversed(dialogue)
                                                 if m['role'] == 'candidate' and m['text'] == question), None),
@@ -1440,16 +1539,29 @@ def safe_reply_segments(replies):
         for text in _reply_segments(replies)))
 
 
-def _fallback_variants():
-    leads = ('这块', '这个细节', '这项', '您问的这点')
-    actions = ('我先确认一下', '我先核实一下', '我去问一下负责同事', '我先跟现场对一下')
-    closes = ('确认好回您', '有结果第一时间告诉您', '问清楚再答复您', '核实好在这里回您')
-    return [lead + action + '，' + close
-            for lead in leads for action in actions for close in closes]
+def plain_verification(dialogue, question, text=''):
+    text = text or '这个我先帮您问一下，问清楚了就在这里回您。'
+    return dict(action='reply', text=text, segments=[text], sources=[],
+                suppress_contact_exchange=True, semantic_receipt=None,
+                handoff=dict(question=question, source='knowledge_gap',
+                             message_id=next((m.get('id') for m in reversed(dialogue)
+                                              if m.get('role') == 'candidate'), None),
+                             reason='知识库无法确认该问题，等待人工补充'))
+
+
+def declined_contact(dialogue):
+    return any(re.search(
+        r'(?:不|别|拒绝|不用|不想|不愿意|不方便|不要|不需要)(?:再)?(?:交换|换|加|给|留)(?:个|您|你|我)?(?:联系方式|微信|电话|手机号|微|[vV])|'
+        r'(?:不|别|不愿意|不想|不用|拒绝|不方便|不要)交换(?:了|吧|$|[，,。！!])|'
+        r'(?:不想|不愿意|不用|拒绝|不要|不方便|不)加(?:了|吧|$|[，,。！!])|'
+        r'(?:先不|暂不|别|不用|不方便)加(?!班)|(?:微信|联系方式).{0,4}不(?:加|留|方便)|'
+        r'不(?:想|方便|愿意)?留(?:下|个)?(?:联系方式|电话|微信)|'
+        r'(?:平台|这里|这边|这儿|在这|BOSS|boss)(?:上|里)?(?:聊|沟通|说|联系)',
+        m.get('text', '')) for m in dialogue if m.get('role') == 'candidate')
 
 
 def configured_fallback_replies(value):
-    if not isinstance(value, (list, tuple)):
+    if not isinstance(value, (list, tuple)) or tuple(value) == LEGACY_FALLBACK_REPLIES:
         return list(DEFAULT_FALLBACK_REPLIES)
     lines = (line.strip() for line in value if isinstance(line, str))
     return list(dict.fromkeys(
@@ -1706,13 +1818,46 @@ def contact_already_available(dialogue):
     return any((contacts.get(kind) or {}).get('value') for kind in ('wechat', 'phone'))
 
 
-def fallback_contact_available(dialogue):
+def fallback_context(snapshot, dialogue, question):
+    from llm_client import redact_pii
+
+    def clean(text, limit):
+        text = str(text or '')
+        for key in ('candidate_name', 'recruiter_name', 'candidate_alias'):
+            name = str(snapshot.get(key) or '').strip()
+            if len(name) > 1:
+                text = text.replace(name, '对方')
+        text = re.sub(r'https?://\S+|[\w.+-]+@[\w.-]+', ' ', text)
+        text = re.sub(r'(?:我叫|姓名[：:]?)\s*[\u4e00-\u9fff]{2,4}', ' ', text)
+        text = re.sub(r'[a-zA-Z0-9_-]{5,}', ' ', redact_pii(text))
+        return re.sub(r'\s+', ' ', text).strip()[-limit:]
+
+    prior = list(dialogue)
+    # Do not duplicate the current turn when it consists of several consecutive questions.
+    tail = question.strip()
+    while prior and prior[-1].get('role') == 'candidate':
+        last = str(prior[-1].get('text') or '').strip()
+        if not last or not tail.endswith(last):
+            break
+        prior.pop()
+        tail = tail[:-len(last)].strip()
+    history = []
+    for m in prior[-6:]:
+        if m.get('kind') not in (None, '', 'text') or m.get('role') not in ('candidate', 'recruiter'):
+            continue
+        text = clean(m.get('text'), 120)
+        if text:
+            history.append(dict(role=m['role'], text=text))
+    return clean(question, 500) or '刚才的问题', history
+
+
+def fallback_contact_available(dialogue, wechat_only=False):
     from reply_records import extract_contacts
 
-    contacts = extract_contacts(dialogue)
+    contacts = extract_contacts([m for m in dialogue if m.get('role') == 'candidate'])
     return any((contacts.get(kind) or {}).get('value')
                and (contacts.get(kind) or {}).get('role') == 'candidate'
-               for kind in ('wechat', 'phone'))
+               for kind in (('wechat',) if wechat_only else ('wechat', 'phone')))
 
 
 def first_greeting(snapshot):
@@ -1796,14 +1941,14 @@ def candidate_closing_reply(snapshot, burst):
 
 
 def can_invite_contact(request, dialogue):
+    if request.get('_contact_available') or request.get('_contact_declined'):
+        return False
     rounds = request.get('recent_reply_rounds') or []
     if request.get('wechat_already_requested') is not False:
         return False
     if contact_already_available(dialogue):
         return False
-    if any(re.search(r'不(?:加微信|用加|想加|方便加)|平台聊|在这(?:里|边)聊',
-                     message.get('text', ''))
-           for message in dialogue if message.get('role') == 'candidate'):
+    if declined_contact(dialogue):
         return False
     if rounds:
         return not rounds[0].get('wechat_guided')
@@ -1818,6 +1963,8 @@ def can_invite_contact(request, dialogue):
 
 
 def add_reply_guidance(request, result):
+    if result.get('semantic_receipt'):
+        return result
     result = lead_reply_with_direct_answer(result)
     result = guide_after_fallback(request, result)
     if result.get('action') == 'reply' and result.get('segments'):
@@ -1998,6 +2145,8 @@ def guide_after_fallback(request, result):
 
 
 def finalize_reply(snapshot, result):
+    if result.get('verbatim_fallback'):
+        return result
     groups = result.get('items') or [result]
     dialogue = [message for message in snapshot.get('messages') or []
                 if message.get('role') in ('candidate', 'recruiter')]
@@ -2020,7 +2169,7 @@ def finalize_reply(snapshot, result):
             return {'action': 'skip', 'reason': 'duplicate_reply',
                     'handoff': notes[0], 'handoffs': notes}
         return {'action': 'skip', 'reason': 'duplicate_reply'}
-    greeting = first_greeting(snapshot)
+    greeting = '' if any(g.get('semantic_receipt') for g in kept) else first_greeting(snapshot)
     if greeting:
         body = list(kept[0]['segments'])
         if re.match(r'^(?:你好|您好)', body[0]):
@@ -2050,14 +2199,25 @@ def finalize_reply(snapshot, result):
                 r'^[\u4e00-\u9fffA-Za-z·]{1,4}(?:先生|女士|女生)[，,！!\s]*', '',
                 text or '').strip()
         for group in kept:
+            if group.get('verbatim_fallback'):
+                continue
             group['segments'] = [part for part in
                                  (strip_salutation(text) for text in group['segments'])
                                  if part]
             group['text'] = ' '.join(group['segments'])
-        segments = [part for part in
-                    (strip_salutation(text) for text in segments) if part]
+        segments = [part for group in kept for part in group['segments']]
     segments = deduplicate_reply_segments(segments, max_wechat=1)
     output = dict(result, segments=segments, text=' '.join(segments))
     if result.get('items'):
         output['items'] = kept
+        if any(g.get('verbatim_fallback') for g in kept):
+            output['verbatim_fallback'] = True
+        for group in kept:
+            receipt = group.get('semantic_receipt')
+            if receipt and any(part in segments and (not receipt['invited'] or '微信' in part)
+                               for part in group['segments']):
+                output['semantic_receipt'] = receipt
+                break
+        if any(group.get('suppress_contact_exchange') for group in kept):
+            output['suppress_contact_exchange'] = True
     return output

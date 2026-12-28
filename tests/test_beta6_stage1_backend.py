@@ -88,8 +88,8 @@ class Beta6Stage1BackendTests(unittest.TestCase):
             return True
 
         def noop_invoke(_btn):
-            # Simulate CT_GROUP send button ignoring first UIA invoke; direct click retry submits it.
-            return "group_noop"
+            # Only a verified lack of an action pattern permits direct submission.
+            raise be.BossElectronError("uia3_no_supported_action_pattern")
 
         orig_click_direct = backend.click_chat_point_direct
 

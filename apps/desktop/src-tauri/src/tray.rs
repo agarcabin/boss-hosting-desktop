@@ -157,7 +157,7 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
                 std::thread::spawn(move || {
                     let res = sidecar.call_rpc(
                         "run.switch_display",
-                        serde_json::json!({ "target": target }),
+                        serde_json::json!({ "target": target, "source": "tray" }),
                     );
                     match res {
                         Ok(val) => {
@@ -170,7 +170,6 @@ fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
                                     .get("on_secondary_display")
                                     .and_then(|v| v.as_bool())
                                     .unwrap_or(target == "secondary");
-                                let _ = crate::set_hud_bar_visible_inner(&app_handle, on_sec);
                                 let st = app_handle.state::<AppState>();
                                 if !on_sec {
                                     crate::relax_window_min_size_for_docking(&app_handle);

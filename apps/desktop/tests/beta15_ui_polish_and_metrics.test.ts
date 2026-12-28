@@ -475,7 +475,9 @@ describe('0.3.1-beta.15 UI polish, window_lost notifications, minimalist headers
         const headers = extractCollapsibleHeaders(html);
         assert.ok(headers.length > 0, `${label} should render collapsible headers`);
         for (const h of headers) {
-          assert.doesNotMatch(h, /collapsible-card__summary/, `${label} header must not contain summary pill`);
+          if (label === 'HostingTab' && h.includes('step2-mapping-summary-pill')) {
+            assert.match(h, /岗位映射/);
+          } else assert.doesNotMatch(h, /collapsible-card__summary/, `${label} header must not contain summary pill`);
           assert.doesNotMatch(h, /collapsible-card__actions/, `${label} header must not contain action buttons`);
           assert.doesNotMatch(h, /dashboard-scope-switch/, `${label} header must not contain scope switch`);
           // Only one button (the collapse trigger itself) is allowed inside header
@@ -485,8 +487,8 @@ describe('0.3.1-beta.15 UI polish, window_lost notifications, minimalist headers
       }
 
       // Moved interactive controls remain rendered inside card bodies
-      assert.match(hostingHtml, /拉取岗位/);
-      assert.match(hostingHtml, /云端库/);
+      assert.match(hostingHtml, /刷新本地岗位/);
+      assert.match(hostingHtml, /刷新云端岗位/);
       assert.match(hostingHtml, />本次<\/button>/);
       assert.match(hostingHtml, />今日<\/button>/);
       assert.match(hostingHtml, />累计<\/button>/);

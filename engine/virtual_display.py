@@ -293,7 +293,8 @@ def _ioctl(handle, code, data=b""):
             if error != 997:
                 raise VirtualDisplayError(f"virtual_display_ioctl_failed:{error}")
         transferred = wintypes.DWORD()
-        _kernel32.GetOverlappedResult(handle, ctypes.byref(overlapped), ctypes.byref(transferred), True)
+        if not _kernel32.GetOverlappedResult(handle, ctypes.byref(overlapped), ctypes.byref(transferred), True):
+            raise VirtualDisplayError(f"virtual_display_ioctl_failed:{ctypes.get_last_error()}")
         return out.value
     finally:
         _kernel32.CloseHandle(event)
@@ -1193,23 +1194,88 @@ class _Session:
         self.startup_ms = None
         self.last_used = time.monotonic()
         self.stop = threading.Event()
+        self.display_logger = None
+        self.output_missing = False
+        self.output_lost = None
+        self.helper = None
+        self.helper_report = 0.
+        self.last_ping = time.monotonic()
+        self.ping_errors = 0
+        self.max_ping_gap_ms = 0
         self.pinger = threading.Thread(target=self._ping, daemon=True)
         self.pinger.start()
         self.watchdog = threading.Thread(target=self._watch, daemon=True)
         self.watchdog.start()
 
+    def _start_helper(self):
+        import vdd_keepalive
+        try:
+            child = self.helper = vdd_keepalive.start(self.handle)
+        except (OSError, ValueError, subprocess.SubprocessError, ImportError, AttributeError):
+            self.display_logger("warn", "boss_electron", "vdd_keepalive=local")
+            return
+
+        def monitor():
+            try:
+                for report in child.stdout:
+                    self.max_ping_gap_ms = max(self.max_ping_gap_ms, int(report))
+                    if not self.helper_report:
+                        self.display_logger("info", "boss_electron", "vdd_keepalive=independent")
+                    self.helper_report = self.last_ping = time.monotonic()
+            except (ValueError, OSError):
+                pass
+            finally:
+                self.helper_report = 0.
+                child.stdout.close()
+                if not self.stop.is_set():
+                    self.display_logger("warn", "boss_electron", "vdd_keepalive=fallback")
+
+        threading.Thread(target=monitor, daemon=True, name="vdd-heartbeat-status").start()
+
     def _ping(self):
+        previous = time.monotonic()
         while not self.stop.is_set():
+            if self.helper_report and time.monotonic() - self.helper_report < 2:
+                previous = time.monotonic()
+                self.stop.wait(.05)
+                continue
             try:
                 _ioctl(self.handle, IOCTL_UPDATE)
+                now = time.monotonic()
+                self.max_ping_gap_ms = max(self.max_ping_gap_ms, int((now - previous) * 1000))
+                previous = self.last_ping = now
             except (OSError, VirtualDisplayError):
-                pass
+                self.ping_errors += 1
             self.stop.wait(0.05)
+
+    def _check_output(self):
+        # Report transitions to the owner. Only it knows whether a recall was requested.
+        logger = self.display_logger
+        if not logger or not self.device:
+            return
+        try:
+            monitors = self.native.monitors()
+        except OSError:
+            return
+        missing = _attached_output(self, monitors) is None
+        if missing == self.output_missing or self.stop.is_set():
+            return
+        self.output_missing = missing
+        elapsed = max(0, int((time.monotonic() - self.last_ping) * 1000))
+        logger("warn" if missing else "info", "boss_electron",
+               f"vdd_output={'missing' if missing else 'restored'} monitors={len(monitors)} "
+               f"ping_errors={self.ping_errors} last_ping_ms={elapsed} max_ping_gap_ms={self.max_ping_gap_ms}")
+
+        if missing and self.output_lost:
+            self.output_lost(self)
 
     def _watch(self):
         while not self.stop.is_set():
-            self.stop.wait(5)
-            if self.stop.is_set() or self.index is None or self.mode == "fast" or self.desktop_owned:
+            self.stop.wait(.5 if self.desktop_owned else 5)
+            if self.stop.is_set() or self.index is None or self.mode == "fast":
+                continue
+            if self.desktop_owned:
+                self._check_output()
                 continue
             idle = SESSION_IDLE_SECONDS if self.mode == "session" else PERSISTENT_IDLE_SECONDS
             if time.monotonic() - self.last_used < idle:
@@ -1286,6 +1352,16 @@ class _Session:
         if self.stop.is_set():
             return
         self.stop.set()
+        self.pinger.join(timeout=0.3)
+        if self.helper is not None:
+            child = self.helper
+            try:
+                child.stdin.close()
+                child.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=1)
         try:
             if self.index is not None:
                 _ioctl(self.handle, IOCTL_REMOVE, int(self.index).to_bytes(2, "big"))
@@ -1451,16 +1527,36 @@ def describe_error(code: str) -> str:
         "virtual_display_primary_changed": "开启虚拟副屏后主屏位置发生变化，已自动恢复保护原桌面布局",
         "virtual_display_not_right_of_primary": "虚拟副屏未能作为独立扩展屏显示，已自动恢复，请在系统显示设置中设为「扩展」",
         "virtual_display_ioctl_failed": "虚拟副屏连接通信失败，请尝试重新安装虚拟副屏",
+        "virtual_display_topology_changed": "显示器连接发生变化，请等待系统稳定后再切换副屏",
         "virtual_display_primary_not_unique": "无法确定唯一主显示器，请检查系统显示设置",
         "virtual_display_windows_only": "虚拟副屏仅支持 Windows 电脑",
     }
     return mapping.get(base, "虚拟副屏安装或开启未成功，请稍后重试")
 
 
-def is_virtual_active() -> bool:
-    """Return True if an active virtual display session managed by this process is running."""
+def _attached_output(session, monitors):
+    return next((m for m in monitors if session.device and m.get("device") == session.device
+                 and not m.get("primary", m.get("is_primary", True))), None)
+
+
+def observe_desktop_output(logger, on_loss=None):
     with _session_lock:
-        return bool(_session is not None and _session.index is not None and not _session.stop.is_set())
+        if _session is not None and _session.desktop_owned and not _session.stop.is_set():
+            _session.display_logger = logger
+            _session.output_lost = on_loss
+            if on_loss and os.name == "nt" and _session.helper is None:
+                _session._start_helper()
+
+
+def is_virtual_active() -> bool:
+    """An allocated driver index alone does not prove Windows still has the output."""
+    with _session_lock:
+        if _session is None or _session.index is None or _session.stop.is_set():
+            return False
+        try:
+            return _attached_output(_session, _session.native.monitors()) is not None
+        except OSError:
+            return False
 
 
 def install_virtual_display_driver() -> dict:
@@ -1498,6 +1594,20 @@ def activate_virtual_display(*, hwnd: int = 0, native=None) -> dict:
         if _session is not None and (_session.index is None or _session.stop.is_set()):
             _session = None
 
+        recovery = None
+        if _session is not None and _attached_output(_session, native.monitors()) is None:
+            # A display change can briefly hide all secondaries. Wait before discarding the lease.
+            _, current = _wait_monitor(native, lambda m: not m["primary"], 0.8)
+            if _attached_output(_session, current) is None:
+                if len(current) != 1 or not current[0].get("primary"):
+                    raise VirtualDisplayError("virtual_display_topology_changed")
+                recovery = dict(ping_errors=_session.ping_errors, max_ping_gap_ms=_session.max_ping_gap_ms)
+                _session.release()
+                _session = None
+                remaining = native.monitors()
+                if len(remaining) != 1 or not remaining[0].get("primary"):
+                    raise VirtualDisplayError("virtual_display_topology_changed")
+
         if not driver_status().get("installed"):
             raise VirtualDisplayError("virtual_display_driver_missing")
 
@@ -1510,6 +1620,10 @@ def activate_virtual_display(*, hwnd: int = 0, native=None) -> dict:
         # Leave time for the adapter move and response within the switch RPC deadline.
         try:
             started = _session.start(timeout_s=22)
+            current_monitors = native.monitors()
+            monitor_info = _attached_output(_session, current_monitors)
+            if monitor_info is None:
+                raise VirtualDisplayError("virtual_display_monitor_not_detected")
         except (OSError, subprocess.SubprocessError) as exc:
             _session.release()
             _session = None
@@ -1518,13 +1632,9 @@ def activate_virtual_display(*, hwnd: int = 0, native=None) -> dict:
             _session.release()
             _session = None
             raise
-        current_monitors = native.monitors()
-        monitor_info = started.get("monitor") or next(
-            (item for item in current_monitors if item["device"] == _session.device),
-            None,
-        )
         return {
             "ok": True,
+            "recovery": recovery,
             "state": started.get("state", "started"),
             "device": _session.device,
             "mode": _session.mode,

@@ -64,7 +64,7 @@ pub const HUD_BAR_LOGICAL_WIDTH: u32 = 760;
 /// Minimum logical width of the HUD bar on compact screens.
 pub const HUD_BAR_MIN_LOGICAL_WIDTH: u32 = 560;
 /// Logical height (in 96-DPI DIPs) of the primary-display top floating HUD bar.
-pub const HUD_BAR_LOGICAL_HEIGHT: u32 = 44;
+pub const HUD_BAR_LOGICAL_HEIGHT: u32 = 66;
 /// Logical top offset below primary monitor work area top edge when expanded.
 pub const HUD_BAR_TOP_MARGIN_LOGICAL: u32 = 8;
 /// Minimum physical width/height configured on the Tauri `hud_bar` window so Windows

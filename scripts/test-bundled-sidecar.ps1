@@ -165,6 +165,11 @@ try {
     $recordPage = @{ scope = 'all'; offset = 0; limit = 1 }
     Invoke-Sidecar 3 'run.greeting_records' $recordPage -ExpectedErrorCode -32020 -ExpectedErrorReason 'records_platform_unavailable'
     Invoke-Sidecar 4 'reply.records.list' $recordPage -ExpectedErrorCode -32020 -ExpectedErrorReason 'records_platform_unavailable'
+    $hud = Invoke-Sidecar 6 'run.status' @{ include_health = $true }
+    if ($null -eq $hud.health -or $hud.health.errors -ne 0 -or $hud.health.pending -ne 0 -or
+        $null -ne $hud.health.average -or $null -ne $hud.health.rate) {
+        throw 'Unexpected fresh HUD metrics'
+    }
     $healthAfterRecords = Invoke-Sidecar 5 'system.health' @{}
     if (-not $healthAfterRecords.ok -or $healthAfterRecords.pid -ne $sidecar.Id -or
         $healthAfterRecords.state_dir -ne $stateRoot -or $healthAfterRecords.boss_running) {

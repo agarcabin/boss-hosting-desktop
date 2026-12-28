@@ -218,7 +218,9 @@ export function normalizeRunStatus(
       : typeof raw.display === 'string'
         ? raw.display
         : undefined;
-  const onSecondary =
+  const staleDisplay = typeof raw.display_revision === 'number' &&
+    raw.display_revision < (fallback.display_revision ?? 0);
+  const onSecondary = staleDisplay ? fallback.on_secondary_display :
     typeof raw.on_secondary_display === 'boolean'
       ? raw.on_secondary_display
       : displayTargetStr !== undefined
@@ -349,6 +351,8 @@ export function normalizeRunStatus(
     phase: rawPhase,
     state: rawPhase,
     on_secondary_display: onSecondary,
+    display_target: onSecondary ? 'secondary' : 'primary',
+    display_revision: staleDisplay ? fallback.display_revision : raw.display_revision ?? fallback.display_revision,
     pause_reason:
       raw.pause_reason !== undefined ? (raw.pause_reason as string | null) : fallback.pause_reason ?? null,
     active_alert: activeAlert,
@@ -586,6 +590,7 @@ const previewState: {
     date_range: 'today',
     reply_peer_read_unreplied: true,
     reply_we_unreplied: true,
+    followup_before_greeting: false,
     followup_after_greeting: true,
     followup_at_time_enabled: false,
     followup_at_time: '18:00',
@@ -606,6 +611,7 @@ const previewState: {
       date_range: 'today',
       reply_peer_read_unreplied: true,
       reply_we_unreplied: true,
+      followup_before_greeting: false,
       followup_after_greeting: true,
       followup_at_time_enabled: false,
       followup_at_time: '18:00',
@@ -628,6 +634,7 @@ const previewState: {
       errors: 0,
     },
     scheduler: {
+      followup_before_greeting: false,
       followup_after_greeting: true,
       followup_at_time_enabled: false,
       followup_at_time: '18:00',
@@ -847,14 +854,21 @@ async function rpcCall<T>(method: string, params: Record<string, unknown> = {}):
   return previewRpc<T>(method, params);
 }
 
+const previewReminders = { enabled: true, schedule_enabled: false, anomaly_enabled: true };
+
 function previewRpc<T>(method: string, params: Record<string, unknown>): T {
   switch (method) {
+    case 'platform.xiaoba': {
+      const key = params.kind === 'schedule' ? 'schedule_enabled' : params.kind === 'anomaly' ? 'anomaly_enabled' : 'enabled';
+      if (typeof params.enabled === 'boolean') previewReminders[key] = params.enabled;
+      return { ...previewReminders, bound: true, online: true, reachable: true } as T;
+    }
     case 'system.health':
       return {
         ok: true,
-        app_version: '1.6.33',
+        app_version: '1.6.61',
         release_channel: 'stable',
-        sidecar_version: '1.6.33',
+        sidecar_version: '1.6.61',
         error_reports_pending: 0,
         boss_running: true,
         boss_visible: true,
@@ -1457,6 +1471,11 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
 
     case 'run.start':
     case 'run.force_start_from_current_resume': {
+      if (params.continue_active) {
+        previewState.runStatus.phase = 'running';
+        previewState.runStatus.pause_reason = null;
+        return structuredClone(previewState.runStatus) as T;
+      }
       const isForceCurrent =
         method === 'run.force_start_from_current_resume' ||
         params.start_mode === 'force_current_resume';
@@ -2082,7 +2101,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       const checkBeta = Boolean(previewState.config.behavior.check_beta_updates);
       return {
         ok: true,
-        current_version: '1.6.33',
+        current_version: '1.6.61',
         current_channel: 'beta',
         check_beta_updates: checkBeta,
         install_mode: 'portable',
@@ -2106,18 +2125,18 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       return {
         ok: true,
         checked: true,
-        current_version: '1.6.33',
+        current_version: '1.6.61',
         current_channel: 'beta',
         requested_channel: reqCh,
         check_beta_updates: checkBeta,
         has_update: false,
         ignored_legacy_version: '0.1.0',
-        latest_version: '1.6.33',
+        latest_version: '1.6.61',
         target_channel: 'beta',
         source: 'preview',
         install_mode: 'portable',
         status: 'up_to_date',
-        message: '当前已是最新版本 v1.6.33（已自动忽略历史归档版本 v0.1.0）',
+        message: '当前已是最新版本 v1.6.61（已自动忽略历史归档版本 v0.1.0）',
         checked_at: new Date().toLocaleTimeString(),
       } satisfies UpdateCheckResult as T;
     }
@@ -2125,12 +2144,12 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'updater.download':
       return {
         ok: false,
-        current_version: '1.6.33',
+        current_version: '1.6.61',
         current_channel: 'beta',
         requested_channel: 'stable',
         check_beta_updates: Boolean(previewState.config.behavior.check_beta_updates),
         has_update: false,
-        latest_version: '1.6.33',
+        latest_version: '1.6.61',
         status: 'up_to_date',
         message: '预览模式：当前无待下载更新',
       } satisfies UpdateCheckResult as T;
@@ -2140,7 +2159,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         ok: true,
         launched: false,
         restart_required: false,
-        version: '1.6.33',
+        version: '1.6.61',
         install_mode: 'portable',
         message: '预览模式：未执行真实重启替换',
       } satisfies UpdateApplyResult as T;
@@ -2158,7 +2177,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
     case 'error_report.status':
       return {
         ok: true,
-        app_version: '1.6.33',
+        app_version: '1.6.61',
         release_channel: 'stable',
         pending_count: 0,
         online_ready: true,
@@ -2403,6 +2422,9 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
       if (raw.reply_we_unreplied !== undefined) {
         next.reply_we_unreplied = Boolean(raw.reply_we_unreplied);
       }
+      if (raw.followup_before_greeting !== undefined) {
+        next.followup_before_greeting = Boolean(raw.followup_before_greeting);
+      }
       if (raw.followup_after_greeting !== undefined) {
         next.followup_after_greeting = Boolean(raw.followup_after_greeting);
       }
@@ -2422,6 +2444,7 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
         config: structuredClone(next),
         scheduler: {
           ...previewState.followupStatus.scheduler,
+          followup_before_greeting: next.followup_before_greeting,
           followup_after_greeting: next.followup_after_greeting,
           followup_at_time_enabled: next.followup_at_time_enabled,
           followup_at_time: next.followup_at_time,
@@ -2486,14 +2509,16 @@ function previewRpc<T>(method: string, params: Record<string, unknown>): T {
   }
 }
 
+let openingUpdate: Promise<void> | undefined;
+
 export const ipc = {
   // --- System, BOSS Jobs, Virtual Display & Anomaly ---
   systemHealth: () => rpcCall<SystemHealthResult>('system.health'),
   findBoss: () => rpcCall<{ found: boolean }>('system.find_boss'),
   systemWakeBoss: () => rpcCall<{ ok: boolean; message?: string }>('system.wake_boss'),
-  xiaobaStatus: (userId: number, enabled?: boolean) =>
-    rpcCall<{ enabled: boolean; bound: boolean; online: boolean; reachable: boolean; last_failed?: boolean }>(
-      'platform.xiaoba', { user_id: userId, enabled },
+  xiaobaStatus: (userId: number, enabled?: boolean, kind: "exchange" | "schedule" | "anomaly" = "exchange") =>
+    rpcCall<{ enabled: boolean; bound: boolean; online: boolean; reachable: boolean; last_failed?: boolean; schedule_enabled?: boolean; anomaly_enabled?: boolean }>(
+      'platform.xiaoba', { user_id: userId, enabled, kind },
     ),
   systemSelfCheckStatus: () => rpcCall<SelfCheckProgressEvent>('system.self_check_status'),
   systemSelfCheck: (options?: {
@@ -2617,6 +2642,7 @@ export const ipc = {
   onOperationSessionChange: (callback: () => void): Promise<UnlistenFn> =>
     isTauriRuntime() ? listen('event:operation_session', callback) : Promise.resolve(() => {}),
   runStatus: () => rpcCall<RunStatusResult>('run.status'),
+  hudRunStatus: () => rpcCall<RunStatusResult>('run.status', { include_health: true }),
   greetingQuota: (jobId: string, title: string) =>
     rpcCall<GreetingQuota>('run.greeting_quota', { job_id: jobId, boss_published_title: title }),
   setGreetingQuota: (jobId: string, title: string, target: number) =>
@@ -2639,6 +2665,7 @@ export const ipc = {
       clear_anomalies?: boolean;
       job_configs?: JobConfigItem[];
       boss_account_label?: string;
+      followup_before_greeting?: boolean;
       followup_after_greeting?: boolean;
       followup_at_time_enabled?: boolean;
       followup_at_time?: string;
@@ -2661,6 +2688,9 @@ export const ipc = {
         : {}),
       ...(options?.start_mode ? { start_mode: options.start_mode } : {}),
       ...(options?.clear_anomalies !== undefined ? { clear_anomalies: options.clear_anomalies } : {}),
+      ...(options?.followup_before_greeting !== undefined
+        ? { followup_before_greeting: options.followup_before_greeting }
+        : {}),
       ...(options?.followup_after_greeting !== undefined
         ? { followup_after_greeting: options.followup_after_greeting }
         : {}),
@@ -2673,13 +2703,16 @@ export const ipc = {
       ...(options?.followup_config ? { followup_config: options.followup_config } : {}),
     }),
   runForceStartFromCurrentResume: (options?: {
+    continue_active?: boolean;
+    run_id?: string;
     job_id?: string;
     boss_published_title?: string;
     allow_auto_align_mapping?: boolean;
     target_count?: number;
     auto_reply_enabled?: boolean;
   }) =>
-    rpcCall<RunStatusResult>('run.force_start_from_current_resume', {
+    rpcCall<RunStatusResult & { detail?: string }>('run.force_start_from_current_resume', {
+      ...(options?.continue_active ? { continue_active: true, run_id: options.run_id } : {}),
       ...(options?.job_id ? { job_id: options.job_id } : {}),
       ...(options?.boss_published_title ? { boss_published_title: options.boss_published_title } : {}),
       ...(options?.allow_auto_align_mapping !== undefined
@@ -2694,7 +2727,7 @@ export const ipc = {
   runResume: () => rpcCall<RunStatusResult>('run.resume'),
   runStop: (endSchedule = false) => rpcCall<RunStatusResult>('run.stop', { end_schedule: endSchedule }),
   runSwitchDisplay: async (target?: 'primary' | 'secondary') => {
-    const res = await rpcCall<RunStatusResult>('run.switch_display', target ? { target } : {});
+    const res = await rpcCall<RunStatusResult>('run.switch_display', { target, source: 'sidebar' });
     if (
       isTauriRuntime() &&
       res.ok !== false &&
@@ -2781,6 +2814,10 @@ export const ipc = {
       ...(options?.prefer_desktop !== undefined ? { prefer_desktop: options.prefer_desktop } : {}),
     }),
   diagnosticsExport: () => rpcCall<DiagnosticsExportResult>('diagnostics.export'),
+  showUpdateWindow: () => {
+    if (!isTauriRuntime()) return Promise.resolve();
+    return openingUpdate ??= invoke<void>('show_update_window').finally(() => { openingUpdate = undefined; });
+  },
   updaterStatus: () => rpcCall<UpdaterStatusResult>('updater.status'),
   updaterCheck: (options?: { check_beta_updates?: boolean; auto_download?: boolean }) =>
     rpcCall<UpdateCheckResult>('updater.check', {
@@ -2829,6 +2866,7 @@ export const ipc = {
       payload as unknown as Record<string, unknown>,
     ),
   platformSaveLoginPrefs: (prefs: {
+    username?: string;
     remember_password?: boolean;
     auto_launch_boss?: boolean;
     clear_saved_password?: boolean;
@@ -2856,6 +2894,7 @@ export const ipc = {
     items: JobConfigItem[];
     order_only?: boolean;
     order_keys?: string[];
+    followup_before_greeting?: boolean;
     followup_after_greeting?: boolean;
     followup_at_time_enabled?: boolean;
     followup_at_time?: string;
@@ -3207,7 +3246,7 @@ export const ipc = {
       return invoke<HostInfo>('get_host_info');
     }
     return {
-      app_version: '1.6.33',
+      app_version: '1.6.61',
       release_channel: 'stable',
       sidecar_connected: true,
       legacy_conflicts: [],
@@ -3370,6 +3409,7 @@ export const ipc = {
     if (handlers.onRunState) {
       unlisteners.push(
         await listen<RunStatusResult>('event:run_state', (e) => handlers.onRunState?.(e.payload)),
+        await listen<RunStatusResult>('event:display_sync', (e) => handlers.onRunState?.(e.payload)),
       );
     }
     if (handlers.onReplyQueue) {

@@ -95,6 +95,15 @@ class RotationTests(unittest.TestCase):
         srv._load_quota_profile = Mock(return_value="profile")
         self.start = dict(project_id="cloud:1", profile="profile")
 
+    def test_schedule_placeholder_and_real_account(self):
+        from hosting_sidecar import protocol
+        self.srv.platform_client = Mock(user={"display_name": "测试账号"})
+        self.srv._published_jobs_meta = {"account_label": "当前BOSS账号"}
+        self.assertEqual(self.srv._selected_hosting_jobs(), self.rows[:2])
+        self.srv._published_jobs_meta = {"account_label": "另一个账号"}
+        with self.assertRaises(protocol.ProtocolError):
+            self.srv._selected_hosting_jobs()
+
     def test_account_changed_before_start(self):
         from hosting_sidecar import protocol
         self.srv._published_jobs_meta["boss_account_id"] = "original"
@@ -105,6 +114,7 @@ class RotationTests(unittest.TestCase):
     def test_finished_rotation_keeps_stop_button_connected_to_reply_worker(self):
         srv = self.srv
         srv._stopping_run_ids = set()
+        srv._terminating = threading.Event()
         srv._active_run_id = "rotation"
         srv._loop_thread = threading.current_thread()
         srv._reply_only_hosting_active = False
@@ -224,7 +234,8 @@ class CapTests(unittest.TestCase):
         ctrl = Mock()
         ctrl.start_standalone.return_value = {"standalone_state": "running"}
         srv = SimpleNamespace(anomaly_monitor=am.AnomalyMonitor(collector=Mock()), _lock=threading.RLock(),
-                              _stopping_run_ids=set(), _active_run_id=None, auto_reply_controller=ctrl,
+                              _stopping_run_ids=set(), _active_run_id=None, _terminating=threading.Event(),
+                              auto_reply_controller=ctrl,
                               _idle_run_status=lambda: {}, log=Mock(), emit_event=Mock())
         loop = SimpleNamespace(config=SimpleNamespace(auto_reply_enabled=False),
                                _stop_event=threading.Event(), _pause_event=threading.Event())

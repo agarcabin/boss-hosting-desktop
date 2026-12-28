@@ -125,6 +125,61 @@ class GroupChatComposerTests(unittest.TestCase):
             self.assertEqual(result["reason"], "chat_editor_write_failed")
             self.assertEqual(send_action.call_count, 3)
 
+            parts = ["好嘞，那咱们就聊这个岗位", "主要看能不能接受站班和两班倒", "您想先了解工资还是班次？"]
+            adapter._write_chat_editor_text.side_effect = write_draft
+            send_action.side_effect = submit
+            result = adapter.send_chat_reply_segments(parts)
+            self.assertEqual(result["sent_texts"], parts)
+            self.assertEqual([m["text"] for m in messages[-3:]], parts)
+            self.assertEqual(send_action.call_count, 6)
+
+            for problem in ("draft_conflict", "submit_disabled"):
+                draft = ""
+                send.CurrentIsEnabled = problem != "submit_disabled"
+                adapter.read_current_chat_dialog.side_effect = lambda: {
+                    **read_dialog(), "draft_conflict": problem == "draft_conflict",
+                }
+                result = adapter.send_chat_reply_segments(parts)
+                self.assertEqual(result["receipt_state"], problem)
+                self.assertEqual(send_action.call_count, 6)
+
+    def test_interrupt_segment_on_changed_native_thread_and_no_blind_click(self):
+        for mode in ("candidate", "recruiter", "before_write", "delayed"):
+            with self.subTest(mode=mode):
+                clock = _FakeClock()
+                backend = SimpleNamespace(click_chat_point_direct=Mock())
+                adapter = be.BossElectronAdapter(backend=backend, sleep_fn=clock.sleep, monotonic_fn=clock.monotonic)
+                adapter.bound_window = SimpleNamespace(hwnd=1)
+                messages = [{"role":"candidate","text":"问题","id":"aid:q"}]
+                dialog = {"ok": True, "candidate_name":"Fixture Person","job_title":"Fixture Job",
+                          "conversation_id":"boss-conv-1234", "native_conversation_id":"boss-conv-1234",
+                          "editor_element":_MockUiaNode(be.CT_GROUP), "send_button":_MockUiaNode(be.CT_GROUP),
+                          "draft":"", "messages":messages}
+                expected = be._chat_message_identity(dialog)
+                if mode == "before_write":
+                    messages.append({"role":"candidate","text":"新消息","id":"aid:q2"})
+                def write(_, text):
+                    dialog["draft"] = text
+                    return True
+                def submit(_):
+                    if mode != "delayed":
+                        messages.extend([{"role":"recruiter","text":dialog["draft"],"id":"aid:r"},
+                                         {"role":mode,"text":"新消息","id":"aid:new"}])
+                        dialog["draft"] = ""
+                with (
+                    patch.object(adapter, "detect_state", return_value={"state":"workbench_ready"}),
+                    patch.object(adapter, "read_current_chat_dialog", return_value=dialog),
+                    patch.object(adapter, "_write_chat_editor_text", side_effect=write) as writer,
+                    patch.object(be, "_invoke_chat_submit", side_effect=submit) as action,
+                ):
+                    result = adapter.send_chat_reply_segments(["第一个回答", "第二段"], expected_messages=expected,
+                                                             expected_conversation_id="boss-conv-1234")
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(result["reason"], "send_receipt_unconfirmed" if mode == "delayed" else "chat_turn_changed", result)
+                    self.assertEqual(action.call_count, 0 if mode == "before_write" else 1)
+                    self.assertEqual(writer.call_count, action.call_count)
+                    backend.click_chat_point_direct.assert_not_called()
+
     def test_group_editor_uses_single_native_writer(self):
         backend = be.Win32BossBackend()
         adapter = be.BossElectronAdapter(backend=backend, sleep_fn=lambda _seconds: None)
@@ -205,6 +260,7 @@ class GroupChatComposerTests(unittest.TestCase):
     def test_receipt_requires_exact_new_text_and_marks_pending_verification(self):
         for surname, receipt_text, expected in (
             ("Fixture Person", "精确回复", None),
+            ("Fixture Person", "精确\n回复", None),
             ("Other Person", "精确回复", "conversation_changed_during_send"),
             ("Fixture Person", "前缀精确回复后缀", "send_receipt_unconfirmed"),
         ):
@@ -686,12 +742,14 @@ class Win32MouseTests(unittest.TestCase):
             return True
 
         user32 = SimpleNamespace(
+            IsWindowVisible=Mock(return_value=True),
             IsWindowEnabled=Mock(return_value=True), WindowFromPoint=Mock(return_value=3),
             GetAncestor=Mock(return_value=1), ScreenToClient=Mock(side_effect=to_client),
             PostMessageW=Mock(return_value=True), SetCursorPos=Mock(), mouse_event=Mock(),
         )
         backend = be.Win32BossBackend()
         with patch.object(be.os, "name", "nt"), patch.object(be.ctypes, "WinDLL", return_value=user32, create=True), \
+                patch.object(backend, "get_window_rect", return_value=(-280, 0, 0, 440)), \
                 patch.object(backend, "_enable_dpi"), patch.object(backend, "list_render_child_hwnds", return_value=[3]), \
                 patch.object(backend, "_foreground_input_ready", return_value=True) as ready:
             self.assertTrue(backend.click_screen_point(1, -240, 107))

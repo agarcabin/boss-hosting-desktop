@@ -77,10 +77,15 @@ class GreetingQuotas:
             (account, job, day),
         ).fetchone()[0]
         pending = db.execute(
-            "SELECT token, day, opened_at FROM receipts WHERE account=? AND status='pending' LIMIT 1", (account,),
+            "SELECT token, day, opened_at FROM receipts WHERE account=? AND job=? AND status='pending' LIMIT 1",
+            (account, job),
         ).fetchone()
+        held = db.execute(
+            "SELECT count(*) FROM receipts WHERE account=? AND job=? AND day=? AND status IN ('pending','dispatching')",
+            (account, job, day),
+        ).fetchone()[0]
         target = goal[0] if goal else 0
-        return dict(target=target, completed=completed, remaining=max(0, target - completed), day=day,
+        return dict(target=target, completed=completed, held=held, remaining=max(0, target - completed - held), day=day,
                     pending=dict(token=pending[0], day=pending[1], opened_at=pending[2]) if pending else None)
 
     def snapshot(self, account, job):
@@ -99,14 +104,44 @@ class GreetingQuotas:
         """Release undispatched reservations left behind by the previous sidecar."""
         with self.transaction() as db:
             db.execute("UPDATE receipts SET status='not-sent' WHERE status='reserved'")
+            db.execute("UPDATE receipts SET status='pending' WHERE status='dispatching'")
+
+    def defer_receipt(self, account, token):
+        with self.transaction() as db:
+            db.execute("UPDATE receipts SET status='pending' WHERE account=? AND token=? AND status='dispatching'",
+                       (account, token))
+
+    def pending_candidates(self, account, job, confirmed_ids=()):
+        """Reconcile only stable, positively greeted identities on the same publication."""
+        with self.transaction() as db:
+            if not db.execute(
+                "SELECT 1 FROM receipts WHERE account=? AND status='pending' LIMIT 1", (account,),
+            ).fetchone():
+                return set(), 0
+            confirmed = 0
+            for candidate_id in set(confirmed_ids):
+                candidate = hashlib.sha256(candidate_id.encode()).hexdigest()
+                confirmed += db.execute(
+                    "UPDATE receipts SET status='sent' WHERE account=? AND job=? AND candidate=? AND status='pending'",
+                    (account, job, candidate),
+                ).rowcount
+            blocked = {row[0] for row in db.execute(
+                "SELECT candidate FROM receipts WHERE account=? AND status='pending'", (account,),
+            )}
+            return blocked, confirmed
 
     def reserve(self, account, job, candidate_id, *, defer_dispatch=False):
         candidate = hashlib.sha256(candidate_id.encode()).hexdigest()
         with self.transaction() as db:
             day = self.local_day().isoformat()
             current = self._snapshot(db, account, job, day)
-            if current["pending"] or db.execute(
-                "SELECT 1 FROM receipts WHERE account=? AND status='reserved' LIMIT 1", (account,),
+            if db.execute(
+                "SELECT 1 FROM receipts WHERE account=? AND status IN ('reserved','dispatching') LIMIT 1", (account,),
+            ).fetchone():
+                return None, "greeting_dispatch_busy"
+            if db.execute(
+                "SELECT 1 FROM receipts WHERE account=? AND candidate=? AND status='pending' LIMIT 1",
+                (account, candidate),
             ).fetchone():
                 return None, "greeting_receipt_pending"
             if not current["remaining"]:
@@ -136,7 +171,7 @@ class GreetingQuotas:
             job, reserved_day = row
             day = self.local_day().isoformat()
             if reserved_day == day and self._snapshot(db, account, job, day)["remaining"]:
-                db.execute("UPDATE receipts SET status='pending' WHERE token=?", (token,))
+                db.execute("UPDATE receipts SET status='dispatching' WHERE token=?", (token,))
                 return None
             db.execute("UPDATE receipts SET status='not-sent' WHERE token=?", (token,))
             return "job_quota_reached" if reserved_day == day else "quota_day_changed"
@@ -146,7 +181,7 @@ class GreetingQuotas:
             raise ValueError("invalid_greeting_receipt")
         with self.transaction() as db:
             row = db.execute("SELECT status FROM receipts WHERE account=? AND token=?", (account, token)).fetchone()
-            allowed = ("pending", status, "reserved") if status == "not-sent" else ("pending", status)
+            allowed = ("pending", "dispatching", status) + (("reserved",) if status == "not-sent" else ())
             if row is None or row[0] not in allowed:
                 raise ValueError("greeting_receipt_conflict")
             if row[0] == status:
@@ -167,7 +202,7 @@ class GreetingQuotas:
         ]
 
     def resolve_pending(self, account, status, *, token=None):
-        """Resolve one or all pending receipts for an account using official status rules."""
+        """Never apply one manual decision to more than one candidate."""
         if status not in ("sent", "not-sent"):
             raise ValueError("invalid_greeting_receipt")
         token_str = str(token or "").strip()
@@ -176,7 +211,10 @@ class GreetingQuotas:
             self.resolve(account, token_str, status)
             resolved_tokens.append(token_str)
         else:
-            for item in self.list_pending(account):
+            items = self.list_pending(account)
+            if len(items) > 1:
+                raise ValueError("greeting_receipt_token_required")
+            for item in items:
                 t = str(item["token"])
                 self.resolve(account, t, status)
                 resolved_tokens.append(t)

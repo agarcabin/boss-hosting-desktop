@@ -169,6 +169,9 @@ export function App(): React.JSX.Element {
     'jobs'
   > | null>(null);
   const [runStatus, setRunStatus] = useState<RunStatusResult>(DEFAULT_RUN_STATUS);
+  const applyRunStatus = useCallback((next: RunStatusResult) => {
+    setRunStatus(prev => normalizeRunStatus({ ...next }, prev));
+  }, []);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [selectedJobId, setSelectedJobId] = useState<string>('');
   const [replyQueue, setReplyQueue] = useState<ReplyQueueEvent>(DEFAULT_REPLY_QUEUE);
@@ -261,11 +264,10 @@ export function App(): React.JSX.Element {
     void ipc.updaterCheck({ check_beta_updates: false, auto_download: false }).then(async (info) => {
       if (!info.ok || !info.has_update || info.target_channel !== 'stable') return;
       setUpdateState(info);
-      if (!window.confirm(`发现正式版 v${info.latest_version}，是否现在下载？下载校验后，可在设置中重启安装。`)) return;
-      const result = await ipc.updaterDownload(info);
-      setUpdateState({ ...info, ...result });
-      if (!result.ok) notify(result.message || '下载失败，可在设置中重试', 'warn');
-      else if (result.ready_to_restart && !result.latest_version) notify('更新已校验，请在设置中重启安装', 'info');
+      if (lastNotifiedUpdateVersionRef.current !== info.latest_version) {
+        lastNotifiedUpdateVersionRef.current = info.latest_version;
+        await ipc.showUpdateWindow();
+      }
     }).catch(() => notify('更新服务暂不可用，可在设置中重试', 'warn'));
   }, [hostInfo?.sidecar_connected, notify]);
 
@@ -446,7 +448,7 @@ export function App(): React.JSX.Element {
           statusRes.value as unknown as Partial<RunStatusResult> & Record<string, unknown>,
           DEFAULT_RUN_STATUS,
         );
-        setRunStatus(normalized);
+        setRunStatus(prev => normalizeRunStatus({ ...normalized }, prev));
         if (normalized.active_alert) {
           hydratedAlert = normalized.active_alert;
         }
@@ -515,6 +517,13 @@ export function App(): React.JSX.Element {
         onLog: (entry) => {
           if (active) {
             setLogs((prev) => [...prev.slice(-119), entry]);
+            if (entry.stage === 'platform' && entry.message.includes('session_invalid')) {
+              void ipc.platformStatus().then((status) => {
+                if (!active || status.authenticated) return;
+                setSelectorCatalog(null);
+                setPlatformStatus(status);
+              }).catch(() => {});
+            }
           }
         },
         onHealthAlert: (rawAlert) => {
@@ -547,17 +556,12 @@ export function App(): React.JSX.Element {
         },
         onUpdateStatus: (upd) => {
           if (!active) return;
-          setUpdateState(upd);
-          if (
-            upd?.ready_to_restart &&
-            upd.latest_version &&
-            lastNotifiedUpdateVersionRef.current !== upd.latest_version
-          ) {
-            lastNotifiedUpdateVersionRef.current = upd.latest_version;
-            notify(
-              `后台检测到新版本 v${upd.latest_version} 并已校验就绪，可前往「设置」重启更新`,
-              'info',
-            );
+          if (upd.ready_to_restart || upd.latest_version) setUpdateState(upd);
+          const version = upd.latest_version || upd.version;
+          if (version && (upd.ready_to_restart || upd.has_update) &&
+              lastNotifiedUpdateVersionRef.current !== version) {
+            lastNotifiedUpdateVersionRef.current = version;
+            void ipc.showUpdateWindow().catch(() => notify('有新版本，可在设置中查看', 'info'));
           }
         },
         onHudState: (st) => {
@@ -565,7 +569,8 @@ export function App(): React.JSX.Element {
         },
       })
       .then((fn) => {
-        unlisten = fn;
+        if (active) unlisten = fn;
+        else fn();
       });
 
     return () => {
@@ -647,6 +652,7 @@ export function App(): React.JSX.Element {
         setRunStatus((prev) => ({
           ...prev,
           on_secondary_display: false,
+          display_target: 'primary',
           display: 'primary',
         }));
         if (
@@ -960,6 +966,7 @@ export function App(): React.JSX.Element {
       try {
         const next = await ipc.setHudBarVisible(visible);
         setHudVisible(Boolean(next));
+        if (next) void ipc.hudBarAlertPeek(3500).catch(() => {});
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), 'error');
       }
@@ -1009,7 +1016,7 @@ export function App(): React.JSX.Element {
 
   const isStrip = !shouldShowAuthGate && bossWindow.mode === 'docked_strip';
   const isPinned = isDockPinnedState(bossWindow);
-  const appVersion = hostInfo?.app_version ?? '1.6.33';
+  const appVersion = hostInfo?.app_version ?? '1.6.61';
   const recordsPlatform = JSON.stringify([
     platformStatus.base_url,
     platformStatus.authenticated,
@@ -1021,14 +1028,20 @@ export function App(): React.JSX.Element {
   const recordsNative = recordAccess?.platform === recordsPlatform ? recordAccess.account : '';
   const takeoverCount = recordAccess?.platform === recordsPlatform ? recordAccess.takeoverCount : 0;
   const recordsAccount = JSON.stringify([recordsPlatform, recordsNative]);
+  const [hostingAccountEpoch, setHostingAccountEpoch] = useState(0);
   useEffect(() => {
     let stopped = false;
     let timer: ReturnType<typeof setTimeout>;
     let previous: string | undefined;
+    let lastKnownAccount = '';
     let nextCountRefresh = 0;
     async function refreshRecordAccess() {
       const account = await ipc.recordsAccount().catch(() => '');
       if (stopped) return;
+      if (account && lastKnownAccount && account !== lastKnownAccount) {
+        setHostingAccountEpoch(value => value + 1);
+      }
+      if (account) lastKnownAccount = account;
       const changed = account !== previous;
       if (changed) {
         previous = account;
@@ -1099,8 +1112,11 @@ export function App(): React.JSX.Element {
     );
   }
 
-  if (isStrip) {
-    return (
+  // A compact chat layout changes visibility only. Unmounting the drawer here
+  // would discard the pending force reply, its result and the selected subtab.
+  return (
+    <>
+    {isStrip && (
       <div className="shell-root shell-root--strip">
         <EdgeStrip
           health={healthLevel}
@@ -1109,12 +1125,10 @@ export function App(): React.JSX.Element {
           onExpand={() => void handleStripExpand()}
         />
       </div>
-    );
-  }
-
-  return (
+    )}
     <div
       className="shell-root shell-root--drawer"
+      style={isStrip ? { display: 'none' } : undefined}
       data-external-pinned={isPinned && !bossWindow.is_fullscreen_embedded}
       onMouseEnter={clearLeaveCollapseTimer}
       onMouseLeave={scheduleDrawerLeaveCollapse}
@@ -1257,9 +1271,11 @@ export function App(): React.JSX.Element {
           <OnboardingBanner onGoToSettings={() => setActiveTab('settings')} />
         )}
 
-        {activeTab === 'hosting' && (
+        {/* Keep the self-check result and subscription alive while viewing other tabs. */}
+        <div style={{ display: activeTab === 'hosting' ? 'contents' : 'none' }}>
           <HostingTab
-            enableTour={isTauriRuntime() && !activeAlert}
+            key={recordsPlatform + ':' + hostingAccountEpoch}
+            enableTour={!isStrip && activeTab === 'hosting' && isTauriRuntime() && !activeAlert}
             recordsAccount={recordsNative}
             bossWindow={bossWindow}
             runStatus={runStatus}
@@ -1277,7 +1293,7 @@ export function App(): React.JSX.Element {
             onOpenReplyRecords={handleOpenReplyRecords}
             onPublishedJobsChange={handlePublishedJobsChange}
             onSelectJobId={setSelectedJobId}
-            onRunStatusChange={setRunStatus}
+            onRunStatusChange={applyRunStatus}
             onRefreshSelectorCatalog={refreshSelectorCatalog}
             onRefreshEffectiveWordbook={handleRefreshEffectiveWordbook}
             onMappingConfirmed={handleMappingConfirmed}
@@ -1285,7 +1301,7 @@ export function App(): React.JSX.Element {
             onClearStaleAlert={() => setActiveAlert(null)}
             onNotify={notify}
           />
-        )}
+        </div>
 
         {activeTab === 'greeting' && (
           <GreetingTab
@@ -1412,5 +1428,6 @@ export function App(): React.JSX.Element {
         </div>
       )}
     </div>
+    </>
   );
 }

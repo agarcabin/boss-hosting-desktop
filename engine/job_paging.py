@@ -63,25 +63,56 @@ class PagedReadResult:
     elapsed_s: float = 0.0
     complete: bool = True
     notes: list[str] = field(default_factory=list)
+    subtitle_fragments: int = 0
 
 
 def job_identity_key(job: dict[str, Any]) -> str:
     """Stable per-job key: BOSS id first, else title plus distinguishing metadata."""
 
-    key = str(job.get("key") or "").strip()
-    if key:
-        return key
     ident = str(job.get("boss_job_id") or "").strip()
     if ident:
         return f"boss-id:{ident}"
-    return "|".join(
-        str(job.get(f) or "").strip()
-        for f in ("title", "company", "city", "salary", "experience")
-    )
+    if not job.get("title"):
+        return str(job.get("key") or "")
+    # UI keys may contain a fingerprint of the company shown on the second line.
+    return json.dumps([job.get(f) or "" for f in ("title", "city", "salary", "experience")],
+                      ensure_ascii=False)
 
 
 def _signature(jobs: Sequence[dict[str, Any]]) -> tuple[str, ...]:
     return tuple(job_identity_key(j) for j in jobs)
+
+
+def _leading_subtitle(previous: Sequence[dict[str, Any]], current: Sequence[dict[str, Any]]) -> bool:
+    """Detect a scroll overlap when Chromium exposes no title or company classes.
+
+    The previous card's company is now in the title slot. Only discard this
+    fragment when the same row was already read with all three counters.
+    """
+    if not previous or not current:
+        return False
+    fragment = current[0]
+    title = str(fragment.get("title") or "").strip()
+    if not title or fragment.get("company") or not fragment.get("metrics_complete"):
+        return False
+    if any(fragment.get(k) for k in ("is_collective", "is_competitive")):
+        return False
+    for row in previous:
+        company = str(row.get("company") or "").strip()
+        if not company or row.get("title") == title or not row.get("metrics_complete"):
+            continue
+        prefix = title.rstrip("….")
+        if title != company and not (prefix and prefix != title and company.startswith(prefix)):
+            continue
+        if fragment.get("boss_job_id") and fragment["boss_job_id"] != row.get("boss_job_id"):
+            continue
+        if any(row.get(f) and fragment.get(f) and row[f] != fragment[f]
+               for f in ("city", "salary", "experience", "status")):
+            continue
+        if all(row.get(f) == fragment.get(f) for f in
+               ("viewed_me_count", "chatted_count", "interested_count")):
+            return True
+    return False
 
 
 class PagedJobReader:
@@ -192,7 +223,12 @@ class PagedJobReader:
                 obs = self._settled_observation()
                 result.pages += 1
                 before = len(merged)
-                merged = self._merge(merged + list(obs.jobs), [])
+                page = obs.jobs
+                # Repeated observations at the bottom can expose the same fragment.
+                if _leading_subtitle(merged, page):
+                    page = page[1:]
+                    result.subtitle_fragments += 1
+                merged = self._merge(merged + list(page), [])
                 gained = len(merged) - before
                 if self._on_progress:
                     self._on_progress(result.pages, len(merged))
@@ -226,14 +262,14 @@ def _confirmed_job_set(result):
     if result.get("source") != "job_management" or (result.get("paging") or {}).get("complete") is False:
         return None
     jobs = result.get("jobs") or []
-    signature = []
     for job in jobs:
         title = str(job.get("title") or "").strip()
         if not title or title.endswith(("…", "...")):
             return None
-        signature.append(tuple(str(job.get(k) or "").strip() for k in
-                               ("boss_job_id", "title", "company", "city", "salary", "status")))
-    return tuple(sorted(signature)) if signature else None
+    # Check publication identity and status independently of company subtitles
+    # and live counters. Preserve multiplicity when different jobs share a title.
+    fields = ("boss_job_id", "title", "city", "salary", "status")
+    return tuple(sorted(tuple(str(j.get(k) or "").strip() for k in fields) for j in jobs)) if jobs else None
 
 
 def fetch_with_retries(fetch, *, confirm=False, on_retry=None, on_snapshot=None):
@@ -283,7 +319,7 @@ def fetch_with_retries(fetch, *, confirm=False, on_retry=None, on_snapshot=None)
             "message": f"{detail}，请在 BOSS 职位管理中确认开放中的岗位后重试。"}
 
 
-def isolated_fetch(*, allow_navigation, include_closed, on_trace=None):
+def isolated_fetch(*, allow_navigation, include_closed, visual_fallback=False, on_trace=None):
     # A blocked native UIA call cannot be cancelled by a thread timeout. run()
     # kills and reaps only this reader before the next attempt gets the UI lock.
     worker = """
@@ -297,6 +333,8 @@ print(json.dumps(jobs, ensure_ascii=True))
 """
     root = str(Path(__file__).resolve().parent)
     opts = dict(allow_navigation=allow_navigation, include_closed=include_closed, confirm_management=True)
+    if visual_fallback:
+        opts["visual_fallback"] = True
     # Flush milestones independently of stdout. A killed UIA worker never returns JSON.
     with tempfile.TemporaryFile() as diagnostics:
         try:

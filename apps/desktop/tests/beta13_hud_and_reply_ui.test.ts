@@ -92,6 +92,31 @@ describe('0.3.1-beta.13 HUD auto-collapse hairline + 3-color status & reply UI u
         }
       }
 
+      // A stale pause reason or unrecognized step must never masquerade as the phase.
+      for (const expanded of [true, false]) {
+        for (const phase of ['running', 'paused', 'running'] as const) {
+          const paused = phase === 'paused';
+          const html = renderToStaticMarkup(createElement(hudMod.HudBarApp, {
+            initialExpanded: expanded, initialRunStatus: {
+              ...run, phase, hosting_mode: 'combined', target_count: 36, completed_count: 9,
+              current_step: paused ? '正在筛选推荐候选人' : 'read_resume', pause_reason: 'manual',
+              greeting_eta_seconds: 1380, active_seconds: 3723,
+            },
+          }));
+          assert.match(html, new RegExp('data-hud-tone="' + phase + '"'));
+          assert.match(html, new RegExp('title="' + (paused ? '已暂停' : '运行中') + '.*剩余 27 人 · 预计剩余 23 分钟'));
+          assert.match(html, new RegExp('data-sweeping="' + !paused + '"'));
+          assert.match(html, /width:29.5%/);
+          assert.match(html, /预计剩余 23 分钟 · 已运行 1:02:03/);
+          if (expanded) assert.match(html, /role="timer"[^>]*>已运行 <b>1:02:03<\/b>/);
+          if (expanded) {
+            assert.match(html, new RegExp('hud-led--' + phase));
+            assert.match(html, paused ? /title="继续托管"/ : /title="暂停托管"/);
+            assert.match(html, paused ? />继续<\/span>/ : />暂停<\/span>/);
+          }
+          assert.doesNotMatch(html, paused ? /正在筛选推荐候选人|运行中/ : /已暂停|已手动暂停/);
+        }
+      }
       const next = { start_time: '06:00', is_tomorrow: true, mode_label: '打招呼 + 回复' };
       const plan = { enabled: true, active: false, next_slot: next, next_greet: next };
       const renderPlan = (run: RunStatusResult, overrides: object = {}, alert: ActiveAlert | null = null) =>
@@ -101,7 +126,17 @@ describe('0.3.1-beta.13 HUD auto-collapse hairline + 3-color status & reply UI u
           initialAlert: alert,
           initialScheduleStatus: { ...plan, ...overrides } as import('../src/types/ipc.ts').HostingScheduleStatus,
         }));
+      const pausedReply = renderPlan({ ...makeRun('paused'), hosting_mode: 'reply_only' });
+      assert.match(pausedReply, /data-reply="paused"/);
+      assert.match(pausedReply, /继续托管/);
+      assert.doesNotMatch(pausedReply, /正在回复|等待消息/);
+      const noEta = renderPlan({ ...run, phase: 'paused', current_step: '正在筛选推荐候选人' });
+      assert.doesNotMatch(noEta, /正在估算|正在筛选/);
+      assert.match(noEta, /已暂停 · 剩余 95 人/);
       const waiting = renderPlan(makeRun('idle'));
+      assert.doesNotMatch(waiting, /已运行|role="timer"/);
+      assert.match(renderPlan({ ...makeRun('paused'), active_seconds: 65 }), /已运行 <b>01:05/);
+      assert.match(renderPlan({ ...makeRun('running'), active_seconds: 0, hosting_mode: 'reply_only' }), /已运行 <b>00:00/);
       assert.match(waiting, /定时待机/);
       assert.match(waiting, /明日 06:00 开始/);
       assert.doesNotMatch(waiting, /未选定岗位|数控工/);
@@ -194,6 +229,8 @@ describe('0.3.1-beta.13 HUD auto-collapse hairline + 3-color status & reply UI u
       assert.match(cssText, /\.hud-strip__status--running\s*\{[^}]*#22c55e/i);
       assert.match(cssText, /\.hud-strip__status--paused\s*\{[^}]*#f59e0b/i);
       assert.match(cssText, /\.hud-strip__status--alert\s*\{[^}]*#ef4444/i);
+      assert.match(cssText, /\.hud-capsule\[data-hud-tone="paused"\] \.greeting-fill,[^{]*\{[^}]*#f59e0b/i);
+      assert.match(cssText, /\.hud-capsule\[data-hud-tone="running"\] \.greeting-fill,[^{]*\{[^}]*#22c55e/i);
       assert.match(cssText, /\.hud-led--alert\s*\{[^}]*#ef4444/i);
     } finally {
       await vite.close();

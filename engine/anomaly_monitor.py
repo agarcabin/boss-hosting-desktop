@@ -643,7 +643,9 @@ class BossElectronSignalCollector:
         bound_docs = list(getattr(self.boss, "bound_documents", None) or [])
         # Text and notice classification must use the same frame. A new observation
         # is built on every inspection, including the pre-resume safety check.
-        with be.uia_observation(self.boss):
+        with be.uia_observation(self.boss, reuse_current=True) as read:
+            if read is not None and len(bound_docs) > 1:
+                read.track_documents(bound_docs)
             for doc in bound_docs:
                 if doc.url and doc.url not in doc_urls:
                     doc_urls.append(doc.url)
@@ -1030,9 +1032,12 @@ class AnomalyMonitor:
             rate_epoch = self._rate_epoch
             active_at_start = self._hosting_is_active()
             resolved_run_id = self._resolve_run_id(run_id)
+        latched = self.active_alert if preflight else None
+        need_frame = latched is not None and latched.code == AnomalyCode.CAPTURE_BLACK_FRAME
+        need_selectors = latched is not None and latched.code == AnomalyCode.SELECTOR_MISMATCH
         snapshot = self.collector.collect(
-            check_screenshot=check_screenshot,
-            check_selectors=check_selectors,
+            check_screenshot=check_screenshot or need_frame,
+            check_selectors=check_selectors or need_selectors,
         )
         with self._lock:
             expect_authenticated = self._seen_workbench or active_at_start or preflight
@@ -1043,6 +1048,9 @@ class AnomalyMonitor:
             expect_authenticated=expect_authenticated,
             check_window_lost=check_window_lost,
         )
+        if alert is None and ((need_frame and (snapshot.screenshot_result or {}).get("ok") is not True)
+                              or (need_selectors and snapshot.selector_check_ok is not True)):
+            return InspectionResult(True, latched, deduplicated=True, screen_clear=False)
         if snapshot.cap_controls and alert is None:
             if (len(snapshot.cap_controls) == 1 and snapshot.cap_controls[0] is not False
                     and not preflight and active_at_start and resolved_run_id

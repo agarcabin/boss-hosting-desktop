@@ -889,6 +889,7 @@ class ResumeOverlay:
     coworker_offscreen_records: bool = False
     coworker_more_control: Any = None
     active_status: str = ""
+    greeting_button_bounds: dict[str, int] = field(default_factory=dict)
 
     def capture_bounds(self) -> dict[str, int]:
         """Return preferred screen bounds for PrintWindow cropping (AutomationId='resume' first)."""
@@ -1355,10 +1356,23 @@ def crop_bgra(
 
 # ------------------------------------------------------------------ UIA3 Action Dispatch
 
+def _window_command(node: Any) -> bool:
+    if _element_control_type(node) in (CT_WINDOW, 50037):  # UIA_TitleBarControlTypeId
+        return True
+    name = _element_name(node).strip().casefold()
+    aid = _element_automation_id(node).strip().casefold()
+    return name in {"最小化", "最大化", "还原窗口", "minimize", "maximize", "restore window"} or aid in {
+        "minimize", "maximize", "minimizebutton", "maximizebutton", "window-minimize", "window-maximize",
+        "min-btn", "max-btn", "btn-min", "btn-max", "captionminimize", "captionmaximize",
+    }
+
+
 def assert_safe_action_target(element: Any, *, walker: Any = None) -> None:
     """Hard safety block preventing accidental clicks on destructive BOSS controls."""
     if element is None:
         return
+    if _window_command(element):
+        raise BossElectronError("forbidden_window_command")
     name = _element_name(element).strip()
     if name in FORBIDDEN_DESTRUCTIVE_NAMES:
         raise BossElectronError(f"forbidden_destructive_control:{name}")
@@ -1370,6 +1384,8 @@ def assert_safe_action_target(element: Any, *, walker: Any = None) -> None:
             descendants = []
         if len(descendants) <= 8:
             for desc in descendants:
+                if _window_command(desc):
+                    raise BossElectronError("forbidden_window_command")
                 dname = _element_name(desc).strip()
                 if dname in FORBIDDEN_DESTRUCTIVE_NAMES:
                     raise BossElectronError(f"forbidden_destructive_control:{dname}")
@@ -1809,6 +1825,15 @@ class _RawViewRead:
         self.snapshot = snapshot
         self.roots: dict[int, tuple[Any, Any]] = {}
         self.children: dict[int, list[Any] | None] = {}
+        self.pending_docs: dict[tuple[int, ...], Any] = {}
+
+    def track_documents(self, documents):
+        # The shell may already include the client and its recommendation
+        # frame. Only link discovered, unique document IDs within this read.
+        for doc in documents:
+            rid = tuple(getattr(doc, "runtime_id", ()) or ())
+            if rid and doc.element is not None:
+                self.pending_docs[rid] = None if rid in self.pending_docs else doc.element
 
     def bind(self, root: Any) -> Any:
         if id(root) not in self.roots:
@@ -1830,6 +1855,17 @@ class _RawViewRead:
             children = [array.GetElement(i) for i in range(array.Length)] if array else []
             self.children[id(node)] = children
             self.children.update((id(child), None) for child in children)
+            if self.pending_docs:
+                for child in children:
+                    if _element_control_type(child) != CT_DOCUMENT:
+                        continue
+                    try:
+                        rid = tuple(child.GetRuntimeId() or ())
+                    except Exception:
+                        continue
+                    source = self.pending_docs.pop(rid, None)
+                    if source is not None:
+                        self.roots.setdefault(id(source), (source, child))
         return children
 
 
@@ -1837,11 +1873,15 @@ _uia_read_tree: ContextVar[_RawViewRead | None] = ContextVar("uia_read_tree", de
 
 
 @contextlib.contextmanager
-def uia_observation(boss):
+def uia_observation(boss, *, reuse_current=False):
     """Share document reads for the duration of one synchronous observation."""
     snapshot = getattr(getattr(boss, "backend", None), "snapshot_raw_tree", None)
     if not callable(snapshot):
         yield None
+        return
+    current = _uia_read_tree.get()
+    if reuse_current and current is not None and current.snapshot == snapshot:
+        yield current
         return
     read = _RawViewRead(snapshot)
     token = _uia_read_tree.set(read)
@@ -2091,6 +2131,56 @@ def find_element_by_automation_id_prefix(
     return None
 
 
+def _find_resume_dialog(recommend_doc_element, walker):
+    """Locate the visible modal without entering its document or sidebar."""
+    # Continue the shallow search instead of starting another walk from
+    # the root on every closed / not-yet-open dialog poll. Chromium sometimes
+    # marks an outer wrapper offscreen while its modal is already visible.
+    if not _is_live_element(recommend_doc_element):
+        return None
+    dialog = None
+    pending = deque([(recommend_doc_element, 0)])
+    for _ in range(400):
+        if not pending:
+            break
+        node, depth = pending.popleft()
+        aid = _element_automation_id(node)
+        if aid in ("recommend-list", "headerWrap"):
+            continue
+        if (aid.startswith(RESUME_DIALOG_AUTOMATION_ID_PREFIX)
+                and _element_control_type(node) == CT_GROUP and not _element_is_offscreen(node)):
+            dialog = node
+            break
+        if depth >= 4 and _element_is_offscreen(node):
+            continue
+        pending.extend((child, depth + 1) for child in iter_raw_children(node, walker, prefer_tail=depth < 4))
+    if not _is_live_element(dialog):
+        return None
+
+    return dialog
+
+
+def _resume_anchor(chosen_canvas, found_resume_doc):
+    resume_anchor_id = ""
+    for anchor_el in (chosen_canvas, found_resume_doc):
+        if _is_live_element(anchor_el):
+            rid_fn = getattr(anchor_el, "GetRuntimeId", None)
+            if callable(rid_fn):
+                try:
+                    rid = tuple(int(x) for x in (rid_fn() or ()))
+                    if rid:
+                        resume_anchor_id = "rid:" + ".".join(str(x) for x in rid)
+                        break
+                except Exception:
+                    pass
+            el_aid = _element_automation_id(anchor_el).strip()
+            if el_aid and el_aid != RESUME_CANVAS_AUTOMATION_ID:
+                resume_anchor_id = f"aid:{el_aid}"
+                break
+
+    return resume_anchor_id
+
+
 def extract_resume_overlay(
     recommend_doc_element: Any,
     resume_doc_element: Any = None,
@@ -2099,6 +2189,7 @@ def extract_resume_overlay(
     resume_doc_url: str = "",
     greeting_names: tuple[str, ...] = GREETING_BUTTON_NAMES,
     read_dialog=None,
+    dialog=None,
 ) -> ResumeOverlay | None:
     """Extract Gate 0.6 electronic resume overlay controls via RawViewWalker.
 
@@ -2110,40 +2201,9 @@ def extract_resume_overlay(
       and ``上一位`` (mid-left), plus named ``Button`` fallback
     - Optional coworker progress/record tab & text nodes in the right sidebar
     """
-    # Fast path: boss-dynamic-dialog-* lives at the top of recommend_doc (never
-    # inside recommend-list or headerWrap). Skip those heavy subtrees first so
-    # live RawViewWalker polling takes ~20ms instead of ~800ms across 14 cards.
-    dialog = None
-    if _is_live_element(recommend_doc_element):
-        q_dlg: deque[tuple[Any, int]] = deque([(recommend_doc_element, 0)])
-        seen_dlg = 0
-        while q_dlg and seen_dlg < 120:
-            node, depth = q_dlg.popleft()
-            seen_dlg += 1
-            aid = _element_automation_id(node)
-            if aid in ("recommend-list", "headerWrap"):
-                continue
-            if (
-                aid.startswith(RESUME_DIALOG_AUTOMATION_ID_PREFIX)
-                and _element_control_type(node) == CT_GROUP
-                and not _element_is_offscreen(node)
-            ):
-                dialog = node
-                break
-            if depth < 4:
-                for ch in iter_raw_children(node, walker, prefer_tail=True):
-                    q_dlg.append((ch, depth + 1))
-    if not _is_live_element(dialog):
-        dialog = find_element_by_automation_id_prefix(
-            recommend_doc_element,
-            RESUME_DIALOG_AUTOMATION_ID_PREFIX,
-            walker=walker,
-            control_types=(CT_GROUP,),
-            visible_only=True,
-            max_nodes=400,
-            skip_subtree=lambda n: _element_automation_id(n) in ("recommend-list", "headerWrap"),
-        )
-    if not _is_live_element(dialog):
+    if dialog is None:
+        dialog = _find_resume_dialog(recommend_doc_element, walker)
+    if dialog is None:
         return None
 
     options = dict(walker=walker, resume_doc_element=resume_doc_element,
@@ -2183,7 +2243,6 @@ def _parse_resume_dialog(dialog, *, walker, resume_doc_element, resume_doc_url, 
     active_status = ""
     profile_facts: list[str] = []
     body_anchors: list[str] = []
-    resume_anchor_id = ""
     coworker_texts: list[str] = []
     sidebar_texts: list[str] = []
     sidebar_entries: list[tuple[dict[str, int], str]] = []
@@ -2434,7 +2493,7 @@ def _parse_resume_dialog(dialog, *, walker, resume_doc_element, resume_doc_url, 
             compact = 1 if (not has_bounds or box["width"] <= max(320, int(dw * 0.45))) else 0
             return (not_ancestor, explicit_act, has_bounds, in_sidebar, compact)
 
-        greeting_btn, greeting_name, _ = max(greeting_candidates, key=_rank_greeting_btn)
+        greeting_btn, greeting_name, greeting_bounds = max(greeting_candidates, key=_rank_greeting_btn)
 
     # Structured coworker record extraction from right-sidebar List -> ListItem groups
     # Preserves pairing between "向Ta发起沟通" text and its sibling timestamp Text node (e.g. "2026-12-10 10:58").
@@ -2573,21 +2632,7 @@ def _parse_resume_dialog(dialog, *, walker, resume_doc_element, resume_doc_url, 
     chosen_canvas = resume_canvas if _is_live_element(resume_canvas) else resume_canvas_group
     doc_bounds = _element_bounds(found_resume_doc) if _is_live_element(found_resume_doc) else {}
     canvas_bounds = _element_bounds(chosen_canvas) if _is_live_element(chosen_canvas) else {}
-    for anchor_el in (chosen_canvas, found_resume_doc):
-        if _is_live_element(anchor_el):
-            rid_fn = getattr(anchor_el, "GetRuntimeId", None)
-            if callable(rid_fn):
-                try:
-                    rid = tuple(int(x) for x in (rid_fn() or ()))
-                    if rid:
-                        resume_anchor_id = "rid:" + ".".join(str(x) for x in rid)
-                        break
-                except Exception:
-                    pass
-            el_aid = _element_automation_id(anchor_el).strip()
-            if el_aid and el_aid != RESUME_CANVAS_AUTOMATION_ID:
-                resume_anchor_id = f"aid:{el_aid}"
-                break
+    resume_anchor_id = _resume_anchor(chosen_canvas, found_resume_doc)
 
     geek_ids = _extract_geek_ids((
         dialog_aid, found_resume_url, _element_value(found_resume_doc) if found_resume_doc is not None else "",
@@ -2603,6 +2648,7 @@ def _parse_resume_dialog(dialog, *, walker, resume_doc_element, resume_doc_url, 
         resume_canvas_bounds=canvas_bounds,
         greeting_button=greeting_btn,
         greeting_button_name=greeting_name,
+        greeting_button_bounds=greeting_bounds if greeting_candidates else {},
         greeted=bool(greeting_name and greeting_name != "打招呼"),
         close_button=close_btn,
         next_button=next_btn,
@@ -2632,6 +2678,7 @@ def extract_recommend_cards(
     *,
     walker: Any = None,
     greeting_names: tuple[str, ...] = GREETING_BUTTON_NAMES,
+    resolve_actions: bool = True,
 ) -> list[RecommendCard]:
     """Extract candidate cards from Layer 2 ``recommend-list`` using Gate 0.5 RawView rules.
 
@@ -2708,11 +2755,11 @@ def extract_recommend_cards(
             if has_image and action_btn is not None:
                 card_nodes = iter_raw_descendants(group, walker=walker, max_nodes=40)
                 geek_ids = _extract_geek_ids(raw for raw, _ in _chat_native_id_sources(group, card_nodes))
+                # The greeting loop re-resolves and validates the selected body
+                # before dispatch. Avoid live pattern calls on every other card.
                 open_target = resolve_card_open_target(
-                    group,
-                    walker=walker,
-                    greeting_names=greeting_names,
-                )
+                    group, walker=walker, greeting_names=greeting_names,
+                ) if resolve_actions else None
                 cards.append(
                     RecommendCard(
                         row_index=row_index,
@@ -2724,7 +2771,7 @@ def extract_recommend_cards(
                         is_offscreen=_element_is_offscreen(group) or _element_is_offscreen(row),
                         bounds=_element_bounds(group),
                         texts=texts,
-                        scroll_item_supported=_supports_scroll_item(group) or _supports_scroll_item(row),
+                        scroll_item_supported=resolve_actions and (_supports_scroll_item(group) or _supports_scroll_item(row)),
                         open_target=open_target,
                         already_viewed=already_viewed,
                         native_geek_id=next(iter(geek_ids)) if len(geek_ids) == 1 else "",
@@ -4017,15 +4064,15 @@ def _published_job_id(root: Any, walker: Any) -> str:
     return next(iter(ids)) if len(ids) == 1 else ""
 
 
-_JOB_IDENTITY_FIELDS = ("company", "city", "salary", "experience")
+_JOB_IDENTITY_FIELDS = ("city", "salary", "experience")
 
 
 def _set_published_job_identity(job: dict[str, Any], job_id: str) -> dict[str, Any]:
     if job_id:
         job["boss_job_id"] = job_id
         job["key"] = f"boss-id:{job_id}"
-    elif any(job.get(field) for field in _JOB_IDENTITY_FIELDS):
-        fingerprint = json.dumps([job.get(field) or "" for field in _JOB_IDENTITY_FIELDS], ensure_ascii=False)
+    elif any(job.get(field) for field in ("company", *_JOB_IDENTITY_FIELDS)):
+        fingerprint = json.dumps([job.get(field) or "" for field in ("company", *_JOB_IDENTITY_FIELDS)], ensure_ascii=False)
         job["key"] = f"boss:{job['title']}:{hashlib.sha256(fingerprint.encode()).hexdigest()[:12]}"
     else:
         job["key"] = f"boss:{job['title']}"
@@ -4080,6 +4127,13 @@ def merge_boss_published_jobs(
             # A title-only data option cannot tell apart same-name cards or override card metadata.
             continue
         matches = matching_ids or compatible
+        # A missing or shortened company label is not a new publication. Keep
+        # genuinely distinct same-name rows separate when there is no stable ID.
+        if not matching_ids and not is_secondary:
+            company = str(cand.get("company") or "").strip()
+            if company and not company.endswith(("…", "...")):
+                matches = [row for row in matches if not row.get("company")
+                           or row["company"] == company or row["company"].endswith(("…", "..."))]
         if len(matches) != 1:
             merged.append(_set_published_job_identity(dict(cand), cand_id))
             continue
@@ -4140,22 +4194,38 @@ def _collect_card_ordered_tokens(
     explicit: list[str] = []
     rows: list[tuple[int, int, str]] = []
     visited = 0
+    hidden_title = False
+    subtitle_indices: set[int] = set()
 
-    def collect(node: Any) -> None:
-        nonlocal visited
-        if visited >= max_nodes or not _is_live_element(node) or _element_is_offscreen(node):
+    def collect(node: Any, subtitle: bool = False) -> None:
+        nonlocal visited, hidden_title
+        if visited >= max_nodes or not _is_live_element(node):
             return
         visited += 1
+        classes = set(_element_class_name(node).lower().split())
+        subtitle = subtitle or bool(classes & {
+            "job-subtitle", "job-sub-title", "company-name", "company-info", "job-company", "job-company-name",
+        })
+        title_field = not subtitle and bool(classes & {"job-title", "job-name", "job-item-title", "position-name"})
+        if _element_is_offscreen(node):
+            hidden_title |= title_field
+            return
         ct = _element_control_type(node)
         name = " ".join(_element_name(node).split())
-        classes = set(_element_class_name(node).lower().split())
-        title_field = bool(classes & {"job-title", "job-name", "job-item-title", "position-name"})
         start = len(tokens)
         if ct == CT_TEXT and name:
             tokens.append(name)
         else:
             for child in iter_raw_children(node, walker):
-                collect(child)
+                collect(child, subtitle)
+        if subtitle:
+            if len(tokens) == start and name:
+                tokens.append(name)
+            subtitle_indices.update(range(start, len(tokens)))
+            return
+        # Some UIA links wrap both the title and a nested company field.
+        if any(idx >= start for idx in subtitle_indices):
+            return
         if ct == CT_HYPERLINK or title_field or (ct == CT_TEXT and name.endswith(("…", "..."))):
             # A link often contains a number, highlighted search text and a suffix.
             # Only combine fragments belonging to that exact field.
@@ -4186,6 +4256,12 @@ def _collect_card_ordered_tokens(
 
     for child in iter_raw_children(root, walker):
         collect(child)
+    # On a partially visible card the first remaining text can be its company.
+    # Never promote a subtitle when the actual title scrolled out of view.
+    if not explicit and (hidden_title or (subtitle_indices and not any(
+        _plausible_card_title(t) for t in tokens[:min(subtitle_indices)]
+    ))):
+        return [], []
     # A company hyperlink on the second line must not outrank a plain-text title.
     # A parent link may have replaced its child tokens with a complete accessible name.
     visible = [r for r in rows if r[2] in tokens]
@@ -4193,7 +4269,8 @@ def _collect_card_ordered_tokens(
         candidates = list(dict.fromkeys(t for t in explicit if t in tokens))
         if len(candidates) > 1:
             return [], []
-    elif visible and all(t in {r[2] for r in visible} for t in tokens if _plausible_card_title(t)) and not any(
+    elif visible and all(t in {r[2] for r in visible} for i, t in enumerate(tokens)
+                         if i not in subtitle_indices and _plausible_card_title(t)) and not any(
         re.search(r"(?:有限责任公司|有限公司|股份公司)$", t) for t in tokens
     ):
         candidates = [min(visible)[2]]
@@ -5272,7 +5349,8 @@ class Win32BossBackend:
             raise BossElectronError("foreground_input_deferred")
         point = wintypes.POINT(x, y)
         hit = user32.WindowFromPoint(point)
-        if not hit or user32.GetAncestor(hit, 2) != hwnd or hit not in self.list_render_child_hwnds(hwnd):
+        if (not hit or hit not in self.list_render_child_hwnds(hwnd)
+                or not self._safe_render_click(user32, hwnd, hit, x, y)):
             return False
         user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
         if not user32.ScreenToClient(hit, ctypes.byref(point)):
@@ -5430,6 +5508,18 @@ class Win32BossBackend:
             primary_dpi=primary_dpi,
         )
 
+    def _safe_render_click(self, user, hwnd, child, x, y):
+        # Coordinates are physical screen pixels. Never fall back to the outer
+        # Electron window when a renderer is parked or has moved between displays.
+        if not child or child == hwnd or user.GetAncestor(child, 2) != hwnd or not user.IsWindowVisible(child):
+            return False
+        outer = self.get_window_rect(hwnd)
+        inner = self.get_window_rect(child)
+        if not all(r and r[0] <= x < r[2] and r[1] <= y < r[3] for r in (outer, inner)):
+            return False
+        dpi = getattr(user, "GetDpiForWindow", lambda _: 96)(hwnd) or 96
+        return not (x >= outer[2] - 180 * dpi / 96 and y < outer[1] + 48 * dpi / 96)
+
     def _select_render_target_hwnd(
         self,
         user32: Any,
@@ -5569,14 +5659,10 @@ class Win32BossBackend:
             return False
         phys_x, phys_y = self.map_uia_point_to_physical_screen(int(hwnd), uia_x, uia_y)
         render_hwnd = self._select_render_target_hwnd(user32, int(hwnd), phys_point=(phys_x, phys_y))
-        if require_renderer:
-            # Never deliver a job click to Chromium's top-level title bar or
-            # to a parked renderer after moving between monitors.
-            rect = self.get_window_rect(render_hwnd)
-            if (render_hwnd == int(hwnd) or not rect or not user32.IsWindowVisible(render_hwnd)
-                    or not (rect[0] <= phys_x < rect[2] and rect[1] <= phys_y < rect[3])
-                    or _element_bounds(element) != bounds or _element_is_offscreen(element)):
-                return False
+        if not self._safe_render_click(user32, int(hwnd), render_hwnd, phys_x, phys_y):
+            return False
+        if _element_bounds(element) != bounds or _element_is_offscreen(element) or _window_command(element):
+            return False
         pt = wintypes.POINT(int(phys_x), int(phys_y))
         user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
         if not user32.ScreenToClient(render_hwnd, ctypes.byref(pt)):
@@ -5619,6 +5705,8 @@ class Win32BossBackend:
             return False
         phys_x, phys_y = self.map_uia_point_to_physical_screen(int(hwnd), int(uia_x), int(uia_y))
         render_hwnd = self._select_render_target_hwnd(user32, int(hwnd), phys_point=(phys_x, phys_y))
+        if not self._safe_render_click(user32, int(hwnd), render_hwnd, phys_x, phys_y):
+            return False
         pt = wintypes.POINT(int(phys_x), int(phys_y))
         user32.ScreenToClient.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.POINT))
         if not user32.ScreenToClient(render_hwnd, ctypes.byref(pt)):
@@ -5885,7 +5973,7 @@ class Win32BossBackend:
                     with focus_guard.self_input_scope():
                         with contextlib.suppress(Exception):
                             set_focus()
-                if phys_editor_pt is not None:
+                if phys_editor_pt is not None and self._safe_render_click(user32, int(hwnd), render_hwnd, *phys_editor_pt):
                     pt = wintypes.POINT(int(phys_editor_pt[0]), int(phys_editor_pt[1]))
                     if user32.ScreenToClient(render_hwnd, ctypes.byref(pt)) and 0 <= pt.x <= 32767 and 0 <= pt.y <= 32767:
                         lparam = (int(pt.y) << 16) | (int(pt.x) & 0xFFFF)
@@ -6384,17 +6472,72 @@ class Win32BossBackend:
             request.AddProperty(prop)
         return root.BuildUpdatedCache(request)
 
+    def live_peer(self, node, walker):
+        """Obtain a fresh RawView element, never dispatch on a BuildUpdatedCache result."""
+        previous = walker.GetPreviousSiblingElement(node)
+        if _is_live_element(previous):
+            live = walker.GetNextSiblingElement(previous)
+        else:
+            live = walker.GetFirstChildElement(walker.GetParentElement(node))
+        if not _is_live_element(live) or not self._get_uia().CompareElements(node, live):
+            raise BossElectronError("resume_control_changed")
+        return live
+
+    @staticmethod
+    def _scoped_account_matches(uia, root, condition):
+        # In this filtered view a nested Document is a leaf for this search.
+        # Its controls belong to another frame, even if they look like an
+        # account selector. Still visit nested labels to detect conflicting IDs.
+        document = uia.CreatePropertyCondition(30003, CT_DOCUMENT)
+        view = uia.CreateTreeWalker(uia.CreateOrCondition(document, condition))
+        pending = [root]
+        matches = []
+        visited = 0
+        while pending:
+            node = view.GetFirstChildElement(pending.pop())
+            while _is_live_element(node):
+                visited += 1
+                if visited > 128:
+                    raise BossElectronError("account_tree_unstable")
+                if node.CurrentControlType != CT_DOCUMENT:
+                    matches.append(node)
+                    pending.append(node)
+                node = view.GetNextSiblingElement(node)
+        return matches
+
+    def find_dialog_greeting_buttons(self, dialog):
+        """Query the live modal in one provider call, without reading resume text."""
+        uia = self._get_uia()
+        condition = uia.CreatePropertyCondition(30003, CT_BUTTON)
+        request = uia.CreateCacheRequest()
+        request.TreeFilter = uia.RawViewCondition
+        request.AddProperty(30005)  # Name
+        request.AddProperty(30022)  # IsOffscreen
+        result = dialog.FindAllBuildCache(SCOPE_DESCENDANTS, condition, request)
+        buttons = []
+        for index in range(result.Length):
+            node = result.GetElement(index)
+            if not node.CachedIsOffscreen and node.CachedName.strip() in GREETING_BUTTON_NAMES:
+                buttons.append(node)
+        return buttons
+
     def find_account_controls(self, root: Any, walker: Any) -> list[Any] | None:
         """Filter in the provider and check ownership at the first Document ancestor."""
         try:
             uia = self._get_uia()
-            request = uia.CreateCacheRequest()
-            request.TreeFilter = uia.RawViewCondition
             condition = uia.CreatePropertyConditionEx(30012, "ui-dropmenu-label", 2)  # MatchSubstring
-            matches = root.FindAllBuildCache(SCOPE_DESCENDANTS, condition, request)
+            try:
+                if root.CurrentControlType != CT_DOCUMENT:
+                    raise BossElectronError("account_root_not_document")
+                candidates = self._scoped_account_matches(uia, root, condition)
+            except Exception:
+                # Unsupported walker / document transition: discard partial hits.
+                request = uia.CreateCacheRequest()
+                request.TreeFilter = uia.RawViewCondition
+                matches = root.FindAllBuildCache(SCOPE_DESCENDANTS, condition, request)
+                candidates = [matches.GetElement(i) for i in range(matches.Length)]
             owned = []
-            for index in range(matches.Length):
-                node = matches.GetElement(index)
+            for node in candidates:
                 if _element_control_type(node) == CT_DOCUMENT:
                     continue
                 parent = walker.GetParentElement(node)
@@ -7968,6 +8111,103 @@ class BossElectronAdapter:
                 root = read.bind(root)
             return reader(root, *args, walker=walker, **kwargs)
 
+    def _read_live_dialog(self, reader, dialog, *, walker, **kwargs):
+        """Batch the dialog fields, then reacquire only the controls used outside this read."""
+        peer = getattr(self.backend, "live_peer", None)
+        if callable(peer) and walker is not None and hasattr(dialog, "BuildUpdatedCache"):
+            try:
+                with uia_observation(self) as read:
+                    cached = read.bind(dialog) if read is not None else dialog
+                    if cached is not dialog:
+                        overlay = reader(cached, walker=walker, **kwargs)
+                        overlay.dialog_element = dialog
+                        for field_name in (
+                            "resume_doc_element", "resume_canvas_element", "greeting_button",
+                            "close_button", "next_button", "prev_button", "coworker_tab",
+                            "my_progress_tab", "coworker_more_control",
+                        ):
+                            node = getattr(overlay, field_name)
+                            if node is None or id(node) not in read.children:
+                                continue
+                            live = peer(node, walker)
+                            for attr in ("ControlType", "AutomationId", "Name", "IsOffscreen"):
+                                if getattr(live, "Current" + attr) != getattr(node, "Cached" + attr):
+                                    raise BossElectronError("resume_control_changed")
+                            setattr(overlay, field_name, live)
+                        if _element_automation_id(dialog) == overlay.dialog_automation_id and not _element_is_offscreen(dialog):
+                            return overlay
+            except Exception:
+                # Provider invalidation, changed siblings or unsupported cache.
+                # Discard the entire observation before the ordinary live pass.
+                pass
+        return reader(dialog, walker=walker, **kwargs)
+
+    def probe_resume_dialog(self):
+        target = getattr(getattr(self, "bound_layers", None), "recommend_frame", None)
+        root = target.element if isinstance(target, DocumentInfo) else target
+        return _find_resume_dialog(root, self._resolve_walker())
+
+    def resume_surface_bounds(self, overlay: ResumeOverlay) -> dict[str, int] | None:
+        """Read only the pinned live document/canvas. Never reuse cached geometry."""
+        canvas, doc = overlay.resume_canvas_element, overlay.resume_doc_element
+        surface = canvas if _bounds_available(overlay.resume_canvas_bounds) else doc
+        if (overlay.native_identity_conflict or not overlay.resume_anchor_id
+                or _element_prop(surface, "CurrentIsOffscreen", True)
+                or _resume_anchor(canvas, doc) != overlay.resume_anchor_id):
+            return None
+        bounds = _element_bounds(surface)
+        return bounds if _bounds_available(bounds) else None
+
+    def probe_greeting_receipt(self, overlay: ResumeOverlay, *, dialog=None) -> str:
+        """A re-render can replace the button while its old UIA peer still says 打招呼."""
+        if dialog is None:
+            dialog = self.probe_resume_dialog()
+        if dialog is None:
+            return ""
+        buttons = self.backend.find_dialog_greeting_buttons(dialog)
+        if len(buttons) != 1:
+            return ""
+        button = buttons[0]
+        name = button.CurrentName.strip()
+        if name not in GREETING_BUTTON_NAMES:
+            return ""
+        if name == "打招呼":
+            return name
+        # A similarly named control elsewhere in the dialog is not a receipt.
+        before, after = overlay.greeting_button_bounds, _element_bounds(button)
+        if not _bounds_available(before) or not _bounds_available(after):
+            return ""
+        for axis, dimension in (("x", "width"), ("y", "height")):
+            center = before[axis] + before[dimension] / 2
+            if not after[axis] <= center < after[axis] + after[dimension]:
+                return ""
+        if not self.resume_control_current(dialog, overlay, button):
+            return ""
+        # Reject a transition in progress. The caller can re-read, never re-click.
+        return name if button.CurrentName.strip() == name else ""
+
+    def resume_control_current(self, dialog, overlay: ResumeOverlay, control) -> bool:
+        """Use a pinned live control only while its modal and resume are still current."""
+        if (dialog is None or control is None or _element_prop(control, "CurrentIsOffscreen", True)
+                or _element_automation_id(dialog) != overlay.dialog_automation_id):
+            return False
+        try:
+            rid = tuple(dialog.GetRuntimeId())
+            if not rid or rid != tuple(overlay.dialog_element.GetRuntimeId()):
+                return False
+            name = control.CurrentName.strip()
+        except Exception:
+            return False
+        if control is overlay.close_button and name and name not in _OVERLAY_CLOSE_NAMES:
+            return False
+        if overlay.native_account_id != self.read_bound_native_account_id():
+            return False
+        if overlay.native_geek_id:
+            ids = _extract_geek_ids((overlay.dialog_automation_id, _element_value(overlay.resume_doc_element)))
+            if ids != {overlay.native_geek_id}:
+                return False
+        return self.resume_surface_bounds(overlay) is not None
+
     def extract_resume_overlay(
         self,
         recommend_doc: DocumentInfo | Any | None = None,
@@ -7975,6 +8215,7 @@ class BossElectronAdapter:
         *,
         walker: Any = None,
         identity_only: bool = False,
+        dialog: Any = None,
     ) -> ResumeOverlay | None:
         """Extract Gate 0.6 electronic resume overlay controls via RawViewWalker."""
         rec_target = recommend_doc
@@ -7994,19 +8235,16 @@ class BossElectronAdapter:
         )
         names = tuple(sel.get("names") or GREETING_BUTTON_NAMES)
         account = self.read_bound_native_account_id()
-        # Use direct live RawViewWalker (not BuildUpdatedCache) because overlay
-        # controls (close/greet/next) are small (~30 nodes) and cached elements
-        # on Chromium Electron intermittently fail DoDefaultAction/Invoke with
-        # COM -2147220992 (UIA_E_ELEMENTNOTENABLED).
+        # Each observation gets its own snapshot. Chromium can reject actions
+        # on cached elements, so dispatchable reads must return live controls.
         overlay = extract_resume_overlay(
             rec_root,
             res_root,
             walker=self._resolve_walker(walker),
             resume_doc_url=res_url,
             greeting_names=names,
-            # Only read-only checks may batch the current dialog. Never dispatch
-            # via a cached element or reuse a snapshot across two observations.
-            read_dialog=self._read_uia if identity_only else None,
+            dialog=dialog,
+            read_dialog=self._read_uia if identity_only else self._read_live_dialog,
         )
         if overlay is not None:
             if self.read_bound_native_account_id() != account:
@@ -8343,45 +8581,150 @@ class BossElectronAdapter:
             "dispatched": bool(last_route),
         }
 
-    def _safe_chat_overlay_backdrop_point(self, overlay: ResumeOverlay | None) -> tuple[int, int] | None:
-        """Compute a safe empty backdrop coordinate outside the chat resume modal/drawer (avoiding left nav & header)."""
-        if overlay is None:
+    @staticmethod
+    def _dark_mask_point(frame, bounds, dialog, *, allow_left=False):
+        """Prefer the right mask. A left mask must be strictly outside the live dialog."""
+        if not frame.get("ok") or not _bounds_available(dialog):
             return None
-        dlg_b = getattr(overlay, "dialog_bounds", None) or {}
-        if not _bounds_available(dlg_b):
+        buf = frame.get("bgra")
+        w, h = frame["width"], frame["height"]
+        if w < 400 or h < 200 or not buf or len(buf) < 4*w*h:
             return None
-        chat_doc = self._find_chat_document()
-        chat_root = chat_doc.element if isinstance(chat_doc, DocumentInfo) else chat_doc
-        doc_b = _element_bounds(chat_root) if _is_live_element(chat_root) else {}
-        if not _bounds_available(doc_b):
-            win = getattr(self, "bound_window", None)
-            if win is not None and isinstance(getattr(win, "rect", None), (list, tuple)) and len(win.rect) == 4:
-                l, t, r, b = (int(v) for v in win.rect)
-                doc_b = {"x": l, "y": t, "width": max(0, r - l), "height": max(0, b - t)}
-        if not _bounds_available(doc_b):
+        l, t, width, height = (bounds[k] for k in ("x", "y", "width", "height"))
+        # Sample across the centre, avoiding the header, footer, and navigation rails.
+        def region(x, y, bright):
+            hits = 0
+            for dy in range(-20, 21, 5):
+                for dx in range(-12, 13, 4):
+                    i = 4*((y+dy)*w+x+dx)
+                    b, g, r = buf[i:i+3]
+                    if bright:
+                        hits += min(b, g, r) > 210
+                    else:
+                        hits += 40 <= min(b, g, r) and max(b, g, r) <= 165 and max(b,g,r)-min(b,g,r) <= 32
+            return hits >= (36 if bright else 53)
+
+        left = max(l, dialog["x"])
+        right = min(l+width, dialog["x"]+dialog["width"])
+        if right-left < width*.22:
             return None
-        doc_l = int(doc_b["x"])
-        doc_t = int(doc_b["y"])
-        doc_r = doc_l + int(doc_b["width"])
-        doc_bot = doc_t + int(doc_b["height"])
-        safe_min_x = doc_l + max(150, int(doc_b["width"] * 0.24))
-        safe_min_y = doc_t + max(96, int(doc_b["height"] * 0.16))
-        safe_max_y = doc_bot - max(48, int(doc_b["height"] * 0.08))
-        if safe_max_y <= safe_min_y:
+        for fy in (.50, .43, .58):
+            y = int(h*fy)
+            sy = t+int(height*fy)
+            if not dialog["y"]+26 <= sy <= dialog["y"]+dialog["height"]-26:
+                continue
+            # A full-window wrapper can include the mask. Use the visible paper edge
+            # instead of treating the wrapper's right edge as a close button.
+            if sum(region(int(w*f), y, True) for f in (.38,.48,.58,.66)) < 2:
+                continue
+            for fx in (.86,.89,.82,.77):
+                x = int(w*fx)
+                sx = l+int(width*fx)
+                if sx < min(right+16, l+width*.84):
+                    continue
+                if region(x,y,False) and region(x-16,y,False) and region(x+16,y,False):
+                    return sx, sy
+        if not allow_left:
             return None
-        mid_y = (safe_min_y + safe_max_y) // 2
-        dlg_l = int(dlg_b["x"])
-        dlg_r = dlg_l + int(dlg_b["width"])
-        # Prefer right backdrop strip outside modal (safest, away from left nav & contact list)
-        if doc_r - dlg_r >= 32:
-            cand_x = min(doc_r - 16, dlg_r + max(18, (doc_r - dlg_r) // 2))
-            if cand_x >= safe_min_x:
-                return (cand_x, mid_y)
-        # Fallback: left backdrop strip strictly to the right of left navigation bar
-        if dlg_l - safe_min_x >= 32:
-            cand_x = max(safe_min_x + 12, dlg_l - max(18, (dlg_l - safe_min_x) // 2))
-            return (cand_x, mid_y)
+        # The sidebar or clipping on another monitor can cover the right band.
+        # Keep away from the navigation rail and require a bright inside edge.
+        for fx in (.22, .19, .16):
+            x = int(w*fx)
+            sx = l+int(width*fx)
+            if sx+max(36, int(width*.04)) >= left:
+                continue
+            for fy in (.50, .43, .58):
+                y, sy = int(h*fy), t+int(height*fy)
+                if not dialog["y"]+26 <= sy <= dialog["y"]+dialog["height"]-26:
+                    continue
+                edge = int((left-l)*w/width)+32
+                if (edge < w-16 and region(edge,y,True) and region(int(w*.5),y,True)
+                        and all(region(x+dx,y,False) for dx in (-16,0,16))):
+                    return sx, sy
         return None
+
+    @staticmethod
+    def _same_backdrop_resume(expected, current):
+        if (not expected or not current or expected.native_identity_conflict
+                or current.native_identity_conflict or expected.native_account_id != current.native_account_id
+                or expected.dialog_automation_id != current.dialog_automation_id
+                or expected.dialog_bounds != current.dialog_bounds
+                or expected.resume_anchor_id != current.resume_anchor_id):
+            return False
+        if expected.native_geek_id or current.native_geek_id:
+            return bool(expected.native_geek_id and expected.native_geek_id == current.native_geek_id)
+        if (expected.candidate_name != current.candidate_name
+                or (expected.resume_doc_url and current.resume_doc_url
+                    and expected.resume_doc_url != current.resume_doc_url)):
+            return False
+        if expected.dialog_element is not None and expected.dialog_element is current.dialog_element:
+            return True
+        try:
+            rid = tuple(expected.dialog_element.GetRuntimeId())
+            if rid and rid == tuple(current.dialog_element.GetRuntimeId()):
+                return True
+        except Exception:
+            pass
+        return same_resume_dialog_for_close(expected, current)
+
+    def dismiss_resume_backdrop(self, overlay, *, chat, cancel_check_fn=None):
+        """At most two separate, revalidated background clicks. Never double-click through a modal."""
+        win = self.bound_window
+        click = getattr(self.backend, "click_render_point", None)
+        if not win or not callable(click) or not overlay or not overlay.dialog_bounds:
+            return False
+        initial = (win.hwnd, tuple(win.rect))
+        module = "chat" if chat else "recommend"
+
+        def read():
+            if chat:
+                return self.extract_chat_resume_overlay(refresh_state=False)
+            return self.extract_resume_overlay()
+
+        def valid():
+            return (self.bound_window is not None
+                    and (self.bound_window.hwnd, tuple(self.bound_window.rect)) == initial
+                    and not (cancel_check_fn and cancel_check_fn()))
+
+        for attempt in range(2):
+            if not valid():
+                return False
+            state = self.detect_state(ax_timeout_s=.25)
+            if (not valid() or _detect_state_chat_abort_reason(state)
+                    or state.get("active_module") != module or self.detect_boss_app_error_window()
+                    or self.has_resume_rejection_prompt()):
+                return False
+            cur = read()
+            if cur is None:
+                return bool(attempt and not getattr(self.bound_layers, "resume_frame", None))
+            if not self._same_backdrop_resume(overlay, cur):
+                return False
+            l, t, r, b = initial[1]
+            bounds = dict(x=l, y=t, width=r-l, height=b-t)
+            frame = self.capture_region_frame(bounds, hwnd=win.hwnd)
+            point = self._dark_mask_point(frame, bounds, cur.dialog_bounds, allow_left=not chat)
+            if not point or not valid():
+                return False
+            # The first click may close asynchronously while PrintWindow is running.
+            if not chat:
+                state = self.detect_state(ax_timeout_s=.25)
+                if (_detect_state_chat_abort_reason(state) or state.get("active_module") != module
+                        or self.detect_boss_app_error_window() or self.has_resume_rejection_prompt()):
+                    return False
+            if not valid() or not self._same_backdrop_resume(cur, read()) or not valid():
+                return False
+            with self._noactivate_scope():
+                if not click(win.hwnd, *point):
+                    return False
+            self._sleep(.22)
+            if not valid():
+                return False
+            current = self.extract_chat_resume_overlay() if chat else self.extract_resume_overlay()
+            if current is None:
+                return True
+            if not self._same_backdrop_resume(overlay, current):
+                return False
+        return False
 
     def _send_chat_overlay_escape(self) -> bool:
         """Send background VK_ESCAPE to all direct renderers and top-level BOSS window without stealing focus."""
@@ -8432,15 +8775,17 @@ class BossElectronAdapter:
         *,
         timeout_s: float = 3.5,
         poll_interval_s: float = 0.15,
+        cancel_check_fn=None,
     ) -> bool:
         """Escalating, verified multi-strategy close for an opened chat online resume overlay/drawer.
 
         Strategies (verified after every step):
           1. Explicit / top-right geometric close button (UIA dispatch -> mixed-DPI background render click)
           2. Background VK_ESCAPE to all renderers (incl. OOP resume iframe) + top-level Chrome_WidgetWin
-          3. Fresh UIA rescan close button retry + safe outside backdrop mask click (avoiding left nav/header)
+          3. Verify the dark backdrop before each of at most two clicks (first choice without X).
         Never silently claims success while the overlay is still present.
         """
+        initial_hwnd = getattr(self.bound_window, "hwnd", None)
         cur = self.extract_chat_resume_overlay()
         if cur is None and overlay is None:
             return True
@@ -8455,55 +8800,30 @@ class BossElectronAdapter:
             self._sleep(min(wait_step, max(0.02, deadline - time.monotonic())))
             return self.extract_chat_resume_overlay()
 
-        # Strategy 1: explicit / geometric close button on live overlay (or passed overlay fallback)
-        if self._try_click_chat_overlay_close_button(cur):
+        expected = overlay or cur
+        def safe():
+            return (initial_hwnd and getattr(self.bound_window, "hwnd", None) == initial_hwnd
+                    and self._same_backdrop_resume(expected, cur)
+                    and not (cancel_check_fn and cancel_check_fn()))
+
+        if not safe():
+            return False
+        if cur.close_button is not None and self._try_click_chat_overlay_close_button(cur):
             cur = _verify_closed()
             if cur is None:
                 return True
-        if cur is not None and overlay is not None and overlay is not cur:
-            if self._try_click_chat_overlay_close_button(overlay):
-                cur = _verify_closed()
-                if cur is None:
-                    return True
+        # Preserve the existing background Escape, including for drawers without a close control.
+        if safe() and time.monotonic() < deadline and self._send_chat_overlay_escape():
+            cur = _verify_closed()
+            if cur is None:
+                return True
+        if not safe():
+            return False
+        return self.dismiss_resume_backdrop(cur, chat=True, cancel_check_fn=cancel_check_fn)
 
-        # Strategy 2: background VK_ESCAPE to all renderers + top-level window
-        if cur is not None and time.monotonic() < deadline:
-            if self._send_chat_overlay_escape():
-                cur = _verify_closed()
-                if cur is None:
-                    return True
-
-        # Strategy 3: fresh rescan close button + safe outside backdrop click + final Escape retries
-        attempt = 0
-        while cur is not None and time.monotonic() < deadline:
-            attempt += 1
-            if attempt == 1:
-                # Re-try close button on freshly rescanned overlay
-                if self._try_click_chat_overlay_close_button(cur):
-                    cur = _verify_closed()
-                    if cur is None:
-                        return True
-                # Try safe backdrop click outside the modal/drawer
-                pt = self._safe_chat_overlay_backdrop_point(cur)
-                win = getattr(self, "bound_window", None)
-                click_pt = getattr(getattr(self, "backend", None), "click_render_point", None)
-                if pt is not None and win is not None and callable(click_pt):
-                    with contextlib.suppress(Exception):
-                        if click_pt(win.hwnd, pt[0], pt[1]):
-                            cur = _verify_closed()
-                            if cur is None:
-                                return True
-            else:
-                with contextlib.suppress(Exception):
-                    self.dismiss_resume_overlay_fallback(cur)
-                self._send_chat_overlay_escape()
-                cur = _verify_closed()
-                if cur is None:
-                    return True
-
-        return self.extract_chat_resume_overlay() is None
-
-    def read_resume_accessibility(self, overlay: ResumeOverlay) -> list[tuple[str, str, bool]]:
+    def read_resume_accessibility(
+        self, overlay: ResumeOverlay, *, accept_text: Callable[[str], bool] | None = None,
+    ) -> list[tuple[str, str, bool]]:
         """Read only the scoped resume document, never sidebar controls."""
         root = overlay.resume_doc_element
         if not _is_live_element(root) or not BOSS_RESUME_URL_RE.match(overlay.resume_doc_url):
@@ -8520,6 +8840,12 @@ class BossElectronAdapter:
                 samples.append(("uia_text", text[:limit - 1], len(text) < limit))
         except Exception:
             pass
+        if samples and samples[0][2] and accept_text and accept_text(samples[0][1]):
+            return samples
+        with uia_observation(self):
+            return self._read_resume_text_nodes(root, samples)
+
+    def _read_resume_text_nodes(self, root, samples):
         nodes = iter_raw_descendants(root, walker=self._resolve_walker(), max_nodes=1200)
         names, legacy = [], []
         for node in nodes:
@@ -8601,11 +8927,25 @@ class BossElectronAdapter:
             "recommendation_card", {}
         )
         names = tuple(sel.get("required_button_names") or GREETING_BUTTON_NAMES)
-        return resolve_card_open_target(
-            card,
-            walker=self._resolve_walker(walker),
-            greeting_names=names,
-        )
+        walker = self._resolve_walker(walker)
+        if (isinstance(card, RecommendCard) and card.open_target is None
+                and hasattr(card.element, "BuildUpdatedCache") and walker is not None
+                and callable(getattr(self.backend, "live_peer", None))):
+            try:
+                with uia_observation(self) as read:
+                    root = read.bind(card.element) if read else card.element
+                    if root is not card.element:
+                        body = resolve_card_open_target(root, walker=walker, greeting_names=names)
+                        if body is not None and body is not root:
+                            target = self.backend.live_peer(body, walker)
+                            # The caller also checks the current subtree immediately before dispatch.
+                            if (_element_control_type(target) == _element_control_type(body)
+                                    and _element_name(target) == _element_name(body)
+                                    and not _element_is_offscreen(target)):
+                                return target
+            except Exception:
+                pass
+        return resolve_card_open_target(card, walker=walker, greeting_names=names)
 
     def click_resume_open_target_background(self, card: RecommendCard, target: Any) -> bool:
         """Non-focus-stealing render click on the verified isolated card body (never a Button)."""
@@ -8672,6 +9012,7 @@ class BossElectronAdapter:
         *,
         walker: Any = None,
         use_cache: bool = True,
+        resolve_actions: bool = True,
     ) -> list[RecommendCard]:
         """Extract candidate cards from Layer 2 recommend frame via RawViewWalker."""
         target = recommend_doc
@@ -8685,10 +9026,11 @@ class BossElectronAdapter:
         sel = (getattr(self, "selectors", None) or ELECTRON_SELECTORS).get("controls", {}).get("recommendation_card", {})
         names = tuple(sel.get("required_button_names") or GREETING_BUTTON_NAMES)
         account = self.read_bound_native_account_id()
+        options = dict(greeting_names=names, resolve_actions=resolve_actions)
         if use_cache:
-            cards = self._read_uia(extract_recommend_cards, root, walker=walker, greeting_names=names)
+            cards = self._read_uia(extract_recommend_cards, root, walker=walker, **options)
         else:
-            cards = extract_recommend_cards(root, walker=self._resolve_walker(walker), greeting_names=names)
+            cards = extract_recommend_cards(root, walker=self._resolve_walker(walker), **options)
         if cards and self.read_bound_native_account_id() != account:
             return []
         for card in cards:
@@ -10143,6 +10485,26 @@ class BossElectronAdapter:
                         vip_popup_close = v_node
 
         panel_open = bool(confirm_btn is not None and len(section_headers) >= 2)
+        # Only the previous-filter banner may authorize this click. A standalone
+        # “应用” elsewhere in the recommendation document is unrelated.
+        previous_prompt = next((box for _, _, text, box, _ in all_nodes
+                                if re.fullmatch(r"(?:是否)?(?:应用|沿用|使用)上次的?筛选条件[?？]?",
+                                                "".join(text.split()))), None)
+        previous_button = None
+        if panel_open and previous_prompt is not None:
+            for el, kind, label, box, _ in all_nodes:
+                if label not in ("应用", "沿用", "使用") or kind not in (CT_BUTTON, CT_TEXT, CT_GROUP, CT_HYPERLINK):
+                    continue
+                if not _element_prop(el, "CurrentIsEnabled", True):
+                    continue
+                if _bounds_available(previous_prompt) and _bounds_available(box):
+                    if (box["x"] <= previous_prompt["x"] or
+                            box["y"] > previous_prompt["y"] + previous_prompt["height"] or
+                            previous_prompt["y"] > box["y"] + box["height"]):
+                        continue
+                previous_button = el
+                if kind == CT_BUTTON:
+                    break
         if clear_btn is not None and _element_control_type(clear_btn) == CT_TEXT:
             with contextlib.suppress(Exception):
                 p = w.GetParentElement(clear_btn)
@@ -10264,6 +10626,8 @@ class BossElectronAdapter:
 
         return {
             "open": panel_open,
+            "previous_prompt": previous_prompt is not None,
+            "previous_button": previous_button,
             "scroll_targets": scroll_targets,
             "age_handles": age_row,
             "age_labels": age_labels,
@@ -10421,7 +10785,7 @@ class BossElectronAdapter:
     ) -> dict[str, Any]:
         """Stage 1: Apply wordbook ``list_filters`` via BOSS Recommend top-right「筛选」panel.
 
-        - Clicks「清除」first so residual filters from previous jobs never leak.
+        - Prefer the job-specific previous filters. Only clear when the banner is absent.
         - Applies exact Chinese labels for ``性别``, ``活跃度``, ``学历要求``, ``薪资待遇``.
         - Verify both age bounds before proceeding. Retain the independent card check.
         - Detects non-VIP grayed/intercepted ``性别`` or ``活跃度``, safely closes VIP prompts,
@@ -10445,17 +10809,6 @@ class BossElectronAdapter:
             return {"ok": False, "applied": False, "reason": "recommend_frame_missing", "vip_degraded": []}
 
         hdr = self._extract_live_recommend_header(rec_doc, walker=walker)
-        badge_count = int(hdr.get("filter_badge_count") or 0)
-        if not has_active and not force_clear and badge_count == 0:
-            return {
-                "ok": True,
-                "applied": False,
-                "cleared": False,
-                "selected": {},
-                "vip_degraded": [],
-                "reason": "all_unlimited_no_residual",
-            }
-
         filter_btn = hdr.get("filter_button")
         if not _is_live_element(filter_btn):
             if not has_active:
@@ -10479,6 +10832,26 @@ class BossElectronAdapter:
             panel = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
         if not panel["open"]:
             return {"ok": False, "applied": False, "reason": "filter_panel_open_timeout", "vip_degraded": []}
+
+        if panel.get("previous_prompt"):
+            failure = {"ok": False, "applied": False, "cleared": False, "vip_degraded": []}
+            previous = panel.get("previous_button")
+            if not _is_live_element(previous) or not self._click_filter_control(previous, walker=walker):
+                return {**failure, "reason": "上次筛选条件应用失败"}
+            for step in ("应用", "确定"):
+                until = monotonic_fn() + min(2.5, max(0.6, float(timeout_s) * 0.45))
+                while True:
+                    sleep_fn(max(0.08, float(poll_interval_s)))
+                    panel = self._scan_recommend_filter_panel(rec_doc.element, walker=walker)
+                    if not panel["open"]:
+                        return {"ok": True, "applied": True, "cleared": False, "selected": {},
+                                "reason": "previous_filters_applied", "vip_degraded": []}
+                    if step == "应用" and not panel.get("previous_prompt"):
+                        break
+                    if monotonic_fn() >= until:
+                        return {**failure, "reason": f"未能确认上次筛选条件已{step}"}
+                if not self._click_filter_control(panel.get("confirm_button"), walker=walker):
+                    return {**failure, "reason": "上次筛选条件确认失败"}
 
         cleared = False
         if _is_live_element(panel.get("clear_button")):
@@ -11161,7 +11534,7 @@ class BossElectronAdapter:
         UIA callbacks.  Scrolling prefers ``ScrollPattern`` (percent, viewport-sized steps) and falls
         back to ``ScrollItemPattern`` on the next hidden card, both zero-focus-steal.
         """
-        from job_paging import PagedJobReader, PageObservation, PagingConfig, next_percent_step
+        from job_paging import PagedJobReader, PageObservation, PagingConfig, job_identity_key, next_percent_step
 
         def observe_doc(current: DocumentInfo) -> tuple[list[dict[str, Any]], list[tuple[Any, bool]]]:
             sink: list[tuple[Any, bool]] = []
@@ -11280,7 +11653,7 @@ class BossElectronAdapter:
                 previous: tuple[str, ...] | None = None
                 for _ in range(15):
                     cards, st["sink"] = observe_doc(st["doc"])
-                    sig = tuple(str(c.get("key") or c.get("title")) for c in cards)
+                    sig = tuple(job_identity_key(c) for c in cards)
                     if sig == previous or not wheel_scroll(120, 10):
                         break
                     previous = sig
@@ -11365,6 +11738,7 @@ class BossElectronAdapter:
                                      and not (result.reason == "stagnant" and st["pattern"] is not None)),
                     "elapsed_ms": int(result.elapsed_s * 1000),
                     "count": len(result.jobs),
+                    "subtitle_fragments": result.subtitle_fragments,
                 }
             )
         if st["blocked"]:
@@ -11381,6 +11755,7 @@ class BossElectronAdapter:
         include_data_dropdown: bool = True,
         wait_seconds: float = 2.5,
         confirm_management: bool = False,
+        visual_fallback: bool = False,
         trace: Callable[[str], None] | None = None,
     ) -> dict[str, Any]:
         """Fetch all published jobs from the currently logged-in BOSS Electron account.
@@ -11396,6 +11771,10 @@ class BossElectronAdapter:
            top-right「全部职位」dropdown as a fallback.
         4. Fallback: Recommend job selector dropdown or active recommend header.
         """
+        from job_ocr import VisualReadError
+
+        visual_fallback = visual_fallback and allow_navigation and not include_closed
+        confirm_management = confirm_management or visual_fallback
         fetch_started = self._monotonic()
         def mark(stage, **fields):
             if trace:
@@ -11518,8 +11897,53 @@ class BossElectronAdapter:
         expected_rows = 0
         management_confirmed = False
 
+        def read_visual(doc):
+            from job_ocr import read_visual_jobs, recognize
+
+            def live_bounds():
+                if self._monotonic() - fetch_started > 51:
+                    raise VisualReadError("budget")
+                fresh = self.discover_documents(win.hwnd, timeout_s=0.35)
+                if unsafe(fresh):
+                    raise VisualReadError("blocked")
+                current = _find_job_list_doc(fresh)
+                if not current or current.is_offscreen or current.url != doc.url:
+                    raise VisualReadError("page_lost")
+                bounds = _element_bounds(current.element)
+                if not _bounds_available(bounds):
+                    raise VisualReadError("missing_bounds")
+                return bounds
+
+            def scroll(delta, notches):
+                bounds = live_bounds()
+                result = backend.scroll_render_point_wheel(
+                    win.hwnd, bounds["x"] + bounds["width"] // 2, bounds["y"] + bounds["height"] // 2,
+                    delta=delta, notches=notches,
+                )
+                if not result.get("ok"):
+                    raise VisualReadError("scroll_failed")
+                self._sleep(0.45)
+
+            def snapshot():
+                return recognize(self.capture_region_frame(live_bounds(), hwnd=win.hwnd))
+
+            mark("ocr_start")
+            try:
+                return read_visual_jobs(snapshot, scroll, mark)
+            except VisualReadError:
+                raise
+            except Exception as err:
+                mark("ocr_error", error=type(err).__name__)
+                raise VisualReadError("reader_failed") from err
+
         def read_cards(doc):
-            nonlocal expected_rows
+            nonlocal expected_rows, management_confirmed
+            if visual_fallback:
+                cards, pages = read_visual(doc)
+                paging_meta.update(complete=True, method="visual_ocr", pages=pages)
+                management_confirmed = True
+                mark("ocr_verified", jobs=len(cards), pages=pages)
+                return cards
             from job_paging import PagingConfig
             mark("scan_cards")
             with uia_observation(self):
@@ -11541,6 +11965,7 @@ class BossElectronAdapter:
                 trace_page=mark if trace else None,
             )
             mark("snapshot", parsed=len(cards), active=sum(is_open_boss_job(c) for c in cards),
+                 subtitle_fragments=paging_meta.get("subtitle_fragments", 0),
                  clipped=sum(str(c.get("title") or "").endswith(("…", "...")) for c in cards),
                  pages=paging_meta.get("pages", 0), reason=paging_meta.get("reason", "empty"),
                  complete=paging_meta.get("complete", False), scrolls=len(paging_meta.get("scroll_calls", [])))
@@ -11642,12 +12067,14 @@ class BossElectronAdapter:
                                         sources_used.append("job_management")
                                     if confirm_management or any(item.get("metrics_complete") for item in found):
                                         break
+                    except VisualReadError:
+                        raise
                     except Exception as err:
                         mark("navigation_error", error=type(err).__name__)
 
             # Keep the same job page open until two independent UIA snapshots agree.
             # Re-entering from chat between reads can discard the still-loading job frame.
-            if confirm_management and job_list_items and win is not None and backend is not None:
+            if confirm_management and not management_confirmed and job_list_items and win is not None and backend is not None:
                 from job_paging import _confirmed_job_set
 
                 def snapshot():
@@ -11662,7 +12089,7 @@ class BossElectronAdapter:
                 for delay in (0.55, 0.8, 1.2):
                     # A slow first scan leaves too little of the worker's 60 s budget
                     # for another scan. Let the parent compare two complete visits.
-                    if previous and self._monotonic() - fetch_started >= 26.0:
+                    if (previous or paging_meta.get("complete")) and self._monotonic() - fetch_started >= 26.0:
                         mark("verify_next_worker")
                         break
                     # Clipped names need ID-based enrichment and another full worker read.
@@ -11751,6 +12178,13 @@ class BossElectronAdapter:
                                     break
                         except Exception:
                             pass
+        except VisualReadError as err:
+            mark("ocr_rejected", reason=str(err))
+            if str(err) == "blocked":
+                return {"ok": False, "code": "boss_operation_blocked", "jobs": []}
+            return {"ok": False, "code": "job_ocr_unverified", "jobs": [], "total_count": 0,
+                    "paging": {"method": "visual_ocr", "complete": False, "reason": str(err)},
+                    "message": "视觉 OCR 未能核对完整岗位和三项数据，请在 BOSS 职位管理中确认在招列表后重试。"}
         finally:
             if navigated and not unsafe(self.discover_documents(win.hwnd, timeout_s=0.25)):
                 mark("restore", module=prev_module)
@@ -13102,6 +13536,11 @@ class BossElectronAdapter:
             and (not target.get("require_unread") or row.get("is_unread"))
         ]
         window = self.bound_window
+        if target.get("_recovery") and sum(
+            (row.get("candidate_name"), row.get("job_title")) ==
+            (target["candidate_name"], target["job_title"]) for row in rows
+        ) != 1:
+            return False, None
         if len(matches) != 1 or window is None:
             return False, None
         if matches[0].get("is_selected") is not False or matches[0].get("identity_ambiguous"):
@@ -13304,13 +13743,26 @@ class BossElectronAdapter:
             close_fn = getattr(self, "close_chat_online_resume", None)
             if not callable(extract_fn) or not callable(close_fn):
                 return False
+            if has_resume_frame:
+                fallback_block.update(ok=False, reason="conversation_open_failed",
+                                      detail_reason="resume_overlay_blocked")
             with contextlib.suppress(Exception):
                 try:
                     ov = extract_fn(refresh_state=False)
                 except TypeError:
                     ov = extract_fn()
                 if ov is not None:
-                    return bool(close_fn(ov, timeout_s=2.5))
+                    if cancel_check_fn and cancel_check_fn():
+                        fallback_block.update(ok=False, reason="cancelled:before_overlay_close")
+                        return False
+                    kwargs = {}
+                    if getattr(close_fn, "__func__", None) is BossElectronAdapter.close_chat_online_resume:
+                        kwargs["cancel_check_fn"] = cancel_check_fn
+                    fallback_block.update(ok=False, reason="conversation_open_failed",
+                                          detail_reason="resume_overlay_blocked")
+                    if close_fn(ov, timeout_s=2.5, **kwargs):
+                        fallback_block.clear()
+                        return True
             return False
 
         def _dialog_shows_overlay_obstruction(dialog: dict[str, Any]) -> bool:
@@ -13339,8 +13791,12 @@ class BossElectronAdapter:
             abort = _detect_state_chat_abort_reason(state)
             if abort is not None:
                 return {"ok": False, "reason": abort}
-            if not attempt and _maybe_clear_lingering_resume_overlay(force_scan=False):
+            if not overlay_rescue_done and _maybe_clear_lingering_resume_overlay(force_scan=False):
                 overlay_rescue_done = True
+                clicked = was_selected = False
+                baseline = None
+            if fallback_block:
+                return fallback_block
             retry_coordinate = bool(attempt and clicked and not click_points and pane_unchanged
                                     and not was_selected)
             if retry_coordinate or (not clicked and not was_selected):
@@ -13354,6 +13810,8 @@ class BossElectronAdapter:
                             if _maybe_clear_lingering_resume_overlay(force_scan=True):
                                 overlay_rescue_done = True
                                 initial = self.read_current_chat_dialog(known_job_titles=known_job_titles)
+                        if fallback_block:
+                            return fallback_block
                         baseline = pane_identity(initial)
                         prefer_coordinate = (
                             initial.get("ok") and baseline is not None
@@ -13390,6 +13848,7 @@ class BossElectronAdapter:
             # interval. Budget each verification phase from the dispatch.
             can_retry = not attempt and clicked and not click_points and not was_selected
             deadline = self._monotonic() + (phase_timeout if can_retry or attempt else switch_timeout)
+            late_read = False
             while True:
                 cancel = cancel_check_fn() if cancel_check_fn is not None else None
                 if cancel:
@@ -13431,6 +13890,16 @@ class BossElectronAdapter:
                         return {"ok": False, "reason": "conversation_mismatch", "detail_reason": reason}
                 remaining = deadline - self._monotonic()
                 if remaining <= 0:
+                    # A slow UIA pass can consume the whole budget during pane replacement.
+                    # Make one final read with the same identity gates, never a blind second click.
+                    if (not late_read and not can_retry and (clicked or was_selected)
+                            and reason in ("no_open_chat_dialog", "chat_document_missing",
+                                           "conversation_not_opened", "dialog_unavailable",
+                                           "conversation_identity_incomplete", "chat_editor_missing",
+                                           "missing_job_identity")):
+                        late_read = True
+                        self._sleep(.18)
+                        continue
                     break
                 self._sleep(min(max(0.05, float(poll_interval_s)), remaining))
             if not can_retry:
@@ -13448,6 +13917,8 @@ class BossElectronAdapter:
                 break
             attempt += 1
 
+        if fallback_block:
+            return fallback_block
         diagnostics = dict(last_dialog.get("chat_diagnostics") or {})
         diagnostics["click_points"] = click_points
         diagnostics["uia_action_dispatched"] = uia_action_dispatched
@@ -14587,6 +15058,7 @@ class BossElectronAdapter:
         locked_conv_id = str(expected_conversation_id or "").strip()
         locked_row_id = str(expected_selected_row_id or "").strip()
         locked_messages = expected_messages
+        initial_messages = None
         last_receipt_dialog: dict[str, Any] | None = None
         native_identity = {
             "expected_native_conv_id": expected_native_conv_id,
@@ -14638,6 +15110,8 @@ class BossElectronAdapter:
         ) -> tuple[bool, str]:
             if latest_turn_recalled(dialog):
                 return False, "message_recalled"
+            if not receipt and initial_messages is not None and _chat_message_identity(dialog) != initial_messages:
+                return False, "chat_turn_changed"
             observed = _chat_native_expectations(dialog)
             if any(expected and observed.get(key) and observed[key] != expected
                    for key, expected in (expected_row_identity or {}).items()):
@@ -14650,6 +15124,15 @@ class BossElectronAdapter:
                 return False, reason
             if (locked_conv_id.startswith("boss-conv-") or locked_row_id.startswith("boss-conv-")
                     or (not locked_row_id and native_identity["expected_native_conv_id"])):
+                # A stable conversation ID does not imply an unchanged turn.
+                # The generation history can include older off-screen messages.
+                if not receipt and locked_messages is not None:
+                    live = _chat_message_identity(dialog)
+                    common = min(len(live), len(locked_messages))
+                    if bool(live) != bool(locked_messages) or any(
+                        not _msg_entry_matches(locked_messages[-i], live[-i]) for i in range(1, common + 1)
+                    ):
+                        return False, "chat_turn_changed"
                 return True, "ok"
             if locked_row_id and dialog.get("selected_row_id") != locked_row_id and not allow_row_refresh:
                 return False, "conversation_id_mismatch"
@@ -14759,6 +15242,8 @@ class BossElectronAdapter:
             if dialog.get("closed"):
                 return {"ok": False, "reason": "conversation_closed", "sent_texts": sent_texts}
 
+            if not idx and locked_messages is None:
+                initial_messages = _chat_message_identity(dialog)
             late_row_refresh = (
                 last_receipt_dialog is not None
                 and can_refresh_selected_row(last_receipt_dialog, dialog)
@@ -14807,11 +15292,22 @@ class BossElectronAdapter:
 
             before_msgs = list(dialog.get("messages") or [])
             target_norm = _normalize_chat_editor_text(text)
+            # Chromium exposes a wrapped bubble as several text nodes joined
+            # by newlines. Match the entire message, never a substring.
+            def receipt_matches(raw):
+                value = _normalize_chat_editor_text(raw)
+                return value == target_norm or (
+                    "\n" in value and target_norm in (
+                        "".join(part.strip() for part in value.splitlines()),
+                        " ".join(value.split()),
+                    )
+                )
+
             before_exact_recruiter = sum(
                 1
                 for m in before_msgs
                 if m.get("role") == "recruiter"
-                and _normalize_chat_editor_text(str(m.get("text") or "")) == target_norm
+                and receipt_matches(m.get("text"))
             )
 
             group_editor = _element_control_type(editor) == CT_GROUP
@@ -14863,8 +15359,9 @@ class BossElectronAdapter:
 
                 current_draft_norm = _normalize_chat_editor_text(str(refreshed.get("draft") or ""))
                 if (
-                    _is_live_element(refreshed.get("send_button"))
+                    _chat_submit_ready(refreshed.get("send_button"))
                     and current_draft_norm == target_norm
+                    and not refreshed.get("draft_conflict")
                 ):
                     break
                 alt_zero_writer = getattr(
@@ -14911,7 +15408,10 @@ class BossElectronAdapter:
                     draft_deadline = max(draft_deadline, monotonic_fn() + 1.0)
                 remaining = draft_deadline - monotonic_fn()
                 if remaining <= 0:
-                    return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": sent_texts}
+                    return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": sent_texts,
+                            "receipt_state": "draft_conflict" if refreshed.get("draft_conflict") else
+                                             "submit_disabled" if current_draft_norm == target_norm else
+                                             "draft_mismatch" if current_draft_norm else "draft_empty"}
                 sleep_fn(min(0.08, remaining))
 
             if locked_row_id or any(native_identity.values()):
@@ -14923,7 +15423,7 @@ class BossElectronAdapter:
                 if not refreshed.get("ok") or not matched or refreshed.get("closed"):
                     return {"ok": False, "reason": "conversation_changed_before_submit",
                             "detail_reason": reason, "sent_texts": list(sent_texts)}
-                if (not _is_live_element(refreshed.get("send_button"))
+                if (refreshed.get("draft_conflict") or not _chat_submit_ready(refreshed.get("send_button"))
                         or _normalize_chat_editor_text(str(refreshed.get("draft") or "")) != target_norm):
                     return {"ok": False, "reason": "chat_editor_write_failed", "sent_texts": list(sent_texts)}
             live_send_btn = refreshed["send_button"]
@@ -14935,15 +15435,23 @@ class BossElectronAdapter:
                 with self._noactivate_scope():
                     _invoke_chat_submit(live_send_btn)
             except BossElectronError as exc:
-                if not str(exc).startswith("uia3_action_dispatch_failed"):
+                # Only fall back if UIA never attempted delivery. A slow or
+                # throwing provider may have sent already, so never click again.
+                if str(exc).startswith("uia3_no_supported_action_pattern"):
+                    win = getattr(self, "bound_window", None)
+                    direct = getattr(getattr(self, "backend", None), "click_chat_point_direct", None)
+                    if not win or not callable(direct):
+                        return {"ok": False, "reason": "chat_submit_unavailable", "sent_texts": sent_texts}
+                    with contextlib.suppress(Exception):
+                        direct(win.hwnd, live_send_btn)
+                elif not str(exc).startswith("uia3_action_dispatch_failed"):
                     return {"ok": False, "reason": "chat_submit_unavailable", "sent_texts": sent_texts}
-                # A provider can report failure after sending. Only poll for a receipt.
 
             # Verify send receipt strictly: must observe same conversation + cleared draft + genuine new recruiter bubble
             deadline = monotonic_fn() + max(0.3, float(receipt_timeout_s))
             confirmed = False
             poll_attempts = 0
-            retried_click_submit = False
+            receipt_state = "dialog_unavailable"
             try:
                 while True:
                     sleep_fn(min(max(0.05, float(poll_interval_s)), max(0.05, deadline - monotonic_fn())))
@@ -14976,22 +15484,28 @@ class BossElectronAdapter:
                             1
                             for m in msgs_after
                             if m.get("role") == "recruiter"
-                            and _normalize_chat_editor_text(str(m.get("text") or "")) == target_norm
+                            and receipt_matches(m.get("text"))
                         )
                         prior_aid_ids = {
                             message_id for message_id, _, _ in submitted_messages if message_id.startswith("aid:")
                         }
                         has_appended_receipt = transcript_ok and any(
                             role == "recruiter"
-                            and _normalize_chat_editor_text(body) == target_norm
+                            and receipt_matches(body)
                             and (not message_id.startswith("aid:") or message_id not in prior_aid_ids)
                             for message_id, role, body in appended_messages
+                        )
+                        receipt_state = (
+                            "draft_not_cleared" if draft_after else
+                            "transcript_changed" if not transcript_ok else
+                            "bubble_mismatch" if appended_messages else "bubble_not_visible"
                         )
                         if not draft_after and (after_exact_recruiter > before_exact_recruiter or has_appended_receipt):
                             if row_refresh:
                                 if not has_appended_receipt:
                                     return {
                                         "ok": False, "reason": "send_receipt_unconfirmed",
+                                        "receipt_state": "row_refresh_unverified", "receipt_polls": poll_attempts,
                                         "pending_verification": True, "submit_unconfirmed": True,
                                         "sent_texts": list(sent_texts),
                                     }
@@ -15001,8 +15515,14 @@ class BossElectronAdapter:
                             ):
                                 # The list can repaint after the bubble has already been confirmed.
                                 last_receipt_dialog = after
+                            # If another message arrived with this receipt,
+                            # the remaining generated segments are already stale.
+                            interrupted = (not transcript_ok or len(appended_messages) != 1
+                                           or not has_appended_receipt)
                             if locked_messages is not None:
                                 locked_messages = observed_messages
+                            else:
+                                initial_messages = observed_messages
                             confirmed = True
                             sent_texts.append(text)
                             gate_after_confirm = _check_abort_gates()
@@ -15016,23 +15536,13 @@ class BossElectronAdapter:
                                     m["native_id"] for m in after.get("archive_messages", ())
                                     if m.get("native_id") and m["native_id"] not in before_ids
                                     and m["role"] == "recruiter" and m["kind"] == "text"
-                                    and _normalize_chat_editor_text(m["text"]) == target_norm
+                                    and receipt_matches(m["text"])
                                 ]
                                 on_archive_receipt(after, tuple(matching_ids) if len(matching_ids) == 1 else ())
+                            if interrupted:
+                                return {"ok": False, "reason": "chat_turn_changed",
+                                        "sent_texts": list(sent_texts)}
                             break
-                        if (
-                            not retried_click_submit
-                            and poll_attempts >= 2
-                            and _normalize_chat_editor_text(draft_after) == target_norm
-                            and not has_appended_receipt
-                            and _is_live_element(after.get("send_button"))
-                        ):
-                            win = getattr(self, "bound_window", None)
-                            click_direct = getattr(getattr(self, "backend", None), "click_chat_point_direct", None)
-                            if win is not None and callable(click_direct):
-                                retried_click_submit = True
-                                with contextlib.suppress(Exception):
-                                    click_direct(win.hwnd, after["send_button"])
                     elif str(after.get("reason") or "").startswith("conversation_"):
                         return {
                             "ok": False, "reason": "conversation_changed_during_send",
@@ -15045,11 +15555,14 @@ class BossElectronAdapter:
                         gate_poll["pending_verification"] = True
                         gate_poll["submit_unconfirmed"] = True
                         return gate_poll
-                    if monotonic_fn() >= deadline:
+                    # One slow UIA read can exhaust the entire timeout. Give
+                    # the renderer another read, without submitting again.
+                    if monotonic_fn() >= deadline and poll_attempts >= 2:
                         break
-            except Exception:
+            except Exception as exc:
                 return {
                     "ok": False, "reason": "send_receipt_unconfirmed",
+                    "receipt_state": "read_error_" + type(exc).__name__, "receipt_polls": poll_attempts,
                     "pending_verification": True, "submit_unconfirmed": True,
                     "sent_texts": list(sent_texts),
                 }
@@ -15057,6 +15570,7 @@ class BossElectronAdapter:
             if not confirmed:
                 return {
                     "ok": False, "reason": "send_receipt_unconfirmed",
+                    "receipt_state": receipt_state, "receipt_polls": poll_attempts,
                     "pending_verification": True, "submit_unconfirmed": True,
                     "sent_texts": list(sent_texts),
                 }
@@ -15576,12 +16090,18 @@ def _read_chat_editor_raw(editor: Any, *, walker: Any = None) -> str:
     return ""
 
 
+def _chat_submit_ready(element: Any) -> bool:
+    return (_is_live_element(element) and not _element_is_offscreen(element)
+            and bool(_element_prop(element, "CurrentIsEnabled", True))
+            and not {"disabled", "is-disabled", "btn-disabled"}.intersection(_element_class_name(element).split()))
+
+
 def _invoke_chat_submit(element: Any) -> dict[str, Any]:
     """Invoke BOSS chat Send button — prefers zero-focus LegacyIAccessiblePattern (10018) before InvokePattern (10000)."""
     if element is None:
         raise BossElectronError("chat_submit_element_none")
     assert_safe_action_target(element)
-    return dispatch_uia3_action(element, retry_after_dispatch=True)
+    return dispatch_uia3_action(element, retry_after_dispatch=False)
 
 
 _PLACEHOLDER_CHAT_CANDIDATE_NAMES: frozenset[str] = frozenset({"当前候选人", "候选人", "未知候选人"})
@@ -16579,24 +17099,71 @@ def extract_chat_conversations(
     return _finalize_chat_conversation_identities(extracted)[:max_items]
 
 
+def _chat_send_control(area: Any, walker: Any) -> Any | None:
+    """Accept a unique Send control, never a substring from chat text."""
+    def is_send(node):
+        if _element_control_type(node) not in (CT_BUTTON, CT_GROUP) or _element_is_offscreen(node):
+            return False
+        name = _element_name(node).strip()
+        if name and name != "发送":
+            return False
+        labels = [n for n in iter_raw_children(node, walker) if not _element_is_offscreen(n)]
+        if not labels:
+            return name == "发送"
+        return (len(labels) == 1 and _element_control_type(labels[0]) == CT_TEXT
+                and _element_name(labels[0]).strip() == "发送")
+
+    if is_send(area):
+        return area
+    matches = [node for node in iter_raw_children(area, walker) if is_send(node)]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _match_group_chat_composer(
     group: Any, bounds: dict[str, int], *, walker: Any,
 ) -> tuple[Any, Any] | None:
-    """Recognize the plain Chromium Group layout by its editor and Send siblings."""
+    """Match Chromium's editor and Send siblings relative to their own container."""
     children = [node for node in iter_raw_children(group, walker) if not _element_is_offscreen(node)]
-    if len(children) != 2 or any(_element_control_type(node) != CT_GROUP for node in children):
+    if len(children) == 3 and (
+        "chat-toolbar" in _element_class_name(children[0]).split()
+        or _element_prop(children[0], "CurrentAriaRole", "") == "toolbar"
+    ):
+        children = children[1:]
+    if len(children) != 2:
         return None
     editor, send_area = children
-    editor_bounds = _element_bounds(editor)
-    send_bounds = _element_bounds(send_area)
-    if not (
-        editor_bounds["x"] == bounds["x"] and editor_bounds["y"] == bounds["y"]
-        and editor_bounds["width"] >= bounds["width"] * 0.9
-        and bounds["height"] * 0.4 <= editor_bounds["height"] < bounds["height"]
-        and 0 < send_bounds["width"] <= bounds["width"] * 0.35
-        and send_bounds["x"] >= bounds["x"] + bounds["width"] * 0.55
-        and send_bounds["y"] >= bounds["y"]
-    ):
+    if (_element_control_type(editor) not in (CT_GROUP, CT_EDIT)
+            or _element_control_type(send_area) not in (CT_GROUP, CT_BUTTON, CT_PANE)
+            or "搜索" in _element_name(editor)
+            or _element_prop(editor, "CurrentAriaRole", "") == "searchbox"):
+        return None
+    eb = _element_bounds(editor)
+    sb = _element_bounds(send_area)
+    w, h = bounds["width"], bounds["height"]
+    dx, dy = eb["x"] - bounds["x"], eb["y"] - bounds["y"]
+    # A scaled footer can span the full editor. Only use the nested button's
+    # geometry when it is unique, visible and contained in that footer.
+    button = _chat_send_control(send_area, walker)
+    if button is None:
+        return None
+    if sb["width"] > w*.55 or sb["x"] < bounds["x"]+w*.43:
+        bb = _element_bounds(button)
+        if (button is send_area or sb["x"] < bounds["x"]-3
+                or sb["x"]+sb["width"] > bounds["x"]+w+6
+                or bb["height"] <= 0 or bb["x"] < sb["x"]-3 or bb["y"] < sb["y"]-3
+                or bb["x"]+bb["width"] > sb["x"]+sb["width"]+6
+                or bb["y"]+bb["height"] > min(sb["y"]+sb["height"], bounds["y"]+h)+6):
+            return None
+        sb = bb
+    # DPI rounding, CSS padding and a wrapped toolbar change the offsets.
+    # The editor must span the panel with a smaller action area on the lower right.
+    if not (w > 0 and h > 0 and -3 <= dx <= max(6, w*.09) and -3 <= dy <= max(6, h*.30)
+            and w*.72 <= eb["width"] <= w+4 and dx+eb["width"] <= w+6
+            and h*.25 <= eb["height"] <= h+3 and dy+eb["height"] <= h+6
+            and 0 < sb["width"] <= w*.55
+            and bounds["x"]+w*.43 <= sb["x"] <= bounds["x"]+w
+            and sb["x"]+sb["width"] <= bounds["x"]+w+6
+            and eb["y"]+eb["height"]*.4 <= sb["y"] <= bounds["y"]+h+3):
         return None
     for node in iter_raw_children(editor, walker):
         n_ct = _element_control_type(node)
@@ -16607,13 +17174,7 @@ def _match_group_chat_composer(
         ):
             continue
         return None
-    for button in iter_raw_children(send_area, walker):
-        if _element_control_type(button) not in (CT_BUTTON, CT_GROUP) or _element_is_offscreen(button):
-            continue
-        labels = iter_raw_children(button, walker)
-        if len(labels) == 1 and _element_control_type(labels[0]) == CT_TEXT and _element_name(labels[0]).strip() == "发送":
-            return editor, button
-    return None
+    return editor, button
 
 
 _CHAT_TITLE_NAME_CLASSES = {"name-box", "geek-name", "name-text"}
@@ -17010,6 +17571,9 @@ def _visible_chat_title_paths(document: Any, bounds: dict[str, int], *, walker: 
     right = bounds["x"] + bounds["width"]
     top = bounds["y"]
     bottom = top + bounds["height"] * 0.18
+    # Keep the normal name band. The extra strip is only eligible for a
+    # labelled position in the same compact header as the proven name.
+    scan_bottom = top + bounds["height"] * 0.30
     queue = deque((node,) for node in iter_raw_children(document, walker))
     for _ in range(1800):
         if not queue:
@@ -17028,9 +17592,9 @@ def _visible_chat_title_paths(document: Any, bounds: dict[str, int], *, walker: 
         if ct == CT_PANE and not is_title and top <= y and y + box["height"] <= bottom:
             continue
         if box["width"] > 0 and box["height"] > 0:
-            if x + box["width"] <= left or x >= right or y > bottom or y + box["height"] <= top:
+            if x + box["width"] <= left or x >= right or y > scan_bottom or y + box["height"] <= top:
                 continue
-            if left <= x < right and top <= y <= bottom:
+            if left <= x < right and top <= y <= scan_bottom:
                 yield path, box, ct, classes, " ".join(_element_name(node).split())
                 if classes & _CHAT_TITLE_NAME_CLASSES:
                     # The name reader owns this subtree, including clickable wrappers.
@@ -17041,7 +17605,9 @@ def _visible_chat_title_paths(document: Any, bounds: dict[str, int], *, walker: 
 def _read_chat_panel_header(
     document: Any, bounds: dict[str, int], *, walker: Any,
 ) -> tuple[str, str, str, set[str], set[str], int] | None:
-    visible = list(_visible_chat_title_paths(document, bounds, walker=walker))
+    title_bottom = bounds["y"] + bounds["height"] * 0.18
+    scanned = list(_visible_chat_title_paths(document, bounds, walker=walker))
+    visible = [item for item in scanned if item[1]["y"] <= title_bottom]
     text_nodes = [(path, box, label) for path, box, ct, _, label in visible if ct == CT_TEXT and label]
 
     name = job = ""
@@ -17085,9 +17651,41 @@ def _read_chat_panel_header(
             name_path = path
             break
         owned = {}
+    # At high scaling the last profile line may fall below the usual title
+    # band. Never promote arbitrary messages or labels from an adjacent pane.
+    if not job and name_path:
+        for depth, parent in enumerate(name_path[:-1]):
+            pb = _element_bounds(parent)
+            if (_element_control_type(parent) != CT_GROUP
+                    or pb["x"] < bounds["x"] + bounds["width"] * .18
+                    or pb["width"] < bounds["width"] * .22 or pb["height"] <= 0
+                    or pb["y"] < bounds["y"]-3
+                    or pb["y"]+pb["height"] > bounds["y"]+bounds["height"]*.35):
+                continue
+            below = [(path, b, label) for path, b, ct, _, label in scanned
+                     if len(path) > depth and path[depth] is parent and ct == CT_TEXT and label
+                     and title_bottom < b["y"] and b["y"]+b["height"] <= pb["y"]+pb["height"]+3
+                     and pb["x"] <= b["x"] and b["x"]+b["width"] <= pb["x"]+pb["width"]+3]
+            positions = {}
+            for path, b, label in below:
+                if match := _CHAT_POSITION_CARD_RE.fullmatch(label):
+                    positions[match[1].strip()] = (path, "header_position_card")
+                elif label.rstrip("：:") in ("沟通职位", "沟通的职位"):
+                    nearby = [(other["x"], text, child) for child, other, text in below
+                              if -2 <= other["x"] - b["x"] - b["width"] <= max(12, b["height"]*2)
+                              and abs(other["y"] - b["y"]) <= max(4, b["height"]//2)]
+                    closest = min((x for x, _, _ in nearby), default=None)
+                    for x, text, child in nearby:
+                        if x == closest:
+                            positions[text] = (child, "header_label")
+            if len(positions) > 1:
+                return None
+            if positions:
+                job, (positioned_job_path, source) = positions.popitem()
+            break
     if not job:
         for _, box, label in top_texts:
-            if label.rstrip("：:") != "沟通职位":
+            if label.rstrip("：:") not in ("沟通职位", "沟通的职位"):
                 continue
             candidates = [
                 (other["x"], text, path) for path, other, text in top_texts
@@ -17101,8 +17699,8 @@ def _read_chat_panel_header(
 
     # Ancestors can identify the selected field. Siblings elsewhere in the
     # header (menus, separate panels) cannot vouch for the open conversation.
-    title_bottom = bounds["y"] + bounds["height"] * 0.18
-    title_boxes = [box for path, box, _, _, _ in visible if path is name_path or path is job_path]
+    title_boxes = [box for path, box, _, _, _ in scanned
+                   if path is name_path or path is job_path or path is positioned_job_path]
     # On classless Chromium pages the profile contains a separate work-history
     # List beside the job label. Its enclosing header ends below both fields.
     # Do not let that List compete with the conversation transcript.
@@ -17110,7 +17708,7 @@ def _read_chat_panel_header(
         if name_node is not job_node:
             break
         box = _element_bounds(name_node)
-        if (box["x"] >= bounds["x"] + bounds["width"] * 0.30 and box["height"] > 0
+        if (box["x"] >= bounds["x"] + bounds["width"] * 0.18 and box["height"] > 0
                 and box["y"] + box["height"] <= bounds["y"] + bounds["height"] * 0.35):
             title_boxes.append(box)
     scope = name_path
@@ -17144,6 +17742,15 @@ def _read_chat_panel_header(
     return name, job, source, ids, candidate_ids, header_bottom
 
 
+def _chat_history_aligned(box: dict[str, int], doc: dict[str, int], editor: dict[str, int]) -> bool:
+    """A wide window may put the message pane left of the usual 30% split."""
+    margin = max(6, doc["width"] * .035)
+    return (editor["height"] > 0 and box["width"] >= doc["width"] * .30
+            and box["x"] >= doc["x"] + doc["width"] * .15
+            and abs(box["x"] - editor["x"]) <= margin
+            and abs(box["x"] + box["width"] - editor["x"] - editor["width"]) <= margin)
+
+
 def _chat_message_rows(
     transcript: _ChatTranscriptScope, doc: dict[str, int], header_bottom: int, editor: dict[str, int],
 ) -> tuple[list[Any], list[tuple[dict[str, int], str, Any]], dict[str, int], Any]:
@@ -17168,7 +17775,8 @@ def _chat_message_rows(
         # A visible intersection anchors the list. Other visible rows may be
         # partially scrolled behind the header; their position cannot veto it.
         boxes = [box] if box["width"] > 0 and box["height"] > 0 else map(_element_bounds, rows)
-        in_body = any(b["width"] > 0 and b["height"] > 0 and left <= b["x"] < right
+        in_body = any(b["width"] > 0 and b["height"] > 0 and b["x"] < right
+                      and (left <= b["x"] or _chat_history_aligned(b, doc, editor))
                       and b["y"] < bottom and b["y"] + b["height"] > header_bottom for b in boxes)
         if not collection.bubbles and not in_body and not (declared_history and not rows):
             continue
@@ -17222,6 +17830,9 @@ def extract_current_chat_dialog(
     candidate_ids: set[str] = set()
     pane_geek_ids: set[str] = set()
     group_composers: list[tuple[Any, Any]] = []
+    composer_regions = 0
+    composer_shapes = []
+    editor_kind = "none"
     time_text_nodes: list[tuple[dict[str, int], str, Any]] = []
 
     transcript = _ChatTranscriptScope(
@@ -17254,26 +17865,35 @@ def extract_current_chat_dialog(
                     if len(token_candidate) >= 4:
                         candidate_ids.add(token_candidate)
 
-        if ct == CT_EDIT:
+        if ct == CT_EDIT and not _element_is_offscreen(desc):
             if "boss-chat-editor-input" in cls_tokens:
-                editor_el = desc
+                editor_el, editor_kind = desc, "chat_edit"
             elif editor_el is None and "搜索" not in nm and rel_x >= 0.28 and (not has_doc_bounds or rel_y >= 0.50):
-                editor_el = desc
+                editor_el, editor_kind = desc, "generic_edit"
 
-        if ct == CT_GROUP and has_doc_bounds and has_b and rel_x >= 0.28 and rel_y >= 0.68:
-            if b["width"] >= doc_w * 0.3 and b["height"] <= doc_h * 0.3:
-                match = _match_group_chat_composer(desc, b, walker=walker)
-                if match is not None:
-                    group_composers.append(match)
+        if (ct in (CT_GROUP, CT_PANE) and in_scope and owner is None and has_doc_bounds and has_b
+                and rel_x >= .15 and rel_y >= .42 and rel_y < 1
+                and b["x"] + b["width"] >= doc_x + doc_w*.53
+                and b["y"] + b["height"] >= doc_y + doc_h*.73
+                and b["width"] >= doc_w*.22 and b["height"] <= doc_h*.55):
+            composer_regions += 1
+            if len(composer_shapes) < 6:
+                composer_shapes.append([b["width"], b["height"]])
+            match = _match_group_chat_composer(desc, b, walker=walker)
+            if match is not None:
+                group_composers.append(match)
 
-        if send_btn is None and ct in (CT_BUTTON, CT_GROUP):
+        if send_btn is None and ct in (CT_BUTTON, CT_GROUP) and not _element_is_offscreen(desc):
             if ct == CT_BUTTON and (nm in ("发送", "submit", "Send") or "submit" in cls_tokens or "btn-send" in cls_tokens):
                 send_btn = desc
             elif ct == CT_GROUP and ("submit" in cls_tokens or "btn-send" in cls_tokens):
                 send_btn = desc
 
         if ct == CT_TEXT and nm and rel_x >= 0.30:
-            if _CHAT_CLOSED_RE.match(nm):
+            # A past message, job card or hidden sibling pane is not a live closure banner.
+            if (in_scope and owner is None and has_doc_bounds and has_b
+                    and rel_x < 1 and 0 <= rel_y < 1 and not _element_is_offscreen(desc)
+                    and _CHAT_CLOSED_RE.match(nm)):
                 closed = True
             if nm in ("男", "男性", "性别：男"):
                 gender = "male"
@@ -17284,13 +17904,18 @@ def extract_current_chat_dialog(
 
     if len(group_composers) == 1:
         group_editor, group_send = group_composers[0]
-        if editor_el is None:
-            editor_el = group_editor
-        if send_btn is None:
+        # Keep a verified composer pair together. A generic edit or submit
+        # elsewhere in the page must not override the actual chat controls.
+        if editor_el is None or "boss-chat-editor-input" not in _element_class_name(editor_el).split():
+            editor_el, send_btn = group_editor, group_send
+            editor_kind = "paired_composer"
+        elif send_btn is None:
             send_btn = group_send
+    elif len(group_composers) > 1:
+        editor_el, send_btn, editor_kind = None, None, "ambiguous"
 
     # Fallback send button search if button label is rendered inside a child Text node
-    if send_btn is None:
+    if send_btn is None and editor_el is not None:
         send_btn = _find_clickable_node_matching(
             chat_doc_element,
             lambda txt, _n: txt == "发送",
@@ -17300,6 +17925,13 @@ def extract_current_chat_dialog(
 
     diagnostics = {
         "selected_row_count": len(selected_rows),
+        "chat_size": [doc_w, doc_h] if has_doc_bounds else [],
+        "composer_regions": composer_regions,
+        "composer_shapes": composer_shapes,
+        "header_height": max(0, header_bottom - doc_y),
+        "composer_matches": len(group_composers),
+        "editor_kind": editor_kind,
+        "has_send_control": send_btn is not None,
         "has_header_name": bool(header_name),
         "has_header_title": bool(header_job),
         "has_selected_row_title": bool((selected_conv or {}).get("job_title")),
@@ -17329,6 +17961,15 @@ def extract_current_chat_dialog(
                 diagnostics["title_source"] = "selected_row"
 
     if editor_el is None and not closed:
+        if header_name or header_job or selected_conv is not None:
+            ambiguous = len(group_composers) > 1
+            return {
+                "ok": False,
+                "reason": "chat_editor_ambiguous" if ambiguous else "chat_editor_missing",
+                "chat_diagnostics": diagnostics,
+                "message": ("已打开会话，但检测到多个输入框，已跳过以免误发。" if ambiguous else
+                            "已读到会话标题，但未识别到消息输入框。请检查聊天区域是否完整显示。"),
+            }
         return {
             "ok": False,
             "reason": "no_open_chat_dialog",
@@ -17337,6 +17978,12 @@ def extract_current_chat_dialog(
         }
 
     draft = _normalize_chat_editor_text(_read_chat_editor_raw(editor_el, walker=walker)) if _is_live_element(editor_el) else ""
+    # Do not clear a possible human draft or retype into it when the provider
+    # echoes SetValue but the contenteditable exposes only empty line breaks.
+    draft_conflict = False
+    if draft and _element_control_type(editor_el) == CT_GROUP:
+        nodes = list(iter_raw_children(editor_el, walker))
+        draft_conflict = bool(nodes) and all(_element_control_type(n) == CT_CUSTOM for n in nodes)
 
     # Extract ordered transcript messages (CSS-class-first, RawView list/geometry fallback)
     messages: list[dict[str, Any]] = []
@@ -17353,7 +18000,8 @@ def extract_current_chat_dialog(
     diagnostics["transcript_list_count"] = len(transcript.lists)
     diagnostics["message_row_count"] = len(raw_msg_containers)
     if (has_doc_bounds and history_box.get("width", 0) >= doc_w * 0.30
-            and history_box["x"] >= doc_x + doc_w * 0.30
+            and (history_box["x"] >= doc_x + doc_w * 0.30
+                 or _chat_history_aligned(history_box, doc_b, _element_bounds(editor_el)))
             and history_box["x"] + history_box["width"] <= pane_right):
         pane_left = history_box["x"]
         pane_right = pane_left + history_box["width"]
@@ -17750,6 +18398,7 @@ def extract_current_chat_dialog(
         "observed_at": observed_iso,
         "closed": closed,
         "draft": draft,
+        "draft_conflict": draft_conflict,
         "messages": messages,
         "all_messages": all_messages,
         "_transcript_node": transcript_node,

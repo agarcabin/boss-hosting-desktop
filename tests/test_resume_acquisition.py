@@ -73,8 +73,12 @@ class ResumeAcquisitionTests(unittest.TestCase):
         ]
         adapter = be.BossElectronAdapter.__new__(be.BossElectronAdapter)
         adapter._resolve_walker = Mock()
-        with patch.object(be, "iter_raw_descendants", return_value=controls):
-            samples = adapter.read_resume_accessibility(current)
+        with patch.object(be, "iter_raw_descendants", return_value=controls) as walk:
+            native = adapter.read_resume_accessibility(current, accept_text=lambda text: "个人优势" in text)
+            self.assertEqual(native, [("uia_text", "样例甲\n个人优势\n样件复核", True)])
+            walk.assert_not_called()
+            samples = adapter.read_resume_accessibility(current, accept_text=lambda text: False)
+            walk.assert_called_once()
         self.assertEqual(samples, [
             ("uia_text", "样例甲\n个人优势\n样件复核", True),
             ("uia_name", "个人优势", False),
@@ -148,7 +152,9 @@ class ResumeAcquisitionTests(unittest.TestCase):
                     loop._freeze_run_with_reason.assert_called_once()
                     loop._ocr_fn.assert_not_called()
                 else:
-                    ticks = iter([0, 0.01, 0.04, 0.3])
+                    # Deadline creation, start/read/elapsed of sample one,
+                    # then start/read of the second (expired) sample.
+                    ticks = iter([0, 0.01, 0.04, 0.04, 0.3, 0.3])
                     loop._monotonic = lambda: next(ticks)
                     loop._sleep = Mock()
                     self.assertIsNone(loop._wait_for_overlay_ready(reject_overlay=current))

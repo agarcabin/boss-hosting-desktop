@@ -376,11 +376,11 @@ mod tests {
     fn test_hud_bar_physical_size_across_high_dpis() {
         let cases = [
             // (scale, dpi, exp_w, exp_h, col_w, col_h)
-            (1.0_f64, 96_u32, 760_u32, 44_u32, 240_u32, 7_u32),
-            (1.25_f64, 120_u32, 950_u32, 55_u32, 300_u32, 9_u32),
-            (1.5_f64, 144_u32, 1140_u32, 66_u32, 360_u32, 11_u32),
-            (1.75_f64, 168_u32, 1330_u32, 77_u32, 420_u32, 13_u32),
-            (2.0_f64, 192_u32, 1520_u32, 88_u32, 480_u32, 14_u32),
+            (1.0_f64, 96_u32, 760_u32, 66_u32, 240_u32, 7_u32),
+            (1.25_f64, 120_u32, 950_u32, 83_u32, 300_u32, 9_u32),
+            (1.5_f64, 144_u32, 1140_u32, 99_u32, 360_u32, 11_u32),
+            (1.75_f64, 168_u32, 1330_u32, 116_u32, 420_u32, 13_u32),
+            (2.0_f64, 192_u32, 1520_u32, 132_u32, 480_u32, 14_u32),
         ];
         for (scale, dpi, exp_w, exp_h, col_w, col_h) in cases {
             assert_eq!(
@@ -412,7 +412,7 @@ mod tests {
         }
 
         // Invalid / sub-1.0 scales fall back safely to 1.0x
-        assert_eq!(compute_hud_bar_physical_size(0.0, true), (760, 44));
+        assert_eq!(compute_hud_bar_physical_size(0.0, true), (760, 66));
         assert_eq!(compute_hud_bar_physical_size(f64::NAN, false), (240, 7));
     }
 }

@@ -870,6 +870,29 @@ mod win_pipe {
                             // Cleanup needs this reader to continue servicing RPC responses.
                             let handle = app.clone();
                             std::thread::spawn(move || crate::perform_safe_exit(&handle));
+                        } else if method == "event.reply_layout" {
+                            // Keep the pipe reader free to receive the acknowledgement.
+                            let handle = app.clone();
+                            let ticket = params["ticket"].as_u64().unwrap_or_default();
+                            std::thread::spawn(move || {
+                                use tauri::Manager;
+                                let state = handle.state::<crate::AppState>();
+                                let mut collapsed = false;
+                                if matches!(state.dock.current_mode(), crate::dock_geometry::DockMode::DockedDrawer
+                                           | crate::dock_geometry::DockMode::PinnedSplit) {
+                                    crate::relax_window_min_size_for_docking(&handle);
+                                    if let Ok(ev) = state.dock.give_chat_space() {
+                                        collapsed = ev.mode == crate::dock_geometry::DockMode::DockedStrip;
+                                        if collapsed {
+                                            let _ = handle.emit(crate::TAURI_EVENT_BOSS_WINDOW, &ev);
+                                        }
+                                    }
+                                }
+                                let _ = state.sidecar.call_rpc_with_timeout(
+                                    "reply.layout_ready", serde_json::json!({"ticket":ticket,"collapsed":collapsed}),
+                                    Duration::from_secs(2),
+                                );
+                            });
                         } else if method == "event.boss_workbench_ready" {
                             use tauri::Manager;
                             if let (Some(pid), Some(hwnd)) = (params["pid"].as_u64(), params["hwnd"].as_i64()) {
